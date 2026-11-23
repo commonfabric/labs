@@ -349,6 +349,86 @@ export type ServingLoopStats = {
     warmWakes: number;
   };
 
+  /** The currency index (serving-loop.md §3b), which says which stored
+   * outputs are current. All zero where `SpaceServerPolicy.currencyIndex`
+   * is unset. */
+  currency: {
+    /** Piece records the loops sent to the store. */
+    recordsStored: number;
+
+    /** Records sent of a piece the loop could not vouch for, by reason:
+     * `not-clean` (a live computation was not clean), `foreign-read` (a read
+     * in another space that the snapshot cannot name the instance or the seq
+     * of), `foreign-write` (another space), `unattributed-writer` (it read a
+     * document whose writer names no piece and is not live, not clean, or
+     * runs once for each viewer), `scoped-root`, `source-origin` and
+     * `no-pattern`. A record with two reasons counts under both. */
+    unvouched: Record<string, number>;
+
+    /** Roots put to a judgment, counted at each judgment made. */
+    judged: number;
+
+    /** Roots a judgment found the store could serve with no piece started,
+     * counted at each judgment that found it so. */
+    servable: number;
+
+    /** Roots a judgment found the store could not serve, by the first reason
+     * found: `no-record`, `marked`, `other-epoch` (the root's piece), and
+     * `unvouched-instance`, `absent-owned`,
+     * `owner-not-clean` (a demanded instance of the piece or of one beneath
+     * it). */
+    refused: Record<string, number>;
+
+    /** Roots left unloaded and unstarted on that judgment, which only the
+     * `skip` mode does, counted once each time a root is first left. */
+    servedFromStore: number;
+
+    /** Roots a judgment had left unloaded that were then loaded: an input
+     * marked the piece, or a session's demand reached an instance the
+     * piece does not vouch for. */
+    rearmed: number;
+
+    /** Times the loop was woken to judge a root it had left unloaded, or a
+     * piece that runs and is stale upstream, because the index changed
+     * from outside it: a space a slice read told this one of a change, or
+     * a request made for another space marked a slice here. */
+    indexWakes: number;
+
+    /** Times the loop was woken to judge a root it had left unloaded, or a
+     * piece that runs and is stale upstream, because the record of a slice
+     * expired: the next tick of a clock the slice read came, which no
+     * commit reports. */
+    expiryWakes: number;
+
+    /** Pieces the index held clean that wrote an instance they vouched for
+     * again, to a value other than the one it held, with no input of theirs
+     * changed. Each one is a judgment that would have served a stale
+     * value. */
+    falseClean: number;
+
+    /** Rows of demand the loops offer to carry into other spaces now: an
+     * instance there that a run here read, with a client session whose
+     * actor it was read for (serving-loop.md §3b). A row stands there
+     * unless that space's index proves the instance current. */
+    carried: number;
+
+    /** Rows of carried demand the space they were sent to refused. */
+    carriedRefused: number;
+
+    /** Roots a `skip` loop left unloaded because what the store held of
+     * them was stale only through what is upstream: starting their own
+     * piece would not have made them current, so the loop started the
+     * pieces upstream instead (serving-loop.md §1). */
+    heldUpstream: number;
+
+    /** Pieces, each one whose slices hold a root or one that runs, that
+     * the loop gave up waiting on what is upstream of: no piece named for
+     * one could be started, or each ran and was recorded and it was stale
+     * still. A root is loaded as a refused one is once every piece that
+     * holds it was given up on. */
+    upstreamAbandoned: number;
+  };
+
   /** SERVER SETTLE per authored input (serving-loop.md §7; stage-C design
    * §6 W4's metric): from the authored commit's ADMISSION on the server
    * (its seq, `enqueueCommit`) to W COVERING it (the wave commit whose
@@ -848,6 +928,22 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     pushGrowthWakes: 0,
     watchWakes: 0,
     warmWakes: 0,
+  },
+  currency: {
+    recordsStored: 0,
+    unvouched: {},
+    judged: 0,
+    servable: 0,
+    refused: {},
+    servedFromStore: 0,
+    rearmed: 0,
+    indexWakes: 0,
+    expiryWakes: 0,
+    falseClean: 0,
+    carried: 0,
+    carriedRefused: 0,
+    heldUpstream: 0,
+    upstreamAbandoned: 0,
   },
   settle: { series: [], dropped: 0 },
   settleAdvances: { count: 0, lastDelta: 0, series: [], dropped: 0 },

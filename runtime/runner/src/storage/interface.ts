@@ -1283,6 +1283,15 @@ export interface IStorageProvider {
   presentCount?(absences: readonly UnexaminedAbsence[]): number;
 
   /**
+   * Those of `absences`, addresses {@link unexaminedAbsences} returned, this
+   * replica still holds no record of. Optional alongside
+   * {@link unexaminedAbsences}.
+   */
+  stillUnexamined?(
+    absences: readonly UnexaminedAbsence[],
+  ): readonly UnexaminedAbsence[];
+
+  /**
    * Whether the store read-through, asked for the instance `address` names
    * under `identity`, reported holding nothing there, with no write to it
    * reported since. Such an absence stays unexamined for commit to
@@ -1394,6 +1403,14 @@ export interface IStorageProvider {
   listHistory?(
     options?: { branch?: BranchName; before?: number; limit?: number },
   ): Promise<CommitSummary[]>;
+
+  /**
+   * Observes the newest seq of the space this provider has learned of
+   * moving forward: a commit of its own being accepted, or the server
+   * pushing a commit to a document it watches. Returns the function that
+   * stops observing.
+   */
+  subscribeServerSeq?(observer: (serverSeq: number) => void): () => void;
 
   /** Returns the space's branches, deleted ones included. */
   listBranches?(): Promise<BranchInfo[]>;
@@ -2798,6 +2815,14 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
    */
   runWithAmbientReadMeta<T>(meta: Metadata, fn: () => T): T;
 
+  /**
+   * Merge `meta` into every read issued until the returned scope is disposed
+   * (explicit per-read meta wins), as `runWithAmbientReadMeta()` does for the
+   * reads its function issues. Scopes nest: each is disposed before the scope
+   * it was entered within.
+   */
+  enterAmbientReadMeta(meta: Metadata): Disposable;
+
   markCfcRelevant(reason?: string): void;
 
   /**
@@ -3903,6 +3928,16 @@ export interface ViewInterestLease {
 export interface ISpaceReplica extends ISpace {
   /** Existing session progress without starting I/O or awaiting commits. */
   getDiagnostics?(): SpaceStorageDiagnostic;
+
+  /**
+   * Whether the server this replica is connected to advertised
+   * `markedSplicesV1`, so that a transaction may send a change to an array
+   * as marked splices (`V2StorageTransaction.#arraySpliceGate()`). `false`
+   * until a session exists and for a server that predates marked splices,
+   * and then the change goes index by index. Optional: a replica without it
+   * reads as `false`.
+   */
+  markedSplices?(): boolean;
 
   /** The sizes of the structures this replica holds. */
   getSizes?(): SpaceStorageSizes;

@@ -798,8 +798,8 @@ export const identityOfScopeKey = (
  * (protocol.md §1's transaction identity model, §7's closed metadata list).
  * The wave's envelope carries the SpaceServer's service identity — no user
  * principal, no session — so the identity the envelope can no longer
- * express rides here, per write, at action-run granularity. Two distinct
- * things, never conflated:
+ * express rides here, per write, at action-run granularity. Three
+ * distinct things, the first two never conflated:
  *
  * - ADDRESSING — `scopeKey`, the explicit instance a scoped write lands
  *   in. The engine keys rows by it; admission REQUIRES it on every scoped
@@ -812,6 +812,10 @@ export const identityOfScopeKey = (
  *   action). Recorded, not read: no enforcement path consumes it today
  *   (protocol.md §1 — audit/forensics, and the anticipated signature
  *   graduation).
+ * - PRODUCER — `action`, the durable identity of the action whose run
+ *   made the write, the one the run's basis rows are keyed by
+ *   (serving-loop.md §3b). With the attribution it names the run, so a
+ *   stored write says which run produced it. Recorded, not read.
  *
  * Server-internal carriage like `commitClass` and `holder`: `ClientCommit`
  * cannot express annotations, and no session-facing path supplies them.
@@ -826,6 +830,7 @@ export type DerivedWriteAnnotation = {
   scopeKey?: string;
   actingUser?: string;
   actingSession?: string;
+  action?: string;
 };
 
 export type Reference = string & {
@@ -884,6 +889,17 @@ export type PatchOp =
     index: number;
     remove: number;
     add: FabricValue[];
+    /**
+     * Marks a splice its writer diffed under a recursive read of the array or
+     * of a path above it, so that it stands for the per-index writes of the
+     * same change: the store reads the indices whose values it changed as
+     * overwritten (server execution's supersession, serving-loop.md §3d),
+     * where an unmarked splice, such as a tail splice of the per-index form,
+     * overwrites nothing. A writer sends it only to a server that advertises
+     * `markedSplicesV1`, and the store admits it only under that read and
+     * alone on its array in the commit. Absent means unmarked.
+     */
+    pinned?: true;
   }
   // A tail-relative append: `values` are inserted at the array's current tail,
   // with the array (and the path to it) created if absent, or if its slot holds
@@ -1274,6 +1290,17 @@ export type ClientCommit = {
   eventAppends?: EventAppendDecl[];
 };
 
+/** Whether `commit` carries a marked splice (`PatchOp`'s `pinned`). */
+export const carriesMarkedSplice = (
+  commit: { readonly operations: readonly Operation[] },
+): boolean =>
+  commit.operations.some((operation) =>
+    operation.op === "patch" &&
+    operation.patches.some((patch) =>
+      patch.op === "splice" && patch.pinned === true
+    )
+  );
+
 export type SessionOpenResult = {
   /** Serving Toolshed process commit, not the router or a compatibility gate. */
   serverBuild?: string;
@@ -1477,6 +1504,18 @@ export type MemoryProtocolFlags = {
   sessionReadCeiling?: boolean;
 
   /**
+   * Server capability: the server admits marked splices (`PatchOp`'s
+   * `pinned`) and reads each one's overwritten indices for server
+   * execution's supersession. A client sends a change to an array as marked
+   * splices only to a server that advertises it, and otherwise index by
+   * index. Build-inherent; absent, as from a server that predates marked
+   * splices, it parses to false. Such a server reads a stored marked splice
+   * as overwriting nothing, so under server execution a deployment must not
+   * roll back to one (docs/specs/memory-v2/08-conflict-granularity.md).
+   */
+  markedSplicesV1?: boolean;
+
+  /**
    * Server capability: the server relays ephemeral presence rooms under a
    * space over this connection — `presence.join`, `presence.publish`,
    * `presence.leave`, and the `presence/upsert` and `presence/remove`
@@ -1667,6 +1706,7 @@ export type WireMemoryProtocolFlags = {
   sessionHoldings?: boolean;
   viewScopedReplicationV1?: boolean;
   sessionReadCeiling?: boolean;
+  markedSplicesV1?: boolean;
   presenceV1?: boolean;
   sessionClose?: boolean;
   connectionAuth?: boolean;
@@ -3324,6 +3364,9 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   // Build-inherent: this build's server records a session's declared read
   // ceiling and its serving runtime stamps it onto the runs it serves.
   sessionReadCeiling: true,
+  // Build-inherent: this build's server reads marked splices and admits them
+  // as `refuseUnfoundedMarkedSplices()` allows.
+  markedSplicesV1: true,
   // Build-inherent: this build's server relays presence rooms.
   presenceV1: true,
   // Build-inherent: this build's server ends one session on request.
@@ -3425,6 +3468,7 @@ const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   entityIdLookup: true,
   viewScopedReplicationV1: true,
   sessionReadCeiling: true,
+  markedSplicesV1: true,
   sessionHoldings: true,
   presenceV1: true,
   sessionClose: true,
@@ -3512,6 +3556,9 @@ export const parseMemoryProtocolFlags = (
     // Absent (an older server) parses to false: a client carrying a read
     // ceiling refuses such a server rather than reading unbounded.
     sessionReadCeiling: value.sessionReadCeiling === true,
+    // Absent (an older server, or a deployment that has not turned it on)
+    // parses to false: a client then sends array changes index by index.
+    markedSplicesV1: value.markedSplicesV1 === true,
     // Absent (an older server) parses to false: a client then refuses to
     // join a presence room rather than send a message the server would
     // refuse.
@@ -3603,6 +3650,7 @@ export const wireMemoryProtocolFlags = (
   sessionHoldings: flags.sessionHoldings,
   viewScopedReplicationV1: flags.viewScopedReplicationV1,
   sessionReadCeiling: flags.sessionReadCeiling,
+  markedSplicesV1: flags.markedSplicesV1,
   presenceV1: flags.presenceV1,
   sessionClose: flags.sessionClose,
   connectionAuth: flags.connectionAuth,
