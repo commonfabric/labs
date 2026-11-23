@@ -23,9 +23,14 @@ import {
   HOLLOWED_MARKER_PREFIX,
 } from "@commonfabric/memory/v2/compact";
 import { COMPACTION_SESSION_PREFIX } from "@commonfabric/memory/v2/engine";
+import { utf8ByteLength } from "@commonfabric/text/utf8";
 
-import { sqlText, textBytes } from "./compact-views.ts";
-import { openSpace, type SpaceDb, tableNames } from "./db.ts";
+import {
+  openSpace,
+  type SpaceDb,
+  type StoredCommitCells,
+  type ValueCell,
+} from "./db.ts";
 import { decodeStored } from "./decode.ts";
 import {
   contentFingerprint,
@@ -203,16 +208,6 @@ export function verifyCompaction(
     // row-level comparison is one SQL statement over both files. The
     // connection is read-only, and so is what it attaches.
     main.db.prepare(`ATTACH DATABASE ? AS against`).run(options.against);
-    // A payload cell of the result reads as text through `mem_value_text`,
-    // which `openSpace` registers for a store with value objects; a store
-    // without them holds text already.
-    if (!tableNames(main.db).includes("mem_value_object")) {
-      main.db.function(
-        "mem_value_text",
-        (cell: string | null) => textBytes(cell),
-        { deterministic: true },
-      );
-    }
 
     // 1. The file itself.
     const integrity = main.all<{ integrity_check: string }>(
@@ -231,16 +226,15 @@ export function verifyCompaction(
     );
 
     // The compaction commits: what the run inserted, and what it planned.
-    const commits = main.all<{
-      seq: number;
-      branch: string;
-      session_id: string;
-      local_seq: number;
-      created_at: string;
-      original: string;
-      class: string;
-    }>(
-      `SELECT seq, branch, session_id, local_seq, created_at, original, class
+    const commits = main.all<
+      StoredCommitCells & {
+        branch: string;
+        local_seq: number;
+        created_at: string;
+        class: string;
+      }
+    >(
+      `SELECT branch, local_seq, created_at, class, ${main.commitCells()}
        FROM main."commit" WHERE session_id LIKE ? ORDER BY seq`,
       `${COMPACTION_SESSION_PREFIX}%`,
     );
@@ -248,7 +242,7 @@ export function verifyCompaction(
     records = commits.map((row) => {
       let report: CompactionReport | undefined;
       try {
-        const payload = decodeStored(row.original) as {
+        const payload = decodeStored(main.originalText(row)) as {
           compaction?: { report?: unknown };
         };
         const candidate = payload?.compaction?.report;
@@ -522,10 +516,9 @@ export function verifyCompaction(
       scope_key: string;
       seq: number;
       op_index: number;
-      data: string | null;
+      data: ValueCell;
     }>(
-      `SELECT r.branch, r.id, r.scope_key, r.seq, r.op_index,
-         ${sqlText("mem_value_text(r.data)")} AS data
+      `SELECT r.branch, r.id, r.scope_key, r.seq, r.op_index, r.data
        FROM main.revision r JOIN against.revision a
          ON a.branch = r.branch AND a.id = r.id AND a.scope_key = r.scope_key
          AND a.seq = r.seq AND a.op_index = r.op_index
@@ -547,8 +540,9 @@ export function verifyCompaction(
           seq: row.seq,
           opIndex: row.op_index,
         });
-        same = row.data !== null && expected !== undefined &&
-          sameValue(decodeStored(row.data), expected);
+        const data = main.valueText(row.data);
+        same = data !== null && expected !== undefined &&
+          sameValue(decodeStored(data), expected);
       } catch {
         same = false;
       }
@@ -800,10 +794,8 @@ export function verifyCompaction(
           // document — not only the one the head reads. A run interrupted
           // after its audit left one behind, and a changed owner in it would
           // be history a reader of the log believes.
-          const audits = main.all<{ seq: number; data: string | null }>(
-            `SELECT seq, ${
-              sqlText("mem_value_text(data)")
-            } AS data FROM main.revision
+          const audits = main.all<{ seq: number; data: ValueCell }>(
+            `SELECT seq, data FROM main.revision
              WHERE id = ? AND scope_key = 'space' AND branch = '' AND op_index = 0 AND op = 'set'
                AND seq IN (${newAudits.join(", ") || "NULL"}) ORDER BY seq`,
             before.id,
@@ -812,7 +804,9 @@ export function verifyCompaction(
           for (const audit of audits) {
             let document: Record<string, FabricValue>;
             try {
-              document = decodeStored(audit.data ?? "") as Record<
+              document = decodeStored(
+                main.valueText(audit.data) ?? "",
+              ) as Record<
                 string,
                 FabricValue
               >;
@@ -989,14 +983,10 @@ export function verifyCompaction(
     // 5. Hollowed payloads: exactly the set the runs' windows reach, each
     //    marker naming a compaction commit and the bytes it replaced; every
     //    other commit column and every commit row the backup's.
-    // The unqualified table is the result's, read as text where its rows
-    // are compact.
-    const hollowedRows = main.all<{ seq: number; original: string }>(
-      `SELECT seq, original FROM "commit"
-       WHERE seq IN (SELECT seq FROM main."commit" WHERE ${
-        markerSql("original")
-      }) ORDER BY seq`,
-    );
+    const hollowedRows = main.all<StoredCommitCells>(
+      `SELECT ${main.commitCells()} FROM main."commit"
+       WHERE ${markerSql("original")} ORDER BY seq`,
+    ).map((cells) => ({ seq: cells.seq, original: main.originalText(cells) }));
     const hollowedSeqs = new Set(hollowedRows.map((row) => row.seq));
     const cutoffs = records.map((record) => record.report?.payloads.cutoffAt)
       .filter((at): at is string => typeof at === "string");
@@ -1049,11 +1039,15 @@ export function verifyCompaction(
     let hashed = 0;
     let hashMismatches = 0;
     const badMarkers: string[] = [];
-    const backupPayload = (seq: number) =>
-      backup.get<{ original: string; bytes: number }>(
-        `SELECT original, length(CAST(original AS BLOB)) AS bytes FROM "commit" WHERE seq = ?`,
+    const backupPayload = (seq: number) => {
+      const cells = backup.get<StoredCommitCells>(
+        `SELECT ${backup.commitCells()} FROM "commit" WHERE seq = ?`,
         seq,
       );
+      if (cells === undefined) return undefined;
+      const original = backup.originalText(cells);
+      return { original, bytes: utf8ByteLength(original) };
+    };
     for (let index = 0; index < hollowedRows.length; index += stride) {
       const row = hollowedRows[index];
       hashed++;

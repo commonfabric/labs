@@ -46,11 +46,12 @@ import {
   isHollowedPayload,
 } from "@commonfabric/memory/v2/compact";
 import { storedReadCounts } from "@commonfabric/memory/v2/stored-commit";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
 import { rowLimit } from "./model.ts";
 
-import type { SpaceDb } from "./db.ts";
+import type { SpaceDb, StoredCommitCells, ValueCell } from "./db.ts";
 import {
   branchReadChain,
   type BranchReadLink,
@@ -285,10 +286,9 @@ export interface ReadCoverage {
   branches: string[];
 
   /**
-   * For each entity some read names with a backslash in its own text (so
-   * every read that names it only by an escaped spelling, which a search of
-   * the payload text for the id would not find), the seqs, ascending, of the
-   * commits holding such a read.
+   * For each entity some read names by a spelling its payload's text does
+   * not show (an escaped one, which a search of the payload text for the id
+   * would not find), the seqs, ascending, of the commits holding such a read.
    */
   escapedReaders: Map<string, number[]>;
 
@@ -320,79 +320,96 @@ export interface ReadCoverage {
 /** The text a codec-encoded payload starts with. */
 const ENCODED_PREFIX = encodeMemoryBoundary({}).slice(0, -"{}".length);
 
-/** SQL for a `"commit"` row's payload without the codec prefix, as JSON
- * text when it is JSON; it binds {@link BODY_PARAMS}. */
-const BODY_SQL =
-  `CASE WHEN substr(original, 1, ?) = ? THEN substr(original, ?) ELSE original END`;
-const BODY_PARAMS = [
-  ENCODED_PREFIX.length,
-  ENCODED_PREFIX,
-  ENCODED_PREFIX.length + 1,
-] as const;
-
 /** The least text greater than every text that starts with `prefix`. */
 const pastPrefix = (prefix: string): string =>
   prefix.slice(0, -1) +
   String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
 
 /**
+ * Returns the payload text `original` parsed as JSON, without its codec
+ * prefix when it has one, or `undefined` when it is not the JSON of an
+ * object.
+ */
+const payloadJson = (original: string): Record<string, unknown> | undefined => {
+  const body = original.startsWith(ENCODED_PREFIX)
+    ? original.slice(ENCODED_PREFIX.length)
+    : original;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return isObjectNotArray(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Whether `read`, an element of a payload's JSON, names its entity in text. */
+const namesEntity = (read: unknown): read is { id: string } =>
+  isObjectNotArray(read) && typeof read.id === "string";
+
+/**
  * Returns what the stale-read scan cannot see in `space`, from one pass over
- * the commit log and one over the payloads holding a backslash, each holding
- * one row at a time. `everyEntity` says the report analyzes every entity;
- * see {@link ReadCoverage.everyEntity}.
+ * the commit log that holds one row at a time. `everyEntity` says the report
+ * analyzes every entity; see {@link ReadCoverage.everyEntity}.
  */
 export function readCoverage(
   space: SpaceDb,
   opts: { everyEntity?: boolean } = {},
 ): ReadCoverage {
   const unread: number[] = [];
-  // The scan sees a commit's reads when its payload shows them as JSON: a
-  // `reads.confirmed` array of objects that each name their entity in text,
-  // by which the entity scans then find them. SQLite passes over those rows
-  // and hands on the rest, whether or not they still name an entity: a
-  // digest, a hollowed payload, text that is not JSON, and JSON shaped like
-  // no commit. A compaction run's own commit records the run, not reads, and
-  // is left out by its session and its `compaction` member. Each test runs
-  // only where the one before it held, so none parses what is not JSON.
-  const rows = space.db
-    .prepare(
-      `SELECT seq, original FROM (
-         SELECT seq, original, session_id, ${BODY_SQL} AS body FROM "commit"
-       )
-       WHERE CASE
-         WHEN substr(original, 1, ?) = ? THEN 1
-         WHEN NOT json_valid(body) THEN 1
-         WHEN session_id >= ? AND session_id < ?
-           AND json_type(body, '$.compaction') = 'object' THEN 0
-         WHEN json_type(body, '$.reads.confirmed') IS NOT 'array' THEN 1
-         ELSE EXISTS (
-           SELECT 1 FROM json_each(body, '$.reads.confirmed')
-           WHERE CASE WHEN type = 'object'
-             THEN json_type(value, '$.id') IS NOT 'text' ELSE 1 END
-         )
-       END
-       ORDER BY seq ASC`,
-    )
-    .iter([
-      ...BODY_PARAMS,
-      HOLLOWED_MARKER_PREFIX.length,
-      HOLLOWED_MARKER_PREFIX,
-      COMPACTION_SESSION_PREFIX,
-      pastPrefix(COMPACTION_SESSION_PREFIX),
-    ]) as Iterable<{ seq: number; original: string }>;
-  for (const { seq, original } of rows) {
-    let decoded: unknown;
-    try {
-      decoded = isHollowedPayload(original)
-        ? undefined
-        : decodeStored(original);
-    } catch {
-      decoded = undefined;
+  const escapedReaders = new Map<string, number[]>();
+  const commits = space.db.prepare(
+    `SELECT ${space.commitCells()} FROM "commit" ORDER BY seq ASC`,
+  );
+  try {
+    for (const cells of commits.iter() as Iterable<StoredCommitCells>) {
+      const original = space.originalText(cells);
+      const payload = payloadJson(original);
+      const reads = payload?.reads;
+      const confirmed: unknown[] | undefined =
+        isObjectNotArray(reads) && Array.isArray(reads.confirmed)
+          ? reads.confirmed
+          : undefined;
+      // The scan sees a commit's reads when its payload shows them as JSON: a
+      // `reads.confirmed` array of objects that each name their entity in
+      // text, by which the entity scans then find them. It sees none in a
+      // digest, a hollowed payload, text that is not JSON, and JSON shaped
+      // like no commit. A compaction run's own commit records the run, not
+      // reads, and is known by its session and its `compaction` member.
+      const seen = payload !== undefined &&
+        !original.startsWith(HOLLOWED_MARKER_PREFIX) &&
+        ((cells.session_id.startsWith(COMPACTION_SESSION_PREFIX) &&
+          isObjectNotArray(payload.compaction)) ||
+          (confirmed !== undefined && confirmed.every(namesEntity)));
+      if (!seen) {
+        let decoded: unknown;
+        try {
+          decoded = isHollowedPayload(original)
+            ? undefined
+            : decodeStored(original);
+        } catch {
+          decoded = undefined;
+        }
+        // Of these, only a digest of pending reads alone hides no confirmed
+        // read the audit would replay.
+        const counts = storedReadCounts(decoded);
+        if (!(counts?.kept === false && counts.confirmed === 0)) {
+          unread.push(cells.seq);
+        }
+      }
+      // JSON spells a string otherwise than as written only with a backslash
+      // escape, so only a payload holding a backslash can name an id its
+      // text does not show. Those reads are collected here for every
+      // entity's candidate search, which finds the rest by the id's text.
+      if (confirmed === undefined || !original.includes("\\")) continue;
+      for (const read of confirmed) {
+        if (!namesEntity(read) || original.includes(read.id)) continue;
+        const seqs = escapedReaders.get(read.id) ?? [];
+        if (seqs.at(-1) !== cells.seq) seqs.push(cells.seq);
+        escapedReaders.set(read.id, seqs);
+      }
     }
-    // Of these, only a digest of pending reads alone hides no confirmed read
-    // the audit would replay.
-    const counts = storedReadCounts(decoded);
-    if (!(counts?.kept === false && counts.confirmed === 0)) unread.push(seq);
+  } finally {
+    commits.finalize();
   }
   const compactions = space.db
     .prepare(
@@ -408,43 +425,6 @@ export function readCoverage(
     .prepare(`SELECT DISTINCT branch FROM revision`)
     .all<{ branch: string }>()
     .map(({ branch }) => branch);
-  // JSON spells a string otherwise than as written only with a backslash
-  // escape, so only a read whose own text holds a backslash can name an id
-  // the payload's text does not show. SQLite keeps each read's text as
-  // stored, escapes included, so the test looks at that read alone, never
-  // the whole payload again. Those reads are collected here, in one pass
-  // over the payloads holding a backslash, for every entity's candidate
-  // search; one whose backslash is elsewhere than its id only adds a
-  // candidate the decode then sets aside.
-  const escapedReaders = new Map<string, number[]>();
-  const escaped = space.db
-    .prepare(
-      `SELECT c.seq AS seq, json_extract(r.value, '$.id') AS id
-       FROM (
-         SELECT seq, original, ${BODY_SQL} AS body FROM "commit"
-         WHERE instr(original, char(92)) > 0
-       ) AS c,
-       json_each(
-         CASE
-           WHEN NOT json_valid(c.body) THEN '{}'
-           WHEN json_type(c.body, '$.reads.confirmed') IS NOT 'array'
-             THEN '{}'
-           ELSE c.body
-         END,
-         '$.reads.confirmed'
-       ) AS r
-       WHERE CASE WHEN r.type = 'object'
-         THEN json_type(r.value, '$.id') = 'text'
-           AND instr(r.value, char(92)) > 0
-         ELSE 0 END
-       ORDER BY c.seq ASC`,
-    )
-    .iter([...BODY_PARAMS]) as Iterable<{ seq: number; id: string }>;
-  for (const { seq, id } of escaped) {
-    const seqs = escapedReaders.get(id) ?? [];
-    if (seqs.at(-1) !== seq) seqs.push(seq);
-    escapedReaders.set(id, seqs);
-  }
   return {
     unread,
     compactions,
@@ -585,7 +565,7 @@ interface WriteRow {
   seq: number;
   commit_seq: number;
   op: string;
-  data: string | null;
+  data: ValueCell;
   session_id: string;
 }
 
@@ -684,22 +664,40 @@ export function entityConflicts(
     return historyCompactedBelowRow(oldestRows.get(key), basisSeq);
   };
 
-  // Candidate reader commits: those whose stored ClientCommit mentions this id.
-  // (Pre-filter by LIKE to avoid decoding every commit in the space.) The
-  // commits whose read names it only by an escaped spelling come from the
-  // coverage pass, bound as one JSON array, so however long the history no
-  // statement runs past SQLite's limit on bound parameters. The commit's own
-  // `branch` is the default for any read that omits one.
-  const candidates = space.db
-    .prepare(
-      `SELECT seq, branch, session_id, original FROM "commit"
-       WHERE original LIKE '%' || ? || '%'
-          OR seq IN (SELECT value FROM json_each(?))
-       ORDER BY seq ASC`,
-    )
-    .all<
-      { seq: number; branch: string; session_id: string; original: string }
-    >([id, JSON.stringify(coverage.escapedReaders.get(id) ?? [])]);
+  // Candidate reader commits: those whose stored ClientCommit mentions this
+  // id, or names it only by an escaped spelling, which the coverage pass
+  // found. The statement passes over a commit held as text whose text does
+  // not hold the id, so that not every commit in the space is read back; a
+  // commit held in the compact form is read back and tested here. The
+  // commit's own `branch` is the default for any read that omits one.
+  const escaped = new Set(coverage.escapedReaders.get(id) ?? []);
+  const candidates: Array<
+    { seq: number; branch: string; session_id: string; original: string }
+  > = [];
+  const commits = space.db.prepare(
+    `SELECT branch, ${space.commitCells()} FROM "commit"
+     WHERE typeof(original) <> 'text' OR instr(original, ?) > 0
+        OR seq IN (SELECT value FROM json_each(?))
+     ORDER BY seq ASC`,
+  );
+  try {
+    const rows = commits.iter(id, JSON.stringify([...escaped])) as Iterable<
+      StoredCommitCells & { branch: string }
+    >;
+    for (const cells of rows) {
+      const original = space.originalText(cells);
+      if (original.includes(id) || escaped.has(cells.seq)) {
+        candidates.push({
+          seq: cells.seq,
+          branch: cells.branch,
+          session_id: cells.session_id,
+          original,
+        });
+      }
+    }
+  } finally {
+    commits.finalize();
+  }
 
   const staleReads: StaleRead[] = [];
   for (const c of candidates) {
@@ -746,7 +744,7 @@ export function entityConflicts(
         .all<WriteRow>(readBranch, id, readScopeKey, rd.seq)
         .find((w) =>
           w.commit_seq < c.seq && w.session_id !== c.session_id &&
-          writeConflictsRead(w, readPath, rd.nonRecursive ?? false)
+          writeConflictsRead(space, w, readPath, rd.nonRecursive ?? false)
         );
       if (conflict) {
         staleReads.push({
@@ -813,6 +811,7 @@ function unchecked(
  * identical, never re-derived.
  */
 function writeConflictsRead(
+  space: SpaceDb,
   w: WriteRow,
   readPath: string[],
   nonRecursive: boolean,
@@ -821,7 +820,8 @@ function writeConflictsRead(
   if (w.op !== "patch") return false;
   let patches: PatchOp[];
   try {
-    patches = (w.data ? decodeStored(w.data) : []) as PatchOp[];
+    const data = space.valueText(w.data);
+    patches = (data ? decodeStored(data) : []) as PatchOp[];
   } catch {
     return true; // undecodable patch — conservatively treat as conflicting
   }

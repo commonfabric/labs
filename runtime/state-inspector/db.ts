@@ -5,12 +5,17 @@
 // flight recorder (see README.md).
 
 import { type BindValue, Database, type Statement } from "@db/sqlite";
-import { ValueStore } from "@commonfabric/memory/v2/value-store";
+import {
+  type ValueCell,
+  ValueStore,
+} from "@commonfabric/memory/v2/value-store";
 import {
   CommitRecords,
   resolutionText,
+  type StoredCommitCells,
 } from "@commonfabric/memory/v2/commit-record";
-import { installCompactViews } from "./compact-views.ts";
+
+export type { StoredCommitCells, ValueCell };
 
 export interface CommitRow {
   seq: number;
@@ -19,8 +24,13 @@ export interface CommitRow {
   local_seq: number;
   invocation_ref: string | null;
   authorization_ref: string | null;
-  original: string;
-  resolution: string;
+
+  /** The payload as stored: text, or the compact form's tagged blob. */
+  original: string | Uint8Array;
+
+  /** The resolution as stored: text, or the compact form's tagged blob. */
+  resolution: string | Uint8Array;
+
   created_at: string;
 }
 
@@ -31,7 +41,7 @@ export interface RevisionRow {
   seq: number;
   op_index: number;
   op: string;
-  data: string | null;
+  data: ValueCell;
   commit_seq: number;
 }
 
@@ -64,6 +74,38 @@ export interface SpaceDb {
   /** Every row `sql` yields for `params`, prepared as {@link get} prepares. */
   all<T extends object>(sql: string, ...params: BindValue[]): T[];
 
+  /**
+   * The text a `revision.data` or `snapshot.value` cell stands for: the cell
+   * itself where the row holds text, and the text of the stored value where
+   * it holds a value id. A cell that cannot be read back, such as a value id
+   * with no stored value, reads as text that says why, which decodes as no
+   * payload does.
+   */
+  valueText(cell: ValueCell): string | null;
+
+  /**
+   * The text of a `commit` row's `original`, whichever form the row holds it
+   * in. `cells` are the row's cells that {@link commitCells} selects. A row
+   * that cannot be read back, such as a hollowed row whose marker names no
+   * compaction commit, reads as text that says why.
+   */
+  originalText(cells: StoredCommitCells): string;
+
+  /**
+   * The text of `cell`, the `resolution` cell of the `commit` row at `seq`,
+   * whichever form the row holds it in.
+   */
+  resolutionText(seq: number, cell: string | Uint8Array): string;
+
+  /**
+   * The SQL column list that selects, from a `commit` row, the cells
+   * {@link originalText} reads: `seq`, `session_id`, `original`, `digest`
+   * and `reads`, each read from `alias` when the statement gives the table
+   * one. A store from before the compact form has no `digest` or `reads`
+   * column, and the list selects `NULL` under each of those names.
+   */
+  commitCells(alias?: string): string;
+
   close(): void;
 }
 
@@ -71,7 +113,8 @@ export interface SpaceDb {
 export function openSpace(path: string): SpaceDb {
   const db = new Database(path, { readonly: true });
   shimScopeKey(db);
-  const compact = readCompactForm(db);
+  const payloads = payloadReaders(db);
+  const commitColumns = new Set(columnNames(db, "commit"));
   const statements = new Map<string, Statement>();
   let closed = false;
   const statement = (sql: string): Statement => {
@@ -87,49 +130,73 @@ export function openSpace(path: string): SpaceDb {
       statement(sql).get<T>(...params),
     all: <T extends object>(sql: string, ...params: BindValue[]) =>
       statement(sql).all<T>(...params),
+    valueText: (cell) => unreadableAsText(() => payloads.valueText(cell)),
+    originalText: (cells) =>
+      unreadableAsText(() => payloads.originalText(cells)),
+    resolutionText: (seq, cell) =>
+      unreadableAsText(() => resolutionText(cell, seq)),
+    commitCells: (alias) => {
+      const from = alias === undefined ? "" : `${alias}.`;
+      return [
+        ...["seq", "session_id", "original"].map((name) => `${from}${name}`),
+        ...["digest", "reads"].map((name) =>
+          commitColumns.has(name) ? `${from}${name}` : `NULL AS ${name}`
+        ),
+      ].join(", ");
+    },
     close: () => {
       if (closed) return;
       closed = true;
-      for (const stmt of statements.values()) {
-        // `finalize` reports the error of the statement's last step, which a
-        // view's function throwing on a malformed row leaves behind; the
-        // statement is released either way.
-        try {
-          stmt.finalize();
-        } catch {
-          // released
-        }
-      }
+      for (const stmt of statements.values()) stmt.finalize();
       statements.clear();
-      compact?.close();
+      payloads.close();
       db.close();
     },
   };
 }
 
+/** What reads the payload cells of one store as text. */
+type PayloadReaders = {
+  /** The text a `revision.data` or `snapshot.value` cell stands for. */
+  valueText(cell: ValueCell): string | null;
+
+  /** The text of a `commit` row's `original`. */
+  originalText(cells: StoredCommitCells): string;
+
+  /** Releases what the readers hold on the connection. */
+  close(): void;
+};
+
 /**
- * Presents a store whose rows may be in the compact form (a store holding
- * `mem_value_object`) in today's text form, through the TEMP VIEWs
- * `installCompactViews` creates over the same connection, so every query here
- * reads payload text whichever form a row holds. Returns what to close before
- * the connection, or undefined for a store with no compact form. A cell that
- * cannot be read back (a vid with no object, a hollowed row with no digest)
- * reads as text naming why, which decodes as no payload does, as a damaged
- * text row would: the inspector reports a damaged store rather than stopping
- * on it.
+ * Returns the readers for the store `db` opens. A store whose rows may be in
+ * the compact form (one holding `mem_value_object`) is read through the
+ * engine's own value store and commit records, over the same connection, so
+ * the inspector reads a row as the engine does. Any other store holds text,
+ * and a cell of it in another form throws.
  */
-function readCompactForm(db: Database): { close(): void } | undefined {
-  if (!tableNames(db).includes("mem_value_object")) return undefined;
+function payloadReaders(db: Database): PayloadReaders {
+  if (!tableNames(db).includes("mem_value_object")) {
+    return {
+      valueText: (cell) => {
+        if (typeof cell !== "number") return cell;
+        throw new Error(
+          `The cell holds the value id ${cell}, and the store has no stored values.`,
+        );
+      },
+      originalText: ({ seq, original }) => {
+        if (typeof original === "string") return original;
+        throw new Error(
+          `Commit ${seq} holds its \`original\` in the compact form, and the store has no stored values.`,
+        );
+      },
+      close: () => {},
+    };
+  }
   const values = new ValueStore(db);
   const commits = new CommitRecords(db, values);
-  installCompactViews(db, {
-    valueText: (cell) => unreadableAsText(() => values.rowText(cell)),
-    commitOriginalText: (row) =>
-      unreadableAsText(() => commits.originalText(row)),
-    resolutionText: (seq, cell) =>
-      unreadableAsText(() => resolutionText(cell, seq)),
-  });
   return {
+    valueText: (cell) => values.rowText(cell),
+    originalText: (cells) => commits.originalText(cells),
     close: () => {
       commits.close();
       values.close();
@@ -143,6 +210,16 @@ function unreadableAsText<T>(read: () => T): T | string {
     return read();
   } catch (error) {
     return `unreadable: ${error instanceof Error ? error.message : error}`;
+  }
+}
+
+/** The names of the columns of `table`, or none when the store lacks it. */
+function columnNames(db: Database, table: string): string[] {
+  const statement = db.prepare(`SELECT name FROM pragma_table_info(?)`);
+  try {
+    return statement.all<{ name: string }>(table).map(({ name }) => name);
+  } finally {
+    statement.finalize();
   }
 }
 

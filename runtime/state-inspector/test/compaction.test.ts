@@ -15,7 +15,6 @@ import {
   formatCompactionVerification,
   verifyCompaction,
 } from "../compaction.ts";
-import { textBytes } from "../compact-views.ts";
 import { openSpace } from "../db.ts";
 import { decodeStored } from "../decode.ts";
 import { reconstructRevision } from "../reconstruct.ts";
@@ -23,22 +22,42 @@ import { reconstructRevision } from "../reconstruct.ts";
 const SPACE = "did:key:z6MkTestSpace";
 
 /**
- * Registers two functions on `db` for tampering statements:
- * `stored_text(cell)`, the text a payload cell stands for, so a statement can
- * edit a row the engine stored by vid; and `wrong_digest(digest)`, a compact
- * row's digest with its hash zeroed (SQL's `||` would make it text).
+ * Replaces, in `db`, the payload of each `revision` row `where` selects with
+ * what `edit` makes of its text, so that a row the engine stored by value id
+ * is edited as text.
  */
-const withStoredText = (db: Database): Database => {
-  db.function(
-    "stored_text",
-    (cell: string | number | null) => textBytes(readStoredValueText(db, cell)),
+const editStoredText = (
+  db: Database,
+  where: string,
+  edit: (text: string) => string,
+  ...parameters: number[]
+): void => {
+  const rows = db.prepare(
+    `SELECT branch, id, scope_key, seq, op_index, data FROM revision WHERE ${where}`,
+  ).all<{
+    branch: string;
+    id: string;
+    scope_key: string;
+    seq: number;
+    op_index: number;
+    data: string | number | null;
+  }>(...parameters);
+  const update = db.prepare(
+    `UPDATE revision SET data = ? WHERE branch = ? AND id = ? AND scope_key = ? AND seq = ? AND op_index = ?`,
   );
-  db.function("wrong_digest", (digest: Uint8Array) => {
-    const wrong = digest.slice();
-    wrong.fill(0, 1, 33);
-    return wrong;
-  });
-  return db;
+  for (const row of rows) {
+    const text = readStoredValueText(db, row.data);
+    if (text === null) continue;
+    update.run(
+      edit(text),
+      row.branch,
+      row.id,
+      row.scope_key,
+      row.seq,
+      row.op_index,
+    );
+  }
+  update.finalize();
 };
 const ACL = `of:${SPACE}`;
 
@@ -580,13 +599,17 @@ Deno.test("verifyCompaction catches a materialized boundary holding the wrong st
     // boundary holds. Only the exact-row comparison sees it.
     const copy = `${dir}/boundary.sqlite`;
     await Deno.copyFile(result, copy);
-    const db = withStoredText(new Database(copy));
+    const db = new Database(copy);
     const boundary = db.prepare(
       `SELECT seq, op_index FROM revision WHERE id = 'computed:a' AND scope_key = 'space' AND op = 'set' ORDER BY seq LIMIT 1`,
     ).get<{ seq: number; op_index: number }>()!;
-    db.prepare(
-      `UPDATE revision SET data = replace(CAST(stored_text(data) AS TEXT), '"n":', '"n":99') WHERE id = 'computed:a' AND scope_key = 'space' AND seq = ? AND op_index = ?`,
-    ).run(boundary.seq, boundary.op_index);
+    editStoredText(
+      db,
+      `id = 'computed:a' AND scope_key = 'space' AND seq = ? AND op_index = ?`,
+      (text) => text.replaceAll('"n":', '"n":99'),
+      boundary.seq,
+      boundary.op_index,
+    );
     db.close();
     const verification = verifyCompaction({ result: copy, against: backup });
     assertEquals(failing(verification), [
@@ -597,37 +620,57 @@ Deno.test("verifyCompaction catches a materialized boundary holding the wrong st
 
 Deno.test("verifyCompaction names what a tampered result lost", async () => {
   await withCompacted(async ({ backup, result, dir }) => {
-    const tampered = async (
-      sql: string,
+    // Verifies a copy of the result that `change` has altered, `what` naming
+    // the alteration in a failure's message.
+    const changed = async (
+      what: string,
+      change: (db: Database) => void,
       ...expected: string[]
     ): Promise<CompactionVerification> => {
       const copy = `${dir}/tampered.sqlite`;
       await Deno.copyFile(result, copy);
-      const db = withStoredText(new Database(copy));
+      const db = new Database(copy);
       db.prepare(`ATTACH DATABASE ? AS against`).run(backup);
-      db.exec(sql);
+      change(db);
       db.close();
       const verification = verifyCompaction({ result: copy, against: backup });
-      assertFalse(verification.ok, sql);
+      assertFalse(verification.ok, what);
       for (const name of expected) {
         assert(
           failing(verification).includes(name),
-          `${sql}\n${formatCompactionVerification(verification)}`,
+          `${what}\n${formatCompactionVerification(verification)}`,
         );
       }
       await Deno.remove(copy);
       return verification;
     };
+    const tampered = (
+      sql: string,
+      ...expected: string[]
+    ): Promise<CompactionVerification> =>
+      changed(sql, (db) => db.exec(sql), ...expected);
 
     // A materialized boundary holding the wrong document.
-    await tampered(
-      `UPDATE revision SET data = replace(CAST(stored_text(data) AS TEXT), '"n":12', '"n":13') WHERE id = 'computed:a' AND scope_key = 'space' AND op = 'set'`,
+    await changed(
+      "a materialized boundary of computed:a holds 13 where the backup holds 12",
+      (db) =>
+        editStoredText(
+          db,
+          `id = 'computed:a' AND scope_key = 'space' AND op = 'set'`,
+          (text) => text.replaceAll('"n":12', '"n":13'),
+        ),
       "every document reads back identical",
       "fingerprint",
     );
     // Every document differs: the list of them is capped at five.
-    const many = await tampered(
-      `UPDATE revision SET data = replace(CAST(stored_text(data) AS TEXT), '"n":', '"m":') WHERE op = 'set' AND id NOT LIKE 'of:did:%'`,
+    const many = await changed(
+      "every set row but the ACL's holds `m` where the backup holds `n`",
+      (db) =>
+        editStoredText(
+          db,
+          `op = 'set' AND id NOT LIKE 'of:did:%'`,
+          (text) => text.replaceAll('"n":', '"m":'),
+        ),
       "every document reads back identical",
     );
     const differ = many.checks.find((check) =>
@@ -699,8 +742,17 @@ Deno.test("verifyCompaction names what a tampered result lost", async () => {
     );
     // A marker whose hash is wrong, wherever it sits. A compact row's marker
     // takes its hash from the row's digest.
-    await tampered(
-      `UPDATE "commit" SET digest = wrong_digest(digest) WHERE seq = (SELECT MAX(seq) FROM "commit" WHERE typeof(original) = 'blob' AND substr(original, 1, 1) = x'03')`,
+    await changed(
+      "the last hollowed compact row's digest holds a zeroed hash",
+      (db) => {
+        const row = db.prepare(
+          `SELECT seq, digest FROM "commit" WHERE typeof(original) = 'blob' AND substr(original, 1, 1) = x'03' ORDER BY seq DESC LIMIT 1`,
+        ).get<{ seq: number; digest: Uint8Array }>()!;
+        const wrong = row.digest.slice();
+        wrong.fill(0, 1, 33);
+        db.prepare(`UPDATE "commit" SET digest = ? WHERE seq = ?`)
+          .run(wrong, row.seq);
+      },
       "hollowed payloads",
     );
     // A marker that does not decode.

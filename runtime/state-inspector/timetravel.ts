@@ -21,7 +21,7 @@ import type { FabricValue } from "@commonfabric/api";
 import { isArrayIndexPropertyName } from "@commonfabric/js-values/arrays";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
-import type { SpaceDb } from "./db.ts";
+import type { SpaceDb, ValueCell } from "./db.ts";
 import {
   annotate,
   decodedLinkOf,
@@ -478,7 +478,7 @@ export function entityTimeline(
       seq: number;
       op_index: number;
       op: string;
-      data: string | null;
+      data: ValueCell;
       commit_seq: number;
       session_id: string;
       created_at: string;
@@ -525,11 +525,12 @@ export function entityTimeline(
       // From this write on, the state is known or unknown because of it.
       unknownBecause = undefined;
       try {
+        const data = space.valueText(r.data);
         if (r.op === "set") {
-          doc = r.data ? decodeStored(r.data) : undefined;
+          doc = data ? decodeStored(data) : undefined;
           stateKnown = true;
         } else if (r.op === "patch") {
-          const ops = r.data ? (decodeStored(r.data) as PatchOp[]) : [];
+          const ops = data ? (decodeStored(data) as PatchOp[]) : [];
           doc = applyPatch(doc ?? {}, ops);
           stateKnown = true;
         } else if (r.op === "delete") {

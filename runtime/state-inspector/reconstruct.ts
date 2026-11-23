@@ -31,7 +31,7 @@ import {
 } from "@commonfabric/memory/v2";
 import { isArrayIndexPropertyName } from "@commonfabric/js-values/arrays";
 
-import type { SpaceDb } from "./db.ts";
+import type { SpaceDb, ValueCell } from "./db.ts";
 import { decodeStored } from "./decode.ts";
 
 export interface EntityAddress {
@@ -122,7 +122,7 @@ interface RevRow {
   seq: number;
   op_index: number;
   op: string;
-  data: string | null;
+  data: ValueCell;
 }
 
 const MAX_SEQ = Number.MAX_SAFE_INTEGER;
@@ -133,15 +133,16 @@ const MAX_SEQ = Number.MAX_SAFE_INTEGER;
  * decoder, and refuse a root that is not a tree of paths — belongs to the engine
  * and is shared rather than re-derived. The decoder is ours, because a durable
  * file may hold untagged plain-JSON rows that the engine's own boundary decoder
- * does not accept.
+ * does not accept. `cell` is a `revision.data` or `snapshot.value` cell of
+ * `space`, in whichever form the row holds it.
  */
-function storedDocument(data: string | null): StoredDocument {
-  return decodeStoredDocumentPayload(decodeStored, data);
+function storedDocument(space: SpaceDb, cell: ValueCell): StoredDocument {
+  return decodeStoredDocumentPayload(decodeStored, space.valueText(cell));
 }
 
 /** Read a stored patch-list payload through the same shared rule. */
-function storedPatchList(data: string | null): PatchOp[] {
-  return decodeStoredPatchListPayload(decodeStored, data);
+function storedPatchList(space: SpaceDb, cell: ValueCell): PatchOp[] {
+  return decodeStoredPatchListPayload(decodeStored, space.valueText(cell));
 }
 
 /** Does this DB carry a given table? (legacy/partial DBs lack branch/snapshot.) */
@@ -274,10 +275,15 @@ export function visibleRevisionRows(
 }
 
 /**
- * Ids whose stored rows match every `data LIKE` pattern, across each branch the
- * read can reach.
+ * Ids whose stored rows match every pattern of `like`, across each branch the
+ * read can reach. A pattern is matched against a row's payload text as SQL's
+ * `LIKE` matches: `%` stands for any run of characters and `_` for any one,
+ * and letters match in either case.
  *
- * The LIKE set is a CANDIDATE filter — each hit is reconstructed and tested
+ * SQLite applies the patterns to a row it holds as text; a row held by value
+ * id is read back and tested here.
+ *
+ * The patterns are a CANDIDATE filter — each hit is reconstructed and tested
  * properly by the caller — so a union across the chain is enough and no
  * ownership arbitration belongs here: an id matched on a parent but overridden
  * on the child reconstructs to the child's value and fails the real test on its
@@ -289,24 +295,73 @@ export function candidatesMatching(
   opts: { branch: string; scope: string; like: readonly string[] },
 ): string[] {
   const stmt = space.db.prepare(
-    `SELECT DISTINCT id FROM revision
+    `SELECT id, data FROM revision
      WHERE branch = ? AND scope_key = ? AND seq <= ?
-       AND ${opts.like.map(() => "data LIKE ?").join(" AND ")}`,
+       AND (typeof(data) <> 'text'
+         OR (${opts.like.map(() => "data LIKE ?").join(" AND ") || "1"}))
+     ORDER BY id`,
   );
+  const matchers = opts.like.map(likeMatcher);
   const ids = new Set<string>();
-  for (const link of branchReadChain(space, opts.branch)) {
-    for (
-      const r of stmt.all<{ id: string }>(
+  try {
+    for (const link of branchReadChain(space, opts.branch)) {
+      const rows = stmt.iter(
         link.branch,
         opts.scope,
         link.atSeq,
         ...opts.like,
-      )
-    ) {
-      ids.add(r.id);
+      ) as Iterable<{ id: string; data: ValueCell }>;
+      for (const { id, data } of rows) {
+        if (ids.has(id)) continue;
+        const text = space.valueText(data);
+        if (text !== null && matchers.every((matches) => matches(text))) {
+          ids.add(id);
+        }
+      }
     }
+  } finally {
+    stmt.finalize();
   }
   return [...ids];
+}
+
+/**
+ * Helper for `candidatesMatching()`, which returns a test for the texts SQL's
+ * `LIKE` matches against `pattern`. The test matches letters outside ASCII in
+ * either case too, where `LIKE` holds them to their own, so it passes every
+ * text `LIKE` does and possibly more. Each run of the pattern between two `%`
+ * is searched for in turn, so a text is read once per run however many `%`
+ * the pattern holds.
+ */
+function likeMatcher(pattern: string): (text: string) => boolean {
+  const sources = pattern.split("%").map((run) =>
+    [...run].map((character) =>
+      character === "_"
+        ? "[\\s\\S]"
+        : character.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")
+    ).join("")
+  );
+  if (sources.length === 1) {
+    const whole = new RegExp(`^${sources[0]}$`, "iu");
+    return (text) => whole.test(text);
+  }
+  const first = new RegExp(`^${sources[0]}`, "iu");
+  const between = sources.slice(1, -1).filter((source) => source !== "")
+    .map((source) => new RegExp(source, "giu"));
+  const last = new RegExp(`${sources[sources.length - 1]}$`, "giu");
+  return (text) => {
+    const start = first.exec(text);
+    if (start === null) return false;
+    let at = start[0].length;
+    for (const run of between) {
+      run.lastIndex = at;
+      const found = run.exec(text);
+      if (found === null) return false;
+      at = found.index + found[0].length;
+    }
+    last.lastIndex = at;
+    return last.test(text);
+  };
 }
 
 /**
@@ -403,7 +458,7 @@ function reconstructWithinBranch(
   );
 
   let doc: StoredDocument | undefined = base && base.op === "set"
-    ? storedDocument(base.data)
+    ? storedDocument(space, base.data)
     : base
     ? {}
     : undefined;
@@ -418,7 +473,7 @@ function reconstructWithinBranch(
   // whole commit, so it takes no snapshot at the row's own seq (the engine's
   // `readRevision` draws the same line).
   if (hasTable(space, "snapshot")) {
-    const snap = space.get<{ seq: number; value: string }>(
+    const snap = space.get<{ seq: number; value: ValueCell }>(
       options.exact
         ? `SELECT seq, value FROM snapshot
            WHERE branch = ? AND id = ? AND scope_key = ? AND seq < ?
@@ -435,7 +490,7 @@ function reconstructWithinBranch(
       // A snapshot is a materialized document, held to the same root rule as
       // any other. Decoding it without that check lets a malformed one through
       // for later patches to rebuild a valid-looking document over.
-      doc = storedDocument(snap.value);
+      doc = storedDocument(space, snap.value);
       baseSeq = snap.seq;
       baseOpIndex = MAX_SEQ; // patches with seq > snapshot.seq only
     }
@@ -471,7 +526,7 @@ function reconstructWithinBranch(
     // document with any value, and the engine rejects at the FIRST patch that
     // leaves a non-document. Checking only the final result would let a later
     // patch restore an object and launder the invalid step before it.
-    doc = applyPatchToDocument(doc, storedPatchList(p.data));
+    doc = applyPatchToDocument(doc, storedPatchList(space, p.data));
   }
   return doc;
 }
@@ -515,7 +570,9 @@ export function inheritedDocument(
     lineage.fork_seq ?? 0,
   );
   if (!resolved || resolved.row.op === "delete") return {};
-  if (resolved.row.op === "set") return storedDocument(resolved.row.data);
+  if (resolved.row.op === "set") {
+    return storedDocument(space, resolved.row.data);
+  }
   if (resolved.row.op !== "patch") {
     // Replayed as a patch, an operation no reader understands would pass as
     // a document; the engine refuses it too.
@@ -560,7 +617,7 @@ export function reconstructRevision(
     );
   }
   if (row.op === "delete") return undefined;
-  if (row.op === "set") return storedDocument(row.data);
+  if (row.op === "set") return storedDocument(space, row.data);
   return reconstructWithinBranch(
     space,
     branch,
@@ -635,7 +692,7 @@ export function reconstructOutcome(
     // reader has to re-test, and a malformed one arrives as the shared rule's own
     // error, naming the shape it found.
     const document = row.op === "set"
-      ? storedDocument(row.data)
+      ? storedDocument(space, row.data)
       // patch: reconstruct within the branch that owns the resolved row.
       : reconstructWithinBranch(
         space,

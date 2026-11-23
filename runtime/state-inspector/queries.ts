@@ -2,7 +2,7 @@
 // the proposal lists, using only the durable entity tables (no scheduler graph
 // required, since those tables are usually absent).
 
-import type { CommitRow, SpaceDb } from "./db.ts";
+import type { CommitRow, SpaceDb, StoredCommitCells } from "./db.ts";
 import { hasSchedulerBasisTable, tableNames } from "./db.ts";
 import { decodeStored } from "./decode.ts";
 import {
@@ -139,12 +139,15 @@ export function listCommits(
   const params: string[] = opts.session ? [`${opts.session}%`] : [];
   const rows = space.db
     .prepare(
-      `SELECT seq, branch, session_id, local_seq, original, created_at
+      `SELECT branch, local_seq, created_at, ${space.commitCells()}
        FROM "commit" ${where} ORDER BY seq DESC LIMIT ?`,
     )
-    .all<CommitRow>(...params, limit);
+    .all<
+      StoredCommitCells & Pick<CommitRow, "branch" | "local_seq" | "created_at">
+    >(...params, limit);
 
   return rows.map((r) => {
+    const original = space.originalText(r);
     let ops = 0;
     let reads = 0;
     let compactionRun: string | undefined;
@@ -153,11 +156,11 @@ export function listCommits(
       // `original` is a ClientCommit, stored either codec-encoded or plain
       // JSON — unless compaction wrote it: a compaction run's own commit holds
       // the run's plan, and a hollowed commit holds a marker.
-      const marker = decodeHollowedPayload(r.original);
+      const marker = decodeHollowedPayload(original);
       if (marker !== undefined) {
         hollowedBy = marker.runId;
       } else {
-        const parsed = decodeStored(r.original) as {
+        const parsed = decodeStored(original) as {
           operations?: unknown[];
           compaction?: {
             runId?: unknown;

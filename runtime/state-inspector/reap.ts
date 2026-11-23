@@ -12,8 +12,7 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isDeletionTombstone } from "@commonfabric/memory/acl";
 
 import type { CompactionCheck, StoreVerification } from "./compaction.ts";
-import { sqlText, textBytes } from "./compact-views.ts";
-import { openSpace, type SpaceDb, tableNames } from "./db.ts";
+import { openSpace, type SpaceDb, type ValueCell } from "./db.ts";
 import { decodeStored } from "./decode.ts";
 
 /** The outcome of {@link verifyReap}. */
@@ -51,95 +50,116 @@ const KEPT: ReadonlyMap<string, string> = new Map([
 ]);
 
 /**
- * The `commit` columns a reap leaves as text whatever form the backup holds
- * them in, and the compact-form columns it clears; the kept row is compared
- * on its text.
+ * The compact-form columns of `commit`, which a reap clears: it leaves the
+ * kept row's payload as text whatever form the backup holds it in, so the row
+ * is compared on its text and these are left out.
  */
 const COMMIT_COMPACT_COLUMNS = new Set(["digest", "reads"]);
 
-/**
- * Registers, on `main`'s connection, functions that read a payload cell as
- * text on either side: `mem_value_text` for the result where its store has
- * no value objects (where it has, `openSpace` registered it), and
- * `against_value_text(cell)` and `against_commit_text(seq, column)` for the
- * backup, read through `backup`'s own connection.
- */
-const registerTextFunctions = (main: SpaceDb, backup: SpaceDb): void => {
-  const options = { deterministic: true };
-  if (!tableNames(main.db).includes("mem_value_object")) {
-    main.db.function(
-      "mem_value_text",
-      (cell: string | null) => textBytes(cell),
-      options,
-    );
-  }
-  const backupCompact = tableNames(backup.db).includes("mem_value_object");
-  main.db.function(
-    "against_value_text",
-    (cell: string | number | null) => {
-      const text = backupCompact && typeof cell === "number"
-        ? backup.get<{ text: string | null }>(
-          `SELECT ${sqlText("mem_value_text(?)")} AS text`,
-          cell,
-        )?.text ?? null
-        : cell;
-      return typeof text === "string" ? textBytes(text) : text;
-    },
-    options,
-  );
-  main.db.function(
-    "against_commit_text",
-    (seq: number, column: string) =>
-      textBytes(
-        backup.get<{ text: string }>(
-          column === "original"
-            ? `SELECT original AS text FROM "commit" WHERE seq = ?`
-            : `SELECT resolution AS text FROM "commit" WHERE seq = ?`,
-          seq,
-        )?.text ?? null,
-      ),
-    options,
-  );
-};
+/** The tables whose rows hold a payload cell, compared on its text. */
+const PAYLOAD_TABLES = new Set(["revision", "commit"]);
+
+/** A cell of a row read as stored. */
+type Cell = string | number | Uint8Array | null;
+
+/** A row of a payload table, by column name. */
+type PayloadRow = Record<string, Cell>;
+
+/** Whether `cell` is a blob or `NULL`, as a compact-form column holds. */
+const isBlobOrNull = (cell: Cell): cell is Uint8Array | null =>
+  cell === null || cell instanceof Uint8Array;
 
 /**
- * The SELECT list and source of `table` on one side of the comparison: every
- * column as stored, except that the payload cells of `revision` and `commit`
- * read as text and `commit`'s compact-form columns are left out.
+ * Returns `row`, a row of `table` read as stored, in the form two stores'
+ * rows are compared in: its columns in table order, each payload cell as the
+ * text `store` reads it as, and without `commit`'s compact-form columns. A
+ * cell of a type its column never holds is compared as stored.
  */
-const sideOf = (
-  main: SpaceDb,
+const comparable = (
+  store: SpaceDb,
   table: string,
-  schema: "main" | "against",
-): string => {
-  if (table !== "revision" && table !== "commit") {
-    return `SELECT * FROM ${schema}.${quoted(table)}`;
-  }
-  const columns = main.all<{ name: string }>(
-    `SELECT name FROM pragma_table_info(?, '${schema}') ORDER BY cid`,
-    table,
-  ).map((column) => column.name).filter((name) =>
-    table !== "commit" || !COMMIT_COMPACT_COLUMNS.has(name)
+  columns: readonly string[],
+  row: PayloadRow,
+): string =>
+  JSON.stringify(
+    columns.filter((name) =>
+      table !== "commit" || !COMMIT_COMPACT_COLUMNS.has(name)
+    ).map((name) => {
+      const cell = row[name] ?? null;
+      if (
+        table === "revision" && name === "data" &&
+        !(cell instanceof Uint8Array)
+      ) {
+        return store.valueText(cell);
+      }
+      if (
+        table === "commit" && (name === "original" || name === "resolution")
+      ) {
+        const { seq, session_id: sessionId } = row;
+        const digest = row.digest ?? null;
+        const reads = row.reads ?? null;
+        if (
+          typeof seq === "number" && typeof sessionId === "string" &&
+          (typeof cell === "string" || cell instanceof Uint8Array) &&
+          isBlobOrNull(digest) && isBlobOrNull(reads)
+        ) {
+          return name === "resolution"
+            ? store.resolutionText(seq, cell)
+            : store.originalText({
+              seq,
+              session_id: sessionId,
+              original: cell,
+              digest,
+              reads,
+            });
+        }
+      }
+      return cell instanceof Uint8Array ? { bytes: [...cell] } : cell;
+    }),
   );
-  const list = columns.map((name) => {
-    if (table === "revision" && name === "data") {
-      return schema === "main"
-        ? `${sqlText(`mem_value_text("data")`)} AS "data"`
-        : `${sqlText(`against_value_text("data")`)} AS "data"`;
+
+/**
+ * Compares the rows `result` holds of a payload table with the rows of the
+ * backup that `kept` selects, each row in its {@link comparable} form.
+ * Returns how many rows of the result are not among the kept rows, and how
+ * many kept rows the result lacks. The backup's rows are read from the schema
+ * `against` of the result's connection, and their payload cells through
+ * `backup`, the backup's own connection. The result's rows are read one at a
+ * time, so a result that kept the whole store is counted without being held.
+ */
+const comparePayloadTable = (
+  result: SpaceDb,
+  backup: SpaceDb,
+  table: string,
+  kept: string,
+  parameters: Record<string, string | number>,
+): { extra: number; missing: number } => {
+  const columnsOf = (schema: "main" | "against") =>
+    result.all<{ name: string }>(
+      `SELECT name FROM pragma_table_info(?, '${schema}') ORDER BY cid`,
+      table,
+    ).map((column) => column.name);
+  const backupColumns = columnsOf("against");
+  const keptRows = new Set(
+    result.all<PayloadRow>(
+      `SELECT * FROM against.${quoted(table)} WHERE ${kept}`,
+      parameters,
+    ).map((row) => comparable(backup, table, backupColumns, row)),
+  );
+  const columns = columnsOf("main");
+  const found = new Set<string>();
+  let extra = 0;
+  const rows = result.db.prepare(`SELECT * FROM main.${quoted(table)}`);
+  try {
+    for (const row of rows.iter() as Iterable<PayloadRow>) {
+      const key = comparable(result, table, columns, row);
+      if (keptRows.has(key)) found.add(key);
+      else extra++;
     }
-    if (table === "commit" && (name === "original" || name === "resolution")) {
-      return schema === "main"
-        ? `"${name}"`
-        : `${sqlText(`against_commit_text("seq", '${name}')`)} AS "${name}"`;
-    }
-    return quoted(name);
-  });
-  // The result's `commit` is read through its view, which presents the
-  // payload as text; a reaped result holds it as text already.
-  const source = table === "commit" && schema === "main"
-    ? `"commit"`
-    : `${schema}.${quoted(table)}`;
-  return `SELECT ${list.join(", ")} FROM ${source}`;
+  } finally {
+    rows.finalize();
+  }
+  return { extra, missing: keptRows.size - found.size };
 };
 
 /** The members of `parameters` that `sql` names, which is all SQLite accepts
@@ -184,7 +204,6 @@ export function verifyReap(
   try {
     main.db.prepare(`ATTACH DATABASE ? AS against`).run(options.against);
     backup = openSpace(options.against);
-    registerTextFunctions(main, backup);
 
     // 1. The file itself.
     const integrity = main.all<{ integrity_check: string }>(
@@ -203,10 +222,8 @@ export function verifyReap(
     );
 
     // 2. The deletion, as the backup records it.
-    const acl = main.all<{ id: string; seq: number; data: string | null }>(
-      `SELECT h.id, h.seq, ${
-        sqlText("against_value_text(r.data)")
-      } AS data FROM against.head h
+    const acl = main.all<{ id: string; seq: number; data: ValueCell }>(
+      `SELECT h.id, h.seq, r.data FROM against.head h
        JOIN against.revision r ON r.branch = h.branch AND r.id = h.id
          AND r.scope_key = h.scope_key AND r.seq = h.seq
          AND r.op_index = h.op_index
@@ -215,9 +232,10 @@ export function verifyReap(
     );
     let tombstone = false;
     try {
-      tombstone = acl.length === 1 && acl[0].data !== null &&
+      const data = acl.length === 1 ? backup.valueText(acl[0].data) : null;
+      tombstone = data !== null &&
         isDeletionTombstone(
-          (decodeStored(acl[0].data) as { value?: unknown } | null)?.value,
+          (decodeStored(data) as { value?: unknown } | null)?.value,
         );
     } catch {
       tombstone = false;
@@ -269,18 +287,25 @@ export function verifyReap(
     for (const table of [...resultTables].filter((t) => backupTables.has(t))) {
       const kept = KEPT.get(table) ?? "0";
       const named = parametersOf(kept, parameters);
-      const extra = main.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM (
-           ${sideOf(main, table, "main")}
-           EXCEPT ${sideOf(main, table, "against")} WHERE ${kept})`,
-        named,
-      )!.n;
-      const missing = main.get<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM (
-           ${sideOf(main, table, "against")} WHERE ${kept}
-           EXCEPT ${sideOf(main, table, "main")})`,
-        named,
-      )!.n;
+      // A payload table is compared on the text of its payload cells, which
+      // the two stores may hold in different forms; any other table, as
+      // stored.
+      const { extra, missing } = PAYLOAD_TABLES.has(table)
+        ? comparePayloadTable(main, backup, table, kept, named)
+        : {
+          extra: main.get<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM (
+               SELECT * FROM main.${quoted(table)}
+               EXCEPT SELECT * FROM against.${quoted(table)} WHERE ${kept})`,
+            named,
+          )!.n,
+          missing: main.get<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM (
+               SELECT * FROM against.${quoted(table)} WHERE ${kept}
+               EXCEPT SELECT * FROM main.${quoted(table)})`,
+            named,
+          )!.n,
+        };
       check(
         `${table}: only the kept rows, unchanged`,
         extra === 0 && missing === 0,

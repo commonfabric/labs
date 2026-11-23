@@ -28,8 +28,8 @@ import {
 } from "@commonfabric/memory/v2";
 import { compactStore } from "@commonfabric/memory/v2/compact";
 import { encodeStoredCommit } from "@commonfabric/memory/v2/stored-commit";
-import { entityConflicts } from "../conflicts.ts";
-import { openSpace } from "../db.ts";
+import { entityConflicts, readCoverage } from "../conflicts.ts";
+import { openSpace, type SpaceDb } from "../db.ts";
 import { readCoherence } from "../oracle.ts";
 
 const doc = (value: unknown): EntityDocument => ({ value } as EntityDocument);
@@ -202,6 +202,21 @@ const forge = (path: string, original: string) => {
   }
 };
 
+/**
+ * Starts counting the statements `space` prepares that read every commit of
+ * the log, as the coverage pass does and no entity's candidate search does,
+ * and returns a function that returns the count so far.
+ */
+const countingLogScans = (space: SpaceDb): () => number => {
+  let scans = 0;
+  const prepare = space.db.prepare.bind(space.db);
+  space.db.prepare = (sql: string) => {
+    if (/FROM "commit" ORDER BY seq ASC/.test(sql)) scans++;
+    return prepare(sql);
+  };
+  return () => scans;
+};
+
 Deno.test("oracle: flags a forged commit that bypassed validation", async () => {
   const { engine, path } = await seedContendedStore();
   close(engine);
@@ -260,16 +275,11 @@ Deno.test("oracle: scans the log for unchecked commits once per report", async (
   try {
     // Count the coverage scans the report prepares, whatever entities it
     // analyzes.
-    let scans = 0;
-    const prepare = space.db.prepare.bind(space.db);
-    space.db.prepare = ((sql: string) => {
-      if (sql.includes(`'$.compaction'`)) scans++;
-      return prepare(sql);
-    }) as typeof space.db.prepare;
+    const scans = countingLogScans(space);
 
     readCoherence(space);
 
-    assertEquals(scans, 1);
+    assertEquals(scans(), 1);
   } finally {
     space.close();
     await Deno.remove(path).catch(() => {});
@@ -278,8 +288,9 @@ Deno.test("oracle: scans the log for unchecked commits once per report", async (
 
 Deno.test("oracle: parses read sets once per report, whatever the values hold", async () => {
   // Eight commits each read of:base and write a value holding a newline,
-  // which JSON escapes. The read ids are spelled as written, so no entity's
-  // search parses any commit's read set.
+  // which JSON escapes. The read ids are spelled as written, so the one pass
+  // over the log lists none of them as an escaped reader, and no entity's
+  // search reads a commit whose text does not hold its id.
   const path = await Deno.makeTempFile({ suffix: ".sqlite" });
   // The audit replays these read sets, so the store keeps them.
   const engine = await open({ url: toFileUrl(path), storeReadsDigest: false });
@@ -319,17 +330,11 @@ Deno.test("oracle: parses read sets once per report, whatever the values hold", 
 
   const space = openSpace(path);
   try {
-    // The coverage pass's two queries read read sets as JSON; no entity's
-    // candidate search does.
-    let parses = 0;
-    const prepare = space.db.prepare.bind(space.db);
-    space.db.prepare = ((sql: string) => {
-      if (sql.includes(`'$.reads.confirmed'`)) parses++;
-      return prepare(sql);
-    }) as typeof space.db.prepare;
+    const scans = countingLogScans(space);
 
     assertEquals(readCoherence(space), { anomalies: [], readSetsNotKept: 0 });
-    assertEquals(parses, 2);
+    assertEquals(scans(), 1);
+    assertEquals(readCoverage(space).escapedReaders, new Map());
   } finally {
     space.close();
     await Deno.remove(path).catch(() => {});
