@@ -473,6 +473,16 @@ dials.
   update-added owner fields bind their first writer, as a piece recording none
   does under #87. For reclassification it is fail-closed. Both are a semantic
   gap whose ruling is [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+- With both dials on, a reclassification is honored only while its piece
+  matches the creator pin a setup its creator acted in recorded, and only for
+  the piece's result document or a document the pinned manifest names
+  (`creatorPinMismatch` in `runtime/runner/src/cfc/creator-pin.ts`). The store
+  admits a session's write of the pin only from a session of the piece's
+  creator (`creatorPinRefusal` in `runtime/memory/v2/cfc-creator-record.ts`),
+  and commit preparation only where the runtime marked it. The pin is a
+  condition #111 does not state: it refuses more than #111 and stores a new
+  meta field only behind `pieceCreatorRecord`, so it is fail-closed. Its
+  ruling belongs with #111 and #112.
 - Under strict, an authorized runtime-owned store with a live enrollment or
   an authenticated piece-setup claim admits eligible writer-fit misfits and
   records them only in the derived component.

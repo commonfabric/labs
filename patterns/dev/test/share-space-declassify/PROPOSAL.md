@@ -171,7 +171,10 @@ Code lands behind a dial and one marker.
    - The record is checked only at commit preparation
      (`pieceCreatorRecordReasons`, `prepare.ts:6983`); nothing under
      `runtime/memory/` checks it. The store must admit a `creator` only when it
-     names the commit's authenticated actor. See Risks.
+     names the commit's authenticated actor. See Risks. (Landed.)
+   - **5c, the creator pin.** What a reclassifying piece releases from is pinned
+     at its creator's setup, and a reclassification is honored only while the
+     piece matches it (Decisions, 5).
 6. **Tests.**
    - `runtime/runner/test/cfc-reclassify.test.ts`: dial off stores `User(A)`;
      dial on stores the `anyOf` clause; another principal's clause is kept; a
@@ -212,6 +215,24 @@ leave room:
    (repair 5b) admits a session's record only when it names the principal the
    session authenticated, and refuses a change or removal of a stored one
    (`runtime/memory/v2/cfc-creator-record.ts`).
+5. **What a piece releases from is pinned by its creator's setup, and anyone
+   else's change releases nothing.** A setup the creator acts in records a
+   `creatorPin` on a reclassifying piece: its pattern pointer, argument link,
+   the values of the documents of its space the argument reaches, its
+   sub-pattern instances and its internal manifest
+   (`runtime/runner/src/cfc/creator-pin.ts`). A reclassification is honored only
+   while the piece matches its pin, and only for its result document or one its
+   pinned manifest names. The store admits a pin only from a session of the
+   creator, and commit preparation only where the runtime marked it. A
+   non-creator's `setsrc`, argument rewire or pattern move is admitted, not
+   refused, and the piece releases nothing until its creator sets it up again.
+   Refusing those writes at the store would refuse every member's `setsrc`,
+   removal, failed-update revert and system auto-update of every piece that
+   records a creator, not only of releases; dropping the creator record would be
+   a second removal path beside 5b's "records its creator once", and would leave
+   the creator's argument links in a record-less piece, which is the
+   legacy-record risk below. A child is never pinned, since the pattern it runs
+   can come from data another writer chose.
 
 ## Risks
 
@@ -227,9 +248,10 @@ leave room:
   parent's creator. So a child that a member's client places under A's piece
   records no creator, and its outputs release nothing. The record is still only
   as strong as the act that writes it; the next four risks are the ways around
-  it that remain. The store's check is a stopgap against this one forgery rather
-  than a fix for the class: a creator bound into the piece's identity, which the
-  store can check against the id itself, would close all five.
+  it that remain, and the creator pin (decision 5) closes two of them for a
+  reclassification. The store's check is a stopgap against this one forgery
+  rather than a fix for the class: a creator bound into the piece's identity,
+  which the store can check against the id itself, would close all five.
 - **An honest owner's runtime can record itself as the creator of a piece it did
   not choose.** A piece from before the record gains one at its next source
   transition, from the principal its owner-protected fields' stored labels name,
@@ -238,13 +260,17 @@ leave room:
   owner-labeled documents, or point the space's `defaultPattern` at it. When A
   opens it and A's runtime reconciles its source, A's runtime records A, and the
   store admits it, since A's session wrote it. The legacy record wants an
-  explicit act of the principal it names, or evidence the store can check.
+  explicit act of the principal it names, or evidence the store can check. The
+  creator pin does not close this: A's runtime is then the creator's, and pins
+  what the member arranged.
 - **A `result` link is followed as written.** Commit preparation finds a
   document's piece through the document's `result` meta link
   (`pieceResultOfDocument` in `runtime/runner/src/cfc/prepare.ts`), which a
   writer can point at A's real piece. A field such a document adds then binds A
   as its owner. Following the link only where the piece names the document back
-  would close it.
+  would close it. For a reclassification it is closed: a write is honored only
+  for the piece's result document or one its creator pin's manifest names. The
+  owner binding of an update-added field still follows the link as written.
 - **A piece deleted and made again keeps its documents.** A member can delete
   A's piece result and recreate it under the same id recording themselves, since
   a delete is not judged and the new record names its session's principal. That
@@ -253,7 +279,10 @@ leave room:
 - **A served child takes its parent's creator, whatever chose its pattern.** A
   handler's result pattern is instantiated with its producing piece's creator,
   and the pattern can come from data another member wrote. The serving host's
-  commit is not judged by the store.
+  commit is not judged by the store. Closed for a reclassification: a child is
+  never pinned, so it releases nothing, and a release declares its
+  reclassification in its own piece rather than in a sub-pattern. A child's
+  update-added owner fields still bind its parent's creator.
 - **No per-value review.** Whatever `fn` returns is released, live. The trust is
   in the installed pattern.
 - **Unsharing does not reach values already derived** from the window. Access to
@@ -273,15 +302,13 @@ leave room:
   needs the `reference` representation class.
 - **Whether `RequiresIntegrity` on a lift's input stops the run** is not yet
   shown in a test.
-- **Anyone with WRITE on the piece's space can change who releases.** The
-  runtime honors a reclassification only when every writer at the declared path
-  is the module the piece's `patternIdentity` names. `setsrc` is a space grant,
-  not the creator's act (`docs/plans/piece-creator-owns-update-added-fields.md`,
-  "What this plan does not change"). So a member of B with WRITE can point A's
-  piece at a pattern whose lift reclassifies A's data under any policy, and its
-  new outputs are new documents, which the stored-envelope refusal does not
-  reach. Requiring the creator's act for a source change of a piece that records
-  one would close this.
+- **Anyone with WRITE on the piece's space can change the pattern.** `setsrc` is
+  a space grant, not the creator's act
+  (`docs/plans/piece-creator-owns-update-added-fields.md`, "What this plan does
+  not change"). Closed for a reclassification by the creator pin (decision 5): a
+  member's `setsrc`, or a raw write of the pattern pointer, leaves the piece
+  unmatched, and it releases nothing until its creator acts. The new pattern's
+  update-added owner fields still bind the creator.
 - **A document created before the dial keeps its existence A's.** SC-4 freezes a
   path's existence (shape) entry at creation. A value first written with the
   dial off, or before its piece recorded a creator, keeps `User(A)` on that
@@ -293,19 +320,25 @@ leave room:
   module the pattern imports is not the module `patternIdentity` names, so its
   declaration is ignored and a diagnostic says so. That fails closed. Admitting
   it needs the module set of the piece's program to be readable at commit.
-- **A writer can rewire what the creator's pattern reads.** Pinning the code the
-  creator installed does not pin its inputs. A member of B with WRITE can change
-  the piece's argument to link other data of A's, and the unchanged lift reads
-  it, a serving runtime reading as A, and releases it to `P`. A handler's event
-  payload naming a document does the same. The inputs of a reclassified
-  derivation need to be fixed by the creator, or carry integrity from the
-  creator's act, before the dial is on.
+- **A writer can rewire what the creator's pattern reads.** The creator pin
+  covers the argument: its link, and the value of every document of the piece's
+  space the argument reaches through links, so repointing an argument from five
+  minutes of history to all of it releases nothing. A document in another space
+  is pinned only by the link to it, so a release's inputs must be links into the
+  creator's own spaces, or constants. Two ways remain open. A member can
+  raw-write an internal document of B that the release reads, such as an
+  intermediate node's output or the clock a window is measured from, since
+  pattern code on a member's runtime writes those documents in an ordinary run
+  and the store cannot tell the two apart. And a handler's event payload naming
+  a document makes the handler read it. Closing these needs a reclassified
+  derivation that reads only its pinned argument, transitively, or store-held
+  evidence that an internal document's last write was the serving runtime's.
 - **Authority names a module, not a piece.** The writer check admits any writer
   whose module is the piece's pattern, and the piece is found from the written
   document's `result` link. A piece of the same pattern created by someone else,
-  writing a document that links to A's piece, would be counted as A's. Whether
-  pattern code can set that link is unverified; the check should name the piece
-  itself.
+  writing a document that links to A's piece, would be counted as A's. Closed by
+  the creator pin: the written document must be A's piece's result or one A's
+  pinned manifest names.
 - **One writer's schema can be attributed to another in one transaction.**
   Authoring identities are recorded per path from the first schema input, so in
   a transaction with two writers a schemaless write beneath a declaration takes
