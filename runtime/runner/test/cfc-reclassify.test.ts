@@ -20,6 +20,7 @@ import {
 
 import type { JSONSchema } from "../src/builder/types.ts";
 import type { Cell } from "../src/cell.ts";
+import { currentCreatorPin } from "../src/cfc/creator-pin.ts";
 import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
 import {
   buildCfcPolicyArtifactManifest,
@@ -32,9 +33,12 @@ import {
   membershipSpacesInConfidentiality,
 } from "../src/cfc/mod.ts";
 import { createRuntimeCfcModulePolicySource } from "../src/cfc/policy-resolver.ts";
+import { runtimeWritePolicyAuthorization } from "../src/cfc/types.ts";
 import { ExecutorHost } from "../src/executor/host.ts";
+import { parseLink } from "../src/link-utils.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
+import { normalizeCellScope } from "../src/scope.ts";
 import { setCfcImplementationIdentity } from "../src/storage/extended-storage-transaction.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import {
@@ -291,6 +295,38 @@ describe("cfc-reclassify", () => {
     (piece.getMetaRaw("patternIdentity") as { identity: string }).identity;
 
   /**
+   * Names `derived` in the internal manifest of `piece` and pins the piece
+   * as it then is, in `tx`, as the setup of a piece whose pattern computes
+   * `derived` does when its creator acts in it (`creator-pin.ts`).
+   */
+  const nameInPinnedManifest = (
+    runtime: Runtime,
+    tx: IExtendedStorageTransaction,
+    piece: Cell<unknown>,
+    derived: Cell<unknown>,
+  ): void => {
+    const link = piece.getAsNormalizedFullLink();
+    const result = runtime.getCellFromLink(link, undefined, tx);
+    const manifest = result.getMetaRaw("internal");
+    result.setMetaRaw(
+      "internal",
+      [...(Array.isArray(manifest) ? manifest : []), {
+        partialCause: `derived-${names++}`,
+        link: derived.getAsLink(),
+      }],
+      rawMetaWriteAuthorization,
+    );
+    const address = {
+      space: link.space,
+      id: link.id,
+      scope: normalizeCellScope(link.scope),
+    };
+    const pin = currentCreatorPin(tx, address);
+    result.setMetaRaw("creatorPin", pin, rawMetaWriteAuthorization);
+    tx.markCfcPieceCreatorPin(runtimeWritePolicyAuthorization, address, pin);
+  };
+
+  /**
    * Derives a value from the secret `source` into a computed cell, as a
    * lift's output is, written through `schema` by `identity` and belonging to
    * `piece` when given, and returns the derived cell once the write has
@@ -307,6 +343,7 @@ describe("cfc-reclassify", () => {
       schema?: JSONSchema;
       into?: Cell<unknown>;
       value?: unknown;
+      pin?: boolean;
     } = {},
   ): Promise<{ derived: Cell<unknown>; error?: unknown }> => {
     const tx = runtime.edit();
@@ -334,6 +371,9 @@ describe("cfc-reclassify", () => {
         options.piece.getAsLink(),
         rawMetaWriteAuthorization,
       );
+      if (options.pin !== false) {
+        nameInPinnedManifest(runtime, tx, options.piece, derived);
+      }
     }
     const { error } = await tx.commit().settled;
     return { derived, ...(error !== undefined ? { error } : {}) };
@@ -605,6 +645,130 @@ describe("cfc-reclassify", () => {
     });
   });
 
+  describe("a piece's creator pin", () => {
+    it("records a pin on a reclassifying piece its creator sets up", async () => {
+      const client = connect(alice);
+      const source = await storeSecret(client, secretSchema(alice), "fix");
+
+      const { piece } = await sharePiece(client, source);
+
+      const pin = piece.getMetaRaw("creatorPin") as Record<string, unknown>;
+      expect(pin.patternIdentity).toEqual(piece.getMetaRaw("patternIdentity"));
+      expect(pin.argument).toEqual(piece.getMetaRaw("argument"));
+      expect(pin.internal).toEqual(piece.getMetaRaw("internal"));
+    });
+
+    it("records no pin on a piece whose pattern reclassifies nothing", async () => {
+      const client = connect(alice);
+
+      const piece = await createPiece(client);
+
+      expect(piece.getMetaRaw("creatorPin")).toBeUndefined();
+    });
+
+    it("releases nothing once another writer rewires the piece's argument", async () => {
+      const client = connect(alice);
+      const first = await storeSecret(client, secretSchema(alice), "near");
+      const all = await storeSecret(client, secretSchema(alice), "all");
+      const { piece, shared } = await sharePiece(client, first);
+      expect(
+        storedConfidentiality(client, shared).some((clause) =>
+          releasesTo(clause, alice, space)
+        ),
+      ).toBe(true);
+
+      // Bob, who can write the piece's space, points its argument at other
+      // data of Alice's, which Alice's runtime then derives from.
+      const member = connect(bob);
+      const argument = member.getCellFromLink(
+        parseLink(piece.getMetaRaw("argument"), piece)!,
+      );
+      await argument.sync();
+      await member.getCell(space, all).sync();
+      const rewire = member.edit();
+      argument.withTx(rewire).set({
+        secret: member.getCell(space, all, undefined, rewire),
+      });
+      expect((await rewire.commit().settled).error).toBeUndefined();
+      await member.idle();
+      await client.idle();
+      await shared.pull();
+      await client.idle();
+
+      // The value entry keeps Alice's clause. The existence entry keeps the
+      // label it was created with (SC-4), and a read joins both, so Alice's
+      // clause alone still holds the value from the space's readers.
+      expect(shared.get()).toBe("all!");
+      expect(storedConfidentiality(client, shared))
+        .toContainEqual(cfcAtom.user(alice.did()));
+    });
+
+    it("releases nothing for a document whose `result` link names the piece and its pinned manifest does not", async () => {
+      const client = connect(alice);
+      const piece = await createPiece(client);
+      const identity = writer(patternModule(piece));
+      const source = await storeSecret(client, secretSchema(alice), "fix");
+      const named = await deriveFrom(client, source, { piece, identity });
+      expect(storedConfidentiality(client, named.derived))
+        .toContainEqual(released(alice));
+
+      const { derived } = await deriveFrom(client, source, {
+        piece,
+        identity,
+        pin: false,
+      });
+
+      const stored = storedConfidentiality(client, derived);
+      expect(stored).toContainEqual(cfcAtom.user(alice.did()));
+      expect(stored).not.toContainEqual(released(alice));
+    });
+
+    it("refuses a pin the runtime did not mark", async () => {
+      const client = connect(alice);
+      const piece = await createPiece(client);
+
+      const tx = client.edit();
+      piece.withTx(tx).setMetaRaw(
+        "creatorPin",
+        { patternIdentity: piece.getMetaRaw("patternIdentity") },
+        rawMetaWriteAuthorization,
+      );
+
+      expect((await tx.commit().settled).error?.message).toContain(
+        "the runtime pinned no such value",
+      );
+    });
+
+    it("refuses another principal's session pinning the creator's piece", async () => {
+      const client = connect(alice);
+      const piece = await createPiece(client);
+      const member = connect(bob);
+      const theirs = member.getCellFromLink(piece.getAsNormalizedFullLink());
+      await theirs.sync();
+      const link = theirs.getAsNormalizedFullLink();
+      const address = {
+        space: link.space,
+        id: link.id,
+        scope: normalizeCellScope(link.scope),
+      };
+
+      // Bob's own runtime marks the pin, as a modified one would; the store
+      // judges the session.
+      const tx = member.edit();
+      const pin = currentCreatorPin(tx, address);
+      theirs.withTx(tx).setMetaRaw(
+        "creatorPin",
+        pin,
+        rawMetaWriteAuthorization,
+      );
+      tx.markCfcPieceCreatorPin(runtimeWritePolicyAuthorization, address, pin);
+
+      expect((await tx.commit().settled).error?.message).toContain(
+        "creator pins what it releases",
+      );
+    });
+  });
+
   describe("a write through a reclassifying schema", () => {
     it("stores the clause or the policy for a writer of the piece's pattern", async () => {
       const client = connect(alice);
@@ -650,6 +814,7 @@ describe("cfc-reclassify", () => {
         piece.getAsLink(),
         rawMetaWriteAuthorization,
       );
+      nameInPinnedManifest(client, tx, piece, derived);
       expect((await tx.commit().settled).error).toBeUndefined();
 
       const stored = storedConfidentiality(client, derived);
@@ -930,9 +1095,12 @@ describe("cfc-reclassify", () => {
       expect(piece.getMetaRaw("creator")).toBe(bob.did());
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
+      // Alice's session cannot pin Bob's piece, and the creator is decided
+      // before the pin.
       const { derived } = await deriveFrom(client, source, {
         piece,
         identity: writer(patternModule(piece)),
+        pin: false,
       });
 
       const stored = storedConfidentiality(client, derived);

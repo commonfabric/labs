@@ -3085,6 +3085,18 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
   ): void;
 
   /**
+   * Records that the runtime pins `pin` on the piece whose result document
+   * is `piece` (`CfcTxState.pieceCreatorPins`), so that preparation admits
+   * the transaction's write of the `creatorPin` meta field there. The mark
+   * takes the runtime's authorization, and a call without it does nothing.
+   */
+  markCfcPieceCreatorPin(
+    authorization: RuntimeWritePolicyAuthorization,
+    piece: CfcDocumentAddress,
+    pin: FabricValue,
+  ): void;
+
+  /**
    * Records a write-policy input that will participate in the CFC
    * commit-boundary digest. See ownership note above; the argument is
    * `deepFreeze()`d on entry, both to honor the ownership-transfer

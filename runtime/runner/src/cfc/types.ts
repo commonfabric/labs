@@ -545,6 +545,15 @@ export type CfcPieceCreatorRecord = Immutable<{
   creator: string;
 }>;
 
+/**
+ * A pin the runtime writes on a piece's result document: what the piece's
+ * reclassification releases from, as its creator's setup left it.
+ */
+export type CfcPieceCreatorPinRecord = Immutable<{
+  piece: CfcDocumentAddress;
+  pin: FabricValue;
+}>;
+
 /** The key under which two addresses of one document compare equal. */
 export const cfcDocumentKey = (address: CfcDocumentAddress): string =>
   `${address.space}\0${address.id}\0${normalizeCellScope(address.scope)}`;
@@ -1318,7 +1327,14 @@ export type CfcTxState = {
   // record here names the document and the same principal. Set only through
   // `markCfcPieceCreator` (runtime authorization).
   pieceCreators: readonly CfcPieceCreatorRecord[];
-  // The documents whose `creator` meta field this transaction writes, recorded
+  // The pins this transaction writes, by the result document each names:
+  // the runtime pins a reclassifying piece at a setup its creator acts in,
+  // and preparation admits a write to the `creatorPin` meta field only where
+  // a record here names the document and the same value. Set only through
+  // `markCfcPieceCreatorPin` (runtime authorization).
+  pieceCreatorPins: readonly CfcPieceCreatorPinRecord[];
+  // The documents whose `creator` or `creatorPin` meta field this
+  // transaction writes, recorded
   // at the write chokepoint whatever authorization the write carries, so that
   // preparation judges those writes (`pieceCreatorRecordReasons`) without
   // scanning the write log of a transaction that makes none.

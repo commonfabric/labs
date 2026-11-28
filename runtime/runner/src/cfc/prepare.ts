@@ -103,6 +103,7 @@ import {
 } from "./current-principal-confidentiality.ts";
 import { MAX_PATH_RESOLUTION_LENGTH } from "../link-resolution.ts";
 import { asPatternIdentityRef, metaFieldsWritten } from "../meta-seam.ts";
+import { creatorPinMismatch } from "./creator-pin.ts";
 import {
   isPrimitiveCellLink,
   isWriteRedirectLink,
@@ -2567,8 +2568,11 @@ type ReclassificationContext = {
  * writer at those paths (`identitiesForClaimPath`) is a module of the piece's
  * own pattern, the module its `patternIdentity` names, so a declaration that
  * any other writer brings, or one the document stores for a writer that
- * brought none, releases nothing; the piece records a creator; and the join
- * holds a clause that is theirs to release.
+ * brought none, releases nothing; the piece records a creator; the piece
+ * still matches the pin a setup its creator acted in recorded, and the
+ * document is the piece's result document or one its pinned manifest names
+ * (`creator-pin.ts`), so that no one else chooses what the piece releases in
+ * the creator's name; and the join holds a clause that is theirs to release.
  *
  * The creator is the authority because a computation has no acting user:
  * the creator installed the pattern that computes the value, and releasing a
@@ -2698,6 +2702,8 @@ const reclassifiedFlowConfidentiality = (
   if (!join.some((clause) => isCreatorUserClause(clause, creator))) {
     return unchanged(`no clause is ${creator}'s alone to release`);
   }
+  const unpinned = creatorPinMismatch(tx, result!, target);
+  if (unpinned !== undefined) return unchanged(unpinned);
   const policy = resolvePolicyOfValue(
     tx,
     declaration.marker,
@@ -7527,6 +7533,68 @@ const pieceCreatorRecordReasons = (
   }
   return reasons;
 };
+
+/**
+ * Why each write of the `creatorPin` meta field this transaction makes is
+ * refused: nothing for a write that leaves the field as it was or lands a pin
+ * the runtime marked for the document (`CfcTxState.pieceCreatorPins`), and
+ * one reason per write refused. The runtime marks a pin only at a setup its
+ * piece's creator acts in, and a reclassification is honored only while the
+ * piece matches its pin (`reclassifiedFlowConfidentiality`), so a pin no
+ * setup made would choose what another principal's piece releases.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/111 The pin is a
+// condition of the reclassification it binds; it refuses more than #111.
+const pieceCreatorPinReasons = (
+  tx: IExtendedStorageTransaction,
+): string[] => {
+  const state = tx.getCfcState();
+  const reasons: string[] = [];
+  const spaces = new Set(state.creatorRecordWrites.map(({ space }) => space));
+  for (const space of spaces) {
+    for (const detail of tx.getWriteDetails?.(space) ?? []) {
+      const { path, id, scope } = detail.address;
+      if (!metaFieldsWritten(path, detail.value).includes("creatorPin")) {
+        continue;
+      }
+      const refuse = (why: string) =>
+        reasons.push(`creator pin for ${id}: ${why}`);
+      if (path.length > 1) {
+        refuse("the field is written whole or not at all");
+        continue;
+      }
+      const fieldOf = (value: unknown): unknown =>
+        path.length === 0
+          ? (value as { creatorPin?: unknown } | undefined)?.creatorPin
+          : value;
+      const pin = fieldOf(detail.value);
+      const previous = detail.previousPresent === false
+        ? undefined
+        : fieldOf(detail.previousValue);
+      if (sameMetaValue(pin, previous)) continue;
+      const key = cfcDocumentKey({
+        space,
+        id,
+        scope: normalizeCellScope(scope),
+      });
+      if (
+        !state.pieceCreatorPins.some((record) =>
+          cfcDocumentKey(record.piece) === key &&
+          sameMetaValue(record.pin, pin)
+        )
+      ) {
+        refuse("the runtime pinned no such value");
+      }
+    }
+  }
+  return reasons;
+};
+
+/** Whether two meta field values are the same value, or both absent. */
+const sameMetaValue = (left: unknown, right: unknown): boolean =>
+  left === undefined || right === undefined
+    ? left === right
+    : valueEqual(left as FabricValue, right as FabricValue);
 
 // Exported for unit testing of write-detail reconstruction (the granularity
 // composition below). Not part of the public CFC surface.
@@ -13596,6 +13664,9 @@ export function* prepareBoundaryCommitSteps(
     );
   }
   for (const reason of pieceCreatorRecordReasons(tx)) {
+    reasons.push(verdictReason(reason));
+  }
+  for (const reason of pieceCreatorPinReasons(tx)) {
     reasons.push(verdictReason(reason));
   }
   const identityForInput = (

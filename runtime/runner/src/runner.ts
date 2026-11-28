@@ -11,6 +11,7 @@ import {
   isKeyableObjectOrArray,
   isWalkableObjectOrArray,
   refuseFabricInstance,
+  valueEqual,
   valueEqualByWalk,
 } from "@commonfabric/data-model";
 import { type ACL, aclDocId, aclOwner, isACL } from "@commonfabric/memory/acl";
@@ -125,6 +126,7 @@ import {
   recordReplayedArgumentSlots,
 } from "./cfc/reference-initialization.ts";
 import { legacyPieceCreatorEvidence } from "./cfc/piece-creator-evidence.ts";
+import { currentCreatorPin, storedCreatorPin } from "./cfc/creator-pin.ts";
 import { STATIC_READ_TARGET_READ } from "./cfc/static-read-target-read.ts";
 import {
   flowJoinObservationsOf,
@@ -1489,6 +1491,26 @@ function declaresReclassification(schema: JSONSchema | undefined): boolean {
     cfcSchemaEntries(schema).some((entry) =>
       (entry.schema.ifc as Record<string, unknown>).reclassify !== undefined
     );
+}
+
+/**
+ * Whether a module of `pattern`, or of a sub-pattern it runs, declares a
+ * reclassification of what it writes.
+ */
+function patternDeclaresReclassification(
+  pattern: Pattern,
+  seen: Set<Pattern> = new Set(),
+): boolean {
+  if (seen.has(pattern)) return false;
+  seen.add(pattern);
+  if (declaresReclassification(pattern.resultSchema)) return true;
+  return pattern.nodes.some((node) => {
+    const module = node.module;
+    if (!isModule(module)) return false;
+    if (declaresReclassification(module.resultSchema)) return true;
+    return module.type === "pattern" && isPattern(module.implementation) &&
+      patternDeclaresReclassification(module.implementation, seen);
+  });
 }
 
 /**
@@ -5412,6 +5434,7 @@ export class Runner {
         ),
         rawMetaWriteAuthorization,
       );
+      this.#pinCreatorSetup(tx, pattern, resultCell);
       // The durable stamps staged above supersede a keyless session pointer
       // — WHEN they commit. They are transaction state, so the pointer
       // removal rides the same commit: dropping it at staging would leave a
@@ -5509,6 +5532,58 @@ export class Runner {
         }
       });
     }
+  }
+
+  /**
+   * Pins what a reclassifying piece releases from (`cfc/creator-pin.ts`) at
+   * the end of a setup its creator acts in, so a reclassification is honored
+   * only while the piece matches what that setup left. A setup anyone else
+   * acts in leaves the stored pin as it is, and the piece then releases
+   * nothing until its creator sets it up again. A child is never pinned: the
+   * pattern it runs can come from data another writer chose, and its creator
+   * is its parent's, not the principal whose setup this is.
+   */
+  #pinCreatorSetup(
+    tx: IExtendedStorageTransaction,
+    pattern: Pattern,
+    resultCell: Cell<unknown>,
+  ): void {
+    if (
+      this.#runtime.experimental.pieceCreatorRecord !== true ||
+      !patternDeclaresReclassification(pattern)
+    ) {
+      return;
+    }
+    const result = resultCell.withTx(tx);
+    const meta = { meta: ignoreReadForScheduling };
+    if (result.getMetaRaw("result", meta) !== undefined) return;
+    const creator = result.getMetaRaw("creator", meta);
+    const snapshot = tx.getCfcState().trustSnapshot;
+    const acting = snapshot === undefined || servedRunActsForNoOne(tx, snapshot)
+      ? undefined
+      : snapshot.actingPrincipal;
+    const clientIdentity = tx.getCfcState().clientIdentity;
+    if (
+      typeof creator !== "string" || acting !== creator ||
+      (clientIdentity !== undefined && clientIdentity !== creator)
+    ) {
+      return;
+    }
+    const link = result.getAsNormalizedFullLink();
+    const piece = {
+      space: link.space,
+      id: link.id,
+      scope: normalizeCellScope(link.scope),
+    };
+    const pin = currentCreatorPin(tx, piece);
+    const stored = storedCreatorPin(tx, piece);
+    if (stored !== undefined && valueEqual(stored as FabricValue, pin)) return;
+    result.setMetaRaw("creatorPin", pin, rawMetaWriteAuthorization);
+    tx.markCfcPieceCreatorPin(
+      runtimeWritePolicyAuthorization,
+      pieceAttributionScope(resultCell),
+      pin,
+    );
   }
 
   /**

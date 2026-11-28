@@ -788,6 +788,7 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     attributedInitialization: false,
     attributedPieces: [],
     pieceCreators: [],
+    pieceCreatorPins: [],
     creatorRecordWrites: [],
     moduleDelegations: new Map(),
     outbox: [],
@@ -1734,12 +1735,16 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     // and returned ahead of this would leave the seam open on the documents
     // its prefix names.
     //
-    // A write reaching the `creator` field is judged at commit preparation
-    // whatever authorization it carries (`pieceCreatorRecordReasons` in
-    // cfc/prepare.ts), which reads the documents recorded here rather than
+    // A write reaching the `creator` or `creatorPin` field is judged at
+    // commit preparation whatever authorization it carries
+    // (`pieceCreatorRecordReasons` and `pieceCreatorPinReasons` in
+    // cfc/prepare.ts), which read the documents recorded here rather than
     // the write log, so it makes the transaction CFC-relevant on its own: a
     // transaction writing nothing else would otherwise never be prepared.
-    if (metaFieldsWritten(address.path, value).includes("creator")) {
+    const fieldsWritten = metaFieldsWritten(address.path, value);
+    if (
+      fieldsWritten.includes("creator") || fieldsWritten.includes("creatorPin")
+    ) {
       this.markCfcRelevant("creator-record-write");
       this.#cfcState.creatorRecordWrites = [
         ...this.#cfcState.creatorRecordWrites,
@@ -2621,6 +2626,24 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     this.#noteCfcActivity();
     if (this.#cfcState.prepare.status === "prepared") {
       this.invalidateCfc("attributed-initialization-marked");
+    }
+  }
+
+  markCfcPieceCreatorPin(
+    authorization: RuntimeWritePolicyAuthorization,
+    piece: CfcDocumentAddress,
+    pin: FabricValue,
+  ): void {
+    // The mark is what admits the pin's write, so a call without the
+    // runtime's authorization changes nothing.
+    if (!runtimeWritePolicyAuthorized(authorization)) return;
+    this.#cfcState.pieceCreatorPins = [
+      ...this.#cfcState.pieceCreatorPins,
+      { piece, pin: deepFreeze(pin) },
+    ];
+    this.#noteCfcActivity();
+    if (this.#cfcState.prepare.status === "prepared") {
+      this.invalidateCfc("piece-creator-pin-marked");
     }
   }
 
@@ -5507,6 +5530,14 @@ export class TransactionWrapper implements IExtendedStorageTransaction {
     creator: string,
   ): void {
     this.#wrapped.markCfcPieceCreator(authorization, piece, creator);
+  }
+
+  markCfcPieceCreatorPin(
+    authorization: RuntimeWritePolicyAuthorization,
+    piece: CfcDocumentAddress,
+    pin: FabricValue,
+  ): void {
+    this.#wrapped.markCfcPieceCreatorPin(authorization, piece, pin);
   }
 
   recordCfcWritePolicyInput(

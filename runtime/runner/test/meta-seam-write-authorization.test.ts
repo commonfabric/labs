@@ -419,8 +419,14 @@ describe("meta-seam-write-authorization", () => {
     // address naming it, a root write carrying another value, a root write
     // leaving it out, and a root delete.
 
+    // The store admits a creator record only naming the session's own
+    // principal, and a pin only beside its creator's record.
     const storedValueOf = (field: MetaField): FabricValue =>
-      field === "schema" ? { type: "object" } : { seeded: field };
+      field === "schema"
+        ? { type: "object" }
+        : field === "creator"
+        ? signer.did()
+        : { seeded: field };
 
     const withStoredField = async (
       field: MetaField,
@@ -449,6 +455,7 @@ describe("meta-seam-write-authorization", () => {
         );
         const stored = {
           value: { note: "one" },
+          ...(field === "creatorPin" ? { creator: signer.did() } : {}),
           [field]: storedValueOf(field),
         };
         seedStoredEnvelope(seed, address, stored);
