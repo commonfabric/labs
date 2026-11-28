@@ -28,6 +28,7 @@ import { parseLink } from "../link-utils.ts";
 import { normalizeCellScope } from "../scope.ts";
 import { stableInternalVerifierRead } from "../storage/reactivity-log.ts";
 import type { IExtendedStorageTransaction } from "../storage/interface.ts";
+import { cfcDocumentKey } from "./types.ts";
 
 /** A document a pin names, as commit preparation addresses one. */
 type PinDocument = {
@@ -119,7 +120,7 @@ const argumentValues = (
   const pending: PinDocument[] = [argument];
   while (pending.length > 0) {
     const document = pending.shift()!;
-    const key = `${document.space}/${document.id}/${document.scope}`;
+    const key = cfcDocumentKey(document);
     if (seen.has(key)) continue;
     seen.add(key);
     if (seen.size > MAX_PINNED_ARGUMENT_DOCUMENTS) return UNPINNABLE;
@@ -182,21 +183,17 @@ export const creatorPinMismatch = (
   if (!valueEqual(pin as FabricValue, currentCreatorPin(tx, result))) {
     return "its piece no longer matches the pin its creator's setup recorded";
   }
-  if (sameDocument(target, result)) return undefined;
+  if (cfcDocumentKey(target) === cfcDocumentKey(result)) return undefined;
   const manifest = (pin as { internal?: unknown }).internal;
   const named = Array.isArray(manifest) &&
     manifest.some((entry) => {
       const document = isObjectOrArray(entry)
         ? linkedDocument(result, (entry as { link?: unknown }).link)
         : undefined;
-      return document !== undefined && sameDocument(document, target);
+      return document !== undefined &&
+        cfcDocumentKey(document) === cfcDocumentKey(target);
     });
   return named
     ? undefined
     : "it is not a document its piece's pinned manifest names";
 };
-
-/** Whether two addresses name one document. */
-const sameDocument = (left: PinDocument, right: PinDocument): boolean =>
-  left.space === right.space && left.id === right.id &&
-  left.scope === right.scope;

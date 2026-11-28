@@ -8786,7 +8786,7 @@ const applyCommitTransaction = (
       }
       // A patch that touches neither member leaves the pin as stored, and
       // stages no document to judge.
-      if (write.document === undefined && !write.deleted) continue;
+      if (write.document === undefined) continue;
       const pin = creatorPinRefusal(storedDocument, write.document, recorders);
       if (pin !== undefined) {
         throw new ProtocolError(

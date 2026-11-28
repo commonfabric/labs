@@ -1334,10 +1334,10 @@ export type CfcTxState = {
   // `markCfcPieceCreatorPin` (runtime authorization).
   pieceCreatorPins: readonly CfcPieceCreatorPinRecord[];
   // The documents whose `creator` or `creatorPin` meta field this
-  // transaction writes, recorded
-  // at the write chokepoint whatever authorization the write carries, so that
-  // preparation judges those writes (`pieceCreatorRecordReasons`) without
-  // scanning the write log of a transaction that makes none.
+  // transaction writes, recorded at the write chokepoint whatever
+  // authorization the write carries, so that preparation judges those writes
+  // (`pieceCreatorRecordReasons`, `pieceCreatorPinReasons`) without scanning
+  // the write log of a transaction that makes none.
   creatorRecordWrites: readonly CfcDocumentAddress[];
   // Attesting space -> transitive successor -> predecessor writer-authority
   // aliases, snapshotted from the Runtime when the transaction is created and
