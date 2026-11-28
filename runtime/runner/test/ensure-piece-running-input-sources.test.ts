@@ -898,6 +898,30 @@ describe("ensure-piece-running", () => {
       }
     });
 
+    it("loads the piece a linked document's `result` backlink names as that document alone, through no schema", async () => {
+      // A backlink can carry the schema of the piece's result, and a load
+      // through it reads everything the result links to.
+
+      const { stream, enclosing } = await stopAfterInputChanges(PROGRAM);
+      const opener = newRuntime();
+      const owner = await nestedOwner(opener, stream);
+      const rootLoads: unknown[] = [];
+      const sync = storageManager.syncCell.bind(storageManager);
+      storageManager.syncCell = ((cell, options) => {
+        const link = cell.getAsNormalizedFullLink();
+        if (link.id === enclosing.id && link.path.length === 0) {
+          rootLoads.push(link.schema);
+        }
+        return sync(cell, options);
+      }) as typeof storageManager.syncCell;
+      opener.start = () => Promise.resolve(true);
+
+      await startWithInputSources(opener, owner);
+
+      expect(rootLoads.length).toBeGreaterThan(0);
+      expect(rootLoads.filter((schema) => schema !== undefined)).toEqual([]);
+    });
+
     it("loads every internal document of a piece the opened piece's inputs come from at once, finding it encloses nothing", async () => {
       // A piece's internal documents hold whatever its graph derives, so a
       // walk that loaded them one after another would wait for each in turn

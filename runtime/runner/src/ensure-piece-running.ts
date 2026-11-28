@@ -60,8 +60,9 @@ async function eachAtOnce<T, R>(
  * owns the chain, naming each document before its metadata is read: the
  * store delivers a backlink as data on the document that carries it, never
  * its target, so a replica reaches the next hop — and the pattern pointer
- * at the end — only by syncing it. Returns `undefined` on a cycle or past
- * `MAX_RESULT_LINK_DEPTH`.
+ * at the end — only by syncing it. Each hop past `rootCell` is loaded as its
+ * document alone, whatever schema the backlink naming it carries. Returns
+ * `undefined` on a cycle or past `MAX_RESULT_LINK_DEPTH`.
  */
 async function followResultCellChain(
   runtime: Runtime,
@@ -100,7 +101,16 @@ async function followResultCellChain(
       return undefined;
     }
 
-    currentCell = runtime.getCellFromLink(resultLink, undefined, tx);
+    // A backlink can carry the schema of the result it names, and a cell
+    // loads through its schema, which would read everything that result
+    // links to. The walk reads a document's metadata only, so the next hop
+    // is addressed without one and loads as that document alone.
+    const { space, id, scope, path } = resultLink;
+    currentCell = runtime.getCellFromLink(
+      { space, id, scope, path },
+      undefined,
+      tx,
+    );
     depth++;
   }
 }
