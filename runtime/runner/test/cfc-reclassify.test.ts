@@ -703,6 +703,45 @@ describe("cfc-reclassify", () => {
         .toContainEqual(cfcAtom.user(alice.did()));
     });
 
+    it("releases nothing once another writer points the piece at another pattern", async () => {
+      const client = connect(alice);
+      const piece = await createPiece(client);
+      const source = await storeSecret(client, secretSchema(alice), "fix");
+      const named = await deriveFrom(client, source, {
+        piece,
+        identity: writer(patternModule(piece)),
+      });
+      expect(storedConfidentiality(client, named.derived))
+        .toContainEqual(released(alice));
+
+      // Bob, who can write the piece's space, moves its pattern pointer, as a
+      // client that skips its runtime's setup can.
+      const other = { identity: "sha256:another-pattern", symbol: "default" };
+      const member = connect(bob);
+      const theirs = member.getCellFromLink(piece.getAsNormalizedFullLink());
+      await theirs.sync();
+      const move = member.edit();
+      theirs.withTx(move).setMetaRaw(
+        "patternIdentity",
+        other,
+        rawMetaWriteAuthorization,
+      );
+      expect((await move.commit().settled).error).toBeUndefined();
+      await piece.sync();
+
+      const { derived } = await deriveFrom(client, source, {
+        piece,
+        identity: writer(other.identity),
+        into: named.derived,
+        value: "more",
+      });
+
+      expect(derived.get()).toBe("more");
+      expect(piece.getMetaRaw("creator")).toBe(alice.did());
+      const stored = storedConfidentiality(client, derived);
+      expect(stored).toContainEqual(cfcAtom.user(alice.did()));
+    });
+
     it("releases nothing for a document whose `result` link names the piece and its pinned manifest does not", async () => {
       const client = connect(alice);
       const piece = await createPiece(client);
