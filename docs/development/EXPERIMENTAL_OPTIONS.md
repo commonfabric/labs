@@ -1190,12 +1190,14 @@ holds the measurements and the conditions for revisiting.
   the document and every writer there is the module the piece's
   `patternIdentity` names. It is honored only while the piece matches its
   creator pin (`runtime/runner/src/cfc/creator-pin.ts`): the pattern pointer,
-  argument link, hashes of the documents of the piece's space its argument reaches (none past 64, which leaves no pin), sub-pattern instances and internal manifest, as recorded by the setup that created the piece or a source transition its creator asked for (never by a start, repair, swap or origin update, and by a transition only while the argument matches the stored pin), and only for the piece's result
-  document or a document its pinned manifest names. A child is never pinned.
+  argument link and hashes of the documents of the piece's space its argument reaches (none past 64, which leaves no pin), as recorded by the setup that created the piece or a source transition its creator asked for (never by a start, repair, swap or origin update, and by a transition only while the argument matches the stored pin), and only for the piece's result document or a document its manifest names.
+  A child is never pinned. It is honored only in a run that acts for no one
+  or for the creator, and only where every document the transaction read is
+  in the creator's own space with no other writer on its access list, is one
+  the pin names, or is the written document itself.
   The store admits a pin only from a session of the piece's creator, and
   commit preparation only where the runtime marked it. Otherwise, with the
-  flag off, with no recorded creator, with no such clause, or with a pin the
-  piece no longer matches, the join is stored as derived, and a diagnostic
+  flag off, with no recorded creator, with no such clause, with a pin the piece no longer matches, in another principal's run, or after a read of any other document, the join is stored as derived, and a diagnostic
   says why. Whatever the flag, a malformed declaration refuses
   the write, and so does one that covers a value written on a document the
   transaction did not create, unless that document stored the same
@@ -1210,14 +1212,10 @@ holds the measurements and the conditions for revisiting.
   the principal the session authenticated (`pieceCreatorRecord` above), so a
   modified client can no longer write a piece naming another principal as its
   creator. A member with WRITE who repoints a piece's pattern, rewires its
-  argument, points another document's `result` link at it, or has a served
-  run place a child under it releases nothing, since the piece then no longer
-  matches its creator pin or the written document is not one its pin names.
+  argument, points another document's `result` link at it, or has a served run place a child under it releases nothing, since the piece then no longer matches its creator pin or the written document is not one it names. Nor does a member's raw write of a document of the piece's space a release would read, or a handler a member fires, since a release reads only what its creator fixed, in a run of its creator's or of no one's.
   The flag must still stay off in every deployment until a legacy piece's
   record needs an act of the principal it names rather than following from
-  evidence a member can arrange, internal documents of the piece's space that
-  a release reads can no longer be raw-written by a member to widen it, the
-  creator-record and pin rulings
+  evidence a member can arrange, space access lists are enforced (a release trusts that only its creator writes the creator's own space), the creator-record and pin rulings
   ([specs pull requests 87](https://github.com/commonfabric/specs/pull/87)
   and [112](https://github.com/commonfabric/specs/pull/112)) land, and
   documents created before the flag can be rebuilt, since their stored shape

@@ -376,9 +376,7 @@ the document and every writer there is the module the piece's
 with `pieceCreatorRecord`, so the strict default is unchanged. Its deciding
 site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
 naming #111. A reclassification is also honored only while its piece matches
-the creator pin its creator's setup recorded, and only for a document the pin
-names (`runtime/runner/src/cfc/creator-pin.ts`), a condition #111 does not
-state. It refuses more than #111, and the pin is stored only behind
+the creator pin its creator's setup recorded, only for a document of the piece, only in a run acting for no one or for the creator, and only from reads of documents the creator alone writes or the pin names (`runtime/runner/src/cfc/creator-pin.ts`), conditions #111 does not state. It refuses more than #111, and the pin is stored only behind
 `pieceCreatorRecord`; its sites in `creator-pin.ts` and `prepare.ts` carry
 `SPEC-PENDING` markers naming #111, and the store's admission of the pin in
 `runtime/memory/v2/cfc-creator-record.ts` one naming #112.

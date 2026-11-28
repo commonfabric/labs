@@ -1,20 +1,27 @@
 /**
- * A reclassifying piece's creator pin: what its reclassification releases
- * from, as a setup its creator acted in left it.
+ * A reclassifying piece's creator pin, and what a release may read: the
+ * conditions under which a reclassification releases its creator's data.
  *
  * With pattern reclassification on, a piece's own pattern decides what of its
  * recorded creator's data the space's readers see. Whoever can write the
  * piece's space can change the pattern the piece runs, the argument it reads
- * and that argument's value, the instances its sub-patterns run, and the
- * manifest of its internal documents, and so choose what is released in the
- * creator's name. The pin records those as the creator's setup left them, and
- * a reclassification is honored only while the piece still matches it, and
- * only for a document the piece is: its result document, or one its pinned
- * manifest names. A change anyone else makes is admitted, and leaves the piece
- * releasing nothing until its creator acts again. Only a session of the
- * creator writes the pin at the store (`cfc-creator-record.ts` in the memory
- * package), and only a setup the creator acts in writes it at commit
- * preparation (`pieceCreatorPinReasons`).
+ * and that argument's value, and any document of the space a release reads,
+ * and can fire its handlers, and so choose what is released in the creator's
+ * name. The pin records the pattern pointer and the argument as the
+ * creator's setup left them, and a reclassification is honored only while
+ * the piece still matches it, only for a document the piece is, only in a run
+ * acting for no one or for the creator, and only from reads of documents the
+ * creator alone writes or the pin names. A change anyone else makes is
+ * admitted, and leaves the piece releasing nothing until its creator acts
+ * again. Only a session of the creator writes the pin at the store
+ * (`cfc-creator-record.ts` in the memory package), and only a setup the
+ * creator acts in writes it at commit preparation (`pieceCreatorPinReasons`).
+ *
+ * CFC debt (`share-space-declassify/PROPOSAL.md`, "CFC debt"): principled CFC
+ * would carry "the creator chose this link" as a store-checked endorsement on
+ * the link (§3.7.2's `LinkedBy`), and the creator's integrity on whatever
+ * selects a release (§3.8.4), instead of a snapshot compared here and an
+ * access list read on the creator's runtime.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/111 A condition
 // of the reclassification it binds, which refuses more than #111 states.
@@ -204,6 +211,9 @@ export type PinRead = PinDocument & { path: readonly string[] };
  * names no other principal who may write it. A space named for anyone else is
  * not, whatever its list says, since its key is not the creator's alone.
  */
+// CFC debt: trusts the access list as the creator's runtime reads it, and
+// that the store enforces it. A store-attested last writer would make this a
+// fact rather than an assumption.
 const writtenOnlyBy = (
   tx: IExtendedStorageTransaction,
   space: MemorySpace,

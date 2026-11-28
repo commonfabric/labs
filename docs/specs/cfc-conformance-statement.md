@@ -474,9 +474,15 @@ dials.
   does under #87. For reclassification it is fail-closed. Both are a semantic
   gap whose ruling is [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
 - With both dials on, a reclassification is honored only while its piece
-  matches the creator pin a setup its creator acted in recorded, and only for
-  the piece's result document or a document the pinned manifest names
-  (`creatorPinMismatch` in `runtime/runner/src/cfc/creator-pin.ts`). The store
+  matches the creator pin its creator's setup recorded, only for the piece's
+  result document or a document its manifest names (`creatorPinMismatch` in
+  `runtime/runner/src/cfc/creator-pin.ts`), only in a run acting for no one or
+  for the creator, and only where every document the transaction read is in
+  the creator's own space with no other writer on its access list, named by
+  the pin, or the written document (`creatorReleaseReadRefusal`). These
+  approximate §3.8.4's requirement that low-integrity values not choose what
+  is released, which no stored integrity can carry against a member with
+  WRITE, since the store admits integrity as a client states it. The store
   admits a session's write of the pin only from a session of the piece's
   creator (`creatorPinRefusal` in `runtime/memory/v2/cfc-creator-record.ts`),
   and commit preparation only where the runtime marked it. The pin is a
