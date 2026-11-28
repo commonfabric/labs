@@ -1514,6 +1514,21 @@ function patternDeclaresReclassification(
 }
 
 /**
+ * Whether the stored pin `stored` pins the same argument as `pin`: its link,
+ * and the documents it reaches.
+ */
+function sameArgumentPin(stored: unknown, pin: FabricValue): boolean {
+  if (!isObjectOrArray(stored) || !isObjectOrArray(pin)) return false;
+  const before = stored as Record<string, unknown>;
+  const after = pin as Record<string, unknown>;
+  return (["argument", "argumentValues"] as const).every((field) =>
+    before[field] === undefined || after[field] === undefined
+      ? before[field] === after[field]
+      : valueEqual(before[field] as FabricValue, after[field] as FabricValue)
+  );
+}
+
+/**
  * The sub-pattern nodes of `pattern`, each with its child pattern and its
  * child's partial cause.
  */
@@ -5585,8 +5600,13 @@ export class Runner {
       scope: normalizeCellScope(link.scope),
     };
     const pin = currentCreatorPin(tx, piece);
+    if (pin === undefined) return;
     const stored = storedCreatorPin(tx, piece);
     if (stored !== undefined && valueEqual(stored as FabricValue, pin)) return;
+    // A source transition re-pins the pattern it moves to, and nothing the
+    // creator did not see: its argument must be as the stored pin left it,
+    // or another writer's rewire would be pinned by the creator's upgrade.
+    if (!created && !sameArgumentPin(stored, pin)) return;
     result.setMetaRaw("creatorPin", pin, rawMetaWriteAuthorization);
     tx.markCfcPieceCreatorPin(
       runtimeWritePolicyAuthorization,

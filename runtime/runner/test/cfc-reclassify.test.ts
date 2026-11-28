@@ -37,6 +37,10 @@ import { runtimeWritePolicyAuthorization } from "../src/cfc/types.ts";
 import { ExecutorHost } from "../src/executor/host.ts";
 import { parseLink } from "../src/link-utils.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
+import {
+  getPieceSourceSnapshot,
+  preparePieceSourceTransitionBaseline,
+} from "../src/runner.ts";
 import { Runtime } from "../src/runtime.ts";
 import { normalizeCellScope } from "../src/scope.ts";
 import { setCfcImplementationIdentity } from "../src/storage/extended-storage-transaction.ts";
@@ -262,12 +266,15 @@ describe("cfc-reclassify", () => {
     secret: string,
     at: MemorySpace = space,
     source: string = SHARING_SOURCE,
+    more: (tx: IExtendedStorageTransaction) => Record<string, unknown> =
+      () => ({}),
   ): Promise<{ piece: Cell<unknown>; shared: Cell<unknown> }> => {
     const piece = await createPiece(runtime, {
       source,
       at,
       argument: (tx) => ({
         secret: runtime.getCell(space, secret, undefined, tx),
+        ...more(tx),
       }),
     });
     await runtime.idle();
@@ -702,6 +709,127 @@ describe("cfc-reclassify", () => {
       expect(storedConfidentiality(client, shared))
         .toContainEqual(cfcAtom.user(alice.did()));
     });
+
+    it("releases from an argument whose links are written out of key order", async () => {
+      const client = connect(alice);
+      const source = await storeSecret(client, secretSchema(alice), "near");
+      const pad = await storeSecret(client, {}, "pad");
+
+      // `pad` sorts before `secret`, so the argument's stored value lists its
+      // links in another order than the setup wrote them.
+      const { shared } = await sharePiece(
+        client,
+        source,
+        space,
+        SHARING_SOURCE,
+        (tx) => ({ pad: client.getCell(space, pad, undefined, tx) }),
+      );
+
+      expect(
+        storedConfidentiality(client, shared).some((clause) =>
+          releasesTo(clause, alice, space)
+        ),
+      ).toBe(true);
+    });
+
+    it("records no pin on a piece whose argument reaches more documents than a pin holds", async () => {
+      const client = connect(alice);
+      const source = await storeSecret(client, secretSchema(alice), "near");
+      const pads: string[] = [];
+      for (let each = 0; each < 70; each++) {
+        pads.push(await storeSecret(client, {}, `pad-${each}`));
+      }
+
+      const { piece, shared } = await sharePiece(
+        client,
+        source,
+        space,
+        SHARING_SOURCE,
+        (tx) => ({
+          pads: pads.map((pad) => client.getCell(space, pad, undefined, tx)),
+        }),
+      );
+
+      expect(piece.getMetaRaw("creatorPin")).toBeUndefined();
+      expect(
+        storedConfidentiality(client, shared).some((clause) =>
+          releasesTo(clause, alice, space)
+        ),
+      ).toBe(false);
+    });
+
+    for (const rewired of [false, true]) {
+      it(
+        rewired
+          ? "keeps the pin when its creator edits the source of a piece another writer rewired"
+          : "re-pins a piece whose source its creator edits",
+        async () => {
+          const client = connect(alice);
+          const first = await storeSecret(client, secretSchema(alice), "near");
+          const all = await storeSecret(client, secretSchema(alice), "all");
+          const { piece } = await sharePiece(client, first);
+          const pin = piece.getMetaRaw("creatorPin") as Record<string, unknown>;
+          if (rewired) {
+            const member = connect(bob);
+            const argument = member.getCellFromLink(
+              parseLink(piece.getMetaRaw("argument"), piece)!,
+            );
+            await argument.sync();
+            await member.getCell(space, all).sync();
+            const rewire = member.edit();
+            argument.withTx(rewire).set({
+              secret: member.getCell(space, all, undefined, rewire),
+            });
+            expect((await rewire.commit().settled).error).toBeUndefined();
+          }
+
+          // Alice edits the piece's source, in a fresh runtime of hers.
+          const again = connect(alice);
+          const target = again.getCellFromLink(piece.getAsNormalizedFullLink());
+          await target.sync();
+          const edited = await again.patternManager.compilePattern({
+            main: "/main.tsx",
+            files: [{
+              name: "/main.tsx",
+              contents: `${SHARING_SOURCE}\n// edited\n`,
+            }],
+          }, { space });
+          const expected = getPieceSourceSnapshot(target)!;
+          await again.runner.runSynced(target, edited, undefined, {
+            pieceSourceTransition: {
+              revisionId: crypto.randomUUID(),
+              timestamp: Date.now(),
+              operation: "edit",
+              origin: expected.origin,
+              expected,
+              baseline: await preparePieceSourceTransitionBaseline(
+                again,
+                target,
+                expected,
+              ),
+            },
+          });
+          await again.idle();
+
+          const fresh = connect(alice).getCellFromLink(
+            piece.getAsNormalizedFullLink(),
+          );
+          await fresh.sync();
+          const after = fresh.getMetaRaw("creatorPin") as Record<
+            string,
+            unknown
+          >;
+          expect(fresh.getMetaRaw("patternIdentity"))
+            .not.toEqual(pin.patternIdentity);
+          if (rewired) {
+            expect(after).toEqual(pin);
+          } else {
+            expect(after.patternIdentity)
+              .toEqual(fresh.getMetaRaw("patternIdentity"));
+          }
+        },
+      );
+    }
 
     it("keeps the pin when the creator's own runtime starts a piece another writer rewired", async () => {
       const client = connect(alice);
