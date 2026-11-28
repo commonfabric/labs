@@ -218,28 +218,33 @@ leave room:
 5. **What a piece releases from is pinned by its creator's setup, and anyone
    else's change releases nothing.** The setup that creates a reclassifying
    piece, and a source transition its creator asks for, record a `creatorPin` on
-   it: its pattern pointer, argument link, the values of the documents of its
-   space the argument reaches, its sub-pattern instances and its internal
-   manifest (`runtime/runner/src/cfc/creator-pin.ts`). A reclassification is
-   honored only while the piece matches its pin, and only for its result
-   document or one its pinned manifest names. The store admits a pin only from a
-   session of the creator, and commit preparation only where the runtime marked
-   it. A non-creator's `setsrc`, argument rewire or pattern move is admitted,
-   not refused, and the piece releases nothing until its creator sets it up
-   again. Refusing those writes at the store would refuse every member's
-   `setsrc`, removal, failed-update revert and system auto-update of every piece
-   that records a creator, not only of releases; dropping the creator record
-   would be a second removal path beside 5b's "records its creator once", and
-   would leave the creator's argument links in a record-less piece, which is the
-   legacy-record risk below. No other setup pins: not the creator's own runtime
-   starting the piece, repairing its setup, swapping to a pattern another writer
-   moved it to, or following its origin, since each would pin what someone else
-   arranged. A child is never pinned, since the pattern it runs can come from
-   data another writer chose. Two consequences follow by design. A release's
-   inputs are fixed by its creator, so a piece whose argument a member may write
-   (a `Writable` input) releases nothing once it is written. And a piece whose
-   manifest or sub-pattern instances grow after setup, as a list's instances do,
-   stops releasing until its creator acts again.
+   it: its pattern pointer, argument link, a hash of each document of its space
+   the argument reaches (keyed by document, so neither link order nor a copy of
+   the creator's values is in the pin), its sub-pattern instances and its
+   internal manifest (`runtime/runner/src/cfc/creator-pin.ts`). A
+   reclassification is honored only while the piece matches its pin, and only
+   for its result document or one its pinned manifest names. The store admits a
+   pin only from a session of the creator, and commit preparation only where the
+   runtime marked it. A non-creator's `setsrc`, argument rewire or pattern move
+   is admitted, not refused, and the piece releases nothing until its creator
+   sets it up again. Refusing those writes at the store would refuse every
+   member's `setsrc`, removal, failed-update revert and system auto-update of
+   every piece that records a creator, not only of releases; dropping the
+   creator record would be a second removal path beside 5b's "records its
+   creator once", and would leave the creator's argument links in a record-less
+   piece, which is the legacy-record risk below. No other setup pins: not the
+   creator's own runtime starting the piece, repairing its setup, swapping to a
+   pattern another writer moved it to, or following its origin, since each would
+   pin what someone else arranged. A source transition re-pins only while the
+   argument still matches the stored pin, so the creator's upgrade or revert
+   does not pin another writer's rewire; after one, only a new piece releases.
+   An argument that reaches more than 64 documents of the space gets no pin, and
+   releases nothing. A child is never pinned, since the pattern it runs can come
+   from data another writer chose. Two consequences follow by design. A
+   release's inputs are fixed by its creator, so a piece whose argument a member
+   may write (a `Writable` input) releases nothing once it is written. And a
+   piece whose manifest or sub-pattern instances grow after setup, as a list's
+   instances do, stops releasing until its creator acts again.
 
 ## Risks
 
@@ -328,7 +333,7 @@ leave room:
   declaration is ignored and a diagnostic says so. That fails closed. Admitting
   it needs the module set of the piece's program to be readable at commit.
 - **A writer can rewire what the creator's pattern reads.** The creator pin
-  covers the argument: its link, and the value of every document of the piece's
+  covers the argument: its link, and a hash of every document of the piece's
   space the argument reaches through links, so repointing an argument from five
   minutes of history to all of it releases nothing. A document in another space
   is pinned only by the link to it, so a release's inputs must be links into the
@@ -340,6 +345,15 @@ leave room:
   a document makes the handler read it. Closing these needs a reclassified
   derivation that reads only its pinned argument, transitively, or store-held
   evidence that an internal document's last write was the serving runtime's.
+- **Honest releases stop more often than the plan's examples suggest.** An
+  argument that reaches another piece's result document in the space stops
+  releasing when that piece recomputes, and an argument that links the piece's
+  own outputs mismatches on the piece's own write. A sub-pattern's
+  reclassification pins the root, but a child's document resolves to the child's
+  own result document, which is never pinned, so a release declared in a
+  sub-pattern may never be honored; this has not been tested. A root piece that
+  pattern code creates inside a reactive run on the creator's client is pinned
+  as the creator's act; whether any such path exists is unchecked.
 - **Authority names a module, not a piece.** The writer check admits any writer
   whose module is the piece's pattern, and the piece is found from the written
   document's `result` link. A piece of the same pattern created by someone else,

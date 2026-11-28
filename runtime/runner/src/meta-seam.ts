@@ -73,7 +73,7 @@ export const META_FIELDS = Object.freeze(
     // other write (`cfc/prepare.ts`, and the memory store's
     // `cfc-creator-record.ts`); a child names its parent's creator
     "creatorPin", // what a reclassifying piece releases from — its pattern,
-    // argument link and value, sub-pattern instances and internal manifest —
+    // argument and what it reaches, sub-pattern instances and internal manifest —
     // as a setup its creator acted in left them; written only by such a
     // setup (`cfc/prepare.ts`, and the memory store's `cfc-creator-record.ts`)
     // and honored by a reclassification only while the piece still matches
