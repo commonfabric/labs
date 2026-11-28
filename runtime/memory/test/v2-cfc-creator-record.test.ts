@@ -10,7 +10,10 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { creatorRecordRefusal } from "../v2/cfc-creator-record.ts";
+import {
+  creatorFixedMemberRefusal,
+  creatorRecordRefusal,
+} from "../v2/cfc-creator-record.ts";
 import {
   applyCommit,
   type ApplyCommitOptions,
@@ -249,6 +252,193 @@ describe("cfc-creator-record", () => {
         delegated: { actingPrincipal: ALICE, capabilityRef: "grant:test" },
       });
       expect(storedCreator(piece)).toBe(BOB);
+    });
+  });
+
+  describe("creatorFixedMemberRefusal()", () => {
+    const pointer = { identity: "pattern-a", symbol: "default" };
+    const stored = { value: {}, patternIdentity: pointer, creator: ALICE };
+
+    it("returns `undefined` for the creator's change of the pattern", () => {
+      expect(
+        creatorFixedMemberRefusal(
+          stored,
+          { ...stored, patternIdentity: { identity: "b", symbol: "x" } },
+          [ALICE],
+        ),
+      ).toBeUndefined();
+    });
+
+    it("returns `undefined` for another session that leaves each member as stored", () => {
+      expect(
+        creatorFixedMemberRefusal(stored, { ...stored, value: { n: 1 } }, [
+          BOB,
+        ]),
+      ).toBeUndefined();
+    });
+
+    it("returns `undefined` for a document that records no creator, and for a delete", () => {
+      expect(
+        creatorFixedMemberRefusal({ value: {} }, { value: {}, argument: 1 }, [
+          BOB,
+        ]),
+      ).toBeUndefined();
+      expect(creatorFixedMemberRefusal(stored, undefined, [BOB]))
+        .toBeUndefined();
+    });
+
+    it("names each member another session changes", () => {
+      expect(
+        creatorFixedMemberRefusal(
+          { ...stored, argument: { "/": "a" } },
+          { ...stored, patternIdentity: { identity: "b", symbol: "x" } },
+          [BOB],
+        ),
+      ).toBe("only the piece's creator changes its patternIdentity, argument");
+    });
+  });
+
+  describe("a piece's creator-fixed members a commit changes", () => {
+    let path: string;
+    let engine: Engine;
+    let localSeq: number;
+
+    beforeEach(async () => {
+      path = await Deno.makeTempFile({ suffix: ".sqlite" });
+      engine = await open({ url: toFileUrl(path) });
+      localSeq = 0;
+    });
+
+    afterEach(async () => {
+      close(engine);
+      await Deno.remove(path);
+    });
+
+    const commitAs = (
+      principal: string,
+      operations: unknown[],
+      options: Partial<ApplyCommitOptions> = {},
+    ) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        space: ALICE,
+        principal,
+        commit: {
+          localSeq: ++localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations,
+        } as never,
+        ...options,
+      });
+
+    const piece = "of:fixed-piece";
+    const pointer = { identity: "pattern-a", symbol: "default" };
+    const other = { identity: "pattern-b", symbol: "default" };
+    const argument = { "/": { "link@1": { id: "of:argument", path: [] } } };
+    const created = {
+      value: {},
+      patternIdentity: pointer,
+      argument,
+      creator: ALICE,
+    };
+
+    const stored = () =>
+      read(engine, { id: piece }) as Record<string, unknown> | null;
+
+    beforeEach(() => {
+      commitAs(ALICE, [{ op: "set", id: piece, value: created }]);
+    });
+
+    it("throws on another session's change of the pattern, by a set or a patch", () => {
+      expect(() =>
+        commitAs(BOB, [{
+          op: "set",
+          id: piece,
+          value: { ...created, patternIdentity: other },
+        }])
+      ).toThrow(/only the piece's creator changes its patternIdentity/);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "replace", path: "/patternIdentity", value: other }],
+        }])
+      ).toThrow(/only the piece's creator changes its patternIdentity/);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "remove", path: "/patternIdentity/identity" }],
+        }])
+      ).toThrow(/patternIdentity/);
+      expect(stored()?.patternIdentity).toEqual(pointer);
+    });
+
+    it("throws on another session's change of the argument link or the internal manifest", () => {
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{
+            op: "replace",
+            path: "/argument",
+            value: { "/": { "link@1": { id: "of:elsewhere", path: [] } } },
+          }],
+        }])
+      ).toThrow(/changes its argument/);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "add", path: "/internal", value: [] }],
+        }])
+      ).toThrow(/changes its internal/);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "move", from: "/argument", path: "/value/was" }],
+        }])
+      ).toThrow(/changes its argument/);
+      expect(stored()?.argument).toEqual(argument);
+    });
+
+    it("commits the creator's change of the pattern", () => {
+      commitAs(ALICE, [{
+        op: "patch",
+        id: piece,
+        patches: [{ op: "replace", path: "/patternIdentity", value: other }],
+      }]);
+      expect(stored()?.patternIdentity).toEqual(other);
+    });
+
+    it("commits another session's write of the value, and its delete of the piece", () => {
+      commitAs(BOB, [{
+        op: "patch",
+        id: piece,
+        patches: [{ op: "add", path: "/value/n", value: 1 }],
+      }]);
+      commitAs(BOB, [{
+        op: "set",
+        id: piece,
+        value: { ...created, value: { n: 2 } },
+      }]);
+      expect(stored()?.value).toEqual({ n: 2 });
+      commitAs(BOB, [{ op: "delete", id: piece }]);
+      expect(stored()).toBeNull();
+    });
+
+    it("commits a change a `system` commit carries", () => {
+      commitAs(
+        SERVICE,
+        [{
+          op: "set",
+          id: piece,
+          value: { ...created, patternIdentity: other },
+        }],
+        { commitClass: "system" },
+      );
+      expect(stored()?.patternIdentity).toEqual(other);
     });
   });
 
