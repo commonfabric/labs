@@ -67,3 +67,47 @@ export const creatorRecordRefusal = (
     ? undefined
     : "a piece records its creator once";
 };
+
+/**
+ * The member of a piece's result document that pins what the piece's
+ * reclassification releases from: the pattern, the argument and its value,
+ * the instances its sub-patterns run, and the manifest of its internal
+ * documents, as the creator's own setup left them. Commit preparation honors
+ * a reclassification only while the piece still matches it, so a change
+ * anyone else makes leaves the piece releasing nothing rather than releasing
+ * something the creator did not choose.
+ */
+export const CREATOR_PIN_MEMBER = "creatorPin";
+
+/**
+ * Why a session's commit may not leave a document with the pin `proposed`
+ * where it stores `stored`, or `undefined` when it may. `stored` and
+ * `proposed` are the whole document before and after the commit, `undefined`
+ * where there is none; a delete is not judged here. Only a session of the
+ * piece's creator, the record the document holds after the commit, writes,
+ * changes or removes a pin; any other session leaves it as stored.
+ * `principals` are as for {@link creatorRecordRefusal}.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/112 The pin rides
+// the creator record's ruling and refuses more than it: a pin binds only a
+// reclassification, which is behind its own default-off dial.
+export const creatorPinRefusal = (
+  stored: Readonly<Record<string, unknown>> | null | undefined,
+  proposed: Readonly<Record<string, unknown>> | null | undefined,
+  principals: readonly string[],
+): string | undefined => {
+  if (proposed === undefined) return undefined;
+  const before = stored?.[CREATOR_PIN_MEMBER];
+  const after = proposed?.[CREATOR_PIN_MEMBER];
+  if (
+    before === undefined || after === undefined
+      ? before === after
+      : valueEqual(before as FabricValue, after as FabricValue)
+  ) {
+    return undefined;
+  }
+  const creator = proposed?.[CREATOR_RECORD_MEMBER];
+  return typeof creator === "string" && principals.includes(creator)
+    ? undefined
+    : "only a session of a piece's creator pins what it releases";
+};

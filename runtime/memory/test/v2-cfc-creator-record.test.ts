@@ -10,7 +10,10 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { creatorRecordRefusal } from "../v2/cfc-creator-record.ts";
+import {
+  creatorPinRefusal,
+  creatorRecordRefusal,
+} from "../v2/cfc-creator-record.ts";
 import {
   applyCommit,
   type ApplyCommitOptions,
@@ -249,6 +252,191 @@ describe("cfc-creator-record", () => {
         delegated: { actingPrincipal: ALICE, capabilityRef: "grant:test" },
       });
       expect(storedCreator(piece)).toBe(BOB);
+    });
+  });
+
+  describe("creatorPinRefusal()", () => {
+    const pin = { patternIdentity: { identity: "pattern-a", symbol: "x" } };
+    const piece = { value: {}, creator: ALICE };
+
+    it("returns `undefined` for the creator's session writing, changing or removing the pin", () => {
+      expect(creatorPinRefusal(piece, { ...piece, creatorPin: pin }, [ALICE]))
+        .toBeUndefined();
+      expect(
+        creatorPinRefusal(
+          { ...piece, creatorPin: pin },
+          { ...piece, creatorPin: { patternIdentity: null } },
+          [ALICE],
+        ),
+      ).toBeUndefined();
+      expect(creatorPinRefusal({ ...piece, creatorPin: pin }, piece, [ALICE]))
+        .toBeUndefined();
+    });
+
+    it("returns `undefined` for a pin the commit records with its creator", () => {
+      expect(
+        creatorPinRefusal(undefined, { ...piece, creatorPin: pin }, [ALICE]),
+      ).toBeUndefined();
+    });
+
+    it("returns `undefined` for another session that leaves the pin as stored, and for a delete", () => {
+      expect(
+        creatorPinRefusal(
+          { ...piece, creatorPin: pin },
+          { ...piece, value: { n: 1 }, creatorPin: pin },
+          [BOB],
+        ),
+      ).toBeUndefined();
+      expect(creatorPinRefusal({ ...piece, creatorPin: pin }, undefined, [BOB]))
+        .toBeUndefined();
+    });
+
+    it("names the refusal for another session's pin, change or removal", () => {
+      const refusal = /only a session of a piece's creator pins/;
+      expect(creatorPinRefusal(piece, { ...piece, creatorPin: pin }, [BOB]))
+        .toMatch(refusal);
+      expect(
+        creatorPinRefusal(
+          { ...piece, creatorPin: pin },
+          { ...piece, creatorPin: {} },
+          [BOB],
+        ),
+      ).toMatch(refusal);
+      expect(creatorPinRefusal({ ...piece, creatorPin: pin }, piece, [BOB]))
+        .toMatch(refusal);
+      expect(
+        creatorPinRefusal({ value: {} }, { value: {}, creatorPin: pin }, [BOB]),
+      ).toMatch(refusal);
+    });
+  });
+
+  describe("a piece's pin a commit writes", () => {
+    let path: string;
+    let engine: Engine;
+    let localSeq: number;
+
+    beforeEach(async () => {
+      path = await Deno.makeTempFile({ suffix: ".sqlite" });
+      engine = await open({ url: toFileUrl(path) });
+      localSeq = 0;
+    });
+
+    afterEach(async () => {
+      close(engine);
+      await Deno.remove(path);
+    });
+
+    const commitAs = (
+      principal: string,
+      operations: unknown[],
+      options: Partial<ApplyCommitOptions> = {},
+    ) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        space: ALICE,
+        principal,
+        commit: {
+          localSeq: ++localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations,
+        } as never,
+        ...options,
+      });
+
+    const piece = "of:pinned-piece";
+    const pointer = { identity: "pattern-a", symbol: "default" };
+    const pin = { patternIdentity: pointer };
+    const created = {
+      value: {},
+      patternIdentity: pointer,
+      creator: ALICE,
+      creatorPin: pin,
+    };
+
+    const storedPin = () =>
+      (read(engine, { id: piece }) as { creatorPin?: unknown } | null)
+        ?.creatorPin;
+
+    it("commits the creator's session pinning the piece it creates, and changing the pin", () => {
+      commitAs(ALICE, [{ op: "set", id: piece, value: created }]);
+      expect(storedPin()).toEqual(pin);
+      commitAs(ALICE, [{
+        op: "patch",
+        id: piece,
+        patches: [{ op: "replace", path: "/creatorPin", value: {} }],
+      }]);
+      expect(storedPin()).toEqual({});
+    });
+
+    it("throws on another session's pin, change or removal, by a set, a patch or a move", () => {
+      expect(() => commitAs(BOB, [{ op: "set", id: piece, value: created }]))
+        .toThrow(ProtocolError);
+      commitAs(ALICE, [{ op: "set", id: piece, value: created }]);
+      const refusal = /only a session of a piece's creator pins/;
+      expect(() =>
+        commitAs(BOB, [{
+          op: "set",
+          id: piece,
+          value: { ...created, creatorPin: {} },
+        }])
+      ).toThrow(refusal);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{
+            op: "replace",
+            path: "/creatorPin/patternIdentity",
+            value: null,
+          }],
+        }])
+      ).toThrow(refusal);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "remove", path: "/creatorPin" }],
+        }])
+      ).toThrow(refusal);
+      expect(() =>
+        commitAs(BOB, [{
+          op: "patch",
+          id: piece,
+          patches: [{ op: "move", from: "/creatorPin", path: "/value/was" }],
+        }])
+      ).toThrow(refusal);
+      expect(() =>
+        commitAs(BOB, [{ op: "delete", id: piece }, {
+          op: "set",
+          id: piece,
+          value: { ...created, creatorPin: {} },
+        }])
+      ).toThrow(refusal);
+      expect(storedPin()).toEqual(pin);
+    });
+
+    it("commits another session's write that keeps the pin, and its delete of the piece", () => {
+      commitAs(ALICE, [{ op: "set", id: piece, value: created }]);
+      commitAs(BOB, [{
+        op: "set",
+        id: piece,
+        value: { ...created, value: { n: 1 }, patternIdentity: null },
+      }]);
+      commitAs(BOB, [{
+        op: "patch",
+        id: piece,
+        patches: [{ op: "add", path: "/value/n", value: 2 }],
+      }]);
+      expect(storedPin()).toEqual(pin);
+      commitAs(BOB, [{ op: "delete", id: piece }]);
+      expect(read(engine, { id: piece })).toBeNull();
+    });
+
+    it("commits a pin a `system` commit carries", () => {
+      commitAs(SERVICE, [{ op: "set", id: piece, value: created }], {
+        commitClass: "system",
+      });
+      expect(storedPin()).toEqual(pin);
     });
   });
 
