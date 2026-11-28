@@ -216,23 +216,30 @@ leave room:
    session authenticated, and refuses a change or removal of a stored one
    (`runtime/memory/v2/cfc-creator-record.ts`).
 5. **What a piece releases from is pinned by its creator's setup, and anyone
-   else's change releases nothing.** A setup the creator acts in records a
-   `creatorPin` on a reclassifying piece: its pattern pointer, argument link,
-   the values of the documents of its space the argument reaches, its
-   sub-pattern instances and its internal manifest
-   (`runtime/runner/src/cfc/creator-pin.ts`). A reclassification is honored only
-   while the piece matches its pin, and only for its result document or one its
-   pinned manifest names. The store admits a pin only from a session of the
-   creator, and commit preparation only where the runtime marked it. A
-   non-creator's `setsrc`, argument rewire or pattern move is admitted, not
-   refused, and the piece releases nothing until its creator sets it up again.
-   Refusing those writes at the store would refuse every member's `setsrc`,
-   removal, failed-update revert and system auto-update of every piece that
-   records a creator, not only of releases; dropping the creator record would be
-   a second removal path beside 5b's "records its creator once", and would leave
-   the creator's argument links in a record-less piece, which is the
-   legacy-record risk below. A child is never pinned, since the pattern it runs
-   can come from data another writer chose.
+   else's change releases nothing.** The setup that creates a reclassifying
+   piece, and a source transition its creator asks for, record a `creatorPin` on
+   it: its pattern pointer, argument link, the values of the documents of its
+   space the argument reaches, its sub-pattern instances and its internal
+   manifest (`runtime/runner/src/cfc/creator-pin.ts`). A reclassification is
+   honored only while the piece matches its pin, and only for its result
+   document or one its pinned manifest names. The store admits a pin only from a
+   session of the creator, and commit preparation only where the runtime marked
+   it. A non-creator's `setsrc`, argument rewire or pattern move is admitted,
+   not refused, and the piece releases nothing until its creator sets it up
+   again. Refusing those writes at the store would refuse every member's
+   `setsrc`, removal, failed-update revert and system auto-update of every piece
+   that records a creator, not only of releases; dropping the creator record
+   would be a second removal path beside 5b's "records its creator once", and
+   would leave the creator's argument links in a record-less piece, which is the
+   legacy-record risk below. No other setup pins: not the creator's own runtime
+   starting the piece, repairing its setup, swapping to a pattern another writer
+   moved it to, or following its origin, since each would pin what someone else
+   arranged. A child is never pinned, since the pattern it runs can come from
+   data another writer chose. Two consequences follow by design. A release's
+   inputs are fixed by its creator, so a piece whose argument a member may write
+   (a `Writable` input) releases nothing once it is written. And a piece whose
+   manifest or sub-pattern instances grow after setup, as a list's instances do,
+   stops releasing until its creator acts again.
 
 ## Risks
 

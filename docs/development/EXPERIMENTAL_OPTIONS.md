@@ -1191,8 +1191,7 @@ holds the measurements and the conditions for revisiting.
   `patternIdentity` names. It is honored only while the piece matches its
   creator pin (`runtime/runner/src/cfc/creator-pin.ts`): the pattern pointer,
   argument link, values of the documents of the piece's space its argument
-  reaches, sub-pattern instances and internal manifest, as recorded at the
-  end of a setup its creator acted in, and only for the piece's result
+  reaches, sub-pattern instances and internal manifest, as recorded by the setup that created the piece or a source transition its creator asked for (never by a start, repair, swap or origin update), and only for the piece's result
   document or a document its pinned manifest names. A child is never pinned.
   The store admits a pin only from a session of the piece's creator, and
   commit preparation only where the runtime marked it. Otherwise, with the
