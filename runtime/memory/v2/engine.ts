@@ -36,9 +36,7 @@ import {
   type VerifiedOwnerReleaseByIntent,
 } from "./cfc-owner-release-by-intent.ts";
 import {
-  CREATOR_FIXED_MEMBERS,
   CREATOR_RECORD_MEMBER,
-  creatorFixedMemberRefusal,
   creatorRecordRefusal,
 } from "./cfc-creator-record.ts";
 import { broaderCellScopes } from "./cfc-scoped-instance-labels.ts";
@@ -8031,13 +8029,10 @@ const applyCommitTransaction = (
     );
   // A patch can land a piece's creator record the same ways, and the record
   // is judged on the document the patch leaves (`creatorRecordRefusal()`).
-  // So can a patch to a member only a piece's creator changes
-  // (`creatorFixedMemberRefusal()`), judged the same way.
   const creatorPointer = (pointer: string | undefined): boolean =>
     pointer !== undefined &&
-    [CREATOR_RECORD_MEMBER, ...CREATOR_FIXED_MEMBERS].some((member) =>
-      pointer === `/${member}` || pointer.startsWith(`/${member}/`)
-    );
+    (pointer === `/${CREATOR_RECORD_MEMBER}` ||
+      pointer.startsWith(`/${CREATOR_RECORD_MEMBER}/`));
   const patchTouchesCreator = (patches: PatchOp[] | undefined): boolean =>
     (patches ?? []).some((patch) =>
       creatorPointer(patch.path) ||
@@ -8105,7 +8100,6 @@ const applyCommitTransaction = (
       lastOpIndex: number;
       cfc: unknown;
       creator: unknown;
-      document: Record<string, unknown> | null | undefined;
       deleted: boolean;
     }
   >();
@@ -8120,7 +8114,6 @@ const applyCommitTransaction = (
     const creator = (document as Record<string, unknown> | null | undefined)
       ?.[CREATOR_RECORD_MEMBER];
     const known = envelopeWrites.get(docKey);
-    const written = document as Record<string, unknown> | null | undefined;
     if (known === undefined) {
       envelopeWrites.set(docKey, {
         opIndex,
@@ -8128,14 +8121,12 @@ const applyCommitTransaction = (
         lastOpIndex: opIndex,
         cfc,
         creator,
-        document: written,
         deleted,
       });
     } else {
       known.lastOpIndex = opIndex;
       known.cfc = cfc;
       known.creator = creator;
-      known.document = written;
       known.deleted = deleted;
     }
   };
@@ -8184,7 +8175,6 @@ const applyCommitTransaction = (
           known.lastOpIndex = opIndex;
           known.cfc = undefined;
           known.creator = undefined;
-          known.document = undefined;
           known.deleted = false;
         }
       }
@@ -8777,22 +8767,11 @@ const applyCommitTransaction = (
     // on a document that already exists, so the race is narrow.
     for (const write of envelopeWrites.values()) {
       if (write.deleted || elidedOpIndexes.has(write.lastOpIndex)) continue;
-      const storedDocument = storedDocumentOf(write);
-      const stored = storedDocument?.[CREATOR_RECORD_MEMBER];
+      const stored = storedDocumentOf(write)?.[CREATOR_RECORD_MEMBER];
       const refusal = creatorRecordRefusal(stored, write.creator, recorders);
       if (refusal !== undefined) {
         throw new ProtocolError(
           `memory v2 commit writes the creator record of document ${write.operation.id}: ${refusal}`,
-        );
-      }
-      const fixed = creatorFixedMemberRefusal(
-        storedDocument,
-        write.document,
-        recorders,
-      );
-      if (fixed !== undefined) {
-        throw new ProtocolError(
-          `memory v2 commit changes piece ${write.operation.id}: ${fixed}`,
         );
       }
     }
