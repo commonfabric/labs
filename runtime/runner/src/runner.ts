@@ -5434,7 +5434,6 @@ export class Runner {
         ),
         rawMetaWriteAuthorization,
       );
-      this.#pinCreatorSetup(tx, pattern, resultCell);
       // The durable stamps staged above supersede a keyless session pointer
       // — WHEN they commit. They are transaction state, so the pointer
       // removal rides the same commit: dropping it at staging would leave a
@@ -5536,28 +5535,38 @@ export class Runner {
 
   /**
    * Pins what a reclassifying piece releases from (`cfc/creator-pin.ts`) at
-   * the end of a setup its creator acts in, so a reclassification is honored
-   * only while the piece matches what that setup left. A setup anyone else
-   * acts in leaves the stored pin as it is, and the piece then releases
-   * nothing until its creator sets it up again. A child is never pinned: the
-   * pattern it runs can come from data another writer chose, and its creator
-   * is its parent's, not the principal whose setup this is.
+   * the end of a setup that is its creator's own act, so a reclassification
+   * is honored only while the piece matches what that act left: the setup
+   * that creates the piece, or a source transition its creator asked for.
+   * Any other setup leaves the stored pin as it is, and the piece then
+   * releases nothing until its creator acts again. That includes the
+   * creator's own runtime starting the piece, swapping to a pattern another
+   * writer moved it to, or following its origin on its own, since each would
+   * pin what someone else arranged. A child is never pinned: the pattern it
+   * runs can come from data another writer chose.
    */
   #pinCreatorSetup(
     tx: IExtendedStorageTransaction,
     pattern: Pattern,
     resultCell: Cell<unknown>,
+    created: boolean,
+    validationOptions: SetupValidationOptions,
   ): void {
+    const transition = validationOptions.pieceSourceTransition;
     if (
       this.#runtime.experimental.pieceCreatorRecord !== true ||
+      validationOptions.parentPieceRootId !== undefined ||
+      !(created ||
+        (transition !== undefined &&
+          transition.operation !== "origin-update")) ||
       !patternDeclaresReclassification(pattern)
     ) {
       return;
     }
     const result = resultCell.withTx(tx);
-    const meta = { meta: ignoreReadForScheduling };
-    if (result.getMetaRaw("result", meta) !== undefined) return;
-    const creator = result.getMetaRaw("creator", meta);
+    const creator = result.getMetaRaw("creator", {
+      meta: ignoreReadForScheduling,
+    });
     const snapshot = tx.getCfcState().trustSnapshot;
     const acting = snapshot === undefined || servedRunActsForNoOne(tx, snapshot)
       ? undefined
@@ -5964,6 +5973,15 @@ export class Runner {
       validationOptions.capturedArgumentFields,
       validationOptions.droppedArgumentFields,
     );
+    if (!PatternManager.isKeylessPatternIdentity(entryRef.identity)) {
+      this.#pinCreatorSetup(
+        tx,
+        pattern,
+        resultCell,
+        previousIdentityRef === undefined,
+        validationOptions,
+      );
+    }
 
     if (validationOptions.validateArgumentLinks !== undefined) {
       // applySetupState() either installs this link or throws.

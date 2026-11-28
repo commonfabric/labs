@@ -703,6 +703,48 @@ describe("cfc-reclassify", () => {
         .toContainEqual(cfcAtom.user(alice.did()));
     });
 
+    it("keeps the pin when the creator's own runtime starts a piece another writer rewired", async () => {
+      const client = connect(alice);
+      const first = await storeSecret(client, secretSchema(alice), "near");
+      const all = await storeSecret(client, secretSchema(alice), "all");
+      const { piece } = await sharePiece(client, first);
+      const pin = piece.getMetaRaw("creatorPin");
+      const member = connect(bob);
+      const argument = member.getCellFromLink(
+        parseLink(piece.getMetaRaw("argument"), piece)!,
+      );
+      await argument.sync();
+      await member.getCell(space, all).sync();
+      const rewire = member.edit();
+      argument.withTx(rewire).set({
+        secret: member.getCell(space, all, undefined, rewire),
+      });
+      // Emptying the manifest makes the next start owe a repair, a setup that
+      // runs over what Bob left.
+      const theirs = member.getCellFromLink(piece.getAsNormalizedFullLink());
+      await theirs.sync();
+      theirs.withTx(rewire).setMetaRaw(
+        "internal",
+        [],
+        rawMetaWriteAuthorization,
+      );
+      expect((await rewire.commit().settled).error).toBeUndefined();
+
+      // A fresh runtime of Alice's starts the piece, as opening the space
+      // does, and repairs its setup. Neither is Alice choosing what it reads.
+      const again = connect(alice);
+      const started = again.getCellFromLink(piece.getAsNormalizedFullLink());
+      await started.sync();
+      await again.startWithCommit(started);
+      await again.idle();
+
+      const fresh = connect(alice).getCellFromLink(
+        piece.getAsNormalizedFullLink(),
+      );
+      await fresh.sync();
+      expect(fresh.getMetaRaw("creatorPin")).toEqual(pin);
+    });
+
     it("releases nothing once another writer points the piece at another pattern", async () => {
       const client = connect(alice);
       const piece = await createPiece(client);
