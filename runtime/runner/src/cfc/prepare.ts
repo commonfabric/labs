@@ -103,7 +103,10 @@ import {
 } from "./current-principal-confidentiality.ts";
 import { MAX_PATH_RESOLUTION_LENGTH } from "../link-resolution.ts";
 import { asPatternIdentityRef, metaFieldsWritten } from "../meta-seam.ts";
-import { creatorPinMismatch } from "./creator-pin.ts";
+import {
+  creatorPinMismatch,
+  creatorReleaseReadRefusal,
+} from "./creator-pin.ts";
 import {
   isPrimitiveCellLink,
   isWriteRedirectLink,
@@ -2702,8 +2705,39 @@ const reclassifiedFlowConfidentiality = (
   if (!join.some((clause) => isCreatorUserClause(clause, creator))) {
     return unchanged(`no clause is ${creator}'s alone to release`);
   }
+  // A run that acts for someone else chose what it read, as a handler's
+  // event chooses the documents it names.
+  const snapshot = tx.getCfcState().trustSnapshot;
+  const acting = snapshot === undefined || servedRunActsForNoOne(tx, snapshot)
+    ? undefined
+    : snapshot.actingPrincipal;
+  if (acting !== undefined && acting !== creator) {
+    return unchanged(`its run acts for ${acting}, not ${creator}`);
+  }
   const unpinned = creatorPinMismatch(tx, result!, target);
   if (unpinned !== undefined) return unchanged(unpinned);
+  const reads = [
+    ...[...(tx.getReadActivities?.() ?? [])].filter((read) =>
+      !isInternalVerifierRead(read.meta) && !isWriteDestinationRead(read.meta)
+    ),
+    ...triggerReadSources(tx).map((read) => ({
+      ...read,
+      path: ["value", ...read.path],
+    })),
+  ].map((read) => ({
+    space: read.space,
+    id: read.id,
+    scope: normalizeCellScope(read.scope),
+    path: read.path,
+  }));
+  const unread = creatorReleaseReadRefusal(
+    tx,
+    result!,
+    target,
+    creator,
+    reads,
+  );
+  if (unread !== undefined) return unchanged(unread);
   const policy = resolvePolicyOfValue(
     tx,
     declaration.marker,

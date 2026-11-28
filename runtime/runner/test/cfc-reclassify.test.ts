@@ -662,7 +662,11 @@ describe("cfc-reclassify", () => {
       const pin = piece.getMetaRaw("creatorPin") as Record<string, unknown>;
       expect(pin.patternIdentity).toEqual(piece.getMetaRaw("patternIdentity"));
       expect(pin.argument).toEqual(piece.getMetaRaw("argument"));
-      expect(pin.internal).toEqual(piece.getMetaRaw("internal"));
+      expect(pin.internal).toBeUndefined();
+      // The argument document, the caller's argument cell it redirects to,
+      // and the secret that cell links, all in the piece's space, each by a
+      // hash of its value.
+      expect(pin.argumentValues).toHaveLength(3);
     });
 
     it("records no pin on a piece whose pattern reclassifies nothing", async () => {

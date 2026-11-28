@@ -20,6 +20,7 @@
 // of the reclassification it binds, which refuses more than #111 states.
 
 import { type FabricValue, hashOf, valueEqual } from "@commonfabric/data-model";
+import { aclDocId } from "@commonfabric/memory/acl";
 import type { MemorySpace, URI } from "@commonfabric/memory/interface";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 
@@ -38,12 +39,7 @@ type PinDocument = {
 };
 
 /** The result document's meta fields a pin holds as they are stored. */
-const PINNED_META_FIELDS = [
-  "patternIdentity",
-  "argument",
-  "instanceChildren",
-  "internal",
-] as const;
+const PINNED_META_FIELDS = ["patternIdentity", "argument"] as const;
 
 /** One field of `document` as the transaction holds it, or `undefined`. */
 const readField = (
@@ -87,6 +83,10 @@ const linkedDocument = (
  */
 const MAX_PINNED_ARGUMENT_DOCUMENTS = 64;
 
+/** The key a pin records a document under. */
+const pinKey = (document: PinDocument): string =>
+  JSON.stringify([document.space, document.id, document.scope]);
+
 /** Every link `value` holds, at any depth. */
 const linksIn = (value: unknown, found: unknown[] = []): unknown[] => {
   if (isPrimitiveCellLink(value)) {
@@ -117,7 +117,7 @@ const argumentValues = (
   const pending: PinDocument[] = argument === undefined ? [] : [argument];
   for (let next = 0; next < pending.length; next++) {
     const document = pending[next];
-    const key = JSON.stringify([document.space, document.id, document.scope]);
+    const key = pinKey(document);
     if (hashes.has(key)) continue;
     if (hashes.size === MAX_PINNED_ARGUMENT_DOCUMENTS) return undefined;
     const value = (readField(tx, document, ["value"]) ?? null) as FabricValue;
@@ -134,7 +134,7 @@ const argumentValues = (
 
 /**
  * The pin `result`, a piece's result document, would record as the
- * transaction holds it now: each of its pinned meta fields, and the documents
+ * transaction holds it now: its pattern pointer and argument link, and the documents
  * of its space that its argument reaches ({@link argumentValues}), or
  * `undefined` where that argument reaches too many to pin.
  */
@@ -183,7 +183,7 @@ export const creatorPinMismatch = (
     return "its piece no longer matches the pin its creator's setup recorded";
   }
   if (cfcDocumentKey(target) === cfcDocumentKey(result)) return undefined;
-  const manifest = (pin as { internal?: unknown }).internal;
+  const manifest = readField(tx, result, ["internal"]);
   const named = Array.isArray(manifest) &&
     manifest.some((entry) => {
       const document = isObjectOrArray(entry)
@@ -192,7 +192,75 @@ export const creatorPinMismatch = (
       return document !== undefined &&
         cfcDocumentKey(document) === cfcDocumentKey(target);
     });
-  return named
-    ? undefined
-    : "it is not a document its piece's pinned manifest names";
+  return named ? undefined : "it is not a document its piece's manifest names";
+};
+
+/** A document a transaction read, as commit preparation sees the read. */
+export type PinRead = PinDocument & { path: readonly string[] };
+
+/**
+ * Whether the transaction that holds `tx` can know only `creator` writes
+ * `space`: the creator's own space, whose access list, where it has one,
+ * names no other principal who may write it. A space named for anyone else is
+ * not, whatever its list says, since its key is not the creator's alone.
+ */
+const writtenOnlyBy = (
+  tx: IExtendedStorageTransaction,
+  space: MemorySpace,
+  creator: string,
+): boolean => {
+  if (space !== creator) return false;
+  const acl = readField(tx, {
+    space,
+    id: aclDocId(space),
+    scope: normalizeCellScope(undefined),
+  }, ["value"]);
+  if (acl === undefined || acl === null) return true;
+  if (!isObjectOrArray(acl) || Array.isArray(acl)) return false;
+  return Object.entries(acl).every(([principal, capability]) =>
+    capability === "READ" || principal === creator
+  );
+};
+
+/**
+ * Why the reads `reads` of the transaction writing `target`, a document of
+ * the piece whose result document is `result`, may not feed a release of
+ * `creator`'s data, or `undefined` when they may: every payload read is of a
+ * document only the creator writes, of a document the piece's pin names (its
+ * argument and the documents of its space that argument reaches), or of
+ * `target` itself. Anything else in the piece's space is a document another
+ * writer can set, so what it holds would choose what is released in the
+ * creator's name: an intermediate output, a clock, a document an event names.
+ * Call only once {@link creatorPinMismatch} has found the piece matches its
+ * pin.
+ */
+export const creatorReleaseReadRefusal = (
+  tx: IExtendedStorageTransaction,
+  result: PinDocument,
+  target: PinDocument,
+  creator: string,
+  reads: Iterable<PinRead>,
+): string | undefined => {
+  const pin = storedCreatorPin(tx, result) as {
+    argumentValues?: readonly (readonly [string, string])[];
+  };
+  const pinned = new Set(
+    (pin.argumentValues ?? []).map(([key]) => key),
+  );
+  const creatorOnly = new Map<MemorySpace, boolean>();
+  for (const read of reads) {
+    // A read of one of the document's own members observes no payload.
+    if (read.path[0] !== "value") continue;
+    if (cfcDocumentKey(read) === cfcDocumentKey(target)) continue;
+    if (pinned.has(pinKey(read))) continue;
+    let only = creatorOnly.get(read.space);
+    if (only === undefined) {
+      only = writtenOnlyBy(tx, read.space, creator);
+      creatorOnly.set(read.space, only);
+    }
+    if (!only) {
+      return `it read ${read.id}, which neither ${creator} alone writes nor its piece's pin names`;
+    }
+  }
+  return undefined;
 };
