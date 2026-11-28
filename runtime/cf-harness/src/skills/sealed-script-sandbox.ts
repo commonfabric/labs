@@ -11,8 +11,9 @@
  * has none or is treated as able to cause anything.
  */
 
-import { isAbsolute, join, relative, SEPARATOR } from "@std/path";
+import { join, relative } from "@std/path";
 
+import { isHostPathWithinRoot } from "../run-continuation.ts";
 import type { RunscSandboxConfig } from "../sandbox/runsc.ts";
 
 /**
@@ -25,12 +26,11 @@ export const sandboxPathsUnderMounts = (
   hostPaths: readonly string[],
 ): string[] =>
   hostPaths.flatMap((hostPath) =>
-    mounts.flatMap((mount) => {
-      const inside = relative(mount.hostPath, hostPath);
-      const outside = isAbsolute(inside) || inside === ".." ||
-        inside.startsWith(`..${SEPARATOR}`);
-      return outside ? [] : [join(mount.sandboxPath, inside)];
-    })
+    mounts.flatMap((mount) =>
+      isHostPathWithinRoot(mount.hostPath, hostPath)
+        ? [join(mount.sandboxPath, relative(mount.hostPath, hostPath))]
+        : []
+    )
   );
 
 /**
