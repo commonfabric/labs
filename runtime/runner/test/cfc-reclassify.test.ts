@@ -351,6 +351,7 @@ describe("cfc-reclassify", () => {
       into?: Cell<unknown>;
       value?: unknown;
       pin?: boolean;
+      alsoRead?: { space: MemorySpace; name: string };
     } = {},
   ): Promise<{ derived: Cell<unknown>; error?: unknown }> => {
     const tx = runtime.edit();
@@ -358,6 +359,15 @@ describe("cfc-reclassify", () => {
       setCfcImplementationIdentity(tx, options.identity);
     }
     const secret = runtime.getCell<string>(space, source, undefined, tx).get();
+    if (options.alsoRead !== undefined) {
+      runtime.getCell(
+        options.alsoRead.space,
+        options.alsoRead.name,
+        undefined,
+        tx,
+      )
+        .get();
+    }
     const named = options.into?.getAsNormalizedFullLink() ?? (() => {
       const link = runtime.getCell(space, `derived-${names++}`)
         .getAsNormalizedFullLink();
@@ -409,6 +419,15 @@ describe("cfc-reclassify", () => {
     storedEntries(runtime, cell).flatMap((entry) =>
       entry.label.confidentiality ?? []
     );
+
+  /** The confidentiality of the value entries of the stored label of `cell`. */
+  const valueConfidentiality = (
+    runtime: Runtime,
+    cell: Cell<unknown>,
+  ): unknown[] =>
+    storedEntries(runtime, cell)
+      .filter((entry) => (entry as { observes?: string }).observes === "value")
+      .flatMap((entry) => entry.label.confidentiality ?? []);
 
   const released = (owner: Identity, at: MemorySpace = space) => ({
     anyOf: [cfcAtom.user(owner.did()), { ...POLICY, subject: at }],
@@ -713,6 +732,88 @@ describe("cfc-reclassify", () => {
       expect(storedConfidentiality(client, shared))
         .toContainEqual(cfcAtom.user(alice.did()));
     });
+
+    for (const runs of ["creator", "other"] as const) {
+      it(
+        runs === "creator"
+          ? "releases from a run that acts for the piece's creator"
+          : "releases nothing from a run that acts for another principal",
+        async () => {
+          const client = connect(alice);
+          const piece = await createPiece(client);
+          const source = await storeSecret(client, secretSchema(alice), "fix");
+          const { derived } = await deriveFrom(client, source, {
+            piece,
+            identity: writer(patternModule(piece)),
+          });
+          // The same module writes the document again, in a run of Alice's or
+          // in Bob's runtime, which acts for Bob as a handler he fires does.
+          const runtime = runs === "creator" ? client : connect(bob);
+          const again = runtime.getCellFromLink(
+            derived.getAsNormalizedFullLink(),
+          );
+          await again.sync();
+          await runtime.getCell(space, source).sync();
+          await runtime.getCellFromLink(piece.getAsNormalizedFullLink()).sync();
+          await runtime.getCellFromEntityId(
+            space,
+            cfcPolicyManifestDocId(artifact.policyDigest),
+            [],
+          ).sync();
+
+          const { derived: written, error } = await deriveFrom(
+            runtime,
+            source,
+            {
+              identity: writer(patternModule(piece)),
+              into: again,
+              value: "again!",
+            },
+          );
+
+          expect(error).toBeUndefined();
+          // The value entry, which this write sets. The existence entry keeps
+          // the label the document was created with (SC-4).
+          expect(
+            valueConfidentiality(runtime, written).some((clause) =>
+              releasesTo(clause, alice, space)
+            ),
+          ).toBe(runs === "creator");
+        },
+      );
+    }
+
+    for (const where of ["creator's", "other"] as const) {
+      it(
+        where === "creator's"
+          ? "releases from a read of a document in a space only its creator writes"
+          : "releases nothing from a read of a document another principal can write",
+        async () => {
+          const client = connect(alice);
+          const piece = await createPiece(client);
+          const source = await storeSecret(client, secretSchema(alice), "fix");
+          // A document outside the piece's argument, as an intermediate output
+          // or a clock is: in Alice's space, or in Bob's.
+          const at = where === "creator's" ? space : bob.did();
+          const name = `extra-${names++}`;
+          const seed = client.edit();
+          client.getCell(at, name, undefined, seed).set(5);
+          expect((await seed.commit().settled).error).toBeUndefined();
+
+          const { derived } = await deriveFrom(client, source, {
+            piece,
+            identity: writer(patternModule(piece)),
+            alsoRead: { space: at, name },
+          });
+
+          expect(
+            storedConfidentiality(client, derived).some((clause) =>
+              releasesTo(clause, alice, space)
+            ),
+          ).toBe(where === "creator's");
+        },
+      );
+    }
 
     it("releases from an argument whose links are written out of key order", async () => {
       const client = connect(alice);
