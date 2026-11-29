@@ -1,3 +1,7 @@
+/**
+ * Drives a job's private pattern preview. Requests leave the author workspace
+ * through an enforcing shell read. Only certified, requested artifacts return.
+ */
 import type { ToolOutputId } from "../contracts/tool-result.ts";
 import type { IFCLabel } from "@commonfabric/runner/cfc";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";

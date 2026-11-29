@@ -265,9 +265,9 @@ export interface HarnessToolContext {
    */
   requestClientActions?: HarnessClientActionRequester;
 
-  previewService?: Promise<
-    PreviewService
-  >;
+  /** The service owned by this root author job. */
+  previewService?: Promise<PreviewService>;
+
   sandbox: SandboxRuntime;
   hostProcessRunner: ProcessRunner;
 

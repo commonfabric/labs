@@ -506,7 +506,10 @@ export interface CreateHarnessEngineOptions
    * sessions too. A runtime the engine builds itself is always its own.
    */
   ownsSandboxRuntime?: boolean;
+
+  /** Start the worker only for a root job with its own native runtime. */
   patternPreview?: boolean;
+
   artifactStore?: HarnessArtifactStore;
   processRunner?: ProcessRunner;
 
@@ -1061,15 +1064,6 @@ export class CfHarnessEngine {
     } else {
       this.sandbox = options.sandboxRuntime;
     }
-    if (
-      options.patternPreview && options.sandboxRuntime === undefined &&
-      options.lineage?.role !== "subagent" &&
-      options.runState?.lineage?.role !== "subagent" &&
-      this.sandbox instanceof RunscSandboxRuntime
-    ) {
-      this.previewService = this.sandbox.startPatternPreview();
-      this.previewService.catch(() => {});
-    }
     this.#ownedNativeConfig = runscConfig;
     this.#sandboxRuntimeChoice = options.sandboxRuntimeChoice;
     this.#ownsSandbox = options.sandboxRuntime === undefined ||
@@ -1329,6 +1323,15 @@ export class CfHarnessEngine {
         now: this.#now(),
       });
     this.#outputSequence = this.#runState.toolOutputs.length;
+    if (
+      options.patternPreview && options.sandboxRuntime === undefined &&
+      options.lineage?.role !== "subagent" &&
+      options.runState?.lineage?.role !== "subagent" &&
+      this.sandbox instanceof RunscSandboxRuntime
+    ) {
+      this.previewService = this.sandbox.startPatternPreview();
+      this.previewService.catch(() => {});
+    }
   }
 
   getRunState(): HarnessRunState {

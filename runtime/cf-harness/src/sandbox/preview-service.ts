@@ -1,3 +1,7 @@
+/**
+ * Exchanges bounded frames with one offline service. A completed frame becomes
+ * observable only after the native control channel certifies this guest.
+ */
 import { cfcResultFromRunscSidecar } from "./runsc-cfc-result.ts";
 
 const limit = 64 * 1024 * 1024;
@@ -53,6 +57,8 @@ async function* frames(stream: ReadableStream<Uint8Array>) {
 
 /** A single background worker and its authenticated control channel, owned by one run. */
 export class PreviewService {
+  readonly #attest: () => Promise<boolean>;
+  readonly #stop: () => Promise<void>;
   readonly #writer;
   readonly #frames;
   readonly #ready;
@@ -63,9 +69,11 @@ export class PreviewService {
   constructor(
     stdin: WritableStream<Uint8Array>,
     stdout: ReadableStream<Uint8Array>,
-    private readonly attest: () => Promise<boolean>,
-    private readonly stop: () => Promise<void>,
+    attest: () => Promise<boolean>,
+    stop: () => Promise<void>,
   ) {
+    this.#attest = attest;
+    this.#stop = stop;
     this.#writer = stdin.getWriter();
     this.#frames = frames(stdout);
     this.#ready = this.#read().then((frame) => JSON.parse(frame).ready === true)
@@ -74,7 +82,7 @@ export class PreviewService {
 
   async #read() {
     const frame = await this.#frames.next();
-    if (frame.done || !await this.attest()) {
+    if (frame.done || !await this.#attest()) {
       throw new Error("preview unavailable");
     }
     return frame.value;
@@ -114,7 +122,7 @@ export class PreviewService {
   async #close() {
     this.#failed = true;
     const closed = this.#writer.close().catch(() => {});
-    await this.stop();
+    await this.#stop();
     await closed;
     await this.#frames.return(undefined);
   }

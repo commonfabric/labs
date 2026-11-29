@@ -233,8 +233,10 @@ export interface HarnessToolBackingAvailability {
   /** Whether the run was configured with a structured-result schema. */
   structuredResultAvailable?: boolean;
 
-  /** Whether the host supplied a milestone return channel. */
+  /** Whether this root job owns a pattern preview. */
   previewAvailable?: boolean;
+
+  /** Whether the host supplied a milestone return channel. */
   progressAvailable?: boolean;
 
   /** Whether the host opted this run in to asking the client to act. */
