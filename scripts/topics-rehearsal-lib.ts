@@ -290,9 +290,8 @@ export interface TopicsExport {
     topicsLinks: unknown[];
 
     /**
-     * The `names` map of a board that numbers its topics in one: each number
-     * to the stored link of the topic it names. Empty for a board that keeps
-     * no such map, which numbers its topics from a counter.
+     * The board's `names` map: each number to the stored link of the topic
+     * it names. Empty for a board whose input holds none.
      */
     names: Record<string, unknown>;
 

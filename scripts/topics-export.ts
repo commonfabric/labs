@@ -35,11 +35,12 @@
  * or back to one already followed, is listed in `unfollowed` and in the
  * summary, and the export goes on.
  *
- * The board is exported from either of its two forms. One that numbers its
- * topics in a `names` map has that map and its `topics` list recorded. One
- * that holds its topics in an indexed collection has neither in its input:
- * the collection's rows are in a database file of their own beside the space
- * store, which a snapshot of the store does not include. Such a board's
+ * The board is exported from either of its two forms, and its `names` map,
+ * each number to its topic, is recorded for both. One that holds its topics
+ * in a list has that `topics` list recorded. One that holds them in an
+ * indexed collection has no list in its input: the collection's rows are in
+ * a database file of their own beside the space store, which a snapshot of
+ * the store does not include. Such a board's
  * export names the collection's handle document, which every topic the board
  * created links from its `board` input, and the summary counts those topics.
  * Either way a topic's number is the `shortName` its own input stores.

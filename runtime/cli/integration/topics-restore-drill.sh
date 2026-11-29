@@ -217,12 +217,13 @@ COUNTS="$(jq -r '[(.topics | length), (.topics[0].content.comments | length)] | 
 [ "$COUNTS" = "$(printf '1\t2')" ] &&
   ok "export carries 1 topic with 2 comments" ||
   bad "unexpected export counts: $COUNTS"
-# This board keeps no `names` map and no list of its topics in its input: it
-# holds them in a collection, whose rows are in a database file of their own
-# that the snapshot does not include. The export names the collection's
-# handle document, and counts the topics whose `board` input links it.
-EXPORT_BOARD="$(jq -c '[.board.names, .board.topicsLinks, (.board.collection | type)]' "$WORK/export.json")"
-[ "$EXPORT_BOARD" = '[{},[],"string"]' ] &&
+# This board keeps no list of its topics in its input: it holds them in a
+# collection, whose rows are in a database file of their own that the snapshot
+# does not include. The export names the collection's handle document, and
+# counts the topics whose `board` input links it. The board's `names` map
+# holds the one topic under its number, for a slug bound to the map.
+EXPORT_BOARD="$(jq -c '[(.board.names | keys), .board.topicsLinks, (.board.collection | type)]' "$WORK/export.json")"
+[ "$EXPORT_BOARD" = '[["1"],[],"string"]' ] &&
   grep -q '1 topics linking its collection' "$WORK/export.log" &&
   ok "export records the board's collection and the topic linking it" ||
   bad "export records the board as $EXPORT_BOARD:

@@ -269,7 +269,8 @@ const COLLECTION_SLOT = "of:fid1:collection-slot";
 
 /**
  * The fixture's entities with the board holding its topics in an indexed
- * collection: its input holds a counter and no `names` map or `topics` list,
+ * collection, before its first create has written its `names` map: its input
+ * holds a counter and no `topics` list,
  * its result links the collection's handle through a document whose whole
  * value is a link, and the topic's `board` input links the handle.
  */
