@@ -29,7 +29,6 @@ import type {
 } from "@commonfabric/memory/v2";
 import type { SpaceSession } from "@commonfabric/memory/v2/client";
 import { ROUTED_HOLDINGS_LIMIT } from "@commonfabric/memory/v2/routed-limits";
-import { parseLink } from "@commonfabric/runner";
 import { settingsForDeployedClient } from "@commonfabric/runner/deployment-meta";
 import { namesInstancesByDefault } from "@commonfabric/runner/instance-naming";
 import {
@@ -37,7 +36,11 @@ import {
   type SessionFactory,
   storageAddressForHost,
 } from "@commonfabric/runner/storage/v2-remote-session";
-import { setModernCellRepConfig } from "@commonfabric/data-model/cell-rep";
+import {
+  isLinkRef,
+  linkRefPayload,
+  setModernCellRepConfig,
+} from "@commonfabric/data-model/cell-rep";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
@@ -778,10 +781,11 @@ function memberOf(stored: unknown, space: string): string | undefined {
   } catch {
     return undefined;
   }
-  const link = parseLink(decoded);
-  return link?.id !== undefined && link.path.length === 0 &&
-      (link.space === undefined || link.space === space)
-    ? link.id
+  if (!isLinkRef(decoded)) return undefined;
+  const { id, space: linked, path } = linkRefPayload(decoded);
+  return typeof id === "string" && Array.isArray(path) && path.length === 0 &&
+      (linked === undefined || linked === space)
+    ? id
     : undefined;
 }
 
