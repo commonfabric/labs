@@ -365,6 +365,23 @@ Section 5 changes how the client states its reads, not how they are matched.
 Net effect: disjoint-key writers no longer collide; same-key RMW, whole-container
 reads, keyset readers, and genuine value dependencies all still conflict.
 
+## A further user: the currency index
+
+A serving loop's currency index (server-side-execution/serving-loop.md §3b)
+decides whether a stored revision is ahead of one of its rows by this match.
+`revisionsTouchedSince()` in `v2/engine.ts` indexes what the revisions of
+one instance above a seq wrote as the conflict scan indexes the patches
+after a basis, leaf paths for a recursive read and parent-injected paths
+for a shallow one, and returns that a `set`, a `delete`, the first revision
+of an instance, an operation whose paths it cannot read, and a run past its
+bound touched every path. A row's paths are matched as a recursive or a
+shallow read is.
+
+The index stores each path cut to its first component, the name of a root
+field of the document, which is an object. So no row it stores names a
+path beneath an array, and the blind spot of the leaf-only matcher
+described above does not reach it.
+
 ## Related history
 
 This supersedes / composes prior spike PRs:
