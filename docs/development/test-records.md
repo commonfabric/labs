@@ -76,17 +76,19 @@ A silent merge is not evidence that the result is good. The driver settles only
 the hunks it has to resolve, and the merge behaves normally everywhere else, so
 it can drop a line one side deleted, and it can leave two copies of a line both
 sides appended. `deno task check-test-aliases` judges whatever the merge
-produced, and its message names what broke and where. Read that message rather
-than assuming which case you are in.
+produced, and its message names what broke. Read that message rather than
+assuming which case you are in.
 
 Resolve it on your branch rather than in the file's history. The gate takes its
 merge base against main, so on the merge ref every line already on main counts
 as committed and dropping one breaks append-only; the line you can still change
 is the one your branch added. What to do with it is a question about the
-renames, not about the files. Dropping it is the whole fix when the lines that
-remain already record where each test ended up, which is also the answer when
-your branch renamed a test back to an identity it already had. Append a
-replacement only when the remaining lines do not say where the test is now.
+renames, not about the files: dropping it is the whole fix when the lines that
+remain already resolve each test's old identities to where that test is now, and
+otherwise it is replaced by a line that does. Passing the gate is not the test of
+a resolution. Records filed under an old identity have to reach the test, and
+lines that leave one of them pointing somewhere else satisfy every rule here and
+lose the records.
 
 `deno task check-test-aliases` holds the directory to append-only,
 no-double-mapping, acyclic rules: each file only ever grows, none goes
