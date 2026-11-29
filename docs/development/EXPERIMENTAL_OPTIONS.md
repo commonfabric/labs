@@ -2673,12 +2673,16 @@ the per-epic implementation notes).
   runs read and which stored document instances they vouch for
   ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §3b).
   A commit above one of a slice's rows marks that slice where it wrote a
-  root field of the document the row names, a write to any root field but
-  `value` and the reconciliation record touching every one, and a marked
-  slice marks each slice of another piece that reads an instance it writes,
-  so one viewer's change marks nothing of another viewer's, and a follow
-  that records a later release time of the source a piece runs marks
-  nothing. `currency.pathSpared` counts the rows a commit was above and did
+  root field of the document the row names, or touched every one: a `set`,
+  a `delete`, the first revision of an instance, a write to the document's
+  root or to any root field but `value` and the reconciliation record, and
+  more revisions than are read. A row that names no paths, as one an
+  earlier build stored or one whose slice read the document's root does,
+  is marked by every commit to its instance. A marked slice marks each
+  slice of another piece that reads an instance it writes, so one viewer's
+  change marks nothing of another viewer's, and a follow that records a
+  later release time of the source a piece runs marks no row that names
+  paths. `currency.pathSpared` counts the rows a commit was above and did
   not mark. `record` stores the
   records, judges each eligible cold root, and loads every root regardless:
   `currency.servable` counts the roots the store could have served, and

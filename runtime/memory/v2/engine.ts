@@ -10297,20 +10297,35 @@ export type RevisionsTouched =
   };
 
 /**
- * What {@link revisionsTouchedSince} reads first of the revisions it is asked
- * about: how many there are, the bytes of their patch data, and the newest.
+ * The newest seqs of the revisions {@link revisionsTouchedSince} is asked
+ * about, newest first, at most `:revisions`: one more than its bound, so
+ * that a long history is not read to find that it passes the bound.
  */
-const SELECT_REVISIONS_TOUCHED_EXTENT = `
-SELECT COUNT(DISTINCT seq) AS revisions,
-  COALESCE(SUM(CASE WHEN op = 'patch' THEN length(data) ELSE 0 END), 0)
-    AS bytes,
-  MAX(seq) AS newest
+const SELECT_REVISIONS_TOUCHED_SEQS = `
+SELECT DISTINCT seq
 FROM revision
 WHERE branch = :branch
   AND id = :id
   AND scope_key = :scope_key
   AND seq > :after_seq
   AND seq <= :through_seq
+ORDER BY seq DESC
+LIMIT :revisions
+`;
+
+/**
+ * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound.
+ */
+const SELECT_REVISIONS_TOUCHED_BYTES = `
+SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+  AND op = 'patch'
 `;
 
 /** The revisions {@link revisionsTouchedSince} reads, newest first. */
@@ -10368,14 +10383,21 @@ export const revisionsTouchedSince = (
     after_seq: options.afterSeq,
     through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
   };
-  const extent = engine.prepare(SELECT_REVISIONS_TOUCHED_EXTENT).get(
+  const seqs = engine.prepare(SELECT_REVISIONS_TOUCHED_SEQS).all({
+    ...params,
+    revisions: options.limit.revisions + 1,
+  }) as Array<{ seq: number }>;
+  if (seqs.length === 0) return undefined;
+  const newest = seqs[0].seq;
+  if (seqs.length > options.limit.revisions) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
     params,
-  ) as { revisions: number; bytes: number; newest: number | null };
-  if (extent.newest === null) return undefined;
-  if (
-    extent.revisions > options.limit.revisions ||
-    extent.bytes > options.limit.bytes
-  ) return { whole: true, seq: extent.newest, reason: "revisions" };
+  ) as { bytes: number };
+  if (bytes > options.limit.bytes) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
   const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
     { seq: number; op: string; data: string | null }
   >;
