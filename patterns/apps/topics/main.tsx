@@ -25,15 +25,9 @@ import {
   type WritePolicyAnyOf,
 } from "commonfabric";
 
-import { isMemberName } from "../../product/collection-naming/allocator.ts";
 import type { MentionableRow } from "../../product/collection-naming/mentionable.ts";
 import {
-  createNamed,
-  type NamesMap,
-  namesTable,
-  type NamesTableRow,
   type NamingDeclaration,
-  recordNames,
   SEQUENCE_NAMING,
 } from "../../product/collection-naming/naming.ts";
 import Topic, {
@@ -77,9 +71,9 @@ export type {
 } from "./topic.tsx";
 
 /**
- * What a reader of the board's `topics` receives of each topic: the display
- * scalars, the body, and what it points at, and no verbs. Callers take a
- * Topic's address from `index` and reach its verbs on the Topic itself.
+ * What a reader following a listing row's `topic` reference receives of the
+ * topic: the display scalars, the body, and what it points at, and no verbs.
+ * A caller reaches a Topic's verbs on the Topic itself.
  *
  * Seven of the nine fields carry defaults so a missing path does not make the
  * whole array unreadable. Two do not, for different reasons: `createdAt` is
@@ -100,13 +94,13 @@ export interface TopicDemand extends TopicSummary {
 }
 
 export interface TopicsInput {
-  /** The board's member namespace: each name to the topic it names, held as an
-   * unread reference. `addTopic` writes one key per create and `backfillNames`
-   * one key per member it names; nothing rewrites the map whole. Reads as empty
-   * on a board from before it numbered anything, in the default form `NamesMap`
-   * explains. */
-  // deno-lint-ignore ban-types
-  names?: Writable<Default<NamesMap, {}>>;
+  /** The last number the board gave a topic, and 0 on a board that has filed
+   * none. `addTopic` and the composer's submit each read it, add one, write
+   * it back and give the new topic that number, in the transaction that
+   * creates the topic. Two creates at once both read it, so the second to
+   * commit runs again against the first one's write and takes the next
+   * number. */
+  lastNumber?: Writable<number | Default<0>>;
 }
 
 export interface AddTopicEvent {
@@ -143,64 +137,15 @@ export interface AddTopicResult {
    * resolve (`createdAt`, `createdBy`). */
   topic: TopicIndexRow;
 
-  /** The number the create allocated, as it was written to the namespace and
-   * passed into the topic. This is the one to read: the row IS the created
-   * topic, so reading its `shortName` waits for that piece to materialize. */
+  /** The number the create allocated, as it was passed into the topic. This
+   * is the one to read: `topic` is the created topic, so reading its
+   * `shortName` waits for that piece to materialize. */
   name: string;
 }
 
-/** What `backfillNames` takes: the agent running it. */
-export interface BackfillNamesEvent {
-  /** The agent running the backfill, checked as `addTopic` checks it. */
-  agentName: string;
-}
-
-/**
- * What `backfillNames` returns: three lists of numbers in filing order, which
- * together cover every topic of the collection the run could number.
- *
- * The split follows where each write lands, and three lists is what that
- * takes. The namespace is the board's own document, so `assigned` is what this
- * run wrote there. A topic's stored number is the topic's own document, which
- * only the topic can write, so the run reports which topics it found already
- * carrying theirs and which it asked — and cannot report the outcome of an
- * asking it just made. Those last two are a settled fact and an unconfirmed
- * request, and no one list says both: merge them and a run can no longer say
- * it is finished, merge either into `assigned` and a write to the topic's
- * document is reported as a write to the board's.
- *
- * `../../product/collection-naming/README.md` carries the library side: the two backfills,
- * and the `recordName` contract a member has to provide for `recordNames` to
- * reach it.
- */
-export interface BackfillNamesResult {
-  /** The numbers this run wrote into the namespace; empty when every topic was
-   * already in it, which is what a second run writes. */
-  assigned: string[];
-
-  /** The numbers of the topics that already report them. The run sent these
-   * topics nothing. */
-  named: string[];
-
-  /** The numbers this run asked topics to store, one `recordName` call each.
-   * None is confirmed: a send's effect is invisible to the transaction that
-   * makes it, so a topic here is one whose number is not stored YET as far as
-   * this run could see.
-   *
-   * Empty means the board is finished: every topic it holds reports its
-   * number. Non-empty is not a failure but the set to run the verb over again
-   * — the numbers that landed come back under `named`, and the rest are asked
-   * for again. A number allocated for a topic that has not stored it is still
-   * that topic's permanently, and `top/<n>` already reaches it. */
-  pending: string[];
-}
-
-/** One row of the board's compact discovery index: the topic itself, declared
- * through a title-and-scalars schema. The declared schema is the bound, so a
- * reader surveying the board expands no topic's prose, thread, or verbs.
- *
- * A row IS the topic it describes, so a row's own address is the topic's
- * address; nothing here carries a separate copy of it. */
+/** A topic through a title-and-scalars schema: what `addTopic` returns of the
+ * topic it created. The declared schema is the bound, so a reader of the
+ * result expands no prose, thread, or verbs. */
 export interface TopicIndexRow {
   title: string;
   createdAt: number;
@@ -298,7 +243,8 @@ const CARD_PAGE = 50;
  */
 const CARDS_SQL = `
   SELECT member_cf_link AS topic,
-    COALESCE(shortName, '') AS shortName, COALESCE(title, '') AS title,
+    COALESCE(CAST(number AS TEXT), '') AS shortName,
+    COALESCE(title, '') AS title,
     COALESCE(substr(body, 1, 400), '') AS lead,
     COALESCE(commentCount, 0) AS commentCount,
     COALESCE(authorKind, 'person') AS authorKind,
@@ -323,104 +269,66 @@ const cardRowsByActivity = lift(
 );
 
 /**
- * One row of the board's reference graph: a topic, and the topics that
- * mention it. Both sides are held as references and never read through.
- */
-export interface TopicCrossrefRow {
-  /** The topic this row is about. */
-  topic: unknown;
-
-  /** The topics that mention it, each once, in filing order. A topic that
-   * mentions itself is not among them. */
-  mentionedBy: unknown[];
-}
-
-/** A {@link TopicCrossrefRow} and the number of the topic it describes. */
-export interface TopicCrossrefNamedRow extends TopicCrossrefRow {
-  /** The number of the topic this row describes, absent for a topic with
-   * none. */
-  name?: string;
-}
-
-/** The rows of the board's reference graph, grouped by topic number. */
-export interface TopicCrossrefIndex {
-  /** Under each number, the rows of the topics that carry it. */
-  byName: Record<string, TopicCrossrefRow[]>;
-}
-
-/**
- * Every reference between two topics of the board, each pair once, ordered
- * by the mentioning topic's place in filing order. `target` is the mentioned
- * topic's reference as text, which is what `MEMBERS_SQL` returns as `key`.
- */
-const EDGES_SQL = `
-  SELECT e.target_cf_link AS target, e.source_cf_link AS source
-  FROM (
-    SELECT source_cf_link, target_cf_link FROM topics_mentioned
-    UNION
-    SELECT source_cf_link, target_cf_link FROM topics_mentions) e
-  JOIN topics s ON s.member_cf_link = e.source_cf_link
-  JOIN topics t ON t.member_cf_link = e.target_cf_link
-  WHERE e.source_cf_link <> e.target_cf_link
-  ORDER BY s.shortName IS NULL, CAST(s.shortName AS INTEGER), s.rowid`;
-
-/** A row of `EDGES_SQL`. */
-interface EdgeRow {
-  target: string;
-  source: OpaqueCell<TopicDemand>;
-}
-
-/**
- * The board's reference graph, one row per topic of `members` and in their
- * order, from the references `edges` lists.
- */
-export function crossrefRowsOf(
-  members: readonly MemberRow[],
-  edges: readonly EdgeRow[],
-): TopicCrossrefNamedRow[] {
-  const inbound = new Map<string, unknown[]>();
-  for (const edge of edges) {
-    const sources = inbound.get(edge.target);
-    if (sources === undefined) inbound.set(edge.target, [edge.source]);
-    else sources.push(edge.source);
-  }
-  return members.map((row) => ({
-    topic: row.topic,
-    mentionedBy: inbound.get(row.key) ?? [],
-    ...(row.shortName ? { name: row.shortName } : {}),
-  }));
-}
-
-/**
- * Groups `rows` by the number each carries. A row with no number, or with a
- * name that is not a member name (`isMemberName`), is filed nowhere, so no
- * group can be named by an `Object.prototype` member.
- */
-export function crossrefIndexOf(
-  rows: readonly TopicCrossrefNamedRow[],
-): TopicCrossrefIndex {
-  const byName: Record<string, TopicCrossrefRow[]> = {};
-  for (const { name, topic, mentionedBy } of rows) {
-    if (typeof name !== "string" || !isMemberName(name)) continue;
-    if (!Object.hasOwn(byName, name)) byName[name] = [];
-    byName[name].push({ topic, mentionedBy });
-  }
-  return { byName };
-}
-
-/**
  * Every topic of the board, in filing order: numbered topics by number, then
  * unnumbered topics in the order they joined the collection. A number is
  * allocated densely at filing, so it is the filing order of every topic that
  * has one. A topic `addTopic` has just created has no mirrored number until
  * it has been set up, and for that moment it sorts last, where its number
  * will put it.
+ *
+ * The columns carry the names the board's published lists are read by, so
+ * that each list is this query's rows and nothing is derived from them: a
+ * survey row's scalars, and a mention universe row's display name, title and
+ * `piece`. An unset column reads as the empty string or 0, which is what a
+ * topic that has not been set up yet shows.
  */
-const MEMBERS_SQL = `
-  SELECT member_cf_link AS topic, member_cf_link AS key,
-    COALESCE(title, '') AS title, COALESCE(shortName, '') AS shortName
+const LISTING_SQL = `
+  SELECT member_cf_link AS topic, member_cf_link AS piece,
+    COALESCE(NULLIF(trim(title), ''), '(untitled topic)') AS "$NAME",
+    COALESCE(title, '') AS title,
+    COALESCE(CAST(number AS TEXT), '') AS shortName,
+    COALESCE(createdAt, 0) AS createdAt,
+    COALESCE(commentCount, 0) AS commentCount,
+    COALESCE(lastActivityAt, 0) AS lastActivityAt,
+    COALESCE(authorKind, 'person') AS authorKind,
+    COALESCE(authorName, '') AS authorName
   FROM topics
-  ORDER BY shortName IS NULL, CAST(shortName AS INTEGER), rowid`;
+  ORDER BY number IS NULL, number, rowid`;
+
+/**
+ * A row of `LISTING_SQL`: one topic of the board as its collection mirrors
+ * it, which is one row of the board's `topics`, `index` and `mentionable`.
+ * Every field but the two references is a copy the collection holds, so a
+ * reader of a row reads no topic.
+ */
+export interface TopicListing {
+  /** The topic, as a reference: its address is the one to pass as the piece
+   * for the topic's own reads and verbs. */
+  topic: OpaqueCell<TopicDemand>;
+
+  /** The topic again, under the name a mention universe row carries its
+   * member by. */
+  piece: OpaqueCell<TopicDemand>;
+
+  /** The topic's display name: its title, or `(untitled topic)`. */
+  [NAME]: string;
+  title: string;
+
+  /** The board's number for the topic, or the empty string for a topic the
+   * collection holds no number for. */
+  shortName: string;
+  createdAt: number;
+  commentCount: number;
+
+  /** When the topic was last active, or 0 where it stores no such time. */
+  lastActivityAt: number;
+
+  /** Who filed the topic, as the create stored it: `person`, `agent` or
+   * `legacy`, and the name. A topic that stores no author reads as a person
+   * with the empty name, which `topicAuthorLabel()` renders as `someone`. */
+  authorKind: string;
+  authorName: string;
+}
 
 /** A row of `CARDS_SQL`: one topic's mirrored scalars and its reference. */
 export interface CardSource {
@@ -444,24 +352,6 @@ export interface CardSource {
  * topic.
  */
 export type CardFields = Omit<CardSource, "topic"> & { topic: unknown };
-
-/** A row of `MEMBERS_SQL`: a topic's reference, title and number. */
-interface MemberRow {
-  topic: OpaqueCell<TopicDemand>;
-
-  /** The topic's reference as text, which references between topics are
-   * grouped by. */
-  key: string;
-  title: string;
-  shortName: string;
-}
-
-/** The settled or pending rows of a query. */
-interface Rows<Row> {
-  pending: boolean;
-  result?: Row[];
-  error?: unknown;
-}
 
 /**
  * The cards of `rows`, in the order given: each row's strings, formatted as a
@@ -499,13 +389,11 @@ export interface TopicsOutput {
   [NAME]: string;
   [UI]: VNode;
 
-  /** The board's topics, in filing order, through the display scalars and
-   * what each points at, and no verbs. Read out of the board's collection, so
-   * reading it reads every topic's reference. A caller that means to mutate a
-   * topic addresses the topic itself, where its own schema governs. Survey
-   * through `index` instead; read this when you already know which topic you
-   * are expanding. */
-  topics: TopicDemand[];
+  /** The board's topics, in filing order: one row per topic, read out of the
+   * board's collection, carrying the topic as a reference beside the scalars
+   * a listing shows. The same rows as `index`. A caller that means to read or
+   * mutate a topic addresses the topic itself, by the row's `topic`. */
+  topics?: TopicListing[] | Default<[]>;
 
   /** The board's topics as a collection: what `addTopic` adds to, and what a
    * topic asks which topics mention it. Published so a topic composed outside
@@ -521,19 +409,7 @@ export interface TopicsOutput {
    * none. A reader of the universe expands no topic, and a `#42` query finds
    * a member without expanding one; see `MentionableRow` in
    * `../../product/collection-naming/mentionable.ts`. */
-  mentionable: MentionableRow[] | Default<[]>;
-
-  /** The namespace itself: each name to the topic it names. A slug pointing
-   * here is what makes a member addressable as `<collection>/<name>`.
-   * Published under the default its input carries. */
-  // deno-lint-ignore ban-types
-  names: Default<NamesMap, {}>;
-
-  /** The names table, one row per numbered member: what `nameOf` reads to find
-   * the number the board gives a topic by identity, including a topic whose own
-   * `shortName` is absent. No topic reads it — a topic reports the number it
-   * stores — so this is published for a caller doing that reverse lookup. */
-  namesTable: NamesTableRow[] | Default<[]>;
+  mentionable?: MentionableRow[] | Default<[]>;
 
   /** What the board declares about its names, for a consumer deciding whether
    * a name may be held rather than an identity. */
@@ -542,21 +418,12 @@ export interface TopicsOutput {
   /** How many topics the board's collection holds. */
   topicCount: number;
 
-  /** The board's reference graph, one row per topic in filing order: the
-   * topic, and the topics that mention it. Read out of the board's
-   * collection, and derived only for a reader that asks for it: a topic
-   * asks the collection for its own backlinks and does not read this. */
-  crossrefs: TopicCrossrefNamedRow[] | Default<[]>;
-
-  /** `crossrefs` grouped by topic number: under each number, the rows of the
-   * topics carrying it. */
-  crossrefIndex: TopicCrossrefIndex;
-
-  /** The full-board survey surface: one bounded row per topic, carrying the
-   * scalars a survey reads. A row IS its topic, so a row's own address is the
-   * topic's — `--select index[].@` reads it, and an index into this array is
-   * not a stable address. */
-  index: TopicIndexRow[] | Default<[]>;
+  /** The full-board survey surface: one row per topic, in filing order,
+   * carrying the scalars a survey reads and the topic as a reference. The
+   * rows are copies the board's collection holds, so reading them reads no
+   * topic; `--select topic@,title` reads each topic's address beside its
+   * title. */
+  index?: TopicListing[] | Default<[]>;
 
   /** Session-local draft for the footer composer (exposed for embedding and
    * headless driving, like the chat exemplar's drafts). */
@@ -567,18 +434,6 @@ export interface TopicsOutput {
    * finishes a create. Returns the created topic as its survey row — the
    * reference plus the write-time facts the pattern resolved. */
   addTopic: Stream<AddTopicEvent, AddTopicResult>;
-
-  /** Number every topic the collection holds that the namespace does not, in
-   * filing order, and ask every topic that reports no number to store the one
-   * the namespace holds for it. Every way of filing a topic numbers it, so a
-   * run finds work only where the namespace lacks a topic the collection
-   * holds. Refused while the board's topics have not loaded, since a run over
-   * rows that have not arrived would report the board finished. Idempotent: a
-   * run over topics that all report their numbers writes nothing and sends
-   * nothing. What one run cannot confirm is the asking, so
-   * the result separates the topics it found numbered from the ones it asked,
-   * and running it again completes whichever asking did not land. */
-  backfillNames: Stream<BackfillNamesEvent, BackfillNamesResult>;
 
   /** Submit the footer composer as the current viewer's canonical Profile. */
   submitTopic: Stream<void>;
@@ -595,41 +450,38 @@ export const submitProfileTopic = handler<void, {
   /** The mention universe, declared at the child's own demand — the three
    * strings a universe entry carries. Handed to the new topic as it arrives;
    * nothing here reads an entry. */
-  mentionable: ReadonlyCell<TopicMentionable[] | Default<[]>>;
+  mentionable?: ReadonlyCell<TopicMentionable[] | Default<[]>>;
 
-  /** The namespace, written one key per create. Read for its keys and written
-   * at one of them inside this handler, so the allocation and the add are one
-   * transaction. */
-  // deno-lint-ignore ban-types
-  names: Writable<Default<NamesMap, {}>>;
+  /** The last number the board gave a topic. Read and written inside this
+   * handler, so the number and the add are one transaction. */
+  lastNumber: Writable<number | Default<0>>;
   newTitle: Writable<string>;
   profileName: string;
-}>((_, { board, mentionable, names, newTitle, profileName }) => {
+}>((_, { board, mentionable, lastNumber, newTitle, profileName }) => {
   const trimmed = newTitle.get().trim();
   const author = topicAuthorFromPerson(profileName);
   if (!trimmed || !author) return;
   // The number, the create, and the add are one transaction, as they are in
   // `addTopic`: no reader observes the topic without its number, and a
-  // concurrent create serializes on the map's keys rather than taking the
-  // same one.
+  // concurrent create runs again against this one's write to the counter
+  // rather than taking the same number.
   const filedAt = Date.now();
-  const { member: piece } = createNamed(names, (allocated) =>
-    Topic({
-      topicStateVersion: TOPIC_STATE_VERSION,
-      title: trimmed,
-      createdAt: filedAt,
-      // Kept by the topic's verbs from here on; a new topic has no comment and
-      // no activity but its creation.
-      commentCount: 0,
-      lastActivityAt: filedAt,
-      createdBy: author,
-      // The number this create allocated, stored with the topic, which is
-      // what lets the topic report it without reading the board.
-      shortName: allocated,
-      // Same wiring `addTopic` gives its children.
-      mentionable,
-      board,
-    }));
+  const piece = Topic({
+    topicStateVersion: TOPIC_STATE_VERSION,
+    title: trimmed,
+    createdAt: filedAt,
+    // Kept by the topic's verbs from here on; a new topic has no comment and
+    // no activity but its creation.
+    commentCount: 0,
+    lastActivityAt: filedAt,
+    createdBy: author,
+    // The number this create allocated, stored with the topic, which is what
+    // lets the topic report it without reading the board.
+    shortName: nextNumber(lastNumber),
+    // Same wiring `addTopic` gives its children.
+    mentionable,
+    board,
+  });
   board.add("topics", piece);
   newTitle.set("");
 });
@@ -640,11 +492,27 @@ interface BoardCreateState {
   board: TopicBoard;
 
   /** The mention universe, handed to the new topic as it arrives. */
-  mentionable: ReadonlyCell<TopicMentionable[] | Default<[]>>;
+  mentionable?: ReadonlyCell<TopicMentionable[] | Default<[]>>;
 
-  /** The namespace, written one key per create. */
-  // deno-lint-ignore ban-types
-  names: Writable<Default<NamesMap, {}>>;
+  /** The last number the board gave a topic. */
+  lastNumber: Writable<number | Default<0>>;
+}
+
+/**
+ * Takes the board's next number: one more than `lastNumber` holds, which it
+ * then holds. Returns the number as the decimal string a topic stores.
+ *
+ * The read and the write are the caller's transaction's, which is what makes
+ * a number unique: of two creates that read the same value, the second to
+ * commit is run again against the first one's write.
+ */
+function nextNumber(lastNumber: Writable<number | Default<0>>): string {
+  const last = lastNumber.get();
+  if (!Number.isSafeInteger(last) || last < 0) {
+    throw new Error(`The board's last number is not a count: ${last}`);
+  }
+  lastNumber.set(last + 1);
+  return String(last + 1);
 }
 
 /** Files a topic: the number, the create and the add, in one transaction. */
@@ -654,78 +522,46 @@ const addTopicHandler = handler<
   AddTopicResult
 >((
   { title, body, agentName },
-  { board, mentionable, names },
+  { board, mentionable, lastNumber },
 ) => {
   const trimmed = (title ?? "").trim();
   const author = topicAuthorFromAgent(agentName) ??
     rejectMutation("addTopic", "agentName must be non-blank");
   if (!trimmed) rejectMutation("addTopic", "title must be non-empty");
   // The number, the create, and the add are one transaction: the topic is
-  // built holding the number the map records it under, no reader observes the
-  // topic without its number, and a concurrent create serializes on the
-  // map's keys, re-running with the next number rather than taking the same
-  // one.
+  // built holding its number, no reader observes the topic without it, and a
+  // concurrent create runs again against this one's write to the counter,
+  // taking the next number rather than the same one.
   const filedAt = Date.now();
-  const { name, member: piece } = createNamed(names, (allocated) =>
-    Topic({
-      topicStateVersion: TOPIC_STATE_VERSION,
-      title: trimmed,
-      // Body at create is part of the create's atomic unit; created-with is
-      // not an update, so bodyUpdatedBy/At stay unset (createdBy covers it).
-      // Preserved verbatim, matching setBody and the UI save path — trimming
-      // would corrupt whitespace-sensitive Markdown (indented code blocks).
-      body: body ?? "",
-      createdAt: filedAt,
-      // Kept by the topic's verbs from here on; a new topic has no comment
-      // and no activity but its creation.
-      commentCount: 0,
-      lastActivityAt: filedAt,
-      createdBy: author,
-      // The number this create allocated, stored with the topic, which is
-      // what lets the topic report it without reading the board.
-      shortName: allocated,
-      // The board's mention universe, which the editor autocompletes over.
-      mentionable,
-      // The board's collection, which the topic asks for the topics that
-      // mention it.
-      board,
-    }));
+  const name = nextNumber(lastNumber);
+  const piece = Topic({
+    topicStateVersion: TOPIC_STATE_VERSION,
+    title: trimmed,
+    // Body at create is part of the create's atomic unit; created-with is
+    // not an update, so bodyUpdatedBy/At stay unset (createdBy covers it).
+    // Preserved verbatim, matching setBody and the UI save path — trimming
+    // would corrupt whitespace-sensitive Markdown (indented code blocks).
+    body: body ?? "",
+    createdAt: filedAt,
+    // Kept by the topic's verbs from here on; a new topic has no comment
+    // and no activity but its creation.
+    commentCount: 0,
+    lastActivityAt: filedAt,
+    createdBy: author,
+    // The number this create allocated, stored with the topic, which is
+    // what lets the topic report it without reading the board.
+    shortName: name,
+    // The board's mention universe, which the editor autocompletes over.
+    mentionable,
+    // The board's collection, which the topic asks for the topics that
+    // mention it.
+    board,
+  });
   // The session composer draft is `submitTopic`'s to clear; a headless
   // create has no draft.
   board.add("topics", piece);
   return { topic: piece, name };
 });
-
-/**
- * Numbers the topics of the collection that the namespace lacks. Refuses to
- * run before the query listing them has returned: over rows that have not
- * arrived it would find no topic, write nothing, and report the board
- * finished.
- */
-const backfillNamesHandler = handler<
-  BackfillNamesEvent,
-  Pick<BoardCreateState, "names"> & {
-    /** The topics the board's collection holds, in filing order. */
-    members: Writable<TopicDemand[] | Default<[]>>;
-
-    /** Whether the query `members` is read out of has returned. */
-    membersLoaded: boolean;
-  },
-  BackfillNamesResult
->(
-  ({ agentName }, { names, members, membersLoaded }) => {
-    if (!topicAuthorFromAgent(agentName)) {
-      rejectMutation("backfillNames", "agentName must be non-blank");
-    }
-    if (!membersLoaded) {
-      rejectMutation(
-        "backfillNames",
-        "the board's topics have not loaded yet; run it again",
-      );
-    }
-    return recordNames(members, names);
-  },
-);
 
 /**
  * The count a write to the board also advances, and who may advance it. A
@@ -745,7 +581,7 @@ const showMoreCards = handler<void, { shown: Writable<number> }>(
   },
 );
 
-export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
+export default pattern<TopicsInput, TopicsOutput>(({ lastNumber }) => {
   const newTitle = new Writable.perSession("");
   // How many cards this session is looking at. A board is read most recent
   // first, so a session that wants older topics asks for them a page at a
@@ -762,7 +598,10 @@ export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
       columns: {
         title: "text",
         body: "text",
-        shortName: "text",
+        // The topic's number, which the topic stores as the decimal string
+        // `shortName`. The column's integer affinity stores that string as
+        // an integer, so a number is looked up and ordered as one.
+        number: { type: "integer", path: ["shortName"] },
         createdAt: "integer",
         commentCount: "integer",
         lastActivityAt: "integer",
@@ -773,6 +612,8 @@ export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
       // stores; `mentions` is what the topic derives from that, its prose and
       // its links, once it has run.
       relations: ["mentioned", "mentions"],
+      // A topic is looked up by its number: `WHERE number = :n`.
+      indexes: [["number"]],
     },
   }, { guard });
 
@@ -798,39 +639,10 @@ export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
   );
   const showMore = showMoreCards({ shown });
 
-  // Every topic, in filing order: the references behind `topics` and `index`,
-  // and the rows of the mention universe every child's editor autocompletes
-  // over.
-  const members: Rows<MemberRow> = board.query<MemberRow>(MEMBERS_SQL);
-  // HACK, as in the topic pattern: the rows hold references, and the
-  // assertion states what a reader following one receives.
-  const topicList = computed(() => {
-    const listedTopics: unknown[] = (members.result ?? []).map((row) =>
-      row.topic
-    );
-    return listedTopics as TopicDemand[];
-  });
-  const mentionable = computed<MentionableRow[]>(() =>
-    (members.result ?? []).map((row) => ({
-      [NAME]: row.title.trim() || "(untitled topic)",
-      title: row.title,
-      shortName: row.shortName,
-      piece: row.topic,
-    }))
-  );
-  // The reference graph as rows, for a reader that asks for the whole of it.
-  const edges = board.query<EdgeRow>(EDGES_SQL);
-  const crossrefs = computed<TopicCrossrefNamedRow[]>(() =>
-    crossrefRowsOf(members.result ?? [], edges.result ?? [])
-  );
-  const crossrefIndex = computed<TopicCrossrefIndex>(() =>
-    crossrefIndexOf(
-      crossrefRowsOf(members.result ?? [], edges.result ?? []),
-    )
-  );
-  // Derived once for the whole board, for a caller's reverse lookup by
-  // identity; no topic reads it.
-  const table = namesTable({ names });
+  // Every topic, in filing order. The rows are the board's `topics`, `index`
+  // and `mentionable` as they stand, and the mention universe every child's
+  // editor autocompletes over.
+  const listing = board.query<TopicListing>(LISTING_SQL);
 
   // Browser authorship comes from the current viewer's canonical Profile.
   // CLI streams below remain wish-free: agents sign each mutation in the
@@ -848,20 +660,16 @@ export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
   const profileName = profileWish.result?.name ?? "";
   const hasProfile = profileName.trim().length > 0;
 
-  const addTopic = addTopicHandler({ board, mentionable, names });
-  // A members query that has not returned has no result yet, which is not a
-  // board of no topics.
-  const membersLoaded = computed<boolean>(() => members.result !== undefined);
-  const backfill = backfillNamesHandler({
-    names,
-    members: topicList,
-    membersLoaded,
+  const addTopic = addTopicHandler({
+    board,
+    mentionable: listing.result,
+    lastNumber,
   });
 
   const submitTopic = submitProfileTopic({
     board,
-    mentionable,
-    names,
+    mentionable: listing.result,
+    lastNumber,
     newTitle,
     profileName,
   });
@@ -964,24 +772,16 @@ export default pattern<TopicsInput, TopicsOutput>(({ names }) => {
         </cf-screen>
       </cf-theme>
     ),
-    topics: topicList,
+    topics: listing.result,
     board,
-    mentionable,
-    names,
-    namesTable: table,
+    mentionable: listing.result,
     // The sequence policy, claiming no name for the board: what it is bound
     // as is decided where the binding is made.
     naming: SEQUENCE_NAMING,
     topicCount,
-    crossrefs,
-    crossrefIndex,
-    // The topics themselves, declared through the index's narrow row schema:
-    // a row's address is the topic's address, so a survey and a follow-up read
-    // name the same document.
-    index: topicList,
+    index: listing.result,
     newTitle,
     addTopic,
-    backfillNames: backfill,
     submitTopic,
   };
 });

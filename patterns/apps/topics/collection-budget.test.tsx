@@ -15,9 +15,8 @@
  * re-reads, one for each topic that mentions it. That is the collection's
  * documented cost and is not bounded here.
  */
-import { action, assert, pattern, TESTS, Writable } from "commonfabric";
-import { type NamesMap } from "../../product/collection-naming/naming.ts";
-import Topics from "./main.tsx";
+import { action, assert, pattern, TESTS, type Writable } from "commonfabric";
+import Topics, { type TopicPiece } from "./main.tsx";
 
 /**
  * The most documents one topic's row is read from: its own, and one for each
@@ -27,10 +26,12 @@ const WIDEST_ROW = 8;
 
 export default pattern(() => {
   // The topics are filed through the board, which adds each to its
-  // collection, and the namespace holds each one under its number, which is
-  // where the test reaches a topic's `mention` verb. `1` is the hub.
-  const names = new Writable<NamesMap>({});
-  const board = Topics({ names });
+  // collection, and the collection is asked for them in number order, which
+  // is where the test reaches a topic's `mention` verb. The first is the hub.
+  const board = Topics({});
+  const filed = board.board.query<{ topic: Writable<TopicPiece> }>(
+    "SELECT member_cf_link AS topic FROM topics ORDER BY number",
+  );
 
   // The documents recorded for the topic recorded with the most.
   const widest = board.board.query<{ docs: number }>(`
@@ -46,9 +47,11 @@ export default pattern(() => {
     }
   });
   const action_three_spokes_mention_the_hub = action(() => {
-    const hub = names.key("1").resolveAsCell();
-    for (const name of ["2", "3", "4"]) {
-      names.key(name).resolveAsCell().key("mention").send({ topic: hub });
+    const rows = filed.result ?? [];
+    for (const spoke of [1, 2, 3]) {
+      rows[spoke].topic.resolveAsCell().key("mention").send({
+        topic: rows[0].topic.resolveAsCell(),
+      });
     }
   });
   const assert_small_board_is_within_the_bound = assert(() =>
@@ -64,9 +67,11 @@ export default pattern(() => {
     }
   });
   const action_three_more_spokes_mention_the_hub = action(() => {
-    const hub = names.key("1").resolveAsCell();
-    for (const name of ["5", "6", "7"]) {
-      names.key(name).resolveAsCell().key("mention").send({ topic: hub });
+    const rows = filed.result ?? [];
+    for (const spoke of [4, 5, 6]) {
+      rows[spoke].topic.resolveAsCell().key("mention").send({
+        topic: rows[0].topic.resolveAsCell(),
+      });
     }
   });
   // Twice the mentions of the hub, and no topic's row is read from more.

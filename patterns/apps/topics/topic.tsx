@@ -469,15 +469,14 @@ export interface TopicInput {
 
   /**
    * The number the board calls this topic by, stored here and published as
-   * the topic's `shortName`. The board's create allocates it over the board's
-   * namespace and passes it in, in the transaction that creates the topic;
-   * `recordName` writes it onto a topic filed before the board numbered
-   * anything. A number is permanent and never reused, so this copy stays the
-   * number the board's namespace holds for the topic.
+   * the topic's `shortName`. The board's create takes the next number from
+   * the board's counter and passes it in, in the transaction that creates the
+   * topic; `recordName` writes one onto a topic created without. A number is
+   * permanent and never reused. The board's collection mirrors this field as
+   * the topic's number, so this is the only place the number is stored.
    *
-   * Absent on a topic nobody has numbered: one filed before the namespace
-   * existed and not yet recorded, and one composed with no board at all. Such
-   * a topic publishes no number and renders without failing.
+   * Absent on a topic nobody has numbered, such as one composed with no board
+   * at all. Such a topic publishes no number and renders without failing.
    *
    * Plain rather than `Writable`, because every reader of it wants the string
    * — the topic's own report of its number, a board's row demand, a mention
@@ -487,10 +486,10 @@ export interface TopicInput {
   shortName?: string;
 }
 
-/** What `recordName` takes: the number the board allocated for this topic. */
+/** What `recordName` takes: the number to store on this topic. */
 export interface RecordNameEvent {
   /**
-   * The number to store, as the board's namespace holds it. Required, and
+   * The number to store. Required, and
    * checked against the name grammar rather than stored as given: a topic has
    * no way to derive its own number, so a caller that could omit this would be
    * asking the topic to invent one.
@@ -575,7 +574,7 @@ export const MENTIONED_BY_SQL = `
     UNION
     SELECT source_cf_link FROM topics_mentions
     WHERE target_cf_link = :self_cf_link)
-  ORDER BY m.shortName IS NULL, CAST(m.shortName AS INTEGER), m.rowid
+  ORDER BY m.number IS NULL, m.number, m.rowid
   LIMIT 200`;
 
 /**
@@ -893,19 +892,16 @@ export interface TopicOutput extends TopicPiece {
    *
    * Idempotent, and permanent: a call naming the stored number writes nothing
    * and reports `wrote: false`, and a call naming a different one is refused.
-   * The board's `backfillNames` sends this verb one event per topic it holds
-   * that reports no number, and an operator can send it directly.
+   * A board's own creates pass the number in, so nothing on the board sends
+   * this verb; an operator sends it to a topic created without a number.
    *
-   * THE NUMBER MUST BE THE ONE THE BOARD'S NAMESPACE HOLDS FOR THIS TOPIC, and
-   * the verb cannot check that: a topic holds no namespace to look itself up
-   * in, and giving it one is the board-derived table this design exists to
-   * remove — `shortName` above says why. So the check is the caller's, and
-   * `cf cell get --cell <board> names` is where the answer is. A number the
-   * board did not allocate is stored as readily as one it did, and a number is
-   * permanent: the step then allocates a different one, writes it into the
-   * namespace, and is refused here for as long as the disagreement stands, so
-   * `top/<n>` and the topic's own badge name different numbers and nothing in
-   * the board reconciles them. The repair is by hand.
+   * THE NUMBER MUST BE ONE NO OTHER TOPIC OF THE BOARD STORES, and the verb
+   * cannot check that: a topic reads nothing of its board to hold its number.
+   * The check is the caller's, and a query of the board's collection for the
+   * number is where the answer is. The board's collection mirrors whatever a
+   * topic stores, so two topics storing one number are both listed under it,
+   * and the board's counter does not move: a number above it is given out
+   * again by a later create. The repair is by hand.
    *
    * Outside the projection for the reason `removeComment` states: a board
    * stores `TopicPiece`, so a required verb added there would refuse every
