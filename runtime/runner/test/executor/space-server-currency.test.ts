@@ -221,6 +221,36 @@ const ENCLOSING_PROGRAM: RuntimeProgram = {
 };
 
 /**
+ * A piece that encloses another and hands it no input: the inner piece derives
+ * `doubled` from a cell of its own, `n`, so its stored argument holds no link
+ * into the outer piece, and a load of the inner piece's root finds no piece
+ * that encloses it.
+ */
+const UNLINKED_ENCLOSING_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, pattern, Writable } from 'commonfabric';",
+      "const Inner = pattern<",
+      "  Record<string, never>,",
+      "  { n: Writable<number>; doubled: number }",
+      ">(() => {",
+      "  const n = Writable.of<number>(2);",
+      "  return { n, doubled: computed(() => n.get() * 2) };",
+      "});",
+      "export default pattern<",
+      "  { extra: number },",
+      "  { inner: { n: number; doubled: number }; tripled: number }",
+      ">(({ extra }) => ({",
+      "  inner: Inner({}),",
+      "  tripled: computed(() => extra * 3),",
+      "}));",
+    ].join("\n"),
+  }],
+};
+
+/**
  * A piece with one derived output, `items`, a list of two rows computed from
  * its `value`. The lift writes each row through `Writable.for(...).set()`,
  * which stores it as a document of its own that carries neither a back-link
@@ -1641,6 +1671,127 @@ describe("SpaceServer", () => {
         await settled();
 
         expect(await innerServable()).toEqual([inner.id]);
+      });
+
+      it("starts an enclosing piece for a stale piece beneath it that an earlier tenure started alone, under `skip`", async () => {
+        host = newHost("skip");
+        const setup = openRuntime(setupSigner);
+        const compiled = await setup.patternManager.compilePattern(
+          UNLINKED_ENCLOSING_PROGRAM,
+          { space },
+        );
+        const argument = setup.getCell<{ extra: number }>(
+          space,
+          "currency unlinked argument",
+          compiled.argumentSchema,
+        );
+        const result = setup.getCell<
+          { inner: { n: number; doubled: number }; tripled: number }
+        >(space, "currency unlinked result", compiled.resultSchema);
+        const tx = setup.edit();
+        argument.withTx(tx).set({ extra: 1 });
+        setup.run(tx, compiled, argument, result);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await result.pull();
+        const documentOf = (cell: { getAsNormalizedFullLink(): unknown }) =>
+          ({
+            ...cell.getAsNormalizedFullLink() as NormalizedFullLink,
+            path: [],
+          }) as NormalizedFullLink;
+        const outer = result.getAsNormalizedFullLink();
+        const inner = documentOf(result.key("inner").resolveAsCell());
+        const tripled = documentOf(result.key("tripled").resolveAsCell());
+        const doubled = documentOf(
+          result.key("inner").key("doubled").resolveAsCell(),
+        );
+        const n = result.key("inner").key("n").resolveAsCell()
+          .getAsNormalizedFullLink();
+        setup.runner.stop(result);
+        await setup.idle();
+        await setup.storageManager.synced();
+        await closeLastRuntime();
+
+        /** Sets the inner piece's `n`, as a runtime that runs nothing. */
+        const setSource = async (value: number) => {
+          const writer = openRuntime(setupSigner);
+          const cell = writer.getCellFromLink<number>(
+            { space, id: n.id, path: n.path } as NormalizedFullLink,
+            { type: "number" },
+          );
+          await cell.sync();
+          const tx = writer.edit();
+          cell.withTx(tx).set(value);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          await writer.storageManager.synced();
+          await closeLastRuntime();
+        };
+        /** What the store holds of the inner piece's `doubled`. */
+        const storedDoubled = async () =>
+          (Engine.read(await server.engineForSpace(space), {
+            id: doubled.id,
+            scopeKey: "space",
+          }) as { value?: unknown } | null)?.value;
+        /** The pieces the index records as enclosing the inner piece. */
+        const enclosing = async () =>
+          ((await server.engineForSpace(space)).prepare(
+            "SELECT root FROM currency_under WHERE piece = :piece",
+          ).all({ piece: inner.id }) as Array<{ root: string }>).map((row) =>
+            row.root
+          );
+
+        // The first viewer watches the outer piece, and reaches the inner
+        // piece's output through it: the inner piece is no root of theirs.
+        const outerView: Demanded[] = [
+          { link: outer, root: true },
+          { link: tripled, root: false },
+          { link: doubled, root: false },
+        ];
+        await demand(...outerView);
+        await awaitEach(cycles, () => serves(outer));
+        await settled();
+        expect(await enclosing()).toEqual([outer.id]);
+        await host.spaceServer(space)!.park("test-park");
+
+        // The second viewer watches the inner piece alone, after its input
+        // changed, so the inner piece starts with no piece enclosing it in
+        // that tenure.
+        demanded = [
+          { link: inner, root: true },
+          { link: doubled, root: false },
+        ];
+        const first = servingRuntime;
+        await setSource(3);
+        await awaitEach(
+          cycles,
+          () => servingRuntime !== first && serves(inner),
+        );
+        await settled();
+        expect(serves(outer)).toBe(false);
+        expect(await storedDoubled()).toBe(6);
+        await host.spaceServer(space)!.park("test-park");
+
+        // The first viewer returns after the inner piece's input changed
+        // again. Only a start of the outer piece runs the inner one for
+        // them, so the store cannot serve the outer root.
+        const served = host.stats().currency.servedFromStore;
+        const second = servingRuntime;
+        demanded = outerView;
+        await setSource(4);
+        await awaitEach(
+          cycles,
+          () =>
+            servingRuntime !== second &&
+            (serves(outer) ||
+              host!.stats().currency.servedFromStore > served),
+        );
+        await settled();
+
+        expect({
+          outerRuns: serves(outer),
+          doubled: await storedDoubled(),
+          servedFromStore: host.stats().currency.servedFromStore - served,
+        }).toEqual({ outerRuns: true, doubled: 8, servedFromStore: 0 });
+        expect(await enclosing()).toEqual([outer.id]);
       });
 
       describe("with a piece that records a source origin", () => {

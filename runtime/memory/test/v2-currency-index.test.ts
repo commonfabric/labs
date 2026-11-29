@@ -2653,6 +2653,26 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
       ).toEqual([]);
     });
 
+    it("returns nothing for a root when a later record of a piece beneath it, which does not vouch for a demanded instance, names no piece that encloses it", () => {
+      const asOf = storeVouching();
+      store(asOf, [
+        record("of:nested", {
+          under: ["of:piece"],
+          writes: ["computed:nested"],
+        }),
+      ]);
+      // A runtime that started the nested piece alone names no piece above
+      // it.
+      store(asOf, [record("of:nested", { writes: ["computed:nested"] })]);
+
+      expect(
+        judge(["of:piece"], [
+          ROOT_ROW,
+          { id: "computed:nested", scopeKey: "space" },
+        ]),
+      ).toEqual([]);
+    });
+
     it("returns a root when a marked piece beneath it owns no demanded instance", () => {
       const asOf = storeVouching();
       store(asOf, [
