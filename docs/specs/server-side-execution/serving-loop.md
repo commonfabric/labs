@@ -1489,11 +1489,21 @@ executing:
   looked up at each record and at each pull, an instance whose actor holds
   none any longer is forgotten, which marks `2` each slice that read it,
   and a change to a space's access list disarms every space armed with
-  it. That index
+  it. A registration names the paths the reading space's slices read in
+  the instance, taken together, and the lowest seq of the source any of
+  them read it at, or neither for a read of the whole document. That index
   keeps, for each registered instance, the spaces that read it and what it
-  last told them, the instance's head and whether a piece there computes
-  it and does not answer for it at present, and the reading index keeps
-  what it was last told. A document no recorded piece writes is an input
+  last told them: whether a piece there computes the instance and does
+  not answer for it at present, the same for every reader, and the
+  instance's head, which a reader that registered paths is told as the
+  seq of the newest revision that wrote one of them or touched every path,
+  so a revision beside them moves nothing that reader is told and sends it
+  no trigger. At registration the source decides over the revisions above
+  the seq named, below its cursor too, and tells the head past the bound
+  on what is read of them. A second cursor says how far those readers'
+  seqs are complete, so an advance by a build that keeps none leaves them
+  to the next advance that does. The reading index keeps what it was last
+  told. A document no recorded piece writes is an input
   to its readers, in the space and across spaces, marking them only when
   it changes, unless no computation may have produced it yet: a derived
   document the store holds no instance of, or a cell of a piece (its

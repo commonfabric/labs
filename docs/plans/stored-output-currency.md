@@ -8,9 +8,10 @@ synthetic Topics board and a counter in the browser
 ([the record](../history/development/performance/2026-11-19-currency-index-topics-board.md));
 a deployed space and the production board are not measured, and stage 5 is
 not measured at all. Stages 6 to 8 are not started. Of stage 9, marking by
-path, part 9a is built: a revision marks a slice in its own space only where
-it wrote a root field of the document that the slice's row names, as
-"Marking by path" says; parts 9b to 9d are not built.
+path, parts 9a and 9b are built: a revision marks a slice only where it
+wrote a root field of the document that the slice's row names, in the
+slice's own space and across spaces, as "Marking by path" says; parts 9c
+and 9d are not built.
 [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
 continues this plan for a piece that reads another space or a wish, and its
 steps 1 to 3 come before stage 5.
@@ -674,9 +675,9 @@ Under `skip`, `currency.refused["stale-upstream"]` counts the roots
 
 ## Marking by path
 
-Part 9a is built, with paths of one component in one space; parts 9b to 9d
-are not. This section is the design, and stage 9 and acceptance tests 30 to
-41 are how it is built.
+Parts 9a and 9b are built, with paths of one component, in one space and
+across spaces; parts 9c and 9d are not. This section is the design, and
+stage 9 and acceptance tests 30 to 41 are how it is built.
 
 A follow that finds the same source at a later release time moves
 `confirmed.releasedAt` in the `pieceReconciliation` field of the piece's
@@ -709,9 +710,10 @@ through the first.
 The rule this section adds: a revision is ahead of a row only where it
 wrote a path the row's slice read, or a path its computations write for a
 vouch row. Where the index cannot tell, the revision is ahead of the row.
-With 9a built, the first two marks are not made. The third still is: a
-space reports one head for an instance to every space that registered it,
-moved at every revision (9b).
+With 9a built, the first two marks are not made, and with 9b the third is
+not made for a reader that registered paths
+([`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md),
+"A read registered with its paths").
 
 ### What a row holds
 
@@ -1179,7 +1181,8 @@ Stage 9 has four parts.
 - **9b. Across spaces**, as
   [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
   says under "A read registered with its paths", also with paths of one
-  component. This is the part that removes the start of a piece that reads
+  component. Built; its test 28 does not pass, for the reason that section
+  gives. This is the part that removes the start of a piece that reads
   a followed piece's result in another space, the board among them, and it
   needs 9a in the space that is read.
 - **9c. Paths at their full depth**, to the bound, with the match for deep
@@ -1299,13 +1302,14 @@ each row.
 - **A slice is marked by a revision of a root field it read**, whichever
   part of the field the revision wrote: a row names root fields, so a
   write beneath `value` marks every slice that read anything of it (9c).
-  Across spaces, a revision of an instance another space registered marks
-  every slice there that read it, whichever field it wrote, so a deploy
-  starts each piece that reads a followed piece's result in another space
-  (9b). A row whose slice read the document's root shallow, as a test of
-  whether the document is there does, holds no paths and is marked by
-  every revision ("What a row holds"). "Marking by path" lists what stays
-  per document.
+  Across spaces, the paths a reading space's slices read in an instance
+  are registered together, so a revision that wrote a path one slice read
+  marks every slice there that read the instance below it. A row whose
+  slice read the document's root shallow, as a test of whether the
+  document is there does, holds no paths and is marked by every revision
+  ("What a row holds"), and so is a registration of such a read, which is
+  every read a wish makes of the viewer's home space. "Marking by path"
+  lists what stays per document.
 - **A slice is marked whole.** A computation that is not live when a record
   is taken contributes no reads and no vouch, so an undemanded part of a
   piece does not keep it marked. Where that leaves a live computation at the
@@ -1413,8 +1417,8 @@ each row.
    ([`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)).
 9. **Marking by path.** In four parts, as "Marking by path" says under
    "The order to build it in": 9a, paths of one component in one space,
-   built; 9b, the same across spaces; 9c, paths at their full depth; 9d,
-   the measurement.
+   built; 9b, the same across spaces, built; 9c, paths at their full
+   depth; 9d, the measurement.
 
 ## Acceptance tests
 
