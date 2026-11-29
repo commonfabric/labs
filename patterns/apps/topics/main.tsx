@@ -376,8 +376,9 @@ export function cardRowsOf(rows: readonly CardFields[]): CardRow[] {
  * for the team; PR workflows stay in GitHub and arrive here as links.
  *
  * Headless use: survey the whole board with one bounded read of `index` — a
- * row is its Topic, so select the row's own address alongside `title` and use
- * that canonical address as the piece for the Topic's reads and verbs.
+ * row carries its Topic as the reference `topic`, so select `topic@`
+ * alongside `title` and use that address as the piece for the Topic's reads
+ * and verbs.
  * File with `addTopic`, title and optional initial body in one call, then work
  * on the Topic directly: the body is its living document, the thread its
  * append-only deliberation. Sign every authored-content mutation with

@@ -1,0 +1,1 @@
+{"date": "2026-11-28", "from": {"k": "integration", "s": "patterns", "n": "topic-board-pivot-contract > builds one pivot row per topic, claiming no edges before any mention"}, "to": {"k": "integration", "s": "patterns", "n": "topic-board-pivot-contract > lists one row per topic, claiming no edges before any mention"}}

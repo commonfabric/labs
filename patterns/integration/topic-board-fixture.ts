@@ -1,14 +1,14 @@
 /**
  * Builds a topic board carrying enough synthetic material that opening it
  * exercises the parts of the runtime only large boards reach: a long card list,
- * a prose corpus wide enough for the crossref join to cost something, and one
- * child piece per topic for storage to load.
+ * a wide prose corpus, references between topics for the board's collection
+ * to index, and one child piece per topic for storage to load.
  *
  * Every topic's title and body are derived from its index, so two runs of the
  * same size produce the same board and their timings are comparable.
  *
- * Seeding holds the board's index live while it writes, and the board recomputes
- * its crossref join on each write, so peak memory rises with the topic count.
+ * Seeding holds the board's index live while it writes, and the board's
+ * collection follows each write, so peak memory rises with the topic count.
  * {@link seedTopicBoardOutOfProcess} runs the seed in a child Deno with a heap
  * of its own, which is how a benchmark gets a large board without carrying that
  * peak for the rest of its run.
@@ -67,8 +67,9 @@ export interface SeedTopicBoardOptions {
   demand?: TopicBoardDemand;
 
   /**
-   * How many earlier topics a citing body cites. Every citation is an edge the
-   * board's crossref join has to find, and a link its cards render.
+   * How many earlier topics a citing topic cites. Every citation is a
+   * reference the topic records with `mention`, which the board's collection
+   * keeps as a row of its relation tables.
    */
   crossrefsPerTopic?: number;
 
@@ -119,9 +120,9 @@ const durableSchemas = new WeakMap<PieceController, JSONSchema>();
 
 /**
  * The board's `index` under its durable result schema: one bounded row per
- * topic, whose address is the topic's own. The schema has to be applied at the
- * result root, where it describes the value, for `key()` to select the row
- * schema under it.
+ * topic, carrying the topic as a reference under `topic`. The schema has to be
+ * applied at the result root, where it describes the value, for `key()` to
+ * select the row schema under it.
  */
 function topicBoardIndex(board: PieceController): Cell<unknown> {
   const result = board.pieces().getResult(board.getCell());
@@ -139,9 +140,9 @@ function topicBoardIndex(board: PieceController): Cell<unknown> {
 /**
  * How many topics carry citations, counted back from the newest.
  *
- * Citations are what a board can least afford. The board recomputes its whole
- * crossref join on every write and the rows it builds carry cited siblings as
- * pieces, so each edge costs the seeding runtime far more than each topic does.
+ * Citations are what a board can least afford: each one is a reference the
+ * citing topic resolves and the board's collection indexes, so each edge costs
+ * the seeding runtime far more than each topic does.
  * A thirty-topic board whose newest three topics cite two earlier ones each
  * seeds in about half a minute and peaks near two and a half gigabytes; six
  * citing topics doubles that peak, and citing from every topic exhausts an
@@ -201,8 +202,8 @@ export function topicTitle(index: number): string {
  * `citingTopics` cite at all.
  *
  * The citations are spread evenly over everything earlier, so one reaches the
- * far end of the board as readily as it reaches the neighbour, and the crossref
- * join has to look at scattered entries rather than a run of adjacent ones. The
+ * far end of the board as readily as it reaches the neighbor, and a backlink
+ * query has to find scattered topics rather than a run of adjacent ones. The
  * first is always the immediate predecessor, which is the link the navigation
  * benchmark follows.
  *
@@ -262,12 +263,10 @@ function topicBody(
  * The topic piece at `index` in the board's list.
  *
  * What is read is the board's index row at `index`, whose schema bounds the
- * read to that row's scalars. Reading the `topics` key with no schema, or the
- * result as a whole, walks every topic the board holds through its links, so
- * each call costs the whole board and the seed that calls it per topic grows
- * quadratically. The read waits for the row to be present: under server
- * execution the verb that files a topic can return before its consequence
- * lands in this replica.
+ * read to that row's scalars, and the topic is the piece the row's `topic`
+ * reference resolves to. The read waits for the row to be present: under
+ * server execution the verb that files a topic can return before its
+ * consequence lands in this replica.
  */
 export async function topicAt(
   board: PieceController,
@@ -280,7 +279,10 @@ export async function topicAt(
     (value: { title?: string } | undefined) => value?.title !== undefined,
     { stuckLabel: `the board's index row for topic ${index}` },
   );
-  return new PieceController(board.pieces(), row.resolveAsCell());
+  return new PieceController(
+    board.pieces(),
+    await resolveLoaded(row.key("topic")),
+  );
 }
 
 /**
@@ -441,8 +443,8 @@ export async function seedTopicBoard(
     // Who derives what a topic publishes decides what the seed reads. With
     // client execution the seed's runtime is the only runtime running the
     // board and its topics, so what it never reads is never derived, and a
-    // board opened elsewhere would find no published summaries and an empty
-    // crossref table. Under server execution the serving runtime derives a
+    // board opened elsewhere would find no published summaries and no
+    // references in the collection. Under server execution the serving runtime derives a
     // published value when a reader demands it, so the seed sends its events
     // and reads none of it: every read here would be demand for the serving
     // runtime to derive, and a wait for it to do so, per topic.
@@ -537,7 +539,7 @@ export async function seedTopicBoard(
       // of no write made before it arrived. So the collection is brought up
       // to every write above before the runtime that made them goes away.
       await cc.runtime.settled();
-      await board.result.get(["crossrefs"]);
+      await board.result.get(["index"]);
     }
 
     return {

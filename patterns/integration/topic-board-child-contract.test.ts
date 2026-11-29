@@ -1,14 +1,14 @@
 /**
- * What a caller can observe about a topic it filed through the board, when the
- * board demands only what its card, its index row, its activity sort, its
- * crossref pivot, and its mention universe use, and names no verb.
+ * What a caller can observe about a topic it filed through the board, whose
+ * lists carry one row per topic: the topic's scalars as the board's
+ * collection mirrors them, and the topic as a reference.
  *
  * These cases make the move the design says a caller makes: survey the board,
- * resolve the row to the topic's own address, and read or call the topic
- * itself, where its own schema governs.
+ * follow a row's `topic` reference to the topic's own address, and read or
+ * call the topic itself, where its own schema governs.
  *
  * Each `it()` guards a property of `addTopic`'s children: that the child is
- * wired to the board's mention pivot, that a body given at create is not
+ * wired to the board's collection, that a body given at create is not
  * recorded as a body update, and that the board's index row tracks the child's
  * thread after the fact.
  */
@@ -167,10 +167,15 @@ describe("topic-board-child-contract", () => {
       "addComment",
     ]);
 
-    // The row is built from the topic rather than copied from it, so a row
-    // already handed out has to reflect a thread that grew afterwards.
-    expect(await board.result.get(["index", 0, "commentCount"]))
-      .toBe((before as number) + 1);
+    // The row is a copy the board's collection holds. The collection reads
+    // the topic again after the comment's commit, so the count is awaited.
+    const count = await waitForCellValue<number>(
+      cc.runtime,
+      (await board.result.getCell()).key("index").key(0).key("commentCount"),
+      (value) => value === (before as number) + 1,
+      { stuckLabel: "the comment counted on the board's index row" },
+    );
+    expect(count).toBe((before as number) + 1);
   });
 });
 
@@ -311,10 +316,9 @@ describe("topic-board-pivot-contract", () => {
     );
   };
 
-  /** The board's topic titles, in filing order. Asserted in place of a bare
-   * count, because a count of four says nothing: a doubled topic and a
-   * doubled pivot row over three topics are different defects, and only the
-   * titles say which one happened. */
+  /** The titles in the board's listing rows, in filing order. Asserted in
+   * place of a bare count, because only the titles say which topic a row too
+   * many repeats. */
   const topicTitles = async (): Promise<string[]> => {
     const list = ((await board.result.get(["topics"])) ?? []) as unknown[];
     return await Promise.all(list.map(async (_, index) =>
@@ -358,17 +362,13 @@ describe("topic-board-pivot-contract", () => {
   };
 
   it({
-    name:
-      "builds one pivot row per topic, claiming no edges before any mention",
+    name: "lists one row per topic, claiming no edges before any mention",
     ...onArmStepSkip(
-      "builds one pivot row per topic, claiming no edges before any mention",
+      "lists one row per topic, claiming no edges before any mention",
     ),
     fn: async () => {
-      // Waits on the three topics this suite filed, which `addTopic` produces
-      // directly, rather than on the pivot's row count: the pivot is
-      // board-wide, and a count-wait on it reports nothing better than its
-      // stuck net's span if it ever serves a different number. The table is
-      // then asserted rather than awaited, so an extra row still fails.
+      // Waits for the three rows of the topics this suite filed, then
+      // asserts the titles rather than awaiting them, so an extra row fails.
       const topics = (await board.result.getCell()).key("topics");
       await waitForCellValue<unknown[]>(
         cc.runtime,
@@ -381,18 +381,8 @@ describe("topic-board-pivot-contract", () => {
         "Graph source",
         "Graph third",
       ]);
-      // The pivot's rows are opaque through this projection — the demand
-      // carries no title through a row's `topic` — so the row COUNT is the
-      // observable here, and the clean titles above are what pin a wrong
-      // count to the row side: four rows over exactly these three titles is
-      // a duplicated row. The titles cannot name a duplicated TOPIC — one
-      // present by the wait above leaves `topics` at four, which that wait
-      // reports as a stuck condition; only a duplicate landing after the
-      // wait matched would surface here as a doubled title.
-      expect(((await board.result.get(["crossrefs"])) as unknown[]).length)
-        .toBe(3);
-      // The pivot has served three rows, so the topics behind them have
-      // settled.
+      // No topic has mentioned another, so the target has no edge either
+      // way.
       expect((await edgesNow(target, "referencedBy")).length).toBe(0);
       expect((await edgesNow(target, "mentions")).length).toBe(0);
     },

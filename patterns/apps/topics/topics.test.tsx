@@ -28,7 +28,6 @@ import {
   type MentionableRow,
   mentionableRowsOf,
 } from "../../product/collection-naming/mentionable.ts";
-import { type NamesMap } from "../../product/collection-naming/naming.ts";
 import Topics, {
   activityOrderOf,
   submitProfileTopic,
@@ -55,10 +54,22 @@ import Topic, {
   type TopicLinkKind,
   type TopicMentionRefMap,
   type TopicMirrored,
+  type TopicOutput,
   type TopicSummary,
   type UnmentionEvent,
   whenLabel,
 } from "./topic.tsx";
+
+/** Whether `value` is a cell, which is what a listing row's `topic` holds. */
+const isTopicCell = (value: unknown): value is Cell<TopicOutput> =>
+  typeof value === "object" && value !== null && "resolveAsCell" in value;
+
+/**
+ * The topic a listing row refers to, as the cell its outputs are read from
+ * and its verbs are sent to, or `undefined` for a row that is not there.
+ */
+const topicOf = (row?: { topic: unknown }): Cell<TopicOutput> | undefined =>
+  isTopicCell(row?.topic) ? row.topic.resolveAsCell() : undefined;
 
 interface TestVNode {
   type: "vnode";
@@ -211,9 +222,8 @@ export default pattern(() => {
   const adaPicture = new FabricBytes(new Uint8Array(ADA_PICTURE));
 
   const board = Topics({});
-  // The board stores only TopicPiece's shared-safe projection. Exercise the
-  // session-local UI controls on a direct Topic instance so this test does not
-  // require those narrower cells to resolve through the shared topics array.
+  // The session-local UI controls are exercised on a topic this file
+  // composes, whose outputs it reads directly.
   const directTopic = Topic({
     title: "Direct topic",
     body: "line one\nline two",
@@ -240,6 +250,7 @@ export default pattern(() => {
     topics: {
       columns: {
         title: "text",
+        number: { type: "integer", path: ["shortName"] },
         authorKind: { type: "text", path: ["filedBy", "kind"] },
         authorName: { type: "text", path: ["filedBy", "name"] },
       },
@@ -249,16 +260,17 @@ export default pattern(() => {
   const profileFiled = profileBoard.query<{
     topic: Cell<{ createdBy?: TopicAuthor }>;
     title: string;
+    number: number;
     authorKind: string;
     authorName: string;
-  }>(
-    "SELECT member_cf_link AS topic, title, authorKind, authorName FROM topics",
-  );
+  }>(`
+    SELECT member_cf_link AS topic, title, number, authorKind, authorName
+    FROM topics`);
   const profileMentionable = new Writable<TopicPiece[] | Default<[]>>([]);
-  // The namespace the composer is handed, standalone for the same reason: the
-  // composer allocates out of it and passes what it allocated into the topic
-  // it files, so a browser create is numbered exactly as a headless one is.
-  const profileNames = new Writable<NamesMap>({});
+  // The counter the composer is handed, standalone for the same reason: the
+  // composer takes the next number from it and passes that number into the
+  // topic it files, so a browser create is numbered as a headless one is.
+  const profileLastNumber = new Writable<number>(0);
   const profileTitleDraft = new Writable("Profile topic");
   const profileComments = new Writable<TopicComment[] | Default<[]>>([]);
   const profileCommentDraft = new Writable("via the profile composer");
@@ -311,7 +323,7 @@ export default pattern(() => {
   const profileSubmitTopic = submitProfileTopic({
     board: profileBoard,
     mentionable: profileMentionable,
-    names: profileNames,
+    lastNumber: profileLastNumber,
     newTitle: profileTitleDraft,
     profileName: " Ada ",
   });
@@ -360,10 +372,9 @@ export default pattern(() => {
 
   // --- actions ---
 
-  // The verbs, and every read of what they write, are exercised on a direct
-  // instance, because the board's demand carries neither the verbs nor the
-  // thread, links, or update stamps they produce. `addTopic`'s own create
-  // behavior is asserted through the board below, on the fields it does demand.
+  // The verbs, and every read of what they write, are exercised on a topic
+  // this file composes. What `addTopic` creates is asserted through the
+  // board's rows below.
   const boardVerbTopic = Topic({
     title: "Board verb target",
     createdBy: { kind: "agent", name: "Sol" },
@@ -487,9 +498,9 @@ export default pattern(() => {
   const assert_first_topic = assert(() =>
     board.topicCount === 1 &&
     board.topics?.[0]?.title === "First topic" &&
-    board.topics?.[0]?.body === "" &&
-    board.topics?.[0]?.createdBy?.kind === "agent" &&
-    board.topics?.[0]?.createdBy?.name === "Sol" &&
+    topicOf(board.topics?.[0])?.key("body").get() === "" &&
+    board.topics?.[0]?.authorKind === "agent" &&
+    board.topics?.[0]?.authorName === "Sol" &&
     (board.topics?.[0]?.createdAt ?? 0) > 0 &&
     board.topics?.[0]?.commentCount === 0 &&
     board.topics?.[0]?.lastActivityAt === board.topics?.[0]?.createdAt &&
@@ -525,23 +536,22 @@ export default pattern(() => {
   const assert_second_topic = assert(() =>
     board.topicCount === 2 &&
     board.topics?.[1]?.title === "Second topic" &&
-    board.topics?.[1]?.createdBy?.kind === "agent" &&
-    board.topics?.[1]?.createdBy?.name === "Fable" &&
+    board.topics?.[1]?.authorKind === "agent" &&
+    board.topics?.[1]?.authorName === "Fable" &&
     board[NAME] === "Topics (2)"
   );
 
   const assert_third_topic = assert(() =>
     board.topicCount === 3 &&
     board.topics?.[2]?.title === "Composed topic" &&
-    board.topics?.[2]?.createdBy?.name === "Sol" &&
-    // Body-at-create: preserved VERBATIM (whitespace-sensitive Markdown must
-    // survive, matching setBody), and NOT a body update — the update stamps
-    // stay unset (createdBy covers create authorship).
-    // Preserved VERBATIM: whitespace-sensitive Markdown must survive, matching
-    // setBody. That it is NOT recorded as a body update reads `bodyUpdatedBy/At`,
-    // which the board does not demand, and is guarded in
+    board.topics?.[2]?.authorName === "Sol" &&
+    // The body given at create is stored verbatim, as `setBody` stores one:
+    // whitespace-sensitive Markdown has to survive. It is read off the topic
+    // the row refers to, since a row carries no body. That the create is not
+    // recorded as a body update is asserted in
     // `integration/topic-board-child-contract.test.ts`.
-    board.topics?.[2]?.body === "    indented code\nline two\n"
+    topicOf(board.topics?.[2])?.key("body").get() ===
+      "    indented code\nline two\n"
   );
 
   const assert_blank_draft_rejected = assert(() =>
@@ -570,19 +580,12 @@ export default pattern(() => {
       profileTitleDraft.get() === "";
   });
 
-  // The browser composer allocates out of the same namespace the headless
-  // create does, in the same transaction as its add: drop the allocation
-  // and the map stays empty while the topic still lands.
-  //
-  // That the composer also passes the number INTO the topic is covered in
-  // naming.test.tsx, which binds this same handler and reads the number off
-  // what the composed topic publishes.
-  const assert_profile_topic_named = assert(() =>
-    Object.keys(profileNames.get()).join(",") === "1" &&
-    equals(
-      profileNames.get()["1"] as object,
-      profileFiled.result?.[0]?.topic as object,
-    )
+  // The browser composer takes its number from the counter it is handed, in
+  // the transaction that files the topic, and passes it into the topic: the
+  // counter holds `1` and the collection mirrors `1` as the topic's number.
+  const assert_profile_topic_numbered = assert(() =>
+    profileLastNumber.get() === 1 &&
+    profileFiled.result?.[0]?.number === 1
   );
 
   // A comment's author carries the face the Profile gives, a picture blob,
@@ -699,9 +702,8 @@ export default pattern(() => {
 
   // --- index: the board's bounded discovery surface ---
 
-  // Address-plus-summary rows mirror the board at the two-topic point: every
-  // The summary scalars answer the survey questions directly, off the topic
-  // each row is.
+  // The rows mirror the board at the two-topic point, and their scalars
+  // answer the survey questions directly.
   //
   // Runs while the harness still evaluates the board's card-list computed, so
   // the card branches render (and count as covered), not just the data layer.
@@ -709,8 +711,8 @@ export default pattern(() => {
     (board.index ?? []).length === 2 &&
     board.index?.[0]?.title === "First topic" &&
     (board.index?.[0]?.createdAt ?? 0) > 0 &&
-    board.index?.[0]?.createdBy?.kind === "agent" &&
-    board.index?.[0]?.createdBy?.name === "Sol" &&
+    board.index?.[0]?.authorKind === "agent" &&
+    board.index?.[0]?.authorName === "Sol" &&
     (board.index?.[0]?.lastActivityAt ?? 0) >=
       (board.index?.[0]?.createdAt ?? 0) &&
     board.index?.[1]?.title === "Second topic"
@@ -737,19 +739,7 @@ export default pattern(() => {
   const assert_index_tracks_the_board = assert(() =>
     (board.index ?? []).length === 3 &&
     board.index?.[2]?.title === "Composed topic" &&
-    // That a row carries a count updated AFTER the row was built is guarded in
-    // `integration/topic-board-child-contract.test.ts` ("carries the updated
-    // comment count on the board's index row"); this assertion covers the
-    // index tracking the board's membership.
-    board.index?.[2]?.createdBy?.name === "Sol"
-  );
-
-  // The graph's rows are grouped by the number each topic carries.
-  const assert_graph_rows_are_filed_by_number = assert(() =>
-    (board.crossrefs ?? []).length === 3 &&
-    board.crossrefs?.[0]?.name === "1" &&
-    board.crossrefIndex?.byName?.["1"]?.length === 1 &&
-    board.crossrefIndex?.byName?.["3"]?.length === 1
+    board.index?.[2]?.authorName === "Sol"
   );
 
   // Pin the persisted navigation contract directly. A cold renderer must see
@@ -770,7 +760,7 @@ export default pattern(() => {
       // a view built for the card, a step into the board's own list — renders
       // the same chip, so the comparison below is what separates them: the
       // bound cell has to resolve to a topic the board holds.
-      topics.some((topic) => equals(topic, link.props["$cell"]))
+      topics.some((row) => equals(topicOf(row) as object, link.props["$cell"]))
     );
   });
 
@@ -786,11 +776,11 @@ export default pattern(() => {
     board.mentionable?.[1]?.[NAME] === "Second topic" &&
     equals(
       board.mentionable?.[0]?.piece as object,
-      board.topics?.[0] as object,
+      topicOf(board.topics?.[0]) as object,
     ) &&
     equals(
       board.mentionable?.[1]?.piece as object,
-      board.topics?.[1] as object,
+      topicOf(board.topics?.[1]) as object,
     )
   );
 
@@ -815,7 +805,7 @@ export default pattern(() => {
     board.mentionable?.[2]?.[NAME] === "Composed topic" &&
     equals(
       board.mentionable?.[2]?.piece as object,
-      board.topics?.[2] as object,
+      topicOf(board.topics?.[2]) as object,
     )
   );
 
@@ -848,8 +838,7 @@ export default pattern(() => {
       rows[2]?.piece === blankName;
   });
 
-  // A topic accepts the index's rows as its mention universe — the exact
-  // list the backfill rewires onto every existing topic. The consumer
+  // A topic accepts a list of universe rows as its mention universe. The consumer
   // materializing proves the three-string demand validates a row list; the
   // read-back proves the row landed with its copies intact and its piece
   // still a reference, not a flattened copy of the cell.
@@ -877,7 +866,7 @@ export default pattern(() => {
 
   // --- mention retraction through the UI affordance ---
 
-  // The rules of the board's backlinks are covered by the keyed board below.
+  // The rules of the board's backlinks are covered by `keyedBoard` below.
   // What stays here is the part that never needed a board: `dropMention` is
   // a UI affordance over a caller's own list, and it needs two piece
   // identities and nothing else.
@@ -1083,62 +1072,51 @@ export default pattern(() => {
   // --- Backlinks: a topic asks the board's collection who mentions it ---
 
   // Three topics filed through the board, which adds each to its collection
-  // and hands each its handle. The namespace holds each topic itself under its
-  // number, so that is where the test reaches a topic's verbs and outputs,
-  // read as the topic it holds; the board's `topics` is where it finds each
-  // one to compare against.
-  const keyedNames = new Writable<Record<string, TopicPiece>>({});
-  const keyedBoard = Topics({ names: keyedNames });
+  // and hands each its handle. The board lists them in number order, and a
+  // row's `topic` is where the test reaches a topic's verbs and outputs.
+  const keyedBoard = Topics({});
   const action_keyed_board_files_three = action(() => {
     keyedBoard.addTopic.send({ title: "Keyed one", agentName: "Sol" });
     keyedBoard.addTopic.send({ title: "Keyed two", agentName: "Sol" });
     keyedBoard.addTopic.send({ title: "Keyed three", agentName: "Sol" });
   });
+  // The steps after this one reach each topic through its row, so the rows
+  // are asserted listed first.
+  const assert_keyed_board_lists_three = assert(() =>
+    (keyedBoard.topics ?? []).length === 3 &&
+    keyedBoard.topics?.[2]?.shortName === "3"
+  );
   const action_keyed_mentions = action(() => {
     // The first topic is mentioned by the second and the third, and by
     // itself, which earns it no backlink.
-    const one = keyedNames.key("1").resolveAsCell();
-    keyedNames.key("2").resolveAsCell().key("mention").send({ topic: one });
-    keyedNames.key("3").resolveAsCell().key("mention").send({ topic: one });
+    const rows = keyedBoard.topics ?? [];
+    const one = topicOf(rows[0]);
+    if (!one) return;
+    topicOf(rows[1])?.key("mention").send({ topic: one });
+    topicOf(rows[2])?.key("mention").send({ topic: one });
     one.key("mention").send({ topic: one });
   });
   const assert_keyed_topic_lists_its_mentioners = assert(() => {
-    const first = (keyedNames.key("1").key("referencedBy").get() ??
+    const rows = keyedBoard.topics ?? [];
+    const first = (topicOf(rows[0])?.key("referencedBy").get() ??
       []) as object[];
     return first.length === 2 &&
-      first.some((topic) => equals(topic, keyedBoard.topics?.[1] as object)) &&
-      first.some((topic) => equals(topic, keyedBoard.topics?.[2] as object)) &&
-      (keyedNames.key("2").key("referencedBy").get() ?? []).length === 0 &&
-      (keyedNames.key("3").key("referencedBy").get() ?? []).length === 0;
-  });
-  // The whole graph as rows, which the board derives for a reader that asks:
-  // one row per topic, each mentioning topic listed once and never itself,
-  // and the rows grouped under the number each topic carries.
-  const assert_keyed_graph_has_a_row_per_topic = assert(() => {
-    const rows = keyedBoard.crossrefs ?? [];
-    const byName = keyedBoard.crossrefIndex?.byName ?? {};
-    const first = rows.find((row) =>
-      equals(row.topic as object, keyedBoard.topics?.[0] as object)
-    );
-    const second = rows.find((row) =>
-      equals(row.topic as object, keyedBoard.topics?.[1] as object)
-    );
-    return rows.length === 3 &&
-      (first?.mentionedBy ?? []).length === 2 &&
-      (second?.mentionedBy ?? []).length === 0 &&
-      Object.keys(byName).join(",") === "1,2,3" &&
-      (byName["1"]?.[0]?.mentionedBy ?? []).length === 2;
+      first.some((topic) => equals(topic, topicOf(rows[1]) as object)) &&
+      first.some((topic) => equals(topic, topicOf(rows[2]) as object)) &&
+      (topicOf(rows[1])?.key("referencedBy").get() ?? []).length === 0 &&
+      (topicOf(rows[2])?.key("referencedBy").get() ?? []).length === 0;
   });
   const action_keyed_third_unmentions = action(() => {
-    keyedNames.key("3").resolveAsCell().key("unmention").send({
-      topic: keyedNames.key("1").resolveAsCell(),
-    });
+    const rows = keyedBoard.topics ?? [];
+    const one = topicOf(rows[0]);
+    if (one) topicOf(rows[2])?.key("unmention").send({ topic: one });
   });
   const assert_keyed_unmention_drops_one_backlink = assert(() => {
-    const first = (keyedNames.key("1").key("referencedBy").get() ??
+    const rows = keyedBoard.topics ?? [];
+    const first = (topicOf(rows[0])?.key("referencedBy").get() ??
       []) as object[];
     return first.length === 1 &&
-      equals(first[0], keyedBoard.topics?.[1] as object);
+      equals(first[0], topicOf(rows[1]) as object);
   });
   // Wired to this board's collection but never added to it: nothing the
   // collection holds mentions it.
@@ -1154,35 +1132,42 @@ export default pattern(() => {
 
   // Two topics mention a third, and the one filed first carries the later
   // creation time, written into its input the way a recreate writes an
-  // exported topic's. Filing order lists it first all the same, as the
-  // board's reference graph does.
-  const orderNames = new Writable<Record<string, TopicPiece>>({});
-  const orderBoard = Topics({ names: orderNames });
+  // exported topic's. The backlinks are in number order all the same, which
+  // is filing order.
+  const orderBoard = Topics({});
   const action_order_board_files_three = action(() => {
     orderBoard.addTopic.send({ title: "Order target", agentName: "Sol" });
     orderBoard.addTopic.send({ title: "Filed first", agentName: "Sol" });
     orderBoard.addTopic.send({ title: "Filed second", agentName: "Sol" });
   });
+  const assert_order_board_lists_three = assert(() =>
+    (orderBoard.topics ?? []).length === 3 &&
+    orderBoard.topics?.[2]?.shortName === "3"
+  );
   const action_order_creation_times = action(() => {
-    const createdAt = (name: string) =>
-      orderNames.key(name).resolveAsCell()
-        .getArgumentCell<{ createdAt: number }>()?.key("createdAt");
-    createdAt("2")?.set(200);
-    createdAt("3")?.set(100);
+    const rows = orderBoard.topics ?? [];
+    const createdAt = (row: number) =>
+      topicOf(rows[row])?.getArgumentCell<{ createdAt: number }>()
+        ?.key("createdAt");
+    createdAt(1)?.set(200);
+    createdAt(2)?.set(100);
   });
   const action_order_mentions = action(() => {
-    const target = orderNames.key("1").resolveAsCell();
-    orderNames.key("3").resolveAsCell().key("mention").send({ topic: target });
-    orderNames.key("2").resolveAsCell().key("mention").send({ topic: target });
+    const rows = orderBoard.topics ?? [];
+    const target = topicOf(rows[0]);
+    if (!target) return;
+    topicOf(rows[2])?.key("mention").send({ topic: target });
+    topicOf(rows[1])?.key("mention").send({ topic: target });
   });
   const assert_backlinks_follow_filing_order = assert(() => {
-    const backlinks = (orderNames.key("1").key("referencedBy").get() ??
+    const rows = orderBoard.topics ?? [];
+    const backlinks = (topicOf(rows[0])?.key("referencedBy").get() ??
       []) as object[];
-    return orderBoard.topics?.[1]?.createdAt === 200 &&
-      orderBoard.topics?.[2]?.createdAt === 100 &&
+    return rows[1]?.createdAt === 200 &&
+      rows[2]?.createdAt === 100 &&
       backlinks.length === 2 &&
-      equals(backlinks[0], orderBoard.topics?.[1] as object) &&
-      equals(backlinks[1], orderBoard.topics?.[2] as object);
+      equals(backlinks[0], topicOf(rows[1]) as object) &&
+      equals(backlinks[1], topicOf(rows[2]) as object);
   });
 
   // --- setTitle: the rename verb, direct interface only ---
@@ -1285,14 +1270,13 @@ export default pattern(() => {
   );
 
   return {
-    // UI demand (#4715) over the board: its card list renders through the real
-    // reconciler while the suite runs. The cards bind navigation to index-row
-    // pieces (wrapper-nested), which need real reconcile cycles to settle, so
-    // the passive [UI] export is backed by explicit `{ render: board[UI] }`
-    // steps below. Those cover the card path in both coverage lanes AND guard
-    // the wrapper-bind mechanism: a silent non-render regression (blank board,
-    // no error) would leave those lines uncovered and trip the coverage gate. A
-    // board list element is the shared-safe TopicPiece projection and exposes no
+    // UI demand over the board: its card list renders through the real
+    // reconciler while the suite runs. The cards bind navigation to the topic
+    // each row refers to, which needs real reconcile cycles to settle, so the
+    // passive [UI] export is backed by explicit `{ render: board[UI] }` steps
+    // below. Those cover the card path in both coverage lanes and guard the
+    // binding: a board that rendered blank without an error would leave those
+    // lines uncovered and trip the coverage gate. A board row carries no
     // [UI]; the topic detail page is driven through its own render step.
     [UI]: board[UI],
     [TESTS]: [
@@ -1301,7 +1285,7 @@ export default pattern(() => {
       { assertion: assert_explicit_undefined_author_projection },
       { action: action_submit_profile_topic },
       { assertion: assert_profile_topic_submitted },
-      { assertion: assert_profile_topic_named },
+      { assertion: assert_profile_topic_numbered },
       { action: action_submit_profile_comment },
       { assertion: assert_profile_comment_submitted },
       { assertion: assert_author_carries_face },
@@ -1351,7 +1335,6 @@ export default pattern(() => {
       { assertion: assert_third_topic },
       { render: board[UI] },
       { assertion: assert_index_tracks_the_board },
-      { assertion: assert_graph_rows_are_filed_by_number },
       { assertion: assert_mention_index_tracks_the_board },
       { action: action_submit_blank_comment_draft },
       { assertion: assert_blank_draft_rejected },
@@ -1360,8 +1343,7 @@ export default pattern(() => {
       { action: action_cancel_edit },
       { assertion: assert_edit_cancelled },
       { action: action_submit_blank_link_draft },
-      // Materialize the direct and legacy Topics without putting UI into the
-      // board's shared TopicPiece projection.
+      // Materialize the direct Topic's view.
       { render: directTopic[UI] },
       { assertion: assert_pure_helpers },
       { assertion: assert_mention_index_rows_pure },
@@ -1385,14 +1367,15 @@ export default pattern(() => {
       { assertion: assert_ui_dropped_only_that_one },
       { assertion: assert_boardless_topic_has_no_backlinks },
       { action: action_keyed_board_files_three },
+      { assertion: assert_keyed_board_lists_three },
       { action: action_keyed_mentions },
       { assertion: assert_keyed_topic_lists_its_mentioners },
-      { assertion: assert_keyed_graph_has_a_row_per_topic },
       { action: action_keyed_third_unmentions },
       { assertion: assert_keyed_unmention_drops_one_backlink },
       { render: strangerTopic[UI] },
       { assertion: assert_unlisted_topic_has_no_backlinks },
       { action: action_order_board_files_three },
+      { assertion: assert_order_board_lists_three },
       { action: action_order_creation_times },
       { action: action_order_mentions },
       { assertion: assert_backlinks_follow_filing_order },
