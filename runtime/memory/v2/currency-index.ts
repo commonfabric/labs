@@ -300,7 +300,7 @@ export type CurrencyMarked = {
    */
   seq: number;
 
-  /** The pieces that enclose the piece. */
+  /** The pieces any record of the piece has named as enclosing it. */
   under: string[];
 
   /**
@@ -439,8 +439,9 @@ SELECT MAX(seq) AS seq FROM head WHERE branch = :branch AND id = :id
 SELECT op FROM head
 WHERE branch = :branch AND id = :id AND scope_key = :scope_key
 `),
-  // The pieces a root encloses, read through the index that leads with the
-  // root: the table's own key leads with the piece enclosed.
+  // The pieces any record has named a root as enclosing, read through the
+  // index that leads with the root: the table's own key leads with the piece
+  // enclosed.
   selectBeneath: engine.prepare(`
 SELECT piece FROM currency_under WHERE branch = :branch AND root = :root
 `),
@@ -1309,7 +1310,7 @@ const hasStaleInput = (
   return false;
 };
 
-/** The pieces that enclose `piece`. */
+/** The pieces any record of `piece` has named as enclosing it. */
 const underOf = (context: Context, piece: string): string[] =>
   (context.statements.selectUnder.all({
     branch: context.branch,
