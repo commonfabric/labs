@@ -422,9 +422,45 @@ export type ServingLoopStats = {
     /** Pieces the index held clean that wrote an instance they answered
      * for again, one a slice vouches for at its own key or decides at
      * another, to a value other than the one it held, with no input of
-     * theirs changed. Each one is a judgment that would have served a stale
-     * value. */
+     * theirs changed: no revision above a read row of theirs wrote a path
+     * the row names or touched every path. Each one is a judgment that
+     * would have served a stale value. */
     falseClean: number;
+
+    /** Pieces that would have been counted in `falseClean` but for an
+     * input whose revisions above its row were too many to read what they
+     * wrote, so the count cannot say whether one of them changed it. */
+    falseCleanUndecided: number;
+
+    /** Rows of the index that an advance of its marks found a revision
+     * above and not ahead of: the revision wrote no path the row names
+     * (serving-loop.md §3b). Each one is a mark the index did not make. */
+    pathSpared: number;
+
+    /** Instances an advance found with revisions above the cursor that
+     * touched every path, counted where a row behind them names paths, by
+     * the reason of the newest such revision: `set`, `delete`, `first` (the
+     * instance did not exist), `root-field` (a write to a root field that
+     * is neither `value` nor a record-only field, or to the document's
+     * root), `unreadable` (operations whose paths are not read) and
+     * `revisions` (past the bound on what is read). */
+    pathWhole: Record<string, number>;
+
+    /** Read rows stored with no paths, by reason: `root` for a read of the
+     * document's root, a row shortened to it among them, and `none` for a
+     * read the snapshot named no paths for. */
+    pathRowsWhole: Record<string, number>;
+
+    /** Read rows stored with a path shortened to fit the bound on the
+     * paths a row holds and the bytes they take. */
+    pathRowsShortened: number;
+
+    /** The bytes of paths stored in read and vouch rows. */
+    pathBytes: number;
+
+    /** Microseconds advances of the marks spent reading what revisions
+     * wrote and deciding rows by it. */
+    advancePathMicros: number;
 
     /** Rows of demand the loops offer to carry into other spaces now: an
      * instance there that a run here read, with a client session whose
@@ -1061,6 +1097,13 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     indexWakes: 0,
     expiryWakes: 0,
     falseClean: 0,
+    falseCleanUndecided: 0,
+    pathSpared: 0,
+    pathWhole: {},
+    pathRowsWhole: {},
+    pathRowsShortened: 0,
+    pathBytes: 0,
+    advancePathMicros: 0,
     carried: 0,
     carriedRefused: 0,
     heldUpstream: 0,

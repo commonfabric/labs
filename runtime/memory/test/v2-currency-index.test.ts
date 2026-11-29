@@ -22,6 +22,7 @@ import {
   selectCurrencySourcePosition,
   selectCurrencySources,
   storeCurrencyRecords,
+  takeCurrencyPathCounts,
 } from "../v2/currency-index.ts";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import {
@@ -40,6 +41,7 @@ import {
 } from "../v2/engine.ts";
 import { executionLeaseHolder } from "../v2/execution-lease.ts";
 import {
+  type PatchOp,
   resetServerExecutionConfig,
   resolveScopeKey,
   scopeOfScopeKey,
@@ -146,6 +148,7 @@ describe("currency-index", () => {
         vouches: string[];
         decides?: Array<{ id: string; scopeKey: string }>;
         superseded?: Array<{ id: string; scopeKey: string }>;
+        vouchPaths?: Record<string, string[][]>;
         expiresAt?: number;
       }
     >();
@@ -181,6 +184,16 @@ describe("currency-index", () => {
           ...(merged.superseded ?? []),
           ...given.superseded,
         ];
+      }
+      if (given.vouchPaths !== undefined) {
+        merged.vouchPaths = {
+          ...merged.vouchPaths,
+          ...Object.fromEntries(
+            Object.entries(given.vouchPaths).map((
+              [id, paths],
+            ) => [id, paths.map((path) => [...path])]),
+          ),
+        };
       }
     }
     return {
@@ -1862,6 +1875,455 @@ describe("currency-index", () => {
 
           expect(stored.falseClean).toEqual([]);
         });
+      });
+    });
+  });
+
+  describe("marking by path", () => {
+    // `docs/plans/stored-output-currency.md`, "Marking by path": a row holds
+    // the first component of each path its slice read, or its computations
+    // declare they write, and a revision is ahead of the row only where it
+    // wrote one of those, touched every path, or the row holds none. The
+    // numbered cases are that plan's acceptance tests.
+
+    /** A read of the shared instance of `id` at the deep paths `deep`. */
+    const readAt = (
+      id: string,
+      deep: string[][],
+      scopeKey = "space",
+    ): CurrencyRead => ({
+      ...input(id, scopeKey),
+      paths: { deep, shallow: [] },
+    });
+
+    /**
+     * Commits `patches` to the instance of `id` that `scope` names as Alice,
+     * and returns the commit's seq.
+     */
+    const patch = (
+      id: string,
+      patches: PatchOp[],
+      scope?: "user" | "session",
+    ): number => {
+      localSeq += 1;
+      return applyCommit(engine, {
+        sessionId: ALICE.sessionId,
+        principal: ALICE.principal,
+        space: SPACE,
+        commit: {
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "patch",
+            id,
+            ...(scope !== undefined && { scope }),
+            patches,
+          }],
+        },
+      }).seq;
+    };
+
+    /** A patch that writes `value` into the reconciliation record. */
+    const reconcile = (value: number): PatchOp => ({
+      op: "add",
+      path: "/pieceReconciliation",
+      value: { confirmed: { releasedAt: value } },
+    });
+
+    /** A patch that writes `n` beneath `value`. */
+    const setN = (n: number): PatchOp => ({
+      op: "replace",
+      path: "/value/n",
+      value: n,
+    });
+
+    /** The seq the read row of `piece`'s slice `slice` for `id` stands at. */
+    const readRowSeq = (piece: string, id: string, slice = "space") =>
+      (engine.prepare(`
+SELECT seq FROM currency_read
+WHERE slice = :slice AND piece = :piece AND entity = :id
+`).get({ slice, piece, id }) as { seq: number } | undefined)?.seq;
+
+    it("marks no slice whose read row names paths outside a record-only field a patch wrote inside, and marks a slice whose row names none (test 30)", () => {
+      const asOf = write("of:x");
+      store(asOf, [
+        record("of:paths", { reads: [readAt("of:x", [["value"]])] }),
+        record("of:whole", { reads: [input("of:x")] }),
+      ]);
+
+      patch("of:x", [reconcile(1)]);
+
+      expect(advance()).toEqual(["of:whole"]);
+      expect(markOf("of:paths")).toBe(0);
+      expect(markOf("of:whole")).toBe(2);
+    });
+
+    it("marks every slice with a read row for an instance at a patch of its pattern pointer, its stored schema, its `cfc` field, its argument link, and a root field no build classified (test 31)", () => {
+      const values: Record<string, Extract<PatchOp, { op: "add" }>["value"]> = {
+        patternIdentity: { identity: "next", symbol: "default" },
+        schema: { type: "object" },
+        cfc: {},
+        argument: "of:argument",
+        unclassified: 1,
+      };
+      const fields = Object.keys(values);
+      for (const field of fields) {
+        const asOf = write(`of:x-${field}`);
+        store(asOf, [
+          record(`of:piece-${field}`, {
+            reads: [readAt(`of:x-${field}`, [["value"]])],
+          }),
+        ]);
+      }
+      expect(advance()).toEqual([]);
+
+      for (const field of fields) {
+        patch(`of:x-${field}`, [{
+          op: "add",
+          path: `/${field}`,
+          value: values[field],
+        }]);
+      }
+
+      expect(advance()).toEqual(
+        fields.map((field) => `of:piece-${field}`).sort(),
+      );
+    });
+
+    it("marks every slice with a read row for an instance at a `set`, a `delete`, the first revision of an instance the row saw absent, and a run of revisions past the bound (test 32)", () => {
+      const asOf = write("of:set", "of:deleted", "of:many");
+      store(asOf, [
+        record("of:piece-set", { reads: [readAt("of:set", [["value"]])] }),
+        record("of:piece-deleted", {
+          reads: [readAt("of:deleted", [["value"]])],
+        }),
+        record("of:piece-absent", {
+          reads: [readAt("of:absent", [["value"]])],
+        }),
+        record("of:piece-many", { reads: [readAt("of:many", [["value"]])] }),
+      ]);
+      takeCurrencyPathCounts(engine);
+
+      write("of:set");
+      localSeq += 1;
+      applyCommit(engine, {
+        sessionId: ALICE.sessionId,
+        principal: ALICE.principal,
+        space: SPACE,
+        commit: {
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: [{ op: "delete", id: "of:deleted" }],
+        },
+      });
+      patch("of:absent", [reconcile(1)]);
+      for (let at = 0; at <= 64; at += 1) patch("of:many", [reconcile(at)]);
+
+      expect(advance()).toEqual([
+        "of:piece-absent",
+        "of:piece-deleted",
+        "of:piece-many",
+        "of:piece-set",
+      ]);
+      expect(takeCurrencyPathCounts(engine)?.whole).toEqual({
+        set: 1,
+        delete: 1,
+        first: 1,
+        revisions: 1,
+      });
+    });
+
+    describe("a slice's read of its own result document", () => {
+      it("marks every slice of a piece at a change to its result document's pattern pointer and at a write beneath its `value`, and none at a write of its reconciliation record (test 33)", () => {
+        // `of:shared` is a result document in the space, which every slice
+        // of its piece reads. `of:scoped` is one each viewer holds an
+        // instance of, which the slice of a viewer reads as the log names
+        // it, here at the argument link alone.
+        const marks = () => [
+          markOf("of:shared"),
+          markOf("of:shared", ALICE_SESSION),
+          markOf("of:scoped", ALICE_SESSION),
+        ];
+        const asOf = write("of:shared", { id: "of:scoped", scope: "session" });
+        const storeBoth = (at: number) =>
+          store(at, [
+            record("of:shared", { slices: [slice(ALICE_SESSION)] }),
+            record("of:scoped", {
+              slices: [
+                slice(ALICE_SESSION, [
+                  readAt("of:scoped", [["argument"]], ALICE_SESSION),
+                ]),
+              ],
+            }),
+          ]);
+        storeBoth(asOf);
+
+        const reconciled = Math.max(
+          patch("of:shared", [reconcile(1)]),
+          patch("of:scoped", [reconcile(1)], "session"),
+        );
+        expect(advance()).toEqual([]);
+        expect(marks()).toEqual([0, 0, 0]);
+        storeBoth(reconciled);
+
+        const written = Math.max(
+          patch("of:shared", [setN(5)]),
+          patch("of:scoped", [setN(5)], "session"),
+        );
+        expect(advance()).toEqual(["of:scoped", "of:shared"]);
+        expect(marks()).toEqual([2, 2, 2]);
+        storeBoth(written);
+        expect(marks()).toEqual([0, 0, 0]);
+
+        patch("of:shared", [{
+          op: "add",
+          path: "/patternIdentity",
+          value: { identity: "next", symbol: "default" },
+        }]);
+        patch("of:scoped", [{
+          op: "add",
+          path: "/patternIdentity",
+          value: { identity: "next", symbol: "default" },
+        }], "session");
+        expect(advance()).toEqual(["of:scoped", "of:shared"]);
+        expect(marks()).toEqual([2, 2, 2]);
+      });
+    });
+
+    describe("a vouch row", () => {
+      /** A record of `of:piece` that vouches for `computed:out` at `value`. */
+      const vouching = () =>
+        record("of:piece", {
+          writes: ["computed:out"],
+          slices: [{
+            key: "space",
+            vouched: true,
+            reads: [],
+            vouches: ["computed:out"],
+            vouchPaths: { "computed:out": [["value"]] },
+          }],
+        });
+
+      it("marks the slice that vouches for a document at a client's write at a path its computations declare, and not at a write inside a record-only field of it, after which a record is stored clean (test 34)", () => {
+        const asOf = write("computed:out");
+        store(asOf, [vouching()]);
+
+        const reconciled = patch("computed:out", [reconcile(1)]);
+        expect(advance()).toEqual([]);
+        expect(markOf("of:piece")).toBe(0);
+        store(reconciled, [vouching()]);
+        expect(markOf("of:piece")).toBe(0);
+
+        patch("computed:out", [setN(5)]);
+        expect(advance()).toEqual(["of:piece"]);
+        expect(markOf("of:piece")).toBe(2);
+      });
+
+      it("covers the whole document where the record names no paths for it", () => {
+        const asOf = write("computed:out");
+        store(asOf, [
+          record("of:piece", {
+            writes: ["computed:out"],
+            vouches: [{ id: "computed:out", scopeKey: "space" }],
+          }),
+        ]);
+
+        patch("computed:out", [reconcile(1)]);
+
+        expect(advance()).toEqual(["of:piece"]);
+      });
+    });
+
+    it("writes no read row at an advance past a revision ahead of no row, and marks the slice at a later revision that writes a path its row names (test 35)", () => {
+      const asOf = write("of:x");
+      store(asOf, [
+        record("of:piece", { reads: [readAt("of:x", [["value"]])] }),
+      ]);
+      takeCurrencyPathCounts(engine);
+
+      patch("of:x", [reconcile(1)]);
+      expect(advance()).toEqual([]);
+      expect(readRowSeq("of:piece", "of:x")).toBe(asOf);
+      expect(takeCurrencyPathCounts(engine)?.spared).toBe(1);
+
+      const changed = patch("of:x", [setN(5)]);
+      expect(advanceCurrencyCursor(engine, { space: SPACE })).toEqual([
+        { piece: "of:piece", slice: "space", seq: changed, under: [] },
+      ]);
+      expect(markOf("of:piece")).toBe(2);
+    });
+
+    describe("the `falseClean` it reports", () => {
+      /**
+       * A record of `of:piece` that read `of:x` at `value` and vouches for
+       * `computed:out`.
+       */
+      const vouching = () =>
+        record("of:piece", {
+          reads: [readAt("of:x", [["value"]])],
+          writes: ["computed:out"],
+          vouches: [{ id: "computed:out", scopeKey: "space" }],
+        });
+
+      it("names a slice held clean across a revision that wrote none of its paths that then wrote an instance it vouches for to another value, and counts one whose revisions pass the bound as undecided (test 36)", () => {
+        const asOf = write("of:x", "computed:out");
+        store(asOf, [vouching()]);
+        patch("of:x", [reconcile(1)]);
+        expect(advance()).toEqual([]);
+        const own = write("computed:out");
+
+        const held = store(asOf, [vouching()], [own]);
+
+        expect(held.falseClean).toEqual(["of:piece"]);
+        expect(held.falseCleanUndecided).toEqual([]);
+
+        const again = write("of:x");
+        store(again, [vouching()]);
+        let last = again;
+        for (let at = 0; at <= 64; at += 1) {
+          last = patch("of:x", [reconcile(at)]);
+        }
+        expect(advance()).toEqual(["of:piece"]);
+        const rewritten = write("computed:out");
+
+        const passed = store(last, [vouching()], [rewritten]);
+
+        expect(passed.falseClean).toEqual([]);
+        expect(passed.falseCleanUndecided).toEqual(["of:piece"]);
+      });
+
+      it("names no slice whose input had a revision that wrote a path its row names", () => {
+        const asOf = write("of:x", "computed:out");
+        store(asOf, [vouching()]);
+        const changed = patch("of:x", [setN(5)]);
+        const own = write("computed:out");
+
+        const stored = store(changed, [vouching()], [own]);
+
+        expect(stored.falseClean).toEqual([]);
+        expect(stored.falseCleanUndecided).toEqual([]);
+      });
+    });
+
+    describe("a revision against a row's paths", () => {
+      it("marks a slice at a write at the path its row names, above it and beneath it, and none at a write beside it", () => {
+        const pieces = ["of:at", "of:above", "of:beneath", "of:beside"];
+        const asOf = write(...pieces.map((piece) => `${piece}-x`));
+        store(
+          asOf,
+          pieces.map((piece) =>
+            record(piece, { reads: [readAt(`${piece}-x`, [["value"]])] })
+          ),
+        );
+
+        patch("of:at-x", [{ op: "replace", path: "/value", value: { n: 9 } }]);
+        patch("of:above-x", [{ op: "replace", path: "", value: { value: 9 } }]);
+        patch("of:beneath-x", [setN(9)]);
+        patch("of:beside-x", [reconcile(9)]);
+
+        expect(advance()).toEqual(["of:above", "of:at", "of:beneath"]);
+        expect(markOf("of:beside")).toBe(0);
+      });
+
+      it("marks a slice that read no one instance at a revision of any instance that writes a path its row names, and at the first revision of a new instance, and none at one that writes no such path", () => {
+        const asOf = write({ id: "of:x", scope: "user" });
+        store(asOf, [
+          record("of:piece", {
+            reads: [readAt("of:x", [["value"]], ANY_INSTANCE)],
+          }),
+        ]);
+
+        patch("of:x", [reconcile(1)], "user");
+        expect(advance()).toEqual([]);
+
+        patch("of:x", [setN(5)], "user");
+        expect(advance()).toEqual(["of:piece"]);
+        store(serverSeq(engine), [
+          record("of:piece", {
+            reads: [readAt("of:x", [["value"]], ANY_INSTANCE)],
+          }),
+        ]);
+        expect(markOf("of:piece")).toBe(0);
+
+        writeAs(BOB, { id: "of:x", scope: "user" });
+        expect(advance()).toEqual(["of:piece"]);
+      });
+    });
+
+    describe("the paths a row is stored with", () => {
+      it("stores each path cut to its first component, and counts the bytes stored", () => {
+        const asOf = write("of:x");
+        takeCurrencyPathCounts(engine);
+
+        store(asOf, [
+          record("of:piece", {
+            reads: [{
+              ...input("of:x"),
+              paths: {
+                deep: [["value", "a"], ["value", "b", "c"]],
+                shallow: [["pieceReconciliation", "confirmed"]],
+              },
+            }],
+          }),
+        ]);
+
+        expect(
+          (engine.prepare(`
+SELECT paths FROM currency_read WHERE piece = 'of:piece' AND entity = 'of:x'
+`).get() as { paths: string }).paths,
+        ).toBe(JSON.stringify({
+          deep: [["pieceReconciliation"], ["value"]],
+        }));
+        const counts = takeCurrencyPathCounts(engine);
+        expect(counts?.rowsShortened).toBe(0);
+        expect(counts?.bytes).toBeGreaterThan(0);
+      });
+
+      it("stores with no paths a row past the bound, a read of the document's root, and a read the record names no paths for, and counts each", () => {
+        const asOf = write("of:many", "of:root", "of:none");
+        takeCurrencyPathCounts(engine);
+
+        store(asOf, [
+          record("of:piece", {
+            reads: [
+              readAt(
+                "of:many",
+                Array.from({ length: 9 }, (_, at) => [`field${at}`]),
+              ),
+              readAt("of:root", [[]]),
+              input("of:none"),
+            ],
+          }),
+        ]);
+        const counts = takeCurrencyPathCounts(engine);
+        patch("of:many", [reconcile(1)]);
+        patch("of:root", [reconcile(1)]);
+
+        expect(counts?.rowsShortened).toBe(1);
+        expect(counts?.rowsWhole).toEqual({ root: 2, none: 1 });
+        expect(advance()).toEqual(["of:piece"]);
+        expect(
+          engine.prepare(`
+SELECT entity, paths FROM currency_read
+WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
+`).all(),
+        ).toEqual([
+          { entity: "of:many", paths: null },
+          { entity: "of:none", paths: null },
+          { entity: "of:root", paths: null },
+        ]);
+      });
+
+      it("reads as the whole document a row an earlier build stored with no paths column", () => {
+        const asOf = write("of:x");
+        store(asOf, [
+          record("of:piece", { reads: [readAt("of:x", [["value"]])] }),
+        ]);
+        engine.prepare(`UPDATE currency_read SET paths = NULL`).run({});
+
+        patch("of:x", [reconcile(1)]);
+
+        expect(advance()).toEqual(["of:piece"]);
       });
     });
   });
