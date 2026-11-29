@@ -896,7 +896,6 @@ const PROMPT_SLOT_ROLES = ["direct-command", "context", "quote"] as const;
 const CLI_PARENT_TOOL_IDS = [
   "bash",
   "read_file",
-  "pattern_preview",
   "view_image",
   "web_fetch",
   "read_skill_resource",
@@ -931,6 +930,7 @@ const CLI_PARENT_TOOL_IDS = [
   "search_skills",
   "acquire_skill",
   "research",
+  "pattern_preview",
 ] as const satisfies readonly BuiltinToolId[];
 
 const uniqueStrings = <T extends string>(
