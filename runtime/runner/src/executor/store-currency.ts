@@ -899,9 +899,9 @@ export class StoreCurrency {
   }
 
   /**
-   * Helper for `store()`, `judge()` and `advance()`, which adds `paths`, what the space's
-   * index did with paths since the memory server last returned it, to the
-   * loop's counts.
+   * Helper for `store()`, `judge()` and `advance()`, which adds `paths`, what
+   * the space's index did with paths since the memory server last returned
+   * it, to the loop's counts.
    */
   #countPaths(paths: CurrencyPathCounts | undefined): void {
     if (paths === undefined) return;

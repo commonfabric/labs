@@ -10260,7 +10260,10 @@ export type RevisionsTouched =
     ): number | undefined;
   };
 
-/** What {@link revisionsTouchedSince} reads of the revisions it is asked about. */
+/**
+ * What {@link revisionsTouchedSince} reads first of the revisions it is asked
+ * about: how many there are, the bytes of their patch data, and the newest.
+ */
 const SELECT_REVISIONS_TOUCHED_EXTENT = `
 SELECT COUNT(DISTINCT seq) AS revisions,
   COALESCE(SUM(CASE WHEN op = 'patch' THEN length(data) ELSE 0 END), 0)
