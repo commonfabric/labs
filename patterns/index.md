@@ -296,32 +296,35 @@ assignees. The board holds its topics in an
 list: `addTopic` adds the topic it creates, the runtime mirrors each topic's
 title, body, number, activity and author into a SQLite table, and every listing
 is a query over it — the cards, the count, the mention universe, and the
-`topics` and `index` outputs, whose rows are the topics themselves as
-references. `addTopic` returns the piece it created, so a caller addresses a new
-topic straight from the create. The board owns a member namespace through
-`product/collection-naming/naming.ts`: `addTopic` allocates the next decimal
-number and passes it into the topic it creates, in the same transaction as the
-add; each topic stores that number and publishes it as `shortName`, reading
-nothing of its board to report it; and `backfillNames` numbers any topic of the
-collection the namespace lacks. Topics reference each other by CELL: the
-collection mirrors what each topic points at into two relation tables, and each
-topic asks them which topics mention it. Demonstrates: an indexed collection as
-a board's only membership, queries that return members as references, a join
-over a relation table by the asking piece's own reference, profile-native
-browser authorship on a shared piece, mergeable comment appends, session-scoped
-drafts, `multiUserTest` coverage.
+`topics` and `index` outputs. Those two and `mentionable` are the rows of one
+listing query, each row holding its topic as a reference beside the scalars a
+listing shows. `addTopic` returns the piece it created, so a caller addresses a
+new topic straight from the create. The board numbers its topics from a counter
+cell, `lastNumber`: `addTopic` takes the next number and passes it into the
+topic it creates, in the same transaction as the add; each topic stores that
+number and publishes it as `shortName`, reading nothing of its board to report
+it; the collection mirrors it as an indexed integer column, so a number is
+looked up with a query; and the `names` map holds each topic under its number
+for a slug bound to it. Topics reference each other by CELL: the collection
+mirrors what each topic points at into two relation tables, and each topic asks
+them which topics mention it. Demonstrates: an indexed collection as a board's
+only membership, queries that return members as references, a join over a
+relation table by the asking piece's own reference, profile-native browser
+authorship on a shared piece, mergeable comment appends, session-scoped drafts,
+`multiUserTest` coverage.
 
 **Keywords:** topics, issues, tracker, discussion, thread, comments, multi-user,
 profile, mergeable, index, discovery, indexed collection, SQLite, query,
 references, backlinks, cell identity, mentions, member names, shortName,
-namespace, backfill
+counter, number column
 
 ### Input Schema
 
 ```ts
 interface TopicsInput {
-  // The member namespace: each decimal name to the topic it names, held as an
-  // unread reference
+  // The last number the board gave a topic
+  lastNumber?: Writable<number | Default<0>>;
+  // Each number to the topic it names, written one key per create, for a slug
   names?: Writable<Default<NamesMap, {}>>;
 }
 // TopicInput additionally takes the two wirings addTopic gives a child —
@@ -335,33 +338,24 @@ interface TopicsInput {
 
 ```ts
 interface TopicsOutput {
-  // The topics as references, in filing order, read out of the collection
-  topics: TopicDemand[];
+  // One row per topic, in number order, read out of the collection:
+  // { topic, piece, [NAME], title, shortName, createdAt, commentCount,
+  //   lastActivityAt, authorKind, authorName }, the topic as a reference
+  topics?: TopicListing[];
   // The board's topics as an indexed collection: the table `topics`, and the
   // relation tables `topics_mentioned` and `topics_mentions`
   board: TopicBoard;
-  // { [NAME], title, shortName, piece } per topic, read out of the collection
-  mentionable: MentionableRow[];
+  // The same rows, read as { [NAME], title, shortName, piece }
+  mentionable?: MentionableRow[];
   topicCount: number;
-  // The topics, read through { title, createdAt, createdBy, commentCount,
-  //   lastActivityAt, shortName } — a row addresses the topic it describes
-  index: TopicIndexRow[];
-  // { topic, mentionedBy, name? } per topic — the reference graph, read out
-  // of the collection; a row carries its topic's number when it has one
-  crossrefs: TopicCrossrefNamedRow[];
-  // { byName } — those rows grouped by topic number
-  crossrefIndex: TopicCrossrefIndex;
-  // The namespace, the reverse lookup a caller reads a topic's number out of
-  // by identity, and the policy the numbers are held to
+  // The same rows: the survey surface
+  index?: TopicListing[];
+  // Each number to its topic, for a slug, and the policy the numbers are
+  // held to
   names: Default<NamesMap, {}>;
-  namesTable: NamesTableRow[];
   naming: NamingDeclaration;
   // Returns { topic, name } — the piece it created and the number it allocated
   addTopic: Stream<AddTopicEvent, AddTopicResult>;
-  // Numbers every topic of the collection the namespace lacks and asks each
-  // unnumbered topic to store its number; returns
-  // { assigned, named, pending }; idempotent
-  backfillNames: Stream<BackfillNamesEvent, BackfillNamesResult>;
   submitTopic: Stream<void>;
 }
 ```

@@ -27,6 +27,7 @@ import {
 
 import type { MentionableRow } from "../../product/collection-naming/mentionable.ts";
 import {
+  type NamesMap,
   type NamingDeclaration,
   SEQUENCE_NAMING,
 } from "../../product/collection-naming/naming.ts";
@@ -101,6 +102,14 @@ export interface TopicsInput {
    * commit runs again against the first one's write and takes the next
    * number. */
   lastNumber?: Writable<number | Default<0>>;
+
+  /** Each number to the topic it names, held as an unread reference. A slug
+   * bound to this map is what makes a topic addressable as
+   * `<collection>/<number>`, which resolves a name by reading the map at that
+   * key. Each create writes its own key and reads none, so nothing on the
+   * board reads the map; a number is otherwise looked up in the collection. */
+  // deno-lint-ignore ban-types
+  names?: Writable<Default<NamesMap, {}>>;
 }
 
 export interface AddTopicEvent {
@@ -412,6 +421,12 @@ export interface TopicsOutput {
    * `../../product/collection-naming/mentionable.ts`. */
   mentionable?: MentionableRow[] | Default<[]>;
 
+  /** Each number to the topic it names: what a slug is bound to so that a
+   * topic is addressable as `<collection>/<number>`. Published under the
+   * default its input carries. */
+  // deno-lint-ignore ban-types
+  names: Default<NamesMap, {}>;
+
   /** What the board declares about its names, for a consumer deciding whether
    * a name may be held rather than an identity. */
   naming: NamingDeclaration;
@@ -456,9 +471,16 @@ export const submitProfileTopic = handler<void, {
   /** The last number the board gave a topic. Read and written inside this
    * handler, so the number and the add are one transaction. */
   lastNumber: Writable<number | Default<0>>;
+
+  /** The map a slug resolves a number through, written at the new number. */
+  // deno-lint-ignore ban-types
+  names: Writable<Default<NamesMap, {}>>;
   newTitle: Writable<string>;
   profileName: string;
-}>((_, { board, mentionable, lastNumber, newTitle, profileName }) => {
+}>((
+  _,
+  { board, mentionable, lastNumber, names, newTitle, profileName },
+) => {
   const trimmed = newTitle.get().trim();
   const author = topicAuthorFromPerson(profileName);
   if (!trimmed || !author) return;
@@ -467,6 +489,7 @@ export const submitProfileTopic = handler<void, {
   // concurrent create runs again against this one's write to the counter
   // rather than taking the same number.
   const filedAt = Date.now();
+  const name = nextNumber(lastNumber);
   const piece = Topic({
     topicStateVersion: TOPIC_STATE_VERSION,
     title: trimmed,
@@ -478,11 +501,12 @@ export const submitProfileTopic = handler<void, {
     createdBy: author,
     // The number this create allocated, stored with the topic, which is what
     // lets the topic report it without reading the board.
-    shortName: nextNumber(lastNumber),
+    shortName: name,
     // Same wiring `addTopic` gives its children.
     mentionable,
     board,
   });
+  names.key(name).set(piece);
   board.add("topics", piece);
   newTitle.set("");
 });
@@ -497,6 +521,10 @@ interface BoardCreateState {
 
   /** The last number the board gave a topic. */
   lastNumber: Writable<number | Default<0>>;
+
+  /** The map a slug resolves a number through, written at the new number. */
+  // deno-lint-ignore ban-types
+  names: Writable<Default<NamesMap, {}>>;
 }
 
 /**
@@ -523,7 +551,7 @@ const addTopicHandler = handler<
   AddTopicResult
 >((
   { title, body, agentName },
-  { board, mentionable, lastNumber },
+  { board, mentionable, lastNumber, names },
 ) => {
   const trimmed = (title ?? "").trim();
   const author = topicAuthorFromAgent(agentName) ??
@@ -558,6 +586,9 @@ const addTopicHandler = handler<
     // mention it.
     board,
   });
+  // The key a slug resolves this number through. A write at one key reads no
+  // other, so it adds nothing a concurrent create conflicts on.
+  names.key(name).set(piece);
   // The session composer draft is `submitTopic`'s to clear; a headless
   // create has no draft.
   board.add("topics", piece);
@@ -582,7 +613,9 @@ const showMoreCards = handler<void, { shown: Writable<number> }>(
   },
 );
 
-export default pattern<TopicsInput, TopicsOutput>(({ lastNumber }) => {
+export default pattern<TopicsInput, TopicsOutput>((
+  { lastNumber, names },
+) => {
   const newTitle = new Writable.perSession("");
   // How many cards this session is looking at. A board is read most recent
   // first, so a session that wants older topics asks for them a page at a
@@ -665,12 +698,14 @@ export default pattern<TopicsInput, TopicsOutput>(({ lastNumber }) => {
     board,
     mentionable: listing.result,
     lastNumber,
+    names,
   });
 
   const submitTopic = submitProfileTopic({
     board,
     mentionable: listing.result,
     lastNumber,
+    names,
     newTitle,
     profileName,
   });
@@ -776,6 +811,7 @@ export default pattern<TopicsInput, TopicsOutput>(({ lastNumber }) => {
     topics: listing.result,
     board,
     mentionable: listing.result,
+    names,
     // The sequence policy, claiming no name for the board: what it is bound
     // as is decided where the binding is made.
     naming: SEQUENCE_NAMING,

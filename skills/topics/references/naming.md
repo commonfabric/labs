@@ -23,7 +23,8 @@ it publishes from.
 Where the board keeps the pairing of numbers and Topics depends on which of two
 kinds it is. `deno task -q topics` reads both, so `show top/42` is the lookup
 that works on either. `deno task cf piece describe --cell "$TOPICS_BOARD"` says
-which kind a board is: only a board that keeps a list publishes `names`.
+which kind a board is: only a board that keeps a collection publishes `board`,
+the collection's handle.
 
 **A board that keeps a list** holds the namespace in its input: `names` is a map
 from number to Topic, and `namesTable` holds one row per Topic the namespace has
@@ -41,22 +42,23 @@ takes each new number from a counter, `lastNumber`, in its input. The table
 integer column `number` and the reference of the Topic's piece as
 `member_cf_link`, and a number is looked up with
 `SELECT member_cf_link FROM topics WHERE number = :n`. The board publishes no
-`names`, `namesTable`, or `backfillNames`. Its `index`, `topics`, and
-`mentionable` are the rows of one listing query, in number order. A row is not
-the Topic: it holds the Topic's reference as `topic`, and beside it `title`,
-`shortName`, `createdAt`, `commentCount`, `lastActivityAt`, `authorKind`, and
-`authorName`. Select the reference with an address marker to get an address a
-later command takes:
+`namesTable` or `backfillNames`. It does keep a `names` map, which each create
+writes its Topic into under its number and nothing on the board reads: a slug
+bound to it is what resolves `top/42`. Its `index`, `topics`, and `mentionable`
+are the rows of one listing query, in number order. A row is not the Topic: it
+holds the Topic's reference as `topic`, and beside it `title`, `shortName`,
+`createdAt`, `commentCount`, `lastActivityAt`, `authorKind`, and `authorName`.
+Select the reference with an address marker to get an address a later command
+takes:
 
 ```bash
 deno task cf cell get --cell "$TOPICS_BOARD" index --step \
   --select topic@,title,shortName
 ```
 
-The number is what a short reference is written with. On a board that keeps a
-list, once its `names` map is bound as a slug, `<collection>/<member>` names a
-Topic wherever an address is taken —
-`deno task cf cell get //<space>/top/42 title`,
+The number is what a short reference is written with. On either kind of board,
+once its `names` map is bound as a slug, `<collection>/<member>` names a Topic
+wherever an address is taken — `deno task cf cell get //<space>/top/42 title`,
 `deno task cf piece describe --cell //<space>/top/42`,
 `deno task cf piece call --cell //<space>/top/42 setTitle '{...}'` — and exactly
 one segment reaches a member, so `//<space>/top/42/title` is that Topic's

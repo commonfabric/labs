@@ -28,6 +28,7 @@ import {
   type MentionableRow,
   mentionableRowsOf,
 } from "../../product/collection-naming/mentionable.ts";
+import { type NamesMap } from "../../product/collection-naming/naming.ts";
 import Topics, {
   activityOrderOf,
   submitProfileTopic,
@@ -271,6 +272,8 @@ export default pattern(() => {
   // composer takes the next number from it and passes that number into the
   // topic it files, so a browser create is numbered as a headless one is.
   const profileLastNumber = new Writable<number>(0);
+  // The map the composer writes the topic it files into, under its number.
+  const profileNames = new Writable<NamesMap>({});
   const profileTitleDraft = new Writable("Profile topic");
   const profileComments = new Writable<TopicComment[] | Default<[]>>([]);
   const profileCommentDraft = new Writable("via the profile composer");
@@ -324,6 +327,7 @@ export default pattern(() => {
     board: profileBoard,
     mentionable: profileMentionable,
     lastNumber: profileLastNumber,
+    names: profileNames,
     newTitle: profileTitleDraft,
     profileName: " Ada ",
   });

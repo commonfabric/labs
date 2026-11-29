@@ -83,10 +83,10 @@ point a person at `browse` when they want to read the board.
 - A board holds its Topics in one of two ways, and the client reads and writes
   both with the same commands. A board that keeps a list holds a `names` map
   from each number to its Topic. A board that keeps a collection holds its
-  Topics in a database and looks a number up with a query; it has no `names`,
-  `namesTable`, or `backfillNames`, and a row of its `index` or `topics` is a
-  listing row holding a `topic` reference, not the Topic itself
-  (`references/naming.md`).
+  Topics in a database and looks a number up with a query; it has no
+  `namesTable` or `backfillNames`, its `names` map serves only `top/42`
+  addresses, and a row of its `index` or `topics` is a listing row holding a
+  `topic` reference, not the Topic itself (`references/naming.md`).
 - A Topic's number is the board's name for it. Cite it as `top/42`; the commands
   take `42`, `#42`, `top/42`, or `//<space>/top/42`. They also take the Topic's
   address, with `of:` or without it and with a leading `/` or `//<space>/` or

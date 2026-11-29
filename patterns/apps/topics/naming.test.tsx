@@ -31,6 +31,7 @@ import {
   assert,
   type Cell,
   Default,
+  equals,
   NAME,
   pattern,
   TESTS,
@@ -43,6 +44,7 @@ import {
   hasText,
   innermostNode,
 } from "../../tools/test-support/vnode-helpers.ts";
+import { type NamesMap } from "../../product/collection-naming/naming.ts";
 import Topics, { submitProfileTopic } from "./main.tsx";
 import Topic, { TOPIC_STATE_VERSION, type TopicOutput } from "./topic.tsx";
 
@@ -87,7 +89,9 @@ export default pattern(() => {
   // The counter is held here so that the test reads what each create leaves
   // in it.
   const lastNumber = new Writable<number>(0);
-  const board = Topics({ lastNumber });
+  // The map a slug resolves a number through, held here for the same reason.
+  const names = new Writable<NamesMap>({});
+  const board = Topics({ lastNumber, names });
 
   const assert_board_starts_unnumbered = assert(() =>
     board.topicCount === 0 &&
@@ -175,6 +179,7 @@ export default pattern(() => {
     board: board.board,
     mentionable: board.mentionable,
     lastNumber,
+    names,
     newTitle: composerDraft,
     profileName: "Ada",
   });
@@ -197,6 +202,16 @@ export default pattern(() => {
     lastNumber.get() === 4 &&
     composerDraft.get() === ""
   );
+  // Each create also writes its topic into the map under its number, which
+  // is the key a slug bound to the map resolves `<collection>/<number>` by.
+  const assert_names_map_holds_each_topic_under_its_number = assert(() => {
+    const first = topicOf(board.index?.[0]);
+    const third = topicOf(board.index?.[2]);
+    return Object.keys(names.get()).join() === "1,2,3,4" &&
+      first !== undefined && third !== undefined &&
+      equals(names.key("1").resolveAsCell(), first) &&
+      equals(names.key("3").resolveAsCell(), third);
+  });
 
   // A board deployed with a counter gives its next topic the number after it.
   const laterNumber = new Writable<number>(41);
@@ -362,6 +377,7 @@ export default pattern(() => {
       { action: action_compose_a_topic },
       { action: action_add_after_the_composer },
       { assertion: assert_numbers_are_dense_across_both_creates },
+      { assertion: assert_names_map_holds_each_topic_under_its_number },
       { action: action_add_on_the_later_board },
       { assertion: assert_counter_continues_from_its_start },
       { assertion: assert_solo_topic_has_no_name },
