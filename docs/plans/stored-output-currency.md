@@ -752,6 +752,15 @@ deep, as any shortened path is, and so is a shallow read of one component,
 which a deep read of it covers. So the rows 9a stores need no rule for
 shallow reads.
 
+A shallow read of the document's root, which reads its keys and not their
+values, is a read of the root, and cut deep it covers the whole document.
+Read logs hold one wherever a computation tests whether a document is
+there: every read a wish makes of the viewer's home space is one, beside
+the paths beneath `value`. Such a row holds no paths, and every revision of
+its instance marks its slice. Deciding it by the match of a shallow read,
+which a write at the root or a key added to or removed from it matches, is
+not built; it is to be ruled on.
+
 A row holds at most 8 paths and 256 bytes of them encoded. A slice whose
 reads of one instance exceed either bound has its longest paths shortened
 by one component, compacted again, and so on until they fit. A shortened
@@ -1293,7 +1302,10 @@ each row.
   Across spaces, a revision of an instance another space registered marks
   every slice there that read it, whichever field it wrote, so a deploy
   starts each piece that reads a followed piece's result in another space
-  (9b). "Marking by path" lists what stays per document.
+  (9b). A row whose slice read the document's root shallow, as a test of
+  whether the document is there does, holds no paths and is marked by
+  every revision ("What a row holds"). "Marking by path" lists what stays
+  per document.
 - **A slice is marked whole.** A computation that is not live when a record
   is taken contributes no reads and no vouch, so an undemanded part of a
   piece does not keep it marked. Where that leaves a live computation at the
