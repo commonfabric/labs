@@ -200,9 +200,13 @@ describe("submit_result", () => {
       stopOnStructuredResult?: boolean;
       maxModelTurns?: number;
       finalizeOnTurnLimit?: boolean;
+      requirePieceOutput?: true;
+      takeMessages?: (turn: number) => readonly string[];
+      /** Receives each model request, also for a run that fails. */
+      requests?: ReturnType<typeof chatViewOfRequest>[];
     } = {},
   ) => {
-    const requests: ReturnType<typeof chatViewOfRequest>[] = [];
+    const requests = options.requests ?? [];
     const engine = new CfHarnessEngine({
       sandboxRuntime: new FakeSandboxRuntime(),
       runId,
@@ -228,11 +232,17 @@ describe("submit_result", () => {
       ...(options.finalizeOnTurnLimit !== undefined
         ? { finalizeOnTurnLimit: options.finalizeOnTurnLimit }
         : {}),
+      ...(options.requirePieceOutput !== undefined
+        ? { requirePieceOutput: options.requirePieceOutput }
+        : {}),
       fetchFn: scriptedFetch(turns, { value: 0 }, requests),
     });
     const result = await loop.runPrompt({
       prompt: "Recommend a book.",
       promptSlotBinding: contextPromptSlotBinding,
+      ...(options.takeMessages !== undefined
+        ? { takeMessages: options.takeMessages }
+        : {}),
     });
     const offeredTools = requests.map((request) => request.tools);
     return { result, requests, offeredTools, engine };
@@ -542,7 +552,7 @@ describe("submit_result", () => {
   });
 
   const UNSUBMITTED_RESULT_NOTICE =
-    "Host completion check: this run returns its answer through submit_result, and no result has been submitted. Call submit_result now with the answer you just wrote as `result`; a run that ends without one fails.";
+    "Host completion check: this run requires a structured result, and none has been accepted. If your last message is your answer, call submit_result with it as `result`. Otherwise finish the task, then call submit_result. A run that ends without a result fails.";
 
   /**
    * How many times the unsubmitted-result notice is in the transcript the
@@ -655,6 +665,56 @@ describe("submit_result", () => {
     expect(requests).toHaveLength(1);
     expect(resultNotices(requests)).toBe(0);
     expect(result.finalAssistantText).toBe("Hyperion.");
+  });
+
+  it("lets a pending steer answer a turn of words, with no result notice before it", async () => {
+    const { result, requests } = await run("run-prose-then-steer", [
+      finalTurn("Hyperion."),
+      submit("call-1", { answer: "Ubik" }),
+    ], {
+      takeMessages: (turn) => turn === 2 ? ["Something shorter, please."] : [],
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages.at(-1)).toMatchObject({
+      role: "user",
+      content: "Something shorter, please.",
+    });
+    expect(resultNotices(requests)).toBe(0);
+    expect(result.runState.status).toBe("completed");
+    expect(JSON.parse(await Deno.readTextFile(resultPath))).toEqual({
+      answer: "Ubik",
+    });
+  });
+
+  it("does not take a result path it cannot check as owed", async () => {
+    // A file where the path's directory should be: the check fails with an
+    // error other than not-found, so the run is not known to hold nothing.
+    await Deno.writeTextFile(join(dir, "workspace"), "");
+    const { result, requests, engine } = await run("run-prose-unreadable", [
+      finalTurn("Hyperion."),
+    ]);
+
+    expect(requests).toHaveLength(1);
+    expect(resultNotices(requests)).toBe(0);
+    expect(result.finalAssistantText).toBe("Hyperion.");
+    expect(await engine.structuredResultOwed()).toBe(false);
+  });
+
+  it("asks a run that owes both a piece and a result for the piece, not the result", async () => {
+    const requests: ReturnType<typeof chatViewOfRequest>[] = [];
+    await expect(run("run-owes-piece-and-result", [
+      finalTurn("Hyperion."),
+      finalTurn("Hyperion."),
+    ], { requirePieceOutput: true, maxModelTurns: 2, requests })).rejects
+      .toThrow("exceeded max model turns");
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1].messages.at(-1)).toMatchObject({ role: "user" });
+    expect(requests[1].messages.at(-1)?.content).toContain(
+      "this run has no successful assign_slug receipt",
+    );
+    expect(resultNotices(requests)).toBe(0);
   });
 
   it("sends no result notice to a run whose result is the file, not submit_result", async () => {
