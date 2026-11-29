@@ -37,6 +37,7 @@ import {
 } from "@commonfabric/data-model";
 import { isLinkRef, linkRefPayload } from "@commonfabric/data-model/cell-rep";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { utf8Compare } from "@commonfabric/text/utf8";
 import {
   decodeTrustedMemoryBoundary,
   DEFAULT_BRANCH,
@@ -606,11 +607,7 @@ const compactDeepPaths = (
     );
     if (!covered) kept.push(path);
   }
-  return kept.sort((a, b) => {
-    const left = JSON.stringify(a);
-    const right = JSON.stringify(b);
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
+  return kept.sort((a, b) => utf8Compare(JSON.stringify(a), JSON.stringify(b)));
 };
 
 /**
