@@ -22,6 +22,7 @@ import {
   wish,
   Writable,
   type WriteAuthorizedBy,
+  WriteonlyCell,
   type WritePolicyAnyOf,
 } from "commonfabric";
 
@@ -472,9 +473,10 @@ export const submitProfileTopic = handler<void, {
    * handler, so the number and the add are one transaction. */
   lastNumber: Writable<number | Default<0>>;
 
-  /** The map a slug resolves a number through, written at the new number. */
+  /** The map a slug resolves a number through, written at the new number.
+   * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
-  names: Writable<Default<NamesMap, {}>>;
+  names: WriteonlyCell<Default<NamesMap, {}>>;
   newTitle: Writable<string>;
   profileName: string;
 }>((
@@ -522,9 +524,10 @@ interface BoardCreateState {
   /** The last number the board gave a topic. */
   lastNumber: Writable<number | Default<0>>;
 
-  /** The map a slug resolves a number through, written at the new number. */
+  /** The map a slug resolves a number through, written at the new number.
+   * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
-  names: Writable<Default<NamesMap, {}>>;
+  names: WriteonlyCell<Default<NamesMap, {}>>;
 }
 
 /**
