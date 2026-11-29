@@ -70,12 +70,16 @@ Two renames that land in one alias file — the same test file, or test files
 sharing a last path segment — do still append to it, and `.gitattributes` gives
 the directory's files the `union` merge driver, which keeps both sides' lines
 rather than raising a conflict. Keeping both is right when the two lines can
-coexist, and merging is then silent. When they cannot — both sides mapped the
-same old identity, or together they close a cycle the gate can follow — the
-merge is still silent and `deno task check-test-aliases` is what reports it.
-The gate follows the chain by exact endpoint, from a line's new identity to the
-line that maps that same identity onward, so a cycle that closes only through a
-path rule rewriting one of the endpoints is not one it follows.
+coexist, and merging is then silent. When they cannot, the merge is still silent
+and `deno task check-test-aliases` is what reports it. What it reports as a
+double mapping is both sides recording the same old identity in the same form
+and sending it to different places, because the duplicate is found by an exact
+key: a name-form line and a path rule that reach the same test do not meet in
+that check, and two sides that recorded the identical line never produced two
+lines to begin with. Its cycle check follows the chain by exact endpoint too,
+from a line's new identity to the line that maps that same identity onward, so a
+cycle closing only through a path rule rewriting one of the endpoints is not one
+it follows.
 
 The union driver settles only the hunks it has to resolve, and the merge behaves
 normally everywhere else, so it can still drop a line one side deleted. The gate
@@ -86,13 +90,13 @@ is not always two appended lines that cannot coexist.
 Resolve it on your branch rather than in the file's history. The gate takes its
 merge base against main, so on the merge ref every line already on main counts
 as committed and dropping one breaks append-only; the line you can still change
-is the one your branch added. Drop that line and append what the two renames
-together actually mean — and appending a second mapping for an identity already
+is the one your branch added. Dropping it is the whole fix when the line already
+on main records where the test ended up. Otherwise append, in its place, what the
+two renames together mean — appending a second mapping for an identity already
 mapped is not that, since three mappings fail where two did. Which line belongs
 is a question about the renames, not about the files: two mappings from one
 identity say that the identity was mapped twice and nothing about which rename
-happened, so what settles it is where the renames actually left that test, which
-is the one mapping the resolution records.
+happened, so what settles it is where the renames actually left that test.
 
 `deno task check-test-aliases` holds the directory to append-only,
 no-double-mapping, acyclic rules: each file only ever grows, none goes
