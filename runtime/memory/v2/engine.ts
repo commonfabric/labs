@@ -636,10 +636,14 @@ CREATE TABLE IF NOT EXISTS currency_origin (
   piece  TEXT NOT NULL,
   PRIMARY KEY (branch, piece)
 );
--- The seq the marks are complete through.
+-- The seq the marks are complete through, and the seq the seqs of the
+-- reader rows that hold paths are complete through (readers_seq), which an
+-- earlier build that serves the same store leaves behind seq. NULL where no
+-- build that keeps it has advanced.
 CREATE TABLE IF NOT EXISTS currency_cursor (
-  branch TEXT    NOT NULL PRIMARY KEY,
-  seq    INTEGER NOT NULL
+  branch      TEXT    NOT NULL PRIMARY KEY,
+  seq         INTEGER NOT NULL,
+  readers_seq INTEGER
 );
 -- The other spaces a slice read, one row for each, so that a judgment finds
 -- the spaces to ask about a slice without reading its read rows.
@@ -673,12 +677,21 @@ CREATE TABLE IF NOT EXISTS currency_source (
   PRIMARY KEY (branch, source)
 );
 -- The other spaces whose slices read an instance of this store, each
--- registered when one of them recorded the read.
+-- registered when one of them recorded the read. paths is the JSON of the
+-- paths the reader's slices read in the instance, taken together, as
+-- currency_read.paths holds them, and NULL for a read of the whole document;
+-- seq is the seq of the newest revision that wrote one of them, which is the
+-- head the reader is told, and position the position at which seq last
+-- moved. A row with no paths has neither, and is told the instance's head
+-- at the position currency_export holds.
 CREATE TABLE IF NOT EXISTS currency_reader (
   branch    TEXT NOT NULL,
   reader    TEXT NOT NULL,
   id        TEXT NOT NULL,
   scope_key TEXT NOT NULL,
+  paths     TEXT,
+  seq       INTEGER,
+  position  INTEGER,
   PRIMARY KEY (branch, reader, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
@@ -687,14 +700,20 @@ CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
 -- head seq, whether it is stale upstream, and the position at which either
 -- last changed, 0 for a row that has not changed since its instance was
 -- first registered. A position is a counter of this store's own, which a
--- reading space pulls from.
+-- reading space pulls from. stale_position is the position at which stale
+-- last changed, which a reader row that holds paths is told at, and
+-- known_position the position the last write that kept stale_position gave
+-- the row: a row whose position differs was moved by a build that does not
+-- keep it, and is told at its position.
 CREATE TABLE IF NOT EXISTS currency_export (
-  branch    TEXT    NOT NULL,
-  id        TEXT    NOT NULL,
-  scope_key TEXT    NOT NULL,
-  head      INTEGER NOT NULL,
-  stale     INTEGER NOT NULL,
-  position  INTEGER NOT NULL,
+  branch         TEXT    NOT NULL,
+  id             TEXT    NOT NULL,
+  scope_key      TEXT    NOT NULL,
+  head           INTEGER NOT NULL,
+  stale          INTEGER NOT NULL,
+  position       INTEGER NOT NULL,
+  stale_position INTEGER,
+  known_position INTEGER,
   PRIMARY KEY (branch, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_export_position
@@ -2672,18 +2691,35 @@ const dropCurrencyRecordsBeforeDecides = (database: Database): void => {
 };
 
 /**
- * Gives the read and vouch rows of a currency index laid out before a row
- * held paths a column for them. A row without paths covers the whole
- * document, which is what every row of such an index means, so no record is
- * dropped. One guard per table, as `migrateCommitWaveCarriage()` keeps one
- * per column.
+ * Gives the tables of a currency index laid out before its rows held paths
+ * the columns for them: the paths of a read and of a vouch row, and for a
+ * reading space's registration its paths, its own seq and position, the
+ * position of an instance's staleness and the readers' second cursor. A row
+ * without them covers the whole document, or is told as a registration of
+ * the whole document is, which is what every row of such an index means, so
+ * no record is dropped. One guard per column, as
+ * `migrateCommitWaveCarriage()` keeps one.
  */
 const migrateCurrencyRowPaths = (database: Database): void => {
-  for (const table of ["currency_read", "currency_vouch"]) {
-    if (!hasColumn(database, table, "paths")) {
-      database.exec(`ALTER TABLE ${table} ADD COLUMN paths TEXT;`);
+  const columns: Array<[table: string, column: string, type: string]> = [
+    ["currency_read", "paths", "TEXT"],
+    ["currency_vouch", "paths", "TEXT"],
+    ["currency_reader", "paths", "TEXT"],
+    ["currency_reader", "seq", "INTEGER"],
+    ["currency_reader", "position", "INTEGER"],
+    ["currency_export", "stale_position", "INTEGER"],
+    ["currency_export", "known_position", "INTEGER"],
+    ["currency_cursor", "readers_seq", "INTEGER"],
+  ];
+  for (const [table, column, type] of columns) {
+    if (!hasColumn(database, table, column)) {
+      database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type};`);
     }
   }
+  database.exec(`
+CREATE INDEX IF NOT EXISTS idx_currency_reader_position
+  ON currency_reader (branch, position);
+`);
 };
 
 /**

@@ -172,7 +172,9 @@ import {
   type CurrencyInstance,
   type CurrencyMarked,
   type CurrencyPathCounts,
+  type CurrencyRead,
   type CurrencyRefusal,
+  currencyRegistrationsOf,
   type CurrencyStored,
   type CurrencyUpstreamRead,
   dropUnreadCurrencyImports,
@@ -13504,17 +13506,17 @@ export class Server {
     batch: Omit<CurrencyBatch, "space">,
   ): Promise<CurrencyStored & { paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
-    const reads = new Map<string, Map<string, CurrencyInstance>>();
+    const reads = new Map<string, CurrencyRead[]>();
     for (const record of batch.records) {
       for (const slice of record.slices) {
-        for (const { space: source, id, scopeKey } of slice.reads) {
-          if (source === space) continue;
-          let instances = reads.get(source);
+        for (const read of slice.reads) {
+          if (read.space === space) continue;
+          let instances = reads.get(read.space);
           if (instances === undefined) {
-            instances = new Map();
-            reads.set(source, instances);
+            instances = [];
+            reads.set(read.space, instances);
           }
-          instances.set(`${scopeKey}\0${id}`, { id, scopeKey });
+          instances.push(read);
         }
       }
     }
@@ -13531,7 +13533,11 @@ export class Server {
       // of it is forgotten, which leaves its slice marked too.
       this.#forgetUngrantedCurrencyReads(engine, space, source, sourceEngine);
       const mayBeTold = this.#currencyGrantCheck(sourceEngine, source);
-      const admitted = [...instances.values()].filter(mayBeTold);
+      const admitted = currencyRegistrationsOf(engine, {
+        space,
+        source,
+        reads: instances,
+      }).filter(mayBeTold);
       const registered = registerCurrencyReads(sourceEngine, {
         space: source,
         reader: space,

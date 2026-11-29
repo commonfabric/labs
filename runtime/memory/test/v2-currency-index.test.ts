@@ -6,7 +6,9 @@ import {
   ANY_INSTANCE,
   applyCurrencyImports,
   type CurrencyRead,
+  type CurrencyReadPaths,
   type CurrencyRecord,
+  type CurrencyRegisteredRead,
   type CurrencySliceRecord,
   dropUnreadCurrencyImports,
   forgetCurrencyImports,
@@ -3929,6 +3931,232 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
           head: asOf,
           stale: true,
         }]);
+      });
+    });
+
+    describe("a read registered with its paths", () => {
+      // `docs/plans/stored-output-currency-across-spaces.md`, "A read
+      // registered with its paths": a source tells a reader that registered
+      // paths the seq of the newest revision that wrote one of them, and
+      // moves nothing it tells that reader at a revision that wrote none. The
+      // numbered cases are that plan's acceptance tests.
+
+      /** Two more reading spaces, which these cases register at the source. */
+      const WHOLE_READER = "did:key:z6Mk-currency-index-test-whole-reader";
+      const SEQLESS_READER = "did:key:z6Mk-currency-index-test-seqless";
+
+      /**
+       * Commits `patches` to the source's shared instance of `id`, and
+       * returns the commit's seq.
+       */
+      const patchSource = (id: string, patches: PatchOp[]): number => {
+        localSeq += 1;
+        return applyCommit(source, {
+          sessionId: ALICE.sessionId,
+          principal: ALICE.principal,
+          space: SOURCE,
+          commit: {
+            localSeq,
+            reads: { confirmed: [], pending: [] },
+            operations: [{ op: "patch", id, patches }],
+          },
+        }).seq;
+      };
+
+      /** A patch that writes `value` into the reconciliation record. */
+      const reconcile = (value: number): PatchOp => ({
+        op: "add",
+        path: "/pieceReconciliation",
+        value: { confirmed: { releasedAt: value } },
+      });
+
+      /** A patch that writes `n` beneath `value`. */
+      const setN = (n: number): PatchOp => ({
+        op: "replace",
+        path: "/value/n",
+        value: n,
+      });
+
+      /** The paths of a read of a document's content, all of it. */
+      const VALUE = { deep: [["value"]], shallow: [] };
+
+      /**
+       * Registers `reader`'s read of the source's `id` at `seq` with the
+       * paths `paths`, and returns what the source told it.
+       */
+      const registerAt = (
+        id: string,
+        seq: number | undefined,
+        paths: CurrencyReadPaths | undefined,
+        reader = SPACE,
+      ) =>
+        registerCurrencyReads(source, {
+          space: SOURCE,
+          reader,
+          reads: [{
+            id,
+            scopeKey: "space",
+            ...(paths !== undefined && { paths }),
+            ...(seq !== undefined && { seq }),
+          } as CurrencyRegisteredRead],
+        }).entries;
+
+      /**
+       * Records `piece` as having read the source's `id` at `value`, at its
+       * head, registered with those paths, and returns that head.
+       */
+      const storeReadingAt = (piece: string, id: string): number => {
+        const head = writeSource(id);
+        applyCurrencyImports(engine, {
+          space: SPACE,
+          source: SOURCE,
+          entries: registerAt(id, head, VALUE),
+        });
+        store(write(piece), [
+          record(piece, { reads: [{ ...far(id, head), paths: VALUE }] }),
+        ]);
+        return head;
+      };
+
+      /** What the source tells `reader` of what moved since `since`. */
+      const toldSince = (reader: string, since: number) =>
+        pullCurrencyExports(source, { space: SOURCE, reader, since }).entries
+          .map(({ id, head }) => ({ id, head }));
+
+      it("moves nothing it tells a reader at a revision that writes no path the reader registered, tells it the seq of one that does, which marks its slice `2`, and tells a reader that registered no paths, or paths and no seq, of both (test 24)", () => {
+        storeReadingAt("of:piece", "of:far");
+        registerAt("of:far", undefined, undefined, WHOLE_READER);
+        registerAt("of:far", undefined, VALUE, SEQLESS_READER);
+        pull();
+        const since = position();
+
+        const reconciled = patchSource("of:far", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(movedSince(since).sort()).toEqual(
+          [SEQLESS_READER, WHOLE_READER].sort(),
+        );
+        expect(pull()).toEqual([]);
+        expect(markOf("of:piece")).toBe(0);
+        expect(toldSince(SPACE, since)).toEqual([]);
+        expect(toldSince(WHOLE_READER, since)).toEqual([
+          { id: "of:far", head: reconciled },
+        ]);
+        expect(toldSince(SEQLESS_READER, since)).toEqual([
+          { id: "of:far", head: reconciled },
+        ]);
+        const between = position();
+
+        const written = patchSource("of:far", [setN(5)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(movedSince(between).sort()).toEqual(
+          [SEQLESS_READER, SPACE, WHOLE_READER].sort(),
+        );
+        expect(toldSince(SPACE, between)).toEqual([
+          { id: "of:far", head: written },
+        ]);
+        expect(pull()).toEqual(["of:far"]);
+        expect(markOf("of:piece")).toBe(2);
+      });
+
+      it("leaves clean, at a write of the reconciliation record of a piece's result document in the source, a slice that registered a path under `value` of that document and one that registered an instance the piece writes (test 25)", () => {
+        const asOf = storeProducer();
+        applyCurrencyImports(engine, {
+          space: SPACE,
+          source: SOURCE,
+          entries: registerAt("of:producer", asOf, VALUE),
+        });
+        register("computed:far");
+        store(write("of:pieceA", "of:pieceB"), [
+          record("of:pieceA", {
+            reads: [{ ...far("of:producer", asOf), paths: VALUE }],
+          }),
+          record("of:pieceB", { reads: [far("computed:far", asOf)] }),
+        ]);
+        pull();
+        expect([markOf("of:pieceA"), markOf("of:pieceB")]).toEqual([0, 0]);
+
+        patchSource("of:producer", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+        pull();
+
+        expect([markOf("of:pieceA"), markOf("of:pieceB")]).toEqual([0, 0]);
+      });
+
+      it("tells a registration that names a seq below the source's cursor the seq of the newest revision since that wrote a registered path, the seq it named where none did, and the head where the revisions between pass the bound (test 26)", () => {
+        const read = writeSource("of:written", "of:beside", "of:many");
+        const written = patchSource("of:written", [setN(5)]);
+        patchSource("of:written", [reconcile(1)]);
+        patchSource("of:beside", [reconcile(1)]);
+        let head = 0;
+        for (let at = 0; at <= 64; at += 1) {
+          head = patchSource("of:many", [reconcile(at)]);
+        }
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect([
+          registerAt("of:written", read, VALUE)[0].head,
+          registerAt("of:beside", read, VALUE)[0].head,
+          registerAt("of:many", read, VALUE)[0].head,
+        ]).toEqual([written, read, head]);
+      });
+
+      it("tells a reader row stored with no paths of every revision, and reports a revision a path reader was not told of after an advance that moved the cursor and not the readers' second cursor (test 27)", () => {
+        // An earlier build of the source advances its cursor and leaves the
+        // readers' own seqs as they stood, which the second cursor says.
+
+        storeReadingAt("of:piece", "of:far");
+        registerAt("of:far", undefined, undefined, WHOLE_READER);
+        pull();
+        const since = position();
+        const reconciled = patchSource("of:far", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+        expect(toldSince(WHOLE_READER, since)).toEqual([
+          { id: "of:far", head: reconciled },
+        ]);
+        expect(toldSince(SPACE, since)).toEqual([]);
+
+        const written = patchSource("of:far", [setN(5)]);
+        source.database.exec(`
+          UPDATE currency_cursor SET seq = (SELECT MAX(seq) FROM revision)
+        `);
+        patchSource("of:other", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(toldSince(SPACE, 0)).toEqual([{ id: "of:far", head: written }]);
+      });
+
+      it("tells each reader that registered paths its instance's head where the readers' second cursor is not known", () => {
+        storeReadingAt("of:piece", "of:far");
+        pull();
+        source.database.exec(`UPDATE currency_cursor SET readers_seq = NULL`);
+
+        const reconciled = patchSource("of:far", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(toldSince(SPACE, 0)).toEqual([
+          { id: "of:far", head: reconciled },
+        ]);
+      });
+
+      it("tells a reader that registered paths when the instance's producer is marked, whatever paths it registered", () => {
+        const asOf = storeProducer();
+        applyCurrencyImports(engine, {
+          space: SPACE,
+          source: SOURCE,
+          entries: registerAt("computed:far", asOf, VALUE),
+        });
+        const since = position();
+
+        writeSource("of:raw");
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(movedSince(since)).toEqual([SPACE]);
+        expect(
+          pullCurrencyExports(source, { space: SOURCE, reader: SPACE, since })
+            .entries.map(({ id, stale }) => ({ id, stale })),
+        ).toEqual([{ id: "computed:far", stale: true }]);
       });
     });
 
