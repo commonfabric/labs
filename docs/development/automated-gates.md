@@ -203,7 +203,9 @@ Each of these gates fails CI on its own, and none of them run as part of
   removed rather than appended, mapped an identity twice, or formed a cycle. The
   lines live under `tasks/test-identity-aliases/`, in files named after the last
   path segment of the test file they cover, so that renames in test files of
-  different names do not meet in one file
+  different names do not meet in one file. Renames that do meet in one file
+  merge under git's `union` driver, which keeps both sides' lines;
+  `docs/development/test-records.md` says what that leaves to resolve
 - `deno task check-pattern-tiers` — a legacy or fixture pattern that does not
   open with the marker saying so. `patterns` is example code of unequal
   authority, and the marker is what stops the wrong example being copied by

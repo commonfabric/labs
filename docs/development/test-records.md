@@ -80,10 +80,11 @@ produced, and its message names what broke. Read that message rather than
 assuming which case you are in. A run that finds nothing means the rules it
 checks hold, which is less than the aliases saying where every test went.
 
-Resolve it on your branch rather than in the file's history. The gate takes its
-merge base against main, so on the merge ref every line already on main counts
-as committed: a line the merge dropped goes back, and the line you can still
-change is one your branch added.
+Resolve what the gate named on your branch, rather than in the file's history.
+The gate takes its merge base against main, so in the merge commit GitHub builds
+to test a pull request, every line already on main counts as committed: a line
+the merge dropped goes back, and the line you can still change is one your
+branch added.
 
 `deno task check-test-aliases` holds the directory to append-only,
 no-double-mapping, acyclic rules: each file only ever grows, none goes
