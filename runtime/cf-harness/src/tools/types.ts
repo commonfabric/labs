@@ -1,3 +1,4 @@
+import type { PreviewService } from "../sandbox/preview-service.ts";
 import type { PatternIndexClient } from "@commonfabric/pattern-index/client";
 import type { JSONSchema } from "@commonfabric/api";
 import type {
@@ -264,6 +265,9 @@ export interface HarnessToolContext {
    */
   requestClientActions?: HarnessClientActionRequester;
 
+  previewService?: Promise<
+    PreviewService
+  >;
   sandbox: SandboxRuntime;
   hostProcessRunner: ProcessRunner;
 

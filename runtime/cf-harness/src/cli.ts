@@ -676,7 +676,7 @@ Options:
   --workspace <path>            Workspace host path (defaults to current directory)
   --cwd <path>                  Initial working directory inside the workspace
   --focus-root <path>           Narrow exploration to a workspace subpath when possible
-  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
+  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | pattern_preview | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
                                 run_pattern, assign_slug, resolve_piece, call_verb, read_value, and acquire_skill additionally require the three --fabric-* session flags,
                                 search_patterns and record_feedback require --pattern-index-url,
                                 search_skills and acquire_skill require --skills-registry-url,
@@ -896,6 +896,7 @@ const PROMPT_SLOT_ROLES = ["direct-command", "context", "quote"] as const;
 const CLI_PARENT_TOOL_IDS = [
   "bash",
   "read_file",
+  "pattern_preview",
   "view_image",
   "web_fetch",
   "read_skill_resource",
@@ -3723,8 +3724,15 @@ export const runCfHarnessCli = async (
   // keying its retry policy on the reported code needs to tell them apart.
   let requestAccepted = false;
   let signalCleanup: (() => void) | undefined;
+  const cancelPreview = () => {
+    void activeEngine?.closePatternPreview().catch(() => {});
+  };
   const activateEngine = (engine: CfHarnessEngine) => {
     activeEngine = engine;
+    if (deps.controlSignal?.aborted) cancelPreview();
+    else {deps.controlSignal?.addEventListener("abort", cancelPreview, {
+        once: true,
+      });}
     signalCleanup ??= installCfHarnessSignalHandlers(
       () => activeEngine,
       deps,
@@ -3803,6 +3811,8 @@ export const runCfHarnessCli = async (
       : undefined;
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
+      patternPreview:
+        parsed.allowedToolIds?.includes("pattern_preview") === true,
       ...(deps.browserHost !== undefined
         ? { browserHost: deps.browserHost }
         : {}),
@@ -4374,6 +4384,8 @@ export const runCfHarnessCli = async (
     );
     return 1;
   } finally {
+    deps.controlSignal?.removeEventListener("abort", cancelPreview);
+    await activeEngine?.closePatternPreview();
     signalCleanup?.();
   }
 };

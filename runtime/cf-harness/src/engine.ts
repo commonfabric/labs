@@ -1,3 +1,8 @@
+import type { PreviewService } from "./sandbox/preview-service.ts";
+import type {
+  PatternPreviewInput,
+  PatternPreviewOutput,
+} from "./tools/pattern-preview.ts";
 import type {
   LoomAuthoringToolOutput,
   LoomComposeToolInput,
@@ -346,6 +351,7 @@ export interface BuiltinToolInputMap {
   bash: BashToolInput;
   browser: BrowserToolInput;
   read_file: ReadFileToolInput;
+  pattern_preview: PatternPreviewInput;
   view_image: ViewImageToolInput;
   web_fetch: WebFetchToolInput;
   read_skill_resource: ReadSkillResourceToolInput;
@@ -389,6 +395,7 @@ export interface BuiltinToolOutputMap {
   bash: BashToolOutput;
   browser: BrowserToolOutput;
   read_file: ReadFileToolOutput;
+  pattern_preview: PatternPreviewOutput;
   view_image: ViewImageToolOutput;
   web_fetch: WebFetchToolOutput;
   read_skill_resource: ReadSkillResourceToolOutput;
@@ -499,6 +506,7 @@ export interface CreateHarnessEngineOptions
    * sessions too. A runtime the engine builds itself is always its own.
    */
   ownsSandboxRuntime?: boolean;
+  patternPreview?: boolean;
   artifactStore?: HarnessArtifactStore;
   processRunner?: ProcessRunner;
 
@@ -712,6 +720,7 @@ type HostSandboxMount = {
 export class CfHarnessEngine {
   readonly config: ResolvedHarnessConfig;
   readonly sandbox: SandboxRuntime;
+  readonly previewService?: Promise<PreviewService>;
   readonly artifactStore?: HarnessArtifactStore;
   readonly hostProcessRunner: ProcessRunner;
   readonly workspaceHostPath?: string;
@@ -1051,6 +1060,15 @@ export class CfHarnessEngine {
       );
     } else {
       this.sandbox = options.sandboxRuntime;
+    }
+    if (
+      options.patternPreview && options.sandboxRuntime === undefined &&
+      options.lineage?.role !== "subagent" &&
+      options.runState?.lineage?.role !== "subagent" &&
+      this.sandbox instanceof RunscSandboxRuntime
+    ) {
+      this.previewService = this.sandbox.startPatternPreview();
+      this.previewService.catch(() => {});
     }
     this.#ownedNativeConfig = runscConfig;
     this.#sandboxRuntimeChoice = options.sandboxRuntimeChoice;
@@ -1913,6 +1931,13 @@ export class CfHarnessEngine {
     );
     await this.recordHandleTable(minted.table);
     return minted.token;
+  }
+
+  /** Release the root job worker even when setup stops before its prompt loop runs. */
+  async closePatternPreview() {
+    if (this.previewService && this.sandbox instanceof RunscSandboxRuntime) {
+      await this.sandbox.closePatternPreview();
+    }
   }
 
   /** Whether this run can return interim milestones. */
@@ -3074,6 +3099,7 @@ export class CfHarnessEngine {
         acquisition: HarnessSkillAcquisition,
       ) => this.mintSkillContextHandle(ref, acquisition),
       ...(this.#taskText !== undefined ? { taskText: this.#taskText } : {}),
+      previewService: this.previewService,
       sandbox: this.sandbox,
       hostProcessRunner: this.hostProcessRunner,
       loomAuthoring: this.config.loomAuthoring,
