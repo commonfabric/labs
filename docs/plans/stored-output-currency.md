@@ -960,11 +960,12 @@ Two more places compare a row with its instance's head, and use the same
 result. The store of a record does not move a vouch row up to a head that
 no derivation put there: the head it tests is the newest revision that is
 ahead of the vouch row, so a write inside a record-only field of a document
-the piece vouches for is no overwrite of it. Where every revision since the
-piece last answered for the instance is a derivation, nothing is read; where
-what they wrote is not read, the head tested is the instance's head. A
-vouch row is decided by the paths of the record being stored together with
-those of the row it replaces. And the check behind
+the piece vouches for is no overwrite of it. A head a derivation put there
+answers for the instance, as does every head of an instance the piece never
+answered for that no derivation wrote, and nothing is read for either.
+Where what the revisions since wrote is not read, the head is what is
+tested. A vouch row is decided by the paths of the record being stored
+together with those of the row it replaces. And the check behind
 `currency.falseClean` asks it, as "Checking it" below says. The store of a
 record still leaves a read row behind any commit above `as_of` that the
 record does not name as seen, whatever that commit wrote, which costs one

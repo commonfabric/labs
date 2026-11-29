@@ -82,7 +82,7 @@ const OWNED = 1;
 const OWNED_ABSENT_AS_DEFAULT = 2;
 
 /**
- * The most components a path a row holds has. A longer one is cut to its
+ * The most components of a path a row holds. A longer path is cut to its
  * first components and read deep, which covers every write the longer path
  * is sensitive to.
  */
@@ -492,7 +492,10 @@ export type CurrencyPathCounts = {
    */
   rowsWhole: Partial<Record<"root" | "none", number>>;
 
-  /** Read rows stored with a path shortened to fit `ROW_PATHS` and `ROW_PATH_BYTES`. */
+  /**
+   * Read rows stored with a path shortened to fit `ROW_PATHS` and
+   * `ROW_PATH_BYTES`.
+   */
   rowsShortened: number;
 
   /** The bytes of encoded paths stored in read and vouch rows. */
@@ -548,7 +551,7 @@ export const takeCurrencyPathCounts = (
  * covers the whole document, with why. A deep read of a path covers every
  * write a shallow read of it is sensitive to, and a read of a path above
  * covers every write a read beneath it is, so shortening costs precision
- * and never a mark.
+ * and never a mark. Paths that name nothing are taken as no paths named.
  */
 const storedPathsOf = (
   paths: CurrencyReadPaths | undefined,
@@ -563,6 +566,9 @@ const storedPathsOf = (
   let deep = [...paths.deep, ...paths.shallow].map((path) =>
     path.slice(0, PATH_DEPTH)
   );
+  if (deep.length === 0) {
+    return { encoded: null, whole: "none", shortened: false };
+  }
   let shortened = false;
   for (;;) {
     deep = compactDeepPaths(deep);
@@ -610,7 +616,8 @@ const compactDeepPaths = (
 /**
  * The paths a row stored as `encoded` holds, or `undefined` for a row that
  * covers the whole document: one stored with none, as a row an earlier build
- * stored is, or in a form this build does not read.
+ * stored is, one whose paths name nothing, or one in a form this build does
+ * not read.
  */
 const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   if (encoded === null) return undefined;
@@ -623,7 +630,8 @@ const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   if (!isObjectNotArray(parsed)) return undefined;
   const deep = parsed.deep ?? [];
   const shallow = parsed.shallow ?? [];
-  return isPathList(deep) && isPathList(shallow)
+  return isPathList(deep) && isPathList(shallow) &&
+      deep.length + shallow.length > 0
     ? { deep, shallow }
     : undefined;
 };
@@ -718,17 +726,11 @@ const newestWriteAt = (
   paths: CurrencyReadPaths,
 ): number | undefined => {
   let newest: number | undefined;
-  for (
-    const [list, shallow] of [[paths.deep, false], [
-      paths.shallow,
-      true,
-    ]] as const
-  ) {
-    for (const path of list) {
-      const seq = touched.newestMatching(path, shallow);
-      if (seq !== undefined) newest = Math.max(newest ?? seq, seq);
-    }
-  }
+  const note = (seq: number | undefined) => {
+    if (seq !== undefined) newest = Math.max(newest ?? seq, seq);
+  };
+  for (const path of paths.deep) note(touched.newestMatching(path, false));
+  for (const path of paths.shallow) note(touched.newestMatching(path, true));
   return newest;
 };
 
@@ -2118,13 +2120,12 @@ export const storeCurrencyRecords = (
   /**
    * The rows a slice of `piece` that read `reads` is stored with, one for
    * each instance. The piece's own result document is an input of every
-   * slice of it, read deep at `value`: a write to its pattern pointer, or to
-   * any root field but `value` and the record-only ones, touches every path,
-   * and so does a write to what decides what the piece computes, while a
-   * write inside its reconciliation record touches none. A read the log
-   * supplies of an instance of that document is widened to cover `value`
-   * the same way, since a start reads that instance's pattern pointer by a
-   * read the log does not hold.
+   * slice of it, read deep at `value`: a write beneath `value`, to its
+   * pattern pointer, or to any other root field but the record-only ones
+   * marks every slice, and a write inside its reconciliation record marks
+   * none. A read the log supplies of an instance of that document is widened
+   * to cover `value` the same way, since a start reads that instance's
+   * pattern pointer by a read the log does not hold.
    */
   const readsOfSlice = (
     piece: string,
@@ -2167,17 +2168,18 @@ export const storeCurrencyRecords = (
   /**
    * Whether a commit that is no derivation overwrote what a piece writes in
    * the instance `(id, scopeKey)`, which stands at `head`, since `last`, the
-   * seq the piece last answered for the instance at: the newest revision
-   * above `last` that wrote a path of `paths`, or touched every path, is no
-   * derivation. Such an overwrite is one the piece's writer did not answer:
-   * it reads nothing it writes, so the change did not wake it. An instance no
-   * derivation ever wrote, where the piece never answered for it, is one a
-   * client computed before a serving loop did, which a clean run that left
-   * it alone agrees with.
+   * seq the piece last answered for the instance at. Such an overwrite is
+   * one the piece's writer did not answer: it reads nothing it writes, so
+   * the change did not wake it.
    *
-   * Every revision above `last` being a derivation answers it without
-   * reading what any of them wrote. Where what they wrote is not read, the
-   * revision tested is the head.
+   * A head a derivation put there answers for the instance. A head no
+   * derivation put there is tested by the newest revision above `last` that
+   * wrote a path of `paths` or touched every path, the head itself where
+   * what the revisions wrote is not read, so a write beside what the piece
+   * writes is no overwrite. A piece that never answered for the instance is
+   * tested at the head: an instance no derivation ever wrote is one a client
+   * computed before a serving loop did, which a clean run that left it alone
+   * agrees with.
    */
   const overwrittenFromOutside = (
     id: string,
@@ -2186,16 +2188,17 @@ export const storeCurrencyRecords = (
     last: number | undefined,
     paths: CurrencyReadPaths | undefined,
   ): boolean => {
-    const above = revisionsAbove(id, scopeKey, last ?? 0);
-    if (above.every(isDerivation)) return false;
-    const touched = touchedSince(context, id, scopeKey, last ?? 0);
+    if (last === undefined) {
+      return head > 0 && !isDerivation(head) && derivedBefore(id, scopeKey);
+    }
+    if (head <= last || isDerivation(head)) return false;
+    const touched = touchedSince(context, id, scopeKey, last);
     const tested = touched === undefined
       ? undefined
       : touched.whole || paths === undefined
       ? head
       : newestWriteAt(touched, paths);
-    return tested !== undefined && !isDerivation(tested) &&
-      (last === undefined ? derivedBefore(id, scopeKey) : tested > last);
+    return tested !== undefined && !isDerivation(tested);
   };
 
   /**
@@ -2640,8 +2643,9 @@ export const storeCurrencyRecords = (
             slice.key,
             at.seq,
             last?.seq,
-            // A row stored before writes what the piece wrote then, which
-            // is what an overwrite since would have overwritten.
+            // The row this replaces names what the piece wrote when it last
+            // answered for the instance, which an overwrite since would have
+            // overwritten.
             last === undefined
               ? rowPathsOf(encoded)
               : unionPaths(rowPathsOf(encoded), rowPathsOf(last.paths)),
