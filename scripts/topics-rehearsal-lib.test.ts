@@ -8,6 +8,7 @@ import {
   declaredRetirableLinks,
   deepEqual,
   findLink,
+  followRedirects,
   isAbsentPathError,
   isStoredLink,
   normalizeFid,
@@ -605,6 +606,64 @@ describe("topics-rehearsal-lib", () => {
       ]);
     });
 
+    describe("an entry linking a redirect document that links a topic", () => {
+      // The address `addTopic` returns names a document whose whole value is
+      // a link to the topic, and a board that stored that address holds
+      // mentions of it. The export records each such document in `redirects`.
+      const redirects = new Map([["of:fid1:redirect-2", "of:fid1:old-2"]]);
+
+      it("points a mention at the topic recreated from the one the redirect reaches", () => {
+        const doc = recreatedDocument(
+          exported({ mentioned: [linkTo("of:fid1:redirect-2")] }),
+          "1",
+          recreated,
+          redirects,
+        );
+        expect(doc.mentioned).toEqual([storedLink("of:fid1:new-2")]);
+      });
+
+      it("points a reference's destination at that topic too", () => {
+        const doc = recreatedDocument(
+          exported({
+            references: {
+              "0": {
+                destination: linkTo("of:fid1:redirect-2"),
+                modifiedTitle: false,
+              },
+            },
+          }),
+          "1",
+          recreated,
+          redirects,
+        );
+        expect(doc.references).toEqual({
+          "0": {
+            destination: storedLink("of:fid1:new-2"),
+            modifiedTitle: false,
+          },
+        });
+      });
+
+      it("keeps the entry as it was where the export records no redirect for it", () => {
+        const doc = recreatedDocument(
+          exported({ mentioned: [linkTo("of:fid1:redirect-2")] }),
+          "1",
+          recreated,
+        );
+        expect(doc.mentioned).toEqual([storedLink("of:fid1:redirect-2")]);
+      });
+
+      it("keeps the entry as it was where the topic it reaches has not been recreated", () => {
+        const doc = recreatedDocument(
+          exported({ mentioned: [linkTo("of:fid1:redirect-2")] }),
+          "1",
+          new Map(),
+          redirects,
+        );
+        expect(doc.mentioned).toEqual([storedLink("of:fid1:redirect-2")]);
+      });
+    });
+
     it("points each reference's destination at the topic recreated from it, keeping its wording flag", () => {
       const doc = recreatedDocument(
         exported({
@@ -701,6 +760,107 @@ describe("topics-rehearsal-lib", () => {
     });
   });
 
+  describe("followRedirects", () => {
+    const SPACE = "did:key:zSpace";
+    const TOPIC = "of:fid1:topic";
+    const isTopic = (id: string) => id === TOPIC;
+    const linkTo = (id: string, rest: Record<string, unknown> = {}) => ({
+      $link: { id, ...rest },
+    });
+
+    /** A reader over `documents`, each id to its value. */
+    const reader = (documents: Record<string, unknown>) => (id: string) =>
+      Object.hasOwn(documents, id) ? { value: documents[id] } : undefined;
+
+    it("returns the topic a redirect document links", () => {
+      const read = reader({ "of:fid1:redirect": linkTo(TOPIC) });
+      expect(followRedirects("of:fid1:redirect", isTopic, read, SPACE))
+        .toEqual({ reached: "topic", id: TOPIC });
+    });
+
+    it("returns the topic itself for a topic, reading nothing", () => {
+      const read = () => {
+        throw new Error("read");
+      };
+      expect(followRedirects(TOPIC, isTopic, read, SPACE)).toEqual({
+        reached: "topic",
+        id: TOPIC,
+      });
+    });
+
+    it("returns the topic at the end of a chain of redirects", () => {
+      const read = reader({
+        "of:fid1:first": linkTo("of:fid1:second"),
+        "of:fid1:second": linkTo("of:fid1:third", {
+          space: SPACE,
+          scope: "space",
+          path: [],
+        }),
+        "of:fid1:third": linkTo(TOPIC),
+      });
+      expect(followRedirects("of:fid1:first", isTopic, read, SPACE)).toEqual({
+        reached: "topic",
+        id: TOPIC,
+      });
+    });
+
+    it("returns `other` for a document whose value is not a link", () => {
+      const read = reader({ "of:fid1:piece": { title: "not a topic" } });
+      expect(followRedirects("of:fid1:piece", isTopic, read, SPACE)).toEqual({
+        reached: "other",
+      });
+    });
+
+    it("returns `other` for a link into a document, into another space, or into another scope", () => {
+      for (
+        const rest of [
+          { path: ["title"] },
+          { space: "did:key:zOther" },
+          { scope: "user" },
+        ]
+      ) {
+        const read = reader({ "of:fid1:alias": linkTo(TOPIC, rest) });
+        expect(followRedirects("of:fid1:alias", isTopic, read, SPACE))
+          .toEqual({ reached: "other" });
+      }
+    });
+
+    it("returns `other` for a link naming a space when the snapshot names none", () => {
+      const read = reader({ "of:fid1:alias": linkTo(TOPIC, { space: SPACE }) });
+      expect(followRedirects("of:fid1:alias", isTopic, read, null)).toEqual({
+        reached: "other",
+      });
+    });
+
+    it("returns `missing` with the document the snapshot does not hold", () => {
+      const read = reader({ "of:fid1:first": linkTo("of:fid1:gone") });
+      expect(followRedirects("of:fid1:first", isTopic, read, SPACE)).toEqual({
+        reached: "missing",
+        id: "of:fid1:gone",
+      });
+      expect(followRedirects("of:fid1:absent", isTopic, read, SPACE)).toEqual({
+        reached: "missing",
+        id: "of:fid1:absent",
+      });
+    });
+
+    it("returns `cycle` for redirects that lead back to one already followed", () => {
+      const read = reader({
+        "of:fid1:first": linkTo("of:fid1:second"),
+        "of:fid1:second": linkTo("of:fid1:first"),
+        "of:fid1:self": linkTo("of:fid1:self"),
+      });
+      expect(followRedirects("of:fid1:first", isTopic, read, SPACE)).toEqual({
+        reached: "cycle",
+        id: "of:fid1:first",
+      });
+      expect(followRedirects("of:fid1:self", isTopic, read, SPACE)).toEqual({
+        reached: "cycle",
+        id: "of:fid1:self",
+      });
+    });
+  });
+
   describe("recreateTopics", () => {
     /** The export's topics `old-1` to `old-<count>`, numbered from 1. */
     const exportOf = (count: number): [string, TopicExportRow][] =>
@@ -715,7 +875,8 @@ describe("topics-rehearsal-lib", () => {
     /**
      * A fresh board, which numbers each topic it creates one past the topics
      * it holds, and a progress file. `steps` records each create and write in
-     * `calls`. With `interrupted`, the first create lands on the board and
+     * `calls`, each counter confirmation in `confirmed`, and the fields last
+     * written to each topic in `written`. With `interrupted`, the first create lands on the board and
      * then fails before its progress line is written, as an interrupted run
      * does.
      */
@@ -724,6 +885,8 @@ describe("topics-rehearsal-lib", () => {
       const progress = new Map<string, string>();
       const lines: ProgressLine[] = [];
       const calls: string[] = [];
+      const confirmed: number[] = [];
+      const written = new Map<string, Record<string, unknown>>();
       let interrupt = interrupted;
       const steps: RecreateSteps = {
         create: (name) => {
@@ -745,13 +908,78 @@ describe("topics-rehearsal-lib", () => {
           progress.set(line.from, line.to);
           return Promise.resolve();
         },
-        write: (id) => {
+        confirmLastNumber: (highest) => {
+          confirmed.push(highest);
+          return Promise.resolve();
+        },
+        write: (id, fields) => {
           calls.push(`write ${id}`);
+          written.set(id, fields);
           return Promise.resolve();
         },
       };
-      return { held, progress, lines, calls, steps };
+      return { held, progress, lines, calls, confirmed, written, steps };
     }
+
+    it("confirms the board's counter against the highest number created, before pass 1 and after it", async () => {
+      const topics = exportOf(3);
+      const board = freshBoard();
+      await recreateTopics(topics, board.progress, board.held, 2, board.steps);
+      expect(board.confirmed).toEqual([0, 2]);
+
+      board.confirmed.length = 0;
+      await recreateTopics(
+        topics,
+        board.progress,
+        board.held,
+        Infinity,
+        board.steps,
+      );
+      expect(board.confirmed).toEqual([2, 3]);
+    });
+
+    it("confirms the counter against a topic an interrupted run created and did not record", async () => {
+      const topics = exportOf(2);
+      const board = freshBoard({ interrupted: true });
+      await expect(
+        recreateTopics(
+          topics,
+          board.progress,
+          board.held,
+          Infinity,
+          board.steps,
+        ),
+      ).rejects.toThrow("interrupted");
+      board.confirmed.length = 0;
+
+      await recreateTopics(
+        topics,
+        board.progress,
+        board.held,
+        Infinity,
+        board.steps,
+      );
+      expect(board.confirmed).toEqual([1, 2]);
+    });
+
+    it("writes a mention of a redirect document as a link to the topic recreated from the one it reaches", async () => {
+      const topics = exportOf(2);
+      (topics[0][1].rawArgument as Record<string, unknown>).mentioned = [
+        { $link: { id: "of:fid1:redirect-2" } },
+      ];
+      const board = freshBoard();
+      await recreateTopics(
+        topics,
+        board.progress,
+        board.held,
+        Infinity,
+        board.steps,
+        new Map([["of:fid1:redirect-2", "of:fid1:old-2"]]),
+      );
+      expect(board.written.get("of:fid1:new-1")?.mentioned).toEqual([
+        storedLink("of:fid1:new-2"),
+      ]);
+    });
 
     it("records a topic an interrupted run created, rather than creating it again", async () => {
       const topics = exportOf(2);

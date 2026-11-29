@@ -24,6 +24,26 @@
  * field aborts the export: recording a reference as if it were content is
  * exactly the silent corruption this tool exists to rule out.
  *
+ * A topic's `mentioned` entries and the destinations of its `references` are
+ * links to other topics, and stay links in the export. Some link a redirect
+ * document in place of the topic: the address `addTopic` returns names a
+ * document whose whole value is a link to the topic it created, and a board
+ * that stored that address mentions it. The export follows each such link to
+ * the topic it reaches and records the pair in `redirects`, so that
+ * `topics-recreate.ts` can point the entry at the topic recreated from that
+ * one. A link whose redirects lead to a document the snapshot does not hold,
+ * or back to one already followed, is listed in `unfollowed` and in the
+ * summary, and the export goes on.
+ *
+ * The board is exported from either of its two forms. One that numbers its
+ * topics in a `names` map has that map and its `topics` list recorded. One
+ * that holds its topics in an indexed collection has neither in its input:
+ * the collection's rows are in a database file of their own beside the space
+ * store, which a snapshot of the store does not include. Such a board's
+ * export names the collection's handle document, which every topic the board
+ * created links from its `board` input, and the summary counts those topics.
+ * Either way a topic's number is the `shortName` its own input stores.
+ *
  * The permissions in the shebang are the complete set the store read needs,
  * and the omission is as deliberate as the inclusions. Opening the snapshot
  * loads SQLite over FFI and reads its configuration from the environment, so
@@ -52,11 +72,13 @@ import {
 
 import {
   findLink,
+  followRedirects,
   LINKED_ARRAY_FIELDS,
   SCALAR_CONTENT_FIELDS,
   type TopicContent,
   type TopicExportRow,
   type TopicsExport,
+  type UnfollowedLink,
 } from "./topics-rehearsal-lib.ts";
 
 import { argumentIdOf } from "./topics-snapshot-lib.ts";
@@ -343,7 +365,80 @@ const CLASSIFIED_FIELDS = new Set<string>([
   ...LINKED_ARRAY_FIELDS,
   "myName",
   "mentionable",
+  "board",
 ]);
+
+const topicFids = new Set(topicInfos.map((info) => info.id));
+const redirects: Record<string, string> = {};
+const unfollowed: UnfollowedLink[] = [];
+
+/** Helper for {@link followRedirects}, which reads a document's value. */
+function readAnnotated(id: string): { value: unknown } | undefined {
+  const at = getValueAt(space, { id });
+  return at.exists ? { value: annotateFully(at.value) } : undefined;
+}
+
+/**
+ * Follows `entry`, a `mentioned` entry or a `references` destination of the
+ * topic `topicFid`, where it links a document of the snapshot's space that
+ * is not a topic. A chain of redirects that ends at a topic is added to
+ * `redirects`, and one that ends at a missing document or in a cycle to
+ * `unfollowed`, where `where` names the entry. An entry that is not a link,
+ * or links another space or scope, is left for the recreate to decide.
+ */
+function recordRedirect(topicFid: string, where: string, entry: unknown): void {
+  const link = (entry as { $link?: Partial<AnnotatedLink> } | null)?.$link;
+  if (
+    typeof link?.id !== "string" || topicFids.has(link.id) ||
+    Object.hasOwn(redirects, link.id) ||
+    (link.space !== undefined && link.space !== spaceDid) ||
+    (link.scope !== undefined && link.scope !== "space")
+  ) {
+    return;
+  }
+  const end = followRedirects(
+    link.id,
+    (id) => topicFids.has(id),
+    readAnnotated,
+    spaceDid,
+  );
+  if (end.reached === "topic") {
+    redirects[link.id] = end.id;
+  } else if (end.reached !== "other") {
+    unfollowed.push({
+      topic: topicFid,
+      where,
+      id: link.id,
+      reason: end.reached,
+    });
+  }
+}
+
+/**
+ * The handle document of the collection the board `info` publishes as
+ * `board`, or `undefined` for a board that publishes none. The board's result
+ * links the handle through documents whose whole value is a link, which are
+ * followed to the first document that holds a value of its own.
+ */
+function collectionHandleOf(info: PieceInfo): string | undefined {
+  const result = readAnnotated(info.id)?.value as
+    | Record<string, unknown>
+    | undefined;
+  let link = annotatedLinkOf(result?.board, `${info.id} board`);
+  const followed = new Set<string>();
+  while (link !== undefined && !followed.has(link.id)) {
+    followed.add(link.id);
+    const value = readAnnotated(link.id)?.value;
+    const next = annotatedLinkOf(value, `${link.id}`);
+    if (next === undefined) {
+      return typeof (value as { id?: unknown } | undefined)?.id === "string"
+        ? link.id
+        : undefined;
+    }
+    link = next;
+  }
+  return undefined;
+}
 
 const topics: TopicExportRow[] = [];
 const unclassified = new Set<string>();
@@ -374,6 +469,21 @@ for (const info of topicInfos) {
     content[field] = resolved;
   }
   aliasedTotal += aliased.length;
+  const mentioned = Array.isArray(raw.mentioned) ? raw.mentioned : [];
+  for (let i = 0; i < mentioned.length; i++) {
+    recordRedirect(info.id, `mentioned[${i}]`, mentioned[i]);
+  }
+  const references = typeof raw.references === "object" &&
+      raw.references !== null && !Array.isArray(raw.references)
+    ? raw.references as Record<string, unknown>
+    : {};
+  for (const [key, reference] of Object.entries(references)) {
+    recordRedirect(
+      info.id,
+      `references.${key}`,
+      (reference as { destination?: unknown } | null)?.destination,
+    );
+  }
   for (const field of Object.keys(raw)) {
     if (!CLASSIFIED_FIELDS.has(field)) unclassified.add(field);
   }
@@ -390,9 +500,17 @@ for (const info of topicInfos) {
 }
 
 let board: TopicsExport["board"] = null;
+let collectionTopics = 0;
 if (boardInfos.length === 1) {
   const info = boardInfos[0];
   const raw = argumentValue(info) as Record<string, unknown>;
+  const collection = collectionHandleOf(info);
+  if (collection !== undefined) {
+    collectionTopics = topics.filter((topic) =>
+      (topic.rawArgument as { board?: { $link?: { id?: unknown } } }).board
+        ?.$link?.id === collection
+    ).length;
+  }
   board = {
     fid: info.id,
     patternIdentity: info.pattern?.identity ?? "",
@@ -402,6 +520,7 @@ if (boardInfos.length === 1) {
         !Array.isArray(raw.names)
       ? raw.names as Record<string, unknown>
       : {},
+    ...(collection !== undefined ? { collection } : {}),
   };
 }
 
@@ -412,6 +531,8 @@ const topicsExport: TopicsExport = {
   spaceDid,
   board,
   topics,
+  ...(Object.keys(redirects).length > 0 ? { redirects } : {}),
+  ...(unfollowed.length > 0 ? { unfollowed } : {}),
   manifest: infos.map((info) => ({
     fid: info.id,
     patternIdentity: info.pattern?.identity ?? "",
@@ -436,6 +557,22 @@ if (aliasedTotal > 0) {
       "are recorded as that value; each topic's `aliased` names them",
   );
 }
+if (Object.keys(redirects).length > 0) {
+  console.log(
+    `note: ${Object.keys(redirects).length} redirect document(s) linked ` +
+      "from `mentioned` or `references` reach a topic; `redirects` maps each " +
+      "to its topic",
+  );
+}
+if (unfollowed.length > 0) {
+  console.log(
+    `note: ${unfollowed.length} link(s) in \`mentioned\` or \`references\` ` +
+      "could not be followed and are exported as they are stored:\n" +
+      unfollowed.map((link) =>
+        `  ${link.topic} ${link.where} -> ${link.id} (${link.reason})`
+      ).join("\n"),
+  );
+}
 if (unclassified.size > 0) {
   console.log(
     `note: unclassified authored fields, carried raw and restored ` +
@@ -446,7 +583,11 @@ if (board) {
   console.log(
     `board: ${board.fid} (${board.patternIdentity}), ` +
       `${board.topicsLinks.length} membership links, ` +
-      `${Object.keys(board.names).length} named topics`,
+      `${Object.keys(board.names).length} named topics` +
+      (board.collection !== undefined
+        ? `, ${collectionTopics} topics linking its collection ` +
+          board.collection
+        : ""),
   );
 } else {
   console.log("board: none selected");

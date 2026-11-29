@@ -134,13 +134,16 @@ TOPIC_ALIAS="$(jq -r '.result.topic["$link"] // empty' "$WORK/create.json")"
 # The create may or may not render an address depending on selection; the
 # canonical fid comes from the export below either way. Seed through the
 # address the create returned when present, else through the one the board
-# publishes: its `topics` output, which is where the board lists its topics.
-# `topics` is computed, so the read steps the board first rather than taking
-# whatever output was last stored, which can predate the create.
+# publishes: its `index` output, whose rows each carry their topic as a
+# reference under `topic`. A row is a copy the board's collection holds and
+# not the topic, so the address wanted is the one of the row's `topic`.
+# `index` is a query's result, so the read steps the board first rather than
+# taking whatever output was last stored, which can predate the create.
 if [ -z "$TOPIC_ALIAS" ]; then
   TOPIC_ALIAS="$(
     "${CF[@]}" cell get -q --piece "$BOARD" --space "$SPACE" --api-url "$API_URL" \
-      topics --step --select '@' 2> /dev/null | jq -r '.[0]["$link"] // empty'
+      index --step --select 'topic@' 2> /dev/null |
+      jq -r '.[0].topic["$link"] // empty'
   )"
 fi
 [ -n "$TOPIC_ALIAS" ] && ok "topic address in hand" || {
@@ -214,6 +217,21 @@ COUNTS="$(jq -r '[(.topics | length), (.topics[0].content.comments | length)] | 
 [ "$COUNTS" = "$(printf '1\t2')" ] &&
   ok "export carries 1 topic with 2 comments" ||
   bad "unexpected export counts: $COUNTS"
+# This board keeps no `names` map and no list of its topics in its input: it
+# holds them in a collection, whose rows are in a database file of their own
+# that the snapshot does not include. The export names the collection's
+# handle document, and counts the topics whose `board` input links it.
+EXPORT_BOARD="$(jq -c '[.board.names, .board.topicsLinks, (.board.collection | type)]' "$WORK/export.json")"
+[ "$EXPORT_BOARD" = '[{},[],"string"]' ] &&
+  grep -q '1 topics linking its collection' "$WORK/export.log" &&
+  ok "export records the board's collection and the topic linking it" ||
+  bad "export records the board as $EXPORT_BOARD:
+$(grep '^board:' "$WORK/export.log")"
+# The number is the topic's own: its input stores it as `shortName`, which is
+# where a recreate reads the order to file the topics in.
+EXPORT_NUMBER="$(jq -r '.topics[0].rawArgument.shortName // empty' "$WORK/export.json")"
+[ "$EXPORT_NUMBER" = "1" ] && ok "export carries the topic's number: 1" ||
+  bad "export carries number '$EXPORT_NUMBER', expected 1"
 
 step "clobber the topic the way a bad migration would"
 echo '{"title":"CLOBBERED","body":"gone","comments":[]}' |
@@ -337,8 +355,8 @@ deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
   bad "a second recreate created topics again"
 # A run stopped after a create and before its progress line was written
 # leaves a topic the progress file does not record, which is what an empty
-# file stands for here. The rerun reads the fresh board's namespace and
-# records the topic it holds rather than creating it again.
+# file stands for here. The rerun asks the fresh board's collection which
+# topics it holds and records the one it finds rather than creating it again.
 : > "$WORK/recreate.jsonl"
 deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
   --board "$FRESH" --space "$SPACE" --api-url "$API_URL" \
@@ -353,43 +371,57 @@ else
   cat "$WORK/recreate-resume.log" >&2
 fi
 
-step "the namespace verbs' own results"
-# `backfillNames` returns the names it wrote. Asserted here rather than in a
-# pattern test for the reason the create's `name` is: a verb's result reaches
-# its caller through the handling's receipt, and `send()` hands a pattern test
-# nothing.
+step "the boards list each topic under its number, and numbering goes on"
+# A board's listing is a query over its collection, which mirrors each topic's
+# stored number. The restore wrote the first board's topic whole and the
+# recreate wrote the fresh board's, so each listing shows what the collection
+# mirrored of those writes: the topic under number 1, as a reference to the
+# topic the earlier steps addressed.
 #
-# The board's one topic was named by its create, so a backfill over it as it
-# stands writes nothing — and an implementation that never wrote anything would
-# pass that just as well. So the namespace is emptied first, which is the state
-# the step repairs: members in the board's collection, no names for them. Now
-# the run has something to write, and `assigned` has to carry it. Last step in
-# the drill, since it leaves the namespace rebuilt rather than as the restore
-# left it.
-printf '{}' | "${CF[@]}" cell set -q --piece "$BOARD" --space "$SPACE" \
-  --api-url "$API_URL" names > /dev/null 2>&1
-CLEARED="$(
-  "${CF[@]}" cell get -q --piece "$BOARD" --space "$SPACE" --api-url "$API_URL" \
-    names 2> /dev/null | jq -c 'keys'
+# A row's `topic@` is the address of the row's own `topic` field, which holds
+# the reference. That address names the topic to any command, and reading
+# `@` through it answers with the address of the topic it reaches, which is
+# the one to compare.
+listing() {
+  local rows reached
+  rows="$(
+    "${CF[@]}" cell get -q --piece "$1" --space "$SPACE" --api-url "$API_URL" \
+      index --step --select 'topic@,shortName,title' 2> /dev/null
+  )"
+  reached="$(
+    "${CF[@]}" cell get -q --piece "$(printf '%s' "$rows" | jq -r '.[0].topic["$link"] // empty')" \
+      --space "$SPACE" --api-url "$API_URL" --select '@' 2> /dev/null |
+      jq -r '.["$link"] // empty'
+  )"
+  printf '%s' "$rows" |
+    jq -c --arg reached "$reached" '[.[] | [$reached, .shortName, .title]]'
+}
+EXPORT_TITLE="$(jq -r '.topics[0].content.title' "$WORK/export.json")"
+BOARD_LISTING="$(listing "$BOARD")"
+[ "$BOARD_LISTING" = "[[\"/$TOPIC\",\"1\",\"$EXPORT_TITLE\"]]" ] &&
+  ok "the board lists the restored topic under number 1" ||
+  bad "the board lists $BOARD_LISTING"
+FRESH_LISTING="$(listing "$FRESH")"
+[ "$FRESH_LISTING" = "[[\"/$RECREATED\",\"1\",\"$EXPORT_TITLE\"]]" ] &&
+  ok "the fresh board lists the recreated topic under number 1" ||
+  bad "the fresh board lists $FRESH_LISTING, expected /$RECREATED under 1"
+# A board numbers a topic from its `lastNumber` counter, which the recreate
+# leaves at the highest number it recreated. So the next topic filed on the
+# fresh board takes the number after it. Last step in the drill, since it
+# adds a topic the export does not have.
+FRESH_COUNTER="$(
+  "${CF[@]}" cell get -q --piece "$FRESH" --space "$SPACE" --api-url "$API_URL" \
+    lastNumber --input 2> /dev/null
 )"
-[ "$CLEARED" = "[]" ] && ok "namespace emptied for the backfill" ||
-  bad "namespace did not empty: $CLEARED"
-BACKFILL="$(
-  "${CF[@]}" piece call -q --piece "$BOARD" --space "$SPACE" --api-url "$API_URL" \
-    backfillNames \
-    '{"agentName":"drill"}' 2> /dev/null
+[ "$FRESH_COUNTER" = "1" ] && ok "the fresh board's counter is at 1" ||
+  bad "the fresh board's counter is '$FRESH_COUNTER', expected 1"
+NEXT_NAME="$(
+  "${CF[@]}" piece call -q --piece "$FRESH" --space "$SPACE" --api-url "$API_URL" \
+    addTopic '{"title":"Drill: after the recreate","agentName":"drill"}' \
+    2> /dev/null | jq -r '.result.name // empty'
 )"
-ASSIGNED="$(printf '%s\n' "$BACKFILL" | jq -c '.result.assigned // empty')"
-[ "$ASSIGNED" = '["1"]' ] &&
-  ok "backfill reported the name it wrote: [\"1\"]" ||
-  bad "backfill reported '$ASSIGNED', expected [\"1\"]"
-# And it wrote what it reported, rather than reporting a name it never stored.
-REFILLED="$(
-  "${CF[@]}" cell get -q --piece "$BOARD" --space "$SPACE" --api-url "$API_URL" \
-    names 2> /dev/null | jq -c 'keys'
-)"
-[ "$REFILLED" = '["1"]' ] && ok "the namespace carries the name it reported" ||
-  bad "namespace holds $REFILLED after the backfill"
+[ "$NEXT_NAME" = "2" ] && ok "the next topic filed takes number 2" ||
+  bad "the next topic filed was numbered '$NEXT_NAME', expected 2"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

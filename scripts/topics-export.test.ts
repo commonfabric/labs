@@ -215,6 +215,106 @@ function withSecondComment(
   ];
 }
 
+const SECOND_TOPIC = "of:fid1:second-topic";
+const SECOND_TOPIC_ARGUMENT = "of:fid1:second-topic-argument";
+const REDIRECT = "of:fid1:redirect";
+const REDIRECT_TO_REDIRECT = "of:fid1:redirect-to-redirect";
+
+/**
+ * The fixture's entities with a second topic, and the first topic's argument
+ * holding `fields` as well, for a first topic that mentions the second.
+ * `extra` adds documents for those mentions to link.
+ */
+function withSecondTopic(
+  fields: Record<string, unknown>,
+  extra: typeof ENTITIES = [],
+): typeof ENTITIES {
+  return [
+    ...ENTITIES.map((entity) =>
+      entity.id === TOPIC_ARGUMENT
+        ? {
+          id: entity.id,
+          document: {
+            value: {
+              ...(entity.document.value as Record<string, unknown>),
+              ...fields,
+            },
+          },
+        }
+        : entity
+    ),
+    {
+      id: SECOND_TOPIC,
+      document: {
+        value: {
+          $NAME: "Drill: beta",
+          addComment: stream,
+          addLink: stream,
+          setBody: stream,
+        },
+        patternIdentity: { identity: TOPIC_IDENTITY, symbol: "default" },
+        argument: link(SECOND_TOPIC_ARGUMENT),
+      },
+    },
+    {
+      id: SECOND_TOPIC_ARGUMENT,
+      document: { value: { title: "Drill: beta", comments: [], links: [] } },
+    },
+    ...extra,
+  ];
+}
+
+const COLLECTION_HANDLE = "of:fid1:collection-handle";
+const COLLECTION_SLOT = "of:fid1:collection-slot";
+
+/**
+ * The fixture's entities with the board holding its topics in an indexed
+ * collection: its input holds a counter and no `names` map or `topics` list,
+ * its result links the collection's handle through a document whose whole
+ * value is a link, and the topic's `board` input links the handle.
+ */
+function withCollectionBoard(): typeof ENTITIES {
+  return [
+    ...ENTITIES.map((entity) => {
+      const value = entity.document.value as Record<string, unknown>;
+      if (entity.id === BOARD) {
+        return {
+          id: entity.id,
+          document: {
+            ...entity.document,
+            value: {
+              $NAME: "Topics",
+              addTopic: stream,
+              board: link(COLLECTION_SLOT),
+            },
+          },
+        };
+      }
+      if (entity.id === BOARD_ARGUMENT) {
+        return { id: entity.id, document: { value: { lastNumber: 1 } } };
+      }
+      if (entity.id === TOPIC_ARGUMENT) {
+        return {
+          id: entity.id,
+          document: {
+            value: {
+              ...value,
+              shortName: "1",
+              board: link(COLLECTION_HANDLE),
+            },
+          },
+        };
+      }
+      return entity;
+    }),
+    { id: COLLECTION_SLOT, document: { value: link(COLLECTION_HANDLE) } },
+    {
+      id: COLLECTION_HANDLE,
+      document: { value: { id: "fid1:collection-handle", tables: {} } },
+    },
+  ];
+}
+
 /**
  * Write the fixture space. `undecodable` adds a payload no reconstruction can
  * read, which a `kind` scan drops because it cannot classify it — the shape
@@ -455,6 +555,180 @@ describe("topics-export", () => {
       expect(run.stderr).toContain(
         "comments[1].author links into the user scope",
       );
+    });
+  });
+
+  describe("a mention linking a redirect document that links the topic", () => {
+    // The address `addTopic` returns names a document whose whole value is a
+    // link to the topic it created. A board that stored that address has
+    // `mentioned` entries and `references` destinations linking it.
+    let run: ExportRun;
+    let exported: TopicsExport;
+
+    beforeAll(async () => {
+      run = await runExport({
+        entities: withSecondTopic(
+          {
+            mentioned: [link(REDIRECT), link(SECOND_TOPIC)],
+            references: {
+              "0": {
+                destination: link(REDIRECT_TO_REDIRECT),
+                modifiedTitle: false,
+              },
+            },
+          },
+          [
+            { id: REDIRECT, document: { value: link(SECOND_TOPIC) } },
+            { id: REDIRECT_TO_REDIRECT, document: { value: link(REDIRECT) } },
+          ],
+        ),
+      });
+      if (run.code === 0) {
+        exported = JSON.parse(await Deno.readTextFile(run.outPath));
+      }
+    });
+
+    it("exits zero", () => {
+      expect(run.stderr).toBe("");
+      expect(run.code).toBe(0);
+    });
+
+    it("records the topic each redirect reaches, through a chain of them too", () => {
+      expect(exported.redirects).toEqual({
+        [REDIRECT]: SECOND_TOPIC,
+        [REDIRECT_TO_REDIRECT]: SECOND_TOPIC,
+      });
+    });
+
+    it("keeps the entries as the links the topic stores", () => {
+      const raw = exported.topics.find((topic) => topic.fid === TOPIC)
+        ?.rawArgument as Record<string, unknown>;
+      expect(raw.mentioned).toEqual([
+        { $link: { id: REDIRECT } },
+        { $link: { id: SECOND_TOPIC } },
+      ]);
+    });
+
+    it("reports no link it could not follow", () => {
+      expect(exported.unfollowed).toBeUndefined();
+      expect(run.stdout).toContain("2 redirect document(s)");
+    });
+  });
+
+  describe("a mention whose redirects reach no document", () => {
+    const MISSING = "of:fid1:missing";
+    const TO_MISSING = "of:fid1:to-missing";
+    const LOOP_A = "of:fid1:loop-a";
+    const LOOP_B = "of:fid1:loop-b";
+    let run: ExportRun;
+    let exported: TopicsExport;
+
+    beforeAll(async () => {
+      run = await runExport({
+        entities: withSecondTopic(
+          { mentioned: [link(TO_MISSING), link(LOOP_A), link(COMMENT)] },
+          [
+            { id: TO_MISSING, document: { value: link(MISSING) } },
+            { id: LOOP_A, document: { value: link(LOOP_B) } },
+            { id: LOOP_B, document: { value: link(LOOP_A) } },
+          ],
+        ),
+      });
+      if (run.code === 0) {
+        exported = JSON.parse(await Deno.readTextFile(run.outPath));
+      }
+    });
+
+    it("exits zero", () => {
+      expect(run.stderr).toBe("");
+      expect(run.code).toBe(0);
+    });
+
+    it("lists a missing document and a cycle, and not a link to something that is no redirect", () => {
+      expect(exported.unfollowed).toEqual([
+        {
+          topic: TOPIC,
+          where: "mentioned[0]",
+          id: TO_MISSING,
+          reason: "missing",
+        },
+        { topic: TOPIC, where: "mentioned[1]", id: LOOP_A, reason: "cycle" },
+      ]);
+      expect(exported.redirects).toBeUndefined();
+    });
+
+    it("names each in the summary", () => {
+      expect(run.stdout).toContain(
+        `${TOPIC} mentioned[0] -> ${TO_MISSING} (missing)`,
+      );
+      expect(run.stdout).toContain(
+        `${TOPIC} mentioned[1] -> ${LOOP_A} (cycle)`,
+      );
+    });
+  });
+
+  describe("a board that holds its topics in an indexed collection", () => {
+    let run: ExportRun;
+    let exported: TopicsExport;
+
+    beforeAll(async () => {
+      run = await runExport({ entities: withCollectionBoard() });
+      if (run.code === 0) {
+        exported = JSON.parse(await Deno.readTextFile(run.outPath));
+      }
+    });
+
+    it("exits zero", () => {
+      expect(run.stderr).toBe("");
+      expect(run.code).toBe(0);
+    });
+
+    it("exports the topic with the number its own input stores", () => {
+      expect(exported.topics.map((topic) => topic.fid)).toEqual([TOPIC]);
+      expect(
+        (exported.topics[0].rawArgument as Record<string, unknown>).shortName,
+      ).toBe("1");
+    });
+
+    it("records an empty `names` map and an empty membership list", () => {
+      expect(exported.board?.names).toEqual({});
+      expect(exported.board?.topicsLinks).toEqual([]);
+    });
+
+    it("names the collection's handle document and counts the topics linking it", () => {
+      expect(exported.board?.collection).toBe(COLLECTION_HANDLE);
+      expect(run.stdout).toContain(
+        `1 topics linking its collection ${COLLECTION_HANDLE}`,
+      );
+    });
+  });
+
+  describe("a board that numbers its topics in a `names` map", () => {
+    let run: ExportRun;
+    let exported: TopicsExport;
+
+    beforeAll(async () => {
+      run = await runExport({
+        entities: ENTITIES.map((entity) =>
+          entity.id === BOARD_ARGUMENT
+            ? {
+              id: entity.id,
+              document: {
+                value: { topics: [link(TOPIC)], names: { "1": link(TOPIC) } },
+              },
+            }
+            : entity
+        ),
+      });
+      if (run.code === 0) {
+        exported = JSON.parse(await Deno.readTextFile(run.outPath));
+      }
+    });
+
+    it("records the map, each number to the link it stores", () => {
+      expect(run.code).toBe(0);
+      expect(exported.board?.names).toEqual({ "1": { $link: { id: TOPIC } } });
+      expect(exported.board?.collection).toBeUndefined();
     });
   });
 
