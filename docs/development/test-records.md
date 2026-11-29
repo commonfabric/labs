@@ -81,8 +81,8 @@ assuming which case you are in.
 
 Resolve it on your branch rather than in the file's history. The gate takes its
 merge base against main, so on the merge ref every line already on main counts
-as committed and dropping one breaks append-only; the line you can still change
-is the one your branch added.
+as committed: a line the merge dropped goes back, and the line you can still
+change is one your branch added.
 
 `deno task check-test-aliases` holds the directory to append-only,
 no-double-mapping, acyclic rules: each file only ever grows, none goes
