@@ -7,7 +7,8 @@
  *
  * The documents are read over a memory session of their own rather than
  * through a runtime: nothing is computed, so nothing runs, and a read commits
- * nothing to the space.
+ * nothing to the space. The rows of a board's collection are read over the
+ * same session, by a query, when the board's handle document has moved.
  */
 
 import { dirname } from "@std/path/dirname";
@@ -28,6 +29,7 @@ import type {
 } from "@commonfabric/memory/v2";
 import type { SpaceSession } from "@commonfabric/memory/v2/client";
 import { ROUTED_HOLDINGS_LIMIT } from "@commonfabric/memory/v2/routed-limits";
+import { parseLink } from "@commonfabric/runner";
 import { settingsForDeployedClient } from "@commonfabric/runner/deployment-meta";
 import { namesInstancesByDefault } from "@commonfabric/runner/instance-naming";
 import {
@@ -43,7 +45,9 @@ import {
   assembleTopic,
   DocReader,
   type HeldDoc,
+  keepsCollection,
   linkOf,
+  memberPieces,
   type MirrorData,
   type PieceInput,
   type Plain,
@@ -81,6 +85,16 @@ export interface FetchedDoc {
 /** A document the fetching side already holds, at the revision it holds. */
 export type Holding = Pick<SessionHolding, "id" | "seq">;
 
+/**
+ * One row of a board's collection: the document the member's reference
+ * names, and the member's number as a decimal string, `null` for a row
+ * holding none.
+ */
+export interface Member {
+  member: string;
+  number: string | null;
+}
+
 /** Where a refresh reads documents from. */
 export interface DocSource {
   /** The space's DID. */
@@ -103,19 +117,32 @@ export interface DocSource {
    * lead nowhere yet.
    */
   lookup(ids: readonly string[]): Promise<FetchedDoc[]>;
+
+  /**
+   * The rows of the table `topics` in the collection database whose id is
+   * `db`, as they stand. A source that cannot ask a database leaves this
+   * out, and the copy keeps the rows it holds.
+   */
+  members?(db: string): Promise<Member[]>;
 }
 
 /** What a refresh produced. */
 export interface Refreshed {
   topics: Topic[];
 
-  /** The board's input document, which holds its entries. */
+  /**
+   * The board's input document, which holds the `names` map of a board that
+   * keeps a list and the `lastNumber` of one that keeps a collection.
+   */
   boardInput: string;
 
   /** How many documents the server sent. */
   fetched: number;
 
-  /** The numbers of the board's entries that lead to no Topic piece. */
+  /**
+   * The numbers whose documents, the ones the board names for them, lead to
+   * no Topic piece.
+   */
   unreached: string[];
 
   /**
@@ -142,10 +169,11 @@ export async function refreshMirror(
     Object.entries(data.docs).map(([id, doc]) => holding(id, doc)),
   );
   applyDocs(data, changed, absent);
+  const handle = await locateCollection(data, board, source);
   const assembled = await assembleBoard(data, boardInput, source, absent);
   return {
     ...assembled,
-    fetched: fetched + changed.length + assembled.fetched,
+    fetched: fetched + changed.length + handle + assembled.fetched,
   };
 }
 
@@ -164,13 +192,49 @@ export async function locateBoard(
   if (data.boardInput === undefined) {
     const located = await resolvePieces(source, [board]);
     fetched += located.fetched;
-    data.boardInput = located.resolved.get(board)?.input;
+    const found = located.resolved.get(board);
+    data.boardInput = found?.input;
+    if (found !== undefined) data.handle = handleOf(located.documents, found);
   }
   const boardInput = data.boardInput;
   if (boardInput === undefined) {
     throw new Error(`The board \`${board}\` has no input document.`);
   }
   return { boardInput, fetched };
+}
+
+/**
+ * Records in `data` the document the `board` output of the board whose piece
+ * is `board` links, for a board that keeps a collection whose copy has not
+ * read it, and returns how many documents that reading took. A copy that
+ * read its board's input document without it reads the piece again here.
+ */
+export async function locateCollection(
+  data: MirrorData,
+  board: string,
+  source: DocSource,
+): Promise<number> {
+  const { boardInput } = data;
+  if (data.handle !== undefined || boardInput === undefined) return 0;
+  const reader = new DocReader(data, source.space);
+  if (!keepsCollection(reader, boardInput)) return 0;
+  const located = await resolvePieces(source, [board]);
+  const found = located.resolved.get(board);
+  if (found !== undefined) data.handle = handleOf(located.documents, found);
+  return located.fetched;
+}
+
+/**
+ * Helper for the two functions above: the document the `board` output of the
+ * piece `found` names links, `null` when the piece has no such output.
+ */
+function handleOf(
+  documents: ReadonlyMap<string, FetchedDoc>,
+  found: PieceInput,
+): string | null {
+  const value = documents.get(found.piece)?.value;
+  return (isObjectNotArray(value) ? linkOf(value.board)?.id : undefined) ??
+    null;
 }
 
 /**
@@ -230,9 +294,12 @@ export function applyDocs(
 /**
  * Assembles the Topics of the board whose input document is `boardInput`
  * from `data`, fetching from `source` the documents a Topic needs and the
- * copy lacks, and resolving entries the copy has not followed to their
- * pieces. `absent` names documents known not to exist. Prunes what no Topic
- * read, and returns the Topics ordered by number.
+ * copy lacks, and resolving the documents the board names for its Topics,
+ * which the copy has not followed, to their pieces. For a board that keeps a
+ * collection, the rows are read from `source` first where the board's handle
+ * document has moved since they were last read. `absent` names documents
+ * known not to exist. Prunes what no Topic read, and returns the Topics
+ * ordered by number.
  */
 export async function assembleBoard(
   data: MirrorData,
@@ -243,25 +310,47 @@ export async function assembleBoard(
   let fetched = 0;
   for (;;) {
     const reader = new DocReader(data, source.space, absent);
-    const entries = topicPieces(reader, boardInput);
-    const unresolved = [...entries.values()].filter((entry) =>
+    const collection = keepsCollection(reader, boardInput);
+    const handle = collection
+      ? await readMembers(data, reader, source)
+      : undefined;
+    if (!collection) delete data.collection;
+    // Every document the board names for a Topic, whether or not it has a
+    // number yet: a member's number may be read from where it leads.
+    const named = collection
+      ? Object.keys(data.collection?.members ?? {})
+      : [...topicPieces(reader, boardInput).values()];
+    const unresolved = named.filter((entry) =>
       data.pieces[entry] === undefined
     );
     const found = await resolvePieces(source, unresolved);
     fetched += found.fetched;
     for (const [entry, piece] of found.resolved) data.pieces[entry] = piece;
+    const entries = collection
+      ? memberPieces(reader, data.collection, data.pieces)
+      : topicPieces(reader, boardInput);
     const located = [...entries].flatMap(([number, entry]) => {
       const piece = data.pieces[entry];
       return piece === undefined ? [] : [{ number, entry, piece }];
     });
-    const topics = located.map(({ number, entry, piece }) =>
-      // The board's entry for the Topic is a slot the Topic is reached
-      // through.
-      assembleTopic(reader, number, entry, piece, [
-        { doc: boardInput, path: ["names", number] },
-        ...piece.via.map((doc) => ({ doc, path: [] })),
-      ])
-    );
+    const topics = located.map(({ number, entry, piece }) => {
+      const via = piece.via.map((doc) => ({ doc, path: [] }));
+      // A Topic is restricted by the slots it is reached through. On a board
+      // that keeps a list that is the board's entry for it. On one that keeps
+      // a collection it is what the handle document says of the database the
+      // rows were asked of; the rows themselves are of columns the board
+      // declares no label for. A member's reference names the Topic's piece,
+      // which is the address a write to it names.
+      return handle === undefined
+        ? assembleTopic(reader, number, entry, piece, [
+          { doc: boardInput, path: ["names", number] },
+          ...via,
+        ])
+        : assembleTopic(reader, number, piece.piece, piece, [
+          ...(handle === null ? [] : [{ doc: handle, path: ["id"] }]),
+          ...via,
+        ]);
+    });
     if (reader.missing.size === 0) {
       const unreadable = located.flatMap(({ number, piece }) =>
         storedAsExpected(reader, piece.input) ? [] : [number]
@@ -269,7 +358,7 @@ export async function assembleBoard(
       const unreached = [...entries.keys()].filter((number) =>
         data.pieces[entries.get(number) ?? ""] === undefined
       );
-      prune(data, new Set([boardInput, ...reader.touched]), entries, absent);
+      prune(data, new Set([boardInput, ...reader.touched]), named, absent);
       return {
         topics: topics.sort((a, b) => Number(a.number) - Number(b.number)),
         boardInput,
@@ -291,15 +380,55 @@ export async function assembleBoard(
 }
 
 /**
+ * Brings the rows `data` holds of the board's collection up to date, and
+ * returns the handle document `reader` reads the database's id from: `null`
+ * for a board whose handle the copy does not hold. The rows are asked of
+ * `source` when the handle document is at another revision than the one they
+ * were last read at, and are otherwise left as they are.
+ */
+async function readMembers(
+  data: MirrorData,
+  reader: DocReader,
+  source: DocSource,
+): Promise<string | null> {
+  if (data.handle === undefined || data.handle === null) return null;
+  const at = reader.root(data.handle);
+  const db = reader.text(at, "id");
+  const seq = data.docs[at.doc]?.seq;
+  // A handle the copy lacks is fetched with whatever else a Topic needs, and
+  // read on the pass after.
+  if (db === "" || seq === undefined) return null;
+  const held = data.collection;
+  if (held?.db !== db || held.seq !== seq) {
+    const rows = await source.members?.(db);
+    if (rows !== undefined) {
+      data.collection = {
+        db,
+        seq,
+        members: Object.fromEntries(
+          rows.map(({ member, number }) => [member, number]),
+        ),
+      };
+    }
+  }
+  return at.doc;
+}
+
+/**
  * Follows each of `ids` through the documents that only link onward until it
  * reaches a piece document, and returns where each one that reaches one
- * leads, with how many documents that took.
+ * leads, with the piece documents reached and how many documents that took.
  */
 export async function resolvePieces(
   source: DocSource,
   ids: readonly string[],
-): Promise<{ resolved: Map<string, PieceInput>; fetched: number }> {
+): Promise<{
+  resolved: Map<string, PieceInput>;
+  documents: Map<string, FetchedDoc>;
+  fetched: number;
+}> {
   const resolved = new Map<string, PieceInput>();
+  const documents = new Map<string, FetchedDoc>();
   const seen = new Set(ids.map((id) => `${id} ${id}`));
   let fetched = 0;
   let frontier = new Map(ids.map((id) => [id, id]));
@@ -315,8 +444,9 @@ export async function resolvePieces(
       const input = linkOf(doc?.argument)?.id;
       const onward = linkOf(doc?.value)?.id;
       const passed = via.get(id) ?? [];
-      if (input !== undefined) {
+      if (doc !== undefined && input !== undefined) {
         resolved.set(id, { piece: at, input, via: passed });
+        documents.set(at, doc);
       } else if (
         doc !== undefined && onward !== undefined &&
         !seen.has(`${id} ${onward}`)
@@ -328,7 +458,7 @@ export async function resolvePieces(
     }
     frontier = next;
   }
-  return { resolved, fetched };
+  return { resolved, documents, fetched };
 }
 
 export function holding(id: string, doc: HeldDoc): Holding {
@@ -351,18 +481,19 @@ function revisionOnly(
 
 /**
  * Drops every document no Topic read, from the copy and from `absent`, and
- * every entry the board no longer names, keeping for their revisions the
- * documents that ride along with what links them: the content-addressed
- * ones, which never change, and the pieces.
+ * what the copy followed from every document other than those `entries`
+ * lists, which are the ones the board names for a Topic. Keeps for their
+ * revisions the documents that ride along with what links them: the
+ * content-addressed ones, which never change, and the pieces.
  */
 function prune(
   data: MirrorData,
   read: ReadonlySet<string>,
-  entries: ReadonlyMap<string, string>,
+  entries: readonly string[],
   absent: Set<string>,
 ): void {
   for (const id of absent) if (!read.has(id)) absent.delete(id);
-  const named = new Set(entries.values());
+  const named = new Set(entries);
   for (const entry of Object.keys(data.pieces)) {
     if (!named.has(entry)) delete data.pieces[entry];
   }
@@ -598,7 +729,60 @@ export function sessionDocSource(
       return [...docs.values()];
     },
     lookup: (ids) => queryDocs(session, ids),
+    members: (db) => queryMembers(session, db),
   };
+}
+
+/** Every row of a collection's table `topics`: a Topic's number and piece. */
+const MEMBERS_SQL = "SELECT number, member_cf_link FROM topics";
+
+/**
+ * The rows of the table `topics` in the collection database whose id is
+ * `db`, as `session` reads them now. A row whose reference is not a link to
+ * a whole document of the session's space names no Topic piece, and is left
+ * out.
+ */
+export async function queryMembers(
+  session: SpaceSession,
+  db: string,
+): Promise<Member[]> {
+  // The table is declared so that a database not yet holding it reads as
+  // empty. A collection is kept at the scope of its space, which is the
+  // scope a reference naming none is read at.
+  const { rows } = await session.sqliteQuery(
+    { id: db, tables: { topics: {} } },
+    MEMBERS_SQL,
+  );
+  return rows.flatMap(({ number, member_cf_link }): Member[] => {
+    const member = memberOf(member_cf_link, session.space);
+    return member === undefined ? [] : [{
+      member,
+      number: typeof number === "number" && Number.isSafeInteger(number) &&
+          number >= 0
+        ? String(number)
+        : null,
+    }];
+  });
+}
+
+/**
+ * Helper for {@link queryMembers}: the document the member reference
+ * `stored` names, read as the runtime reads a `_cf_link` column, or
+ * `undefined` when it names no whole document of `space`.
+ */
+function memberOf(stored: unknown, space: string): string | undefined {
+  if (typeof stored !== "string") return undefined;
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(stored);
+  } catch {
+    return undefined;
+  }
+  const link = parseLink(decoded);
+  return link?.id !== undefined && link.path.length === 0 &&
+      (link.space === undefined || link.space === space)
+    ? link.id
+    : undefined;
 }
 
 /**
@@ -754,9 +938,11 @@ export async function loadMirror(path: string): Promise<MirrorData> {
 
 function isMirrorData(value: unknown): value is MirrorData {
   if (!isObjectNotArray(value)) return false;
-  const { space, boardInput, pieces, docs } = value;
+  const { space, boardInput, handle, collection, pieces, docs } = value;
   return (space === undefined || typeof space === "string") &&
     (boardInput === undefined || typeof boardInput === "string") &&
+    (handle === undefined || handle === null || typeof handle === "string") &&
+    (collection === undefined || isHeldCollection(collection)) &&
     isObjectNotArray(pieces) &&
     Object.values(pieces).every((piece) =>
       isObjectNotArray(piece) && typeof piece.piece === "string" &&
@@ -765,6 +951,16 @@ function isMirrorData(value: unknown): value is MirrorData {
     isObjectNotArray(docs) &&
     Object.values(docs).every((doc) =>
       isObjectNotArray(doc) && typeof doc.seq === "number"
+    );
+}
+
+function isHeldCollection(value: unknown): boolean {
+  if (!isObjectNotArray(value)) return false;
+  const { db, seq, members } = value;
+  return typeof db === "string" && typeof seq === "number" &&
+    isObjectNotArray(members) &&
+    Object.values(members).every((number) =>
+      number === null || typeof number === "string"
     );
 }
 
