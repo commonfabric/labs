@@ -367,14 +367,15 @@ describe("topic-board-pivot-contract", () => {
       "lists one row per topic, claiming no edges before any mention",
     ),
     fn: async () => {
-      // Waits for the three rows of the topics this suite filed, then
+      // Waits for the three rows of the topics this suite filed, each with
+      // the title the collection mirrors once it has re-read the topic, then
       // asserts the titles rather than awaiting them, so an extra row fails.
       const topics = (await board.result.getCell()).key("topics");
-      await waitForCellValue<unknown[]>(
+      await waitForCellValue<{ title?: string }[]>(
         cc.runtime,
         topics,
-        (v) => ((v ?? []) as unknown[]).length === 3,
-        { stuckLabel: "three topics on the board" },
+        (v) => (v ?? []).length === 3 && (v ?? []).every((row) => row?.title),
+        { stuckLabel: "three titled topics on the board" },
       );
       expect(await topicTitles()).toEqual([
         "Graph target",
