@@ -4127,8 +4127,9 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
         expect(toldSince(SPACE, 0)).toEqual([{ id: "of:far", head: written }]);
       });
 
-      it("tells each reader that registered paths its instance's head where the readers' second cursor is not known", () => {
+      it("tells each reader that registered paths its instance's head where the readers' second cursor is not known, and moves nothing for an instance whose head it was told", () => {
         storeReadingAt("of:piece", "of:far");
+        storeReadingAt("of:still", "of:unchanged");
         pull();
         source.database.exec(`UPDATE currency_cursor SET readers_seq = NULL`);
 
