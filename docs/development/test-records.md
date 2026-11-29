@@ -74,8 +74,7 @@ coexist, and merging is then silent. When they cannot — both sides mapped the
 same old identity, or together they close a cycle — the merge is still silent
 and `deno task check-test-aliases` is what reports it, so a failing gate after a
 merge that raised no conflict is this case. Resolve it on your branch rather
-than in the file's history. The gate takes its merge base against
-`origin/main`, so on
+than in the file's history. The gate takes its merge base against main, so on
 the merge ref every line already on main counts as committed and dropping one
 breaks append-only; the line you can still change is the one your branch added.
 Drop that line and append what the two renames together actually mean — and
