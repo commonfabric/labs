@@ -154,7 +154,7 @@ describe("Server", () => {
           refused: { marked: 1 },
           marked: [{ piece: PIECE, slice: "space", seq, under: [] }],
         });
-        expect(await server.advanceCurrency(SPACE)).toEqual([]);
+        expect(await server.advanceCurrency(SPACE)).toEqual({ marked: [] });
       });
 
       it("judges the instances watched by a live session and reports their demand", async () => {

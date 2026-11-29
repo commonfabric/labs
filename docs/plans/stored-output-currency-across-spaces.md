@@ -2,7 +2,8 @@
 
 Status: In progress. Steps 1 to 4, 7 and 8 are done and step 5 is partly
 built; the rest is a design, with the steps to build it. Step 9, a read
-registered with its paths, is not started. It
+registered with its paths, is not started; part 9a of the first plan's
+marking by path, which it builds on in the space that is read, is built. It
 continues [`stored-output-currency.md`](stored-output-currency.md), whose
 stages 1 to 4 are built, and its steps 1 to 3 come before that plan's
 stage 5.
@@ -922,7 +923,7 @@ A third is ruled:
    piece they watch for every viewer; both are costs still to take out.
 
 9. **A read registered with its paths.** Not started. It is part 9b of
-   the first plan's stage 9 and is built after 9a, with paths of one
+   the first plan's stage 9, built on 9a, which is built, with paths of one
    component: the registration's paths and sequence number, the reader
    rows' own sequence number and position, the position of an instance's
    staleness, the second cursor, and what a registration is told. Together

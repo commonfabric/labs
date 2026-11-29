@@ -276,13 +276,14 @@ describe("serving-port-plane", () => {
       const asked: unknown[] = [];
       bridge.onRequest("server.advanceCurrency", (params) => {
         asked.push(params);
-        return marked;
+        return { marked };
       });
       bridge.onRequest("server.storeCurrencyRecords", (params) => {
         asked.push(params);
         return {
           marked,
           falseClean: ["of:piece"],
+          falseCleanUndecided: [],
           blocked: [],
           blockedBy: [],
           behind: ["of:piece"],
@@ -314,10 +315,11 @@ describe("serving-port-plane", () => {
         };
       });
 
-      expect(await plane.server.advanceCurrency(space)).toEqual(marked);
+      expect(await plane.server.advanceCurrency(space)).toEqual({ marked });
       expect(await plane.server.storeCurrencyRecords(space, batch)).toEqual({
         marked,
         falseClean: ["of:piece"],
+        falseCleanUndecided: [],
         blocked: [],
         blockedBy: [],
         behind: ["of:piece"],

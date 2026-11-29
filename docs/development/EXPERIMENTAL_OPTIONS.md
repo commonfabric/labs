@@ -2672,15 +2672,30 @@ the per-epic implementation notes).
   viewer shares, and each demanding user's and session's own) what those
   runs read and which stored document instances they vouch for
   ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §3b).
-  A commit above one of a slice's rows marks that slice, and a marked slice
-  marks each slice of another piece that reads an instance it writes, so one
-  viewer's change marks nothing of another viewer's. `record` stores the
+  A commit above one of a slice's rows marks that slice where it wrote a
+  root field of the document the row names, or touched every one: a `set`,
+  a `delete`, the first revision of an instance, a write to the document's
+  root or to any root field but `value` and the reconciliation record, and
+  more revisions than are read. A row that names no paths, as one an
+  earlier build stored or one whose slice read the document's root does,
+  is marked by every commit to its instance. A row for a read that named
+  no one instance of its document stands for every instance: a commit to
+  any of them that wrote a path the row names, or touched every path, marks
+  it, and so does every commit to any of them where the row names no
+  paths. A marked slice marks each
+  slice of another piece that reads an instance it writes, so one viewer's
+  change marks nothing of another viewer's, and a follow that records a
+  later release time of the source a piece runs marks no row that names
+  paths. `currency.pathSpared` counts the rows a commit was above and did
+  not mark. `record` stores the
   records, judges each eligible cold root, and loads every root regardless:
   `currency.servable` counts the roots the store could have served, and
   `currency.falseClean` counts the pieces that were held clean and then
   wrote an output they answered for again, to a value other than the one it
   held, with no input changed, each one a judgment that would have served a
-  stale value. A root may rest on a slice that
+  stale value; an input changed where a commit above its row wrote a path
+  the row names, and `currency.falseCleanUndecided` counts the pieces whose
+  inputs took too many commits since to tell. A root may rest on a slice that
   read another space the same memory server holds: that space is asked
   what changed before the judgment, and tells the reading space of its next
   change, which has a loop that left such a root unstarted judge it again.
