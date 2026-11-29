@@ -210,7 +210,12 @@ export type CurrencyRecord = {
   /** The raw id of the piece's result document. */
   piece: string;
 
-  /** The pieces that enclose this one. */
+  /**
+   * The pieces whose start instantiated this one in the recording runtime.
+   * Each is kept as a piece that encloses this one, beside those earlier
+   * records named: a piece started alone names none, and is still beneath
+   * the pieces an earlier record named.
+   */
   under: readonly string[];
 
   /**
@@ -433,9 +438,6 @@ SELECT MAX(seq) AS seq FROM head WHERE branch = :branch AND id = :id
   selectHeadOp: engine.prepare(`
 SELECT op FROM head
 WHERE branch = :branch AND id = :id AND scope_key = :scope_key
-`),
-  deleteUnder: engine.prepare(`
-DELETE FROM currency_under WHERE branch = :branch AND piece = :piece
 `),
   // The pieces a root encloses, read through the index that leads with the
   // root: the table's own key leads with the piece enclosed.
@@ -1912,8 +1914,11 @@ export const storeCurrencyRecords = (
         >;
         for (const { id } of before) context.touched.ids.add(id);
       }
-      statements.deleteUnder.run({ branch, piece });
       statements.deleteWrites.run({ branch, piece });
+      // A record names the pieces whose start instantiated this one in the
+      // recording runtime, which is evidence that they enclose it and never
+      // that another piece does not: a piece a load starts alone names none.
+      // So the rows are added to and never replaced.
       for (const root of record.under) {
         if (root !== piece) statements.insertUnder.run({ branch, piece, root });
       }
