@@ -613,8 +613,8 @@ const compactDeepPaths = (
 /**
  * The paths a row stored as `encoded` holds, or `undefined` for a row that
  * covers the whole document: one stored with none, as a row an earlier build
- * stored is, one whose paths name nothing, or one in a form this build does
- * not read.
+ * stored is, one whose paths name nothing or name the document's root, or
+ * one in a form this build does not read.
  */
 const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   if (encoded === null) return undefined;
@@ -628,7 +628,8 @@ const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   const deep = parsed.deep ?? [];
   const shallow = parsed.shallow ?? [];
   return isPathList(deep) && isPathList(shallow) &&
-      deep.length + shallow.length > 0
+      deep.length + shallow.length > 0 &&
+      [...deep, ...shallow].every((path) => path.length > 0)
     ? { deep, shallow }
     : undefined;
 };
@@ -655,18 +656,17 @@ const unionPaths = (
  * The part of `document`, a stored document, that a row holding `paths`
  * covers: the root fields its paths begin with, and every root field a write
  * to which touches every path. All of it for a row that covers the whole
- * document, or for a document that is no record.
+ * document, or for a document that is no record. Each of `paths` names a
+ * root field, as `rowPathsOf()` returns them.
  */
 const fieldsAt = (
   document: FabricValue,
   paths: CurrencyReadPaths | undefined,
 ): FabricValue => {
   if (paths === undefined || !isFabricPlainObject(document)) return document;
-  const named = new Set<string>();
-  for (const path of [...paths.deep, ...paths.shallow]) {
-    if (path.length === 0) return document;
-    named.add(path[0]);
-  }
+  const named = new Set(
+    [...paths.deep, ...paths.shallow].map((path) => path[0]),
+  );
   return Object.fromEntries(
     Object.entries(document).filter(([field]) =>
       named.has(field) || !PATH_MATCHED_FIELDS.has(field)
@@ -2408,11 +2408,13 @@ export const storeCurrencyRecords = (
       : [row.entity_scope_key];
     let undecided = false;
     for (const instance of instances) {
+      // Each instance asked about has a revision above the row.
       const touched = touchedSince(context, row.entity, instance, row.seq);
-      if (touched === undefined) continue;
-      if (touched.whole && touched.reason === "revisions") {
+      if (touched?.whole === true && touched.reason === "revisions") {
         undecided = true;
-      } else if (isAhead(touched, paths)) return "changed";
+      } else if (touched !== undefined && isAhead(touched, paths)) {
+        return "changed";
+      }
     }
     return undecided ? "undecided" : "unchanged";
   };

@@ -2314,6 +2314,62 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
         ]);
       });
 
+      it("stores with no paths a read the record names an empty set of paths for", () => {
+        const asOf = write("of:x");
+        takeCurrencyPathCounts(engine);
+
+        store(asOf, [record("of:piece", { reads: [readAt("of:x", [])] })]);
+
+        expect(takeCurrencyPathCounts(engine)?.rowsWhole).toEqual({
+          none: 1,
+        });
+        patch("of:x", [reconcile(1)]);
+        expect(advance()).toEqual(["of:piece"]);
+      });
+
+      for (
+        const [form, stored] of [
+          ["is not JSON", "not json"],
+          ["is no record", "[]"],
+          ["names no path", JSON.stringify({ deep: [] })],
+          ["names the document's root", JSON.stringify({ deep: [[]] })],
+          ["holds a path that is not a list of strings", '{"deep":[[1]]}'],
+        ]
+      ) {
+        it(`reads as the whole document a row whose stored paths ${form}`, () => {
+          const asOf = write("of:x");
+          store(asOf, [
+            record("of:piece", { reads: [readAt("of:x", [["value"]])] }),
+          ]);
+          engine.prepare(
+            `UPDATE currency_read SET paths = :paths WHERE entity = 'of:x'`,
+          ).run({ paths: stored });
+
+          patch("of:x", [reconcile(1)]);
+
+          expect(advance()).toEqual(["of:piece"]);
+        });
+      }
+
+      it("decides a row a later build stored with a shallow path by the match of a shallow read", () => {
+        // A shallow read of `value` saw its keys and not the values beneath
+        // them: a key added to it changes what it saw, and a value replaced
+        // beneath it does not.
+        const asOf = write("of:x");
+        store(asOf, [
+          record("of:piece", { reads: [readAt("of:x", [["value"]])] }),
+        ]);
+        engine.prepare(
+          `UPDATE currency_read SET paths = :paths WHERE entity = 'of:x'`,
+        ).run({ paths: JSON.stringify({ shallow: [["value"]] }) });
+
+        patch("of:x", [setN(5)]);
+        expect(advance()).toEqual([]);
+
+        patch("of:x", [{ op: "add", path: "/value/m", value: 1 }]);
+        expect(advance()).toEqual(["of:piece"]);
+      });
+
       it("reads as the whole document a row an earlier build stored with no paths column", () => {
         const asOf = write("of:x");
         store(asOf, [
