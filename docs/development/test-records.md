@@ -77,7 +77,8 @@ the hunks it has to resolve, and the merge behaves normally everywhere else, so
 it can drop a line one side deleted, and it can leave two copies of a line both
 sides appended. `deno task check-test-aliases` judges whatever the merge
 produced, and its message names what broke. Read that message rather than
-assuming which case you are in.
+assuming which case you are in. A run that finds nothing means the rules it
+checks hold, which is less than the aliases saying where every test went.
 
 Resolve it on your branch rather than in the file's history. The gate takes its
 merge base against main, so on the merge ref every line already on main counts
