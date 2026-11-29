@@ -166,8 +166,7 @@ export type CurrencyRead = {
 
   /**
    * The paths of the instance that were read. Absent for a read of the
-   * whole document. The index marks a slice on any revision of an instance
-   * it read, whichever paths the read names.
+   * whole document, which covers a read of any paths of it.
    */
   paths?: CurrencyReadPaths;
 

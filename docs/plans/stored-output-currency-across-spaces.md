@@ -188,11 +188,13 @@ first plan, which says what paths a read row holds, what a revision
 touched, and when a revision is ahead of a row. Step 9 and acceptance
 tests 24 to 28 are how it is built.
 
-A source reports one head for an instance, to every space that registered
-it, and moves it at every revision. A reader marks `2` each slice whose
-read row is below that head. So a revision that wrote no path any reader
-read marks every slice in every reading space that read the instance, and
-tells each of those spaces to pull.
+As built, a source reports one head for an instance to every space that
+registered it, and moves that head at every revision of the instance. A
+reader marks `2` each slice whose read row is below it. So, as built, a
+revision that wrote no path any reader read marks every slice in every
+reading space that read the instance, and tells each of those spaces to
+pull. The rest of this section replaces that: the head a reader is told
+moves only at a revision that touched a path that reader registered.
 
 **The source decides, from the paths each reader registered.** A
 registration names, for each instance, the paths the reading space's
@@ -208,26 +210,40 @@ type CurrencyReadPaths = {
 };
 
 /** One instance a reading space registers with its source. */
-type CurrencyRegisteredRead = {
-  /** The document's id. */
-  id: string;
+type CurrencyRegisteredRead =
+  & {
+    /** The document's id. */
+    id: string;
 
-  /** The instance's scope key. */
-  scopeKey: string;
+    /** The instance's scope key. */
+    scopeKey: string;
+  }
+  & (
+    /** A read of the whole document, which every revision is ahead of. */
+    | { paths?: undefined; seq?: undefined }
+    | {
+      /**
+       * The paths the reading space's slices read in the instance, taken
+       * together.
+       */
+      paths: CurrencyReadPaths;
 
-  /**
-   * The paths the reading space's slices read in the instance, taken
-   * together. Absent where one of them read the whole document.
-   */
-  paths?: CurrencyReadPaths;
-
-  /**
-   * The lowest seq of the source that a slice of the reading space read
-   * the instance at. Absent with `paths`.
-   */
-  seq?: number;
-};
+      /**
+       * The lowest seq of the source that a slice of the reading space
+       * read the instance at. The source decides over every revision
+       * above it, which can lie below the source's own cursor.
+       */
+      seq: number;
+    }
+  );
 ```
+
+A registration that names paths names the sequence number too, and the
+type allows no other: without it the source could decide only from its
+cursor, and would miss a revision between the read and the cursor that
+touched a registered path. A source that receives paths with no sequence
+number registers the whole document. A read that names no one instance is
+not registered, as today, so every registration is of one instance.
 
 The source keeps the paths in the row that says who reads what, and beside
 them the sequence number of the newest revision that is ahead of that
@@ -250,8 +266,8 @@ The reading space's rule does not change: a slice whose read row is below
 what the source reported is marked `2`. The paths are taken together for
 all of a reading space's slices, so a revision that touched a path one
 slice read marks every slice of that space that read the instance below
-it. Telling them apart needs what was touched carried in a pull, and is
-left out.
+it. *(RULED 2026-11-26.)* That is accepted for step 9. Telling the slices
+apart needs what was touched carried in a pull.
 
 **A source or a reader of an earlier build.** Nothing is negotiated. A
 source that does not know the registration's paths stores a registration
@@ -1049,7 +1065,8 @@ are for `v2-currency-index.test.ts` and
     leaves the reader's slices as they are after a pull. A revision that
     touches one reports its sequence number as the head, and the reader's
     slice is marked `2`. A reader that registered no paths is told of
-    both.
+    both, and so is one whose registration named paths and no sequence
+    number.
 25. A write to the reconciliation record of a piece's result document in
     the source leaves a reading slice that registered a path under `value`
     of that document, and a reading slice that registered an instance the
@@ -1063,10 +1080,10 @@ are for `v2-currency-index.test.ts` and
     next advance reports a revision in between that touched a registered
     path.
 28. A piece whose wish reads the viewer's profile in their home space,
-    recorded for that viewer: under `skip` it is left unstarted when the
-    home space's serving loop follows the Home piece's origin and records
-    a later release time for the same source, and is started when the
-    profile's name changes.
+    recorded for that viewer: under `skip` it is left unstarted after a
+    demand in the home space has had that space's serving loop follow the
+    Home piece's origin and record a later release time for the same
+    source, and is started when the profile's name changes.
 
 ## Related
 
