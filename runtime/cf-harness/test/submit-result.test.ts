@@ -632,13 +632,14 @@ describe("submit_result", () => {
   });
 
   it("sends no result notice to a run that takes no result", async () => {
-    const { result, requests } = await run("run-prose-no-schema", [
+    const { result, requests, engine } = await run("run-prose-no-schema", [
       finalTurn("Hyperion."),
     ], { schema: false });
 
     expect(requests).toHaveLength(1);
     expect(resultNotices(requests)).toBe(0);
     expect(result.finalAssistantText).toBe("Hyperion.");
+    expect(await engine.structuredResultOwed()).toBe(false);
   });
 
   it("sends no result notice to a run whose result file is already there, as a resumed run's may be", async () => {
