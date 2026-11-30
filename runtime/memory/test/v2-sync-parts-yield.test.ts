@@ -149,6 +149,52 @@ describe("sync parts with the thread given up between them", () => {
       expect(parts.every(([part]) => prepared.has(part))).toBe(true);
     });
 
+    it("cuts each part of a sync of text outside ASCII once", () => {
+      // Each character takes three bytes, so a part sized by its characters
+      // would come out three times too large and be cut again.
+      const message: ServerMessage = {
+        type: "response",
+        requestId: "request",
+        ok: {
+          serverSeq: 9,
+          sync: {
+            type: "sync",
+            fromSeq: 0,
+            toSeq: 9,
+            upserts: Array.from({ length: 400 }, (_, index) => ({
+              branch: "",
+              id: docId(index),
+              seq: index + 1,
+              doc: { value: { text: "\u6587".repeat(100) } },
+            })),
+            removes: [],
+          },
+        },
+      } as ServerMessage;
+      let encodes = 0;
+
+      const parts = [
+        ...encodeSyncPartsLazily(
+          message,
+          session,
+          { bytes: 32 * 1024, values: null },
+          identity,
+          (part) => {
+            encodes++;
+            return encodeMemoryBoundary(part);
+          },
+        ),
+      ];
+
+      expect(parts.length).toBeGreaterThan(3);
+      expect(encodes).toBe(parts.length);
+      for (const [, payload] of parts) {
+        expect(new TextEncoder().encode(payload).length).toBeLessThanOrEqual(
+          32 * 1024,
+        );
+      }
+    });
+
     it("yields an entry larger than the bound alone", () => {
       const message = response(3);
       const upserts = serverMessageSync(message)!.upserts;
@@ -235,17 +281,26 @@ describe("sync parts with the thread given up between them", () => {
 
     /**
      * Opens a session over a connection of its own, which records what it
-     * is sent and, once `failAfter` messages have gone, fails to send.
+     * is sent and, once `failAfter` messages have gone, fails to send. With
+     * `failOnce`, it fails to send the message handed to it at that ordinal
+     * and no other.
      */
     const openSession = async (
       onServer: Server,
-      options: { failAfter?: number; resume?: SessionOpenResult } = {},
+      options: {
+        failAfter?: number;
+        failOnce?: number;
+        resume?: SessionOpenResult;
+      } = {},
     ) => {
       const messages: ServerMessage[] = [];
+      let handed = 0;
       const connection = onServer.connect((message) => {
+        const ordinal = handed++;
         if (
-          options.failAfter !== undefined &&
-          messages.length >= options.failAfter
+          (options.failAfter !== undefined &&
+            messages.length >= options.failAfter) ||
+          ordinal === options.failOnce
         ) {
           throw new Error("socket gone");
         }
@@ -327,7 +382,7 @@ describe("sync parts with the thread given up between them", () => {
     const seeded = async (
       name: string,
       yields: boolean,
-      watcherOptions: { failAfter?: number } = {},
+      watcherOptions: { failAfter?: number; failOnce?: number } = {},
     ) => {
       const seededServer = serverNamed(name, yields);
       const writer = await openSession(seededServer);
@@ -524,6 +579,29 @@ describe("sync parts with the thread given up between them", () => {
       await watch(watcher);
 
       expect(watcher.messages.length - from).toBe(parts);
+      expect(recordedAsHeld(watcher, 1)).toBe(true);
+      expect(recordedAsHeld(watcher, 0)).toBe(false);
+    });
+
+    it("rolls back an effect it held, and does not send it, when a later part fails to send", async () => {
+      // The socket fails the one part and would take what follows, which a
+      // client would read as that sync's next part.
+      const { seededServer, writer, watcher, from } = await seeded(
+        "effect-after-failed-part",
+        true,
+        { failOnce: 4 },
+      );
+      server = seededServer;
+      whileWaiting = async (turn) => {
+        if (turn === 1) await changeFirst(writer);
+      };
+
+      await expect(watch(watcher)).rejects.toThrow("socket gone");
+
+      const sent = watcher.messages.slice(from);
+      expect(sent).toHaveLength(2);
+      expect(sent.every((message) => serverMessageSync(message)?.more === true))
+        .toBe(true);
       expect(recordedAsHeld(watcher, 1)).toBe(true);
       expect(recordedAsHeld(watcher, 0)).toBe(false);
     });
