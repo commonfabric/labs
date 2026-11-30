@@ -90,7 +90,6 @@ describe("cached patch replay", () => {
       seed(engine);
       commit(engine, 2, [patch(1)]);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-      engine.heldDocuments.clear();
       commit(engine, 3, [patch(2)]);
       expect(read(engine, { id: "of:cached-patches" })).toEqual({
         value: { untouched: { list: [1, 2, 3] }, count: 2 },

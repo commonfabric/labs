@@ -663,7 +663,6 @@ describe("v2 document cache", () => {
       commitCountIncrement(engine, 2);
       commitCountIncrement(engine, 3);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       commitCountIncrement(engine, 4);
       const after = documentCacheDiagnostics(engine);
@@ -793,7 +792,6 @@ describe("v2 document cache", () => {
         commit: commit(1, { operations: [setOp(entityId(0), cjk)] }),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       assertEquals(storedValue(engine, 0), { value: cjk });
       const after = documentCacheDiagnostics(engine);
@@ -1163,7 +1161,6 @@ describe("v2 document cache", () => {
       // is staged and reaches the cache only once the commit's rows are
       // durable — as the one entry here.
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-      engine.heldDocuments.clear();
       const cold = documentCacheDiagnostics(engine);
       assertEquals(cold.entries, 0);
       patch(2, "edited");
@@ -1308,7 +1305,6 @@ describe("v2 document cache", () => {
         // resume buys, and `patchReplays` alone does not say which of the
         // two happened.
         evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
-        engine.heldDocuments.clear();
         const emptied = documentCacheDiagnostics(engine);
         commitCountPatch(engine, 3, 2);
         const rebuilt = documentCacheDiagnostics(engine);

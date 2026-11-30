@@ -157,6 +157,26 @@ describe("shared decoded documents", () => {
     });
   });
 
+  it("serves a durable revision a session still holds to a read inside an open transaction", async () => {
+    await withEngine((engine) => {
+      const id = "of:held-in-transaction";
+      write(engine, alice, 1, [{ id, value: { id } }]);
+      const query = queryOf([{ id }]);
+      const forAlice = track(alice, engine, query);
+      const before = documentCacheDiagnostics(engine);
+
+      let forBob: ReturnType<typeof track> | undefined;
+      engine.database.transaction(() => {
+        forBob = track(bob, engine, query);
+      })();
+
+      const after = documentCacheDiagnostics(engine);
+      expect(forBob?.documents.get(id)).toBe(forAlice.documents.get(id));
+      expect(after.heldHits - before.heldHits).toBe(1);
+      expect(after.misses).toBe(before.misses);
+    });
+  });
+
   it("serves a patched revision a session still holds without replaying its patches", async () => {
     await withEngine((engine) => {
       const id = "of:held-patched";

@@ -3381,8 +3381,11 @@ const readStateForScopeKey = (
   );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
+  // A copy is recorded only of a durable revision
+  // (`cacheDocumentForRevision()`), so a row a commit or an external
+  // transaction has yet to make durable finds none here.
   const held = cached === undefined
-    ? heldDocumentForRevision(engine, cacheKey)
+    ? engine.heldDocuments.get(cacheKey)
     : undefined;
   if (cached !== undefined) {
     engine.documentCacheStats.hits++;
@@ -11469,8 +11472,12 @@ const toBranchState = (row: BranchRow): BranchState => ({
  * what one decodes to does not change while the process runs. The shape in the
  * key covers the part of that which is cheap to cover — a row replaced by
  * something of a different size — and so keeps the engine's validate-on-decode
- * meaningful against it (`v2-engine-validation.test.ts`). A database that was
- * already wrong when it was opened is caught by the first decode either way.
+ * meaningful against it (`v2-engine-validation.test.ts`). A row replaced in
+ * place by something of the same op and size is not decoded, and so not
+ * validated, while the cache holds its revision or a reader holds the copy
+ * of it (`Engine.heldDocuments`), which the same key names. A database that
+ * was already wrong when it was opened is caught by the first decode either
+ * way.
  */
 const documentCacheKey = (
   branch: BranchName,
@@ -11501,19 +11508,6 @@ const cachedDocumentForRevision = (
   }
   return cached;
 };
-
-/**
- * The copy of a durable revision that a reader still holds, if any. Inside a
- * commit or an external transaction it returns none: a row read there may not
- * be durable, and {@link cacheDocumentForRevision} records no copy of one.
- */
-const heldDocumentForRevision = (
-  engine: Engine,
-  key: string,
-): EntityDocument | undefined =>
-  engine.stagedDocumentCache !== undefined || engine.database.inTransaction
-    ? undefined
-    : engine.heldDocuments.get(key);
 
 /**
  * Remember the document a revision decodes to, and return the copy of it
