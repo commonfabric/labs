@@ -99,6 +99,12 @@ export class ViewPlanPublisher {
   #views = new Map<string, CachedView>();
   #runtime: Runtime | undefined;
 
+  /** How many plans are under way. */
+  #planning = 0;
+
+  /** The sessions released while a plan was under way. */
+  #releasedWhilePlanning = new Set<string>();
+
   /**
    * Fingerprints by the document version they were taken over, so that a
    * document unchanged since the last plan, or shared by several viewing
@@ -152,14 +158,16 @@ export class ViewPlanPublisher {
    * session while it is away. The selections published for its views stay,
    * so a session that comes back to an unchanged UI is walked again and has
    * nothing published. The walk is the whole rendered tree, so a session
-   * whose connection drops and returns costs one walk each time it returns.
-   * A plan under way for one of the views keeps what it is working on, and
-   * the plan after it lets go of that.
+   * whose connection drops and returns costs one walk each time it returns,
+   * unless the walk read nothing scoped to a user or a session and another
+   * session's walk of the same roots serves it. A plan under way finishes
+   * with what it is working on and keeps none of it for the session.
    */
   releaseSession(sessionId: string): void {
     for (const [key, view] of this.#views) {
       if (view.sessionId === sessionId) this.#views.delete(key);
     }
+    if (this.#planning > 0) this.#releasedWhilePlanning.add(sessionId);
   }
 
   /** Releases cached read dependencies with the serving runtime's lifetime. */
@@ -168,6 +176,7 @@ export class ViewPlanPublisher {
     this.#runtime = undefined;
     this.#views.clear();
     this.#published.clear();
+    this.#releasedWhilePlanning.clear();
   }
 
   /**
@@ -187,10 +196,38 @@ export class ViewPlanPublisher {
     runtime: Runtime,
     server: HostMemoryServer,
     space: MemorySpace,
-    { quiescent = true, settled = () => false }: {
+    options: {
       quiescent?: boolean;
       settled?: (handle: SessionViewHandle) => boolean;
     } = {},
+  ): Promise<boolean> {
+    this.#planning += 1;
+    try {
+      return await this.#plan(runtime, server, space, options);
+    } finally {
+      this.#planning -= 1;
+      if (this.#planning === 0) {
+        // A session released while the plan ran may have been walked by it,
+        // from a list of interests read before the session went.
+        for (const [key, view] of this.#views) {
+          if (this.#releasedWhilePlanning.has(view.sessionId)) {
+            this.#views.delete(key);
+          }
+        }
+        this.#releasedWhilePlanning.clear();
+      }
+    }
+  }
+
+  /** Helper for `publish()`, which makes the plan. */
+  async #plan(
+    runtime: Runtime,
+    server: HostMemoryServer,
+    space: MemorySpace,
+    { quiescent = true, settled = () => false }: {
+      quiescent?: boolean;
+      settled?: (handle: SessionViewHandle) => boolean;
+    },
   ): Promise<boolean> {
     if (this.#runtime !== runtime) {
       this.dispose();

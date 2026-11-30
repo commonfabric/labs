@@ -365,6 +365,24 @@ describe("view plan publisher", () => {
         expect(fixture.reads.calls).toHaveLength(before);
       });
 
+      it("leaves no walk behind a plan that was reading the session's views as it was released", async () => {
+        // The plan reads the server's list, which still calls the session
+        // attached, while the session detaches.
+        fixture.interests.restore();
+        fixture.interests = stub(
+          fixture.server,
+          "viewInterestsForSpace",
+          () => {
+            fixture.publisher.releaseSession(
+              fixture.interest.handle.sessionId,
+            );
+            return [fixture.interest];
+          },
+        );
+        await publish();
+        expect(kept().walkedViews).toBe(0);
+      });
+
       it("leaves the session's view to be walked again, and nothing published for a plan that did not change", async () => {
         await publish();
         fixture.publisher.releaseSession(fixture.interest.handle.sessionId);

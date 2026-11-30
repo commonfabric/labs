@@ -161,14 +161,16 @@ Disconnected sessions retain their view subscriptions and handler observations
 for reconnection, but plan construction is deferred while no connection owns the
 session. The publisher lets go of a session's cached walk and of the read
 dependencies of its selection as the session disconnects, since they are what a
-view costs the serving runtime to hold, and keeps the selection it published. A
-plan under way at that moment keeps what it is working on, and the plan after
-it lets go of that.
+view costs the serving runtime to hold, and keeps the selection it published.
+The release is immediate. A plan under way at that moment finishes with what it
+is working on and keeps none of it for the session.
 Reopening a session wakes the serving loop and resumes planning from
 the current execution snapshot: the publisher walks the view again, and
 publishes only a selection that differs from the one it kept. That walk covers
 the whole rendered tree, so a session whose connection drops and returns costs
-the serving runtime one walk each time it returns.
+the serving runtime one walk each time it returns, unless the walk read nothing
+scoped to a user or a session, in which case one walk serves every session
+planned with it over the same roots.
 
 Memory retains demand and supporting delivery as separate tracked graphs. Dirty
 documents refresh those graphs incrementally; support updates do not become
