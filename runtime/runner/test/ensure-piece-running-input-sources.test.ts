@@ -366,6 +366,25 @@ const HOLDER_PROGRAM: RuntimeProgram = {
   }],
 };
 
+// `HOLDER_PROGRAM` with each entry of the map typed an opaque cell, which is
+// how a pattern declares a reference it stores and names the type of.
+const OPAQUE_HOLDER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, Default, OpaqueCell, pattern } from 'commonfabric';",
+      "",
+      "type Held = Record<string, OpaqueCell<{ doubled: number }>>;",
+      "",
+      "export default pattern<",
+      "  { value: number; held?: Default<Held, {}> },",
+      "  { doubled: number }",
+      ">(({ value }) => ({ doubled: computed(() => value * 2) }));",
+    ].join("\n"),
+  }],
+};
+
 describe("ensure-piece-running", () => {
   let storageManager: ReturnType<typeof StorageManager.emulate>;
   let runtimes: Runtime[];
@@ -1376,18 +1395,21 @@ describe("ensure-piece-running", () => {
       await expect(verdict).rejects.toThrow("first refused");
     });
 
-    describe("with a map of references the argument types `unknown`", () => {
+    describe("with a map of references the argument holds unread", () => {
       /**
-       * Runs a piece of `HOLDER_PROGRAM` and `count` of `PROGRAM`, stores a
-       * link to each of the others in the holder's map, and stops them all.
-       * Returns the holder, its argument's address, and the others.
+       * Runs a piece of `program` and `count` of `PROGRAM`, stores a link to
+       * each of the others in the holder's map, and stops them all. Returns
+       * the runtime, the holder, its argument's address, and the others.
        */
-      const stoppedHolder = async (count: number) => {
+      const stoppedHolder = async (
+        count: number,
+        program: RuntimeProgram = HOLDER_PROGRAM,
+      ) => {
         const { first, producers: linked } = await stoppedProducers(
           Array.from({ length: count }, (_, n) => `held${n}`),
         );
         const compiled = await first.patternManager.compilePattern(
-          HOLDER_PROGRAM,
+          program,
           { space },
         );
         const holder = first.getCell<{ doubled: number }>(
@@ -1412,7 +1434,7 @@ describe("ensure-piece-running", () => {
         for (const piece of [holder, ...linked]) first.runner.stop(piece);
         await first.idle();
         await first.storageManager.synced();
-        return { holder, argument, linked };
+        return { first, holder, argument, linked };
       };
 
       /**
@@ -1444,7 +1466,7 @@ describe("ensure-piece-running", () => {
         expect(argument.schema).toBeDefined();
       });
 
-      it("loads none of the documents the map's entries link to", async () => {
+      it("loads none of the documents a map of `unknown` entries links to", async () => {
         // The piece holds each entry without reading through it, so the
         // document an entry names says nothing of a piece enclosing this one,
         // and a map a handler fills holds one for each thing it names.
@@ -1457,6 +1479,70 @@ describe("ensure-piece-running", () => {
         const loads = await loadsWhileOpening(holder);
 
         expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads none of the documents a map of opaque cells links to", async () => {
+        // An entry typed an opaque cell is held unread as one typed `unknown`
+        // is, and it is the declaration that names what the entry refers to.
+
+        const { holder, linked } = await stoppedHolder(
+          3,
+          OPAQUE_HOLDER_PROGRAM,
+        );
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads the documents a map of entries typed `unknown` or a string links to", async () => {
+        // A union naming `unknown` beside another type hands its holder a
+        // value where the other type matches, so the position is one the
+        // piece may read through. No pattern type lowers to such a union,
+        // so the link to the argument is rewritten to carry one.
+
+        const { first, holder, argument, linked } = await stoppedHolder(3);
+        {
+          const tx = first.edit();
+          holder.withTx(tx).setMetaRaw(
+            "argument",
+            {
+              "/": {
+                "link@1": {
+                  id: argument.id,
+                  overwrite: "redirect",
+                  path: [],
+                  schema: {
+                    type: "object",
+                    properties: {
+                      value: { type: "number" },
+                      held: {
+                        type: "object",
+                        additionalProperties: { type: ["unknown", "string"] },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            rawMetaWriteAuthorization,
+          );
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        await first.storageManager.synced();
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        const loaded = new Set(
+          loads.map(({ id }) => id).filter((id) => linkedIds.includes(id)),
+        );
+        expect([...loaded].sort()).toEqual([...linkedIds].sort());
       });
 
       it("loads the argument document through no schema", async () => {

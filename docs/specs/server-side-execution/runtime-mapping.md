@@ -287,10 +287,11 @@ nothing in the runtime derives. A piece whose output the opened piece's
 argument links to, as `cf piece link` wires one, is not started by the open;
 an event's auto-load of a piece that is not running starts it. The search
 for an enclosing piece follows no link the argument holds at a position its
-schema types `unknown`: the piece reads nothing through such a reference, and
-a map of references a handler fills holds one for each entry. An open
-that follows the opened piece's origin follows each enclosing piece's
-origin first. The opened piece is instantiated after them, in its own right,
+schema types `unknown` or declares an opaque cell: the piece reads nothing
+through such a reference, and a map of references a handler fills holds one
+for each entry. An open that follows the opened piece's origin follows each
+enclosing piece's origin first. The opened piece is instantiated after them,
+in its own right,
 so it keeps running when one of them stops. Its start loads its root, its
 pattern, and the documents the pattern reads while the walk runs, and
 instantiates its graph once the walk is done

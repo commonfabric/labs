@@ -8230,7 +8230,7 @@ function schemaWithRefsResolved(
  * Whether `schema`, its references resolved, types its position `unknown` and
  * nothing else: a union naming `unknown` beside other types decides by them.
  */
-function isUnknownValueSchema(schema: JSONSchema | undefined): boolean {
+export function isUnknownValueSchema(schema: JSONSchema | undefined): boolean {
   const resolved = schemaWithRefsResolved(schema);
   return isObjectOrArray(resolved) && resolved.type === "unknown";
 }

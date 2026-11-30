@@ -20,7 +20,7 @@ import type { Runtime } from "./runtime.ts";
 import { PieceStateMovedError } from "./stored-setup-build.ts";
 import type { IExtendedStorageTransaction } from "./storage/interface.ts";
 import { ignoreReadForScheduling } from "./storage/reactivity-log.ts";
-import { isOpaquePosition } from "./traverse.ts";
+import { isUnknownValueSchema } from "./traverse.ts";
 
 const logger = getLogger("ensure-piece-running", {
   enabled: false,
@@ -451,8 +451,8 @@ async function enclosesAsNested(
  * it names is another document. `path` is where `value` sits under `schema`,
  * and with no `schema` every link is returned.
  *
- * A link at a position `schema` types `unknown` is one the piece holds
- * without reading through it. A piece that encloses another sets it up by
+ * A link at a position `schema` types `unknown` and nothing else, or
+ * declares an opaque cell, is one the piece holds without reading through it. A piece that encloses another sets it up by
  * linking the inputs the nested one reads into its own documents, so a
  * reference the nested one does not read is no evidence of a piece enclosing
  * it. A map of references a handler fills is the case this leaves out: it
@@ -476,16 +476,25 @@ function linksIn(
 }
 
 /**
- * Helper for {@link linksIn}, which says whether `schema` types the position
- * at `path` `unknown`, so that a link there is a reference nothing reads
- * through. A position `schema` says nothing of is not one.
+ * Helper for {@link linksIn}, which says whether `schema` declares the
+ * position at `path` a reference nothing reads through: it types the position
+ * `unknown` and nothing else, or declares it an opaque cell, which names the
+ * type of what the reference is to and still hands its holder no value.
+ *
+ * Every other position is one whose link is followed, which is the direction
+ * that cannot miss an enclosing piece. That covers a position `schema` says
+ * nothing of, one it refuses outright, and a union naming `unknown` beside
+ * another type, which hands its holder a value where the other type matches.
  */
 function isUnreadReference(
   schema: JSONSchema | undefined,
   path: readonly string[],
 ): boolean {
   const at = ContextualFlowControl.getSchemaAtPath(schema, [...path]);
-  return at !== undefined && isOpaquePosition(at, "object");
+  if (at === undefined) return false;
+  const outer = ContextualFlowControl.getAsCellValues(at).at(0);
+  return ContextualFlowControl.getAsCellKind(outer) === "opaque" ||
+    isUnknownValueSchema(at);
 }
 
 /**
