@@ -232,7 +232,9 @@ faced them:
 - **Which sessions a per-session node runs for (RULED 2026-11-30,
   amending the bullet above at session depth): a session's pair
   counts for a piece's per-session nodes only when that session's
-  demand reaches a document at that session's scope.** Demand is
+  demand reaches a document at that session's scope; and a pair that
+  demands a document a per-session node writes counts for that
+  node.** Demand is
   value-granular (serving-loop.md §1): a session demands the instances
   its tracked set holds, and a schema-less watch of a piece's result
   document demands that document alone. So at space and user depth
