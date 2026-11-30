@@ -2926,14 +2926,19 @@ the per-epic implementation notes).
   sync in parts as that many messages, each cut, prepared and encoded as it
   goes, with the thread given up between them
   (`Connection.#sendSyncInParts()`); the memory protocol chapter, section
-  4.11.2, says what keeps the session's syncs in order meanwhile. Each part
+  4.11.2, says what keeps the session's syncs in order meanwhile. A client
+  that did not advertise `syncPartsV1` is sent the sync whole, as with the
+  flag off, and so is a session of a routed connection: a routed host takes
+  a split sync's parts back to back and closes its socket on any other
+  message between them. Each part
   carries its own schema and label tables and is compressed alone, so the
   sync takes more bytes on the wire than one message would.
 - **What it does not reach.** A watch set a session with views extends or
   moves, a `session.watch.add` of a session without views, the evaluation a
   planner's selection runs (`setViewSelection()`), and the whole evaluation a
   fan-out pass runs for a session it owes one, each walk in one piece. The
-  sync of a resume and of an effect is built, encoded and sent in one piece.
+  sync of a resume and of an effect is built, encoded and sent without the
+  thread given up, in as many messages as the transport's bounds take.
 - **Current default and planned end state.** Off. The end state is on, with
   the flag and the walk in one piece of a watch set deleted.
 - **Status on 2026-11-29.** Implemented and off by default. Covered in

@@ -2949,8 +2949,10 @@ with three differences that follow from other work running part way through it:
 
 Such a server also sends the response to a `session.watch.set`,
 `session.watch.add` or `session.watch.remove` in parts where its sync takes
-more than one part of 1 MiB, to a client that advertised `syncPartsV1`, and
-gives up the thread between the parts. The first part goes out in the step
+more than one part of 1 MiB, to a client that advertised `syncPartsV1` on a
+connection that is not a routed host's, and gives up the thread between the
+parts. A routed host takes a split sync's parts back to back, so a routed
+session's response goes out in one pass. The first part goes out in the step
 that records the sync's documents as delivered, and the rest over the turns
 that follow, each cut and encoded as it goes. Until the last has gone, the
 server holds every effect it builds for the session, so the session's syncs
@@ -2959,8 +2961,10 @@ request's handling does not end, so the session's next request waits for the
 sync as it would for one sent whole. A part that fails to send fails the
 request as a response that fails to send does: the connection closes, the
 client drops the parts it held, and the session's resume delivers against what
-the client then declares. A held effect that cannot be sent afterward is
-rolled back like any effect that cannot.
+the client then declares. An effect is sent only after a sync whose last part
+has gone: one held behind a sync that failed or stopped part way is rolled
+back, since a client would take it for the sync's next part, and so is a held
+effect that cannot be sent, like any effect that cannot.
 
 The remaining ordering contract is
 enforced through the catch-up marker and CLIENT-side verdict parking (CT-1927):

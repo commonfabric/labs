@@ -375,7 +375,7 @@ const FIRST_LAZY_PART_ENTRIES = 64;
  * work waiting can therefore do some of it between two parts.
  *
  * A part is cut by a count of entries, not by their measure: as many as the
- * bytes each entry of the part before took say fit three quarters of
+ * UTF-8 bytes each entry of the part before took say fit three quarters of
  * `limits.bytes`. A part whose encoding still exceeds `limits` is cut again
  * at half the count, so an entry is encoded once except in a part that was
  * cut again. An entry larger than the bounds goes alone. A sync with fewer
@@ -423,7 +423,9 @@ export function* encodeSyncPartsLazily(
     index += group.length;
     count = Math.max(
       1,
-      Math.floor(limits.bytes * 0.75 * group.length / payload.length),
+      Math.floor(
+        limits.bytes * 0.75 * group.length / utf8ByteLength(payload),
+      ),
     );
   }
 }

@@ -2113,7 +2113,9 @@ class Connection {
    * giving up the thread before each, and then the session's effects held
    * meanwhile. It stops once the connection has closed or no longer serves
    * the session, whose client then has a sync it never completes and drops
-   * with the connection.
+   * with the connection. An effect follows only a sync whose last part has
+   * gone: after one that stopped or failed part way, a client would take the
+   * effect for its next part, so the effects held are not sent.
    */
   async #sendLaterParts(
     parts: Generator<[ServerMessage, string], void, void>,
@@ -2121,6 +2123,7 @@ class Connection {
     key: string,
     { turn = yieldToEventLoop }: WatchWalkYield,
   ): Promise<void> {
+    let complete = false;
     try {
       for (;;) {
         await turn();
@@ -2130,7 +2133,10 @@ class Connection {
         try {
           const [prepared, payload] = parts.next().value!;
           this.#transmit(prepared, payload);
-          if (serverMessageSync(prepared)?.more !== true) return;
+          if (serverMessageSync(prepared)?.more !== true) {
+            complete = true;
+            return;
+          }
         } catch (cause) {
           throw new DeliveryError(cause);
         }
@@ -2138,31 +2144,36 @@ class Connection {
     } finally {
       const held = this.#heldEffects.get(key)!;
       this.#heldEffects.delete(key);
-      for (const effect of held) this.#sendHeldEffect(effect);
+      for (const effect of held) this.#releaseHeldEffect(effect, complete);
     }
   }
 
   /**
-   * Helper for `#sendLaterParts()`, which sends an effect it held as the
-   * fan-out that built it would have: one that cannot go is rolled back, so
-   * that a later pass builds it again.
+   * Helper for `#sendLaterParts()`, which lets go of an effect it held as the
+   * fan-out that built it would have: with `send`, it goes to a session the
+   * connection still serves, and one that cannot go, or is not to, is rolled
+   * back, so that a later pass builds it again. One for a session the
+   * connection no longer serves is dropped.
    */
-  #sendHeldEffect(effect: SessionEffectMessage): void {
+  #releaseHeldEffect(effect: SessionEffectMessage, send: boolean): void {
     const { space, sessionId } = effect;
     if (this.#closed) {
       this.#server.rollbackUndeliveredSync(space, sessionId, effect);
       return;
     }
     if (this.#shouldSuppressSessionSend(space, sessionId)) return;
-    try {
-      this.#send(effect);
-    } catch (error) {
-      this.#server.rollbackUndeliveredSync(space, sessionId, effect);
-      console.warn(
-        "memory v2: sync send failed; delivery state rolled back for recomputation",
-        error,
-      );
+    if (send) {
+      try {
+        this.#send(effect);
+        return;
+      } catch (error) {
+        console.warn(
+          "memory v2: sync send failed; delivery state rolled back for recomputation",
+          error,
+        );
+      }
     }
+    this.#server.rollbackUndeliveredSync(space, sessionId, effect);
   }
 
   /** Helper for `#send()`, which applies the negotiated table encodings. */
@@ -3041,7 +3052,12 @@ class Connection {
     send: (response: M, yielding?: WatchWalkYield) => Promise<void> | void,
     run: (publish: PublishFrame<M>) => Promise<M>,
   ): Promise<void> {
-    const yielding = this.#server.options.watchWalkYield;
+    // A routed host takes the parts of a split sync back to back and closes
+    // its socket on any other message between them, another session's among
+    // them, so a routed connection's response goes out in one pass.
+    const yielding = this.#routedOwns === undefined
+      ? this.#server.options.watchWalkYield
+      : undefined;
     let published = false;
     let laterParts: Promise<void> | void = undefined;
     const sendFailures: unknown[] = [];

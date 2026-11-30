@@ -733,7 +733,10 @@ describe("sync parts with the thread given up between them", () => {
   });
 
   describe("a routed connection", () => {
-    it("sends a watch set's response in parts with the thread given up between them", async () => {
+    it("sends a watch set's response in one pass, without giving up the thread", async () => {
+      // A routed host closes its socket on any message between the parts of
+      // a split sync, so a routed connection's parts never go across turns
+      // (`routed-data.test.ts` has the case through a routed host).
       const owner = (await Identity.fromRaw(new Uint8Array(32).fill(51))).did();
       const audience = (await Identity.fromRaw(new Uint8Array(32).fill(52)))
         .did();
@@ -833,17 +836,10 @@ describe("sync parts with the thread given up between them", () => {
         }));
 
         const sent = messages.slice(from);
-        expect(sent.length).toBeGreaterThan(3);
-        expect(turns).toBe(sent.length - 1);
-        const assembler = new SyncPartAssembler();
-        let whole: ServerMessage | undefined;
-        for (const message of sent) {
-          whole = assembler.accept(message, {
-            space,
-            sessionId: opened.ok!.sessionId,
-          });
-        }
-        expect(upsertsOf(whole!).toSorted()).toEqual(
+        expect(turns).toBe(0);
+        expect(sent).toHaveLength(1);
+        expect(serverMessageSync(sent[0])?.more).toBeUndefined();
+        expect(upsertsOf(sent[0]).toSorted()).toEqual(
           Array.from({ length: DOCS }, (_, index) => docId(index)).toSorted(),
         );
       } finally {
