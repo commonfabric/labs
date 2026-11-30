@@ -3033,6 +3033,20 @@ export abstract class BaseObjectTraverser {
   }
 
   /**
+   * Has every `traverseDAG()` position that takes a traversal of its own
+   * hand it over rather than run it in place, as one `NATIVE_DEPTH` positions
+   * deep does, until `endHandingOverDAG()`.
+   */
+  protected beginHandingOverDAG(): void {
+    this.#dagDepth += NATIVE_DEPTH;
+  }
+
+  /** Ends what `beginHandingOverDAG()` began. */
+  protected endHandingOverDAG(): void {
+    this.#dagDepth -= NATIVE_DEPTH;
+  }
+
+  /**
    * The value memoized under `key` that stands for traversing `position`, if
    * any. Memoize by cell address + itemLink to avoid exponential path
    * explosion in DAGs. When multiple parents share children, every unique
@@ -4989,6 +5003,13 @@ type Branch = {
  */
 const NATIVE_DEPTH = 64;
 
+/**
+ * Whether a traversal run in slices is to pause where it stands
+ * (`SchemaObjectTraverser.traverseInSlices()`), asked each time the
+ * traversal hands a position over.
+ */
+export type TraversalPause = () => boolean;
+
 /** Schema memo cache shared across SchemaObjectTraverser instances within a query */
 export type SchemaMemo = Map<string, TraverseResult<FabricValue>>;
 
@@ -5477,6 +5498,168 @@ export class SchemaObjectTraverser<V extends FabricValue>
         this.#nativeDepthHandoffs++;
         current = step.value;
         resumeWith = undefined;
+      }
+    }
+  }
+
+  /**
+   * Like `traverse()`, except that it runs the traversal in slices: it yields
+   * wherever `pause()` returns `true` as the traversal hands a position
+   * over, and continues from there when resumed.
+   *
+   * Every position that takes a traversal of its own is handed over, as one
+   * `NATIVE_DEPTH` positions deep is in `traverse()`, so `pause()` is asked
+   * at each of them and `nativeDepthHandoffs` counts them all. What the
+   * traversal records and returns is what `traverse()` records and returns.
+   * A position `traverse()` would run under a plain schema plan is traversed
+   * in general instead.
+   *
+   * Between slices the traversal holds its place in this instance, in its
+   * context, and in its transaction, so nothing else may use any of them
+   * until it has run to its end. A caller that gives the traversal up calls
+   * `return()`, which ends each position still in progress.
+   */
+  *traverseInSlices(
+    doc: IMemorySpaceValueAttestation,
+    pause: TraversalPause,
+    link?: NormalizedFullLink,
+  ): Generator<void, TraverseResult<FabricValue>, void> {
+    recordTraverseInvocation(
+      doc,
+      this.selector,
+      link,
+      this.context,
+      this.#sharedSchemaMemo,
+    );
+    this.traverseWithSchemaCalls = 0;
+    this.traversePointerCalls = 0;
+    this.traverseArrayCalls = 0;
+    this.traverseObjectCalls = 0;
+    this.traverseDAGCalls = 0;
+    this.anyOfBranches = 0;
+    this.anyOfFastRejects = 0;
+    this.anyOfPropertyMerges = 0;
+    this.getDocAtPathCalls = 0;
+    this.#nativeDepthHandoffs = 0;
+    this.#docVisits.clear();
+    this.#uniquePaths.clear();
+    this.#diagnostics = traverseDiagnosticsEnabled();
+    this.#maxDepth = 0;
+    this.schemaMemoHits = 0;
+    this.#schemaMemo.clear();
+    const selectorCollected = loadExternalSchemaDocs(
+      this.tx,
+      doc.address,
+      this.selector.schema,
+      this.context,
+    );
+    this.schemaTracker.deepEqualCalls = 0;
+    this.schemaTracker.deepEqualMs = 0;
+
+    const key = getTrackerKey(doc.address, this.context.scopeKeyIdentity);
+    const interned = internPathSelector(this.selector);
+    this.schemaTracker.add(key, interned);
+    this.context.onTrackedDoc?.(
+      key,
+      interned,
+      this.context.trackedReferrer,
+      "walked",
+    );
+    this.tx.readOrThrow(doc.address, READ_NON_RECURSIVE_FOR_SCHEDULING);
+    if (!selectorCollected) {
+      return fail<FabricValue>(TRAVERSE_FAILURES.schemaRefResolution);
+    }
+
+    // Counting from `NATIVE_DEPTH` is what has every position hand over.
+    this.#currentDepth = NATIVE_DEPTH;
+    this.beginHandingOverDAG();
+    const clock = { startedAt: performance.now(), paused: 0 };
+    let rv: TraverseResult<FabricValue>;
+    try {
+      const position = this.#traverseSelectorPosition(doc, this.selector, link);
+      rv = "steps" in position
+        ? yield* this.#runTraversalInSlices(position.steps, pause, clock)
+        : position;
+    } finally {
+      this.endHandingOverDAG();
+      this.#currentDepth = 0;
+      this.#maxDepth = Math.max(0, this.#maxDepth - NATIVE_DEPTH);
+    }
+    this.maybeReportSlowTraverse(
+      performance.now() - clock.startedAt - clock.paused,
+      doc,
+    );
+    return rv;
+  }
+
+  /**
+   * Like `#runTraversal()`, except that it yields wherever `pause()` returns
+   * `true` as `traversal` hands a position over, adding the time until it is
+   * resumed to `clock.paused`. Given up by `return()` or `throw()` while it
+   * waits, it ends each traversal still waiting, innermost first.
+   */
+  *#runTraversalInSlices(
+    traversal: Traversal,
+    pause: TraversalPause,
+    clock: { paused: number },
+  ): Generator<void, TraverseResult<FabricValue>, void> {
+    const waiting: Traversal[] = [];
+    let current = traversal;
+    let resumeWith: TraverseResult<FabricValue> | undefined;
+    let thrown: { error: unknown } | undefined;
+    let settled = false;
+    try {
+      for (;;) {
+        let step: IteratorResult<Traversal, TraverseResult<FabricValue>>;
+        try {
+          step = thrown !== undefined
+            ? current.throw(thrown.error)
+            : resumeWith === undefined
+            ? current.next()
+            : current.next(resumeWith);
+        } catch (error) {
+          const caller = waiting.pop();
+          if (caller === undefined) {
+            settled = true;
+            throw error;
+          }
+          current = caller;
+          resumeWith = undefined;
+          thrown = { error };
+          continue;
+        }
+        thrown = undefined;
+        if (step.done) {
+          const caller = waiting.pop();
+          if (caller === undefined) {
+            settled = true;
+            return step.value;
+          }
+          current = caller;
+          resumeWith = step.value;
+        } else {
+          waiting.push(current);
+          this.#nativeDepthHandoffs++;
+          current = step.value;
+          resumeWith = undefined;
+          if (pause()) {
+            const pausedAt = performance.now();
+            yield;
+            clock.paused += performance.now() - pausedAt;
+          }
+        }
+      }
+    } finally {
+      if (!settled) {
+        // The traversal handed over last has not begun, and ends as it is.
+        for (
+          let ending = waiting.pop();
+          ending !== undefined;
+          ending = waiting.pop()
+        ) {
+          // The value given to `return()` is one nothing reads.
+          ending.return({ ok: null });
+        }
       }
     }
   }

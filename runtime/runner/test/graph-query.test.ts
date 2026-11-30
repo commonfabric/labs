@@ -1779,5 +1779,316 @@ describe("graph-query", () => {
         });
       });
     });
+
+    describe("visitInSlices()", () => {
+      const cardCount = 40;
+
+      /** A card of one of two shapes, each reaching further documents. */
+      const card: JSONSchema = {
+        anyOf: [
+          {
+            type: "object",
+            properties: {
+              kind: { const: "note" },
+              title: { type: "string" },
+              author: {
+                type: "object",
+                properties: { name: { type: "string" } },
+              },
+              related: { type: "array", items: { $ref: "#/$defs/Card" } },
+            },
+            required: ["kind"],
+          },
+          {
+            type: "object",
+            properties: {
+              kind: { const: "task" },
+              done: { type: "boolean" },
+              detail: true,
+              blockedBy: { $ref: "#/$defs/Card" },
+            },
+            required: ["kind"],
+          },
+        ],
+      };
+
+      const board: JSONSchema = {
+        $defs: { Card: card },
+        type: "object",
+        properties: {
+          cards: { type: "array", items: { $ref: "#/$defs/Card" } },
+          settings: true,
+        },
+      };
+
+      /**
+       * A board `of:board` of `cardCount` cards, alternately notes and
+       * tasks. The cards link to one another, to authors several of them
+       * share, to documents reached under a schema that takes anything, and
+       * to a document that is absent, and the links between them form
+       * cycles.
+       */
+      const boardDocuments = () => {
+        const documents = new Map<string, FabricValue>();
+        const cards: FabricValue[] = [];
+        for (let i = 0; i < cardCount; i++) {
+          cards.push(linkTo(`of:card-${i}`));
+          const next = `of:card-${(i + 1) % cardCount}`;
+          documents.set(
+            keyFor(`of:card-${i}`),
+            i % 2 === 0
+              ? {
+                kind: "note",
+                title: `Card ${i}`,
+                author: linkTo(`of:author-${i % 3}`),
+                related: [
+                  linkTo(next),
+                  linkTo(`of:card-${(i + 7) % cardCount}`),
+                ],
+              }
+              : {
+                kind: "task",
+                done: i % 4 === 1,
+                detail: {
+                  notes: [linkTo(`of:detail-${i % 5}`), { inline: i }],
+                  missing: linkTo(`of:absent-${i % 2}`),
+                },
+                blockedBy: linkTo(next),
+              },
+          );
+        }
+        for (let i = 0; i < 3; i++) {
+          documents.set(keyFor(`of:author-${i}`), { name: `Author ${i}` });
+        }
+        for (let i = 0; i < 5; i++) {
+          documents.set(keyFor(`of:detail-${i}`), {
+            text: `Detail ${i}`,
+            more: linkTo(`of:detail-${(i + 1) % 5}`),
+          });
+        }
+        documents.set(keyFor("of:board"), {
+          cards,
+          settings: { theme: linkTo("of:detail-0") },
+        });
+        documents.set(keyFor("of:elsewhere"), {
+          cards: [{ kind: "note", title: "Alone" }],
+        });
+        return documents;
+      };
+
+      /**
+       * A walk over `documents` with everything it reports, in the order it
+       * reports it.
+       */
+      const reportingWalk = (documents: Map<string, FabricValue>) => {
+        const reports: string[] = [];
+        const walked = walkOver(documents, {
+          stats: createGraphQueryWalkStats(),
+          onTrackedDoc: (key, selector, referrer, kind) => {
+            reports.push(
+              `${kind} ${key} ${selector.path.join("/")} ${referrer}`,
+            );
+          },
+          onMissedDoc: (key, selector, referrer) => {
+            reports.push(
+              `missed ${key} ${selector.path.join("/")} ${referrer}`,
+            );
+          },
+        });
+        return { ...walked, reports };
+      };
+
+      /** What a walk recorded, in a form two walks compare by. */
+      const recorded = (walked: ReturnType<typeof reportingWalk>) => ({
+        reports: walked.reports,
+        requested: walked.manager.requested,
+        tracker: [...walked.schemaTracker].map(([key, selectors]) =>
+          [key, [...selectors]] as const
+        ),
+        // Every position is handed over in slices, so that count differs.
+        stats: { ...walked.walk.stats, nativeDepthHandoffs: 0 },
+      });
+
+      /** Walks `id` of `documents` under `board` with `visit()`. */
+      const visited = (documents: Map<string, FabricValue>, id: string) => {
+        const walked = reportingWalk(documents);
+        walked.walk.visit(
+          documentFor(walked.manager, id),
+          { path: ["value"], schema: board },
+          undefined,
+          "root",
+        );
+        return walked;
+      };
+
+      /**
+       * Walks `id` of `documents` under `board` in slices, pausing where
+       * `pause` says, and returns the walk with how often it paused.
+       */
+      const visitedInSlices = (
+        documents: Map<string, FabricValue>,
+        id: string,
+        pause: () => boolean,
+      ) => {
+        const walked = reportingWalk(documents);
+        const slices = walked.walk.visitInSlices(
+          documentFor(walked.manager, id),
+          { path: ["value"], schema: board },
+          pause,
+          undefined,
+          "root",
+        );
+        let pauses = 0;
+        while (!slices.next().done) pauses++;
+        return { walked, pauses };
+      };
+
+      it("records what `visit()` records when it pauses at every position", () => {
+        const expected = recorded(visited(boardDocuments(), "of:board"));
+
+        const { walked, pauses } = visitedInSlices(
+          boardDocuments(),
+          "of:board",
+          () => true,
+        );
+
+        expect(expected.tracker.length).toBeGreaterThan(cardCount);
+        expect(expected.reports.some((report) => report.startsWith("missed")))
+          .toBe(true);
+        expect(pauses).toBeGreaterThan(cardCount);
+        expect(recorded(walked)).toEqual(expected);
+      });
+
+      it("records what `visit()` records when it pauses at some positions", () => {
+        const expected = recorded(visited(boardDocuments(), "of:board"));
+        let asked = 0;
+
+        const { walked, pauses } = visitedInSlices(
+          boardDocuments(),
+          "of:board",
+          () => ++asked % 7 === 0,
+        );
+
+        expect(pauses).toBe(Math.floor(asked / 7));
+        expect(pauses).toBeGreaterThan(0);
+        expect(recorded(walked)).toEqual(expected);
+      });
+
+      it("runs to its end without yielding while `pause()` returns `false`", () => {
+        const expected = recorded(visited(boardDocuments(), "of:board"));
+
+        const { walked, pauses } = visitedInSlices(
+          boardDocuments(),
+          "of:board",
+          () => false,
+        );
+
+        expect(pauses).toBe(0);
+        expect(recorded(walked)).toEqual(expected);
+      });
+
+      it("counts more positions handed over in its statistics than `visit()` does", () => {
+        const synchronous = visited(boardDocuments(), "of:board");
+
+        const { walked } = visitedInSlices(
+          boardDocuments(),
+          "of:board",
+          () => false,
+        );
+
+        expect(walked.walk.stats.nativeDepthHandoffs).toBeGreaterThan(
+          synchronous.walk.stats.nativeDepthHandoffs + cardCount,
+        );
+      });
+
+      it("tracks every document of a chain longer than the stack is deep", () => {
+        const documents = new Map<string, FabricValue>();
+        const chainLength = 10_000;
+        for (let i = 0; i < chainLength; i++) {
+          documents.set(
+            keyFor(`of:chain-${i}`),
+            i + 1 < chainLength
+              ? { label: i, next: linkTo(`of:chain-${i + 1}`) }
+              : { label: i },
+          );
+        }
+        const { manager, schemaTracker, walk } = walkOver(documents, {
+          onTrackedDoc: () => {},
+        });
+
+        const slices = walk.visitInSlices(
+          documentFor(manager, "of:chain-0"),
+          {
+            path: ["value"],
+            schema: {
+              $defs: {
+                Node: {
+                  type: "object",
+                  properties: { next: { $ref: "#/$defs/Node" } },
+                },
+              },
+              $ref: "#/$defs/Node",
+            },
+          },
+          () => true,
+          undefined,
+          "root",
+        );
+        let pauses = 0;
+        while (!slices.next().done) pauses++;
+
+        expect(pauses).toBeGreaterThanOrEqual(chainLength - 1);
+        expect(trackedKeys(schemaTracker)).toEqual(
+          [...documents.keys()].toSorted(),
+        );
+      });
+
+      it("throws what a read throws part way through the walk", () => {
+        const documents = boardDocuments();
+        const walked = reportingWalk(documents);
+        const root = documentFor(walked.manager, "of:board");
+        const load = walked.manager.load.bind(walked.manager);
+        walked.manager.load = (address) => {
+          if (address.id === "of:card-9") throw new Error("unreadable");
+          return load(address);
+        };
+        const slices = walked.walk.visitInSlices(
+          root,
+          { path: ["value"], schema: board },
+          () => true,
+          undefined,
+          "root",
+        );
+
+        expect(() => {
+          while (!slices.next().done);
+        }).toThrow("unreadable");
+        expect(slices.next().done).toBe(true);
+      });
+
+      it("records a later visit as a new walk does after a walk given up part way", () => {
+        const expected = visited(boardDocuments(), "of:elsewhere");
+        const walked = reportingWalk(boardDocuments());
+        const slices = walked.walk.visitInSlices(
+          documentFor(walked.manager, "of:board"),
+          { path: ["value"], schema: board },
+          () => true,
+          undefined,
+          "root",
+        );
+        for (let i = 0; i < 25; i++) expect(slices.next().done).toBe(false);
+
+        expect(slices.return().done).toBe(true);
+        const before = walked.reports.length;
+        walked.walk.visit(
+          documentFor(walked.manager, "of:elsewhere"),
+          { path: ["value"], schema: board },
+          undefined,
+          "root",
+        );
+
+        expect(walked.reports.slice(before)).toEqual(expected.reports);
+      });
+    });
   });
 });
