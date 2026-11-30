@@ -2073,10 +2073,10 @@ export interface IStorageTransaction {
    * Make this transaction's writes AUTHORITATIVE: every value write is
    * recorded and committed even when it equals the currently-visible
    * state, instead of being elided as a no-op (deletes of absent slots
-   * stay no-ops — there is nothing to assert), except a write to a
+   * stay no-ops — there is nothing to assert), except an equal write to a
    * document {@link markImmutableDocument} marks whose shown value the
-   * store held. Implies
-   * {@link markWholeDocumentWrites}, so the writes also commit as
+   * store held. Implies {@link markWholeDocumentWrites}, so the writes
+   * also commit as
    * whole-document set/delete and the mergeable intents they recorded are
    * abandoned. One-way; there is no un-mark.
    *
