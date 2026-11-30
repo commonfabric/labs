@@ -4453,14 +4453,6 @@ export class PieceController<T = unknown> {
   }
 
   /**
-   * Helper for the meta reads below, which is the piece cell with no schema.
-   * A meta read registers a load of the document under the reading cell's
-   * schema, and this cell's is the pattern's result schema, so a read
-   * through it asks storage for every document the result reaches — a
-   * board's whole index — to answer one meta field. The schema-less view
-   * loads the document alone.
-   */
-  /**
    * Loads the piece's result under the schema this controller reads it by.
    * `PiecesController.get()` loads the piece's document and its name and no
    * more, and the operations that judge a source or an input against what
@@ -4475,6 +4467,14 @@ export class PieceController<T = unknown> {
     await this.#cell.asSchema(this.#cell.schema).sync();
   }
 
+  /**
+   * Helper for the meta reads below, which is the piece cell with no schema.
+   * A meta read registers a load of the document under the reading cell's
+   * schema, and this cell's is the pattern's result schema, so a read
+   * through it asks storage for every document the result reaches — a
+   * board's whole index — to answer one meta field. The schema-less view
+   * loads the document alone.
+   */
   #metaView(): Cell<T> {
     return this.#cell.asSchema(undefined);
   }
