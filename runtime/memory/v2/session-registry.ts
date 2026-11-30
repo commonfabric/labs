@@ -703,8 +703,8 @@ export class SessionRegistry {
    * Like `detach()`, except that the session's client closed it
    * (`session.close`), so it is not client demand from now on
    * (`SessionState.notDemand`): no serving loop derives for it, and it keeps
-   * no space active. It stays resumable for the same grace, as is everything
-   * else it holds, its read ceiling among them.
+   * no space active. It stays resumable for the same grace, and keeps
+   * everything else it holds meanwhile, its read ceiling among them.
    */
   close(space: string, sessionId: string, ownerConnectionId: string): void {
     this.#detach(space, sessionId, ownerConnectionId, true);
