@@ -1426,8 +1426,12 @@ executing:
     at the instance's own key of each piece whose vouch row for it the
     commit is ahead of. A row holds its paths cut to their first component,
     the name of a root field of the document, each read with everything
-    beneath it; a row that holds none, as one stored before rows held
-    paths does, covers the whole document. A commit above a row is ahead
+    beneath it, and holds a shallow read of the document's root, which a
+    test of whether the document is there makes, as a read of the root's
+    keys. The serving loop cuts the paths before it sends a record to the
+    memory server. A row that holds none, as one stored before rows held
+    paths does or one that read the document's root deep, covers the whole
+    document. A commit above a row is ahead
     of it where it touched every path, where the row holds no paths, or
     where it wrote a path the row names, matched as a commit's read is
     matched against a stored patch (memory-v2/08-conflict-granularity.md).
@@ -1441,9 +1445,11 @@ executing:
     the piece that no start and no computation reads to decide what it
     computes or writes; `pieceReconciliation` is the one. A slice's read of
     its piece's own result document is a deep read of `value`, so a write
-    of the reconciliation record marks no slice of the piece and no slice
-    that read its result, and a write that can change what a start derives
-    marks them all. A read row that names no one instance is decided
+    inside the reconciliation record marks no slice of the piece and no
+    slice that read its result, and a write that can change what a start
+    derives marks them all. A write that adds or removes a root field, the
+    reconciliation record among them, marks a slice that read the
+    document's root shallow. A read row that names no one instance is decided
     against each instance of its document that changed. A row no commit is
     ahead of keeps its seq. Each clean slice
     of another piece that reads an instance a marked slice writes, at that
@@ -3232,7 +3238,7 @@ ahead of; `pathWhole` the instances an advance found with revisions above
 the cursor that touched every path, counted where a row behind them names
 paths, by the reason of the newest such revision: `set`, `delete`, `first`,
 `root-field`, `unreadable` or `revisions`; `pathRowsWhole` the read rows
-stored with no paths, `root` for a read of the document's root and `none`
+stored with no paths, `root` for a deep read of the document's root and `none`
 for one the record named no paths for; `pathRowsShortened` the read rows
 stored with a path shortened to fit the bound of 8 paths and 256 bytes a
 row; `pathBytes` the bytes of paths stored in read and vouch rows; and

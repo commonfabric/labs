@@ -753,32 +753,39 @@ with `value`, and a read of a meta field with the field's name.
 `CurrencyReadPaths` in `runtime/memory/v2/currency-index.ts` is the type,
 and `CurrencyRead.paths` carries it from the snapshot to the index. The
 snapshot (`snapshotPieceCurrency()`) names each instance's paths at their
-full depth, deep and shallow apart, and the index bounds them when it
-stores the row (`storedPathsOf()`).
+full depth, deep and shallow apart. *(RULED 2026-11-29.)* The serving loop
+cuts them to the bound on a path's length before it sends a record across
+the worker port to the memory server (`StoreCurrency.snapshot()`), so a
+record carries no more of a path than the index keeps. The index applies
+the same cut (`cutCurrencyReadPaths()` in
+`runtime/memory/v2/currency-keys.ts`), and the bounds below, when it stores
+the row (`storedPathsOf()`).
 
-As built in 9a, the bound on a path's length is one component, the name of
-a root field, and every path is stored deep: a path cut to one component is
-deep, as any shortened path is, and so is a shallow read of one component,
-which a deep read of it covers. So the rows 9a stores need no rule for
-shallow reads.
+As built in 9a and 9b, the bound on a path's length is one component, the
+name of a root field. A path cut to one component is deep, as any shortened
+path is, and so is a shallow read of a path of one component or more,
+which a deep read of its first component covers.
 
-A shallow read of the document's root, which reads its keys and not their
-values, is a read of the root, and cut deep it covers the whole document.
-Read logs hold one wherever a computation tests whether a document is
-there: every read a wish makes of the viewer's home space is one, beside
-the paths beneath `value`. Such a row holds no paths, and every revision of
-its instance marks its slice. Deciding it by the match of a shallow read,
-which a write at the root or a key added to or removed from it matches, is
-not built; it is to be ruled on.
+*(RULED 2026-11-29.)* A shallow read of the document's root, which reads
+its keys and not their values, is stored as one: a shallow path `[]`
+beside the row's other paths, decided by the match of a shallow read. A
+write at the root, and a root field added or removed, is ahead of it; a
+write inside a root field the document holds is not. Read logs hold one
+wherever a computation tests whether a document is there
+(`requireDocument()` in `runtime/runner/src/document-readiness.ts`): every
+read a wish makes of the viewer's home space is one, beside the paths
+beneath `value`. A deep read of the root covers the whole document, and
+its row holds no paths.
 
 A row holds at most 8 paths and 256 bytes of them encoded. A slice whose
 reads of one instance exceed either bound has its longest paths shortened
 by one component, compacted again, and so on until they fit. A shortened
 path is deep, whichever kind it was: a deep read of a path above covers
-every write a shallow or a deep read beneath it is sensitive to. A read of
-the document's root is stored as no paths. So the bound costs precision and
-never a mark. *(RULED 2026-11-26.)* Both numbers are placeholders until
-`pathRowsShortened` and `pathBytes` are measured on a real space.
+every write a shallow or a deep read beneath it is sensitive to. A deep
+path shortened to the document's root makes a row of no paths. So the
+bound costs precision and never a mark. *(RULED 2026-11-26.)* Both numbers
+are placeholders until `pathRowsShortened` and `pathBytes` are measured on
+a real space.
 `pathRowsShortened` counts the rows these two bounds shortened, and not
 the cut to the length bound, which 9a applies to nearly every row.
 
@@ -979,11 +986,11 @@ Two more places compare a row with its instance's head, and use the same
 result. The store of a record does not move a vouch row up to a head that
 no derivation put there: the head it tests is the newest revision that is
 ahead of the vouch row, so a write inside a record-only field of a document
-the piece vouches for is no overwrite of it. A head a derivation put there
-answers for the instance, as does every head of an instance the piece never
-answered for that no derivation wrote, and nothing is read for either.
-Where what the revisions since wrote is not read, the head is what is
-tested. A vouch row is decided by the paths of the record being stored
+the piece vouches for is no overwrite of it. *(RULED 2026-11-29.)* A head
+a derivation put there answers for the instance, as does every head of an
+instance the piece never answered for that no derivation wrote, and nothing
+is read for either. Where what the revisions since wrote is not read, the
+head is what is tested. A vouch row is decided by the paths of the record being stored
 together with those of the row it replaces. And the check behind
 `currency.falseClean` asks it, as "Checking it" below says. The store of a
 record still leaves a read row behind any commit above `as_of` that the
@@ -1005,7 +1012,10 @@ The same holds for a read row the log supplies for an instance of the
 piece's own result document, as it does for a piece whose result each
 viewer holds an instance of: the row is widened to cover a deep read of
 `value` beside the paths the log named, since a start reads that
-instance's pattern pointer by a read the log does not hold.
+instance's pattern pointer by a read the log does not hold. Where the
+paths the log named hold a shallow read of the document's root, the write
+that adds the reconciliation record to a document that held none marks the
+slice, and a write inside the record after it does not.
 
 The pieces a slice reads the result of need no such widening. A change to
 another piece's pattern pointer is a write to a root field that touches
@@ -1137,10 +1147,11 @@ Counters, among the `currency` counters (`serving-loop.md` §7), built with
 - `pathWhole`: the instances an advance found with revisions that touched
   every path, counted where a row behind them names paths, by the reason
   of the newest such revision: `set`, `delete`, `first`, `root-field`,
-  `unreadable`, `revisions`.
+  `unreadable`, `revisions`. *(RULED 2026-11-29.)* An instance counts once
+  an advance, however many rows stand behind it.
 - `pathRowsWhole`: the read rows stored with no paths, by reason: `root`
-  for a read of the document's root and `none` for a read the snapshot
-  named no paths for.
+  for a deep read of the document's root and `none` for a read the
+  snapshot named no paths for.
 - `pathRowsShortened`: the read rows stored with a path shortened to fit
   the bound of 8 paths and 256 bytes.
 - `pathBytes`: the bytes of paths stored.
@@ -1182,17 +1193,18 @@ Stage 9 has four parts.
   piece's own result document, vouch rows, the check behind `falseClean`,
   and the counters. A path of one component names a field of the
   document's root, which is an object, so this part needs no rule for
-  arrays, and it stores every path deep, so none for shallow reads. This
-  removes the start of a followed piece at each deploy, and of each piece
-  in its space that reads its result. Tests 30 to 36, 39 and 40. The bounds
-  are the placeholders above, and no space has been measured.
+  arrays. It stores every path deep but a shallow read of the document's
+  root, which the match of a shallow read decides. This removes the start
+  of a followed piece at each deploy, and of each piece in its space that
+  reads its result. Tests 30 to 36, 39 and 40. The bounds are the
+  placeholders above, and no space has been measured.
 - **9b. Across spaces**, as
   [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
   says under "A read registered with its paths", also with paths of one
-  component. Built; its test 28 does not pass, for the reason that section
-  gives. This is the part that removes the start of a piece that reads
-  a followed piece's result in another space, the board among them, and it
-  needs 9a in the space that is read.
+  component. Built, with its tests 24 to 28. This is the part that removes
+  the start of a piece that reads a followed piece's result in another
+  space, the board among them, and of a piece whose wish reads the viewer's
+  home space, and it needs 9a in the space that is read.
 - **9c. Paths at their full depth**, to the bound, with the match for deep
   and shallow paths and the guard for arrays. Tests 37 and 38. *(RULED
   2026-11-26.)* It is not built with 9a and 9b. It is built if
@@ -1313,11 +1325,18 @@ each row.
   Across spaces, the paths a reading space's slices read in an instance
   are registered together, so a revision that wrote a path one slice read
   marks every slice there that read the instance below it. A row whose
-  slice read the document's root shallow, as a test of whether the
-  document is there does, holds no paths and is marked by every revision
-  ("What a row holds"), and so is a registration of such a read, which is
-  every read a wish makes of the viewer's home space. "Marking by path"
-  lists what stays per document.
+  slice read the document's root shallow is marked by a revision that adds
+  or removes a root field, as the first write of a reconciliation record
+  to a document does, and so is a registration of such a read. "Marking by
+  path" lists what stays per document.
+- **A shallow read of the root shares the commit check's gap.** A writer
+  whose base still holds a root field since removed, and that does not
+  read it, writes it back as a replacement and not as an addition, and the
+  match of a shallow read does not see the field come back (INV-2 in
+  `docs/specs/memory-v2/09-invariants.md`, Topic 544). The reads that a
+  shallow row of the root stands for test whether the document is there,
+  which such a write does not change: the document is there before it and
+  after it.
 - **A slice is marked whole.** A computation that is not live when a record
   is taken contributes no reads and no vouch, so an undemanded part of a
   piece does not keep it marked. Where that leaves a live computation at the
@@ -1593,8 +1612,8 @@ the index tests:
     that touches no path of it, where a row that names an instance is
     marked by a revision of that instance alone.
 38. A row whose paths pass the bound is stored with paths shortened until
-    they fit, each of which covers the paths it stands for, and a read of
-    the document's root is stored with none.
+    they fit, each of which covers the paths it stands for, and a deep
+    read of the document's root is stored with none.
 
 For the snapshot, in `runtime/runner/test/scheduler/piece-currency.test.ts`:
 

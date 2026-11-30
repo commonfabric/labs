@@ -446,9 +446,9 @@ export type ServingLoopStats = {
      * `revisions` (past the bound on what is read). */
     pathWhole: Record<string, number>;
 
-    /** Read rows stored with no paths, by reason: `root` for a read of the
-     * document's root, a row shortened to it among them, and `none` for a
-     * read the snapshot named no paths for. */
+    /** Read rows stored with no paths, by reason: `root` for a deep read of
+     * the document's root, a row shortened to it among them, and `none` for
+     * a read the snapshot named no paths for. */
     pathRowsWhole: Record<string, number>;
 
     /** Read rows stored with a path shortened to fit the bound on the

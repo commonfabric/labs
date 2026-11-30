@@ -3,9 +3,7 @@
 Status: In progress. Steps 1 to 4, 7 and 8 are done and step 5 is partly
 built; the rest is a design, with the steps to build it. Step 9, a read
 registered with its paths, is built in the index and the memory server, on
-part 9a of the first plan's marking by path, which is built too; its test
-28 does not pass, for the reason "A read registered with its paths" gives.
-It
+part 9a of the first plan's marking by path, which is built too. It
 continues [`stored-output-currency.md`](stored-output-currency.md), whose
 stages 1 to 4 are built, and its steps 1 to 3 come before that plan's
 stage 5.
@@ -304,14 +302,15 @@ first decides the readers' rows from there. Where the second cursor is not
 known, as where the index starts over with no cursor, each reader that
 registered paths is told its instance's head.
 
-A reading slice's read of an instance holds no paths where the slice read
-the document's root shallow, as a test of whether the document is there
-does, and such a read is registered for the whole document (the first
-plan, "What a row holds"). Every read a wish makes of the viewer's home
-space is one, so test 28 does not pass: the follow's write of the Home
-piece's reconciliation record is told to the reading space, and the piece
-starts. Storing a shallow read of the root as a shallow path, decided by
-the match of a shallow read, would pass it, and is to be ruled on.
+*(RULED 2026-11-29.)* A reading slice that read the document's root
+shallow, as a test of whether the document is there does, registers that
+read as a shallow path of the root beside its other paths, and the source
+decides it by the match of a shallow read (the first plan, "What a row
+holds"). Every read a wish makes of the viewer's home space is one. A
+follow's write inside the Home piece's reconciliation record touches no
+path such a reader registered, so it is not told to the reading space and
+the piece stays unstarted (test 28). A write that adds or removes a root
+field of the document is told.
 
 Rejected: **a pull that returns the paths each instance changed at.** The
 source would have to keep what changed for each reader's position, or work
@@ -957,8 +956,8 @@ A third is ruled:
    and what a registration is told. Together with 9a in the source this is
    what leaves a piece unstarted when a deploy moves the release time
    recorded on a result document it reads in another space, where its
-   reads there name paths; a wish's reads of the home space do not yet
-   ("A read registered with its paths").
+   reads there name paths, a wish's reads of the viewer's home space among
+   them ("A read registered with its paths"). Tests 24 to 28.
 
 ## Acceptance tests
 

@@ -2677,8 +2677,11 @@ the per-epic implementation notes).
   a `delete`, the first revision of an instance, a write to the document's
   root or to any root field but `value` and the reconciliation record, and
   more revisions than are read. A row that names no paths, as one an
-  earlier build stored or one whose slice read the document's root does,
-  is marked by every commit to its instance. A row for a read that named
+  earlier build stored or one whose slice read the document's root deep
+  does, is marked by every commit to its instance. A row whose slice read
+  the document's root shallow, as a test of whether the document is there
+  does, is marked by a commit that adds or removes a root field, and not by
+  a write inside one the document holds. A row for a read that named
   no one instance of its document stands for every instance: a commit to
   any of them that wrote a path the row names, or touched every path, marks
   it, and so does every commit to any of them where the row names no
