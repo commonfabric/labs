@@ -326,6 +326,8 @@ interface TopicsInput {
   lastNumber?: Writable<number | Default<0>>;
   // Each number to the topic it names, written one key per create, for a slug
   names?: Writable<Default<TopicNames, {}>>;
+  // How many topics the board has filed, which each create adds one to
+  topicCount?: Writable<number | Default<0>>;
 }
 // TopicInput additionally takes the two wirings addTopic gives a child —
 // mentionable (the @-mention universe for the body editor) and board (the
@@ -347,6 +349,7 @@ interface TopicsOutput {
   board: TopicBoard;
   // The same rows, read as { [NAME], title, shortName, piece }
   mentionable?: MentionableRow[];
+  // The count the creates keep, current with no client running the board
   topicCount: number;
   // The same rows: the survey surface
   index?: TopicListing[];

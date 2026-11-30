@@ -108,6 +108,13 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   publishes what it stores as `shortName`, and reads nothing of its board to
   hold its number, which is what keeps a topic's reads out of its siblings.
 
+  The board keeps a second cell beside it, `topicCount`, which each create adds
+  one to in that same transaction and the board publishes as it stands. The
+  count is kept by the creates and not derived from the collection because a
+  derived value is stored only when a client that runs the board reads it: where
+  nothing runs the board between two commands, a reader of a derived count is
+  given the count as of the last client that did.
+
   The board's collection mirrors that field into an indexed integer column,
   `number`, so a topic is found by its number with a query
   (`SELECT member_cf_link FROM topics WHERE number = :n`), and nothing on the
@@ -296,8 +303,14 @@ cf piece call --cell <board> addTopic \
 # -> { "result": { "name": "1", "topic": { "$link": "/of:fid1:..." } } }
 cf cell get --cell <board> lastNumber --input
 # -> 1
+cf cell get --cell <board> topicCount
+# -> 1
 cf cell get --cell <board> names
 # -> { "1": {} }
+# An entry is a reference the map holds unread, which reads as `{}`. `@`
+# selects the address it holds.
+cf cell get --cell <board> names/1 --select @
+# -> { "$link": "/of:fid1:..." }
 cf cell get --cell <topic> shortName --input
 # -> "1"
 cf cell get --cell <board> index --step \

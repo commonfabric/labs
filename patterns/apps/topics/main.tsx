@@ -121,6 +121,14 @@ export interface TopicsInput {
    * board reads the map; a number is otherwise looked up in the collection. */
   // deno-lint-ignore ban-types
   names?: Writable<Default<TopicNames, {}>>;
+
+  /** How many topics the board has filed, and 0 on a board that has filed
+   * none. Each create adds one in the transaction that files its topic, so
+   * the stored value is the count for any reader. It is kept by the creates
+   * and not derived from the collection because a derived value is stored
+   * only when a client that runs the board reads it: with no such client, a
+   * reader would be given the count as of the last one. */
+  topicCount?: Writable<number | Default<0>>;
 }
 
 export interface AddTopicEvent {
@@ -442,7 +450,9 @@ export interface TopicsOutput {
    * a name may be held rather than an identity. */
   naming: NamingDeclaration;
 
-  /** How many topics the board's collection holds. */
+  /** How many topics the board has filed. Each create adds one in its own
+   * transaction, so the stored value is current for a reader whether or not
+   * any client is running the board. */
   topicCount: number;
 
   /** The full-board survey surface: one row per topic, in filing order,
@@ -487,11 +497,14 @@ export const submitProfileTopic = handler<void, {
    * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
   names: WriteonlyCell<Default<TopicNames, {}>>;
+
+  /** How many topics the board has filed, which this create adds one to. */
+  topicCount: Writable<number | Default<0>>;
   newTitle: Writable<string>;
   profileName: string;
 }>((
   _,
-  { board, mentionable, lastNumber, names, newTitle, profileName },
+  { board, mentionable, lastNumber, names, topicCount, newTitle, profileName },
 ) => {
   const trimmed = newTitle.get().trim();
   const author = topicAuthorFromPerson(profileName);
@@ -520,6 +533,7 @@ export const submitProfileTopic = handler<void, {
   });
   names.key(name).set(piece);
   board.add("topics", piece);
+  countFiled(topicCount);
   newTitle.set("");
 });
 
@@ -538,6 +552,17 @@ interface BoardCreateState {
    * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
   names: WriteonlyCell<Default<TopicNames, {}>>;
+
+  /** How many topics the board has filed, which a create adds one to. */
+  topicCount: Writable<number | Default<0>>;
+}
+
+/**
+ * Adds one to the board's count of topics filed, in the caller's
+ * transaction, so the count and the topic it counts commit together.
+ */
+function countFiled(topicCount: Writable<number | Default<0>>): void {
+  topicCount.set(topicCount.get() + 1);
 }
 
 /**
@@ -564,7 +589,7 @@ const addTopicHandler = handler<
   AddTopicResult
 >((
   { title, body, agentName },
-  { board, mentionable, lastNumber, names },
+  { board, mentionable, lastNumber, names, topicCount },
 ) => {
   const trimmed = (title ?? "").trim();
   const author = topicAuthorFromAgent(agentName) ??
@@ -605,6 +630,7 @@ const addTopicHandler = handler<
   // The session composer draft is `submitTopic`'s to clear; a headless
   // create has no draft.
   board.add("topics", piece);
+  countFiled(topicCount);
   return { topic: piece, name };
 });
 
@@ -627,7 +653,7 @@ const showMoreCards = handler<void, { shown: Writable<number> }>(
 );
 
 export default pattern<TopicsInput, TopicsOutput>((
-  { lastNumber, names },
+  { lastNumber, names, topicCount },
 ) => {
   const newTitle = new Writable.perSession("");
   // How many cards this session is looking at. A board is read most recent
@@ -667,7 +693,6 @@ export default pattern<TopicsInput, TopicsOutput>((
   const counted = board.query<{ n: number }>(
     "SELECT count(*) AS n FROM topics",
   );
-  const topicCount = computed<number>(() => counted.result?.[0]?.n ?? 0);
   // A count that has not arrived yet is not a count of none.
   const hasNoTopics = computed<boolean>(() => counted.result?.[0]?.n === 0);
 
@@ -712,6 +737,7 @@ export default pattern<TopicsInput, TopicsOutput>((
     mentionable: listing.result,
     lastNumber,
     names,
+    topicCount,
   });
 
   const submitTopic = submitProfileTopic({
@@ -719,12 +745,13 @@ export default pattern<TopicsInput, TopicsOutput>((
     mentionable: listing.result,
     lastNumber,
     names,
+    topicCount,
     newTitle,
     profileName,
   });
 
   return {
-    [NAME]: `Topics (${topicCount})`,
+    [NAME]: computed(() => `Topics (${topicCount.get()})`),
     [UI]: (
       <cf-theme theme={TOPICS_THEME}>
         <cf-screen style={TOPICS_SCREEN_STYLE}>

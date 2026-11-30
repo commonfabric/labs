@@ -274,6 +274,8 @@ export default pattern(() => {
   const profileLastNumber = new Writable<number>(0);
   // The map the composer writes the topic it files into, under its number.
   const profileNames = new Writable<TopicNames>({});
+  // The count of topics filed that the composer adds one to.
+  const profileTopicCount = new Writable<number>(0);
   const profileTitleDraft = new Writable("Profile topic");
   const profileComments = new Writable<TopicComment[] | Default<[]>>([]);
   const profileCommentDraft = new Writable("via the profile composer");
@@ -328,6 +330,7 @@ export default pattern(() => {
     mentionable: profileMentionable,
     lastNumber: profileLastNumber,
     names: profileNames,
+    topicCount: profileTopicCount,
     newTitle: profileTitleDraft,
     profileName: " Ada ",
   });
@@ -587,8 +590,10 @@ export default pattern(() => {
   // The browser composer takes its number from the counter it is handed, in
   // the transaction that files the topic, and passes it into the topic: the
   // counter holds `1` and the collection mirrors `1` as the topic's number.
+  // It adds one to the count of topics filed in that transaction too.
   const assert_profile_topic_numbered = assert(() =>
     profileLastNumber.get() === 1 &&
+    profileTopicCount.get() === 1 &&
     profileFiled.result?.[0]?.number === 1
   );
 

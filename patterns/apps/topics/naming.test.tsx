@@ -90,7 +90,10 @@ export default pattern(() => {
   const lastNumber = new Writable<number>(0);
   // The map a slug resolves a number through, held here for the same reason.
   const names = new Writable<TopicNames>({});
-  const board = Topics({ lastNumber, names });
+  // The count of topics filed, held here so that the composer bound below
+  // advances the board's own.
+  const topicCount = new Writable<number>(0);
+  const board = Topics({ lastNumber, names, topicCount });
 
   const assert_board_starts_unnumbered = assert(() =>
     board.topicCount === 0 &&
@@ -179,6 +182,7 @@ export default pattern(() => {
     mentionable: board.mentionable,
     lastNumber,
     names,
+    topicCount,
     newTitle: composerDraft,
     profileName: "Ada",
   });
