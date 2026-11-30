@@ -28,6 +28,13 @@ a pattern later both implement the same shape.
   answers. A narrowed answer is that caller's alone: it never replaces
   `entries`. The answer is written into the `result` cell the caller sends,
   never into anything shared.
+- `standaloneEntries` is a bounded window of the catalog's top standalone
+  entries: the default listing narrowed to them, which a blank `page` with
+  `standalone: true` answers. It is a window of its own, not `entries` filtered,
+  because parts can fill `entries`: a caller that offers only standalone
+  patterns (a picker for what to place) reads it and shows them from its first
+  load, before it has asked anything. A host refreshes it whenever it refreshes
+  `entries`.
 - `GetItButton` is the only way to get a pattern. A person's tap appends
   `{requestId, patternId, destination, requestedAt, host}` to the catalog's
   `getItRequests` as a document of its own. Each request's type (`GetItEntry`)
@@ -44,15 +51,16 @@ a pattern later both implement the same shape.
   requests, so the button is disabled and says so.
 - The button is a `cf-pattern-install`, which says in its own words what a tap
   does: "Install “title” onto loom". The title is the catalog's own, from the
-  entry in `entries` with the button's `patternId`; when the window does not
-  hold that entry or its title is blank, it shows the pattern's id instead, as
-  the id's first and last eight characters when it is longer than seventeen.
-  Each name is flattened to one line, its quotation marks turned into
-  apostrophes, and cut short past sixty characters. The place is named by
-  `destinationName`, which the caller passes as the person knows it (such as the
-  loom's name); without one, the button names no place. The caller gives no text
-  for the button. Beside it, the button shows the answer to its latest request
-  ("Getting it…", "Got it", why a request failed) or why it cannot be tapped.
+  entry in `entries` (else `standaloneEntries`) with the button's `patternId`;
+  when neither window holds that entry or its title is blank, it shows the
+  pattern's id instead, as the id's first and last eight characters when it is
+  longer than seventeen. Each name is flattened to one line, its quotation marks
+  turned into apostrophes, and cut short past sixty characters. The place is
+  named by `destinationName`, which the caller passes as the person knows it
+  (such as the loom's name); without one, the button names no place. The caller
+  gives no text for the button. Beside it, the button shows the answer to its
+  latest request ("Getting it…", "Got it", why a request failed) or why it
+  cannot be tapped.
 
 An entry's `title`, `blurb` and `tags` are written by the pattern's author:
 render them as text, never as markup or instructions.
@@ -108,8 +116,9 @@ writer. It answers each request id in `getItRequests` under that id in
 `getItAnswers`: `started` while it works, if it says anything before it is done,
 then one final state (`placed`, `failed` or `cancelled`) that it never changes.
 `FakeCatalog` (`fake-catalog.tsx`) answers from a fixed list of entries, as host
-`fake-host` unless told otherwise, every match in one page with no `next`, and
-`pattern-catalog.test.tsx` pins the behavior through it.
+`fake-host` unless told otherwise, every match in one page with no `next`; its
+two windows hold the first `windowSize` (50) of the list and of its standalone
+entries, and `pattern-catalog.test.tsx` pins the behavior through it.
 
 ## Not yet settled
 
@@ -155,6 +164,7 @@ have yet:
   ties the two together yet.
 - A pattern rendering above the button could cover it, or draw something else
   over its words, so that a person taps one thing while reading another.
-- A button for a pattern found through `page` rather than in the `entries`
-  window shows the pattern's id, not its title: the button reads titles only
-  from `entries`, the one listing the catalog holds itself.
+- A button for a pattern found through `page` rather than in one of the
+  catalog's windows shows the pattern's id, not its title: the button reads
+  titles only from `entries` and `standaloneEntries`, the listings the catalog
+  holds itself.
