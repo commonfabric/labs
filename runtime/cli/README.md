@@ -3094,15 +3094,14 @@ pattern graph and no commit.
 
 `cf cell get`, `cf piece inspect`, `cf piece view`, `cf piece step`, and
 `cf piece
-render` pull what they read from the server. A pull waits until
-the serving runtime has reacted to every authored commit at or below the
-server's head as it stands when the read begins. A `cf cell set` that sends an
-event returns with the event committed and that run still ahead, and a
-`cf piece call` returns that way under `--no-wait`, so this is what makes a read
-that follows one, from the same process or another, see what the run stored. A
-server that does not report which commits are authored gets no such wait, and
-the command says so on stderr, since the read may not show a run a send just
-started.
+render` pull what they read from the server. A pull waits until the
+serving runtime has reacted to every authored commit at or below the server's
+head as it stands when the read begins. A `cf cell set` that sends an event
+returns with the event committed and that run still ahead, and a `cf piece call`
+returns that way under `--no-wait`, so this is what makes a read that follows
+one, from the same process or another, see what the run stored. A server that
+does not report which commits are authored gets no such wait, and the command
+says so on stderr, since the read may not show a run a send just started.
 
 A pull also asks the server for the value, as a client rendering it would, and
 waits until the serving loop has settled with that demand included
