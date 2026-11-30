@@ -734,6 +734,42 @@ describe("cf cell get transforms", () => {
     expect(instances.calls.length).toBeGreaterThan(0);
   });
 
+  it("decides an unfiltered array projection from the source's current value on a repeat read", async () => {
+    // A repeat read reuses the result cell the first read set up, which holds
+    // what that read projected. The source has since stopped being an array,
+    // and the answer is decided from what it holds now.
+
+    const sourceSchema = {
+      type: "array",
+      items: { type: "object", properties: { id: { type: "number" } } },
+    } as const satisfies JSONSchema;
+    // Written under no schema, since two of the values are not arrays.
+    const write = async (value: FabricValue | undefined) => {
+      const tx = runtime.edit();
+      runtime.getCell(space, "repeat-whole-array-source", undefined, tx)
+        .setRaw(value);
+      expect((await tx.commit().settled).ok).toBeDefined();
+    };
+    const read = () =>
+      deriveSelectedValue(
+        runtime,
+        space,
+        runtime.getCell(space, "repeat-whole-array-source", sourceSchema),
+        { projection: parseSelectProjection("id") },
+      );
+
+    await write([{ id: 1 }, { id: 2 }]);
+    expect(await read()).toEqual([{ id: 1 }, { id: 2 }]);
+
+    await write({ id: 1 });
+    await expect(read()).rejects.toThrow(
+      /^--select can only project array items from an array value$/,
+    );
+
+    await write(undefined);
+    expect(await read()).toEqual([]);
+  });
+
   it("projects through a union arm whose own `$defs` conflicts with the root's", async () => {
     const tx = runtime.edit();
     const source = runtime.getCell(

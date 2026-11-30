@@ -4454,9 +4454,10 @@ export class PieceController<T = unknown> {
 
   /**
    * Loads the piece's result under the schema this controller reads it by.
-   * `PiecesController.get()` loads the piece's document and its name and no
-   * more, and the operations that judge a source or an input against what
-   * the piece holds read the result, and what it links to, in place: a
+   * `PiecesController.get()` loads the piece's document, its name and its
+   * argument document, and none of the documents the result links to, and
+   * the operations that judge a source or an input against what the piece
+   * holds read the result, and what it links to, in place: a
    * compatibility review reads the stored values the candidate would have to
    * accept. Those operations load it here first.
    */

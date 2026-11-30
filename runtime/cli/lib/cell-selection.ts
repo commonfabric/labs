@@ -3816,10 +3816,12 @@ export async function deriveSelectedValue(
     await timeSelectionPhase("output.pull", () => outputCell.pull());
     let outputValue = outputCell.get();
     if (projectsWholeArray && outputValue === undefined) {
-      // The lift's argument is the source read as an array, so a source
-      // holding anything else never runs it. The map builtin decides those
-      // two cases itself, and the stored value says which one this is: an
-      // unset declared array is the empty array, and anything else is the
+      // The lift's argument is the source read as an array, so over a source
+      // holding anything else its function does not run and the node's result
+      // is `undefined`, on a repeat read as on the first, whatever an earlier
+      // read projected into the cell this one reuses. The map builtin decides
+      // those two cases itself, and the stored value says which one this is:
+      // an unset declared array is the empty array, and anything else is the
       // mismatch the builtin reports.
       const walked = sourceValueCell.asSchema(false);
       await walked.pull();
