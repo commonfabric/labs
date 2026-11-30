@@ -313,6 +313,7 @@ import { compressServerMessageSchemas } from "./sync-schema-table.ts";
 import {
   appendWatchSetPart,
   encodeSyncParts,
+  encodeSyncPartsLazily,
   encodeUnlessTooLong,
   type PartLimits,
   payloadFits,
@@ -868,10 +869,25 @@ export type WatchWalkYield = {
    * (`yieldToEventLoop()`).
    */
   turn?: () => Promise<void>;
+
+  /**
+   * Most UTF-8 bytes of a part, where the response to a watch request goes
+   * in parts with the thread given up between them
+   * (`Connection.#sendSyncInParts()`). Without one,
+   * `DEFAULT_YIELDED_SYNC_PART_BYTES`. A part is never larger than the
+   * transport's own bound.
+   */
+  syncPartBytes?: number;
 };
 
 /** The slice a deployment that turns `watchWalkYield` on walks in. */
 export const DEFAULT_WATCH_WALK_SLICE_MS = 16;
+
+/**
+ * The part a response's sync is sent in where the thread is given up between
+ * parts: what a routed host cuts a sync to, which a client takes already.
+ */
+export const DEFAULT_YIELDED_SYNC_PART_BYTES = 1024 * 1024;
 
 /**
  * The walks of one watch set request run in slices
@@ -1875,6 +1891,18 @@ class Connection {
   #stableExpressionResultIds = false;
   #admissionNotice = false;
   #elidedVerdicts = false;
+
+  /**
+   * By session, the effects that were to be sent while a response's sync
+   * was going out to the session in parts across turns
+   * (`#sendSyncInParts()`), in order. They go once the last of those parts
+   * has, so that the session's syncs reach the wire in the order they were
+   * recorded as delivered (04-protocol.md, section 4.3.6). A session has an
+   * entry only while such parts are still to go. No response carrying a sync
+   * for the session arises meanwhile: the session's own requests wait for
+   * the handling of the one whose sync is going out.
+   */
+  #heldEffects = new Map<string, SessionEffectMessage[]>();
   #sessions = new Map<string, SessionHandle>();
   /** The keys of this connection's sessions that their space's deletion
    *  revoked. A deleted space opens no session again, so a key enters once
@@ -1970,9 +1998,20 @@ class Connection {
    * in parts and its encoding exceeds the transport's bounds. A response's
    * `session` names the session its later parts go to; an effect names its
    * own, and a response without one is sent whole.
+   *
+   * With `yielding`, a sync of more than one part goes out with the thread
+   * given up between its parts: the first part is sent before this returns,
+   * and the promise returned settles once the last has gone, or rejects with
+   * the `DeliveryError` of the part that failed. An effect for a session
+   * whose sync is still going out that way is held until it has.
    */
-  #send(message: ServerMessage, session?: SyncPartSession): void {
+  #send(
+    message: ServerMessage,
+    session?: SyncPartSession,
+    yielding?: WatchWalkYield,
+  ): Promise<void> | void {
     if (message.type === "response") this.#answered.add(message.requestId);
+    if (this.#heldEffects.size > 0 && this.#hold(message)) return;
     try {
       const limits = this.#syncPartBounds;
       const target = message.type === "session/effect"
@@ -1984,6 +2023,9 @@ class Connection {
       ) {
         this.#transmit(this.#prepare(message));
         return;
+      }
+      if (yielding !== undefined) {
+        return this.#sendSyncInParts(message, target, limits, yielding);
       }
       const prepared = this.#prepare(message);
       const encodeStart = performance.now();
@@ -2016,6 +2058,110 @@ class Connection {
       }
     } catch (cause) {
       throw new DeliveryError(cause);
+    }
+  }
+
+  /**
+   * Helper for `#send()`, which holds `message` where it is an effect for a
+   * session whose sync is still going out in parts, and returns whether it
+   * did.
+   */
+  #hold(message: ServerMessage): boolean {
+    if (message.type !== "session/effect") return false;
+    const held = this.#heldEffects.get(
+      sessionKey(message.space, message.sessionId),
+    );
+    held?.push(message);
+    return held !== undefined;
+  }
+
+  /**
+   * Helper for `#send()`, which sends the sync `message` carries in parts of
+   * at most `yielding.syncPartBytes`, each cut, prepared and encoded as it
+   * goes (`encodeSyncPartsLazily()`). The first part is sent here. Where
+   * more follow, the session's effects are held from here on, and the
+   * promise returned settles once the rest have gone.
+   */
+  #sendSyncInParts(
+    message: ServerMessage,
+    target: SyncPartSession,
+    limits: PartLimits,
+    yielding: WatchWalkYield,
+  ): Promise<void> | void {
+    const parts = encodeSyncPartsLazily(
+      message,
+      target,
+      {
+        bytes: Math.min(
+          limits.bytes,
+          yielding.syncPartBytes ?? DEFAULT_YIELDED_SYNC_PART_BYTES,
+        ),
+        values: limits.values,
+      },
+      (part) => this.#prepare(part),
+    );
+    const [prepared, payload] = parts.next().value!;
+    this.#transmit(prepared, payload);
+    if (serverMessageSync(prepared)?.more !== true) return;
+    const key = sessionKey(target.space, target.sessionId);
+    this.#heldEffects.set(key, []);
+    return this.#sendLaterParts(parts, target, key, yielding);
+  }
+
+  /**
+   * Helper for `#sendSyncInParts()`, which sends the parts after the first,
+   * giving up the thread before each, and then the session's effects held
+   * meanwhile. It stops once the connection has closed or no longer serves
+   * the session, whose client then has a sync it never completes and drops
+   * with the connection.
+   */
+  async #sendLaterParts(
+    parts: Generator<[ServerMessage, string], void, void>,
+    { space, sessionId }: SyncPartSession,
+    key: string,
+    { turn = yieldToEventLoop }: WatchWalkYield,
+  ): Promise<void> {
+    try {
+      for (;;) {
+        await turn();
+        if (this.#closed || this.#shouldSuppressSessionSend(space, sessionId)) {
+          return;
+        }
+        try {
+          const [prepared, payload] = parts.next().value!;
+          this.#transmit(prepared, payload);
+          if (serverMessageSync(prepared)?.more !== true) return;
+        } catch (cause) {
+          throw new DeliveryError(cause);
+        }
+      }
+    } finally {
+      const held = this.#heldEffects.get(key)!;
+      this.#heldEffects.delete(key);
+      for (const effect of held) this.#sendHeldEffect(effect);
+    }
+  }
+
+  /**
+   * Helper for `#sendLaterParts()`, which sends an effect it held as the
+   * fan-out that built it would have: one that cannot go is rolled back, so
+   * that a later pass builds it again.
+   */
+  #sendHeldEffect(effect: SessionEffectMessage): void {
+    const { space, sessionId } = effect;
+    if (this.#closed) {
+      this.#server.rollbackUndeliveredSync(space, sessionId, effect);
+      return;
+    }
+    if (this.#shouldSuppressSessionSend(space, sessionId)) return;
+    try {
+      this.#send(effect);
+    } catch (error) {
+      this.#server.rollbackUndeliveredSync(space, sessionId, effect);
+      console.warn(
+        "memory v2: sync send failed; delivery state rolled back for recomputation",
+        error,
+      );
     }
   }
 
@@ -2110,7 +2256,8 @@ class Connection {
     sessionId: string,
     requestId: string,
     response: ServerMessage,
-  ): void {
+    yielding?: WatchWalkYield,
+  ): Promise<void> | void {
     if (this.#shouldSuppressSessionSend(space, sessionId)) {
       // session/revoked is a lifecycle notification; it does not settle the
       // generic request promise. Always pair suppression of an in-flight RPC
@@ -2125,7 +2272,7 @@ class Connection {
       });
       return;
     }
-    this.#send(response, { space, sessionId });
+    return this.#send(response, { space, sessionId }, yielding);
   }
 
   /**
@@ -2885,24 +3032,33 @@ class Connection {
    * records it when `run` publishes it, and once `run` has finished otherwise.
    * A failure to send is thrown from here rather than into `run`, whose own
    * failures it answers as a refused request, since this request's response
-   * has gone or is lost.
+   * has gone or is lost. `send` is told how the server gives up the thread,
+   * where it does (`watchWalkYield`), and where it then returns a promise,
+   * for a sync going out in parts across turns, the request's handling ends
+   * once that settles.
    */
   async #answerOnPublication<M extends ServerMessage>(
-    send: (response: M) => void,
+    send: (response: M, yielding?: WatchWalkYield) => Promise<void> | void,
     run: (publish: PublishFrame<M>) => Promise<M>,
   ): Promise<void> {
+    const yielding = this.#server.options.watchWalkYield;
     let published = false;
+    let laterParts: Promise<void> | void = undefined;
     const sendFailures: unknown[] = [];
     const response = await run((message) => {
       published = true;
       try {
-        send(message);
+        laterParts = send(message, yielding);
       } catch (error) {
         sendFailures.push(error);
       }
     });
     if (sendFailures.length > 0) throw sendFailures[0];
-    if (!published) send(response);
+    if (!published) laterParts = send(response, yielding);
+    // A response going out in parts across turns ends the request's handling
+    // once its last part has gone, so that a part that fails to send is this
+    // request's failure, and the session's next request waits for the sync.
+    await laterParts;
   }
 
   async #receiveOrdered(
@@ -3260,12 +3416,13 @@ class Connection {
           const held = this.#endStagedWatchSet(key);
           if (parsed.part === undefined) {
             await this.#answerOnPublication(
-              (response) =>
+              (response, yielding) =>
                 this.#sendSessionResponse(
                   parsed.space,
                   parsed.sessionId,
                   parsed.requestId,
                   response,
+                  yielding,
                 ),
               (publish) => this.#server.watchSet(parsed, publish),
             );
@@ -3323,12 +3480,13 @@ class Connection {
           // The joined set is checked as one set: a view named in two parts
           // is refused as one named twice in one set is.
           await this.#answerOnPublication(
-            (response) =>
+            (response, yielding) =>
               this.#sendSessionResponse(
                 parsed.space,
                 parsed.sessionId,
                 parsed.requestId,
                 response,
+                yielding,
               ),
             (publish) =>
               this.#server.watchSet({
@@ -3353,12 +3511,13 @@ class Connection {
         // last part itself.
         this.#endStagedWatchSet(sessionKey(parsed.space, parsed.sessionId));
         await this.#answerOnPublication(
-          (response) =>
+          (response, yielding) =>
             this.#sendSessionResponse(
               parsed.space,
               parsed.sessionId,
               parsed.requestId,
               response,
+              yielding,
             ),
           (publish) => this.#server.watchAdd(parsed, publish),
         );
@@ -3378,12 +3537,13 @@ class Connection {
         // last part itself.
         this.#endStagedWatchSet(sessionKey(parsed.space, parsed.sessionId));
         await this.#answerOnPublication(
-          (response) =>
+          (response, yielding) =>
             this.#sendSessionResponse(
               parsed.space,
               parsed.sessionId,
               parsed.requestId,
               response,
+              yielding,
             ),
           (publish) => this.#server.watchRemove(parsed, publish),
         );

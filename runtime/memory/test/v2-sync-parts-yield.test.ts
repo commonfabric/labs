@@ -108,9 +108,11 @@ describe("sync parts with the thread given up between them", () => {
       expect(encoded).toBe(0);
       const first = parts.next();
 
-      expect(first.done).toBe(false);
       expect(encoded).toBeGreaterThan(0);
-      expect(encoded).toBeLessThan(DOCS);
+      expect(upsertsOf(first.value![0]).length).toBeLessThan(DOCS);
+      const afterFirst = encoded;
+      parts.next();
+      expect(encoded).toBeGreaterThan(afterFirst);
     });
 
     it("prepares each part it yields", () => {
@@ -412,16 +414,12 @@ describe("sync parts with the thread given up between them", () => {
       await watch(watcher);
 
       const sent = watcher.messages.slice(from);
-      const last = sent.findLastIndex((message) =>
-        serverMessageSync(message)?.more === undefined
+      // Every part, the last one alone without `more`, and then the effect.
+      expect(sent.map((message) => serverMessageSync(message)?.more)).toEqual(
+        [...sent.slice(2).map(() => true), undefined, undefined],
       );
-      expect(
-        sent.slice(0, -1).every((message) =>
-          serverMessageSync(message)?.more === true
-        ),
-      ).toBe(true);
-      expect(last).toBe(sent.length - 1);
-      expect(upsertsOf(sent[last])).toEqual([docId(0)]);
+      expect(sent.length).toBeGreaterThan(4);
+      expect(upsertsOf(sent.at(-1)!)).toEqual([docId(0)]);
       const [response, effect] = assembled(watcher, from);
       expect(response.type).toBe("response");
       expect(effect.type).toBe("session/effect");
@@ -429,6 +427,88 @@ describe("sync parts with the thread given up between them", () => {
         (serverMessageSync(effect)!.upserts[0].doc?.value as { text: string })
           .text,
       ).toContain("second 0");
+    });
+
+    /** Whether the server records the watcher as holding document `index`. */
+    const recordedAsHeld = (watcher: Session, index: number) =>
+      server.accessForTestingOnly.sessionsForSpace(SPACE).some((state) =>
+        state.id === watcher.opened.sessionId &&
+        [...state.entities.values()].some((entry) => entry.id === docId(index))
+      );
+
+    /**
+     * Has the writer change the first document and the fan-out build the
+     * watcher's effect for it, which a send still going out in parts holds.
+     */
+    const changeFirst = async (writer: Session) => {
+      await write(writer, 0, 1, "second", 2);
+      await server.flushSessions([SPACE]);
+    };
+
+    it("rolls back an effect it held when the connection closes before the last part", async () => {
+      const { seededServer, writer, watcher, from } = await seeded(
+        "effect-closed",
+        true,
+      );
+      server = seededServer;
+      whileWaiting = async (turn) => {
+        if (turn === 2) await changeFirst(writer);
+        if (turn === 3) watcher.connection.close();
+      };
+
+      await watch(watcher);
+
+      expect(watcher.messages.length - from).toBe(3);
+      expect(recordedAsHeld(watcher, 1)).toBe(true);
+      expect(recordedAsHeld(watcher, 0)).toBe(false);
+    });
+
+    it("drops an effect it held when another connection takes the session over before the last part", async () => {
+      const { seededServer, writer, watcher, from } = await seeded(
+        "effect-taken",
+        true,
+      );
+      server = seededServer;
+      let resumed: Session | undefined;
+      whileWaiting = async (turn) => {
+        if (turn === 2) await changeFirst(writer);
+        if (turn === 3) {
+          resumed = await openSession(server, { resume: watcher.opened });
+        }
+      };
+
+      await watch(watcher);
+
+      expect(resumed).toBeDefined();
+      const syncs = watcher.messages.slice(from).filter((message) =>
+        serverMessageSync(message) !== undefined
+      );
+      expect(syncs).toHaveLength(3);
+      expect(
+        syncs.every((message) => serverMessageSync(message)!.more === true),
+      ).toBe(true);
+    });
+
+    it("rolls back an effect it held that fails to send after the last part", async () => {
+      const counted = await seeded("effect-counted", true);
+      await watch(counted.watcher);
+      const parts = counted.watcher.messages.length - counted.from;
+      await counted.seededServer.close();
+      const { seededServer, writer, watcher, from } = await seeded(
+        "effect-fails",
+        true,
+        { failAfter: counted.from + parts },
+      );
+      server = seededServer;
+      whileWaiting = async (turn) => {
+        if (turn === 2) await changeFirst(writer);
+      };
+
+      await watch(watcher);
+
+      expect(watcher.messages.length - from).toBe(parts);
+      expect(recordedAsHeld(watcher, 1)).toBe(true);
+      expect(recordedAsHeld(watcher, 0)).toBe(false);
     });
 
     it("sends a response that carries no sync while parts are still to go", async () => {

@@ -2920,12 +2920,20 @@ the per-epic implementation notes).
   (`SchemaObjectTraverser.traverseInSlices()`), which hands every position
   to a runner that can stop between two of them; `traverse()` and what it
   runs are the same code with the flag on or off.
+- **The response in parts.** With the flag on, the response to a watch
+  request whose sync takes more than one part of
+  `DEFAULT_YIELDED_SYNC_PART_BYTES` (1 MiB) goes to a client that takes a
+  sync in parts as that many messages, each cut, prepared and encoded as it
+  goes, with the thread given up between them
+  (`Connection.#sendSyncInParts()`); the memory protocol chapter, section
+  4.11.2, says what keeps the session's syncs in order meanwhile. Each part
+  carries its own schema and label tables and is compressed alone, so the
+  sync takes more bytes on the wire than one message would.
 - **What it does not reach.** A watch set a session with views extends or
   moves, a `session.watch.add` of a session without views, the evaluation a
   planner's selection runs (`setViewSelection()`), and the whole evaluation a
-  fan-out pass runs for a session it owes one, each walk in one piece. So
-  does the encoding of the sync, which for a large walk is a block of its
-  own.
+  fan-out pass runs for a session it owes one, each walk in one piece. The
+  sync of a resume and of an effect is built, encoded and sent in one piece.
 - **Current default and planned end state.** Off. The end state is on, with
   the flag and the walk in one piece of a watch set deleted.
 - **Status on 2026-11-29.** Implemented and off by default. Covered in

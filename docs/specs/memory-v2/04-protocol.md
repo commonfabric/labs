@@ -1297,9 +1297,10 @@ capability of its own.
 The first part goes where the whole sync would have gone, as `response.ok.sync`
 or `session/effect.effect`; each later part is a `session/effect` for the same
 space and session. The server sends a sync's parts one after another, with no
-other message for that session between them. Messages for other sessions may
-come between them on the way to the client, and so may a router's own answer
-to another request of the session (a refusal), which carries no sync. Each
+other message carrying a sync for that session between them. Messages for other
+sessions may come between them on the way to the client, and so may a message
+for the session that carries no sync: a router's own answer to another request
+of the session (a refusal), or the server's. Each
 part is a message of its own: it carries its own schema and label tables, and
 each bound on a message applies to each part. An entry larger than those
 bounds goes alone, in a part of its own.
@@ -1322,7 +1323,8 @@ the largest message it still sends compressed (256 MiB), or one too long for
 the server to encode whole, into parts of at most 32 MiB
 (`MEMORY_SOCKET_SYNC_PARTS`); an entry larger than that goes alone, in a part
 of its own, as above. A direct connection given no part bounds sends every
-sync whole.
+sync whole. A server that gives up the thread between the parts of a watch
+request's response cuts those parts to 1 MiB (section 4.11.2).
 
 #### Negotiated schema-table encoding
 
@@ -1892,7 +1894,9 @@ Semantics:
   `session.watch.set`, `session.watch.add` and `session.watch.remove`
 - a session's frames reach the wire in the order the server records their
   documents as delivered: a response to a watch mutation or a resume and a
-  `session/effect` each go out in the step that records them, so a frame that
+  `session/effect` each go out in the step that records them, or, for a
+  response sent in parts across turns (section 4.11.2), begin to, with every
+  later effect held behind its last part, so a frame that
   leaves out a `cid:` document because the session holds it never precedes the
   frame carrying that document, with its body or by reference. A session's
   own accepted write is the one document no frame carries, and the marker
@@ -2942,6 +2946,21 @@ with three differences that follow from other work running part way through it:
   capability while the walk waited is refused, with `SessionError` for the
   first two, and nothing of the walk is kept
 - a graph walked across such a commit is not kept for other sessions to share
+
+Such a server also sends the response to a `session.watch.set`,
+`session.watch.add` or `session.watch.remove` in parts where its sync takes
+more than one part of 1 MiB, to a client that advertised `syncPartsV1`, and
+gives up the thread between the parts. The first part goes out in the step
+that records the sync's documents as delivered, and the rest over the turns
+that follow, each cut and encoded as it goes. Until the last has gone, the
+server holds every effect it builds for the session, so the session's syncs
+still reach the wire in the order they were recorded (section 4.3.6), and the
+request's handling does not end, so the session's next request waits for the
+sync as it would for one sent whole. A part that fails to send fails the
+request as a response that fails to send does: the connection closes, the
+client drops the parts it held, and the session's resume delivers against what
+the client then declares. A held effect that cannot be sent afterward is
+rolled back like any effect that cannot.
 
 The remaining ordering contract is
 enforced through the catch-up marker and CLIENT-side verdict parking (CT-1927):
