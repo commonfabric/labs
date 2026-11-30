@@ -2335,6 +2335,38 @@ SELECT paths FROM currency_read WHERE piece = 'of:piece' AND entity = 'of:x'
         expect(advance()).toEqual(["of:piece"]);
       });
 
+      it("marks a slice whose row holds a shallow read of the document's root at a write that creates a root field the document did not hold, where the write replaces the field or adds beneath it", () => {
+        // The match of a shallow read sees a root field added only where the
+        // write says it adds one: a writer whose base still held a field
+        // since removed writes it back as a replacement, and an addition
+        // beneath a field creates the field on its way.
+        const asOf = write("of:replaced", "of:beneath");
+        store(
+          asOf,
+          ["replaced", "beneath"].map((name) =>
+            record(`of:piece-${name}`, {
+              reads: [{
+                ...input(`of:${name}`),
+                paths: { deep: [["value"]], shallow: [[]] },
+              }],
+            })
+          ),
+        );
+
+        patch("of:replaced", [{
+          op: "replace",
+          path: "/pieceReconciliation",
+          value: { confirmed: { releasedAt: 1 } },
+        }]);
+        patch("of:beneath", [{
+          op: "add",
+          path: "/pieceReconciliation/confirmed",
+          value: { releasedAt: 1 },
+        }]);
+
+        expect(advance()).toEqual(["of:piece-beneath", "of:piece-replaced"]);
+      });
+
       it("stores with no paths a row past the bound, a deep read of the document's root, and a read the record names no paths for, and counts each", () => {
         const asOf = write("of:many", "of:root", "of:none");
         takeCurrencyPathCounts(engine);
@@ -4182,6 +4214,23 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
         advanceCurrencyCursor(source, { space: SOURCE });
 
         expect(toldSince(SPACE, between)).toEqual([]);
+      });
+
+      it("tells a reader that registered a shallow read of the document's root of a write that replaces a root field the document did not hold", () => {
+        const read = writeSource("of:far");
+        registerAt("of:far", read, { deep: [["value"]], shallow: [[]] });
+        const since = position();
+
+        const replaced = patchSource("of:far", [{
+          op: "replace",
+          path: "/pieceReconciliation",
+          value: { confirmed: { releasedAt: 1 } },
+        }]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(toldSince(SPACE, since)).toEqual([
+          { id: "of:far", head: replaced },
+        ]);
       });
 
       it("tells a registration that names a seq below the source's cursor the seq of the newest revision since that wrote a registered path, the seq it named where none did, and the head where the revisions between pass the bound (test 26)", () => {

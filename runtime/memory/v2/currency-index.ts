@@ -232,7 +232,13 @@ export type CurrencyRegisteredRead =
 
 /** What a source space reports of one instance another space registered. */
 export type CurrencyExport = CurrencyInstance & {
-  /** The instance's head seq in the source, `0` for an absent one. */
+  /**
+   * The head the source tells the reader of the instance, `0` for an absent
+   * one: for a reader that registered the whole document, the instance's
+   * head seq in the source; for one that registered paths, the seq of the
+   * newest revision that wrote one of them, the seq it registered at where
+   * none did, and the instance's head where the source could not tell.
+   */
   head: number;
 
   /**
@@ -700,7 +706,13 @@ const fieldsAt = (
  */
 type Touched =
   | { whole: true; seq: number; reason: CurrencyWholeReason }
-  | Extract<RevisionsTouched, { whole: false }>;
+  | Extract<RevisionsTouched, { whole: false }> & {
+    /**
+     * The fields of `PATH_MATCHED_FIELDS` the instance did not hold at the
+     * seq the revisions are read above, read when first asked.
+     */
+    absentBefore(): ReadonlySet<string>;
+  };
 
 /**
  * What the revisions of the instance `(id, scopeKey)` above `afterSeq`, and
@@ -728,14 +740,44 @@ const touchedSince = (
       rootField = Math.max(rootField ?? seq, seq);
     }
   }
-  return rootField === undefined
-    ? touched
-    : { whole: true, seq: rootField, reason: "root-field" };
+  if (rootField !== undefined) {
+    return { whole: true, seq: rootField, reason: "root-field" };
+  }
+  let absent: ReadonlySet<string> | undefined;
+  return {
+    ...touched,
+    absentBefore: () => {
+      if (absent === undefined) {
+        const document = read(context.engine, {
+          id,
+          scopeKey: scopeKey as ScopeKey,
+          seq: afterSeq,
+        });
+        absent = new Set(
+          [...PATH_MATCHED_FIELDS].filter((field) =>
+            !isFabricPlainObject(document) || !Object.hasOwn(document, field)
+          ),
+        );
+      }
+      return absent;
+    },
+  };
 };
 
 /**
  * The seq of the newest revision in `touched` that wrote a path of `paths`,
  * or `undefined` where none did. `touched` touched every path of none.
+ *
+ * A shallow read of the document's root saw which root fields it held. The
+ * match of a shallow read sees a field added only where the write says it
+ * adds one, and a write can create a field without saying so: a writer whose
+ * base still held a field since removed writes it back as a replacement
+ * (`09-invariants.md`, INV-2), and an addition beneath a field the document
+ * does not hold creates the field on its way. So for such a read, a revision
+ * that wrote beneath a field the instance did not hold before the revisions
+ * is taken to have written the root, at the newest seq that wrote the field.
+ * A field the row reads deep needs no such reading, since every write
+ * beneath it matches already.
  */
 const newestWriteAt = (
   touched: Extract<Touched, { whole: false }>,
@@ -747,6 +789,14 @@ const newestWriteAt = (
   };
   for (const path of paths.deep) note(touched.newestMatching(path, false));
   for (const path of paths.shallow) note(touched.newestMatching(path, true));
+  if (paths.shallow.some((path) => path.length === 0)) {
+    const readDeep = new Set(paths.deep.map((path) => path[0]));
+    const unread = [...touched.roots].filter(([root]) => !readDeep.has(root));
+    if (unread.length > 0) {
+      const absent = touched.absentBefore();
+      for (const [root, seq] of unread) if (absent.has(root)) note(seq);
+    }
+  }
   return newest;
 };
 
