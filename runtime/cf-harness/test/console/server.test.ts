@@ -1,4 +1,3 @@
-import { beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { fromFileUrl, join, resolve, toFileUrl } from "@std/path";
 import { PatternIndexClient } from "@commonfabric/pattern-index/client";
@@ -11,6 +10,7 @@ import { urlToAppView } from "@commonfabric/navigation";
 import { pieceUrl } from "../../src/piece-url.ts";
 import { cfcAtom } from "@commonfabric/api/cfc";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { beforeEach, describe, it } from "@commonfabric/test-support/test";
 import {
   answerWhenReady,
   closeConsole,
@@ -5741,8 +5741,10 @@ describe("console/server", () => {
               return {
                 runTranscript: async (run) => {
                   const result = await options.browserHost?.perform({
-                    action: "snapshot",
-                    interactive: true,
+                    operation: {
+                      action: "snapshot",
+                      interactive: true,
+                    },
                   });
                   results.push(result);
                   const answer = {
@@ -6254,10 +6256,11 @@ describe("console/server", () => {
       expect(refused.response.ok).toBe(false);
       expect(attached).toHaveLength(3);
       for (const host of attached) {
-        expect(await host?.perform({ action: "reload" })).toEqual({
-          status: "session-ended",
-          message: "the turn has ended",
-        });
+        expect(await host?.perform({ operation: { action: "reload" } }))
+          .toEqual({
+            status: "session-ended",
+            message: "the turn has ended",
+          });
       }
     });
 

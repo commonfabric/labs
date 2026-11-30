@@ -1,10 +1,10 @@
 import { expect } from "@std/expect";
-import { afterEach, describe, it } from "@std/testing/bdd";
 import { fromFileUrl, join, toFileUrl } from "@std/path";
 import { Window } from "happy-dom";
 import type { BridgeCell, BridgeMethod } from "@commonfabric/iframe-sandbox";
 
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
+import { afterEach, describe, it } from "@commonfabric/test-support/test";
 import {
   ManualFrames,
   MemoryCell,
@@ -307,6 +307,19 @@ describe("iframe-guest", () => {
       await Deno.symlink(join(path, "missing.png"), join(path, "menu.png"));
 
       expect(await readAssets(directory)).toEqual({ glaze: GLAZE });
+    });
+
+    it("throws the error a symbolic link that cannot be followed raises", async () => {
+      const directory = await directoryOf({
+        "glaze.png": new Uint8Array([1, 2, 3]),
+      });
+      const path = fromFileUrl(directory);
+      await Deno.symlink(join(path, "menu.png"), join(path, "loop.png"));
+      await Deno.symlink(join(path, "loop.png"), join(path, "menu.png"));
+
+      await expect(readAssets(directory)).rejects.toThrow(
+        Deno.errors.FilesystemLoop,
+      );
     });
 
     it("throws for two files that would be the same asset", async () => {

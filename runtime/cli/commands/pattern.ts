@@ -94,6 +94,8 @@ interface PublishCLIOptions extends PieceCLIOptions {
   allowDirty?: boolean;
   skipLocalCheck?: boolean;
   remixedFrom?: string;
+  standalone?: boolean;
+  part?: boolean;
   patternIndexUrl?: string;
   json?: boolean;
 }
@@ -277,6 +279,11 @@ async function shareOn(
         ...(options.remixedFrom === undefined
           ? {}
           : { remixedFrom: options.remixedFrom }),
+        ...(options.standalone
+          ? { standalone: true }
+          : options.part
+          ? { standalone: false }
+          : {}),
       },
       {
         compileEntry: (main, program) =>
@@ -619,9 +626,6 @@ export async function link(
   entry: string,
   { render: out = render, ...access }: IndexDeps = {},
 ): Promise<void> {
-  if (options.beta && options.number !== undefined) {
-    throw new ValidationError("Pass --beta or --number, not both.");
-  }
   const channel: LinkChannel = options.number ??
     (options.beta ? "beta" : "stable");
   await ownerOnly(async () => {
@@ -728,6 +732,20 @@ const shareOptions = (cmd: Command<any>) =>
     .option(
       "--remixed-from <patternId:string>",
       "The published pattern this one was built from, when cf has no record of it.",
+    )
+    .option(
+      "--standalone",
+      "Offer it to people choosing what to place, on its own at the top of a " +
+        "loom. Without --standalone or --part, a new version keeps its " +
+        "predecessor's answer, a remix its source's, and any other first " +
+        "version stands alone when its entry file is main.tsx. A pattern " +
+        "that needs an input with no default is a part either way.",
+      { conflicts: ["part"] },
+    )
+    .option(
+      "--part",
+      "Offer it only as a part other patterns build from, not on its own.",
+      { conflicts: ["standalone"] },
     )
     .env(
       "CF_PATTERN_INDEX_URL=<url:string>",
@@ -906,7 +924,9 @@ export const pattern = new Command()
             "under it.",
         )
         .arguments("<entry:string>")
-        .option("--beta", "Link to beta, the newest shared version.")
+        .option("--beta", "Link to beta, the newest shared version.", {
+          conflicts: ["number"],
+        })
         .option(
           "--number <n:integer>",
           "Link to exactly shared version n, which never changes.",

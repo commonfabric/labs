@@ -20,6 +20,7 @@ import {
 import { createSigilLinkFromParsedLink, isCellLink } from "../../link-utils.ts";
 import type {
   IExtendedStorageTransaction,
+  IReadActivity,
   MemorySpace,
 } from "../../storage/interface.ts";
 import {
@@ -101,9 +102,16 @@ function keyOfLink(cell: Cell<unknown>): string {
  * holding anything but a string, a finite number, or a boolean reads as
  * `null`; a boolean reads as `0` or `1`. A relation field holds a list of
  * cell references, in which a repeated one counts once, or a single
- * reference, or nothing. A field that is absent, on a member or anywhere
- * along a nested path, reads as `null` or as empty. `deps` names every
- * document the reads touched, the member's own included.
+ * reference, or nothing. It holds a list when the value its links lead to is
+ * one. Otherwise it holds a reference when it stores a link, whatever the
+ * cell that link names holds. A write redirect is an alias rather than a
+ * reference: the field holds what the cell it leads to holds, so a field
+ * aliasing the cell a derivation writes, as a piece's result does, holds
+ * nothing until the derivation has run. A field that is absent, on a member
+ * or anywhere along a nested path, reads as `null` or as empty. `deps` names
+ * every document the reads touched, the member's own included, and so the
+ * document of the cell an alias leads to: a derivation that writes that cell
+ * later has the member read again.
  *
  * Throws when a read reaches a value stored per user or per session: the
  * collection's database is shared by every reader of its space, and such a
@@ -147,19 +155,19 @@ export function projectMember(
       }
       return [...keys];
     }
-    // A field that is not a list holds one reference, or nothing. What it
-    // holds is the link stored in the field, whatever the cell that link
-    // names holds.
+    // A field that is not a list holds one reference, or nothing. Reading it
+    // to its write target follows the aliases and stops at a link stored as
+    // a value, which is the reference whatever the cell it names holds.
     const single = field(name);
-    return isCellLink(single.getRaw()) ? [memberKeyOf(single)] : [];
+    return isCellLink(single.getRaw({ lastNode: "writeRedirect" }))
+      ? [memberKeyOf(single)]
+      : [];
   });
   const deps = new Set<string>([
     bound.getAsNormalizedFullLink().id,
     resolved.getAsNormalizedFullLink().id,
   ]);
-  let position = 0;
-  for (const read of tx.tx.getReadActivities?.() ?? []) {
-    if (position++ < firstRead) continue;
+  for (const read of readsFrom(tx, firstRead)) {
     if (read.scope === "user" || read.scope === "session") {
       throw new TypeError(
         `an indexed collection cannot mirror a value stored per ${read.scope}`,
@@ -227,10 +235,9 @@ export function nextMaintenanceRevision(): string {
  * compare as sets, since a table returns its rows in no fixed order.
  */
 export function sameMemberRows(
-  previous: MemberRows | undefined,
+  previous: MemberRows,
   next: MemberRows,
 ): boolean {
-  if (previous === undefined) return false;
   return sameList(previous.values, next.values) &&
     previous.relations.length === next.relations.length &&
     previous.relations.every((targets, at) =>
@@ -445,11 +452,37 @@ function toColumnValue(value: unknown): IndexedColumnValue {
   return null;
 }
 
-/** Number of reads `tx` has journaled so far. */
+/**
+ * Number of reads `tx` has journaled so far. A log kept as an array is asked
+ * for its length. A member is read once per `add()`, and a handler may add
+ * thousands of members in one transaction, so counting the entries one by one
+ * would cost each member the reads of every member before it.
+ */
 function countReads(tx: IExtendedStorageTransaction): number {
+  const log = tx.tx.getReadActivities?.() ?? [];
+  if (Array.isArray(log)) return log.length;
   let count = 0;
-  for (const _read of tx.tx.getReadActivities?.() ?? []) count++;
+  for (const _read of log) count++;
   return count;
+}
+
+/**
+ * The reads `tx` has journaled from position `first` on. On a log kept as an
+ * array, none of the entries before `first` is visited.
+ */
+function* readsFrom(
+  tx: IExtendedStorageTransaction,
+  first: number,
+): Iterable<IReadActivity> {
+  const log = tx.tx.getReadActivities?.() ?? [];
+  if (Array.isArray(log)) {
+    for (let at = first; at < log.length; at++) yield log[at];
+    return;
+  }
+  let position = 0;
+  for (const read of log) {
+    if (position++ >= first) yield read;
+  }
 }
 
 function sameList(a: readonly unknown[], b: readonly unknown[]): boolean {

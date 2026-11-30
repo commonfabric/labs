@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { generateETag } from "@commonfabric/static/etag";
 import env from "@/env.ts";
@@ -8,6 +7,7 @@ import {
   classifyPatternError,
   patternResponseHeaders,
 } from "@commonfabric/runner/patterns-route.deno";
+import { describe, it } from "@commonfabric/test-support/test";
 import { createPatternsRoute } from "@/routes/patterns/patterns-server.ts";
 
 const IDENTITY_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -102,9 +102,9 @@ describe("Patterns API", () => {
       expect(response.status).toBe(200);
     });
 
-    it("serves showcase/battleship/multiplayer/lobby.tsx", async () => {
+    it("serves showcase/battleship/multiplayer/main.tsx", async () => {
       const response = await app.request(
-        "/api/patterns/showcase/battleship/multiplayer/lobby.tsx",
+        "/api/patterns/showcase/battleship/multiplayer/main.tsx",
       );
       expect(response.status).toBe(200);
     });

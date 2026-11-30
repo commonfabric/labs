@@ -214,7 +214,9 @@ faced them:
   input her handler reads is materialized before the handler runs even
   if the actor watches nothing — never another principal's. A nested
   pattern's handler reads inputs its enclosing piece derives, so the
-  handler carries the demand-root chain its piece's own nodes carry. The
+  handler carries the demand-root chain its piece's own nodes carry, and
+  reads it as it stands when the event is queued (serving-loop.md, "A
+  nested piece started before the piece that encloses it"). The
   preflight tests instance-level currency, not
   node-level: a per-user node the WATCHERS made node-level clean can
   still be MISSING the actor's instance (B7 made cleanliness per
@@ -348,7 +350,7 @@ coexist on one root, the run set is exactly the identity-bearing
 demand entries: the space demand rides those runs (the space
 consumer reads the run's value) and mints no separate userless run,
 so the root's derived writes carry the scoped demander's acting
-annotation — recorded, not read (protocol.md §1; its "a space-scope
+annotation — recorded, and deciding nothing (protocol.md §1; its "a space-scope
 derivation carries none" is the NO-identity-bearing-demand case).
 Before any narrowing, a node runs at SPACE
 scope and needs no principal at all. Handlers are the other case and

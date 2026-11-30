@@ -1,17 +1,27 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { aclDocId } from "@commonfabric/memory/acl";
 import { scopeOfScopeKey } from "@commonfabric/memory/v2";
+import * as Engine from "@commonfabric/memory/v2/engine";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { selectCurrencyPiece } from "@commonfabric/memory/v2/currency-index";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
+import { stub } from "@std/testing/mock";
 
 import { ExecutorHost } from "../../src/executor/host.ts";
 import type { CurrencyIndexMode } from "../../src/executor/store-currency.ts";
 import type { RuntimeProgram } from "../../src/harness/types.ts";
+import { resolveEntryIdentity } from "../../src/index.ts";
 import type { NormalizedFullLink } from "../../src/link-types.ts";
-import { Runtime } from "../../src/runtime.ts";
+import { RELEASED_AT_HEADER } from "../../src/pattern-release-time.ts";
+import { Runtime, type RuntimeFetch } from "../../src/runtime.ts";
 import type {
   PieceCurrencySlice,
   PieceCurrencySnapshot,
@@ -87,6 +97,56 @@ const SIDE_WRITER_PROGRAM: RuntimeProgram = {
   }],
 };
 
+/** Where a serving runtime fetches the source of a home space's root. */
+const HOME_PATH = "/api/patterns/system/home/home.tsx";
+
+/**
+ * The root a serving loop creates in a home space: a list of favorites,
+ * which setup writes, and one derived output, so that the piece has a
+ * computation to record.
+ */
+const HOME_SOURCE = [
+  "import { computed, pattern, Writable } from 'commonfabric';",
+  "export default pattern<Record<string, never>, { favorites: unknown[]; marker: string }>(() => ({",
+  "  favorites: Writable.of<unknown[]>([]),",
+  "  marker: computed(() => 'home'),",
+  "}));",
+  "",
+].join("\n");
+
+/**
+ * The release time `homeFetch` sends beside the identity of `HOME_SOURCE`,
+ * or `undefined` for none.
+ */
+let homeReleasedAt: string | undefined;
+
+/**
+ * Serves `HOME_SOURCE` at `HOME_PATH`, and its identity, with
+ * `homeReleasedAt`, where the path is asked for one, and fetches anything
+ * else as `fetch()` does.
+ */
+const homeFetch: RuntimeFetch = (input, init) => {
+  const url = new URL(
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.href
+      : input.url,
+  );
+  if (url.pathname !== HOME_PATH) return fetch(input, init);
+  return url.searchParams.has("identity")
+    ? resolveEntryIdentity(HOME_PATH, () => Promise.resolve(HOME_SOURCE))
+      .then((identity) =>
+        new Response(
+          identity,
+          homeReleasedAt === undefined
+            ? undefined
+            : { headers: { [RELEASED_AT_HEADER]: homeReleasedAt } },
+        )
+      )
+    : Promise.resolve(new Response(HOME_SOURCE));
+};
+
 /**
  * Longer than the memory server keeps the session of a client that left.
  */
@@ -130,6 +190,7 @@ describe("SpaceServer", () => {
     server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
     servingRuntimes = [];
     cycles = new ArrivalLog();
+    homeReleasedAt = undefined;
   });
 
   afterEach(async () => {
@@ -156,6 +217,7 @@ describe("SpaceServer", () => {
           storageManager: manager,
           servingPosture: true,
           experimental: { serverExecution: true },
+          fetch: homeFetch,
         });
         servingRuntimes.push(runtime);
         return Promise.resolve({
@@ -509,6 +571,170 @@ describe("SpaceServer", () => {
       });
     });
 
+    describe("recording a piece whose wish reads a home space its serving loop created", () => {
+      // The loop that serves alice's home space makes its root, from
+      // `HOME_SOURCE`, in a setup run, and starts and records the root's
+      // piece: the root document, the piece's result and its list of
+      // favorites are written in the loop's commit, and no computation
+      // writes them. The wish reads those three.
+
+      /**
+       * Gives alice's home space an access list that names her its owner,
+       * which is what has its serving loop create the root, and resolves
+       * with alice's runtime once the home space's index holds a record of
+       * the root's piece, and with that piece's result.
+       */
+      const createHome = async () => {
+        await server.writeDocument(home, aclDocId(home), {
+          [aliceSigner.did()]: "OWNER",
+        });
+        const alice = openRuntime(aliceSigner, true);
+        const slot = alice.getCell(home, home).key("defaultPattern");
+        await slot.sync();
+        slot.sink(() => {});
+        await waitForCellValue(
+          alice,
+          slot,
+          (value: unknown) => value !== undefined,
+          { stuckLabel: "alice's home space to hold a root" },
+        );
+        const piece = slot.resolveAsCell();
+        await awaitEach(
+          cycles,
+          async () =>
+            selectCurrencyPiece(await server.engineForSpace(home), {
+              piece: piece.getAsNormalizedFullLink().id,
+              slice: "space",
+            }) !== undefined,
+        );
+        return { alice, piece };
+      };
+
+      /**
+       * Serves a piece that wishes for `#favorites` until alice's slice of
+       * it has read her home space and the loop is quiescent, and returns
+       * the piece's root and that slice's key.
+       */
+      const serveReader = async () => {
+        const { root } = await watch(wishProgram("{ query: '#favorites' }"));
+        await awaitEach(
+          cycles,
+          () =>
+            slicesAt(snapshotOf(root), "user").some((slice) =>
+              slice.reads.some((read) => read.space === home)
+            ),
+        );
+        await host!.whenQuiescent();
+        const [viewer] = slicesAt(snapshotOf(root), "user");
+        return { root, viewer };
+      };
+
+      it("stores clean the viewer's slice that read what the setup run wrote", async () => {
+        host = newHost("skip");
+        await createHome();
+
+        const { root, viewer } = await serveReader();
+
+        expect(otherSpacesReadBy(viewer)).toEqual([home]);
+        expect(await recordOf(root, viewer.key)).toEqual({
+          mark: 0,
+          epoch: EPOCH,
+        });
+      });
+
+      it("leaves the piece unstarted for that viewer while the home space has not changed, under `skip`", async () => {
+        host = newHost("skip");
+        await createHome();
+        const { root } = await serveReader();
+        await host.spaceServer(space)!.park("test-park");
+
+        await touchSpace();
+        await awaitEach(
+          cycles,
+          () => host!.stats().currency.servedFromStore > 0,
+        );
+        await host.whenQuiescent();
+
+        expect(serves(root)).toBe(false);
+        expect(host.stats().currency.refused["owner-not-clean"])
+          .toBeUndefined();
+      });
+
+      it("leaves the piece unstarted after the home space's loop recorded a later release time of the same source on the Home piece, and starts it once the list changes, under `skip` (stored-output-currency-across-spaces.md test 28)", async () => {
+        // The list of favorites stands in for the viewer's profile: the
+        // wish reads it, and it is what a viewer changes.
+        host = newHost("skip");
+        const { alice, piece } = await createHome();
+        const { root } = await serveReader();
+        await host.spaceServer(space)!.park("test-park");
+        await host.spaceServer(home)!.park("test-park");
+        homeReleasedAt = "2026-11-28T12:00:00Z";
+        const released = Date.parse(homeReleasedAt);
+        const pieceId = piece.getAsNormalizedFullLink().id;
+        /**
+         * The release time the Home piece's reconciliation record holds, in
+         * milliseconds since the epoch.
+         */
+        const confirmedAt = async () =>
+          (Engine.read(await server.engineForSpace(home), {
+            id: pieceId,
+            scopeKey: "space",
+          }) as
+            | { pieceReconciliation?: { confirmed?: { releasedAt?: number } } }
+            | undefined)?.pieceReconciliation?.confirmed?.releasedAt;
+
+        // A demand in the home space has its loop follow the Home piece's
+        // origin, which records the release time.
+        const writer = openRuntime(aliceSigner, false);
+        const touch = writer.getCell<number>(home, "currency wish home touch", {
+          type: "number",
+        });
+        await touch.sync();
+        const tx = writer.edit();
+        touch.withTx(tx).set(1);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await writer.storageManager.synced();
+        await awaitEach(cycles, async () => await confirmedAt() === released);
+        await host.whenQuiescent();
+
+        await touchSpace();
+        await awaitEach(
+          cycles,
+          () => host!.stats().currency.servedFromStore > 0,
+        );
+        await host.whenQuiescent();
+
+        expect(serves(root)).toBe(false);
+        expect(host.stats().currency.refused["owner-not-clean"])
+          .toBeUndefined();
+
+        const change = alice.edit();
+        piece.withTx(change).key("favorites").set([]);
+        piece.withTx(change).key("favorites").push({ name: "a favorite" });
+        expect((await change.commit().settled).error).toBeUndefined();
+        await alice.storageManager.synced();
+        await awaitEach(cycles, () => serves(root));
+      });
+
+      it("starts the piece once the list the setup run wrote changed while nothing served it, under `skip`", async () => {
+        host = newHost("skip");
+        const { alice, piece } = await createHome();
+        const { root } = await serveReader();
+        await host.spaceServer(space)!.park("test-park");
+
+        const tx = alice.edit();
+        piece.withTx(tx).key("favorites").set([]);
+        piece.withTx(tx).key("favorites").push({ name: "a favorite" });
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await alice.storageManager.synced();
+        await touchSpace();
+        await awaitEach(cycles, () => serves(root));
+        await host.whenQuiescent();
+
+        expect(host.stats().currency.servedFromStore).toBe(0);
+      });
+    });
+
     describe("carrying demand into the home space a piece's wish read", () => {
       /** The rows another space carries into alice's home space. */
       const carriedIntoHome = () =>
@@ -550,6 +776,46 @@ describe("SpaceServer", () => {
         await host.whenQuiescent();
 
         expect(host.stats().currency.carriedRefused).toBe(0);
+      });
+
+      it("carries the viewer's demand alone where a session that names no viewer demands a document of the space too", async () => {
+        await seedHome();
+        await ownHome();
+        const demandFor = server.demandForSpace.bind(server);
+        using _demand = stub(
+          server,
+          "demandForSpace",
+          (...args: Parameters<typeof server.demandForSpace>) => {
+            const shares = demandFor(...args);
+            return args[0] !== space ? shares : [
+              ...shares,
+              ...sessionDemandOf([{
+                id: "of:currency-wish-anonymous",
+                scope: "space",
+                scopeKey: "space",
+                root: false,
+              }]),
+            ];
+          },
+        );
+        const carry = server.setCarriedDemand.bind(server);
+        const origins = new Set<string | undefined>();
+        using _carry = stub(
+          server,
+          "setCarriedDemand",
+          (...args: Parameters<typeof server.setCarriedDemand>) => {
+            for (const row of args[2]) origins.add(row.origin.sessionId);
+            return carry(...args);
+          },
+        );
+        host = newHost("record");
+        await watch(wishProgram("{ query: '#favorites' }"));
+        await awaitEach(cycles, () => host!.stats().currency.carried > 0);
+        await host.whenQuiescent();
+
+        expect(host.stats().currency.carriedRefused).toBe(0);
+        expect(origins.size).toBe(1);
+        expect(origins.has("")).toBe(false);
       });
 
       it("counts nothing as carried once the loop has parked", async () => {
@@ -758,6 +1024,38 @@ describe("SpaceServer", () => {
         await awaitEach(cycles, () => serves(root));
         await readerReached(passed);
         expect(host.stats().currency.expiryWakes).toBeGreaterThan(0);
+      });
+
+      it("wakes nothing when the interval passes after the viewer stopped demanding the root it left unstarted, under `skip`", async () => {
+        const piece: {
+          current?: { root: NormalizedFullLink; reader: NormalizedFullLink };
+        } = {};
+        demandFromAViewerWhoRunsNothing(piece);
+        host = newHost("skip");
+        const { root, reader } = await setUpClock();
+        await awaitEach(cycles, () => host?.spaceServer(space) !== undefined);
+        piece.current = { root, reader };
+        host.spaceServer(space)!.noteDemandChanged();
+        await awaitEach(cycles, () => serves(root));
+        await host.whenQuiescent();
+        await host.spaceServer(space)!.park("test-park");
+        await touchSpace();
+        await awaitEach(
+          cycles,
+          () => host!.stats().currency.servedFromStore > 0,
+        );
+        await host.whenQuiescent();
+        piece.current = undefined;
+        host.spaceServer(space)!.noteDemandChanged();
+        await host.whenQuiescent();
+        const cyclesBefore = cycles.entries.length;
+
+        await clock.tick(INTERVAL_SECONDS * 1000);
+        await host.whenQuiescent();
+
+        expect(host.stats().currency.expiryWakes).toBe(0);
+        expect(cycles.entries.length).toBe(cyclesBefore);
+        expect(serves(root)).toBe(false);
       });
 
       it("starts the piece for a session that runs nothing, when the interval passed while no loop served the space, under `skip`", async () => {

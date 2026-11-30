@@ -5,24 +5,37 @@
  * query, so every assertion is about what the database holds.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import type { SqliteDbRef } from "@commonfabric/memory/v2";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import {
   defineIndexedCollections,
   type IndexedCollectionDefinition,
+  indexedCollectionDescriptorOf,
   type IndexedCollectionOptions,
+  type IndexedKindDescriptor,
+  indexedKindOf,
 } from "../src/builtins/indexed-collection/definition.ts";
 import {
   maintenanceRevisionCell,
   memberKeyOf,
+  type MemberRows,
+  projectMember,
 } from "../src/builtins/indexed-collection/maintenance.ts";
 import { type Cell, createCell } from "../src/cell.ts";
 import { Runtime } from "../src/runtime.ts";
 import { toMemorySpaceAddress } from "../src/link-types.ts";
-import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
+import type {
+  IExtendedStorageTransaction,
+  IReadActivity,
+} from "../src/storage/interface.ts";
 import {
   SEED_ENVELOPE_SCHEMA_HASH,
   seedStoredEnvelope,
@@ -321,6 +334,91 @@ describe("indexed-collection", () => {
     });
   });
 
+  describe("a field aliasing a derived value", () => {
+    // A piece's result holds a write redirect to the cell each of its
+    // derivations writes, and that cell holds nothing until the derivation
+    // runs. Each case stores such a redirect on the member, for `rank` and
+    // for `mentions`, and writes the cell where the derivation would.
+
+    const mentions = "SELECT s.title AS source, t.title AS target " +
+      "FROM topics_mentions e " +
+      "JOIN topics s ON s.member_cf_link = e.source_cf_link " +
+      "JOIN topics t ON t.member_cf_link = e.target_cf_link";
+
+    beforeEach(async () => {
+      await declare({
+        columns: { title: "text", rank: "integer" },
+        relations: ["mentions"],
+      });
+      await addTopic("target");
+    });
+
+    /** The cell the derivation of the field `name` writes. */
+    function derived(
+      name: "rank" | "mentions",
+      tx?: IExtendedStorageTransaction,
+    ): Cell<unknown> {
+      return runtime.getCell<unknown>(space, `derived-${name}`, undefined, tx);
+    }
+
+    /** Adds the topic `name`, whose `rank` and `mentions` are aliases. */
+    async function addAliasing(name: string): Promise<void> {
+      await commit((tx) => {
+        const cell = topic(name, tx);
+        cell.setRawUntyped({
+          title: name,
+          rank: derived("rank", tx).getAsWriteRedirectLink(),
+          mentions: derived("mentions", tx).getAsWriteRedirectLink(),
+        });
+        collection(tx).add("topics", cell);
+      });
+    }
+
+    it("stores `NULL` in a column while the aliased cell holds nothing", async () => {
+      await addAliasing("a");
+
+      expect(await rows("SELECT rank FROM topics WHERE title = 'a'")).toEqual([
+        { rank: null },
+      ]);
+    });
+
+    it("fills a column once the aliased cell holds a value", async () => {
+      await addAliasing("a");
+      await commit((tx) => derived("rank", tx).set(5));
+
+      expect(await rows("SELECT rank FROM topics WHERE title = 'a'")).toEqual([
+        { rank: 5 },
+      ]);
+    });
+
+    it("stores no relation row while the aliased cell holds nothing", async () => {
+      await addAliasing("a");
+
+      expect(await rows("SELECT target_cf_link FROM topics_mentions"))
+        .toEqual([]);
+    });
+
+    it("stores a row per reference once the aliased cell holds a list", async () => {
+      await addAliasing("a");
+      await commit((tx) => derived("mentions", tx).set([topic("target")]));
+
+      expect(await rows(mentions)).toEqual([
+        { source: "a", target: "target" },
+      ]);
+    });
+
+    it("stores one row for the reference the aliased cell holds", async () => {
+      await commit((tx) =>
+        derived("mentions", tx).setRawUntyped(topic("target").getAsLink())
+      );
+      await addAliasing("a");
+
+      expect(await rows(mentions)).toEqual([
+        { source: "a", target: "target" },
+      ]);
+    });
+  });
+
   describe("a collection with several kinds of member", () => {
     const latest = "SELECT t.title AS title, max(c.rank) AS last " +
       "FROM topics t LEFT JOIN comments_topic e " +
@@ -451,6 +549,104 @@ describe("indexed-collection", () => {
       await redeclare({ columns: { title: "text", rank: "integer" } });
 
       expect(await rev()).toBe(before);
+    });
+  });
+
+  describe("projectMember()", () => {
+    /** Reads the declaration of the kind `topics` through `tx`. */
+    function topics(tx: IExtendedStorageTransaction): IndexedKindDescriptor {
+      const declared = indexedCollectionDescriptorOf(
+        runtime.getCell(space, "collection", undefined, tx).getRaw(),
+      )!;
+      return indexedKindOf(declared, "topics").descriptor;
+    }
+
+    /** Reads the rows of the topic `name` through `tx`. */
+    function project(
+      name: string,
+      tx: IExtendedStorageTransaction,
+      descriptor = topics(tx),
+    ): MemberRows {
+      return projectMember(tx, "topics", descriptor, topic(name, tx));
+    }
+
+    /** The read log of `tx`, which a V2 transaction keeps as an array. */
+    function readLog(tx: IExtendedStorageTransaction): IReadActivity[] {
+      return tx.tx.getReadActivities!() as IReadActivity[];
+    }
+
+    /** Writes the topic `name` through `tx`. */
+    function write(name: string, tx: IExtendedStorageTransaction): void {
+      topic(name, tx).set({ title: name, body: "", rank: 0, mentions: [] });
+    }
+
+    it("visits only the read-log entries its own reads appended", async () => {
+      // The entries are counted through a proxy standing in for the log, so
+      // the count is of what the function looked at, whatever time it took.
+
+      await declare({ columns: { title: "text" } });
+      const tx = runtime.edit();
+      for (const name of ["a", "b", "c"]) write(name, tx);
+      const descriptor = topics(tx);
+      const log = readLog(tx);
+      let visited = 0;
+      const counting = new Proxy(log, {
+        get(target, key, receiver) {
+          if (typeof key === "string" && /^\d+$/.test(key)) visited++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      tx.tx.getReadActivities = () => counting;
+
+      const appended: number[] = [];
+      const visits: number[] = [];
+      for (const name of ["a", "b", "c"]) {
+        const before = log.length;
+        visited = 0;
+        project(name, tx, descriptor);
+        appended.push(log.length - before);
+        visits.push(visited);
+      }
+
+      expect(appended.every((count) => count > 0)).toBe(true);
+      expect(visits).toEqual(appended);
+      tx.abort();
+      await runtime.idle();
+    });
+
+    it("leaves out of `deps` a document read before the member was", async () => {
+      await declare({ columns: { title: "text" } });
+      const tx = runtime.edit();
+      write("a", tx);
+      write("b", tx);
+      topic("a", tx).get();
+
+      const { deps } = project("b", tx);
+
+      expect(deps).toContain(topic("b").getAsNormalizedFullLink().id);
+      expect(deps).not.toContain(topic("a").getAsNormalizedFullLink().id);
+      tx.abort();
+      await runtime.idle();
+    });
+
+    it("returns the same `deps` from a read log that is not an array", async () => {
+      await declare({ columns: { title: "text" } });
+      const tx = runtime.edit();
+      write("a", tx);
+      write("b", tx);
+      topic("a", tx).get();
+      const expected = project("b", tx).deps;
+      const log = readLog(tx);
+      tx.tx.getReadActivities = function* () {
+        yield* log;
+      };
+
+      const { deps } = project("b", tx);
+
+      expect(deps).not.toContain(topic("a").getAsNormalizedFullLink().id);
+      expect(deps).toEqual(expected);
+      tx.abort();
+      await runtime.idle();
     });
   });
 

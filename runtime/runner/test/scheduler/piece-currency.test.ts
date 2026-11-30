@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import {
   resolveScopeKey,
@@ -6,6 +5,7 @@ import {
   type ScopeKeyIdentity,
 } from "@commonfabric/memory/v2";
 import { ANY_INSTANCE } from "@commonfabric/memory/v2/currency-keys";
+import { describe, it } from "@commonfabric/test-support/test";
 import type { CellScope } from "../../src/builder/types.ts";
 import type { SchedulerLivenessState } from "../../src/scheduler/dependency-graph.ts";
 import {
@@ -36,6 +36,7 @@ import type {
 } from "../../src/storage/interface.ts";
 
 const SPACE = "did:key:z6Mk-piece-currency-test-space" as MemorySpace;
+const FAR = "did:key:z6Mk-another-space" as MemorySpace;
 const PIECE = "of:piece";
 const ALICE: ScopeKeyIdentity = {
   principal: "did:key:alice",
@@ -46,11 +47,17 @@ const BOB: ScopeKeyIdentity = {
   sessionId: "session-two",
 };
 
-/** One read of a run, with the space these tests' piece is in by default. */
+/**
+ * One read of a run, with the space these tests' piece is in by default, at
+ * the document's root unless `path` names another path, and deep unless it
+ * is `shallow`.
+ */
 type Read = Pick<IMemorySpaceAddress, "id"> & {
   space?: MemorySpace;
   scope?: CellScope;
   scopeKey?: ScopeKey;
+  path?: string[];
+  shallow?: boolean;
 };
 
 describe("piece-currency", () => {
@@ -59,6 +66,9 @@ describe("piece-currency", () => {
 
   /** The computations that name no piece in that registry, in order. */
   let unattributedWriters: Action[];
+
+  /** The piece's own computation in that registry. */
+  let pieceComputation: Action;
 
   /**
    * A snapshot of a piece with one live computation, of `status`, that
@@ -76,10 +86,17 @@ describe("piece-currency", () => {
    * document that the runtime registered the piece under, `space` unless
    * given. Each of `unattributed` is a
    * computation that names no piece, clean and live unless it says
-   * otherwise, with the document it writes and what it read.
+   * otherwise, with the document it writes and what it read. Each of
+   * `attributed` is a document a computation of another piece writes, and
+   * `foreignWrite` a document of another space that the piece's computation
+   * declares a write of besides `computed:out`. With `live: false` the
+   * piece's computation is registered and not live. `written` is the path
+   * the computation declares it writes `computed:out` at, its root unless
+   * given.
    */
   const snapshotOf = (options: {
     declared?: CellScope;
+    written?: string[];
     instances?: Array<
       { key: ScopeKey; identity?: ScopeKeyIdentity; reads?: Read[] }
     >;
@@ -87,12 +104,15 @@ describe("piece-currency", () => {
     changed?: { at: ScopeKey; by: ScopeKey };
     root?: ScopeKey;
     status?: NodeStatus;
+    live?: boolean;
     reads?: Read[];
     clocks?: Record<string, { intervalMs: number; tick?: number }>;
     sourceSeqs?: Record<string, number>;
     unattributed?: Array<
       { writes: Read["id"]; reads: Read[]; status?: NodeStatus; live?: boolean }
     >;
+    attributed?: Read["id"][];
+    foreignWrite?: Read["id"];
   } = {}) => {
     const instances = options.instances ?? [];
     const nodes = new NodeRegistry();
@@ -103,17 +123,22 @@ describe("piece-currency", () => {
       pieceId: `${options.root ?? "space"}:${PIECE}`,
       pieceRootId: PIECE,
     };
+    pieceComputation = action;
     const node = nodes.register(action, "computation");
     nodes.setStatus(action, options.status ?? "clean");
-    node.liveRefs = 1;
-    const logOf = (reads: Read[] = []): ReactivityLog => ({
-      reads: reads.map((read) => ({
+    node.liveRefs = options.live === false ? 0 : 1;
+    const addressOf = ({ shallow: _, ...read }: Read) =>
+      ({
         space: SPACE,
         type: "application/json",
         path: [],
         ...read,
-      } as IMemorySpaceAddress)),
-      shallowReads: [],
+      }) as IMemorySpaceAddress;
+    const logOf = (reads: Read[] = []): ReactivityLog => ({
+      reads: reads.filter((read) => read.shallow !== true).map(addressOf),
+      shallowReads: reads.filter((read) => read.shallow === true).map(
+        addressOf,
+      ),
       writes: [],
     });
     if (instances.length > 0) {
@@ -149,9 +174,17 @@ describe("piece-currency", () => {
       space: SPACE,
       id: "computed:out",
       type: "application/json",
-      path: [],
+      path: options.written ?? [],
       scope: options.declared ?? "space",
     } as IMemorySpaceAddress];
+    if (options.foreignWrite !== undefined) {
+      surface.push({
+        space: FAR,
+        id: options.foreignWrite,
+        type: "application/json",
+        path: [],
+      });
+    }
     const dependencies = new WeakMap<Action, ReactivityLog>();
     if (options.reads !== undefined) {
       dependencies.set(action, logOf(options.reads));
@@ -166,6 +199,17 @@ describe("piece-currency", () => {
       dependencies.set(write, logOf(writer.reads));
       writersByEntity.set(
         entityNameKey({ space: SPACE, id: writer.writes, scope: "space" }),
+        new Set([write]),
+      );
+    }
+    for (const id of options.attributed ?? []) {
+      const write: Action & Partial<TelemetryAnnotations> = function other() {};
+      write.schedulerObservationIdentity = {
+        pieceId: "space:of:other-piece",
+        pieceRootId: "of:other-piece",
+      };
+      writersByEntity.set(
+        entityNameKey({ space: SPACE, id, scope: "space" }),
         new Set([write]),
       );
     }
@@ -192,6 +236,25 @@ describe("piece-currency", () => {
     };
     return snapshotPieceCurrency(state, SPACE, PIECE)!;
   };
+
+  /**
+   * The state of a scheduler that registered `nodes` and holds no
+   * dependencies, declared writes, writers, or clocks.
+   */
+  const bareStateOf = (nodes: NodeRegistry): PieceCurrencyState => ({
+    nodes,
+    liveness: {
+      nodes,
+      materializerIndex: { isMaterializer: () => false },
+    } as unknown as SchedulerLivenessState,
+    dependencies: new WeakMap(),
+    writeIndex: {
+      writersByEntity: new Map(),
+      getSchedulingWrites: () => [],
+    },
+    clockDocuments: new Map(),
+    sourceSeqOf: () => undefined,
+  });
 
   /** The slice of `snapshot` at `key`. */
   const sliceOf = (
@@ -220,6 +283,17 @@ describe("piece-currency", () => {
   const user = resolveScopeKey("user", ALICE);
   const session = resolveScopeKey("session", ALICE);
   const bobUser = resolveScopeKey("user", BOB);
+
+  /**
+   * A read of the instance `scopeKey` of `id`, in `space`, at the document's
+   * root, which is the path each read of `snapshotOf()` is made at.
+   */
+  const rootRead = (id: string, scopeKey: string, space = SPACE) => ({
+    space,
+    id,
+    scopeKey,
+    paths: { deep: [[]], shallow: [] },
+  });
 
   describe("snapshotPieceCurrency()", () => {
     describe("the slice that answers for a write", () => {
@@ -254,6 +328,30 @@ describe("piece-currency", () => {
         ]);
       });
 
+      it("is none for a session write of a run at the space instance whose identity names no session, and the user slice for a user write of that run", () => {
+        const sessionless: ScopeKeyIdentity = { principal: ALICE.principal };
+        const answers = (declared: CellScope) =>
+          snapshotOf({
+            declared,
+            instances: [{ key: "space", identity: sessionless }],
+          }).slices.map(({ key, vouches, decides }) => ({
+            key,
+            vouches,
+            decides,
+          }));
+
+        expect(answers("session")).toEqual([
+          { key: "space", vouches: [], decides: [] },
+        ]);
+        expect(answers("user")).toEqual([
+          {
+            key: "space",
+            vouches: [],
+            decides: [{ id: "computed:out", scopeKey: user }],
+          },
+        ]);
+      });
+
       it("is the run's slice, for the value and for the redirect at the user's key, for a user write of a run at a session instance", () => {
         expect(answersOf("user", [session])).toEqual([
           { slice: session, at: session },
@@ -279,13 +377,12 @@ describe("piece-currency", () => {
         });
 
         expect(sliceOf(taken, user)?.reads).toEqual([
-          { space: SPACE, id: "of:prefs", scopeKey: user, derived: false },
-          { space: SPACE, id: "of:shared", scopeKey: "space", derived: false },
+          { ...rootRead("of:prefs", user), derived: false },
+          { ...rootRead("of:shared", "space"), derived: false },
         ]);
         expect(sliceOf(taken, bobUser)?.reads).toEqual([
-          { space: SPACE, id: "of:prefs", scopeKey: bobUser, derived: false },
+          { ...rootRead("of:prefs", bobUser), derived: false },
         ]);
-        expect(sliceOf(taken, "space")?.reads).toEqual([]);
       });
 
       it("names the instance a read carries over the one its scope resolves to", () => {
@@ -297,7 +394,7 @@ describe("piece-currency", () => {
         });
 
         expect(sliceOf(taken, user)?.reads).toEqual([
-          { space: SPACE, id: "of:prefs", scopeKey: bobUser, derived: false },
+          { ...rootRead("of:prefs", bobUser), derived: false },
         ]);
       });
 
@@ -307,12 +404,7 @@ describe("piece-currency", () => {
         });
 
         expect(sliceOf(taken, "space")?.reads).toEqual([
-          {
-            space: SPACE,
-            id: "of:prefs",
-            scopeKey: ANY_INSTANCE,
-            derived: false,
-          },
+          { ...rootRead("of:prefs", ANY_INSTANCE), derived: false },
         ]);
       });
 
@@ -346,19 +438,8 @@ describe("piece-currency", () => {
         });
 
         expect(sliceOf(taken, "space")?.reads).toEqual([
-          {
-            space: far,
-            id: "of:far",
-            scopeKey: "space",
-            derived: false,
-            seq: 7,
-          },
-          {
-            space: far,
-            id: "of:prefs",
-            scopeKey: ANY_INSTANCE,
-            derived: false,
-          },
+          { ...rootRead("of:far", "space", far), derived: false, seq: 7 },
+          { ...rootRead("of:prefs", ANY_INSTANCE, far), derived: false },
         ]);
         expect(sliceOf(taken, "space")?.unvouched).toEqual(["foreign-read"]);
         expect(
@@ -382,13 +463,9 @@ describe("piece-currency", () => {
           sourceSeqs: { "of:prefs": 9 },
         });
 
-        expect(sliceOf(taken, user)?.reads).toEqual([{
-          space: far,
-          id: "of:prefs",
-          scopeKey: user,
-          derived: false,
-          seq: 9,
-        }]);
+        expect(sliceOf(taken, user)?.reads).toEqual([
+          { ...rootRead("of:prefs", user, far), derived: false, seq: 9 },
+        ]);
         expect(sliceOf(taken, user)?.unvouched).toEqual([]);
       });
 
@@ -402,13 +479,9 @@ describe("piece-currency", () => {
           sourceSeqs: { "of:draft": 4 },
         });
 
-        expect(sliceOf(taken, session)?.reads).toEqual([{
-          space: far,
-          id: "of:draft",
-          scopeKey: session,
-          derived: false,
-          seq: 4,
-        }]);
+        expect(sliceOf(taken, session)?.reads).toEqual([
+          { ...rootRead("of:draft", session, far), derived: false, seq: 4 },
+        ]);
         expect(sliceOf(taken, session)?.unvouched).toEqual([]);
       });
 
@@ -460,23 +533,50 @@ describe("piece-currency", () => {
           key: "space",
           unvouched: [],
           reads: [
-            {
-              space: SPACE,
-              id: "of:shared",
-              scopeKey: "space",
-              derived: false,
-            },
-            {
-              space: SPACE,
-              id: "of:source",
-              scopeKey: "space",
-              derived: false,
-            },
+            { ...rootRead("of:shared", "space"), derived: false },
+            { ...rootRead("of:source", "space"), derived: false },
           ],
           vouches: ["computed:out"],
+          vouchPaths: { "computed:out": [[]] },
           decides: [],
           superseded: [],
         });
+      });
+
+      it("names the paths each instance was read at, deep and shallow apart, those taken over from a writer that names no piece among them (stored-output-currency.md test 39)", () => {
+        const taken = snapshotOf({
+          reads: [
+            { id: "of:shared", path: ["value", "title"] },
+            { id: "of:shared", path: ["value"], shallow: true },
+            { id: "of:source", path: ["value", "a"] },
+          ],
+          unattributed: [{
+            writes: "of:shared",
+            reads: [
+              { id: "of:source", path: ["value", "b"] },
+              { id: "of:source", path: ["argument"], shallow: true },
+            ],
+          }],
+        });
+
+        expect(
+          sliceOf(taken, "space")?.reads.map(({ id, paths }) => ({
+            id,
+            paths,
+          })),
+        ).toEqual([
+          {
+            id: "of:shared",
+            paths: { deep: [["value", "title"]], shallow: [["value"]] },
+          },
+          {
+            id: "of:source",
+            paths: {
+              deep: [["value", "a"], ["value", "b"]],
+              shallow: [["argument"]],
+            },
+          },
+        ]);
       });
 
       it("takes over what a writer that names no piece read through a second such writer", () => {
@@ -491,6 +591,17 @@ describe("piece-currency", () => {
         expect(sliceOf(taken, "space")?.unvouched).toEqual([]);
         expect(sliceOf(taken, "space")?.reads.map((read) => read.id)).toEqual(
           ["of:shared", "of:middle", "of:source"],
+        );
+      });
+
+      it("names a read once that the slice made itself and a writer that names no piece made too", () => {
+        const taken = snapshotOf({
+          reads: [{ id: "of:shared" }, { id: "of:source" }],
+          unattributed: [{ writes: "of:shared", reads: [{ id: "of:source" }] }],
+        });
+
+        expect(sliceOf(taken, "space")?.reads.map((read) => read.id)).toEqual(
+          ["of:shared", "of:source"],
         );
       });
 
@@ -517,26 +628,26 @@ describe("piece-currency", () => {
         });
         const [before] = unattributedWriters;
         const nodes = registry;
-        snapshotPieceCurrency(
-          {
-            nodes,
-            liveness: {
-              nodes,
-              materializerIndex: { isMaterializer: () => false },
-            } as unknown as SchedulerLivenessState,
-            dependencies: new WeakMap(),
-            writeIndex: {
-              writersByEntity: new Map(),
-              getSchedulingWrites: () => [],
-            },
-            clockDocuments: new Map(),
-            sourceSeqOf: () => undefined,
-          },
-          SPACE,
-          PIECE,
-        );
+        snapshotPieceCurrency(bareStateOf(nodes), SPACE, PIECE);
         nodes.trackChangedPieces();
 
+        nodes.setStatus(before, "invalid");
+
+        expect(nodes.takeChangedPieces()).toEqual([]);
+      });
+
+      it("is no snapshot for a piece no computation names, and has the registry stop reporting the piece for a writer an earlier snapshot of it answered for", () => {
+        snapshotOf({
+          reads: [{ id: "of:shared" }],
+          unattributed: [{ writes: "of:shared", reads: [] }],
+        });
+        const [before] = unattributedWriters;
+        const nodes = registry;
+        nodes.remove(pieceComputation);
+
+        expect(snapshotPieceCurrency(bareStateOf(nodes), SPACE, PIECE))
+          .toBeUndefined();
+        nodes.trackChangedPieces();
         nodes.setStatus(before, "invalid");
 
         expect(nodes.takeChangedPieces()).toEqual([]);
@@ -561,20 +672,48 @@ describe("piece-currency", () => {
           expect(sliceOf(taken, "space")).toEqual({
             key: "space",
             unvouched: ["unattributed-writer"],
-            reads: [
-              {
-                space: SPACE,
-                id: "of:shared",
-                scopeKey: "space",
-                derived: true,
-              },
-            ],
+            reads: [{ ...rootRead("of:shared", "space"), derived: true }],
             vouches: ["computed:out"],
+            vouchPaths: { "computed:out": [[]] },
             decides: [],
             superseded: [],
           });
         });
       }
+    });
+
+    describe("the paths a vouch names", () => {
+      it("are the paths the computation declares it writes the document at", () => {
+        const taken = snapshotOf({ written: ["value", "out"] });
+
+        expect(sliceOf(taken, "space")?.vouchPaths).toEqual({
+          "computed:out": [["value", "out"]],
+        });
+      });
+    });
+
+    describe("a write in another space", () => {
+      it("keeps every slice of the piece from being vouched for, and is neither among its writes nor vouched for", () => {
+        const taken = snapshotOf({
+          foreignWrite: "of:far",
+          instances: [{ key: user }],
+        });
+
+        expect(taken.unvouched).toEqual(["foreign-write"]);
+        expect(taken.writes).toEqual(["computed:out"]);
+        expect(sliceOf(taken, user)?.vouches).toEqual(["computed:out"]);
+        expect(sliceOf(taken, user)?.decides).toEqual([
+          { id: "computed:out", scopeKey: "space" },
+        ]);
+      });
+
+      it("is not vouched for by a run with no fan-out state", () => {
+        const taken = snapshotOf({ foreignWrite: "of:far" });
+
+        expect(taken.unvouched).toEqual(["foreign-write"]);
+        expect(sliceOf(taken, "space")?.vouches).toEqual(["computed:out"]);
+        expect(snapshotOf().unvouched).toEqual([]);
+      });
     });
 
     describe("a read of the output of a piece that is not started", () => {
@@ -586,6 +725,19 @@ describe("piece-currency", () => {
       it("is not reported for a read of the piece's own derived document", () => {
         expect(snapshotOf({ reads: [{ id: "computed:out" }] }).readsUnstarted)
           .toBe(false);
+      });
+
+      it("is not reported for a read of a derived document a computation of another piece writes, which is reported as derived", () => {
+        const taken = snapshotOf({
+          reads: [{ id: "computed:theirs" }],
+          attributed: ["computed:theirs"],
+        });
+
+        expect(taken.readsUnstarted).toBe(false);
+        expect(sliceOf(taken, "space")?.reads).toEqual([
+          { ...rootRead("computed:theirs", "space"), derived: true },
+        ]);
+        expect(sliceOf(taken, "space")?.unvouched).toEqual([]);
       });
 
       it("is not reported for a read of a document that is no derived one", () => {
@@ -618,6 +770,29 @@ describe("piece-currency", () => {
       });
     });
 
+    describe("the slices it names", () => {
+      it("are none for a piece whose one computation is registered and not live", () => {
+        const taken = snapshotOf({ live: false, reads: [{ id: "of:input" }] });
+
+        expect(taken.slices).toEqual([]);
+        expect(taken.writes).toEqual(["computed:out"]);
+      });
+
+      it("are the `space` slice alone for a live computation with no fan-out state", () => {
+        const taken = snapshotOf({ reads: [{ id: "of:input" }] });
+
+        expect(taken.slices.map(({ key }) => key)).toEqual(["space"]);
+      });
+
+      it("are the viewers' slices, and no `space` slice, for a live computation that ran at viewers' instances alone", () => {
+        const taken = snapshotOf({
+          instances: [{ key: user }, { key: bobUser, identity: BOB }],
+        });
+
+        expect(taken.slices.map(({ key }) => key)).toEqual([user, bobUser]);
+      });
+    });
+
     it("reports the `space` slice of a piece with a live computation that is invalid as not clean, and vouches for nothing", () => {
       const taken = snapshotOf({ status: "invalid" });
 
@@ -626,6 +801,7 @@ describe("piece-currency", () => {
         unvouched: ["not-clean"],
         reads: [],
         vouches: [],
+        vouchPaths: {},
         decides: [],
         superseded: [],
       });
@@ -643,6 +819,7 @@ describe("piece-currency", () => {
         unvouched: [],
         reads: [],
         vouches: ["computed:out"],
+        vouchPaths: { "computed:out": [[]] },
         decides: [{ id: "computed:out", scopeKey: "space" }],
         superseded: [],
       });
@@ -660,6 +837,7 @@ describe("piece-currency", () => {
         unvouched: ["not-clean"],
         reads: [],
         vouches: [],
+        vouchPaths: {},
         decides: [],
         superseded: [],
       });

@@ -412,10 +412,12 @@ One board of one size catches a regression but says nothing about shape: a
 change that is flat at thirty topics and quadratic at three hundred looks the
 same on the navigation benchmark's `board` series.
 `patterns/integration/topic-board-scale.bench.ts` measures that same
-thing — a signed-in cold load, timed until every card has rendered — across
-board sizes of 100, 1000, and 10000, in a `topic board scale` group whose
-series are named for the sizes. The boards carry no crossrefs, so the numbers
-describe the cost of the list rather than of the join over it.
+thing — a signed-in cold load, timed until the board's first page of cards has
+rendered — across board sizes of 100, 1000, and 10000, in a `topic board scale`
+group whose series are named for the sizes. A session shows the board's 50 most
+recently active topics until it asks for more, so every size renders 50 cards
+and what grows is the board behind them. The boards carry no crossrefs, so the
+numbers describe the cost of the list rather than of the join over it.
 `CF_TOPIC_BOARD_DEMAND=full` selects full-result seeding. The navigation
 fixture's citations and the scale fixture's lack of citations are distinct
 workloads, so their timings do not form a size-only comparison.
@@ -1896,6 +1898,31 @@ timing moves. Run with:
 
 ```sh
 deno bench -A --json runtime/memory/test/v2-refresh-schema-closure.bench.ts
+```
+
+## Letting go of one referrer of a shared record
+
+`runtime/memory/test/v2-refresh-shared-record.bench.ts` measures a tracked
+graph of 100, 1,000, or 10,000 topic roots that each link to one board document
+under the same selector, so every topic's record attributes the board's one
+record. One group times a refresh after a commit that moves one topic's link
+off the board; the other times releasing one topic's root. Either leaves the
+board's record with walkers and makes it a suspect of the cycle sweep, which
+searches back from it for a root. The search follows one referrer at a time and
+stops at the first root, so it reads one topic's record rather than every
+topic's: the sweep visits two records at every size. The timings still rise
+with the topic count (on an Apple M5 Max, the refresh from 54 µs at 100 topics
+to 131 µs at 10,000, the release from 6 µs to 32 µs), from work the refresh
+and release do besides the sweep, but no longer in proportion to it, as they
+did when the sweep visited every topic's record. Each sample makes
+the change, times the refresh or the release, and undoes the change; the commit,
+the undo, fixture construction, and the check that the board stayed delivered
+are outside the timed interval. The records one untimed sweep visits go to
+stderr per fixture — two, the board's record and one topic's, at every size —
+which is the count to compare when a timing moves. Run with:
+
+```sh
+deno bench -A --json runtime/memory/test/v2-refresh-shared-record.bench.ts
 ```
 
 ## String tuple keys

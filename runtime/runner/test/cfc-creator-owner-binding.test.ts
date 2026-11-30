@@ -7,13 +7,19 @@
  */
 
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { MemorySpace } from "@commonfabric/memory/interface";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type { Cell } from "../src/cell.ts";
+import { ExecutorHost } from "../src/executor/host.ts";
 import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
 import { getMetaLink } from "../src/link-utils.ts";
 import type { NormalizedFullLink } from "../src/link-types.ts";
@@ -148,6 +154,7 @@ describe("cfc-creator-owner-binding", () => {
   let client: Runtime;
   let member: Runtime;
   let serving: Runtime;
+  let host: ExecutorHost | undefined;
   let pieces = 0;
 
   /** A runtime on the shared server, closed when the test ends. */
@@ -229,6 +236,64 @@ describe("cfc-creator-owner-binding", () => {
     return { refusal, result: running };
   };
 
+  /**
+   * Runs the release `source` over the piece at `link` on the serving
+   * runtime of its space, as a step of a wave whose transaction is the
+   * loop's own bookkeeping, as the serving loop's source transitions are.
+   * A serving runtime's writes reach the store as the wave's `derived`
+   * commit, as in production. Returns the refusal, if any.
+   */
+  const servedUpdate = (
+    link: NormalizedFullLink,
+    source = SECOND_RELEASE,
+  ): Promise<string | undefined> => {
+    host ??= new ExecutorHost({
+      server,
+      serviceIdentity: service.did(),
+      createRuntime: () => {
+        const storageManager = EmulatedStorageManager.connectTo(server, {
+          as: service,
+        });
+        const runtime = new Runtime({
+          apiUrl: new URL("https://fabric.example/"),
+          storageManager,
+          servingPosture: true,
+          experimental: { serverExecution: true, pieceCreatorRecord: true },
+        });
+        return Promise.resolve({
+          runtime,
+          dispose: async () => {
+            await runtime.dispose();
+            await storageManager.close();
+          },
+        });
+      },
+      policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+    });
+    return host.runLifecycleVerb(link.space, {
+      name: "source-transition",
+      run: async (runtime) => {
+        const compiled = await compile(runtime, source, link.space);
+        const stored = runtime.getCellFromLink<Result>(link);
+        await stored.sync();
+        await runtime.getCellFromLink(getMetaLink(stored, "argument")!).sync();
+        const tx = runtime.edit();
+        runtime.stampServerRun(tx, {
+          actionId: "test-verb/source-transition",
+          kind: "bookkeeping",
+        });
+        const result = runtime.getCellFromLink<Result>(
+          link,
+          compiled.resultSchema,
+          tx,
+        );
+        runtime.run(tx, compiled, undefined, result);
+        runtime.prepareTxForCommit(tx);
+        return (await tx.commit().settled).error?.message;
+      },
+    });
+  };
+
   /** The principals the stored label at `items` of the piece's argument represents. */
   const ownersOfItems = async (
     link: NormalizedFullLink,
@@ -289,6 +354,8 @@ describe("cfc-creator-owner-binding", () => {
   });
 
   afterEach(async () => {
+    await host?.close();
+    host = undefined;
     for (const cancel of cancels) cancel();
     for (const runtime of runtimes) {
       await runtime.idle();
@@ -341,8 +408,11 @@ describe("cfc-creator-owner-binding", () => {
     expect(await ownersOfItems(link)).toEqual([bob.did()]);
   });
 
-  it("records the space's owner on a space root with no record at its next source transition, and binds the field to them", async () => {
-    // A space alice owns, whose root bob's runtime moves to the next release.
+  it("records no creator on a space root with no record at its next source transition, and leaves the field to its first writer", async () => {
+    // Which piece is a space's root is the space cell's `defaultPattern`,
+    // which any writer of the space may point at a piece of their own, so a
+    // root's access-list owner is no evidence it created the piece.
+
     const owned = await managers[0].createSpace({ [alice.did()]: "OWNER" });
     const legacy = connect(alice, { pieceCreatorRecord: false });
     const compiled = await compile(legacy, FIRST_RELEASE, owned);
@@ -356,28 +426,51 @@ describe("cfc-creator-owner-binding", () => {
     legacy.getSpaceCell(owned, undefined, tx).key("defaultPattern").set(result);
     expect((await tx.commit().settled).error).toBeUndefined();
     const link = result.getAsNormalizedFullLink();
+
+    expect(await servedUpdate(link)).toBeUndefined();
+
     expect(await creatorOf(link)).toBeUndefined();
-
-    const theirs = await update(member, link);
-    expect(theirs.refusal).toBeUndefined();
-
-    expect(await creatorOf(link)).toBe(alice.did());
-    expect(await ownersOfItems(link)).toEqual([alice.did()]);
-    await add(member, theirs.result, "forged");
-    expect(await itemsOf(link)).toEqual([]);
+    expect(await ownersOfItems(link)).toEqual([]);
   });
 
-  it("records the one principal a piece with no record's owned fields name at its next source transition, and binds the field to them", async () => {
+  for (
+    const [performer, perform] of [
+      [
+        "a serving runtime",
+        (link: NormalizedFullLink) => servedUpdate(link, LEGACY_SECOND_RELEASE),
+      ],
+      [
+        "the client of the principal its owned fields name",
+        async (link: NormalizedFullLink) =>
+          (await update(client, link, LEGACY_SECOND_RELEASE)).refusal,
+      ],
+    ] as const
+  ) {
+    it(`records no creator on a piece with no record at a source transition ${performer} makes, whatever its owned fields name`, async () => {
+      // A co-writer of the space can point a piece of theirs at another
+      // principal's owner-labeled documents, so those labels are no evidence
+      // of who created the piece.
+
+      const legacy = connect(alice, { pieceCreatorRecord: false });
+      const link = await createPiece(legacy, LEGACY_RELEASE);
+
+      expect(await perform(link)).toBeUndefined();
+
+      expect(await creatorOf(link)).toBeUndefined();
+      expect(await ownersOfItems(link)).toEqual([]);
+    });
+  }
+
+  it("leaves the field a source transition another member's client makes on a piece with no record to its first writer", async () => {
     const legacy = connect(alice, { pieceCreatorRecord: false });
     const link = await createPiece(legacy, LEGACY_RELEASE);
-    expect(await creatorOf(link)).toBeUndefined();
 
     const theirs = await update(member, link, LEGACY_SECOND_RELEASE);
     expect(theirs.refusal).toBeUndefined();
 
-    expect(await creatorOf(link)).toBe(alice.did());
-    expect(await ownersOfItems(link)).toEqual([alice.did()]);
-    await add(member, theirs.result, "forged");
-    expect(await itemsOf(link)).toEqual([]);
+    expect(await creatorOf(link)).toBeUndefined();
+    await add(member, theirs.result, "theirs");
+    expect(await itemsOf(link)).toEqual(["theirs"]);
+    expect(await ownersOfItems(link)).toEqual([bob.did()]);
   });
 });

@@ -1,10 +1,10 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
+import { describe, it } from "@commonfabric/test-support/test";
 import { join } from "@std/path";
 
 import type {
@@ -1577,7 +1577,9 @@ describe("local-jobs/lane", () => {
           tools: [...ASK.tools, "delegate_task"],
           subagentProfiles: ["browser"],
         });
-        const open = host.perform({ action: "open", url: "https://a.test" });
+        const open = host.perform({
+          operation: { action: "open", url: "https://a.test" },
+        });
         run.settle({ outcome: "cancelled" });
         await reached(store, id, "cancelled");
         expect(await open).toEqual({

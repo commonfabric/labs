@@ -27,7 +27,11 @@ import {
   startServerExecutionHost,
   stopServerExecutionHost,
 } from "@/lib/server-execution.ts";
-import { listenForHeapProfileSignal } from "@/lib/heap-profiles.ts";
+import { createHeapProfileSignal } from "@/lib/heap-profiles.ts";
+import {
+  startIndexedCollectionHost,
+  stopIndexedCollectionHost,
+} from "@/lib/indexed-collection-host.ts";
 import { shutdownOpenTelemetry } from "@/lib/otel.ts";
 import { lifecycleRequestHandler } from "@/lib/pattern-lifecycle-handler.ts";
 import {
@@ -54,7 +58,10 @@ if (import.meta.main) {
   const shutdown = createShutdown({
     abort: () => ac.abort(),
     memoryServer,
-    stopServingHost: stopServerExecutionHost,
+    stopServingHost: async () => {
+      await stopServerExecutionHost();
+      await stopIndexedCollectionHost();
+    },
     closeMemory: () => memory.close(),
     flushTelemetry: shutdownOpenTelemetry,
     limitMs: 10_000,
@@ -63,7 +70,7 @@ if (import.meta.main) {
   });
   Deno.addSignalListener("SIGINT", shutdown.handle);
   Deno.addSignalListener("SIGTERM", shutdown.handle);
-  await listenForHeapProfileSignal({
+  const heapProfiles = createHeapProfileSignal({
     directory: Deno.env.get("HEAP_PROFILE_DIR") ||
       `${Deno.env.get("TMPDIR") || "/tmp"}/toolshed-heap-profiles`,
     sampleMainThread: env.HEAP_PROFILE_MAIN_THREAD,
@@ -73,11 +80,14 @@ if (import.meta.main) {
     log,
     error,
   });
+  Deno.addSignalListener("SIGUSR2", heapProfiles.handle);
+  await heapProfiles.sampling;
 
   // This process's runtimes: the webhook runtime and, under
-  // EXPERIMENTAL_SERVER_EXECUTION, the serving loop's host. Both address
-  // their own pattern-source, compile and API requests to API_URL, or to
-  // API_INTERNAL_URL when that is set (lib/internal-api-origin.ts).
+  // EXPERIMENTAL_SERVER_EXECUTION, the serving loop's host, or without it
+  // the indexed-collection host. Each addresses its own pattern-source,
+  // compile and API requests to API_URL, or to API_INTERNAL_URL when that is
+  // set (lib/internal-api-origin.ts).
   const startProcessRuntimes = () => {
     const fetch = selfDirectedFetch(env);
     runtime = startRuntimes({
@@ -114,6 +124,7 @@ if (import.meta.main) {
       log,
       error,
     });
+    startIndexedCollectionHost({ server: memoryServer, identity, config: env });
   };
 
   const serve = (onListening?: () => void) =>

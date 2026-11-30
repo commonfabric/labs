@@ -809,9 +809,10 @@ export const identityOfScopeKey = (
  *   to prevent).
  * - ATTRIBUTION — `actingUser`/`actingSession`, the acting identity of the
  *   action RUN that produced the write (`action × instance`, never the
- *   action). Recorded, not read: no enforcement path consumes it today
- *   (protocol.md §1 — audit/forensics, and the anticipated signature
- *   graduation).
+ *   action). No enforcement path consumes it (protocol.md §1 —
+ *   audit/forensics, and the anticipated signature graduation). Its one
+ *   reader is the currency index's count of false cleans, which decides
+ *   nothing (serving-loop.md §3b).
  * - PRODUCER — `action`, the durable identity of the action whose run
  *   made the write, the one the run's basis rows are keyed by
  *   (serving-loop.md §3b). With the attribution it names the run, so a
@@ -1314,6 +1315,17 @@ export type SessionOpenResult = {
   /** The kind the space's genesis commit declares, when it declares one. */
   spaceKind?: string;
 
+  /**
+   * Present when the server refuses every write to this space that the
+   * space's access list does not grant (`MEMORY_ACL_MODE=enforce`), so the
+   * list names everyone who may write it, apart from the deployment's service
+   * principals, which hold OWNER on every space. Absent otherwise, and from a
+   * server that predates the field. A pattern reclassification, whose release
+   * rests on the creator alone being able to write, is honored only in a
+   * session whose latest open reported it.
+   */
+  accessListsEnforced?: true;
+
   /** A challenge the connection's next signed request may carry. */
   sessionOpen: SessionOpenAuthMetadata;
 
@@ -1750,6 +1762,14 @@ export type HelloOkMessage = {
   protocol: typeof MEMORY_PROTOCOL;
   flags: WireMemoryProtocolFlags;
   sessionOpen?: SessionOpenAuthMetadata;
+
+  /**
+   * The most slots the server reads in one message from this connection's
+   * client, when it was given a limit other than
+   * {@link MAX_UNTRUSTED_MESSAGE_SLOTS}. Absent, the limit is that default.
+   * A direct client holds its own requests to it.
+   */
+  messageSlots?: number;
 };
 
 export type SessionOpenChallenge = {
@@ -1930,8 +1950,11 @@ export type SessionOpenRequest = {
 
   /**
    * The authenticated principal of the connection the session opens as. A
-   * request naming one carries no signature of its own, and the server reads
-   * neither `invocation` nor `authorization` from it.
+   * request naming one carries no signature of its own: the server reads no
+   * `invocation` from it, and from `authorization` only `proofs`, a proof
+   * chain the request may present (04-protocol.md section 4.5.1), which is
+   * also the one `authorization` a routed open may carry
+   * (`carriesOnlySessionOpenProofs`).
    */
   principal?: string;
 
@@ -3324,12 +3347,15 @@ export function resetMessageCompressionConfig(): void {
 
 /**
  * Ambient server behavior for own-write echo on sync frames (CT-1965): a
- * session's own accepted patch-produced heads ride the covering frame as full
- * post-apply documents, so promotion retires the pending overlay against
- * delivered truth instead of extrapolating merged state it never saw. Set- and
- * delete-produced heads stay elided — the client provably holds their outcome.
- * Off restores full echo suppression (the pre-CT-1965 behavior). Not a
- * protocol capability: every client generation handles the echoed frames.
+ * session's own accepted patch-produced head rides the covering frame as the
+ * full post-apply document, so promotion retires the pending overlay against
+ * delivered truth instead of extrapolating merged state it never saw. The
+ * head is left out where the server can show the session holds the revision
+ * its patches were applied over, since replaying them there yields the head.
+ * Set- and delete-produced heads stay elided — the client provably holds
+ * their outcome. Off restores full echo suppression (the pre-CT-1965
+ * behavior). Not a protocol capability: every client generation handles a
+ * frame with the document and a frame without it.
  */
 export function setOwnWriteEchoConfig(enabled?: boolean): void {
   ownWriteEchoEnabled = enabled ?? true;

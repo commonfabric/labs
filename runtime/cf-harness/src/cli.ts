@@ -148,6 +148,7 @@ import {
   parseAllowedSkillScriptSpec,
   uniqueAllowedSkillScripts,
 } from "./skills/scripts.ts";
+import { parseHarnessReviewedSkills } from "./skills/reviewed-skills.ts";
 import { resolveHarnessSkillsRoot } from "./skills/root.ts";
 import {
   describeHarnessSkillsRoot,
@@ -229,6 +230,7 @@ const CLI_STRING_FLAGS = [
   "focus-root",
   "allow-tool",
   "allow-skill-script",
+  "reviewed-skills",
   "allow-subagent-profile",
   "output-mode",
   "prompt-slot-role",
@@ -488,8 +490,9 @@ export interface RunCfHarnessCliDependencies
   sandboxHomeDir?: string;
 
   /**
-   * Platform whose default sandbox runtime applies to a run that names none;
-   * the one this process runs on when absent.
+   * Platform whose default sandbox runtime applies to a run that names none,
+   * and whose program opens a URL in a browser; the one this process runs on
+   * when absent.
    */
   platform?: SandboxPlatform;
 
@@ -551,7 +554,17 @@ export interface RunCfHarnessCliDependencies
     credentialOwner: HarnessCredentialOwnerRef;
     loom: boolean;
   }) => HarnessModelClient | Promise<HarnessModelClient>;
-  openUrl?: (url: string) => void | Promise<void>;
+  /**
+   * Runs the program that opens a URL in a browser;
+   * {@link runCfHarnessOpenUrlCommand} when absent.
+   */
+  runOpenUrlCommand?: (command: CfHarnessCommand) => void | Promise<void>;
+
+  /**
+   * The skills tree of the checkout the harness runs out of, read when no
+   * `--skills-root` is given; the tree above this module when absent.
+   */
+  checkoutSkillsRoot?: () => string | undefined;
   registerSignalHandler?: (
     signals: readonly CfHarnessCliSignal[],
     handler: CfHarnessCliSignalHandler,
@@ -663,7 +676,7 @@ Options:
   --workspace <path>            Workspace host path (defaults to current directory)
   --cwd <path>                  Initial working directory inside the workspace
   --focus-root <path>           Narrow exploration to a workspace subpath when possible
-  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
+  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | pattern_preview | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
                                 run_pattern, assign_slug, resolve_piece, call_verb, read_value, and acquire_skill additionally require the three --fabric-* session flags,
                                 search_patterns and record_feedback require --pattern-index-url,
                                 search_skills and acquire_skill require --skills-registry-url,
@@ -676,6 +689,9 @@ Options:
   --allow-skill-script <spec>   Allow one exact skill script (repeatable: skill:scripts/path,
                                 where skill is a registry name or an acquired pin owner/repo/slug@<commit sha>;
                                 a registry name requires --skills-root, a pin does not)
+  --reviewed-skills <path>      JSON file of reviewed skill bundles and the verifiers this run
+                                accepts. A child handed an acquired skill one of them fully
+                                covers keeps the delegating run's authority instead of quote
   --allow-subagent-profile <p>  Authorize delegate_task to spawn a profile (repeatable: default | browser | web_fetch | web_search)
   --output-mode <mode>          operator | batch (default: operator)
   --stream-events               Print transcript events as they happen
@@ -914,6 +930,7 @@ const CLI_PARENT_TOOL_IDS = [
   "search_skills",
   "acquire_skill",
   "research",
+  "pattern_preview",
 ] as const satisfies readonly BuiltinToolId[];
 
 const uniqueStrings = <T extends string>(
@@ -1440,22 +1457,17 @@ const parseStructuredResultConfig = async (
     (schemaFile !== undefined
       ? await options.readTextFile(schemaFile)
       : undefined);
-  // Continuation resolves the recorded schema before constructing an engine.
-  if (rawSchema === undefined && typeof args["continue-run"] === "string") {
-    return {
-      path: structuredResultPath,
-      sandboxPath: structuredResultPathResolution!.sandboxPath,
-    };
-  }
-  if (rawSchema === undefined) {
-    throw new Error(
-      "--structured-result-path requires --structured-result-schema or --structured-result-schema-file",
-    );
-  }
   const parsed = parseStructuredResultSchema(rawSchema, {
     label: "--structured-result-schema",
   });
   if (parsed === undefined) {
+    // Continuation resolves the recorded schema before constructing an engine.
+    if (typeof args["continue-run"] === "string") {
+      return {
+        path: structuredResultPath,
+        sandboxPath: structuredResultPathResolution!.sandboxPath,
+      };
+    }
     throw new Error(
       "--structured-result-path requires --structured-result-schema or --structured-result-schema-file",
     );
@@ -1617,6 +1629,7 @@ export const parseCfHarnessCliArgs = async (
     | "sandboxSelectionFlags"
     | "providerSettingsStore"
     | "reportProgress"
+    | "checkoutSkillsRoot"
   > = {},
 ): Promise<CfHarnessCliConfig | { help: true }> => {
   const normalizedArgv = argv[0] === "--" ? argv.slice(1) : argv;
@@ -1690,7 +1703,10 @@ export const parseCfHarnessCliArgs = async (
   // is not what an operator who passed no flag asked for. The default is the
   // checkout the harness runs out of, as the documentation corpus resolves its
   // own.
-  const skillsRootRecord = resolveHarnessSkillsRoot(configuredSkillsRoot);
+  const skillsRootRecord = resolveHarnessSkillsRoot(
+    configuredSkillsRoot,
+    deps.checkoutSkillsRoot,
+  );
   const skillsRoot = skillsRootRecord?.hostPath;
   // Naming no root is not the same as wanting none: the default comes from the
   // checkout the harness runs out of, applied where every surface resolves its
@@ -1960,6 +1976,11 @@ export const parseCfHarnessCliArgs = async (
     );
   }
   const readTextFile = deps.readTextFile ?? Deno.readTextFile;
+  const reviewedSkills = typeof args["reviewed-skills"] === "string"
+    ? parseHarnessReviewedSkills(
+      JSON.parse(await readTextFile(resolve(cwd, args["reviewed-skills"]))),
+    )
+    : undefined;
   const loomAuthoring = await readLoomAuthoringConfig(
     typeof args["loom-authoring-config"] === "string"
       ? args["loom-authoring-config"]
@@ -2253,6 +2274,7 @@ export const parseCfHarnessCliArgs = async (
     skillNames,
     allowSkillScripts: args["allow-skill-scripts"] === true,
     allowedSkillScripts,
+    ...(reviewedSkills !== undefined ? { reviewedSkills } : {}),
     skillScriptExecutionTarget,
     skillCatalogEnabled: args["no-skill-catalog"] !== true,
     ...(typeof args.model === "string"
@@ -2662,11 +2684,23 @@ const appendStructuredResultInstructions = (
   }
   lines.push(
     "- Object schemas are closed by default: include only properties the schema declares unless it explicitly allows additional properties.",
-    "",
-    "Result schema (JSON):",
-    JSON.stringify(structuredResult.schema),
+    "- The result schema follows these instructions as a message of its own.",
   );
 };
+
+/**
+ * The run's result schema as a system message of its own, sent after the
+ * system prompt, or `undefined` when the run configures none. The schema is
+ * commonly different in every run while the prompt before it is the same, and
+ * a provider that caches through message ends can reuse the prompt only when
+ * it ends where the runs stop agreeing (`toResponsesInput`).
+ */
+export const buildStructuredResultSchemaPrompt = (
+  structuredResult: CfHarnessStructuredResultConfig | undefined,
+): string | undefined =>
+  structuredResult === undefined
+    ? undefined
+    : `Result schema (JSON):\n${JSON.stringify(structuredResult.schema)}`;
 
 const appendHostMountInstructions = (
   lines: string[],
@@ -2731,9 +2765,10 @@ export const buildCfHarnessOperatorSystemPrompt = (
     "- Stop once you have enough evidence to answer.",
   ];
   appendHostMountInstructions(lines, config);
-  // The caller's instructions come before the result contract: a caller's
-  // standing instructions are commonly the same in every run while its result
-  // schema is per call, and the provider caches only the prefix runs share.
+  // The caller's standing instructions come before the result contract, which
+  // carries no schema: the schema is its own system message
+  // (`buildStructuredResultSchemaPrompt`), so the prompt is the same in every
+  // run of a caller whose schema is per call.
   appendAdditionalInstructions(lines, config.systemPrompt);
   appendStructuredResultInstructions(
     lines,
@@ -2780,9 +2815,10 @@ export const buildCfHarnessBatchSystemPrompt = (
     lines.push("");
     appendHostMountInstructions(lines, config);
   }
-  // The caller's instructions come before the result contract: a caller's
-  // standing instructions are commonly the same in every run while its result
-  // schema is per call, and the provider caches only the prefix runs share.
+  // The caller's standing instructions come before the result contract, which
+  // carries no schema: the schema is its own system message
+  // (`buildStructuredResultSchemaPrompt`), so the prompt is the same in every
+  // run of a caller whose schema is per call.
   appendAdditionalInstructions(lines, config.systemPrompt);
   appendStructuredResultInstructions(
     lines,
@@ -3277,19 +3313,31 @@ export const cfHarnessCliInformationalControl = (
   return undefined;
 };
 
+/** A program, and its arguments. */
+export interface CfHarnessCommand {
+  command: string;
+  args: string[];
+}
+
 /** The program, and its arguments, that opens `url` on `os`. */
-export const cfHarnessOpenUrlCommand = (
+const cfHarnessOpenUrlCommand = (
   os: typeof Deno.build.os,
   url: string,
-): { command: string; args: string[] } =>
+): CfHarnessCommand =>
   os === "darwin"
     ? { command: "open", args: [url] }
     : os === "windows"
     ? { command: "cmd", args: ["/c", "start", "", url] }
     : { command: "xdg-open", args: [url] };
 
-const defaultOpenUrl = async (url: string): Promise<void> => {
-  const command = cfHarnessOpenUrlCommand(Deno.build.os, url);
+/**
+ * Runs `command`, a program that opens a URL, with no input or output and
+ * waits for it to end. A program that cannot be started is ignored, as is one
+ * that exits unsuccessfully.
+ */
+export const runCfHarnessOpenUrlCommand = async (
+  command: CfHarnessCommand,
+): Promise<void> => {
   try {
     await new Deno.Command(command.command, {
       args: command.args,
@@ -3628,7 +3676,9 @@ const runCfHarnessAuthCommand = async (
           } else {
             io.stdout(`Open this URL to connect openai-codex:\n${url}\n`);
           }
-          await (deps.openUrl ?? defaultOpenUrl)(url);
+          await (deps.runOpenUrlCommand ?? runCfHarnessOpenUrlCommand)(
+            cfHarnessOpenUrlCommand(deps.platform ?? Deno.build.os, url),
+          );
         },
       });
     }
@@ -3674,8 +3724,15 @@ export const runCfHarnessCli = async (
   // keying its retry policy on the reported code needs to tell them apart.
   let requestAccepted = false;
   let signalCleanup: (() => void) | undefined;
+  const cancelPreview = () => {
+    void activeEngine?.closePatternPreview().catch(() => {});
+  };
   const activateEngine = (engine: CfHarnessEngine) => {
     activeEngine = engine;
+    if (deps.controlSignal?.aborted) cancelPreview();
+    else {deps.controlSignal?.addEventListener("abort", cancelPreview, {
+        once: true,
+      });}
     signalCleanup ??= installCfHarnessSignalHandlers(
       () => activeEngine,
       deps,
@@ -3754,6 +3811,8 @@ export const runCfHarnessCli = async (
       : undefined;
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
+      patternPreview:
+        parsed.allowedToolIds?.includes("pattern_preview") === true,
       ...(deps.browserHost !== undefined
         ? { browserHost: deps.browserHost }
         : {}),
@@ -4059,12 +4118,15 @@ export const runCfHarnessCli = async (
           taskTags: shape.tags,
           taskDomains: shape.domains,
         });
-        if (systemPrompt !== undefined) {
-          continuation.transcript.unshift({
-            role: "system",
-            content: systemPrompt,
-          });
-        }
+        const schemaPrompt = buildStructuredResultSchemaPrompt(
+          effectiveStructuredResult,
+        );
+        continuation.transcript = [
+          ...[systemPrompt, schemaPrompt].flatMap((content) =>
+            content === undefined ? [] : [{ role: "system" as const, content }]
+          ),
+          ...continuation.transcript,
+        ];
       }
       requestAccepted = true;
       const engine = continuedEngine ??
@@ -4072,6 +4134,7 @@ export const runCfHarnessCli = async (
           artifacts.runState,
           resolveStructuredResultConfig(parsed.structuredResult),
         );
+      activateEngine(engine);
       const modelClient = await createSelectedModelClient({
         provider: modelProvider,
         credentialOwner,
@@ -4079,7 +4142,6 @@ export const runCfHarnessCli = async (
         harnessHome: parsed.harnessHome,
         deps,
       });
-      activateEngine(engine);
       const loop = createPromptLoop({
         ...sessionOptions,
         engine,
@@ -4252,6 +4314,9 @@ export const runCfHarnessCli = async (
           ),
         ),
         systemPrompt: resolveCfHarnessCliSystemPrompt(promptConfig),
+        systemPromptLayers: [
+          buildStructuredResultSchemaPrompt(effectiveStructuredResult),
+        ].flatMap((layer) => layer === undefined ? [] : [layer]),
         contextMessages: orientContextMessages(contextMessages, shape),
         model: parsed.model,
         maxModelTurns: parsed.maxModelTurns,
@@ -4319,6 +4384,11 @@ export const runCfHarnessCli = async (
     );
     return 1;
   } finally {
-    signalCleanup?.();
+    deps.controlSignal?.removeEventListener("abort", cancelPreview);
+    try {
+      await activeEngine?.closePatternPreview();
+    } finally {
+      signalCleanup?.();
+    }
   }
 };

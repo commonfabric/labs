@@ -824,6 +824,13 @@ The current package provides:
   registry digest fields, and the invocation is labeled with confidentiality
   alone, because a non-empty `integrity` array in `cfcInputLabels` makes the
   sandbox fail to start (CT-2302);
+- sealed skill-script runs: in a run whose engine built its own runsc runtime, a
+  sandbox-target call the run would not admit as a side effect, naming no `cwd`,
+  runs on a runtime built for the one call with network mode `none`, no fabric
+  mount, every mount read-only and the artifact root hidden, and is classed
+  `read`, so a `quote`-bound child runs it under `enforce-explicit`. A call the
+  run admits runs unsealed, as before. The record says `sealed` and names the
+  root filesystem path, not a measured image digest;
 - recoverable rejection of a malformed tool call: a name no tool answers to,
   arguments that are not a JSON object, or a `delegate_task` argument of the
   wrong shape comes back as a `cf-harness.invalid-tool-call` tool result naming
@@ -930,8 +937,14 @@ The current package provides:
   injected as a `<skill_context source="handle:<token>">` block beside the
   profile preload; it bypasses the registry — no resource index, name-based
   selection retired for the delegated path — and the child's activation records
-  `source: "skill-handle"` with the token and the digest of the injected text.
-  Where the handle came from an acquisition, the context header carries its
+  `source: "skill-handle"` with the token, the digest of the injected text, and
+  `cfcPromptRole: "quote"`. The child runs with its prompt-slot binding lowered
+  to `quote`, so a parent's `direct-command` does not reach it: under
+  `enforce-explicit` it may only read, and under `enforce-strict` it may call
+  only its return channels. A child whose acquired skill an accepted review
+  covers (`--reviewed-skills`) keeps the parent's binding instead, and its
+  manifest records the review as `reviewedSkill`. Where the handle came from an
+  acquisition, the context header carries its
   `pin="owner/repo/slug@<commit sha>"` for `run_skill_script`, and the child
   mounts that one skill's acquired scripts read-only at `/acquired-skill` and no
   other skill's, in a sandbox of its own built from the parent's configuration

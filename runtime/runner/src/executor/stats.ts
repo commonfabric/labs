@@ -255,6 +255,10 @@ export type ServingLoopStats = {
    * has learned the scope, so the retry emits correctly attributed.
    * Never silently sessionless. Counted per refusal. */
   earlyEmitRefusals: number;
+  /** Contributions the session-ceiling guard refused: a shared instance
+   * read without its session's read ceiling and then discovered session
+   * scope (wave.ts `sealedOutsideSessionCeiling`). */
+  sessionCeilingRefusals: number;
 
   /** Fan-out stage B's ARRIVAL RE-ARMS (design §A): demand-registry
    * passes that found a new (principal, session) demander for a root
@@ -381,12 +385,24 @@ export type ServingLoopStats = {
      * found: `no-record`, `marked`, `other-epoch` (the root's piece), and
      * `unvouched-instance`, `absent-owned`,
      * `owner-not-clean` (a demanded instance of the piece or of one beneath
-     * it). */
+     * it). A `skip` loop adds `stale-upstream`: the roots a judgment found
+     * stale only through what is upstream of them, which it loads as it
+     * loads a refused root and a `start-upstream` loop would have held. No
+     * other mode counts under that reason. */
     refused: Record<string, number>;
 
-    /** Roots left unloaded and unstarted on that judgment, which only the
-     * `skip` mode does, counted once each time a root is first left. */
+    /** Roots left unloaded and unstarted on that judgment, which the `skip`
+     * and `start-upstream` modes do, counted once each time a root is first
+     * left. */
     servedFromStore: number;
+
+    /** Roots a judgment found to be documents a structure load starts no
+     * piece from: no `computed:` id, and a stored space instance that is
+     * absent or carries neither a `result` field nor a pattern pointer.
+     * Counted at each judgment that found it so, under every mode. The
+     * `skip` and `start-upstream` modes park each one as that load would,
+     * without the load; `record` loads it. */
+    plainRoots: number;
 
     /** Roots a judgment had left unloaded that were then loaded: an input
      * marked the piece, or a session's demand reached an instance the
@@ -405,11 +421,48 @@ export type ServingLoopStats = {
      * commit reports. */
     expiryWakes: number;
 
-    /** Pieces the index held clean that wrote an instance they vouched for
-     * again, to a value other than the one it held, with no input of theirs
-     * changed. Each one is a judgment that would have served a stale
-     * value. */
+    /** Pieces the index held clean that wrote an instance they answered
+     * for again, one a slice vouches for at its own key or decides at
+     * another, to a value other than the one it held, with no input of
+     * theirs changed: no revision above a read row of theirs wrote a path
+     * the row names or touched every path. Each one is a judgment that
+     * would have served a stale value. */
     falseClean: number;
+
+    /** Pieces that would have been counted in `falseClean` but for an
+     * input whose revisions above its row were too many to read what they
+     * wrote, so the count cannot say whether one of them changed it. */
+    falseCleanUndecided: number;
+
+    /** Rows of the index that an advance of its marks found a revision
+     * above and not ahead of: the revision wrote no path the row names
+     * (serving-loop.md §3b). Each one is a mark the index did not make. */
+    pathSpared: number;
+
+    /** Instances an advance found with revisions above the cursor that
+     * touched every path, counted where a row behind them names paths, by
+     * the reason of the newest such revision: `set`, `delete`, `first` (the
+     * instance did not exist), `root-field` (a write to a root field that
+     * is neither `value` nor a record-only field, or to the document's
+     * root), `unreadable` (operations whose paths are not read) and
+     * `revisions` (past the bound on what is read). */
+    pathWhole: Record<string, number>;
+
+    /** Read rows stored with no paths, by reason: `root` for a deep read of
+     * the document's root, a row shortened to it among them, and `none` for
+     * a read the snapshot named no paths for. */
+    pathRowsWhole: Record<string, number>;
+
+    /** Read rows stored with a path shortened to fit the bound on the
+     * paths a row holds and the bytes they take. */
+    pathRowsShortened: number;
+
+    /** The bytes of paths stored in read and vouch rows. */
+    pathBytes: number;
+
+    /** The microseconds advances spent reading what revisions wrote and
+     * deciding rows by it, the marks they set included. */
+    advancePathMicros: number;
 
     /** Rows of demand the loops offer to carry into other spaces now: an
      * instance there that a run here read, with a client session whose
@@ -420,17 +473,19 @@ export type ServingLoopStats = {
     /** Rows of carried demand the space they were sent to refused. */
     carriedRefused: number;
 
-    /** Roots a `skip` loop left unloaded because what the store held of
-     * them was stale only through what is upstream: starting their own
-     * piece would not have made them current, so the loop started the
-     * pieces upstream instead (serving-loop.md §1). */
+    /** Roots a `start-upstream` loop left unloaded because what the store
+     * held of them was stale only through what is upstream: starting their
+     * own piece would not have made them current, so the loop started the
+     * pieces upstream instead (serving-loop.md §1). Zero under `skip` and
+     * under `record`. */
     heldUpstream: number;
 
     /** Pieces, each one whose slices hold a root or one that runs, that
      * the loop gave up waiting on what is upstream of: no piece named for
      * one could be started, or each ran and was recorded and it was stale
      * still. A root is loaded as a refused one is once every piece that
-     * holds it was given up on. */
+     * holds it was given up on. Zero under `skip`, which waits on nothing
+     * upstream. */
     upstreamAbandoned: number;
   };
 
@@ -529,6 +584,13 @@ export type ServingLoopStats = {
      * that grows without `processed` settling names a drain copy that
      * never completes. */
     drainInFlightSkips: number;
+
+    /** Events whose handler's run held the thread of a serving worker the
+     * pool ended, which the drain sealed with the error as their
+     * consequence instead of running the handler again (events.md §5).
+     * Counted at the decision, so a seal whose wave is refused counts again
+     * when the next pass seals it. */
+    failedWithWorker: number;
 
     /** OW45 arm-B round: entries stuck at the drain's PRE-QUEUE
      * deferral barrier (a lagging sidecar view, a failing sidecar
@@ -862,13 +924,39 @@ export type ServingLoopStats = {
    * already serving another space because the pool was at its cap, and
    * `heapLimited` the workers, among the `failed` ones, that reached their
    * heap limit. `heapStopped` is how many spaces are on no worker now because
-   * a worker they were alone on reached its heap limit.
+   * a worker they were alone on reached its heap limit. `running` lists the
+   * workers whose run beacon showed a run holding the thread at the
+   * watchdog's last check (serving-loop.md §2, "The watchdog").
    */
   workers: {
     serving: number;
     spare: number;
     parked: number;
     heapUsed: number;
+
+    /** One entry per worker whose thread a run held at the last check. */
+    running: Array<{
+      /** The spaces placed on the worker. */
+      spaces: string[];
+
+      /**
+       * The space whose runtime runs it, the scheduler's id for the action
+       * (the key of its row in `actions`), the action's module or pattern
+       * name and its piece where known, and the event of a served handler's
+       * run; absent until the worker's notice naming the run has arrived.
+       */
+      space?: string;
+      action?: string;
+      name?: string;
+      piece?: string;
+      eventId?: string;
+
+      /** How many of the watchdog's checks in a row have found the run. */
+      checks: number;
+
+      /** The reads the run had made at the last check. */
+      reads: number;
+    }>;
     started: number;
     retired: number;
     evicted: number;
@@ -877,6 +965,70 @@ export type ServingLoopStats = {
     heapLimited: number;
     heapStopped: number;
   };
+
+  /**
+   * The actions that have cost the serving runtimes the most wall time, most
+   * expensive first, as `action-costs.ts` keeps them. A listed action's time
+   * is counted from the run that gave it a row. A row is unlisted because the
+   * list is bounded or because a host stopped tracking it. An action whose
+   * run is still going has no row yet.
+   */
+  actions: {
+    /** The listed actions, most total wall time first. */
+    entries: ServingActionCost[];
+
+    /**
+     * How many action rows are not listed: rows a host gave up for a costlier
+     * action, and rows past the list's bound.
+     */
+    dropped: number;
+
+    /** The wall time of the unlisted actions and of runs no row took. */
+    droppedMs: number;
+  };
+};
+
+/**
+ * What one action has cost the serving runtimes of one space. The times are
+ * wall times in milliseconds, from the start of a run to the end of its
+ * last await.
+ */
+export type ServingActionCost = {
+  /** The space whose serving runtime ran the action. */
+  space: string;
+
+  /** The scheduler's id for the action. */
+  action: string;
+
+  /** The result cell of the piece the action belongs to. */
+  piece?: string;
+
+  /** The name of the pattern the action belongs to. */
+  pattern?: string;
+
+  /** The name of the module the action runs. */
+  module?: string;
+
+  /** Where the action is authored, as `cf:module/<identity>/<path>:<l>:<c>`. */
+  src?: string;
+
+  /** How many of the action's runs have ended. */
+  runs: number;
+
+  /**
+   * How many of those runs a change to the action's inputs caused, a retry of
+   * such a run included.
+   */
+  inputRuns: number;
+
+  /** The wall time of all those runs together. */
+  totalMs: number;
+
+  /** The wall time of the longest of those runs. */
+  longestMs: number;
+
+  /** The wall time of the latest of those runs. */
+  lastMs: number;
 };
 
 /** How many rows each of the bounded settle series keeps. */
@@ -913,6 +1065,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
   warmRequests: 0,
   undemandedNarrowingRuns: 0,
   earlyEmitRefusals: 0,
+  sessionCeilingRefusals: 0,
   demandArrivals: 0,
   watermarkLag: 0,
   demand: {
@@ -941,10 +1094,18 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     servable: 0,
     refused: {},
     servedFromStore: 0,
+    plainRoots: 0,
     rearmed: 0,
     indexWakes: 0,
     expiryWakes: 0,
     falseClean: 0,
+    falseCleanUndecided: 0,
+    pathSpared: 0,
+    pathWhole: {},
+    pathRowsWhole: {},
+    pathRowsShortened: 0,
+    pathBytes: 0,
+    advancePathMicros: 0,
     carried: 0,
     carriedRefused: 0,
     heldUpstream: 0,
@@ -958,6 +1119,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     coalescedPerWaveMax: 0,
     skippedIdempotent: 0,
     drainInFlightSkips: 0,
+    failedWithWorker: 0,
     preQueueDeferralStuck: 0,
     visibilityBarriers: 0,
     visibilityRecoveries: 0,
@@ -1016,6 +1178,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     spare: 0,
     parked: 0,
     heapUsed: 0,
+    running: [],
     started: 0,
     retired: 0,
     evicted: 0,
@@ -1024,6 +1187,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     heapLimited: 0,
     heapStopped: 0,
   },
+  actions: { entries: [], dropped: 0, droppedMs: 0 },
 });
 
 type ActiveDeliveryCheckpointStat = {
@@ -1102,12 +1266,13 @@ export const bumpDerivedCommits = (
 };
 
 /** The counters without the settle blocks, whose series cost about as much
- * to post as a wave commit. A serving worker posts these ahead of each wave
+ * to post as a wave commit, and without the action costs, which are ranked
+ * when they are read. A serving worker posts these ahead of each wave
  * commit, so a client that has seen the commit reads counts that include
  * what the wave counted before its commit. */
 export type ServingLoopCounters = Omit<
   ServingLoopStats,
-  "settle" | "settleAdvances"
+  "settle" | "settleAdvances" | "actions"
 >;
 
 // One provider per process (the ExecutorHost registers itself); the

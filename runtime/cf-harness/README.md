@@ -176,6 +176,8 @@ What works today:
     Access lease; see [A browser host](#a-browser-host))
   - `read_file`
   - `view_image`
+  - `pattern_preview` (explicit root-job grant with a native service observation
+    and prepared preview mounts)
   - `web_fetch` (explicit parent allowlist or `web_fetch` subagent profile only)
   - `read_skill_resource`
   - `run_skill_script` (a registry skill's script, or an acquired skill's, named
@@ -729,11 +731,15 @@ The API gateway's default cache mode remains the provider's implicit mode.
 Explicit mode pins a breakpoint to the first user-message prefix, which is
 stable while the harness appends assistant and tool messages. Use identical
 prompts and tool surfaces when comparing modes, since exact prefix identity is
-required for a cache hit. The ChatGPT/Codex subscription backend rejects the API
-`prompt_cache_options` field, so `--prompt-cache-mode` is not supported with
-`--model-provider openai-codex`; that provider continues to use implicit caching
-with stable affinity and reports the resulting cache usage. OpenAI documents the
-current cache fields and semantics in its
+required for a cache hit. In implicit mode a later request reuses a prompt only
+through the end of a whole message: the Responses providers send the first
+system message as `instructions` and each later one as its own developer
+message, and a batch run's result schema is the last of them, so runs that
+differ only in schema share the prompt before it. The ChatGPT/Codex subscription
+backend rejects the API `prompt_cache_options` field, so `--prompt-cache-mode`
+is not supported with `--model-provider openai-codex`; that provider continues
+to use implicit caching with stable affinity and reports the resulting cache
+usage. OpenAI documents the current cache fields and semantics in its
 [prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching).
 
 ChatGPT/Codex subscription mode is a separate, explicit provider. It does not
@@ -1355,6 +1361,15 @@ executes. With no policy named, it uses the one at
 `$HOME/.local/share/runsc-cfc/cfc-policy.json` where that file exists. That is
 the only default of a named `runsc`; the store's own `policy.json` is a default
 of the runtime macOS defaults to and of no other.
+
+A pattern author granted `pattern_preview` gets an offline Toolshed and two
+browsers for the lifetime of its root job. Its input and artifact transfers run
+in the author's normal enforcing sandbox. The host can release a complete worker
+reply only after a live observation from its dedicated sentry confirms that the
+guest has remained public. Compatible source updates retain the piece's state.
+Deploying again opens a fresh piece in the same space. The model can read saved
+screenshots with `view_image`. The worker requires the prepared pattern-build
+package cache and a native runtime with `state --cfc-service-observation`.
 
 `bash` takes an optional `session`, in a run whose CFC enforcement mode allows
 one and whose network is not `pasta`'s, which Linux's default network is
@@ -3178,6 +3193,18 @@ allows. A delegation to another profile is refused, and recorded among the run's
 failures as `subagent_profile_not_allowed`; the model reads the refusal and the
 run goes on, so that kind is never the run's `primaryFailure`.
 
+The `image-review` profile takes an ordered list of `imageOutputIds` from
+earlier `view_image` calls in the same run. Each ID names the exact pixels
+released by the sandbox and attached to the author's turn. Give the child a goal
+describing those frames and optional author-visible supporting text in
+`context`. It receives them on its first turn, has no tools and returns prose in
+`subagent.summary`. The harness checks the child's confidentiality against the
+author's prior observations and configured read ceiling before releasing the
+reply. An opaque or truncated image read supplies no frame. An image shown
+without a CFC receipt in observe or disabled mode is ineligible. The default
+profile still accepts a caller's `returnSchema` for closed choices such as focus
+and frame.
+
 The browser profile is the only path to the `browser` tool. The tool drives the
 host `agent-browser` CLI one structured action per call, while the parent still
 receives only the normal sanitized subagent result. Together with the profile's
@@ -3276,13 +3303,15 @@ deno task run -- \
 ### A browser host
 
 A run may instead have a browser host attached: a trusted component, such as the
-Weaver, that owns a web engine, shows its page to the owner, and executes the
-`browser` tool's operations in the one session it holds for the run. The
-protocol is `src/contracts/browser-host.ts` (`HarnessBrowserHost`), and the
-tool's host backend is `src/tools/browser-host-backend.ts`. The interactive chat
-service takes a host per turn (`startTurn`'s `attached.browserHost`), which is
-how the console's [browser host routes](console/README.md#browser-hosts) reach
-it.
+Weaver, that owns a web engine, shows its pages to the owner, and executes the
+`browser` tool's operations in the run's unnamed session. The protocol also lets
+a run open further sessions, each either read-only or locked to one site.
+Operations on different sessions run concurrently, and operations on one session
+run in order. The protocol is `src/contracts/browser-host.ts`
+(`HarnessBrowserHost`), and the tool's host backend is
+`src/tools/browser-host-backend.ts`. The interactive chat service takes a host
+per turn (`startTurn`'s `attached.browserHost`), which is how the console's
+[browser host routes](console/README.md#browser-hosts) reach it.
 
 With a host, the tool offers more than a lease does, and the model is offered
 the host's descriptor rather than the lease's: `back`, `forward`, `reload`,

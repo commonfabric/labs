@@ -42,6 +42,8 @@ was last checked against the code.
 | [`sharedMemoryConnection`](#sharedmemoryconnection) | `EXPERIMENTAL_SHARED_MEMORY_CONNECTION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment, and an explicit build define of the same name overrides it | off | Bernhard Seefeld (2026-09-29) | turn on once a deployment's routing serves a connection carrying several spaces, then delete the flag and the connection-per-space path | implemented, off by default |
 | [`localFold`](#localfold) | `EXPERIMENTAL_LOCAL_FOLD` env / shell build define, or `RuntimeOptions.experimental` | off | Robin McCollum (2026-10-14) | decide between the fold and reverting a refused derived write, then delete the flag and the losing arm | implemented, off by default |
 | [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | off | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, off by default |
+| [`cfcCommittedSubjectCandidates`](#cfccommittedsubjectcandidates) | `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | alex-claude (2026-11-26) | graduate once [specs pull request 110](https://github.com/commonfabric/specs/pull/110) merges and the kernel is re-derived at the reconciled pin, then delete the flag | implemented, on by default |
+| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, off by default, experiment only |
 | [`instanceNames`](#instancenames) | `RuntimeOptions.experimental` only (mapped `null` in the canonical env registry); the shell adopts it from its deployment | off | Dan Bornstein (2026-10-23) | make it reachable on servers, turn deployments' posture on, turn it on, then delete the flag and the positional compile of `const`-bound instances | implemented, off by default, with a runtime whose naming mode differs from its space's refused that space; must not turn on before deployments' posture names instances |
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
@@ -51,7 +53,7 @@ was last checked against the code.
 | [`cfcWriteFloor`](#cfcwritefloor)                                           | `RuntimeOptions.cfcWriteFloor`                                                                                                                  | `enforce`                                                                            | Bernhard Seefeld (#4479)                              | move toward `enforce`                                                                                                                                                                                                             | implemented, on by default at `enforce`                                         |
 | [`cfcTriggerReadGating`](#cfctriggerreadgating)                             | `RuntimeOptions.cfcTriggerReadGating`                                                                                                           | `true`                                                                               | Bernhard Seefeld (#4488)                              | move toward `true`                                                                                                                                                                                                                | implemented, on by default                                                      |
 | [`cfcDecomposedEnvelopes`](#cfcdecomposedenvelopes)                         | `RuntimeOptions.cfcDecomposedEnvelopes`                                                                                                         | `false`                                                                              | Robin McCollum (CT-2062)                              | move toward `true` once every deployed reader resolves the references a stored root carries                                                                                                                                      | implemented, off by default                                                     |
-| [`cfcContentAddressedLabels`](#cfccontentaddressedlabels)                   | `RuntimeOptions.cfcContentAddressedLabels`                                                                                                      | `false`                                                                              | Bernhard Seefeld                                      | move toward `true` once every deployed reader interprets version-2 envelopes                                                                                                                                                     | implemented, off by default                                                     |
+| [`cfcContentAddressedLabels`](#cfccontentaddressedlabels)                   | `RuntimeOptions.cfcContentAddressedLabels`                                                                                                      | `true`                                                                               | Bernhard Seefeld                                      | retire the dial once the default has soaked, so version 2 is the only spelling the persist path writes                                                                                                                           | implemented, on by default                                                      |
 | [`cfcPolicyEvaluation`](#cfcpolicyevaluation)                               | `RuntimeOptions.cfcPolicyEvaluation`                                                                                                            | `enforce`                                                                            | Bernhard Seefeld (#4566)                              | move toward `enforce`                                                                                                                                                                                                             | implemented, on by default at `enforce`                                         |
 | [`cfcDeclaredMonotonicity`](#cfcdeclaredmonotonicity)                       | `RuntimeOptions.cfcDeclaredMonotonicity`                                                                                                        | `observe`                                                                            | Bernhard Seefeld (#4647)                              | `observe` first, then `enforce` (must soak before the §8.12.7 route 2b event ships)                                                                                                                                               | implemented, on by default at `observe`                                         |
 | [`cfcPrefixProvenanceStats`](#cfcprefixprovenancestats)                     | `RuntimeOptions.cfcPrefixProvenanceStats` (per-deployment; not env-wired)                                                                       | `false`                                                                              | Bernhard Seefeld (#4623)                              | stays a measurement opt-in; fold in or remove after Stage 0                                                                                                                                                                       | implemented, off by default, measurement only                                   |
@@ -60,6 +62,7 @@ was last checked against the code.
 | [`syncSchemaTableV2`](#syncschematablev2)                                   | `setSyncSchemaTableConfig()` (negotiated per connection)                                                                                        | on                                                                                   | Ben Follington (#4292)                                | retire the negotiation once every peer speaks v2                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`messageCompressionV1`](#messagecompressionv1)                             | `setMessageCompressionConfig()` (negotiated per connection)                                                                                     | on                                                                                   | PR #6474                                             | retire the rollback switch after the binary WebSocket envelope has field-soaked                                                                                                                                                   | implemented, on by default                                                      |
 | [`MEMORY_RETIRE_BARE_DID_LABELS`](#memory_retire_bare_did_labels) | `MEMORY_RETIRE_BARE_DID_LABELS` env on toolshed (the memory `Server`'s `retireBareDidLabels` option) | on | alex-claude (top/3324) | once deployed stores hold the `store_migration` row, delete the flag and the respelling | implemented, on by default |
+| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | measure a large board's load with the response going in parts, give the routed host split tracking by session so that a routed session's response can go that way too, turn it on, then delete the flag and the walks and sends in one piece | implemented, off by default |
 | [`syncCidReferencesV1`](#synccidreferencesv1) | server: `MEMORY_SYNC_CID_REFERENCES` env on toolshed (the memory `Server`'s `syncCidReferences` option); client: `EXPERIMENTAL_SYNC_CID_REFERENCES` env, or `RuntimeOptions.experimental` (negotiated per connection) | server on, client off | Dan Bornstein (#9719) | measure the bandwidth saved against the extra round trip, then graduate or remove | implemented; servers on, clients off by default |
 | [`ownWriteEcho`](#ownwriteecho)                                             | `setOwnWriteEchoConfig()` (server-side only, not negotiated)                                                                                    | on                                                                                   | Robin McCollum (CT-1965)                              | remove the switch once the echo has field-soaked                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`experimentalConcurrentWatchRefresh`](#experimentalconcurrentwatchrefresh) | `IRemoteStorageProviderSettings`; in the shell, the `commonfabric.concurrentWatchRefresh()` console command (localStorage, per browser profile) | off                                                                                  | Ben Follington (#4937; shell toggle #4974)            | graduate to always-on after live measurement, or remove if superseded                                                                                                                                                             | off by default; acquisition/removal ordering tested; real-latency measurement pending |
@@ -68,7 +71,7 @@ was last checked against the code.
 | [`SERVER_EXECUTION_WORKER`](#server_execution_worker) | `SERVER_EXECUTION_WORKER` env on toolshed | on in toolshed over a file store; off in the test harness's serving memory server | Bernhard Seefeld (the serving loop off the request thread) | soak with the default on, then delete the knob and the in-process arm | implemented, on by default in toolshed |
 | [`SERVER_EXECUTION_OWNER_ROUTING`](#server_execution_owner_routing) | `SERVER_EXECUTION_OWNER_ROUTING` env on toolshed | on in toolshed | Bernhard Seefeld (serve each space from the process that owns it) | delete the knob and the in-process crossings once every process keeps the lease in memory | implemented for every crossing, on by default in toolshed |
 | [`SERVER_EXECUTION_OVERLAP_COMMIT`](#server_execution_overlap_commit) | `SERVER_EXECUTION_OVERLAP_COMMIT` env on toolshed, or `SpaceServerPolicy.overlapWaveCommit` | off | Bernhard Seefeld (the wave commit overlapped with the next cycle) | measure under the worker, flip on where it pays, then delete the knob and the inline arm | implemented, off by default |
-| [`SERVER_EXECUTION_CURRENCY_INDEX`](#server_execution_currency_index) | `SERVER_EXECUTION_CURRENCY_INDEX` env on toolshed (`skip`, `record`, `off`), or `SpaceServerPolicy.currencyIndex` | `skip` on toolshed; none for a policy that sets no mode | Bernhard Seefeld (the currency index of a space's store) | make `skip` the only behavior once deployed spaces have run it with `currency.falseClean` at zero | implemented, on by default on toolshed |
+| [`SERVER_EXECUTION_CURRENCY_INDEX`](#server_execution_currency_index) | `SERVER_EXECUTION_CURRENCY_INDEX` env on toolshed (`skip`, `start-upstream`, `record`, `off`), or `SpaceServerPolicy.currencyIndex` | `skip` on toolshed; none for a policy that sets no mode | Bernhard Seefeld (the currency index of a space's store) | make `start-upstream` the only behavior once deployed spaces have run under it with `currency.falseClean` at zero | implemented, `skip` by default on toolshed |
 | [`SERVER_EXECUTION_FLUSH_DEADLINE_MAX_MS`](#server_execution_flush_deadline_max_ms) | `SERVER_EXECUTION_FLUSH_DEADLINE_MAX_MS` env on toolshed, or `SpaceServerPolicy.flushDeadlineMaxMs` | off (a fixed deadline) | Bernhard Seefeld (the flush deadline that grows after a cut settle) | measure the vote burst and the seed with a cap, pick a default cap where it pays, then delete the knob | implemented, off by default |
 | [`fuseNfsCacheTuning`](#fusenfscachetuning)                                 | `cf fuse mount --attrcache-timeout <whole seconds; 0 = untuned>` or `--noattrcache`                                                             | cf adds `attrcache-timeout=1` (one second) to FUSE-T mounts                          | Ian Hickson                                           | keep the default; shrink the exec.ts listing-recheck delay once the default has field-soaked                                                                                                                                      | implemented, on by default for FUSE-T, soak-validated                           |
 
@@ -87,7 +90,8 @@ These flags make up the `ExperimentalOptions` interface in
 are passed as `new Runtime({ experimental: { ... } })`. Each flag defaults to
 `undefined`, which means "take the built-in default". `commitPreconditions`,
 `contentAddressedSchemas`, `plainResultReceipts`, `computedCellIds`,
-`lazyMaterialization`, `readerSchemaPrecedence`, and `agentBuiltin` default on;
+`lazyMaterialization`, `readerSchemaPrecedence`, `agentBuiltin`, and
+`cfcCommittedSubjectCandidates` default on;
 `serverExecution` resolves an unset flag to the ONE first-party default
 `SERVER_EXECUTION_DEFAULT_ENABLED` in the deployed-topology presets (the
 summary table above states its current value and its section carries the
@@ -433,9 +437,14 @@ flags it adopts from the deployment it runs against.
   is read by every deployed-topology entry point — the `productionServer` / `remoteClient` construction presets
   (toolshed's operator runtime, the CLI, every pieces controller and
   integration harness against a toolshed),
-  toolshed's serving-host gate and its memory ACL principal lists (the
-  DELEGATING class since OW31's build — the process identity is no
-  longer an implicit-OWNER service principal), and the browser
+  toolshed's serving-host gate, its indexed-collection host, and its memory
+  ACL principal lists (under the flag, the DELEGATING class since OW31's
+  build — the process identity is no longer an implicit-OWNER service
+  principal there; OFF the flag the process identity is an OWNER-class
+  service principal, for the sessions of the indexed-collection host that
+  keeps every space's
+  [indexed collections](../features/indexed-collections.md#which-runtime-maintains)
+  current on that arm), and the browser
   shell where neither its build define nor its deployment states an arm. An
   UNSET flag resolves to it; an explicit
   `EXPERIMENTAL_SERVER_EXECUTION=false` (or `experimental.serverExecution:
@@ -1049,8 +1058,7 @@ holds the measurements and the conditions for revisiting.
   pieces carry the record is the deployment's decision, since its serving side
   is what binds an update-added field to it. The flag is consumed from the
   Runtime instance, at the one place a setup writes the record, where it
-  brings a piece into being or moves a legacy piece's pattern pointer
-  (`#setupInternal` in
+  brings a piece into being (`#setupInternal` in
   [`runtime/runner/src/runner.ts`](../../runtime/runner/src/runner.ts)); there
   is no ambient control point.
 - **Added by.** Bernhard Seefeld, 2026-11-01.
@@ -1059,16 +1067,31 @@ holds the measurements and the conditions for revisiting.
   the `creator` meta field a setup writes on a new piece's result document,
   naming the DID of the principal the piece was created for. A child a piece
   instantiates records its parent's creator; a piece a served run creates
-  records the run's actor; a run that acts for no one records nothing. A
-  piece from before the record gains one at its next source transition: a
-  space root takes the owner its space's access list names, any other piece
-  the one principal its owner-protected fields' stored labels name, and none
-  where they name two or none. Commit preparation admits a write to the field
-  only in the transaction that installs the piece's first pattern pointer, or
-  in a source transition that finds the field absent, with the runtime's own
-  mark vouching for the value either way, and refuses every other write to
-  it, whatever grant the writer holds. With the flag off, no record is
-  written and a stored one is left as it is. The record exists so that a
+  records the run's actor; a run that acts for no one records nothing. The
+  runtime never records one for a piece from before the record, and keeps a
+  record an earlier build stored: what a later transaction could take as
+  evidence of its creator, the stored labels of its
+  owner-protected fields or which piece is its space's root, is something
+  any other writer of the space can arrange. Such a piece releases nothing,
+  and a field an update adds to it binds its first writer, as before the
+  record. Commit preparation admits a write to the field only in the
+  transaction that installs the piece's first pattern pointer, with the
+  runtime's own mark vouching for the value, and refuses every other write to
+  it, whatever grant the writer holds. The memory store judges the record
+  too, whatever the flag: a session's commit may write one only where none is
+  stored and only naming a principal the session authenticated as (its key,
+  or the root issuer of the proof chain it presented), and may not
+  change or remove a stored one except by deleting the document
+  ([`runtime/memory/v2/cfc-creator-record.ts`](../../runtime/memory/v2/cfc-creator-record.ts)).
+  Every session is judged alike, one of the deployment's own service or
+  delegating identity included; only the commits the server makes itself are
+  not, and a serving runtime's writes reach the store as its wave's `derived`
+  commit. So a runtime on a client records only its own identity, and logs
+  `piece-creator-record-skipped` where it records none: a child it
+  instantiates under another principal's piece. The
+  store's check is a stopgap against a forged record, not what makes the
+  record trustworthy (`cfcPatternReclassification` below lists what remains). With the flag off, no record is written and a stored one is left as it
+  is. The record exists so that a
   field a later release adds with `ownerPrincipal: CurrentPrincipal` is bound
   to the piece's creator rather than to whoever first writes it; that binding
   follows the record wherever one is stored and is gated by nothing else, so
@@ -1078,20 +1101,151 @@ holds the measurements and the conditions for revisiting.
   `RuntimeOptions.experimental.pieceCreatorRecord: true` to record creators.
   The record and its admission rule are spec text under the CFC
   correspondence procedure, so they land behind `SPEC-PENDING` markers in
-  `runtime/runner/src/cfc/prepare.ts` and
-  `runtime/runner/src/cfc/piece-creator-evidence.ts` naming the ruling,
-  [specs pull request 87](https://github.com/commonfabric/specs/pull/87). Once
-  that ruling merges, the record becomes unconditional and the flag is
-  deleted.
+  `runtime/runner/src/cfc/prepare.ts` naming the ruling,
+  [specs pull request 87](https://github.com/commonfabric/specs/pull/87), and
+  in `runtime/memory/v2/cfc-creator-record.ts` naming the store's ruling
+  stacked on it. The
+  store's admission refuses more than that ruling does and stores nothing new,
+  so it runs unconditionally; the ruling that states it is
+  [specs pull request 112](https://github.com/commonfabric/specs/pull/112), stacked on pull request 87. Once those rulings merge, the record becomes unconditional
+  and the flag is deleted.
 - **Status on 2026-11-01.** Implemented and off. The record and the writes
   refused are covered by `runtime/runner/test/cfc-piece-creator.test.ts`, the
-  binding and the legacy record by
+  binding, and the absence of a record on a legacy piece, by
   `runtime/runner/test/cfc-creator-owner-binding.test.ts`, and the plumbing by
-  `runtime/runner/test/experimental-options.test.ts`.
+  `runtime/runner/test/experimental-options.test.ts`. The store's admission
+  (2026-11-27) is covered by `runtime/memory/test/v2-cfc-creator-record.test.ts`.
 - **Path to removal.** Remove the env mapping, the runtime option and its
   authority and shell-source entries, the default, and the gate at the write
   site in `#setupInternal`; the meta field, the transaction mark and the
   admission in `prepare.ts` stay.
+
+### `cfcCommittedSubjectCandidates`
+
+- **Toggle via.** `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` environment
+  variable (through the canonical env registry) or
+  `RuntimeOptions.experimental.cfcCommittedSubjectCandidates`. The shell adopts
+  it from its deployment (`SHELL_FLAG_SOURCES` in
+  [`runtime/runner/src/deployment-meta.ts`](../../runtime/runner/src/deployment-meta.ts)),
+  and it is server-authoritative in `EXPERIMENTAL_FLAG_AUTHORITY`: which
+  readers a display admits to a value is the deployment's decision. The flag
+  is consumed from the worker's Runtime where it builds its render resolver
+  (`renderConfidentialityResolverFor` in
+  [`runtime/runtime-client/src/backends/runtime-processor.ts`](../../runtime/runtime-client/src/backends/runtime-processor.ts)),
+  as the resolver's `committedSubjectCandidates` switch.
+- **Added by.** alex-claude, 2026-11-26.
+- **Purpose.** Gates one membership candidate at the display boundary. A
+  module policy's `subject` is committed (`{digestOf}`) when its label crosses
+  a space boundary (spec §4.6.4.1), and spec §4.9.3 then gives it no
+  candidate space, so a rule guarding on
+  `HasRole(reader, THIS_POLICY.subject, "reader")` fires for no reader. With
+  the flag on, `membershipSpacesInConfidentiality` in
+  [`runtime/runner/src/cfc/render-ceiling.ts`](../../runtime/runner/src/cfc/render-ceiling.ts)
+  also lists each space the label was derived from whose digest a committed
+  subject is, and the ACL point query decides as for any other candidate. No
+  commitment is opened and nothing is enumerated. The reconciler watches such a
+  space's ACL whatever the flag says, which decides nothing.
+- **Current default and planned end state.** On by default; off is the kill
+  switch that restores spec §4.9.3 as specs pull request 49 states it. The
+  rule admits more than §4.9.3 does today, at the strict default, so it is a
+  nonconforming semantic gap recorded in
+  [`cfc-spec-correspondence.md`](cfc-spec-correspondence.md) and the
+  [conformance statement](../specs/cfc-conformance-statement.md) §5. Its
+  deciding site carries a `SPEC-PENDING` marker
+  naming [specs pull request 110](https://github.com/commonfabric/specs/pull/110),
+  stacked on [specs pull request 49](https://github.com/commonfabric/specs/pull/49).
+  Once that ruling merges and the change that re-derives the kernel at the
+  reconciled pin lands, the rule is unconditional and the flag is deleted.
+- **Status on 2026-11-27.** Implemented and on, at Berni's direction to
+  build the simpler rule and revise it once the ruling lands. The rule and the switch are
+  covered by `runtime/runner/test/cfc-render-ceiling.test.ts`, and the plumbing
+  by `runtime/runner/test/experimental-options.test.ts`.
+- **Path to removal.** Remove the env mapping, the runtime option and its
+  authority and shell-source entries, the default, and the resolver switch;
+  the candidate in `render-ceiling.ts` stays.
+
+### `cfcPatternReclassification`
+
+- **Toggle via.** `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` environment
+  variable (through the canonical env registry) or
+  `RuntimeOptions.experimental.cfcPatternReclassification`. The shell adopts
+  it from its deployment, and it is server-authoritative in
+  `EXPERIMENTAL_FLAG_AUTHORITY`, as `pieceCreatorRecord` is: the label a
+  serving run stores decides who may read the value. The Runtime hands each
+  transaction it creates the flag and `pieceCreatorRecord` together
+  (`setCfcPatternReclassification` in `#newTransaction`, in
+  [`runtime/runner/src/runtime.ts`](../../runtime/runner/src/runtime.ts)), so
+  with `pieceCreatorRecord` off the flag has no effect.
+- **Added by.** alex-claude, 2026-11-25, for the share-space experiment
+  ([`patterns/dev/test/share-space-declassify/PROPOSAL.md`](../../patterns/dev/test/share-space-declassify/PROPOSAL.md)).
+- **Purpose.** Gates the reclassification a pattern declares with
+  `Reclassified<T, Rules>` on a computation's result (`ifc.reclassify`).
+  Commit preparation replaces each clause of the flow join that is a `User`
+  clause the written piece's recorded creator alone may release
+  (`clauseReleasableBy`) with that clause or `PolicyOf<Rules>`, the policy's
+  subject resolved to the written document's space, before the join is
+  measured against the target and stamped. Every other clause and all
+  integrity are kept. A declaration is honored only from a schema a writer
+  brought, where one declaration covers every path the transaction wrote on
+  the document and every writer there is the module the piece's
+  `patternIdentity` names. It is honored only where the access list of the
+  piece's space, and of the written document's space, lets the creator and no
+  one else write (readers may hold READ; a missing list fails closed), only
+  where the store serving each of those spaces said, when the session opened,
+  that it enforces the space's access list (`accessListsEnforced` in the
+  `session.open` result, which a server sets when `MEMORY_ACL_MODE` is
+  `enforce`), and only in a run acting for no one or for
+  the creator. Otherwise, with the flag
+  off, with no recorded creator, with no such clause, in a space another
+  principal may write, against a store that does not enforce access lists, or
+  in another principal's run, the join is stored as
+  derived, and a
+  diagnostic says why. Whatever the flag, a malformed declaration refuses
+  the write, and so does one that covers a value written on a document the
+  transaction did not create, unless that document stored the same
+  declaration at that path. Also whatever the flag, a lift whose result schema declares a
+  reclassification stores its result as a copy rather than as references into
+  its inputs, whose labels a reference keeps.
+- **Current default and planned end state.** Off by default. The rule is a
+  semantic gap under the CFC correspondence procedure, and its deciding site
+  in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker naming
+  [specs pull request 111](https://github.com/commonfabric/specs/pull/111)
+  (SC-58). The store admits a session's `creator` record only when it names
+  the principal the session authenticated (`pieceCreatorRecord` above), so a
+  modified client can no longer write a piece naming another principal as its
+  creator. A member with WRITE on the piece's space, or on the written
+  document's space, who could repoint the piece, rewire its argument or write
+  a document there that it reads releases nothing, because a release is
+  honored only where the creator alone may write those two spaces; a
+  multi-writer share space is not supported. A space a release reads from
+  beyond those two is not checked, so a member who may write one of those can
+  still change what it holds. The deployment's service principals, which hold
+  an implicit OWNER on every space, are trusted runtimes and are not counted
+  as other writers. A piece created before the creator record has none and
+  releases nothing. What stands between the flag and on by default is the
+  rulings: the creator record
+  ([specs pull request 87](https://github.com/commonfabric/specs/pull/87)),
+  the store's admission of it
+  ([specs pull request 112](https://github.com/commonfabric/specs/pull/112))
+  and the reclassification itself (#111). A store that does not enforce
+  access lists admits writes its lists do not grant, so the release reads what the
+  store itself reports for the space rather than any deployment setting, and a runtime
+  connected to such a store releases nothing whatever its flags. The
+  fixture's `PROPOSAL.md`, Risks,
+  lists the risks that remain, and its "CFC debt" section states the policy the sole-writer condition
+  stands in for.
+- **Status on 2026-11-27.** Implemented and off. The substitution is covered
+  by `runtime/runner/test/cfc-reclassify.test.ts`, the plumbing by
+  `runtime/runner/test/experimental-options.test.ts`. With
+  this flag and `pieceCreatorRecord` on, the end-to-end share in
+  `patterns/dev/test/share-space-declassify/` lands and a reader of the share
+  space sees it (README, finding 7, and
+  `patterns/integration/share-space-reclassify-two-browsers.test.ts`). The
+  conditions for turning it on are in that fixture's `PROPOSAL.md`, Risks.
+- **Path to removal.** Once the three rulings merge, remove the env mapping,
+  the runtime option and its authority and shell-source entries, the default,
+  and the transaction dial. The substitution in `prepare.ts` stays, with its
+  store-enforcement condition.
 
 ### `instanceNames`
 
@@ -1486,15 +1640,23 @@ the per-epic implementation notes).
   in version 2 on its next persist even when its labels are unchanged,
   which is how a store migrates without a data migration; with it off, a
   stored version 2 is left as it is.
-- **Current default and planned end state.** `false` by default. The target
-  is `true`; version-1 envelopes remain readable indefinitely.
-- **Status on 2026-09-15.** Implemented, off by default. The flip is gated
-  on deployment reach: a reader that predates version 2 fails closed on a
-  version-2 envelope through `UnknownCfcMetadataVersionError`, which is
-  correct and also unusable, so every deployed reader must interpret
-  version 2 before any space sees one.
-- **Path to removal.** Once the default flips, the dial retires and version
-  2 becomes the only spelling the persist path emits.
+- **Current default and planned end state.** `true` by default
+  (`RUNTIME_CFC_DIAL_DEFAULTS` in `runtime/runner/src/cfc/posture-report.ts`;
+  no preset pins it). A transaction no runtime configured keeps the version-1
+  floor. Version-1 envelopes remain readable indefinitely.
+- **Status on 2026-11-23.** Implemented, on by default. Every reader in the
+  tree interprets version 2: the runner's metadata reader, the memory
+  engine's commit and anchor readers, cf-harness's space-label reader, and
+  `cf inspect`. A reader built before 2026-09-15 fails closed on a version-2
+  envelope and has no setting that changes that, so while one shares a
+  space with a newer build, the newer build's writers are what must write
+  version 1. No preset or serving factory takes the dial: a first-party
+  deployment does that by building with
+  `RUNTIME_CFC_DIAL_DEFAULTS.cfcContentAddressedLabels` set back to
+  `false`, and a host that constructs its own `Runtime` passes
+  `cfcContentAddressedLabels: false`.
+- **Path to removal.** Once the default has soaked, the dial retires and
+  version 2 becomes the only spelling the persist path emits.
 
 ### `cfcPolicyEvaluation`
 
@@ -1731,11 +1893,15 @@ the per-epic implementation notes).
   there is nothing to negotiate.
 - **Added by.** Robin McCollum, for CT-1965.
 - **Purpose.** A sync frame includes a doc unless the writing session provably
-  holds it: own accepted `patch`-produced heads ride the covering frame as full
-  post-apply documents (merged state the writer cannot extrapolate), while own
-  `set`- and `delete`-produced heads stay elided. Off restores full echo
-  suppression — the pre-CT-1965 behavior, where promotion extrapolates every own
-  write from the client's own ops.
+  holds it: an own accepted `patch`-produced head rides the covering frame as
+  the full post-apply document (merged state the writer cannot extrapolate),
+  while own `set`- and `delete`-produced heads stay elided. An own `patch`
+  head is elided as well where the server can show the session holds the
+  revision its patches were applied over, since the session's replay of the
+  patches it sent then yields the head; section 4.11.2 of
+  [the memory protocol](../specs/memory-v2/04-protocol.md) states the
+  conditions. Off restores full echo suppression — the pre-CT-1965 behavior,
+  where promotion extrapolates every own write from the client's own ops.
 - **Current default and planned end state.** On by default. The switch exists as
   an operational backstop while the echo field-soaks.
 - **Status on 2026-08-08.** Implemented and on by default.
@@ -2325,7 +2491,11 @@ the per-epic implementation notes).
   worker may send no message, its heartbeats included, before it is killed
   (default 60, at least 10). The watchdog checks every 10 seconds, so the kill
   comes at the first check at or past that many seconds of silence in a row:
-  15 kills at 20. The serving memory server tests build reads the first.
+  15 kills at 20. A kill of a worker in a served handler's run fails that
+  run's event rather than running it again, unless the worker the event is
+  handed to, or the process, ends before the error commits (serving-loop.md
+  §2, "The watchdog"), so the setting is also how long one handler may hold
+  its worker's thread. The serving memory server tests build reads the first.
   Where the workers' runtimes compile takes two more:
   `SERVER_EXECUTION_COMPILE_WORKERS`, how many compile workers the process
   holds for every serving runtime (default 1), and
@@ -2477,18 +2647,30 @@ the per-epic implementation notes).
   `ExecutorHost` sets the policy field directly, and a test's serving memory
   server (`runtime/runner/src/executor/serving-memory-server.deno.ts`) reads
   the same variable for a policy that leaves the field unset. On toolshed
-  the mode is `skip` unless the variable says otherwise: `record` and `skip`
-  select a mode, `off` keeps no index, and anything else warns and leaves
-  `skip`. A policy that sets no mode keeps no index, and the test server
-  keeps one only for the literal `record` or `skip`.
-  `SERVER_EXECUTION_CURRENCY_EPOCH` names the build whose records are
-  trusted (`SpaceServerPolicy.currencyEpoch`). Unset on toolshed, the epoch
-  is the commit baked into a compiled binary, so a deployment trusts the
-  records of its own build across restarts, and one made up per process for
-  a source run, whose checkout can change under the commit it names. A
-  serving loop asked to `skip` with no epoch named runs as `record`, with a
-  warning. Meaningful only with the serving loop running
-  ([`serverExecution`](#serverexecution) on).
+  the mode is `skip` unless the variable says otherwise
+  (`DEFAULT_CURRENCY_INDEX` in `server-execution.ts`): `record`, `skip` and
+  `start-upstream` select a mode, `off` keeps no index, and anything else
+  warns and leaves `skip`. The names are matched exactly, from one list
+  (`CURRENCY_INDEX_MODES` in
+  [`runtime/runner/src/executor/store-currency.ts`](../../runtime/runner/src/executor/store-currency.ts)).
+  A starting toolshed logs the mode in force. A policy that sets no mode
+  keeps no index, and the test server keeps one only for the literal name of
+  a mode.
+  `SERVER_EXECUTION_CURRENCY_EPOCH` names the epoch records are stored
+  under and trusted by (`SpaceServerPolicy.currencyEpoch`): a piece recorded
+  under another epoch is started. Unset, the epoch is
+  `DEFAULT_CURRENCY_EPOCH`
+  ([`runtime/runner/src/executor/space-server.ts`](../../runtime/runner/src/executor/space-server.ts)),
+  one fixed value for every build and every process, so a deployment trusts
+  the records of its earlier builds, and a source run those of its earlier
+  runs. A build that changes what an unchanged pattern computes from
+  unchanged inputs, as a fix to the runtime or to a builtin does, therefore
+  leaves the stored outputs judged current until an input of the piece
+  changes. Setting the variable to a value no record carries stops trusting
+  every record stored so far, and each piece starts on its next demand;
+  [the plan](../plans/stored-output-currency.md) lists what else a record
+  carries across builds, under "Known limits". Meaningful only with the
+  serving loop running ([`serverExecution`](#serverexecution) on).
 - **Added by.** Bernhard Seefeld, in the change that adds the currency index
   of a space's store.
 - **Purpose.** A serving loop starts a piece whenever a session's demand
@@ -2499,54 +2681,105 @@ the per-epic implementation notes).
   viewer shares, and each demanding user's and session's own) what those
   runs read and which stored document instances they vouch for
   ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §3b).
-  A commit above one of a slice's rows marks that slice, and a marked slice
-  marks each slice of another piece that reads an instance it writes, so one
-  viewer's change marks nothing of another viewer's. `record` stores the
+  A commit above one of a slice's rows marks that slice where it wrote a
+  root field of the document the row names, or touched every one: a `set`,
+  a `delete`, the first revision of an instance, a write to the document's
+  root or to any root field but `value` and the reconciliation record, and
+  more revisions than are read. A row that names no paths, as one an
+  earlier build stored or one whose slice read the document's root deep
+  does, is marked by every commit to its instance. A row whose slice read
+  the document's root shallow, as a test of whether the document is there
+  does, is marked by a commit that adds or removes a root field, and not by
+  a write inside one the document holds. A row for a read that named
+  no one instance of its document stands for every instance: a commit to
+  any of them that wrote a path the row names, or touched every path, marks
+  it, and so does every commit to any of them where the row names no
+  paths. A marked slice marks each
+  slice of another piece that reads an instance it writes, so one viewer's
+  change marks nothing of another viewer's, and a follow that records a
+  later release time of the source a piece runs marks no row that names
+  paths. `currency.pathSpared` counts the rows a commit was above and did
+  not mark. `record` stores the
   records, judges each eligible cold root, and loads every root regardless:
   `currency.servable` counts the roots the store could have served, and
   `currency.falseClean` counts the pieces that were held clean and then
-  wrote a vouched output again, to a value other than the one it held, with
-  no input changed, each one a judgment that would have served a stale
-  value. A root may rest on a slice that
+  wrote an output they answered for again, to a value other than the one it
+  held, with no input changed, each one a judgment that would have served a
+  stale value; an input changed where a commit above its row wrote a path
+  the row names, and `currency.falseCleanUndecided` counts the pieces whose
+  inputs took too many commits since to tell. A root may rest on a slice that
   read another space the same memory server holds: that space is asked
   what changed before the judgment, and tells the reading space of its next
   change, which has a loop that left such a root unstarted judge it again.
-  A loop that keeps the index also carries demand into the spaces its
-  started pieces' runs read, for the actors those runs were made for, where
-  that space's index does not prove the instance current: `currency.carried`
-  counts the rows offered now, and `currency.carriedRefused` the rows a
-  space refused, as it does an actor's own instance where the actor may not
-  read the space. A root that is stale only through what is upstream of it,
-  in its own space, is not made current by starting its piece: the loop
-  demands the instances that keep it stale, which starts the pieces that
-  write them, and holds the watermark until the root is judged again.
-  `currency.heldUpstream` counts the roots `skip` left unloaded for that,
-  and `currency.upstreamAbandoned` the pieces the loop gave up waiting on
-  what is upstream of, which loads a root that was held for them.
-  `skip` acts on the judgment: a root
+  A loop in the `record` or `start-upstream` mode also carries demand into
+  the spaces its started pieces' runs read, for the actors those runs were
+  made for, where that space's index does not prove the instance current:
+  `currency.carried` counts the rows offered now, and
+  `currency.carriedRefused` the rows a space refused, as it does an actor's
+  own instance where the actor may not read the space. Into its own space it
+  carries, the same way, the instances a run was withdrawn for until the
+  piece that writes them has produced them for the run's viewer.
+  `skip` acts on the judgment of what is current: a root
   whose piece vouches for every demanded instance of it, in slices that are
   clean, is neither loaded nor started, until an input marks a slice a
-  demanded instance is resolved under, the record of such a slice expires
+  demanded instance is resolved under, by a commit in the space or by a
+  change another space reports (`currency.indexWakes`), the record of such a slice expires
   because it read the interval clock of a wish, which the loop sets a timer
   for (`currency.expiryWakes`), or a session's demand reaches an instance
   the piece does not vouch for
   ([serving-loop.md](../specs/server-side-execution/serving-loop.md) §1).
+  A space-scoped root that is no `computed:` document and whose stored
+  document is absent or carries no `result` field and no pattern pointer,
+  which a load starts no piece from, is parked as that load would park it,
+  whatever writes it, until a commit to it (`currency.plainRoots`). One that
+  a commit wrote while the judgment ran, or whose document the loop could not
+  sync for the park, is loaded at once instead. Such a document is read as
+  the store holds it until its writer runs for another reason.
+  That is all `skip` does, and it carries no demand, into another space or
+  its own, as a loop with no index carries none: both counts stay zero. A
+  piece in another space that a run here read, and a piece here that a run
+  was withdrawn for, start only for a demand of their own. A root that is
+  stale only through what is
+  upstream of it, in its own space, is not made current by starting its
+  piece, and `skip` starts its piece all the same, as it starts any root the
+  judgment refuses: the piece derives from what the store holds of the
+  pieces upstream, which is what a loop with no index derives, and it stays
+  marked. `currency.refused` counts such a root under `stale-upstream`,
+  which no other mode counts under, so the count says how many roots
+  `start-upstream` would have held.
+  `start-upstream` leaves a current root unstarted as `skip` does, and treats
+  that case otherwise: the loop
+  leaves the root unloaded, demands the instances that keep it stale, which
+  starts the pieces that write them, and holds the watermark until the root
+  is judged again. A piece that runs and is stale the same way has the
+  pieces upstream of it started too, which `record` does as well.
+  `currency.heldUpstream` counts the roots `start-upstream` left unloaded
+  for that, and `currency.upstreamAbandoned` the pieces the loop gave up
+  waiting on what is upstream of, which loads a root that was held for
+  them; both stay zero under `skip`.
   [The plan](../plans/stored-output-currency.md) carries the design, its
   limits and the stages after this one.
 - **Current default and planned end state.** `skip` on toolshed, and no index
-  for a serving host whose policy sets no mode. The end state is `skip` as
-  the only behavior, once deployed spaces have run it with
-  `currency.falseClean` at zero. `SERVER_EXECUTION_CURRENCY_INDEX=off`
+  for a serving host whose policy sets no mode. The end state is
+  `start-upstream` as the only behavior, once deployed spaces have run under
+  it with `currency.falseClean` at zero;
+  [the plan](../plans/stored-output-currency.md) lists, under "Known
+  limits", what `skip` leaves stale and what is open in the upstream starts.
+  `SERVER_EXECUTION_CURRENCY_INDEX=off`
   restores a start for every demanded piece, and `record` keeps the index
   and starts every piece.
-- **Status on 2026-11-20.** Implemented, and `skip` by default on toolshed.
+- **Status on 2026-11-24.** Implemented, and `skip` by default on toolshed,
+  under an epoch every build shares. `start-upstream` is opt-in.
   The index and its marks are covered in
   `runtime/memory/test/v2-currency-index.test.ts`, what passes between two
   spaces' indexes in
   `runtime/memory/test/v2-server-currency-across-spaces.test.ts`, and
   recording, the judgment, and a skipped root's re-arm in
   `runtime/runner/test/executor/space-server-currency.test.ts` and
-  `space-server-currency-wish.test.ts` beside it. Measured on a
+  `space-server-currency-wish.test.ts` beside it, and what each of `skip`
+  and `start-upstream` does with a root stale only upstream in
+  `space-server-currency-upstream.test.ts`, and the demand each mode carries
+  into another space in `space-server-carried-demand.test.ts`. Measured on a
   synthetic Topics board under a serving worker and on a counter in the
   browser
   ([the record](../history/development/performance/2026-11-19-currency-index-topics-board.md)).
@@ -2664,6 +2897,75 @@ the per-epic implementation notes).
   `standsForActor` arm. A store that has not opened under the flag by then
   keeps its bare-DID labels, which a `User` ceiling refuses. Review by
   2027-02-01.
+
+### `MEMORY_WATCH_WALK_YIELD`
+
+- **Toggle via.** The `MEMORY_WATCH_WALK_YIELD` environment variable on
+  toolshed, read into the memory `Server`'s `watchWalkYield` option: `true`
+  or `1` turns it on with slices of `DEFAULT_WATCH_WALK_SLICE_MS` (16 ms),
+  `false`, `0` or no setting leaves it off, and any other spelling refuses
+  startup. A test passes the option itself, with the slice length and the
+  function a walk gives up the thread through.
+- **Added by.** Bernhard Seefeld, 2026-11-29.
+- **Purpose.** A `session.watch.set` walks everything its roots reach before
+  it responds, on the thread that serves every session of the process. One
+  root can reach tens of thousands of documents, and that walk then holds
+  every other session up for as long as it takes. With the flag on, the walk
+  gives up the thread each time a slice is spent, and takes it up again once
+  the tasks queued behind it have run. So do the walk of the roots a
+  `session.watch.add` adds to a session with views, the growth of a view's
+  support that such an addition makes, the walk that resolves a planner's
+  selection (`setViewSelection()`), and, after each of these walks, the scan
+  of what it reached for the schema documents it names. Each of these holds
+  its space's
+  publication lock throughout, so a session's transaction on that space lands
+  after it, and what else differs from a walk in one piece is in
+  [the memory protocol chapter](../specs/memory-v2/04-protocol.md), section
+  4.11.2. The traversal takes a path of its own for this
+  (`SchemaObjectTraverser.traverseInSlices()`), which hands every position
+  to a runner that can stop between two of them; `traverse()` and what it
+  runs are the same code with the flag on or off.
+- **The response in parts.** With the flag on, the response to a watch
+  request whose sync takes more than one part of
+  `DEFAULT_YIELDED_SYNC_PART_BYTES` (1 MiB) goes to a client that takes a
+  sync in parts as that many messages, each cut, prepared and encoded as it
+  goes, with the thread given up between them
+  (`Connection.#sendSyncInParts()`); the memory protocol chapter, section
+  4.11.2, says what keeps the session's syncs in order meanwhile. A client
+  that did not advertise `syncPartsV1` is sent the sync whole, as with the
+  flag off, and so is a session of a routed connection: a routed host takes
+  a split sync's parts back to back and closes its socket on any other
+  message between them. Each part
+  carries its own schema and label tables and is compressed alone, so the
+  sync takes more bytes on the wire than one message would.
+- **What it does not reach.** A watch set that moves the views of a session
+  that holds some, the whole evaluation a fan-out pass runs for a session it
+  owes one, and a `session.watch.add` of a session without views each walk in
+  one piece. The last stages its extension over the graph the session holds
+  and relies on nothing else running until it is installed, which a walk
+  that gives up the thread does not offer; a session with views extends a
+  copy. The assembly of a graph's schema documents after its scan, and the
+  building of a sync, run in one piece too. The sync of a resume and of an
+  effect, and a routed session's response, are encoded and sent without the
+  thread given up, in as many messages as the transport's bounds take.
+- **Current default and planned end state.** Off. The end state is on, with
+  the flag and the walk in one piece of a watch set deleted.
+- **Status on 2026-11-30.** Implemented and off by default. Covered in
+  `runtime/memory/test/v2-watch-walk-slices.test.ts`,
+  `v2-watch-extend-slices.test.ts` and `v2-sync-parts-yield.test.ts` and, for
+  the traversal, under
+  `visitInSlices()` in `runtime/runner/test/graph-query.test.ts`. A board of
+  29,700 documents loads with it on to the same rendered text as with it
+  off; a request on another connection during the first walk was answered
+  in 17 to 35 ms at the median, against 8 s with it off.
+- **Path to removal.** Measure a large board's load with the response going
+  in parts, the longest stretch the thread is held and the bytes on the wire
+  against one message. Give the routed host split tracking by session
+  (`splitPart()` in `runtime/memory/v2/routed-host.ts`), so that a routed
+  session's response can go across turns as well. Then, if the load is not
+  materially slower, turn the default on; after a release with it on, delete
+  the flag, the `watchWalkYield` option, and the branches that walk and send
+  in one piece.
 
 ## Flag-gated tripwires
 

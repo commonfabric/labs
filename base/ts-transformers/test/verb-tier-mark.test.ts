@@ -13,8 +13,8 @@
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { StaticCache } from "@commonfabric/static";
+import { describe, it, test } from "@commonfabric/test-support/test";
 import ts from "typescript";
 
 import { transformCfDirective } from "../src/mod.ts";
@@ -37,7 +37,7 @@ function tierMarked(output: string, property: string): boolean {
   return slice.includes('tier: "wrapper"');
 }
 
-Deno.test("a void-event action over a session cell is wrapper-tier", async () => {
+test("a void-event action over a session cell is wrapper-tier", async () => {
   const output = await emit(`
     import { action, pattern, type PerSession, Stream, type Writable } from "commonfabric";
     interface Out {
@@ -56,7 +56,7 @@ Deno.test("a void-event action over a session cell is wrapper-tier", async () =>
   assertStringIncludes(output, 'tier: "wrapper"');
 });
 
-Deno.test("a quoted wrapper verb name is marked like a bare one", async () => {
+test("a quoted wrapper verb name is marked like a bare one", async () => {
   // Two things at once, both previously untested: the returned property is a
   // STRING-LITERAL name (the inference and mutation passes must agree on
   // static names), and the wrapper is a directly-authored `handler(...)`
@@ -81,7 +81,7 @@ Deno.test("a quoted wrapper verb name is marked like a bare one", async () => {
   assertEquals(tierMarked(output, '"open-composer"'), true);
 });
 
-Deno.test("a payload-carrying verb touching a session cell stays unmarked", async () => {
+test("a payload-carrying verb touching a session cell stays unmarked", async () => {
   // The addTopic shape: real event payload, incidental session-draft clear.
   const output = await emit(`
     import { action, pattern, type PerSession, Stream, type Writable } from "commonfabric";
@@ -104,7 +104,7 @@ Deno.test("a payload-carrying verb touching a session cell stays unmarked", asyn
   assertEquals(tierMarked(output, "create"), false);
 });
 
-Deno.test("a headless verb without session bindings stays unmarked", async () => {
+test("a headless verb without session bindings stays unmarked", async () => {
   const output = await emit(`
     import { action, pattern, Stream, type Writable } from "commonfabric";
     interface AddEvent { value: number; }
@@ -199,6 +199,21 @@ ${moduleBody}`,
     );
   });
 
+  it("marks a stream returned from an expression-bodied callback", async () => {
+    const { before, after } = await markTiers(
+      `export default pattern((input: any) => ({ go: bump({ draft: input.draft }) }), {
+  type: "object",
+  properties: { draft: { type: "string" } },
+}, ${streamResult});`,
+    );
+    expect(after).toBe(
+      before.replace(
+        'go: { asCell: ["stream"] }',
+        'go: { asCell: ["stream"], tier: "wrapper" }',
+      ),
+    );
+  });
+
   it("keeps the wrappers around a result schema it marks", async () => {
     const { before, after } = await markTiers(
       patternReturning("bump({ draft })", `(${streamResult} as const)`),
@@ -242,6 +257,31 @@ ${
         ),
       "for a pattern call without schemas":
         `export default pattern((input: any) => ({ go: bump({ draft: input.draft }) }));`,
+      "for a callback that is not a function literal":
+        `const body = (input: any) => ({ go: bump({ draft: input.draft }) });
+export default pattern(body, { type: "object" }, ${streamResult});`,
+      "for a callback that returns no object literal":
+        `export default pattern((input: any) => {
+  const result = { go: bump({ draft: input.draft }) };
+  return result;
+}, { type: "object" }, ${streamResult});`,
+      "for a returned verb under a computed name":
+        `export default pattern((input: any) => {
+  const draft = input.draft;
+  return { ...input, ["go"]: bump({ draft }) };
+}, { type: "object" }, ${streamResult});`,
+      "for a verb applied through a callee that is not a call":
+        patternReturning(
+          "input.make({ draft })",
+          streamResult,
+        ),
+      "for a verb applied through a factory that is not a handler":
+        `declare function makeFactory(...args: unknown[]): any;
+const made = makeFactory(false, {
+  type: "object",
+  properties: { draft: { type: "string", scope: "session" } },
+});
+${patternReturning("made({ draft })", streamResult)}`,
       "for a result schema that is not a literal":
         `const result = ${streamResult};
 ${patternReturning("bump({ draft })", "result")}`,

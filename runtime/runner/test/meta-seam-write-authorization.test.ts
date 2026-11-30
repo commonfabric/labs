@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import type { FabricValue } from "@commonfabric/api";
 import {
@@ -10,6 +9,7 @@ import {
 } from "../src/meta-seam.ts";
 import { Identity } from "@commonfabric/identity";
 import type { URI } from "@commonfabric/memory/interface";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import type { Cell } from "../src/cell.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -419,8 +419,14 @@ describe("meta-seam-write-authorization", () => {
     // address naming it, a root write carrying another value, a root write
     // leaving it out, and a root delete.
 
+    // A stored `creator` names the seeding session's own principal, the one
+    // record the memory store admits from a session.
     const storedValueOf = (field: MetaField): FabricValue =>
-      field === "schema" ? { type: "object" } : { seeded: field };
+      field === "schema"
+        ? { type: "object" }
+        : field === "creator"
+        ? signer.did()
+        : { seeded: field };
 
     const withStoredField = async (
       field: MetaField,

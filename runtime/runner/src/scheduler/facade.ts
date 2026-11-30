@@ -1422,17 +1422,52 @@ export class Scheduler {
     // every node: the space server calls this once for each demand key it
     // maps to a piece, and a session on a large space brings thousands.
     for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
-      if (record.fanOut === undefined) {
-        if (record.status === "never-ran") continue;
-      } else if (!record.fanOut.narrowed) continue;
-      this.#markActionInvalid(record.action, undefined, {
-        fanOutInstances: "keep",
-      });
-      this.#pending.add(record.action);
-      rearmed += 1;
+      if (this.#rearmForNewDemanders(record)) rearmed += 1;
     }
     if (rearmed > 0) this.queueExecution();
     return rearmed;
+  }
+
+  /**
+   * Takes up `gained`, demand roots that the actions of the active nodes
+   * beneath `rootId` gained after those nodes joined. Files each node under
+   * the roots its action names now, so that a demand arriving at one of them
+   * later re-arms it (`invalidateActionsForDemandRoots()`). Where one of
+   * `gained` has a demander already, re-arms each node as that arrival does,
+   * since the node has not run for that demander. A runtime that resolves no
+   * demanders re-arms none. The runner calls this when a piece that may
+   * already run is started beneath another piece. Returns the number of
+   * nodes re-armed.
+   */
+  noteDemandRootsExtended(rootId: string, gained: readonly string[]): number {
+    const demanded =
+      (this.runtime.serverRunDemandersFor(gained) ?? []).length > 0;
+    let rearmed = 0;
+    for (const record of this.#nodes.nodesUnderDemandRoots([rootId])) {
+      this.#nodes.noteDemandRootsExtended(record.action);
+      if (demanded && this.#rearmForNewDemanders(record)) rearmed += 1;
+    }
+    if (rearmed > 0) this.queueExecution();
+    return rearmed;
+  }
+
+  /**
+   * Helper for `invalidateActionsForDemandRoots()` and
+   * `noteDemandRootsExtended()`, which re-arms `record` where a demander it
+   * has not run for can change what it runs, and returns whether it did. That
+   * is a node that ran with no demander to run for, or that narrowed. A node
+   * that never ran, or one that fanned out and read nothing scoped, is left
+   * as it is.
+   */
+  #rearmForNewDemanders(record: SchedulerNode): boolean {
+    if (record.fanOut === undefined) {
+      if (record.status === "never-ran") return false;
+    } else if (!record.fanOut.narrowed) return false;
+    this.#markActionInvalid(record.action, undefined, {
+      fanOutInstances: "keep",
+    });
+    this.#pending.add(record.action);
+    return true;
   }
 
   /**
@@ -1675,6 +1710,24 @@ export class Scheduler {
     address: { space: MemorySpace; id: string; scope: CellScope },
   ): boolean {
     return this.#demandedEntityRefs.has(entityNameKey(address as never));
+  }
+
+  /**
+   * Whether a node registered here declares a write to some instance of
+   * `address`'s document, at any scope: the piece the node belongs to is
+   * running, and the node derives the instance `(space, id, scope)`. The
+   * lookup spans every scope for the reason `#owingWriters()` gives: the
+   * write index keys a derivation by its declared scope, and a derivation
+   * declared at space scope writes the instance its reads narrow to.
+   */
+  hasWriterOf(
+    address: { space: MemorySpace; id: string; scope: CellScope },
+  ): boolean {
+    return (["space", "user", "session"] as const).some((scope) =>
+      (this.#writeIndex.writersByEntity.get(
+        entityNameKey({ ...address, scope } as never),
+      )?.size ?? 0) > 0
+    );
   }
 
   /**
@@ -2389,14 +2442,13 @@ export class Scheduler {
    * node for gets no run of it.
    */
   #willRunForInstance(action: Action, instance: ScopeKey): boolean {
-    const node = this.#nodes.get(action);
-    if (node === undefined) return false;
     const queued = this.#isLiveAction(action) ||
       this.#materializers.isMaterializer(action) ||
       this.#pending.has(action);
     if (!queued) return false;
-    if (node.fanOut === undefined) return this.#isInvalidAction(action);
-    if (node.fanOut.clean.has(instance)) return false;
+    const fanOut = this.#nodes.get(action)?.fanOut;
+    if (fanOut === undefined) return this.#isInvalidAction(action);
+    if (fanOut.clean.has(instance)) return false;
     const observation = (action as Partial<TelemetryAnnotations>)
       .schedulerObservationIdentity;
     const roots = observation?.demandRootIds ??
@@ -2405,7 +2457,7 @@ export class Scheduler {
         : undefined);
     if (roots === undefined) return false;
     const demanders = this.runtime.serverRunDemandersFor(roots) ?? [];
-    return fanOutInstances(node.fanOut, demanders).some((candidate) =>
+    return fanOutInstances(fanOut, demanders).some((candidate) =>
       candidate.key === instance
     );
   }
@@ -2432,8 +2484,7 @@ export class Scheduler {
       return false;
     }
     const node = this.#nodes.get(action);
-    if (node === undefined) return false;
-    if (node.fanOut === undefined) return node.produced === true;
+    if (node?.fanOut === undefined) return node?.produced === true;
     return instance !== undefined &&
       node.fanOut.instances.get(instance)?.produced === true;
   }

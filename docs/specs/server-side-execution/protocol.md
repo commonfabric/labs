@@ -146,7 +146,7 @@ of them (AMENDED — RULED 2026-08-16, the fan-out design §B6/§I.3;
 fan-out stage B):** under the per-demander run supply the redirect
 is written inside the DISCOVERING run's own transaction, so its
 annotation carries that run's scope-derived attribution (below) —
-the discovering principal — recorded, not read, like every
+the discovering principal — recorded, and deciding nothing, like every
 attribution; the redirect's value is a constant shape (no user data)
 and annotations are not pushed, so no client observes who narrowed
 first. One coupling to state plainly: the shared broad-slot redirect
@@ -337,16 +337,22 @@ exists to prevent:
   a run that acts as nobody included. A write of an effect
   completion names none: it lands a result, and no run derives it.
   Recorded, not
-  read, like the attribution: a mechanism that starts DECIDING from
+  read: a mechanism that starts DECIDING from
   it needs a spec edit here first.
 
-Attributed, not signed, today — and RECORDED, not read, today
+Attributed, not signed, today — and RECORDED, deciding nothing, today
 (stated after the 2026-08-03 provenance audit asked): no
 enforcement path consumes the attribution annotation — CFC labels
 are the load-bearing enforcement — so its present consumers are
 audit/forensics and the anticipated signature graduation below; a
 mechanism that starts DECIDING from attribution needs a spec edit
-here first. One such mechanism is specified: the admission of a
+here first. One reader that decides nothing is specified: the
+currency index's count of false cleans reads the attribution of each
+derived write to a document instance several slices' runs write, to
+tell whether a slice's own run rewrote it (serving-loop.md §3b, §7's
+`falseClean`); the count is a diagnostic, and no admission, serving
+or enforcement decision reads it. One mechanism that decides is
+specified: the admission of a
 served access-list change decides from the actor its delegated
 carriage names (§2's delegated row). The considered alternative — N
 commits per wave, one per session, each attributed at its
@@ -614,7 +620,7 @@ them). v2 keeps that invariant and adds the class discipline:
 
 | crossing | mechanism |
 | --- | --- |
-| read a foreign doc | free — logged read + server-internal wake (§3b). *Mechanism (OW31, RULED 2026-08-18/19, BUILT — retires the Phase-7 OWNER posture): the serving runtime's loopback sessions carry a session-level delegated READ binding (`actingAs: "space-owner"`, signed into the session.open descriptor), admitted only for the memory ACL's DELEGATING class — under the flag the co-hosted process identity and, behind the memory router, each toolshed identity its directory lists (`memoryAclPrincipalsFor`), OFF the flag empty; the operator's OWNER-class `serviceDids` list is verbatim on both arms and the process identity is never in it by default. The memory server resolves the binding ITSELF from the space's ACL — the ruled "ACL can be read with service identity" — and the session's READ-class capability decisions (session.open, queries, watches) then run as the space's OWNER: the user whose space it is, `session.open` on an owner-only home space included. WRITE/OWNER-class requirements keep resolving against the ENVELOPE principal, so the binding grants no session-plane write path (served writes ride this table's delegated carriage; the observe-mode canary counts any residual); a delegating principal may not initialize a genesis; revocation judges the acting user, so an ownership change revokes the bound session and the next mount re-resolves; a bound session whose principal leaves the delegating class (the directory stops listing its toolshed) is refused from its next request and revoked at its next watch frame. Spaces with no valid concrete-owner ACL bind nothing at open (fresh → authenticated READ, populated-legacy → the compat arm, malformed → fail closed), and an access list that later names an owner binds the session to that owner in place rather than revoking it, so a serving runtime in another process reads a space whose creator finished creating it after the open. Behind the memory router a fresh space grants READ to a delegating principal's owner-bound session alone, and such an open may create the empty store of a space the directory places on that toolshed ([routed-mode-a.md](../memory-v2/routed-mode-a.md)). Trust footing: LT5's — the co-hosted process is already trusted for carried actor claims on the write plane, and a toolshed the router's directory lists is trusted on the same terms, since the directory already decides which toolshed serves each space; the binding ATTRIBUTES reads that were previously ambient under the blanket. If this posture proves wrong live, the ruling's own escape hatch is a flagged follow-up, never a quiet re-widening — verification-coverage.md OW31.* |
+| read a foreign doc | free — logged read + server-internal wake (§3b). *Mechanism (OW31, RULED 2026-08-18/19, BUILT — retires the Phase-7 OWNER posture): the serving runtime's loopback sessions carry a session-level delegated READ binding (`actingAs: "space-owner"`, signed into the session.open descriptor), admitted only for the memory ACL's DELEGATING class — under the flag the co-hosted process identity and, behind the memory router, each toolshed identity its directory lists (`memoryAclPrincipalsFor`), OFF the flag empty; under the flag the operator's OWNER-class `serviceDids` list is verbatim and the process identity is never in it by default. OFF the flag the process identity is added to that list, since its indexed-collection host writes into users' spaces over loopback sessions and no serving loop's write path exists on that arm ([indexed collections](../../features/indexed-collections.md#which-runtime-maintains)). The memory server resolves the binding ITSELF from the space's ACL — the ruled "ACL can be read with service identity" — and the session's READ-class capability decisions (session.open, queries, watches) then run as the space's OWNER: the user whose space it is, `session.open` on an owner-only home space included. WRITE/OWNER-class requirements keep resolving against the ENVELOPE principal, so the binding grants no session-plane write path (served writes ride this table's delegated carriage; the observe-mode canary counts any residual); a delegating principal may not initialize a genesis; revocation judges the acting user, so an ownership change revokes the bound session and the next mount re-resolves; a bound session whose principal leaves the delegating class (the directory stops listing its toolshed) is refused from its next request and revoked at its next watch frame. Spaces with no valid concrete-owner ACL bind nothing at open (fresh → authenticated READ, populated-legacy → the compat arm, malformed → fail closed), and an access list that later names an owner binds the session to that owner in place rather than revoking it, so a serving runtime in another process reads a space whose creator finished creating it after the open. Behind the memory router a fresh space grants READ to a delegating principal's owner-bound session alone, and such an open may create the empty store of a space the directory places on that toolshed ([routed-mode-a.md](../memory-v2/routed-mode-a.md)). Trust footing: LT5's — the co-hosted process is already trusted for carried actor claims on the write plane, and a toolshed the router's directory lists is trusted on the same terms, since the directory already decides which toolshed serves each space; the binding ATTRIBUTES reads that were previously ambient under the blanket. If this posture proves wrong live, the ruling's own escape hatch is a flagged follow-up, never a quiet re-widening — verification-coverage.md OW31.* |
 | derive FROM foreign state | home derivation reading foreign inputs; result commits HOME |
 | mutate a foreign space | **an event append to a foreign stream — the ONLY cross-space mutation** apart from the provisioning and bookkeeping writes the rows below sanction |
 | `derived` commit into a foreign space | FORBIDDEN — SpaceServer(B) is B's only deriver; A never derives into B |

@@ -1,8 +1,13 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { join } from "@std/path";
 
 import type { HarnessTranscriptMessage } from "@commonfabric/cf-harness/contracts/transcript";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   answerReply,
@@ -378,6 +383,41 @@ describe("startLocalJobs()", () => {
     await next.stop();
   });
 
+  it("starts when a socket file left behind is gone before it can be probed", async () => {
+    const socketPath = join(dir, "jobs.sock");
+    const listener = Deno.listen({
+      transport: "unix",
+      path: join(dir, "old.sock"),
+    });
+    await Deno.rename(join(dir, "old.sock"), socketPath);
+    listener.close();
+    const probed: string[] = [];
+
+    const running = await startLocalJobs(
+      {
+        socketPath,
+        profilesPath: join(dir, "profiles.json"),
+        maxConcurrent: 1,
+        workRoot: join(dir, "runs"),
+      },
+      () => {},
+      {
+        connect: async (options) => {
+          probed.push(options.path);
+          await Deno.remove(options.path);
+          return await Deno.connect(options);
+        },
+      },
+    );
+    try {
+      expect(probed).toEqual([socketPath]);
+      expect((await Deno.lstat(socketPath)).isSocket).toBe(true);
+      expect((await call("/health")).status).toBe(200);
+    } finally {
+      await running.stop();
+    }
+  });
+
   it("admits only one concurrent starter reclaiming a stale socket", async () => {
     const listener = Deno.listen({
       transport: "unix",
@@ -660,18 +700,22 @@ describe("startLocalJobs()", () => {
           };
           await step("open");
           const opened = await host.perform({
-            action: "open",
-            url: "https://example.com",
+            operation: {
+              action: "open",
+              url: "https://example.com",
+            },
           }, options.signal);
           await step("snapshot");
           const snapshot = await host.perform({
-            action: "snapshot",
-            interactive: true,
+            operation: {
+              action: "snapshot",
+              interactive: true,
+            },
           }, options.signal);
           const abort = new AbortController();
           await step("click");
           const click = host.perform(
-            { action: "click", ref: "@e1" },
+            { operation: { action: "click", ref: "@e1" } },
             abort.signal,
           ).catch((error) => `rejected: ${error.message}`);
           await delivered;
@@ -681,7 +725,7 @@ describe("startLocalJobs()", () => {
           clickAnswer = await click;
           await step("get");
           const title = await host.perform(
-            { action: "get", kind: "title" },
+            { operation: { action: "get", kind: "title" } },
             options.signal,
           );
           return {
