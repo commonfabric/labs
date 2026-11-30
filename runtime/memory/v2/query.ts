@@ -629,6 +629,28 @@ export class EngineObjectManager implements ObjectStorageManager {
     }
   }
 
+  /**
+   * Like `captureLoads()`, except that it captures the addresses loaded from
+   * now until `end()`, which returns them, for an evaluation that does not
+   * run in one piece.
+   */
+  beginLoadCapture(): {
+    end(): ReturnType<EngineObjectManager["loadedAddresses"]>;
+  } {
+    const addresses: ReturnType<EngineObjectManager["loadedAddresses"]> = [];
+    const previous = this.#onLoad;
+    this.#onLoad = (address) => {
+      addresses.push(address);
+      previous?.(address);
+    };
+    return {
+      end: () => {
+        this.#onLoad = previous;
+        return addresses;
+      },
+    };
+  }
+
   /** Stages cache changes under exclusive access; discard the stage on failure. */
   stage(engine: Engine.Engine): {
     value: EngineObjectManager;
@@ -1401,6 +1423,41 @@ const recordSchemaRefScan = (
     refs,
   });
 };
+
+/**
+ * Scans the documents `keys` name for schema refs in slices, yielding
+ * wherever `pause()` returns `true` between two documents, so that the
+ * assembly that follows (`assembleSchemaDocClosures()`) finds each scan
+ * made: a scan is kept by the decoded document it read
+ * (`sharedSchemaRefScan()`). A document `established` holds a scan of at
+ * its current version is passed over, as the assembly passes over it.
+ */
+function* scanSchemaRefsInSlices(
+  space: string,
+  manager: EngineObjectManager,
+  branch: string,
+  keys: Iterable<string>,
+  established: SchemaRefScans | undefined,
+  stats: QueryTraversalStats,
+  pause: TraversalPause,
+): Generator<void, void, void> {
+  const scans: SchemaRefScans = new Map();
+  for (const key of keys) {
+    const snapshot = snapshotForDocKey(
+      space,
+      manager,
+      branch,
+      key as QueryDocKey,
+    );
+    if (
+      snapshot !== null &&
+      established?.get(key as QueryDocKey)?.seq !== snapshot.seq
+    ) {
+      scanSnapshotSchemaRefs(key as QueryDocKey, snapshot, scans, stats);
+    }
+    if (pause()) yield;
+  }
+}
 
 /**
  * Thrown when a query result's schema-document closure cannot be
@@ -3105,6 +3162,10 @@ export const trackGraph = (
  * brings the graph up to date with `refreshTrackedGraph()` over what the
  * commit wrote. Such a graph is not kept in the evaluation cache.
  *
+ * The scan of each walked document for the schema documents it names, which
+ * the assembly of the graph needs, runs in slices as well; the assembly
+ * itself, which reads the schema documents, runs in one piece.
+ *
  * A caller that gives the evaluation up part way discards it; nothing of it
  * has reached `reuse` but the documents its manager read.
  */
@@ -3131,6 +3192,15 @@ export function* trackGraphInSlices(
       );
     });
   }
+  yield* scanSchemaRefsInSlices(
+    space,
+    manager,
+    evaluation.branch,
+    evaluation.schemaTracker.keys(),
+    undefined,
+    stats,
+    pause,
+  );
   return finishTrackGraph(space, engine, evaluation);
 }
 
@@ -3219,6 +3289,151 @@ export const extendTrackedGraph = (
     updates,
     stats,
   };
+};
+
+/**
+ * Like `extendTrackedGraph()`, except that it runs the walks of the added
+ * roots, and the scan of what they touched for schema refs, in slices: it
+ * yields wherever `pause()` returns `true`, and continues from there when
+ * resumed. As with `trackGraphInSlices()`, a commit that lands while it
+ * waits leaves `state` holding documents read on both sides of it, for the
+ * caller to bring up to date with `refreshTrackedGraph()`.
+ *
+ * `state` is the caller's own until the extension ends, a clone or a staged
+ * state of the graph a session holds, since the walks record into it as
+ * they go and one given up part way leaves it half extended.
+ */
+export function* extendTrackedGraphInSlices(
+  space: string,
+  engine: Engine.Engine,
+  state: TrackedGraphState,
+  query: GraphQuery,
+  pause: TraversalPause,
+): Generator<void, ReturnType<typeof extendTrackedGraph>, void> {
+  const manager = state.manager;
+  assertRootsWalkedUnder(query.roots, identityOf(manager));
+  const stats = createQueryTraversalStats();
+  const readCountBefore = manager.readCount;
+  const touched = new Set<QueryDocKey>();
+  const changedMisses = new Set<string>();
+  const recorders = recordersFor(state, changedMisses);
+  const sharedMemo = createSchemaMemo();
+
+  const capture = manager.beginLoadCapture();
+  let loaded: ReturnType<typeof capture.end>;
+  try {
+    validateSelectorSchemaRefs(space, manager, state.branch, query.roots);
+    for (const root of query.roots) {
+      yield* chargeRootVisitInSlices(root, manager, stats, () => {
+        const selector = toDocumentSelector(root.selector);
+        const rootScope = root.scope ?? DEFAULT_SCOPE;
+        const rootKey = rootDocKey(space, root, identityOf(manager));
+        const referrer = rootReferrerKey(rootKey, selector);
+        const address = {
+          id: root.id,
+          scope: rootScope,
+          ...(root.entityScopeKey === undefined
+            ? {}
+            : { scopeKey: root.entityScopeKey }),
+        };
+        state.roots.set(referrer, { docKey: rootKey, address, selector });
+        touched.add(rootKey);
+        return visitTrackedRootInSlices(
+          space,
+          manager,
+          address,
+          selector,
+          state.tracker,
+          recorders,
+          sharedMemo,
+          stats,
+          referrer,
+          pause,
+        );
+      });
+    }
+  } finally {
+    loaded = capture.end();
+  }
+  for (const address of loaded) {
+    touched.add(`${space}/${address.scopeKey}/${address.id}`);
+  }
+  yield* scanSchemaRefsInSlices(
+    space,
+    manager,
+    state.branch,
+    touched,
+    state.schemaRefs,
+    stats,
+    pause,
+  );
+
+  const { updates } = deliverTouched(
+    space,
+    engine,
+    manager,
+    state,
+    touched,
+    touched,
+    recorders,
+    sharedMemo,
+    stats,
+    changedMisses,
+  );
+
+  stats.managerReads = manager.readCount - readCountBefore;
+
+  return {
+    serverSeq: Engine.serverSeq(engine),
+    updates,
+    stats,
+  };
+}
+
+/**
+ * Helper for `extendTrackedGraphInSlices()`, which records the root at
+ * `address` as `evaluateTrackedDocument()` records one, and returns the walk
+ * of its document in slices, or `undefined` where the document is absent
+ * and there is nothing to walk.
+ */
+const visitTrackedRootInSlices = (
+  space: string,
+  manager: EngineObjectManager,
+  address: { id: string; scope?: CellScope; scopeKey?: ScopeKey },
+  selector: SchemaPathSelector,
+  schemaTracker: MapSetStringToPathSelectors,
+  recorders: GraphRecorders,
+  sharedMemo: SchemaMemo,
+  stats: QueryTraversalStats,
+  referrer: string,
+  pause: TraversalPause,
+): Generator<void, void, void> | undefined => {
+  const docKey: QueryDocKey = address.scopeKey !== undefined
+    ? `${space}/${address.scopeKey}/${address.id}`
+    : toDocKey(
+      space,
+      address.id,
+      address.scope ?? DEFAULT_SCOPE,
+      identityOf(manager),
+    );
+  const loaded = manager.load(address);
+  if (loaded === null || loaded.value === undefined) {
+    const interned = internPathSelector(selector);
+    schemaTracker.add(docKey, interned);
+    recorders.tracked(docKey, interned, referrer, "walked");
+    return undefined;
+  }
+  return new GraphQueryWalk({
+    manager,
+    space: space as MemorySpace,
+    schemaTracker,
+    onMissedDoc: recorders.miss,
+    onCrossing: recorders.crossing,
+    onTrackedDoc: recorders.tracked,
+    identity: identityOf(manager),
+    memo: sharedMemo,
+    stats,
+  }).visitInSlices(loaded, selector, pause, docKey, referrer);
 };
 
 export const isGraphQueryCoveredByState = (

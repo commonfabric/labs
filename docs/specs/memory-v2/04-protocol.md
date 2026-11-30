@@ -2928,7 +2928,9 @@ lock covers each complete turn, so a transaction arriving during fan-out for
 its space waits for that fan-out to finish.
 
 A server may walk a `session.watch.set` in slices (the experimental
-[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)).
+[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)),
+and with it the roots a `session.watch.add` adds to a session that holds
+views and the delivery a planner's selection resolves.
 The request then holds its space's publication lock from before its walk to its
 response, whether or not its session holds views, and gives up the thread
 between slices: frames for other spaces are handled while it waits, and
@@ -2940,11 +2942,16 @@ with three differences that follow from other work running part way through it:
   while the walk waits. The walk reads each document as it stands when the walk
   reaches it, so before the request builds its sync it refreshes what it walked
   by the documents marked dirty since, and the sync it sends is of the store
-  after that commit. A commit whose marks arrive later is delivered by the
-  fan-out those marks schedule
+  after that commit. A graph the session already held, which an addition
+  leaves as it is, is not refreshed by the request: what the commit changed in
+  it is delivered by the next fan-out, as it is for any other session. A
+  commit whose marks arrive later is delivered by the fan-out those marks
+  schedule
 - a session replaced, closed, or left without its authority or its `READ`
   capability while the walk waited is refused, with `SessionError` for the
-  first two, and nothing of the walk is kept
+  first two, and nothing of the walk is kept. A selection is not installed once its
+  session is replaced or closed, or its view is no longer the one it was made
+  for
 - a graph walked across such a commit is not kept for other sessions to share
 
 Such a server also sends the response to a `session.watch.set`,
@@ -2954,7 +2961,9 @@ connection that is not a routed host's, and gives up the thread between the
 parts. A routed host takes a split sync's parts back to back, so a routed
 session's response goes out in one pass. The first part goes out in the step
 that records the sync's documents as delivered, and the rest over the turns
-that follow, each cut and encoded as it goes. Until the last has gone, the
+that follow, each cut and encoded as it goes. The request holds the space's
+publication lock to that step and no further, so transactions and fan-out for
+the space go on while the rest of the parts do. Until the last has gone, the
 server holds every effect it builds for the session, so the session's syncs
 still reach the wire in the order they were recorded (section 4.3.6), and the
 request's handling does not end, so the session's next request waits for the

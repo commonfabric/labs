@@ -62,7 +62,7 @@ was last checked against the code.
 | [`syncSchemaTableV2`](#syncschematablev2)                                   | `setSyncSchemaTableConfig()` (negotiated per connection)                                                                                        | on                                                                                   | Ben Follington (#4292)                                | retire the negotiation once every peer speaks v2                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`messageCompressionV1`](#messagecompressionv1)                             | `setMessageCompressionConfig()` (negotiated per connection)                                                                                     | on                                                                                   | PR #6474                                             | retire the rollback switch after the binary WebSocket envelope has field-soaked                                                                                                                                                   | implemented, on by default                                                      |
 | [`MEMORY_RETIRE_BARE_DID_LABELS`](#memory_retire_bare_did_labels) | `MEMORY_RETIRE_BARE_DID_LABELS` env on toolshed (the memory `Server`'s `retireBareDidLabels` option) | on | alex-claude (top/3324) | once deployed stores hold the `store_migration` row, delete the flag and the respelling | implemented, on by default |
-| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | measure a large board's load on a shared server with it on, turn it on, then delete the flag and the walk in one piece | implemented, off by default |
+| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | measure a large board's load with the response going in parts, give the routed host split tracking by session so that a routed session's response can go that way too, turn it on, then delete the flag and the walks and sends in one piece | implemented, off by default |
 | [`syncCidReferencesV1`](#synccidreferencesv1) | server: `MEMORY_SYNC_CID_REFERENCES` env on toolshed (the memory `Server`'s `syncCidReferences` option); client: `EXPERIMENTAL_SYNC_CID_REFERENCES` env, or `RuntimeOptions.experimental` (negotiated per connection) | server on, client off | Dan Bornstein (#9719) | measure the bandwidth saved against the extra round trip, then graduate or remove | implemented; servers on, clients off by default |
 | [`ownWriteEcho`](#ownwriteecho)                                             | `setOwnWriteEchoConfig()` (server-side only, not negotiated)                                                                                    | on                                                                                   | Robin McCollum (CT-1965)                              | remove the switch once the echo has field-soaked                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`experimentalConcurrentWatchRefresh`](#experimentalconcurrentwatchrefresh) | `IRemoteStorageProviderSettings`; in the shell, the `commonfabric.concurrentWatchRefresh()` console command (localStorage, per browser profile) | off                                                                                  | Ben Follington (#4937; shell toggle #4974)            | graduate to always-on after live measurement, or remove if superseded                                                                                                                                                             | off by default; acquisition/removal ordering tested; real-latency measurement pending |
@@ -2912,7 +2912,12 @@ the per-epic implementation notes).
   root can reach tens of thousands of documents, and that walk then holds
   every other session up for as long as it takes. With the flag on, the walk
   gives up the thread each time a slice is spent, and takes it up again once
-  the tasks queued behind it have run. The request holds its space's
+  the tasks queued behind it have run. So do the walk of the roots a
+  `session.watch.add` adds to a session with views, the growth of a view's
+  support that such an addition makes, the walk that resolves a planner's
+  selection (`setViewSelection()`), and, after each of these walks, the scan
+  of what it reached for the schema documents it names. Each of these holds
+  its space's
   publication lock throughout, so a session's transaction on that space lands
   after it, and what else differs from a walk in one piece is in
   [the memory protocol chapter](../specs/memory-v2/04-protocol.md), section
@@ -2933,24 +2938,33 @@ the per-epic implementation notes).
   message between them. Each part
   carries its own schema and label tables and is compressed alone, so the
   sync takes more bytes on the wire than one message would.
-- **What it does not reach.** A watch set a session with views extends or
-  moves, a `session.watch.add` of a session without views, the evaluation a
-  planner's selection runs (`setViewSelection()`), and the whole evaluation a
-  fan-out pass runs for a session it owes one, each walk in one piece. The
-  sync of a resume and of an effect is built, encoded and sent without the
+- **What it does not reach.** A watch set that moves the views of a session
+  that holds some, the whole evaluation a fan-out pass runs for a session it
+  owes one, and a `session.watch.add` of a session without views each walk in
+  one piece. The last stages its extension over the graph the session holds
+  and relies on nothing else running until it is installed, which a walk
+  that gives up the thread does not offer; a session with views extends a
+  copy. The assembly of a graph's schema documents after its scan, and the
+  building of a sync, run in one piece too. The sync of a resume and of an
+  effect, and a routed session's response, are encoded and sent without the
   thread given up, in as many messages as the transport's bounds take.
 - **Current default and planned end state.** Off. The end state is on, with
   the flag and the walk in one piece of a watch set deleted.
-- **Status on 2026-11-29.** Implemented and off by default. Covered in
-  `runtime/memory/test/v2-watch-walk-slices.test.ts` and, for the traversal,
-  under `visitInSlices()` in `runtime/runner/test/graph-query.test.ts`. Not
-  yet measured against a large board on a running toolshed.
-- **Path to removal.** Load a large board on a toolshed with the flag on
-  while other sessions use the process, and compare the longest stretch the
-  thread is held, and the load's own time, against the flag off. If the walk
-  no longer holds the thread and the load is not materially slower, turn the
-  default on; after a release with it on, delete the flag, the
-  `watchWalkYield` option, and the branch of `evaluateWatchSet()` that walks
+- **Status on 2026-11-30.** Implemented and off by default. Covered in
+  `runtime/memory/test/v2-watch-walk-slices.test.ts`,
+  `v2-watch-extend-slices.test.ts` and `v2-sync-parts-yield.test.ts` and, for
+  the traversal, under
+  `visitInSlices()` in `runtime/runner/test/graph-query.test.ts`. A board of
+  29,700 documents loads with it on to the same rendered text as with it
+  off; a request on another connection during the first walk was answered
+  in 17 to 35 ms at the median, against 8 s with it off.
+- **Path to removal.** Measure a large board's load with the response going
+  in parts, the longest stretch the thread is held and the bytes on the wire
+  against one message. Give the routed host split tracking by session
+  (`splitPart()` in `runtime/memory/v2/routed-host.ts`), so that a routed
+  session's response can go across turns as well. Then, if the load is not
+  materially slower, turn the default on; after a release with it on, delete
+  the flag, the `watchWalkYield` option, and the branches that walk and send
   in one piece.
 
 ## Flag-gated tripwires

@@ -20,10 +20,12 @@ import {
   getMemoryProtocolFlags,
   type HelloOkMessage,
   MEMORY_PROTOCOL,
+  resetServerExecutionConfig,
   type ResponseMessage,
   type ServerMessage,
   type SessionOpenResult,
   type SessionSync,
+  setServerExecutionConfig,
   type WatchSetResult,
 } from "../v2.ts";
 import { connect, loopback } from "../v2/client.ts";
@@ -253,8 +255,11 @@ describe("sync parts with the thread given up between them", () => {
     let turns: number;
     let whileWaiting: ((turn: number) => Promise<void> | void) | undefined;
 
-    /** A server that sends in parts of `PART_BYTES` with turns between, or not. */
-    const serverNamed = (name: string, yields: boolean) =>
+    /**
+     * A server that sends in parts of `PART_BYTES` with turns between, or
+     * not, and walks in slices of `sliceMs`.
+     */
+    const serverNamed = (name: string, yields: boolean, sliceMs = Infinity) =>
       new Server({
         store: new URL(`memory://sync-parts-yield-${name}`),
         subscriptionRefreshDelayMs: "manual",
@@ -266,9 +271,9 @@ describe("sync parts with the thread given up between them", () => {
         ...(yields
           ? {
             watchWalkYield: {
-              // A walk that never gives up the thread, so that every turn
-              // is the send's.
-              sliceMs: Infinity,
+              // By default a walk that never gives up the thread, so that
+              // every turn is the send's.
+              sliceMs,
               syncPartBytes: PART_BYTES,
               turn: async () => {
                 turns++;
@@ -414,6 +419,7 @@ describe("sync parts with the thread given up between them", () => {
 
     afterEach(async () => {
       await server.close();
+      resetServerExecutionConfig();
     });
 
     it("goes in parts that join to the response a server that sends whole gives", async () => {
@@ -633,6 +639,80 @@ describe("sync parts with the thread given up between them", () => {
       expect(passed).toBeLessThan(sent.length - 1);
       expect(assembled(watcher, from).map((message) => message.type)).toEqual(
         ["response", "response"],
+      );
+    });
+
+    it("sends the response to a watch addition whose walk gave up the thread in parts, and an effect built mid-send after the last", async () => {
+      // The walk holds the space's publication lock and the send does not:
+      // the fan-out that builds the effect takes the lock while parts are
+      // still to go.
+      setServerExecutionConfig(true);
+      server = serverNamed("after-sliced-walk", true, 0);
+      const writer = await openSession(server);
+      await write(writer, 0, DOCS, "first", 1);
+      const watcher = await openSession(server);
+      await watcher.connection.receive(encodeMemoryBoundary({
+        type: "session.watch.set",
+        requestId: "views",
+        space: SPACE,
+        sessionId: watcher.opened.sessionId,
+        watches: [],
+        views: [{
+          id: "screen",
+          revision: 0,
+          query: {
+            roots: [{ id: docId(0), selector: { path: [], schema: false } }],
+          },
+          mode: "speculate",
+          componentContractVersion: "1",
+        }],
+      }));
+      await server.flushSessions([SPACE]);
+      const from = watcher.messages.length;
+      turns = 0;
+      let turnsAtFirstPart: number | undefined;
+      let partsAtEffect: number | undefined;
+      whileWaiting = async (turn) => {
+        const sent = watcher.messages.length - from;
+        if (sent === 0 || turnsAtFirstPart !== undefined) return;
+        turnsAtFirstPart = turn - 1;
+        await write(writer, DOCS - 1, DOCS, "second", 2);
+        await server.flushSessions([SPACE]);
+        partsAtEffect = watcher.messages.length - from;
+      };
+
+      await watcher.connection.receive(encodeMemoryBoundary({
+        type: "session.watch.add",
+        requestId: "add",
+        space: SPACE,
+        sessionId: watcher.opened.sessionId,
+        watches: [{
+          id: "rest",
+          kind: "graph",
+          query: {
+            roots: Array.from({ length: DOCS - 1 }, (_, index) => ({
+              id: docId(index + 1),
+              selector: { path: [], schema: false },
+            })),
+          },
+        }],
+      }));
+
+      const sent = watcher.messages.slice(from);
+      // The walk of the added roots gave up the thread at each of them.
+      expect(turnsAtFirstPart).toBeGreaterThanOrEqual(DOCS - 1);
+      expect(partsAtEffect).toBe(1);
+      expect(sent.length).toBeGreaterThan(4);
+      expect(sent.map((message) => serverMessageSync(message)?.more)).toEqual(
+        [...sent.slice(2).map(() => true), undefined, undefined],
+      );
+      expect(sent[0]).toMatchObject({ type: "response", requestId: "add" });
+      expect(upsertsOf(sent.at(-1)!)).toEqual([docId(DOCS - 1)]);
+      expect(
+        sent.slice(0, -1).flatMap(upsertsOf).toSorted(),
+      ).toEqual(
+        Array.from({ length: DOCS - 1 }, (_, index) => docId(index + 1))
+          .toSorted(),
       );
     });
 
