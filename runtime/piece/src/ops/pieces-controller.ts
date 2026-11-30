@@ -1270,7 +1270,11 @@ export class PiecesController<T = unknown> {
     // The piece is a result cell; read its argument metadata link directly.
     // With this approach, we aren't using the argumentSchema from the pattern
     // but that should have been written into the Result Cell's argument link.
-    const argumentLink = getMetaLink(piece, "argument", {});
+    // The link is read off the document with no schema: a read through a
+    // cell that has not loaded starts its load, and under the result schema
+    // that load would walk the whole result, its UI included, which a
+    // server then derives for this session.
+    const argumentLink = getMetaLink(piece.asSchema(), "argument", {});
     if (argumentLink === undefined) {
       throw new Error("piece missing argument cell");
     }

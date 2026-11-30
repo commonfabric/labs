@@ -2,7 +2,9 @@ import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import {
   getServerExecutionConfig,
+  resolveScopeKey,
   type ScopeKeyIdentity,
+  SERVER_EXECUTION_EFFECTS_DOC_ID,
   setServerExecutionConfig,
 } from "@commonfabric/memory/v2";
 import * as MemoryV2Client from "@commonfabric/memory/v2/client";
@@ -63,13 +65,34 @@ const row = (
   root: false,
 });
 
+/**
+ * A demand row of `sessionId` for that session's own instance of `id`,
+ * demanded by `principal`.
+ */
+const sessionRow = (
+  id: string,
+  sessionId: string,
+  principal: string,
+): DemandedInstanceRow => ({
+  id,
+  scope: "session",
+  scopeKey: resolveScopeKey("session", {
+    principal,
+    sessionId: sessionId as never,
+  }),
+  identity: { principal, sessionId },
+  root: false,
+});
+
 /** A session's share of the demand set holding `rows`. */
 const share = (
   sessionId: string,
   rows: DemandedInstanceRow[],
 ): SessionDemand => ({
   sessionId,
-  rows: new Map(rows.map((entry) => [`space\0${entry.id}`, entry])),
+  rows: new Map(
+    rows.map((entry) => [`${entry.scopeKey}\0${entry.id}`, entry]),
+  ),
 });
 
 describe("SpaceServer", () => {
@@ -116,6 +139,8 @@ describe("SpaceServer", () => {
     const entered: string[] = [];
     const left: string[] = [];
     const rearmed: Array<{ id: string; demander: ScopeKeyIdentity }> = [];
+    // Whether each re-arm counted its pair at session depth, in order.
+    const rearmedAtSession: Array<{ id: string; session: boolean }> = [];
     const scheduler = runtime.scheduler;
     const enter = scheduler.enterDemandedEntity.bind(scheduler);
     const leave = scheduler.leaveDemandedEntity.bind(scheduler);
@@ -137,13 +162,21 @@ describe("SpaceServer", () => {
       left.push(address.id);
       leave(address);
     };
-    scheduler.rearmNotCurrentForDemander = (address, demander) => {
+    scheduler.rearmNotCurrentForDemander = (
+      address,
+      demander,
+      countsAtSession,
+    ) => {
       if (address.id === throwOnRearm) {
         throwOnRearm = undefined;
         throw new Error(`re-arming ${address.id} fails`);
       }
       rearmed.push({ id: address.id, demander });
-      return rearm(address, demander);
+      rearmedAtSession.push({
+        id: address.id,
+        session: countsAtSession ?? true,
+      });
+      return rearm(address, demander, countsAtSession);
     };
     let demand = initial === "served" ? [] : initial;
     const excluded: Array<string | undefined> = [];
@@ -192,11 +225,13 @@ describe("SpaceServer", () => {
     expect(await settle(tenure.activate())).toBe(true);
     return {
       engine,
+      runtime,
       stats,
       serving: tenure,
       entered,
       left,
       rearmed,
+      rearmedAtSession,
       excluded,
       /** Replaces the client demand and runs the pass it wakes. */
       async pass(next: SessionDemand[] = demand): Promise<void> {
@@ -245,6 +280,7 @@ describe("SpaceServer", () => {
         entered.length = 0;
         left.length = 0;
         rearmed.length = 0;
+        rearmedAtSession.length = 0;
       },
     };
   }
@@ -443,6 +479,77 @@ describe("SpaceServer", () => {
           { principal: alice, sessionId: "s1" },
         ]);
         expect(fixture.stats.demand.demandedPairs).toBe(1);
+      });
+
+      describe("for a pair at session depth", () => {
+        // Alice's session `s1` demands the space instance of `computed:a`
+        // throughout; what changes is whether it also demands a document at
+        // its own scope (scopes.md §2).
+
+        const alicePair = { principal: alice, sessionId: "s1" as never };
+
+        /** Whether the run supply counts Alice's pair at session depth. */
+        const countsAtSession = (runtime: Runtime): boolean | undefined =>
+          runtime.serverRunSessionDemandTestFor(["computed:a"])?.(alicePair);
+
+        it("re-arms a pair as one that does not count at session depth while its session demands nothing at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
+
+          expect(fixture.rearmedAtSession).toEqual([
+            { id: "computed:a", session: false },
+          ]);
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+        });
+
+        it("re-arms a pair again, counted at session depth, on every key it holds once its session demands a document at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
+          fixture.forget();
+
+          await fixture.pass([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow("computed:b", "s1", alice),
+            ]),
+          ]);
+
+          expect(
+            fixture.rearmedAtSession.toSorted((x, y) =>
+              x.id.localeCompare(y.id)
+            ),
+          ).toEqual([
+            { id: "computed:a", session: true },
+            { id: "computed:b", session: true },
+          ]);
+          expect(countsAtSession(fixture.runtime)).toBe(true);
+        });
+
+        it("counts no pair at session depth for its own instance of the effects document", async () => {
+          const fixture = await openFixture([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow(SERVER_EXECUTION_EFFECTS_DOC_ID, "s1", alice),
+            ]),
+          ]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+        });
+
+        it("counts no pair at session depth once its session no longer demands a document at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow("computed:b", "s1", alice),
+            ]),
+          ]);
+
+          await fixture.pass([share("s1", [row("computed:a", "s1", alice)])]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+        });
       });
 
       it("enters an anonymous session's key with no demanding pair", async () => {

@@ -722,6 +722,60 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     setup.cancel();
   });
 
+  it("(q) a session whose demand reaches no document at its own scope runs no instance of a node that runs per session for its principal, until its demand reaches one (RULED 2026-11-30)", async () => {
+    // Alice's first session writes her note through the argument schema, so
+    // her demand reaches her session's instance of the argument and
+    // `noteEcho` runs per session for her. Her second session, a CLI's,
+    // syncs the result document alone, as `cf piece call` does, and reads
+    // nothing through it, so it demands nothing at its own scope (scopes.md
+    // §2). A sink would read the result's links, and through them its own
+    // instance of `noteEcho`.
+
+    const setup = await standUp({
+      names: { arg: "fo-q-arg", result: "fo-q-result" },
+      clients: [aliceSigner],
+    });
+    const { engine, compiled, resultId } = setup;
+    const alice = setup.clients.get(aliceSigner.did())!;
+    const aliceSession = resolveScopeKey("session", alice.scopeKeyIdentity);
+    await setup.writeNote(alice, "A");
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, aliceSession, '"note:A"'),
+    );
+
+    const cli = openClient(aliceSigner);
+    const cliSession = resolveScopeKey("session", cli.scopeKeyIdentity);
+    await cli.getCell(space, "fo-q-result", undefined).sync();
+    await awaitAdmitted(
+      server,
+      () =>
+        host!.spaceServer(space)!.demandedIdentitiesOf(resultId).some((
+          identity,
+        ) => identity.sessionId === cli.scopeKeyIdentity.sessionId),
+    );
+    await settleACycle(engine);
+    await setup.writeNote(alice, "A2");
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, aliceSession, '"note:A2"'),
+    );
+    await settleACycle(engine);
+
+    expect(instanceHolds(engine, cliSession, '"note:')).toBe(false);
+
+    const typed = cli.getCell(space, "fo-q-result", compiled.resultSchema);
+    await typed.sync();
+    const cancelTyped = typed.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, cliSession, '"note:"'),
+    );
+    expect(instanceHolds(engine, cliSession, '"note:A')).toBe(false);
+    cancelTyped();
+    setup.cancel();
+  });
+
   it("(n) a session that arrives watching a piece OWNING a per-session default finds that default seeded in its own instance — the ARRIVAL SEED — so its first blind write of one field lands beside the other defaults", async () => {
     // The piece's start seeded the draft for Alice alone. Bob's runtime
     // runs none of the pattern — his page is a served view — so nothing

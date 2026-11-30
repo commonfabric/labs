@@ -923,7 +923,9 @@ export async function runSchedulerAction(
       return (await runOnce(undefined, invalidCauses, 0)).result;
     }
     // The fan-out loop (design §B2/§B3): derive the instance set from
-    // (ratchet × demanders), run the instances that are not current, and
+    // (ratchet × demanders), with only the demanders whose session demands
+    // a document at its own scope counted at session depth (scopes.md §2),
+    // run the instances that are not current, and
     // re-derive after each run — a run that discovers narrowing moves
     // the ratchet, so its siblings APPEAR in the set and run in this
     // same pass (the discovery re-arm; W waits on them because they run
@@ -961,7 +963,11 @@ export async function runSchedulerAction(
       const currentDemanders = state.runtime.serverRunDemandersFor(
         demandRootIds!,
       ) ?? [];
-      const instances = fanOutInstances(fanOut, currentDemanders);
+      const instances = fanOutInstances(
+        fanOut,
+        currentDemanders,
+        state.runtime.serverRunSessionDemandTestFor(demandRootIds!),
+      );
       pruneFanOutInstances(fanOut, instances);
       const toRun = fanOutInstancesToRun(fanOut, instances).filter(
         (instance) => !deferred.has(instance.key),
