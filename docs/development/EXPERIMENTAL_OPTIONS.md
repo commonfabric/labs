@@ -62,7 +62,7 @@ was last checked against the code.
 | [`syncSchemaTableV2`](#syncschematablev2)                                   | `setSyncSchemaTableConfig()` (negotiated per connection)                                                                                        | on                                                                                   | Ben Follington (#4292)                                | retire the negotiation once every peer speaks v2                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`messageCompressionV1`](#messagecompressionv1)                             | `setMessageCompressionConfig()` (negotiated per connection)                                                                                     | on                                                                                   | PR #6474                                             | retire the rollback switch after the binary WebSocket envelope has field-soaked                                                                                                                                                   | implemented, on by default                                                      |
 | [`MEMORY_RETIRE_BARE_DID_LABELS`](#memory_retire_bare_did_labels) | `MEMORY_RETIRE_BARE_DID_LABELS` env on toolshed (the memory `Server`'s `retireBareDidLabels` option) | on | alex-claude (top/3324) | once deployed stores hold the `store_migration` row, delete the flag and the respelling | implemented, on by default |
-| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | send a large sync in parts with the thread given up between them, measure a large board's load with that on, turn it on, then delete the flag and the walks in one piece | implemented, off by default |
+| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | measure a large board's load with the response going in parts, give the routed host split tracking by session so that a routed session's response can go that way too, turn it on, then delete the flag and the walks and sends in one piece | implemented, off by default |
 | [`syncCidReferencesV1`](#synccidreferencesv1) | server: `MEMORY_SYNC_CID_REFERENCES` env on toolshed (the memory `Server`'s `syncCidReferences` option); client: `EXPERIMENTAL_SYNC_CID_REFERENCES` env, or `RuntimeOptions.experimental` (negotiated per connection) | server on, client off | Dan Bornstein (#9719) | measure the bandwidth saved against the extra round trip, then graduate or remove | implemented; servers on, clients off by default |
 | [`ownWriteEcho`](#ownwriteecho)                                             | `setOwnWriteEchoConfig()` (server-side only, not negotiated)                                                                                    | on                                                                                   | Robin McCollum (CT-1965)                              | remove the switch once the echo has field-soaked                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`experimentalConcurrentWatchRefresh`](#experimentalconcurrentwatchrefresh) | `IRemoteStorageProviderSettings`; in the shell, the `commonfabric.concurrentWatchRefresh()` console command (localStorage, per browser profile) | off                                                                                  | Ben Follington (#4937; shell toggle #4974)            | graduate to always-on after live measurement, or remove if superseded                                                                                                                                                             | off by default; acquisition/removal ordering tested; real-latency measurement pending |
@@ -2925,6 +2925,19 @@ the per-epic implementation notes).
   (`SchemaObjectTraverser.traverseInSlices()`), which hands every position
   to a runner that can stop between two of them; `traverse()` and what it
   runs are the same code with the flag on or off.
+- **The response in parts.** With the flag on, the response to a watch
+  request whose sync takes more than one part of
+  `DEFAULT_YIELDED_SYNC_PART_BYTES` (1 MiB) goes to a client that takes a
+  sync in parts as that many messages, each cut, prepared and encoded as it
+  goes, with the thread given up between them
+  (`Connection.#sendSyncInParts()`); the memory protocol chapter, section
+  4.11.2, says what keeps the session's syncs in order meanwhile. A client
+  that did not advertise `syncPartsV1` is sent the sync whole, as with the
+  flag off, and so is a session of a routed connection: a routed host takes
+  a split sync's parts back to back and closes its socket on any other
+  message between them. Each part
+  carries its own schema and label tables and is compressed alone, so the
+  sync takes more bytes on the wire than one message would.
 - **What it does not reach.** A watch set that moves the views of a session
   that holds some, the whole evaluation a fan-out pass runs for a session it
   owes one, and a `session.watch.add` of a session without views each walk in
@@ -2932,22 +2945,27 @@ the per-epic implementation notes).
   and relies on nothing else running until it is installed, which a walk
   that gives up the thread does not offer; a session with views extends a
   copy. The assembly of a graph's schema documents after its scan, and the
-  building and encoding of the sync, run in one piece too, and for a large
-  walk the encoding is a block of its own.
+  building of a sync, run in one piece too. The sync of a resume and of an
+  effect, and a routed session's response, are encoded and sent without the
+  thread given up, in as many messages as the transport's bounds take.
 - **Current default and planned end state.** Off. The end state is on, with
   the flag and the walk in one piece of a watch set deleted.
 - **Status on 2026-11-30.** Implemented and off by default. Covered in
-  `runtime/memory/test/v2-watch-walk-slices.test.ts` and
-  `v2-watch-extend-slices.test.ts` and, for the traversal, under
+  `runtime/memory/test/v2-watch-walk-slices.test.ts`,
+  `v2-watch-extend-slices.test.ts` and `v2-sync-parts-yield.test.ts` and, for
+  the traversal, under
   `visitInSlices()` in `runtime/runner/test/graph-query.test.ts`. A board of
   29,700 documents loads with it on to the same rendered text as with it
   off; a request on another connection during the first walk was answered
   in 17 to 35 ms at the median, against 8 s with it off.
-- **Path to removal.** Send a large sync in parts with the thread given up
-  between them, which is what holds it longest with the flag on. Then, if
-  the load is not materially slower, turn the default on; after a release
-  with it on, delete the flag, the `watchWalkYield` option, and the branches
-  that walk in one piece.
+- **Path to removal.** Measure a large board's load with the response going
+  in parts, the longest stretch the thread is held and the bytes on the wire
+  against one message. Give the routed host split tracking by session
+  (`splitPart()` in `runtime/memory/v2/routed-host.ts`), so that a routed
+  session's response can go across turns as well. Then, if the load is not
+  materially slower, turn the default on; after a release with it on, delete
+  the flag, the `watchWalkYield` option, and the branches that walk and send
+  in one piece.
 
 ## Flag-gated tripwires
 
