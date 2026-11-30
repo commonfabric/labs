@@ -30,6 +30,12 @@ Against `fake-catalog.tsx`'s baseline `20261128T171420Z-E1qb6NGUIvoGAXRe`,
 the one that recorded `standalone` on the page request, the pattern-update
 proof reports `result.page.standalone: existing result field was removed`.
 
+The gate sees only the removed field. The larger change is one of meaning,
+which no gate sees: `entries`, and a page sent with no flag, used to answer
+with every entry and now answer with standalone ones, so a caller that sends
+no flag no longer gets parts. The only callers are Loom's pattern browser and
+its stand-in catalog, which change in the same step.
+
 ## Why this could not be done compatibly
 
 Keeping `standalone` would leave a field that asks for what is now the
