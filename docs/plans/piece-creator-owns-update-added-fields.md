@@ -196,7 +196,9 @@ decided by how the piece came to be:
 - A serving run that acts for no one and has no parent to inherit from
   creates nothing today, since a piece without a stored pointer is never
   demanded. The record is not written, and the admission below refuses a
-  record that names the service.
+  record that names the service. So a serving runtime records none for a
+  child whose parent's record names the service, which a runtime keyed as
+  the service but not serving can have written.
 
 These are the principals a serving runtime records, since its writes reach
 the store as the serving loop's own `derived` commit, which the store does not
