@@ -263,17 +263,20 @@ is refused with a mismatch.
 
 ### Legacy pieces
 
-A piece created before the record exists holds none. The runtime may record
-one later, under a second admission that applies only where the field is
-absent: the principal the piece's existing owner-protected fields unanimously
-name; for a space root, the owner `resolveSpaceOwner` returns; otherwise
-nothing. The write happens on the piece's next source transition, in the same
-transaction, so the field it installs can bind. As above, a serving runtime
-records the evidenced principal, and a runtime on a client records it only
-when it is the client's own identity; otherwise that transition records none,
-and the next one that finds the field absent may still write it. A piece that offers no
-evidence stays as it is and its update-added fields stay first-writer-bound,
-which is the current behavior and not a regression.
+A piece created before the record exists holds none, and never gains one.
+Each kind of evidence a later transaction could record from is something
+another writer of the space can arrange. The principal a piece's
+owner-protected fields name is borrowed by a piece of the co-writer's own
+whose argument and internal manifest point at that principal's documents. A
+space root's access-list owner is no evidence either: which piece is the root
+is the space cell's `defaultPattern`, which any writer may point at a piece of
+their own. Recording from either would let a co-writer get another principal's
+runtime, or a serving runtime acting for no one, to name that principal as the
+creator of a piece they did not choose. So the only admitted record is the one
+the creating transaction writes. A legacy piece's update-added fields stay
+first-writer-bound, which is the behavior before the record and not a
+regression, and it releases nothing under `cfcPatternReclassification`,
+which needs a record.
 
 ### What this plan does not change
 
@@ -283,12 +286,12 @@ repoint; this one gives it something to consult.
 
 ## Stages
 
-Stages 1, 3, 4, 5 and 6 are built, behind the `pieceCreatorRecord`
+Stages 1, 3, 4 and 6 are built, behind the `pieceCreatorRecord`
 experimental option where they persist something new. Stage 2, the ruling,
 is filed as [specs pull request 87](https://github.com/commonfabric/specs/pull/87),
-stacked on pull request 64, and the three `SPEC-PENDING` markers in
-`prepare.ts` and `piece-creator-evidence.ts` name it; the flag and the markers
-go when it merges. Three things differ from the design below. The binding is made where the label is
+stacked on pull request 64, and the `SPEC-PENDING` markers in `prepare.ts`
+name it; the flag and the markers go when it merges. Four things differ from
+the design below. The binding is made where the label is
 persisted (`labelMintOptionsAt` and `derivePersistedLabel` in `prepare.ts`),
 which resolves the owning piece through the setup provenance that names an
 argument or internal document for it or through the `result` back-link, rather
@@ -297,10 +300,9 @@ initialization as before. A deferred piece start no longer marks its own
 transaction: it carries the marks of the transaction it was deferred from, so
 a start of a piece found set up attributes nothing, and a served run acting
 for no one is admitted the result document's staged binding to the new field.
-The legacy record for a space root comes from the space's access list, which
-the runner reads as it does for membership (`aclOwner` in the memory
-package's `acl.ts`, the rule the memory server resolves a space owner by);
-owner-field evidence decides for every other piece.
+Stage 5, the legacy record, was built and then removed: a legacy piece now
+records none, for the reasons "Legacy pieces" gives, and commit preparation
+refuses a record outside the creating transaction.
 
 1. **Scope the attribution mark.** Conforming implementation; lands first and
    alone. Regression test as described under "Tests", item 5. Update the
@@ -316,8 +318,8 @@ owner-field evidence decides for every other piece.
    with the inheritance rule, and the admission rule in `prepare.ts`.
 4. **Bind on an update.** The branch change in `currentPrincipalIntegrityReason`
    and the owning-piece resolution.
-5. **Legacy pieces.** The second admission and the write at the next source
-   transition.
+5. **Legacy pieces.** None: a legacy piece records no creator, and commit
+   preparation admits no second record.
 6. **Documents.** `cfc-protected-initialization.md` "Attribution of an
    initialized value" and `current-principal.md` describe the new rule;
    `piece-source-lifecycle.md` names the record among what a piece carries;
@@ -345,9 +347,10 @@ owner-field evidence decides for every other piece.
    a client that does not start the piece; the stored projection link's
    schema reference rewritten to stand in for the build change; then a
    serving start, which commits.
-6. A legacy piece with a unanimous existing owner gains the record at its next
-   source transition, and the field that transition installs is bound; one
-   with no evidence stays unowned.
+6. A legacy piece records no creator at its next source transition, whether
+   a serving runtime or the client of the principal its owned fields name
+   makes it, and a space root records none either; a source transition's
+   write of the record is refused.
 
 ## Open questions
 

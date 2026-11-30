@@ -395,6 +395,15 @@ naming #112, with #87 as the ruling it stacks on. Behind the default-off `pieceC
 client then records no creator where #87 records another principal, which
 leaves that piece's update-added owner fields to their first writer.
 
+Behind the same dial, a piece created before the creator record gains none:
+the runtime admits a record only in the transaction that brings the piece into
+being, where #87 as filed also records one at a legacy piece's first source
+transition, from evidence a co-writer of the space can arrange. That records
+less than #87 and persists nothing new, so it sits under #87's marker at
+`pieceCreatorRecordReasons` in `runtime/runner/src/cfc/prepare.ts`; the
+narrowing is offered to #87 as a revision of its "Pieces from before the
+record" paragraph.
+
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending
 [specs#86](https://github.com/commonfabric/specs/pull/86). The pinned route

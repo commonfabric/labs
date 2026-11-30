@@ -276,17 +276,16 @@ multi-writer release needs.
   it that remain. The store's check is a stopgap against this one forgery rather
   than a fix for the class: a creator bound into the piece's identity, which the
   store can check against the id itself, would close all five.
-- **An honest owner's runtime can record itself as the creator of a piece it did
-  not choose.** A piece from before the record gains one at its next source
-  transition, from the principal its owner-protected fields' stored labels name,
-  or the space's owner for the space's root. A member with WRITE can make a
-  record-less piece whose argument and internal manifest point at A's
-  owner-labeled documents, or point the space's `defaultPattern` at it. When A
-  opens it and A's runtime reconciles its source, A's runtime records A, and the
-  store admits it, since A's session wrote it. The legacy record wants an
-  explicit act of the principal it names, or evidence the store can check.
-  Closed for a reclassification by decision 5, since no one but the creator
-  writes where one is honored.
+- **A piece from before the record releases nothing, ever.** A legacy piece
+  records no creator: the evidence a later transition could record one from, its
+  owner-protected fields' stored labels or its place as the space's root, is
+  something a member with WRITE can arrange, by pointing a record-less piece of
+  their own at A's owner-labeled documents or the space's `defaultPattern` at
+  it. So only the transaction that creates a piece records its creator. A share
+  made before the flag is turned on has to be made again to release. A malicious
+  client can still write a record naming itself on a legacy piece, since the
+  store admits a session's own principal on any document without one; that
+  releases only its own data.
 - **A `result` link is followed as written.** Commit preparation finds a
   document's piece through the document's `result` meta link
   (`pieceResultOfDocument` in `runtime/runner/src/cfc/prepare.ts`), which a
@@ -321,7 +320,10 @@ multi-writer release needs.
 - **The access list is read where the release happens.** The releasing runtime
   decides from the access list it holds, so a grant it has not yet synced does
   not stop a release, and the store does not check the condition. It rests on
-  the store enforcing access lists, which a deployment must turn on.
+  the store enforcing access lists, so a toolshed whose `MEMORY_ACL_MODE` is not
+  `enforce` keeps the flag off (`runtime/toolshed/lib/acl-gated-flags.ts`). A
+  runtime built outside a toolshed, which adopts no deployment's posture, gets
+  no such guard.
 - **No per-value review.** Whatever `fn` returns is released, live. The trust is
   in the installed pattern.
 - **Unsharing does not reach values already derived** from the window. Access to

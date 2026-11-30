@@ -467,12 +467,22 @@ dials.
   side is fail-closed.
 - With the default-off `pieceCreatorRecord` on, a runtime on a client records
   only its own identity, so a child it instantiates under another principal's
-  piece and a legacy piece whose evidence names another principal record
-  none, where #87 records the parent's creator or the evidence's principal.
-  This client side under-protects #87's owner binding: such a piece's
-  update-added owner fields bind their first writer, as a piece recording none
-  does under #87. For reclassification it is fail-closed. Both are a semantic
-  gap whose ruling is [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+  piece records none, where #87 records the parent's creator. This client
+  side under-protects #87's owner binding: such a piece's update-added owner
+  fields bind their first writer, as a piece recording none does under #87.
+  For reclassification it is fail-closed. It is a semantic gap whose ruling is
+  [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+- With the same dial on, a piece created before the record gains none, on any
+  runtime: commit preparation admits a record only in the transaction that
+  brings the piece into being (`pieceCreatorRecordReasons` in
+  `runtime/runner/src/cfc/prepare.ts`). #87 as filed records one at the first
+  source transition, from the space's access-list owner for a space root and
+  from the principal its owner-declaring fields' claims unanimously name for
+  any other piece. Both are arrangeable by another writer of the space, who
+  can point the space's `defaultPattern` or a piece of their own at another
+  principal's documents. The runtime under-protects #87's owner binding there
+  in the same way, and is fail-closed for reclassification. It is a semantic
+  gap under #87's marker.
 - With both dials on, a reclassification is honored only where the access list
   of the piece's space, and of the written document's space, lets its creator
   and no one else write, and only in a run acting for no one or for the
