@@ -15,6 +15,7 @@ import {
 } from "@commonfabric/test-support/test";
 
 import { createBuilder } from "../../runner/src/builder/factory.ts";
+import { getMetaLink } from "../../runner/src/link-utils.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 import { pieceId } from "../src/piece-id.ts";
 
@@ -58,6 +59,8 @@ describe("pieces-controller-get-load", () => {
   let readerPieces: PiecesController;
   let boardId: string;
   let detailIds: string[];
+  let itemIds: string[];
+  let argumentId: string;
 
   /** The ids of the documents the reader has received. */
   const arrived = new Set<string>();
@@ -94,6 +97,7 @@ describe("pieces-controller-get-load", () => {
     });
     expect((await tx.commit().settled).error).toBeUndefined();
     detailIds = details.map((detail) => detail.getAsNormalizedFullLink().id);
+    itemIds = items.map((item) => item.getAsNormalizedFullLink().id);
 
     const { commonfabric } = createBuilder();
     const board = commonfabric.pattern(
@@ -107,6 +111,7 @@ describe("pieces-controller-get-load", () => {
       "get-load-board",
     );
     boardId = pieceId(piece)!;
+    argumentId = getMetaLink(piece.asSchema(undefined), "argument")!.id;
     await writer.idle();
     await writerPieces.synced();
 
@@ -141,6 +146,14 @@ describe("pieces-controller-get-load", () => {
       await reader.storageManager.synced();
 
       for (const id of detailIds) expect(arrived.has(id)).toBe(false);
+    });
+
+    it("loads the argument document and none of the documents it links to", async () => {
+      await readerPieces.get(boardId, false);
+      await reader.storageManager.synced();
+
+      expect(arrived.has(argumentId)).toBe(true);
+      for (const id of itemIds) expect(arrived.has(id)).toBe(false);
     });
 
     it("returns a controller that reads the piece's name", async () => {
