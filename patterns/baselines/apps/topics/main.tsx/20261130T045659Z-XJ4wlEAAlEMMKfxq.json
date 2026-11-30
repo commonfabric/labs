@@ -116,6 +116,14 @@
         ],
         "default": {},
         "description": "Each number to the topic it names, held as an unread reference. A slug\nbound to this map is what makes a topic addressable as\n`<collection>/<number>`, which resolves a name by reading the map at that\nkey. Each create writes its own key and reads none, so nothing on the\nboard reads the map; a number is otherwise looked up in the collection."
+      },
+      "topicCount": {
+        "asCell": [
+          "cell"
+        ],
+        "default": 0,
+        "description": "How many topics the board has filed, and 0 on a board that has filed\nnone. Each create adds one in the transaction that files its topic, so\nthe stored value is the count for any reader. It is kept by the creates\nand not derived from the collection because a derived value is stored\nonly when a client that runs the board reads it: with no such client, a\nreader would be given the count as of the last one.",
+        "type": "number"
       }
     },
     "type": "object"
@@ -525,7 +533,7 @@
         "tier": "wrapper"
       },
       "topicCount": {
-        "description": "How many topics the board's collection holds.",
+        "description": "How many topics the board has filed. Each create adds one in its own\ntransaction, so the stored value is current for a reader whether or not\nany client is running the board.",
         "type": "number"
       },
       "topics": {
