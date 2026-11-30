@@ -1870,15 +1870,13 @@ export class Scheduler {
    * applied to a demanding pair. A writer with NO fan-out record is
    * current iff clean (it never ran under the serving posture with a
    * principal-bearing demander, or ran unnarrowed); a dirty/never-ran one
-   * is already a runnable seed once live (enter made it live). A demander
-   * that `countsAtSession` says does not count for per-session instances
-   * (scopes.md §2) has no instance on a writer that runs per session for
-   * its principal, and re-arms none. Returns the number of writers
-   * re-armed. */
+   * is already a runnable seed once live (enter made it live). The
+   * demander demands what each writer writes, which counts it for the
+   * writer's per-session instances (scopes.md §2). Returns the number of
+   * writers re-armed. */
   rearmNotCurrentForDemander(
     address: { space: MemorySpace; id: string; scope: CellScope },
     demander: ScopeKeyIdentity,
-    countsAtSession = true,
   ): number {
     const entity = entityNameKey(address as never);
     const writers = this.#writeIndex.writersByEntity.get(entity);
@@ -1887,7 +1885,7 @@ export class Scheduler {
     for (const writer of writers) {
       const fanOut = this.#nodes.get(writer)?.fanOut;
       if (fanOut === undefined) continue;
-      const pairKey = instanceKeyFor(fanOut, demander, countsAtSession);
+      const pairKey = keyAtRatchet(fanOut, demander);
       if (pairKey === undefined) continue;
       if (fanOut.clean.has(pairKey)) continue;
       this.#markActionInvalid(writer, undefined, { fanOutInstances: "keep" });
@@ -2487,10 +2485,15 @@ export class Scheduler {
         : undefined);
     if (roots === undefined) return false;
     const demanders = this.runtime.serverRunDemandersFor(roots) ?? [];
+    const writtenIds = new Set(
+      (this.#writeIndex.getSchedulingWrites(action) ?? []).map((write) =>
+        write.id
+      ),
+    );
     return fanOutInstances(
       fanOut,
       demanders,
-      this.runtime.serverRunSessionDemandTestFor(roots),
+      this.runtime.serverRunSessionDemandTestFor(roots, writtenIds),
     ).some((candidate) => candidate.key === instance);
   }
 

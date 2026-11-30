@@ -239,32 +239,39 @@ faced them:
   every watch still makes its pair a demander — the probe, and the
   principal's user instance — while at session depth the pair counts
   only while its session's tracked set holds that session's own
-  instance of a document that can lead to a piece. The classes that
-  lead to no piece (the effects document, which every client of a
+  instance of a document that can lead to a piece, and, for one node,
+  while it holds an instance of a document that node writes. The
+  second is demand for the pair's own instance of that node's value,
+  which is at the session's scope whether or not a run has yet written
+  the broad slot's link into it, as when a shared first run is refused
+  under a session's read ceiling (serving-loop.md §3c). The classes
+  that lead to no piece (the effects document, which every client of a
   serving space watches at its session's scope, the watermark
-  document, and `cid:` documents) do not count. The test is per
+  document, and `cid:` documents) do not count. The first test is per
   session, not per piece: a session that tracks such a document of one
   piece counts for the per-session nodes of every piece it demands. A
-  session that renders
-  a piece's per-session values tracks their instances, since its walk
-  follows the broad slot's redirect into its own instance, absent or
-  not, and counts. A CLI verb's session that syncs the result document
-  alone, reads an input whose schema reaches nothing per session, or
-  holds only the stream, the receipt and its effects instance reaches
-  no document at its own scope, and no per-session instance runs for
-  it. The test applies wherever an instance is chosen for a pair: the
-  run supply, the arrival re-arm, and the per-key currency check. The
-  probe and a principal's representative run as a pair that counts
-  where there is one, so a discovering run writes the instance of a
-  session that demands it. A pair whose demand comes to reach its own
-  scope later is treated as arriving on every key it holds: each takes
-  the currency check again, and each root among them the arrival
-  re-arm. The event actor stays a transient demander at every depth
-  for the event's target piece, so a handler reading the actor's own
-  per-session instance still finds it materialized. A run of a
-  per-user node that discovers `session` for a principal whose only
-  pairs do not count still writes its own instance, once, as any
-  discovering run does. Impl: `isOwnSessionKey()` and
+  session that renders a piece's per-session values tracks their
+  instances, since its walk follows the broad slot's redirect into its
+  own instance, absent or not, and counts. A CLI verb's session that
+  syncs the result document alone, reads an input whose schema reaches
+  nothing per session, or holds only the stream, the receipt and its
+  effects instance reaches no document at its own scope and none a
+  per-session node writes, and no per-session instance runs for it.
+  The run supply and the arrival re-arm apply the test; the per-key
+  currency check re-arms the writers of a document the pair demands,
+  for which the pair counts by the rule above. The probe and a
+  principal's representative run as a pair that counts where there is
+  one, so a discovering run writes the instance of a session that
+  demands it. A pair whose demand comes to reach its own scope later
+  is treated as arriving again on every root it holds, each of which
+  takes the arrival re-arm. The event actor stays a transient demander
+  at every depth for the event's target piece, so a handler reading
+  the actor's own per-session instance still finds it materialized. A
+  run of a per-user node that discovers `session` for a principal
+  whose only pairs do not count still writes its own instance, once,
+  as any discovering run does. The pinned case of a session-ceiling
+  refusal is `runtime/runner/test/executor-derivation-read-ceiling.test.ts`.
+  Impl: `isOwnSessionKey()` and
   `SpaceServer.#sessionDemandTestFor()` in
   `runtime/runner/src/executor/space-server.ts`, and
   `fanOutInstances()` and `instanceKeyFor()` in

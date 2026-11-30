@@ -542,18 +542,6 @@ describe("facade", () => {
             ),
           ).toBe(0);
         });
-
-        it("returns zero for a demander that does not count at session depth, on a writer that runs per session for its principal", async () => {
-          const { output } = await subscribeWriter(true);
-
-          expect(
-            env.runtime.scheduler.rearmNotCurrentForDemander(
-              addressFor(output),
-              aliceInSession,
-              false,
-            ),
-          ).toBe(0);
-        });
       });
 
       describe("invalidateActionsForDemandRoots()", () => {

@@ -139,8 +139,6 @@ describe("SpaceServer", () => {
     const entered: string[] = [];
     const left: string[] = [];
     const rearmed: Array<{ id: string; demander: ScopeKeyIdentity }> = [];
-    // Whether each re-arm counted its pair at session depth, in order.
-    const rearmedAtSession: Array<{ id: string; session: boolean }> = [];
     const scheduler = runtime.scheduler;
     const enter = scheduler.enterDemandedEntity.bind(scheduler);
     const leave = scheduler.leaveDemandedEntity.bind(scheduler);
@@ -162,21 +160,13 @@ describe("SpaceServer", () => {
       left.push(address.id);
       leave(address);
     };
-    scheduler.rearmNotCurrentForDemander = (
-      address,
-      demander,
-      countsAtSession,
-    ) => {
+    scheduler.rearmNotCurrentForDemander = (address, demander) => {
       if (address.id === throwOnRearm) {
         throwOnRearm = undefined;
         throw new Error(`re-arming ${address.id} fails`);
       }
       rearmed.push({ id: address.id, demander });
-      rearmedAtSession.push({
-        id: address.id,
-        session: countsAtSession ?? true,
-      });
-      return rearm(address, demander, countsAtSession);
+      return rearm(address, demander);
     };
     let demand = initial === "served" ? [] : initial;
     const excluded: Array<string | undefined> = [];
@@ -231,7 +221,6 @@ describe("SpaceServer", () => {
       entered,
       left,
       rearmed,
-      rearmedAtSession,
       excluded,
       /** Replaces the client demand and runs the pass it wakes. */
       async pass(next: SessionDemand[] = demand): Promise<void> {
@@ -280,7 +269,6 @@ describe("SpaceServer", () => {
         entered.length = 0;
         left.length = 0;
         rearmed.length = 0;
-        rearmedAtSession.length = 0;
       },
     };
   }
@@ -484,30 +472,47 @@ describe("SpaceServer", () => {
       describe("for a pair at session depth", () => {
         // Alice's session `s1` demands the space instance of `computed:a`
         // throughout; what changes is whether it also demands a document at
-        // its own scope (scopes.md §2).
+        // its own scope (scopes.md §2). The cases ask the run supply about a
+        // node beneath a root nothing else names.
 
         const alicePair = { principal: alice, sessionId: "s1" as never };
 
-        /** Whether the run supply counts Alice's pair at session depth. */
-        const countsAtSession = (runtime: Runtime): boolean | undefined =>
-          runtime.serverRunSessionDemandTestFor(["computed:a"])?.(alicePair);
+        /**
+         * Whether the run supply counts Alice's pair at session depth for a
+         * node writing the documents `written`.
+         */
+        const countsAtSession = (
+          runtime: Runtime,
+          written: readonly string[] = [],
+        ): boolean | undefined =>
+          runtime.serverRunSessionDemandTestFor(
+            ["computed:root"],
+            new Set(written),
+          )?.(alicePair);
 
-        it("re-arms a pair as one that does not count at session depth while its session demands nothing at its own scope", async () => {
+        it("counts a pair for no node while its session demands nothing at its own scope", async () => {
           const fixture = await openFixture([
             share("s1", [row("computed:a", "s1", alice)]),
           ]);
 
-          expect(fixture.rearmedAtSession).toEqual([
-            { id: "computed:a", session: false },
-          ]);
           expect(countsAtSession(fixture.runtime)).toBe(false);
+          expect(countsAtSession(fixture.runtime, ["computed:other"])).toBe(
+            false,
+          );
         });
 
-        it("re-arms a pair again, counted at session depth, on every key it holds once its session demands a document at its own scope", async () => {
+        it("counts a pair for a node that writes a document the pair demands", async () => {
           const fixture = await openFixture([
             share("s1", [row("computed:a", "s1", alice)]),
           ]);
-          fixture.forget();
+
+          expect(countsAtSession(fixture.runtime, ["computed:a"])).toBe(true);
+        });
+
+        it("counts a pair for every node once its session demands a document at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
 
           await fixture.pass([
             share("s1", [
@@ -516,18 +521,10 @@ describe("SpaceServer", () => {
             ]),
           ]);
 
-          expect(
-            fixture.rearmedAtSession.toSorted((x, y) =>
-              x.id.localeCompare(y.id)
-            ),
-          ).toEqual([
-            { id: "computed:a", session: true },
-            { id: "computed:b", session: true },
-          ]);
           expect(countsAtSession(fixture.runtime)).toBe(true);
         });
 
-        it("counts no pair at session depth for its own instance of the effects document", async () => {
+        it("counts no pair for its own instance of the effects document", async () => {
           const fixture = await openFixture([
             share("s1", [
               row("computed:a", "s1", alice),
@@ -538,7 +535,7 @@ describe("SpaceServer", () => {
           expect(countsAtSession(fixture.runtime)).toBe(false);
         });
 
-        it("counts no pair at session depth once its session no longer demands a document at its own scope", async () => {
+        it("counts a pair for no node once its session no longer demands a document at its own scope", async () => {
           const fixture = await openFixture([
             share("s1", [
               row("computed:a", "s1", alice),

@@ -728,14 +728,16 @@ export type ServerRunDemanderResolver = (
 /**
  * The run supply's test of which demanders count for the per-session
  * instances of a node (scopes.md §2, RULED 2026-11-30): given an action's
- * demand roots, as {@link ServerRunDemanderResolver} takes them, a test that
- * accepts a demanding pair whose session's demand reaches a document at that
- * session's scope, or that acts in a served event queued for one of the
- * roots. A pair the test refuses runs no instance of a node at session depth
- * for its principal, and still runs at space and user depth.
+ * demand roots, as {@link ServerRunDemanderResolver} takes them, and the ids
+ * of the documents the action writes, a test that accepts a demanding pair
+ * whose session's demand reaches a document at that session's scope, that
+ * demands one of those documents, or that acts in a served event queued for
+ * one of the roots. A pair the test refuses runs no instance of the node at
+ * session depth for its principal, and still runs at space and user depth.
  */
 export type ServerRunSessionDemandResolver = (
   pieceRootIds: readonly string[],
+  writtenIds: ReadonlySet<string>,
 ) => SessionDemandTest;
 
 /**
@@ -3436,14 +3438,15 @@ export class Runtime {
 
   /**
    * The test of which of the demanders `serverRunDemandersFor()` returns for
-   * `pieceRootIds` count for the per-session instances of a node (scopes.md
-   * §2), or `undefined`, under which every one does, where the serving loop
-   * installed none.
+   * `pieceRootIds` count for the per-session instances of a node that writes
+   * the documents `writtenIds` (scopes.md §2), or `undefined`, under which
+   * every one does, where the serving loop installed none.
    */
   serverRunSessionDemandTestFor(
     pieceRootIds: readonly string[],
+    writtenIds: ReadonlySet<string> = new Set(),
   ): SessionDemandTest | undefined {
-    return this.#serverRunSessionDemandResolver?.(pieceRootIds);
+    return this.#serverRunSessionDemandResolver?.(pieceRootIds, writtenIds);
   }
 
   /**

@@ -2371,8 +2371,8 @@ export class SpaceServer implements TransactionSealDestination {
     runtime.installSealDestination(this, {
       runStamper: (tx, info) => this.#stampRun(tx, info),
       runDemanderResolver: (pieceRootIds) => this.#demandersFor(pieceRootIds),
-      runSessionDemandResolver: (pieceRootIds) =>
-        this.#sessionDemandTestFor(pieceRootIds),
+      runSessionDemandResolver: (pieceRootIds, writtenIds) =>
+        this.#sessionDemandTestFor(pieceRootIds, writtenIds),
       dispatchedEffectCarriage: (effectKey) =>
         this.#outbox?.hasDispatchedCarriage(effectKey) ?? false,
     });
@@ -3447,14 +3447,18 @@ export class SpaceServer implements TransactionSealDestination {
 
   /**
    * The run supply's test of which demanders of `pieceRootIds` count for the
-   * per-session instances of a node (scopes.md §2, RULED 2026-11-30): a pair
-   * whose session demands a document at that session's own scope
-   * (`#sessionDemandCounts`), and the actor of a served event queued for one
-   * of the roots, whose handler may read the actor's own per-session
-   * instance (`#demandersFor` says why the actor demands at all).
+   * per-session instances of a node that writes the documents `writtenIds`
+   * (scopes.md §2, RULED 2026-11-30): a pair whose session demands a
+   * document at that session's own scope (`#sessionDemandCounts`), a pair
+   * that demands an instance of a document the node writes, which is
+   * demand for the pair's own instance of the node's value, and the actor of
+   * a served event queued for one of the roots, whose handler may read the
+   * actor's own per-session instance (`#demandersFor` says why the actor
+   * demands at all).
    */
   #sessionDemandTestFor(
     pieceRootIds: readonly string[],
+    writtenIds: ReadonlySet<string>,
   ): (identity: ScopeKeyIdentity) => boolean {
     const actors = this.#runtime?.scheduler.transientEventDemandersFor(
       pieceRootIds,
@@ -3462,7 +3466,15 @@ export class SpaceServer implements TransactionSealDestination {
     const actorKeys = new Set(actors.map(demanderPairKey));
     return (identity) => {
       const pairKey = demanderPairKey(identity);
-      return this.#sessionDemandCounts.has(pairKey) || actorKeys.has(pairKey);
+      if (this.#sessionDemandCounts.has(pairKey) || actorKeys.has(pairKey)) {
+        return true;
+      }
+      for (const id of writtenIds) {
+        for (const key of this.#keysByRootId.get(id) ?? []) {
+          if (this.#demandersByKey.get(key)?.has(pairKey)) return true;
+        }
+      }
+      return false;
     };
   }
 
@@ -3522,19 +3534,6 @@ export class SpaceServer implements TransactionSealDestination {
       if (!this.#sessionDemandCounts.has(pairKey)) arrived.delete(pairKey);
     }
     return arrived;
-  }
-
-  /**
-   * Forgets that the pair `pairKey` demands anything at its own session's
-   * scope, so that the next reconcile of every key finds it arriving there
-   * again.
-   */
-  #forgetSessionDemand(pairKey: string): void {
-    this.#sessionDemandCounts.delete(pairKey);
-    for (const [key, pairs] of this.#sessionDemandByKey) {
-      pairs.delete(pairKey);
-      if (pairs.size === 0) this.#sessionDemandByKey.delete(key);
-    }
   }
 
   /** Records an own derived commit for the bounded quiescence advance. */
@@ -6379,8 +6378,8 @@ export class SpaceServer implements TransactionSealDestination {
     // every key to bring the two back into agreement.
     this.#demandFullReconcile = true;
     // Which pairs count at session depth (scopes.md §2, RULED 2026-11-30),
-    // taken from the mirror before any key is reconciled, so the currency
-    // check and the arrival re-arm below ask it as this pass leaves it.
+    // taken from the mirror before any key is reconciled, so the arrival
+    // re-arm below asks it as this pass leaves it.
     const reachArrivals = this.#reconcileSessionDemand(changed);
     // DEPARTED keys (no live client session tracks the instance any
     // more — coarse, RULED R-D): retire the registry entry, the load
@@ -6399,8 +6398,10 @@ export class SpaceServer implements TransactionSealDestination {
     // prunes their instances on the node's next run). The root-level
     // arrival re-arm (`invalidateActionsForDemandRoots`) is KEPT for
     // root keys — a superset of the per-key check for root arrivals.
-    // Both give a pair an instance at session depth only where its session
-    // demands a document at its own scope.
+    // The arrival re-arm gives a pair an instance at session depth only
+    // where its session demands a document at its own scope; the currency
+    // check concerns writers of what the pair demands, which counts it for
+    // them.
     const arrivals = new Set<string>();
     /** Key → the pairs this pass entered on it, which the arrival seed reads. */
     const enteredPairs = new Map<string, Set<string>>();
@@ -6489,7 +6490,6 @@ export class SpaceServer implements TransactionSealDestination {
         notCurrentRearms += runtime.scheduler.rearmNotCurrentForDemander(
           address,
           identity,
-          this.#reachesSession(pairKey),
         );
         known.set(pairKey, identity);
         this.#demandedPairCount += 1;
@@ -6504,39 +6504,21 @@ export class SpaceServer implements TransactionSealDestination {
       }
     }
     // A pair whose session's demand reached its own scope this pass counts
-    // at session depth on the keys it held from earlier passes too: each
-    // takes the currency check again, and each root among them the arrival
-    // re-arm, as though the pair had just entered it. A check that throws
-    // forgets the pair's reach, so the full reconcile the throw forces finds
-    // it arriving again.
-    for (const [pairKey, identity] of reachArrivals) {
-      try {
-        for (const [key, known] of this.#demandersByKey) {
-          if (!known.has(pairKey) || enteredPairs.get(key)?.has(pairKey)) {
-            continue;
-          }
-          const sep = key.indexOf("\0");
-          notCurrentRearms += runtime.scheduler.rearmNotCurrentForDemander(
-            {
-              space: this.#options.space,
-              id: key.slice(sep + 1),
-              scope: scopeOfScopeKey(key.slice(0, sep)) as CellScope,
-            },
-            identity,
-            true,
-          );
-          if (!this.#demandedRoots.has(key)) continue;
-          arrivals.add(key);
-          let reached = reachedOn.get(key);
-          if (reached === undefined) {
-            reached = new Set();
-            reachedOn.set(key, reached);
-          }
-          reached.add(pairKey);
+    // at session depth on the roots it held from earlier passes too: each
+    // takes the arrival re-arm, as though the pair had just entered it.
+    for (const pairKey of reachArrivals.keys()) {
+      for (const key of this.#demandedRoots) {
+        if (
+          this.#demandersByKey.get(key)?.has(pairKey) !== true ||
+          enteredPairs.get(key)?.has(pairKey)
+        ) continue;
+        arrivals.add(key);
+        let reached = reachedOn.get(key);
+        if (reached === undefined) {
+          reached = new Set();
+          reachedOn.set(key, reached);
         }
-      } catch (error) {
-        this.#forgetSessionDemand(pairKey);
-        throw error;
+        reached.add(pairKey);
       }
     }
     this.#demandFullReconcile = false;

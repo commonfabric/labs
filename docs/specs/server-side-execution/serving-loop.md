@@ -278,7 +278,8 @@ nothing else — a principal's subscription at a broad address is demand
 for that principal's instance of every node that narrows beneath it
 (scopes.md §2, RULED 2026-08-16; fan-out stage B), at space and user
 depth, and at session depth only for a session that tracks a document
-at its own scope (scopes.md §2, RULED 2026-11-30), so the demand
+at its own scope or one the node writes (scopes.md §2, RULED
+2026-11-30), so the demand
 registry keeps the demanding (user, session) pair on every INSTANCE a
 client session TRACKS — memory v2's schema-narrowed closure of that
 session's watches (the roots, every doc the selectors' schemas reach —
@@ -1393,7 +1394,8 @@ executing:
   pair) while unnarrowed, one run per demanding principal at user
   depth, one per demanding session for a session-deep principal,
   counting only a session whose demand reaches a document at its own
-  scope (scopes.md §2, RULED 2026-11-30); the probe and a principal's
+  scope or one the node writes (scopes.md §2, RULED 2026-11-30); the
+  probe and a principal's
   representative are taken from those sessions where there are any. The
   ratchet has three sources and no fourth: no schema or code
   inspection decides instance sets (D11). Discovery RE-ARM: a run
