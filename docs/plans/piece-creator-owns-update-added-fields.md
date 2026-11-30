@@ -155,7 +155,8 @@ staged below.
   served start, takes Home's creator, so the owner fields the child projects
   are the Home owner's.
 - A piece created before this rule holds no record. Its update-added fields
-  stay unowned, as today, until "Legacy pieces" below records one.
+  stay unowned, as today; "Legacy pieces" below says why the runtime records
+  none for it later.
 
 **Decision record.** Left for the CFC owner.
 
@@ -263,8 +264,11 @@ is refused with a mismatch.
 
 ### Legacy pieces
 
-A piece created before the record exists holds none, and never gains one.
-Each kind of evidence a later transaction could record from is something
+A piece created before the record exists holds none unless an earlier build
+stored one, which is kept, and the runtime never records one for it later.
+The memory store would still admit a record a session writes naming its own
+principal on a piece that has none (`cfc-creator-record.ts`), and such a
+record can release only that principal's own data. Each kind of evidence a later transaction could record from is something
 another writer of the space can arrange. The principal a piece's
 owner-protected fields name is borrowed by a piece of the co-writer's own
 whose argument and internal manifest point at that principal's documents. A

@@ -403,7 +403,11 @@ transition, from evidence a co-writer of the space can arrange. That records
 less than #87 and persists nothing new, so it sits under #87's marker at
 `pieceCreatorRecordReasons` in `runtime/runner/src/cfc/prepare.ts`; the
 narrowing is offered to #87 as a revision of its "Pieces from before the
-record" paragraph.
+record" paragraph. Creation, there, is the transaction that writes the
+piece's pattern pointer where none was stored, so a pointer cleared and
+installed again counts as creation. Only a writer of the piece's result
+document can clear it, and under `cfcPatternReclassification` the record it
+writes releases only that writer's own data.
 
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending

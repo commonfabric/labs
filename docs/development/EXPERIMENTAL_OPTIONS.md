@@ -1066,9 +1066,10 @@ holds the measurements and the conditions for revisiting.
   the `creator` meta field a setup writes on a new piece's result document,
   naming the DID of the principal the piece was created for. A child a piece
   instantiates records its parent's creator; a piece a served run creates
-  records the run's actor; a run that acts for no one records nothing. A
-  piece from before the record never gains one: what a later transaction
-  could take as evidence of its creator, the stored labels of its
+  records the run's actor; a run that acts for no one records nothing. The
+  runtime never records one for a piece from before the record, and keeps a
+  record an earlier build stored: what a later transaction could take as
+  evidence of its creator, the stored labels of its
   owner-protected fields or which piece is its space's root, is something
   any other writer of the space can arrange. Such a piece releases nothing,
   and a field an update adds to it binds its first writer, as before the
