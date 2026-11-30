@@ -4584,7 +4584,7 @@ export class PieceController<T = unknown> {
             // source update, retry against the durable winner instead of
             // reporting a stale contract failure.
             await this.#cell.sync();
-            const currentRef = getPatternIdentityRef(this.#cell);
+            const currentRef = getPatternIdentityRef(this.#metaView());
             if (
               currentRef !== undefined &&
               (currentRef.identity !== ref.identity ||
@@ -4890,7 +4890,7 @@ export class PieceController<T = unknown> {
     | { status: "current" }
   > {
     const previousRef = previous.ref;
-    const revisions = getPieceSourceRevisions(this.#cell);
+    const revisions = getPieceSourceRevisions(this.#metaView());
     // A piece with no source history and no origin predates both, and its
     // space may hold no source for what it runs. It takes the transition's
     // displaced-identity arm, as it does under `setPattern`. A piece that

@@ -36,8 +36,11 @@ const itemSchema = {
 
 const argumentSchema = {
   type: "object",
-  properties: { items: { type: "array", items: itemSchema } },
-  required: ["items"],
+  properties: {
+    items: { type: "array", items: itemSchema },
+    limit: { type: "number" },
+  },
+  required: ["items", "limit"],
 } as const satisfies JSONSchema;
 
 const resultSchema = {
@@ -107,7 +110,7 @@ describe("pieces-controller-get-load", () => {
     );
     const piece = await writerPieces.runPersistent(
       board,
-      { items },
+      { items, limit: 3 },
       "get-load-board",
     );
     boardId = pieceId(piece)!;
@@ -154,6 +157,19 @@ describe("pieces-controller-get-load", () => {
 
       expect(arrived.has(argumentId)).toBe(true);
       for (const id of itemIds) expect(arrived.has(id)).toBe(false);
+    });
+
+    it("returns a controller whose read of one input loads no document behind the result", async () => {
+      // The argument is found through a link in the piece's metadata, and a
+      // read of metadata through a cell carrying the result schema starts a
+      // load of the whole result.
+
+      const controller = await readerPieces.get(boardId, false);
+      expect(await controller.input.get(["limit"])).toBe(3);
+      await reader.storageManager.synced();
+
+      for (const id of itemIds) expect(arrived.has(id)).toBe(false);
+      for (const id of detailIds) expect(arrived.has(id)).toBe(false);
     });
 
     it("returns a controller that reads the piece's name", async () => {
