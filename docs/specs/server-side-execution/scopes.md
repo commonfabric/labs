@@ -242,7 +242,10 @@ faced them:
   instance of a document that can lead to a piece. The classes that
   lead to no piece (the effects document, which every client of a
   serving space watches at its session's scope, the watermark
-  document, and `cid:` documents) do not count. A session that renders
+  document, and `cid:` documents) do not count. The test is per
+  session, not per piece: a session that tracks such a document of one
+  piece counts for the per-session nodes of every piece it demands. A
+  session that renders
   a piece's per-session values tracks their instances, since its walk
   follows the broad slot's redirect into its own instance, absent or
   not, and counts. A CLI verb's session that syncs the result document
