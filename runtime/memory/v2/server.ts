@@ -3093,6 +3093,14 @@ class Connection {
       : this.#server.withSessionBranch(received);
     const characters = payload.length;
     if (this.#closed) {
+      // A connection closes with its server too, and a client over an
+      // in-process transport does not hear of that, so a `session.close`
+      // reaching a closed connection is answered rather than dropped, which
+      // would leave that client waiting for the answer for good. Closing the
+      // connection detached the session already, and nothing is left to end.
+      if (parsed?.type === "session.close") {
+        this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
+      }
       return;
     }
 

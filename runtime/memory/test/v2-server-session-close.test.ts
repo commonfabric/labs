@@ -165,6 +165,18 @@ describe("session.close", () => {
     }
   });
 
+  it("responds with an empty result on a connection the server has closed", async () => {
+    // A client over an in-process transport does not hear its connection
+    // close with the server, and waits for this answer before closing it.
+
+    const server = createServer("closed-server");
+    const peer = await connectPeer(server);
+    const { sessionId } = await openSession(peer, SPACE);
+    await server.close();
+
+    expect((await close(peer, SPACE, sessionId)).ok).toEqual({});
+  });
+
   it("leaves the session resumable under its token", async () => {
     const server = createServer("resume");
     try {
