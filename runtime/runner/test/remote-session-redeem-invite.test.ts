@@ -108,6 +108,19 @@ describe("RemoteSessionFactory.redeemInvite()", () => {
     expect(factory.getSizes().socketsOpen).toBe(0);
   });
 
+  it("ends the session it opened on the server before it returns, which leaves the space no client session", async () => {
+    // A session whose connection only closed would stay a client session for
+    // its detach grace; the owner stands for the serving loop that asks.
+
+    await factory.redeemInvite(space, await issue());
+
+    expect(
+      server.server.hasLiveSessionsForSpace(space, {
+        excludePrincipal: owner.did(),
+      }),
+    ).toBe(false);
+  });
+
   it("throws the service's refusal for a wrong code, and grants nothing", async () => {
     const { inviteId } = await issue();
 

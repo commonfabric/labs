@@ -1769,6 +1769,9 @@ export class RemoteSessionFactory implements SessionFactory {
         this.#sessionPrincipal(signer ?? this.#defaultSigner),
         signal,
       );
+      // Ended on the server first, as a replica ends its session, so the
+      // server does not keep it as client demand after the connection goes.
+      await session.endOnServer();
       await session.close();
       return redemption;
     } finally {
