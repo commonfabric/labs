@@ -1422,17 +1422,49 @@ export class Scheduler {
     // every node: the space server calls this once for each demand key it
     // maps to a piece, and a session on a large space brings thousands.
     for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
-      if (record.fanOut === undefined) {
-        if (record.status === "never-ran") continue;
-      } else if (!record.fanOut.narrowed) continue;
-      this.#markActionInvalid(record.action, undefined, {
-        fanOutInstances: "keep",
-      });
-      this.#pending.add(record.action);
-      rearmed += 1;
+      if (this.#rearmForNewDemanders(record)) rearmed += 1;
     }
     if (rearmed > 0) this.queueExecution();
     return rearmed;
+  }
+
+  /**
+   * Takes up demand roots that the actions of the active nodes beneath
+   * `rootIds` gained after those nodes joined, and files each node under the
+   * roots its action names now. On a serving runtime it also re-arms each
+   * node as a demand arriving at one of those roots does
+   * (`invalidateActionsForDemandRoots()`), since the roots gained may have
+   * demanders the node has not run for; no other runtime resolves demanders,
+   * so there a node's runs do not depend on its roots. The runner calls this
+   * when a piece that may already run is started beneath another piece.
+   * Returns the number of nodes re-armed.
+   */
+  noteDemandRootsExtended(rootIds: readonly string[]): number {
+    let rearmed = 0;
+    for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
+      this.#nodes.noteDemandRootsExtended(record.action);
+      if (!this.runtime.servingPosture) continue;
+      if (this.#rearmForNewDemanders(record)) rearmed += 1;
+    }
+    if (rearmed > 0) this.queueExecution();
+    return rearmed;
+  }
+
+  /**
+   * Helper for `invalidateActionsForDemandRoots()` and
+   * `noteDemandRootsExtended()`, which re-arms `record` where a demander it
+   * has not run for can change what it runs, and returns whether it did. The
+   * first of those documents which nodes that is.
+   */
+  #rearmForNewDemanders(record: SchedulerNode): boolean {
+    if (record.fanOut === undefined) {
+      if (record.status === "never-ran") return false;
+    } else if (!record.fanOut.narrowed) return false;
+    this.#markActionInvalid(record.action, undefined, {
+      fanOutInstances: "keep",
+    });
+    this.#pending.add(record.action);
+    return true;
   }
 
   /**

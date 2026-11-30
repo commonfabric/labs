@@ -10726,6 +10726,12 @@ export class Runner {
       },
     );
 
+    // Whether or not the setup asks for a start: a piece that already runs
+    // the pattern is beneath the piece this run names from here on.
+    this.#demandRootChainFor(
+      resultCell.getAsNormalizedFullLink().id,
+      options.parentPieceRootId,
+    );
     let installedCancel: Cancel | undefined;
     let cancelDeferredStart: Cancel | undefined;
     if (needsStart) {
@@ -11356,7 +11362,9 @@ export class Runner {
     cell: Cell<unknown>,
   ): string | undefined {
     const { space, id } = cell.getAsNormalizedFullLink();
-    const roots = this.#demandRootChains.get(id) ?? [];
+    const roots = (this.#demandRootChains.get(id) ?? []).filter((rootId) =>
+      rootId !== id
+    );
     for (const rootId of [id, ...roots]) {
       const candidate = rootId === id
         ? cell.withTx(tx)
@@ -11379,29 +11387,63 @@ export class Runner {
   }
 
   /**
-   * The demand-root CHAIN of a piece root: the roots of every ancestor piece
-   * that instantiated it, ending in itself. Recorded when a piece starts under
-   * a known parent (`RunnerRunOptions.parentPieceRootId`); a root started with
-   * no parent (a top-level piece, or a resume whose parent is unknown) keeps
-   * whatever chain an earlier parent-driven start recorded, else stands alone.
-   * Only ever grows per root — a nested piece re-started standalone (a client
-   * navigating to it) must not lose the outer demand it is also served under.
+   * The demand-root chain of each piece root this runtime has started or been
+   * asked about: the roots of every piece that instantiated it, and itself
+   * last. A chain only grows. A piece started alone, as one a client navigates
+   * to is, keeps the enclosing roots an earlier start gave it, and a start
+   * beneath another piece adds that piece's chain.
+   *
+   * Each array is handed out as the chain itself and grows in place
+   * (`#demandRootChainFor()`), so that whatever holds one reads the chain as
+   * it stands.
    */
-  #demandRootChains = new Map<string, readonly string[]>();
+  #demandRootChains = new Map<string, string[]>();
 
+  /**
+   * Returns the demand-root chain of the piece rooted at `id`, after adding
+   * to it the chain of `parentPieceRootId` where that names another piece.
+   *
+   * The array returned is the runner's own, and later calls add to it. The
+   * observation identity of each of the piece's nodes and handlers holds it
+   * (`SchedulerObservationIdentity.demandRootIds`), so a root added here is a
+   * demand root of every one of them, registered already or not. Every piece
+   * whose chain names `id` is beneath the same new roots, and its chain gains
+   * them too. Where the chain of a piece that may already run grew, the
+   * scheduler files its nodes under the new roots and re-arms them
+   * (`Scheduler.noteDemandRootsExtended()`).
+   */
   #demandRootChainFor(
     id: string,
     parentPieceRootId?: string,
   ): readonly string[] {
-    const known = this.#demandRootChains.get(id);
-    if (parentPieceRootId === undefined || parentPieceRootId === id) {
-      return known ?? [id];
+    let chain = this.#demandRootChains.get(id);
+    const known = chain !== undefined;
+    if (chain === undefined) {
+      chain = [id];
+      this.#demandRootChains.set(id, chain);
     }
-    const parentChain = this.#demandRootChains.get(parentPieceRootId) ??
-      [parentPieceRootId];
-    const merged = new Set<string>([...(known ?? []), ...parentChain, id]);
-    const chain = [...merged];
-    this.#demandRootChains.set(id, chain);
+    if (parentPieceRootId === undefined || parentPieceRootId === id) {
+      return chain;
+    }
+    const parentChain = this.#demandRootChainFor(parentPieceRootId);
+    if (!known) {
+      // No chain names a piece that has none of its own, and it has no nodes
+      // yet, so there is nothing beneath it to extend or to re-arm.
+      for (const root of parentChain) {
+        if (root !== id) chain.splice(chain.length - 1, 0, root);
+      }
+      return chain;
+    }
+    let extended = false;
+    for (const roots of this.#demandRootChains.values()) {
+      if (!roots.includes(id)) continue;
+      for (const root of parentChain) {
+        if (roots.includes(root)) continue;
+        roots.splice(roots.length - 1, 0, root);
+        extended = true;
+      }
+    }
+    if (extended) this.#runtime.scheduler.noteDemandRootsExtended([id]);
     return chain;
   }
 
@@ -11424,7 +11466,6 @@ export class Runner {
     parentPieceRootId?: string,
   ) {
     const { space, id, scope } = resultCell.getAsNormalizedFullLink();
-    const demandRootIds = this.#demandRootChainFor(id, parentPieceRootId);
     return {
       pieceId: `${
         resolveScopeKey(scope, this.#runtime.scopeKeyIdentity)
@@ -11435,8 +11476,9 @@ export class Runner {
       // it.
       pieceRootId: id,
       // Plus the ancestor roots that instantiated it — a nested piece is
-      // demanded through the outer piece the client watches.
-      ...(demandRootIds.length > 1 ? { demandRootIds } : {}),
+      // demanded through the outer piece the client watches. The chain
+      // itself, so that a root a later start adds is one of this node's.
+      demandRootIds: this.#demandRootChainFor(id, parentPieceRootId),
     };
   }
 
@@ -16022,8 +16064,9 @@ export class Runner {
         // The pieces that instantiated this one, as its nodes carry them:
         // a served event's actor demands each while the event is queued
         // (`Scheduler.transientEventDemandersFor`), so a nested handler's
-        // inputs that an enclosing piece derives run for the actor too.
-        ...(demandRootIds.length > 1 ? { demandRootIds } : {}),
+        // inputs that an enclosing piece derives run for the actor too. The
+        // chain itself, as a node's identity holds it.
+        demandRootIds,
       },
       ...(presyncInputs !== undefined && { presyncInputs }),
     });
@@ -18367,6 +18410,13 @@ export class Runner {
       if (leftAlone && this.isRunning(childResultCell)) {
         this.#stopResult(childResultCell);
       }
+      // Ahead of every way the child is started or resumed below, and where
+      // it is found running: from here on it is beneath this parent, and its
+      // nodes run for the demanders of the parent's roots.
+      this.#demandRootChainFor(
+        childResultCell.getAsNormalizedFullLink().id,
+        options.parentPieceRootId,
+      );
       // Reached for a child in the space this runtime serves whose parent
       // lives in another, or on a serving runtime that serves no space.
       const resumesScoped = !leftAlone && resumeExisting &&

@@ -88,10 +88,11 @@ A piece is identified by the raw id of its result document, the
 `pieceRootId` every action of the piece carries
 (`schedulerObservationIdentity`). A nested instance is a piece of its own, and
 its record names the pieces whose start instantiated it in the recording
-runtime (its `demandRootIds`). The index keeps each piece a record named as
-one that encloses the nested piece, and a later record adds to them and
-removes none: a runtime that started the nested piece alone, because a load
-of its root found no piece that encloses it, names none, and the piece is
+runtime, or found it running there (its `demandRootIds`). The index keeps
+each piece a record named as one that encloses the nested piece, and a later
+record adds to them and removes none: a runtime that started the nested piece
+alone, because a load of its root found no piece that encloses it, and
+started no piece that encloses it afterward, names none, and the piece is
 still beneath the ones an earlier record named. A piece that no longer
 encloses another therefore stays recorded above it, which costs a start of
 that piece where the nested one is stale and demanded, and serves nothing
