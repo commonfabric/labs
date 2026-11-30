@@ -1037,7 +1037,7 @@ const hasLabelValues = (label: IFCLabel): boolean =>
 
 const CURRENT_PRINCIPAL_PLACEHOLDER_KEY = "__ctCurrentPrincipal";
 
-export const isCurrentPrincipalPlaceholder = (value: unknown): boolean =>
+const isCurrentPrincipalPlaceholder = (value: unknown): boolean =>
   isObjectOrArray(value) && value[CURRENT_PRINCIPAL_PLACEHOLDER_KEY] === true;
 
 const hasCurrentPrincipalPlaceholder = (value: unknown): boolean => {
@@ -7490,11 +7490,11 @@ const currentPrincipalIntegrityReason = (
  * (`CfcTxState.pieceCreators`), which is what carries its authorization; when
  * the value is a well-formed DID; when it is not the serving runtime's own
  * identity, since a piece the service creates for no one has no creator to
- * record; and when the transaction is one of the two that may record one:
- * the one that brings the piece into being, writing `patternIdentity` where
- * none was present, or a source transition of a piece created before the
- * runtime recorded creators, which moves `patternIdentity` and finds the field
- * absent (`piece-creator-evidence.ts` says what such a record is made from).
+ * record; and when the transaction is the one that brings the piece into
+ * being, writing `patternIdentity` where none was present. A piece created
+ * before the runtime recorded creators gains none: the evidence a later
+ * transaction could read, the stored labels of its fields or which piece is
+ * its space's root, is evidence a co-writer of the space can arrange.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/87
 const pieceCreatorRecordReasons = (
@@ -7539,21 +7539,13 @@ const pieceCreatorRecordReasons = (
           : other.address.path.length === 1 &&
             other.address.path[0] === "patternIdentity")
       );
-      const movesPointer = details.some((other) =>
-        other.address.id === id &&
-        normalizeCellScope(other.address.scope) === target.scope &&
-        other.previousPresent !== false &&
-        other.address.path.length === 1 &&
-        other.address.path[0] === "patternIdentity" &&
-        !valueEqual(other.value, other.previousValue)
-      );
       if (detail.previousPresent !== false) {
         refuse("a piece records its creator once");
         continue;
       }
-      if (!installsPointer && !(movesPointer && path.length === 1)) {
+      if (!installsPointer) {
         refuse(
-          "only the transaction that brings the piece into being, or a source transition of a piece without one, records one",
+          "only the transaction that brings the piece into being records one",
         );
         continue;
       }
