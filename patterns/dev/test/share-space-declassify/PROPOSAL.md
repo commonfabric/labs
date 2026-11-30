@@ -158,9 +158,8 @@ Code lands behind a dial and one marker.
    flow join, after `deriveFlowJoin` (`:12928-12945`) and before writer-fit and
    the stamps, per target that declares `ifc.reclassify`. `// SPEC-PENDING` sits
    here.
-4. **Dial**: `cfcPatternReclassification`, on by default, in
-   `RuntimeOptions` beside `cfcPolicyEvaluation`
-   (`runtime/runner/src/runtime.ts:862`) and in
+4. **Dial**: `cfcPatternReclassification`, on by default, in `RuntimeOptions`
+   beside `cfcPolicyEvaluation` (`runtime/runner/src/runtime.ts:862`) and in
    `docs/development/EXPERIMENTAL_OPTIONS.md`. It needs `pieceCreatorRecord` on,
    which is also on by default, ahead of specs pull request 87.
 5. **Creator record, two repairs.**
