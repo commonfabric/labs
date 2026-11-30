@@ -75,7 +75,8 @@ import {
   routerRecords,
   routerRoute,
 } from "../v2/router-protocol.ts";
-import { Server } from "../v2/server.ts";
+import { serverMessageSync } from "../v2/message-parts.ts";
+import { Server, type WatchWalkYield } from "../v2/server.ts";
 import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 
 /** The frame cap the test's router peer and clients apply, the toolshed's default. */
@@ -295,6 +296,7 @@ async function fixture(
     serverFlags,
     negotiatedFlags = {},
     clientFlags = {},
+    watchWalkYield,
   }: {
     modernCellRep?: boolean;
     clientModernCellRep?: boolean;
@@ -318,6 +320,9 @@ async function fixture(
      * `undefined` removes a capability the client does not know.
      */
     clientFlags?: Record<string, boolean | string[] | undefined>;
+
+    /** How the toolshed's server gives up the thread, where it does. */
+    watchWalkYield?: WatchWalkYield;
   } = {},
 ) {
   setModernCellRepConfig(modernCellRep);
@@ -362,6 +367,7 @@ async function fixture(
     authorizeSessionOpen: () => undefined,
     sessionOpenAuth: { audience: toolshed.did() },
     subscriptionRefreshDelayMs: "manual",
+    ...(watchWalkYield === undefined ? {} : { watchWalkYield }),
   });
   const memoryProtocolFlags = server.memoryProtocolFlags.bind(server);
   const flagsStub = serverFlags === undefined ? undefined : stub(
@@ -1660,6 +1666,128 @@ test("a request for a session revoked while it was in flight is denied, and the 
         session: {},
       })).ok !== undefined,
     );
+  } finally {
+    await f.close();
+  }
+});
+
+test("a toolshed that gives up the thread between a sync's parts sends a routed session's watch response in one pass, and the socket goes on", async () => {
+  // A routed host takes the parts of a split sync back to back, and closes
+  // the socket on anything else between them, so the parts of a routed
+  // session's response are not sent across turns, in which another
+  // session's effect could go out.
+  const DOCS = 60;
+  let turns = 0;
+  let duringTurn: (() => Promise<void>) | undefined;
+  const f = await fixture("yielded-sync-parts", {
+    watchWalkYield: {
+      sliceMs: Infinity,
+      syncPartBytes: 4096,
+      turn: async () => {
+        turns++;
+        const run = duringTurn;
+        duringTurn = undefined;
+        await run?.();
+      },
+    },
+  });
+  try {
+    const watcher = await f.open();
+    const other = await f.open();
+    const transact = (sessionId: string, localSeq: number, count: number) => ({
+      type: "transact",
+      space: f.space.did(),
+      sessionId,
+      commit: {
+        localSeq,
+        reads: { confirmed: [], pending: [] },
+        operations: Array.from({ length: count }, (_, index) => ({
+          op: "set",
+          id: `of:yielded-${index}`,
+          value: { value: { text: `document ${index} `.repeat(20) } },
+        })),
+      },
+    });
+    const seeded = await f.request(transact(watcher.sessionId, 1, DOCS));
+    assert(seeded.ok !== undefined, JSON.stringify(seeded));
+    const watching = await f.request({
+      type: "session.watch.set",
+      space: f.space.did(),
+      sessionId: other.sessionId,
+      watches: [{
+        id: "apart",
+        kind: "graph",
+        query: {
+          roots: [{
+            id: "of:yielded-apart",
+            selector: { path: [], schema: false },
+          }],
+        },
+      }],
+    });
+    assert(watching.ok !== undefined, JSON.stringify(watching));
+    // A write the other session watches, and the fan-out that sends its
+    // effect: while the watch response is still going out, if the response
+    // gives up the thread.
+    duringTurn = async () => {
+      await f.server.writeDocument(f.space.did(), "of:yielded-apart", {
+        changed: true,
+      });
+      await f.server.flushSessions([f.space.did()]);
+    };
+    f.socket.receive(
+      encodeRoutedFrame(
+        `fvj1:${
+          JSON.stringify({
+            type: "session.watch.set",
+            requestId: "watch",
+            space: f.space.did(),
+            sessionId: watcher.sessionId,
+            watches: [{
+              id: "all",
+              kind: "graph",
+              query: {
+                roots: Array.from({ length: DOCS }, (_, index) => ({
+                  id: `of:yielded-${index}`,
+                  selector: { path: [], schema: false },
+                })),
+              },
+            }],
+          })
+        }`,
+        FRAME_SLOTS,
+      ),
+    );
+    const frames: Record<string, unknown>[] = [];
+    // Until the watcher's sync is whole: its response, or the last of the
+    // parts that follow one that says more do.
+    const whole = (frame: Record<string, unknown>) => {
+      const sync = serverMessageSync(frame);
+      return sync !== undefined && sync.more !== true &&
+        (frame.requestId === "watch" || frame.sessionId === watcher.sessionId);
+    };
+    while (!frames.some(whole)) {
+      try {
+        frames.push(
+          decodeRoutedFrame(await f.socket.take(), true, FRAME_SLOTS).body,
+        );
+      } catch (error) {
+        if (f.socket.readyState !== 1) break;
+        throw error;
+      }
+    }
+
+    expect(f.socket.readyState).toBe(1);
+    expect(turns).toBe(0);
+    const watched = frames.find((frame) => frame.requestId === "watch") as {
+      ok?: { sync: { more?: true; upserts: unknown[] } };
+    };
+    expect(watched.ok?.sync.more).toBeUndefined();
+    expect(watched.ok?.sync.upserts).toHaveLength(DOCS);
+    // The other session is still served on the socket.
+    const after = await f.request(transact(other.sessionId, 1, 1));
+    assert(after.ok !== undefined, JSON.stringify(after));
+    expect(f.socket.readyState).toBe(1);
   } finally {
     await f.close();
   }

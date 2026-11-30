@@ -304,17 +304,16 @@ retained record included: a creation outside any action and a handler's
 creation record the acting principal; a child a piece instantiates records its
 parent's creator, whoever's run instantiated it; a served run acting for no
 one records nothing. A piece created before the runtime recorded creators gains
-one at its next source transition: a space root takes the owner its space's
-access list names, and any other piece the one principal the stored labels of
-its owner-protected fields represent, none where those fields name two
-principals or none. Ahead of a ruling, [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on
+none: the stored labels of its owner-protected fields, and which piece is its
+space's root, are both arrangeable by another writer of the space, so neither
+is evidence of who created it. Ahead of a ruling, [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on
 [specs#87](https://github.com/commonfabric/specs/pull/87), the memory store
 admits a record a session writes only when it names a principal the session
 authenticated as, and refuses a change or removal of a stored one. Every
 session is judged alike; only a commit the server makes itself, which carries
 a serving runtime's writes, is not. So a
-runtime on a client records only its own identity, and a child or a legacy
-piece whose record would name another principal records none there. The
+runtime on a client records only its own identity, and a child whose record
+would name another principal records none there. The
 record is written only while the `pieceCreatorRecord` experimental option is on
 ([`EXPERIMENTAL_OPTIONS.md`](../development/EXPERIMENTAL_OPTIONS.md)).
 
@@ -336,8 +335,8 @@ more than one principal. An initialization on nobody's behalf at a position
 whose stored label already names an owner leaves that owner as it is.
 `runtime/runner/test/cfc-creator-owner-binding.test.ts` covers the binding
 under the creator's runtime, another member's and a serving runtime acting for
-no one, the writer afterward, a piece without a record, and the record a
-source transition writes from a legacy piece's fields;
+no one, the writer afterward, a piece without a record, and a legacy piece
+gaining none at its next source transition;
 `runtime/runner/test/cfc-piece-creator.test.ts` covers the record itself and
 the writes to it that are refused.
 

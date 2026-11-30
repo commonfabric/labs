@@ -1794,6 +1794,74 @@ describe("SpaceServer", () => {
         expect(await enclosing()).toEqual([outer.id]);
       });
 
+      it("records a piece that a tenure started alone beneath the piece that encloses it, once that piece starts in the same tenure", async () => {
+        host = newHost("record");
+        const setup = openRuntime(setupSigner);
+        const compiled = await setup.patternManager.compilePattern(
+          UNLINKED_ENCLOSING_PROGRAM,
+          { space },
+        );
+        const argument = setup.getCell<{ extra: number }>(
+          space,
+          "currency same-tenure argument",
+          compiled.argumentSchema,
+        );
+        const result = setup.getCell<
+          { inner: { n: number; doubled: number }; tripled: number }
+        >(space, "currency same-tenure result", compiled.resultSchema);
+        const tx = setup.edit();
+        argument.withTx(tx).set({ extra: 1 });
+        setup.run(tx, compiled, argument, result);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await result.pull();
+        const documentOf = (cell: { getAsNormalizedFullLink(): unknown }) =>
+          ({
+            ...cell.getAsNormalizedFullLink() as NormalizedFullLink,
+            path: [],
+          }) as NormalizedFullLink;
+        const outer = result.getAsNormalizedFullLink();
+        const inner = documentOf(result.key("inner").resolveAsCell());
+        const tripled = documentOf(result.key("tripled").resolveAsCell());
+        const doubled = documentOf(
+          result.key("inner").key("doubled").resolveAsCell(),
+        );
+        setup.runner.stop(result);
+        await setup.idle();
+        await setup.storageManager.synced();
+        await closeLastRuntime();
+        /** The pieces the index records as enclosing the inner piece. */
+        const enclosing = async () =>
+          ((await server.engineForSpace(space)).prepare(
+            "SELECT root FROM currency_under WHERE piece = :piece",
+          ).all({ piece: inner.id }) as Array<{ root: string }>).map((row) =>
+            row.root
+          );
+
+        // The inner piece's stored argument holds no link into the outer
+        // piece, so the load of its root finds no piece that encloses it.
+        await demand(
+          { link: inner, root: true },
+          { link: doubled, root: false },
+        );
+        await awaitEach(cycles, () => serves(inner));
+        await settled();
+        const tenure = servingRuntime;
+        expect(serves(outer)).toBe(false);
+        expect(await recordOf(inner)).toBeDefined();
+        expect(await enclosing()).toEqual([]);
+
+        await demand(
+          { link: outer, root: true },
+          { link: tripled, root: false },
+          { link: doubled, root: false },
+        );
+        await awaitEach(cycles, () => serves(outer));
+        await settled();
+
+        expect(servingRuntime).toBe(tenure);
+        expect(await enclosing()).toEqual([outer.id]);
+      });
+
       describe("with a piece that records a source origin", () => {
         /**
          * Sets up the tripler with a source origin recorded on its root, as

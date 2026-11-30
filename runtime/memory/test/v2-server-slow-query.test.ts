@@ -354,10 +354,10 @@ describe("v2 server slow queries", () => {
     }
   });
 
-  it("records a view's first selection as the cause of the full evaluation the next refresh runs", async () => {
-    const space = "did:key:z6Mk-slow-query-first-selection";
+  it("records why a view session owed a full evaluation as the cause of the one the next refresh runs", async () => {
+    const space = "did:key:z6Mk-slow-query-full-resync";
     const server = createServer(
-      "memory://slow-query-first-selection",
+      "memory://slow-query-full-resync",
       "manual",
     );
     const messages: ServerMessage[] = [];
@@ -389,6 +389,9 @@ describe("v2 server slow queries", () => {
         generation: 1,
         delivery: [root("of:support")],
       });
+      await server.flushSessions();
+      server.markSessionForFullResync(space, sessionId);
+      server.markSpaceDirty(space, []);
 
       // A step past the threshold makes each evaluation slow on its own,
       // whether or not the evaluation cache serves it.
@@ -410,8 +413,8 @@ describe("v2 server slow queries", () => {
           part,
         }));
       expect(parts).toEqual([
-        { sessionId, views: 1, cause: "first-selection", part: "demand" },
-        { sessionId, views: 1, cause: "first-selection", part: "support" },
+        { sessionId, views: 1, cause: "failed-pass", part: "demand" },
+        { sessionId, views: 1, cause: "failed-pass", part: "support" },
       ]);
     } finally {
       resetServerExecutionConfig();

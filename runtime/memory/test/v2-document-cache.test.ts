@@ -205,6 +205,8 @@ describe("v2 document cache", () => {
       const evicted = documentCacheDiagnostics(engine);
       assertEquals(evicted.entries, 8);
       assertEquals(evicted.evictions - filled.evictions, 1);
+      // With no copy held, a read the cache does not serve decodes.
+      engine.heldDocuments.clear();
       const beforeProbe = documentCacheDiagnostics(engine);
       storedValue(engine, 0);
       assertEquals(documentCacheDiagnostics(engine).hits - beforeProbe.hits, 1);
@@ -233,10 +235,12 @@ describe("v2 document cache", () => {
       assertEquals(filled.bytes <= budget, true, `bytes ${filled.bytes}`);
       assertEquals(filled.entries < small, true, "the budget evicted nothing");
       assertEquals(filled.evictions > 0, true);
-      // The heavy document is served but not remembered: reading it twice
-      // misses twice, and the cache's occupancy does not move.
+      // The heavy document is served but not remembered: with no copy of
+      // it held, reading it twice misses twice, and the cache's occupancy
+      // does not move.
       const before = documentCacheDiagnostics(engine);
       assertEquals(storedValue(engine, small), { value: "x".repeat(20_000) });
+      engine.heldDocuments.clear();
       assertEquals(storedValue(engine, small), { value: "x".repeat(20_000) });
       const after = documentCacheDiagnostics(engine);
       assertEquals(after.misses - before.misses, 2);
@@ -357,6 +361,7 @@ describe("v2 document cache", () => {
       // Read outside any commit, cold: drop whatever the commits' own reads
       // left cached so this read decodes and weighs the document itself.
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       const body = storedValue(engine, 0) as { value: Record<string, unknown> };
       assertEquals(body.value.p9, chunk);
@@ -642,6 +647,7 @@ describe("v2 document cache", () => {
         }),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const stored = storedValue(engine, 0);
 
       expect(stored).toEqual({ value: { x: {}, keep: 1 } });
@@ -814,6 +820,7 @@ describe("v2 document cache", () => {
       assertEquals(drained.evictions - filled.evictions, 2);
       assertEquals(drained.entries, filled.entries - 2);
       assertEquals(drained.bytes, filled.bytes - freed);
+      engine.heldDocuments.clear();
       const probe = documentCacheDiagnostics(engine);
       storedValue(engine, 4);
       assertEquals(documentCacheDiagnostics(engine).hits - probe.hits, 1);

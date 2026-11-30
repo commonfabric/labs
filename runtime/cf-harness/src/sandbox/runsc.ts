@@ -1,3 +1,5 @@
+import { pathsOverlap } from "@commonfabric/memory/v2/path";
+import { PreviewService, publicServiceObservation } from "./preview-service.ts";
 import {
   isAbsolute as isAbsoluteHostPath,
   join as joinHostPath,
@@ -1311,6 +1313,126 @@ export class RunscSandboxRuntime implements SandboxRuntime {
    */
   readonly #runTag: string;
   #closed = false;
+  #preview?: Promise<PreviewService>;
+  readonly #previewStop = new AbortController();
+
+  async closePatternPreview() {
+    this.#previewStop.abort();
+    const preview = await this.#preview?.catch(() => undefined);
+    await preview?.close();
+  }
+
+  /** Spawn only the fixed preview entry point in its own offline guest. No author-writable bind is shared. */
+  startPatternPreview(): Promise<PreviewService> {
+    return this.#preview ??= this.#startPatternPreview();
+  }
+
+  async #startPatternPreview(): Promise<PreviewService> {
+    if (this.#closed || !this.config.cfcPolicyPath) {
+      throw new Error("preview needs CFC");
+    }
+    await this.#verifyScratch();
+    await Deno.mkdir(this.config.scratchDir, { recursive: true, mode: 0o700 });
+    const root = await Deno.makeTempDir({
+      dir: this.config.scratchDir,
+      prefix: "preview-",
+    });
+    try {
+      const workspace = joinHostPath(root, "workspace");
+      await Deno.mkdir(workspace, { mode: 0o700 });
+      const required = [
+        "/tools",
+        "/labs",
+        "/preview-packages",
+        "/pattern-contract",
+      ];
+      const mounts = this.config.additionalMounts.filter((m) =>
+        m.kind === "host-bind" &&
+        m.readOnly && required.includes(m.sandboxPath)
+      );
+      if (
+        !required.every((p) =>
+          mounts.filter((m) => m.sandboxPath === p).length === 1
+        )
+      ) throw new Error("preview mounts unavailable");
+      const writable = this.#mounts().filter((m) => !m.readOnly);
+      if (
+        mounts.some((m) =>
+          writable.some((w) =>
+            pathsOverlap(
+              normalizeSandboxRoot(w.hostPath).split("/").filter(Boolean),
+              normalizeSandboxRoot(m.hostPath).split("/").filter(Boolean),
+            )
+          )
+        )
+      ) throw new Error("preview requires immutable mounts");
+      // Clone the host-prepared public dependency tree before boot. Walking it over
+      // virtiofs pins tens of thousands of gofer descriptors on a Mac.
+      const seed = mounts.find((m) => m.sandboxPath === "/preview-packages")
+        ?.hostPath;
+      if (!seed) throw new Error("preview cache unavailable");
+      if (
+        !(await Deno.lstat(joinHostPath(seed, "READY"))).isFile ||
+        !(await Deno.lstat(joinHostPath(seed, "deno"))).isDirectory ||
+        await Deno.realPath(seed) !== seed
+      ) throw new Error("preview cache unavailable");
+      const copied = await new Deno.Command("/bin/cp", {
+        signal: this.#previewStop.signal,
+        args: [
+          ...(Deno.build.os === "darwin" ? ["-cRp"] : ["-a", "--reflink=auto"]),
+          joinHostPath(seed, "deno"),
+          joinHostPath(workspace, ".deno-cache"),
+        ],
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      if (!copied.success) {
+        throw new Error("could not seed private preview cache");
+      }
+      const isolated = new RunscSandboxRuntime({
+        ...this.config,
+        workspaceHostPath: workspace,
+        workspaceMountPath: "/workspace",
+        scratchDir: root,
+        networkMode: "none",
+        extraRunscArgs: [],
+        additionalMounts: mounts.filter((m) =>
+          m.sandboxPath !== "/preview-packages"
+        ),
+      }, this.#runner);
+      const id = "p-" + this.#runTag;
+      const spec = JSON.parse(
+        isolated.#spec({
+          argv: ["/bin/bash", "/tools/preview.sh", "pattern", "--service"],
+        }),
+      );
+      spec.annotations = { "dev.gvisor.cfc.service-observations": "true" };
+      const bundle = await isolated.#writeBundle(id, JSON.stringify(spec));
+      this.#previewStop.signal.throwIfAborted();
+      const child = new Deno.Command(this.config.runscBinary, {
+        args: [...isolated.#globalArgs(), "run", "--bundle", bundle, id],
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "null",
+      }).spawn();
+      return new PreviewService(child.stdin, child.stdout, async () => {
+        const result = await isolated.#control([
+          "state",
+          "--cfc-service-observation",
+          id,
+        ]);
+        return result?.exitCode === 0 &&
+          publicServiceObservation(result.stdout, id);
+      }, async () => {
+        await isolated.#destroyContainer(id);
+        await child.status;
+        await Deno.remove(root, { recursive: true });
+      });
+    } catch (error) {
+      await Deno.remove(root, { recursive: true });
+      throw error;
+    }
+  }
 
   constructor(config: RunscSandboxConfig, runner?: ProcessRunner) {
     this.config = config;
@@ -2201,6 +2323,14 @@ export class RunscSandboxRuntime implements SandboxRuntime {
    */
   async close(): Promise<void> {
     this.#closed = true;
+    try {
+      await this.closePatternPreview();
+    } finally {
+      await this.#closeCallsAndSessions();
+    }
+  }
+
+  async #closeCallsAndSessions(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
     this.#lostSessions.clear();
