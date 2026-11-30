@@ -249,6 +249,8 @@ import {
   toDirtyKey,
   type TrackedGraphState,
   trackGraph,
+  trackGraphInSlices,
+  type TrackGraphOptions,
 } from "./query.ts";
 import {
   buildDiffSync,
@@ -317,6 +319,7 @@ import {
   type SyncPartSession,
   wholeLimits,
 } from "./message-parts.ts";
+import { yieldToEventLoop } from "@commonfabric/async/sleep";
 import { type ArmedTurn, armTurn } from "@commonfabric/async/turn";
 import {
   parseViewInterests,
@@ -843,6 +846,65 @@ export type WatchEvaluationRecord = {
   part: "demand" | "support" | "selection";
   views?: number;
 };
+
+/**
+ * How a watch set's walk gives up the thread part way (`Server`'s
+ * `watchWalkYield` option).
+ */
+export type WatchWalkYield = {
+  /**
+   * How long a walk runs before it gives up the thread, in milliseconds. The
+   * walk gives it up at the first position it hands over once that long has
+   * passed, so a slice runs over by what one position takes: a document's
+   * read, at most.
+   */
+  sliceMs: number;
+
+  /**
+   * Gives up the thread, and resolves once the walk is to go on. Without
+   * one, a walk waits for the tasks already queued on the event loop
+   * (`yieldToEventLoop()`).
+   */
+  turn?: () => Promise<void>;
+};
+
+/** The slice a deployment that turns `watchWalkYield` on walks in. */
+export const DEFAULT_WATCH_WALK_SLICE_MS = 16;
+
+/**
+ * The walks of one watch set request run in slices
+ * (`Server.#trackGraphInSlices()`), from the first of them to the last.
+ */
+type SlicedWalk = {
+  /** When the slice being run began. */
+  sliceStart: number;
+
+  /** How long the walks have waited to go on, in milliseconds. */
+  waitedMs: number;
+
+  /** How often the walks have given up the thread. */
+  turns: number;
+
+  /**
+   * The engine the walks read, with its sequence as the first of them
+   * began, once one has.
+   */
+  began?: { engine: Engine.Engine; seq: number };
+
+  /**
+   * Throws once the request is not to go on: its session was replaced or
+   * closed, or lost its authority, while a walk waited.
+   */
+  assertWanted(): void;
+};
+
+/** A refusal that ends a watch set request part way through its walk. */
+class WalkGivenUp extends Error {
+  /** Constructs an instance which answers the request with `refusal`. */
+  constructor(readonly refusal: V2Error) {
+    super(refusal.message);
+  }
+}
 
 /** The operation and cause a caller files a session's watch evaluations under. */
 type WatchEvaluationContext = Pick<
@@ -4269,6 +4331,15 @@ export class Server {
        * store (`cfc-bare-did-migration.ts`). Off unless `true`.
        */
       retireBareDidLabels?: boolean;
+
+      /**
+       * Experimental: has the walk of a `session.watch.set` give up the
+       * thread between slices, so that one large walk does not hold every
+       * other session of this server up until it ends
+       * (`docs/specs/memory-v2/04-protocol.md`, "Walking a watch set in
+       * slices"). Off unless given.
+       */
+      watchWalkYield?: WatchWalkYield;
 
       /**
        * Whether this server's posture names instances (INV-16): the
@@ -9660,7 +9731,8 @@ export class Server {
   /**
    * Evaluates demand independently from delivery-only supporting roots.
    * `context` names the operation and cause each evaluation's slow-query
-   * entry records.
+   * entry records. With `sliced`, both evaluations walk in slices, as
+   * `evaluateWatchSet()` does.
    */
   async #evaluateViewWatchSet(
     session: SessionState,
@@ -9668,6 +9740,7 @@ export class Server {
     views: readonly ViewInterest[],
     context: WatchEvaluationContext,
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
@@ -9685,6 +9758,7 @@ export class Server {
       engine,
       identity,
       { ...context, part: "demand", views: views.length },
+      sliced,
     );
     const selected = this.#viewSupportWatches(session, views);
     const delivery = selected.length === 0
@@ -9695,6 +9769,7 @@ export class Server {
         engine,
         identity,
         { ...context, part: "support", views: views.length },
+        sliced,
       );
     const graphs = new Map([...demand.graphs].map(([key, graph]) => [
       views.length === 0 ? key : `view-demand:${key}`,
@@ -9794,6 +9869,7 @@ export class Server {
    * `#evaluateViewWatchSet()` returns for the same request, and only the
    * roots the replacement adds and documents awaiting refresh are walked.
    * `context` names the operation and cause its slow-query entries record.
+   * `sliced` reaches the whole evaluation it falls back to, and nothing else.
    */
   async #replaceViewWatchSet(
     session: SessionState,
@@ -9801,6 +9877,7 @@ export class Server {
     views: readonly ViewInterest[],
     context: WatchEvaluationContext,
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
@@ -9813,6 +9890,7 @@ export class Server {
         views,
         context,
         engine,
+        sliced,
       );
     }
     const startedAt = performance.now();
@@ -9924,6 +10002,7 @@ export class Server {
   ): Promise<ResponseMessage<WatchSetResult>> {
     if (
       message.views !== undefined ||
+      this.options.watchWalkYield !== undefined ||
       (this.#sessions.get(message.space, message.sessionId)?.views.length ??
           0) > 0
     ) {
@@ -9985,7 +10064,14 @@ export class Server {
       );
     }
     if (session === null || session.forceFullResync) {
-      return await this.#watchSet(remaining(), "remove", publish);
+      // The request evaluates the watches that remain whole, in slices where
+      // the server walks in slices, which it does under the lock.
+      return this.options.watchWalkYield === undefined
+        ? await this.#watchSet(remaining(), "remove", publish)
+        : await this.#withSpacePublicationLock(
+          message.space,
+          () => this.#watchSet(remaining(), "remove", publish),
+        );
     }
     return await this.#removeWatchesByRelease(message, session, publish);
   }
@@ -10396,6 +10482,9 @@ export class Server {
         operation: `session.watch.${mode === "replace" ? "set" : mode}`,
         cause: session.forceFullResync || "request",
       };
+      // Every caller holds the space's publication lock where the server
+      // walks in slices, which is what lets a walk give up the thread.
+      const sliced = this.#beginSlicedWalk(session);
       const evaluated: Awaited<ReturnType<Server["evaluateWatchSet"]>> & {
         demandGraphs?: typeof session.graphs;
         demandEntities?: typeof session.entities;
@@ -10409,6 +10498,7 @@ export class Server {
             sessionId: message.sessionId,
           },
           { ...context, part: "demand", views: 0 },
+          sliced,
         )
         : extended
         ? await this.#extendViewWatchSet(session, message.watches, aclEngine)
@@ -10419,6 +10509,7 @@ export class Server {
           views,
           context,
           aclEngine,
+          sliced,
         )
         : await this.#evaluateViewWatchSet(
           session,
@@ -10426,8 +10517,25 @@ export class Server {
           views,
           context,
           aclEngine,
+          sliced,
         );
       this.#assertRoutedAuthority(session);
+      if (sliced !== undefined && sliced.turns > 0) {
+        // The session was admitted before the walk first gave up the
+        // thread, and is installed on only while it still is.
+        sliced.assertWanted();
+        const deny = aclEngine === undefined
+          ? null
+          : this.#authorizeCurrentSessionWithEngine(
+            aclEngine,
+            message.space,
+            message.sessionId,
+            session,
+            "READ",
+          );
+        if (deny) throw new WalkGivenUp(deny);
+        this.#catchUpSlicedWalk(session, evaluated, sliced);
+      }
       const { serverSeq, graphs, entities } = evaluated;
       const demandGraphs = evaluated.demandGraphs ?? graphs;
       const demandEntities = evaluated.demandEntities ?? entities;
@@ -10595,6 +10703,12 @@ export class Server {
       publish?.(response);
       return response;
     } catch (error) {
+      if (error instanceof WalkGivenUp) {
+        return respondTypedError<WatchSetResult>(
+          message.requestId,
+          error.refusal,
+        );
+      }
       // Evaluation state is staged (the session's graphs and watches are
       // assigned only on success), so a failure answers the requester —
       // a malformed or unevaluable query is the caller's diagnostic, not
@@ -10607,6 +10721,33 @@ export class Server {
         ),
       );
     }
+  }
+
+  /**
+   * Helper for `#watchSet()`, which begins the walks of a request for
+   * `session` that run in slices, where the server walks in slices
+   * (`watchWalkYield`), and returns `undefined` where it does not.
+   */
+  #beginSlicedWalk(session: SessionState): SlicedWalk | undefined {
+    if (this.options.watchWalkYield === undefined) return undefined;
+    return {
+      sliceStart: performance.now(),
+      waitedMs: 0,
+      turns: 0,
+      assertWanted: () => {
+        if (this.#sessions.get(session.space, session.id) !== session) {
+          throw new WalkGivenUp(
+            toError("SessionError", "Session was replaced during evaluation"),
+          );
+        }
+        if (session.ownerConnectionId === null) {
+          throw new WalkGivenUp(
+            toError("SessionError", "Session was closed during evaluation"),
+          );
+        }
+        this.#assertRoutedAuthority(session);
+      },
+    };
   }
 
   /** Stages additions without re-evaluating roots already covered by a graph. */
@@ -11292,6 +11433,16 @@ export class Server {
     }
   }
 
+  /**
+   * Evaluates `watches` whole, under the identity `scopeContext` names, and
+   * returns the graphs tracking what they reach with the documents those
+   * hold. `record` is what its slow-query entry is filed under.
+   *
+   * With `sliced`, the walks give up the thread between slices
+   * (`#trackGraphInSlices()`), so the caller holds `space`'s publication
+   * lock, and brings the graphs up to date afterward where a commit landed
+   * while a walk waited (`#catchUpSlicedWalk()`).
+   */
   async evaluateWatchSet(
     space: string,
     watches: readonly WatchSpec[],
@@ -11302,48 +11453,149 @@ export class Server {
       cause: "request",
       part: "demand",
     },
+    sliced?: SlicedWalk,
   ): Promise<{
     serverSeq: number;
     graphs: Map<string, TrackedGraphState>;
     entities: Map<string, SessionCacheEntry>;
   }> {
     const startedAt = performance.now();
+    const waitedBefore = sliced?.waitedMs ?? 0;
     const resolvedEngine = engine ?? await this.#openEngine(space);
     const reuse: QueryGraphReuseContext = {
       managers: new Map(),
     };
     const graphs = new Map<string, TrackedGraphState>();
     let serverSeq = Engine.serverSeq(resolvedEngine);
+    if (sliced !== undefined) {
+      sliced.began ??= { engine: resolvedEngine, seq: serverSeq };
+    }
 
     const attribution = createRootAttribution();
     for (const group of watchGraphGroups(watches, scopeContext).values()) {
-      const result = trackGraph(
-        space,
-        resolvedEngine,
-        group.query,
-        reuse,
-        {
-          principal: group.identity.principal,
-          sessionId: group.identity.sessionId,
-          ...this.#evaluationCacheOption(space, group.instance),
-        },
-      );
+      const options = {
+        principal: group.identity.principal,
+        sessionId: group.identity.sessionId,
+        ...this.#evaluationCacheOption(space, group.instance),
+      };
+      const result = sliced === undefined
+        ? trackGraph(space, resolvedEngine, group.query, reuse, options)
+        : await this.#trackGraphInSlices(
+          space,
+          resolvedEngine,
+          group.query,
+          reuse,
+          options,
+          sliced,
+        );
       foldRootAttribution(attribution, result.stats);
       serverSeq = result.serverSeq;
       this.#enforceEvaluationCacheBudget();
       graphs.set(group.key, result.state);
     }
 
-    recordSlowQueryDuration(record.operation, space, startedAt, {
-      watches: watches.length,
-      ...watchEvaluationDetails(scopeContext, record),
-      ...attribution,
-    });
+    // What the evaluation took, without what its walks waited to go on.
+    recordSlowQueryDuration(
+      record.operation,
+      space,
+      startedAt + (sliced?.waitedMs ?? 0) - waitedBefore,
+      {
+        watches: watches.length,
+        ...watchEvaluationDetails(scopeContext, record),
+        ...attribution,
+      },
+    );
     return {
       serverSeq,
       graphs,
       entities: this.#entriesFromGraphs(graphs.values(), scopeContext),
     };
+  }
+
+  /**
+   * Helper for `evaluateWatchSet()`, which walks `query`'s roots as
+   * `trackGraph()` does, giving up the thread each time a slice of
+   * `watchWalkYield.sliceMs` is spent. Each time the walk is to go on it
+   * asks `sliced` whether the request still is, and throws what that throws.
+   */
+  async #trackGraphInSlices(
+    space: string,
+    engine: Engine.Engine,
+    query: GraphQuery,
+    reuse: QueryGraphReuseContext,
+    options: TrackGraphOptions,
+    sliced: SlicedWalk,
+  ): Promise<ReturnType<typeof trackGraph>> {
+    const { sliceMs, turn = yieldToEventLoop } = this.options.watchWalkYield!;
+    const steps = trackGraphInSlices(
+      space,
+      engine,
+      query,
+      () => performance.now() - sliced.sliceStart >= sliceMs,
+      reuse,
+      options,
+    );
+    for (let step = steps.next();; step = steps.next()) {
+      if (step.done) return step.value;
+      sliced.turns++;
+      const yieldedAt = performance.now();
+      await turn();
+      sliced.sliceStart = performance.now();
+      sliced.waitedMs += sliced.sliceStart - yieldedAt;
+      sliced.assertWanted();
+    }
+  }
+
+  /**
+   * Brings the graphs `evaluated` holds up to date with the commits that
+   * landed while `sliced`'s walks waited, and `evaluated` with them. A walk
+   * reads each document as it stands when the walk reaches it, so such a
+   * commit leaves the graphs holding documents read on both sides of it.
+   *
+   * A session's transaction waits for the space's publication lock, which
+   * the request holds, and so lands after it. A commit that takes no turn
+   * for the space, as a serving loop's does, marks what it wrote dirty for
+   * the next fan-out, which waits for the lock too; the graphs are refreshed
+   * by those marks here, as that fan-out will refresh the session's. A
+   * commit whose marks come later is delivered by the fan-out they schedule.
+   */
+  #catchUpSlicedWalk(
+    session: SessionState,
+    evaluated: {
+      serverSeq: number;
+      graphs: Map<string, TrackedGraphState>;
+      entities: Map<string, SessionCacheEntry>;
+      demandGraphs?: Map<string, TrackedGraphState>;
+      demandEntities?: Map<string, SessionCacheEntry>;
+    },
+    sliced: SlicedWalk,
+  ): void {
+    if (sliced.began === undefined) return;
+    const { engine, seq } = sliced.began;
+    if (Engine.serverSeq(engine) === seq) return;
+    // A space dirtied without a batch has every session evaluated whole at
+    // the next fan-out, this one included.
+    const dirtyIds = this.#dirtyDocsBySpace.get(session.space);
+    if (dirtyIds === undefined || dirtyIds.size === 0) return;
+    const graphs = new Set([
+      ...evaluated.graphs.values(),
+      ...(evaluated.demandGraphs?.values() ?? []),
+    ]);
+    for (const graph of graphs) {
+      refreshTrackedGraph(session.space, engine, graph, dirtyIds);
+    }
+    const identity = { principal: session.principal, sessionId: session.id };
+    evaluated.entities = this.#entriesFromGraphs(
+      evaluated.graphs.values(),
+      identity,
+    );
+    if (evaluated.demandGraphs !== undefined) {
+      evaluated.demandEntities = this.#entriesFromGraphs(
+        evaluated.demandGraphs.values(),
+        identity,
+      );
+    }
+    evaluated.serverSeq = Engine.serverSeq(engine);
   }
 
   /** Merges document snapshots without merging demand and delivery provenance. */

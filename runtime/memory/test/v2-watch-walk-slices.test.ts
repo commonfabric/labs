@@ -228,7 +228,8 @@ describe("watch walk in slices", () => {
             watchWalkYield: {
               sliceMs: 0,
               turn: async () => {
-                await whileWaiting?.(++turns);
+                turns++;
+                await whileWaiting?.(turns);
               },
             },
           }
