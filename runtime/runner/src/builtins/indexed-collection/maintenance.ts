@@ -6,6 +6,7 @@
  * with it.
  */
 
+import { sqlAffinity } from "@commonfabric/memory/sqlite/columns";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 
 import type { Cell } from "../../cell.ts";
@@ -228,6 +229,44 @@ let revisionCount = 0;
  */
 export function nextMaintenanceRevision(): string {
   return `${REVISION_ORIGIN}:${++revisionCount}`;
+}
+
+/** A whole number written in decimal digits, as SQLite reads one. */
+const WHOLE_NUMBER_RE = /^(?:0|-?[1-9]\d*)$/;
+
+/**
+ * Returns `values` as the columns declared `sqlTypes` hold them once stored,
+ * each type at the position of its value. A column's affinity can store
+ * another value than the one bound: a whole number written as text becomes
+ * that number in a column of integer, real or numeric affinity, and a whole
+ * number becomes its digits in a column of text affinity. Rows read back from
+ * the database hold the stored form, so a member's rows are compared in it,
+ * or a re-read would find a difference where nothing changed and write the
+ * row again.
+ *
+ * Only those two conversions are made, and only for a number every digit of
+ * which a JavaScript number holds. Any other value is returned as it is, as
+ * is every value of a column whose type is not known. A conversion SQLite
+ * makes that this does not costs a re-read one write of an unchanged row.
+ */
+export function storedColumnValues(
+  values: readonly IndexedColumnValue[],
+  sqlTypes: readonly (string | undefined)[],
+): IndexedColumnValue[] {
+  return values.map((value, at) => {
+    const sqlType = sqlTypes[at];
+    if (sqlType === undefined) return value;
+    const affinity = sqlAffinity(sqlType);
+    if (affinity === "text") {
+      return typeof value === "number" && Number.isSafeInteger(value)
+        ? String(value)
+        : value;
+    }
+    if (affinity === "blob" || typeof value !== "string") return value;
+    if (!WHOLE_NUMBER_RE.test(value)) return value;
+    const whole = Number(value);
+    return Number.isSafeInteger(whole) ? whole : value;
+  });
 }
 
 /**

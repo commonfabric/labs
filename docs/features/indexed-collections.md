@@ -272,6 +272,14 @@ After that the member is followed by the `IndexedCollectionMaintainer` in
 A member none of whose rows differ is written nowhere. A write to an unmirrored
 field of a member leaves the database, and every query over it, untouched.
 
+The comparison is made in the form a column stores a value in, since a
+column's affinity can store another value than the member holds: a whole
+number written as text is stored as that number in an `integer` or `real`
+column, and a whole number as its digits in a `text` column. A value SQLite
+converts in any other way, a fraction written as text among them, compares as
+changed on every re-read, which writes its unchanged row again and re-runs the
+collection's queries.
+
 `member_deps` is what makes this proportional to the change. Reading a
 member's field usually crosses several documents, since a piece's result links
 to the cells that hold its values, and the re-read records the documents it

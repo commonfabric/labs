@@ -22,6 +22,7 @@ import {
   type MemberRows,
   projectMember,
   sameMemberRows,
+  storedColumnValues,
 } from "../src/builtins/indexed-collection/maintenance.ts";
 import { Runtime } from "../src/runtime.ts";
 
@@ -119,5 +120,55 @@ describe("sameMemberRows()", () => {
     expect(sameMemberRows(rows, { ...rows, deps: ["of:a", "of:c"] })).toBe(
       false,
     );
+  });
+});
+
+describe("storedColumnValues()", () => {
+  it("returns a whole number written as text as that number, for a column of integer, real or numeric affinity", () => {
+    expect(
+      storedColumnValues(["12", "-7", "0"], ["integer", "real", "numeric"]),
+    ).toEqual([12, -7, 0]);
+    expect(storedColumnValues(["12"], ["integer not null"])).toEqual([12]);
+  });
+
+  it("returns a whole number as its digits, for a column of text affinity", () => {
+    expect(storedColumnValues([12, -7], ["text", "varchar(8)"])).toEqual([
+      "12",
+      "-7",
+    ]);
+  });
+
+  it("returns text that is not a whole number in decimal digits as it is", () => {
+    const values = ["12th", "1.5", "007", "-0", "+3", " 4", "", "1e3"];
+
+    expect(storedColumnValues(values, values.map(() => "integer")))
+      .toEqual(values);
+  });
+
+  it("returns a number a JavaScript number does not hold exactly as it is", () => {
+    expect(storedColumnValues(["9007199254740993"], ["integer"])).toEqual([
+      "9007199254740993",
+    ]);
+    expect(storedColumnValues([2 ** 60, 1.5], ["text", "text"])).toEqual([
+      2 ** 60,
+      1.5,
+    ]);
+  });
+
+  it("returns a value of the column's own storage class, or `null`, as it is", () => {
+    expect(
+      storedColumnValues([12, 1.5, "title", null, null], [
+        "integer",
+        "real",
+        "text",
+        "integer",
+        "text",
+      ]),
+    ).toEqual([12, 1.5, "title", null, null]);
+  });
+
+  it("returns a value as it is for a column of blob affinity or of no known type", () => {
+    expect(storedColumnValues(["12", 12, "12"], ["blob", "", undefined]))
+      .toEqual(["12", 12, "12"]);
   });
 });

@@ -17,6 +17,7 @@ import {
   COLLECTION_META_TABLE,
   type IndexedCollectionDescriptor,
   indexedCollectionDescriptorOf,
+  type IndexedKindDescriptor,
   MEMBER_COLUMN,
   MEMBER_DEPS_TABLE,
   SOURCE_COLUMN,
@@ -29,6 +30,7 @@ import {
   projectMember,
   refreshMemberRows,
   sameMemberRows,
+  storedColumnValues,
 } from "./maintenance.ts";
 import {
   indexedCollectionRegistry,
@@ -743,11 +745,12 @@ export class IndexedCollectionMaintainer {
       );
       return;
     }
-    const descriptor = indexedCollectionDescriptorOf(
-      this.#runtime.getCellFromLink(handle, undefined, tx).getRaw({
-        lastNode: "value",
-      }),
-    );
+    const declared: unknown = this.#runtime.getCellFromLink(
+      handle,
+      undefined,
+      tx,
+    ).getRaw({ lastNode: "value" });
+    const descriptor = indexedCollectionDescriptorOf(declared);
     if (descriptor === undefined) return;
     for (const previous of event.members) {
       // One member that cannot be read leaves the others of its batch to be
@@ -760,6 +763,12 @@ export class IndexedCollectionMaintainer {
           previous.kind,
           kind,
           this.#memberCell(previous, tx),
+        );
+        // `previous` holds what the database stores, so the member is
+        // compared, and written, in that form.
+        rows.values = storedColumnValues(
+          rows.values,
+          columnTypesOf(declared, kind),
         );
         if (rows.member !== previous.member) {
           // A member added by the transaction that created it was stored
@@ -782,6 +791,27 @@ export class IndexedCollectionMaintainer {
  */
 function memberId(rows: MemberRows): string {
   return `${rows.kind}\n${rows.member}`;
+}
+
+/**
+ * Helper for `#maintain()`, which returns the SQLite type each column of
+ * `kind` is declared with on the handle value `handle`, in the kind's column
+ * order, and `undefined` for a column whose type the handle does not state.
+ */
+function columnTypesOf(
+  handle: unknown,
+  kind: IndexedKindDescriptor,
+): (string | undefined)[] {
+  const tables = isPlainObject(handle) ? handle.tables : undefined;
+  const table = isPlainObject(tables) ? tables[kind.table] : undefined;
+  const columns = isPlainObject(table) ? table.properties : undefined;
+  return kind.columns.map((name) => {
+    const column = isPlainObject(columns) && Object.hasOwn(columns, name)
+      ? columns[name]
+      : undefined;
+    const sqlType = isPlainObject(column) ? column.sqlType : undefined;
+    return typeof sqlType === "string" ? sqlType : undefined;
+  });
 }
 
 /** Helper for `#drain()`, which reads the wire form of a handle value. */

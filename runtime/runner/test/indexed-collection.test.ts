@@ -833,6 +833,66 @@ describe("indexed-collection", () => {
     });
   });
 
+  describe("a field its column stores in another form", () => {
+    /** Adds the topic `a` holding `rank`, whatever the type of `rank`. */
+    function addRanked(rank: unknown): Promise<void> {
+      return addTopic("a", { rank: rank as number });
+    }
+
+    it("leaves the database unwritten when a whole number written as text in an integer column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: 12, type: "integer" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a whole number written as text in a real column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "real" } });
+      await addRanked("12");
+      expect(await rows("SELECT typeof(rank) AS type FROM topics"))
+        .toEqual([{ type: "real" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a whole number in a text column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "text" } });
+      await addRanked(12);
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("writes the database when such a field changed", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      await commit((tx) =>
+        (topic("a", tx).key("rank") as Cell<unknown>).set("13")
+      );
+
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: 13 }]);
+    });
+
+    it("writes the database when text that is no whole number replaces one", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      await commit((tx) =>
+        (topic("a", tx).key("rank") as Cell<unknown>).set("12th")
+      );
+
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: "12th" }]);
+    });
+  });
+
   describe("a field held through a link", () => {
     it("follows a write to the linked document", async () => {
       await declare({ columns: { title: "text" } });
