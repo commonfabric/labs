@@ -327,6 +327,45 @@ describe("margin", () => {
         ],
       });
     });
+
+    it("returns a leading run moved down to the top of the view while the margin's top is above it, leaving the other runs beside their anchors", () => {
+      const arranged = arrangeMargin(
+        [box("header", 0, 30), box("note", 40, 20, "a")],
+        topOf,
+        new Set(),
+        10,
+        { viewTop: 150, height: 400 },
+      );
+
+      expect(arranged.runs).toEqual([
+        { elements: ["header"], shift: 150 },
+        { elements: ["note"], shift: 60 },
+      ]);
+    });
+
+    it("returns a leading run moved no further than keeps it inside the margin", () => {
+      const arranged = arrangeMargin(
+        [box("header", 0, 30), box("note", 40, 20, "a")],
+        topOf,
+        new Set(),
+        10,
+        { viewTop: 1000, height: 400 },
+      );
+
+      expect(arranged.runs[0]).toEqual({ elements: ["header"], shift: 370 });
+    });
+
+    it("returns a leading run that moves nothing while the margin's top is in view", () => {
+      const arranged = arrangeMargin(
+        [box("header", 0, 30), box("note", 40, 20, "a")],
+        topOf,
+        new Set(),
+        10,
+        { viewTop: -50, height: 400 },
+      );
+
+      expect(arranged.runs[0]).toEqual({ elements: ["header"], shift: 0 });
+    });
   });
 
   describe("margin()", () => {
@@ -446,6 +485,19 @@ describe("margin", () => {
 
       // Line 6 is 100px down, so the first child ends 10px above it.
       expect(shifts(first, second)).toEqual(["0px 60px", "0px 60px"]);
+    });
+
+    it("moves the children before the first that names an anchor down to the top of an element around it that clips it", async () => {
+      const { host, layout } = openMargin({ a: lineStart(5) });
+      layout.style.overflowY = "auto";
+      lay(layout, 50, 400);
+      const header = child(host, 0, 30);
+      const note = child(host, 40, 20, "a");
+      await settle();
+
+      // Line 5 is 80px down, so the margin reaches 100px down, and the
+      // header can move the 50px down to the layout's top.
+      expect(shifts(header, note)).toEqual(["0px 50px", "0px 40px"]);
     });
 
     it("leaves every child in the column once the margin wraps below the text", async () => {

@@ -1239,7 +1239,9 @@ export const SharedNoteCore = pattern<
   // The comments are the editor's children, which it shows in a margin
   // beside the text: the header at the top, and each row and the composer
   // beside the text it comments on, which `data-anchor` names. The selected
-  // comment's actions name no anchor, and sit under its row.
+  // comment's actions name no anchor, and sit under its row. The margin keeps
+  // the header in view as the note scrolls, so the rows pass behind it, and
+  // the composer, open only while the header's button is disabled, in front.
   const view = (
     <cf-vstack gap="3">
       {hasError ? <cf-text role="alert">{error}</cf-text> : null}
@@ -1283,7 +1285,15 @@ export const SharedNoteCore = pattern<
         oncf-blur={reportEdit({ edited, title, activity })}
         style={{ minHeight: "20rem" }}
       >
-        <cf-vstack gap="2" id="shared-note-comments-header">
+        <cf-vstack
+          gap="2"
+          id="shared-note-comments-header"
+          style={{
+            zIndex: "1",
+            background: "var(--cf-theme-color-surface)",
+            paddingBottom: "0.5rem",
+          }}
+        >
           <cf-hstack gap="2" align="center" justify="between" wrap>
             <cf-text variant="heading-sm">Comments ({openCount})</cf-text>
             <cf-button
@@ -1310,7 +1320,11 @@ export const SharedNoteCore = pattern<
           id="shared-note-composer"
           hidden
           data-anchor={composerAnchor}
-          style={{ display: composerDisplay }}
+          style={{
+            display: composerDisplay,
+            zIndex: "2",
+            background: "var(--cf-theme-color-surface)",
+          }}
         >
           <cf-textarea
             id="shared-note-comment-draft"
