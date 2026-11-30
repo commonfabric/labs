@@ -9,6 +9,7 @@
  */
 
 import { expect } from "@std/expect";
+import { toFileUrl } from "@std/path";
 
 import type { FabricValue } from "@commonfabric/data-model";
 
@@ -29,7 +30,13 @@ import {
   type WatchSetResult,
   type WatchSpec,
 } from "../v2.ts";
-import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
+import {
+  applyCommit,
+  close,
+  type Engine,
+  open,
+  serverSeq,
+} from "../v2/engine.ts";
 import {
   extendTrackedGraph,
   extendTrackedGraphInSlices,
@@ -38,6 +45,7 @@ import {
   trackGraphInSlices,
 } from "../v2/query.ts";
 import { Server } from "../v2/server.ts";
+import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import {
   afterEach,
   beforeEach,
@@ -240,6 +248,7 @@ describe("watch extension in slices", () => {
     let turns: number;
     let whileWaiting: ((turn: number) => Promise<void> | void) | undefined;
     let requests: number;
+    let closed: boolean;
 
     const view: ViewInterest = {
       id: "screen",
@@ -255,9 +264,10 @@ describe("watch extension in slices", () => {
     };
 
     /** A server whose store is named for `name`, walking in slices or not. */
-    const serverNamed = (name: string, slices: boolean) =>
+    const serverNamed = (name: string, slices: boolean, enforced?: URL) =>
       new Server({
-        store: new URL(`memory://watch-extend-slices-${name}`),
+        ...(enforced === undefined ? {} : { acl: { mode: "enforce" } }),
+        store: enforced ?? new URL(`memory://watch-extend-slices-${name}`),
         subscriptionRefreshDelayMs: "manual",
         authorizeSessionOpen: (message) =>
           typeof message.invocation?.iss === "string"
@@ -386,53 +396,73 @@ describe("watch extension in slices", () => {
         message.type === "session/effect" ? [titlesIn(message.effect)] : []
       );
 
+    const lists = () => ({
+      ...listDocuments("of:one"),
+      ...listDocuments("of:two"),
+      ...listDocuments("of:three"),
+      ...listDocuments("of:four"),
+    });
+
     /**
-     * A server holding three lists, and a session on it whose one view
-     * renders the first of them, with every frame it was owed delivered.
+     * A server holding four lists, and a session on it whose views are
+     * `views`, by default one that renders the first list, with every frame
+     * it was owed delivered. With `seededElsewhere`, the server enforces
+     * access to that store, which already holds the lists and the session's
+     * grant.
      */
-    const viewing = async (name: string, slices: boolean) => {
-      const viewingServer = serverNamed(name, slices);
+    const viewing = async (
+      name: string,
+      slices: boolean,
+      views: ViewInterest[] = [view],
+      seededElsewhere?: URL,
+    ) => {
+      const viewingServer = serverNamed(name, slices, seededElsewhere);
       const session = await openSession(viewingServer);
-      const seeded = await transact(viewingServer, session, {
-        ...listDocuments("of:one"),
-        ...listDocuments("of:two"),
-        ...listDocuments("of:three"),
-      });
-      expect(seeded.error).toBeUndefined();
+      if (seededElsewhere === undefined) {
+        const seeded = await transact(viewingServer, session, lists());
+        expect(seeded.error).toBeUndefined();
+      }
       const watched = await viewingServer.watchSet({
         type: "session.watch.set",
         requestId: `watch-${requests++}`,
         space: SPACE,
         sessionId: session.opened.sessionId,
         watches: [],
-        views: [view],
+        views,
       }) as ResponseMessage<WatchSetResult>;
       expect(watched.error).toBeUndefined();
       await viewingServer.flushSessions([SPACE]);
-      const [{ handle }] = viewingServer.viewInterestsForSpace(SPACE);
+      const handles = viewingServer.viewInterestsForSpace(SPACE).map((
+        interest,
+      ) => interest.handle);
       turns = 0;
-      return { viewingServer, session, handle };
+      return { viewingServer, session, handle: handles[0], handles };
     };
 
-    /** A planner's selection delivering the third list to `handle`'s view. */
+    /**
+     * A planner's selection delivering the list `list`, by default the
+     * third, to `handle`'s view.
+     */
     const selectThree = (
       onServer: Server,
       handle: Awaited<ReturnType<typeof viewing>>["handle"],
+      list = "of:three",
     ) =>
       onServer.setViewSelection(SPACE, handle, {
         generation: 1,
-        delivery: [queryOf("of:three")],
+        delivery: [queryOf(list)],
       });
 
     beforeEach(() => {
       turns = 0;
       requests = 0;
       whileWaiting = undefined;
+      closed = false;
       setServerExecutionConfig(true);
     });
 
     afterEach(async () => {
-      await server.close();
+      if (!closed) await server.close();
       resetServerExecutionConfig();
     });
 
@@ -488,6 +518,87 @@ describe("watch extension in slices", () => {
         expect(graphsHeld(server)).toEqual(expectedGraphs);
         const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
         expect(held.viewSupportGrown).toBe(false);
+      });
+
+      it("installs the graphs a selection's resolution kept as an addition walked in one piece does", async () => {
+        const whole = await viewing("kept-whole", false);
+        expect(await selectThree(whole.viewingServer, whole.handle)).toBe(
+          true,
+        );
+        const expected = await watchAdd(whole.viewingServer, whole.session, [
+          watchTwo,
+        ]);
+        const expectedGraphs = graphsHeld(whole.viewingServer);
+        await whole.viewingServer.close();
+        const { viewingServer, session, handle } = await viewing(
+          "kept-sliced",
+          true,
+        );
+        server = viewingServer;
+        expect(await selectThree(server, handle)).toBe(true);
+        const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
+        const [kept] = held.viewSupportResolved!.graphs.values();
+        turns = 0;
+
+        const result = await watchAdd(server, session, [watchTwo]);
+
+        expect(turns).toBeGreaterThan(COUNT);
+        expect(turns).toBeLessThan(3 * COUNT);
+        expect(expected.ok?.sync.upserts).toHaveLength(2 * (COUNT + 1));
+        expect(result.ok).toEqual(expected.ok);
+        expect(graphsHeld(server)).toEqual(expectedGraphs);
+        expect([...held.graphs.values()]).toContain(kept);
+      });
+
+      it("grows the graphs a selection's resolution kept by another view's selection as an addition walked in one piece does", async () => {
+        const views: ViewInterest[] = [view, {
+          ...view,
+          id: "panel",
+          query: queryOf("of:two"),
+        }];
+        const watchCard: WatchSpec = {
+          id: "card",
+          kind: "graph",
+          query: {
+            roots: [{
+              id: cardOf("of:one", 0) as URI,
+              selector: { path: [], schema: false as const },
+            }],
+          },
+        };
+        const selectBoth = async (
+          onServer: Server,
+          handles: Awaited<ReturnType<typeof viewing>>["handles"],
+        ) => {
+          expect(await selectThree(onServer, handles[0])).toBe(true);
+          expect(await selectThree(onServer, handles[1], "of:four")).toBe(
+            true,
+          );
+        };
+        const whole = await viewing("two-whole", false, views);
+        await selectBoth(whole.viewingServer, whole.handles);
+        const expected = await watchAdd(whole.viewingServer, whole.session, [
+          watchCard,
+        ]);
+        const expectedGraphs = graphsHeld(whole.viewingServer);
+        await whole.viewingServer.close();
+        const { viewingServer, session, handles } = await viewing(
+          "two-sliced",
+          true,
+          views,
+        );
+        server = viewingServer;
+        await selectBoth(server, handles);
+        turns = 0;
+
+        const result = await watchAdd(server, session, [watchCard]);
+
+        // The growth walks the delivery the later resolution did not.
+        expect(turns).toBeGreaterThan(COUNT);
+        expect(turns).toBeLessThan(3 * COUNT);
+        expect(expected.ok?.sync.upserts).toHaveLength(2 * (COUNT + 1));
+        expect(result.ok).toEqual(expected.ok);
+        expect(graphsHeld(server)).toEqual(expectedGraphs);
       });
 
       it("applies a transaction on the space after the addition, and delivers it after the addition's sync", async () => {
@@ -714,6 +825,63 @@ describe("watch extension in slices", () => {
         expect(delivered).toHaveLength(1);
         expect(delivered[0][cardOf("of:three", 0)]).toBe("Changed");
         expect(Object.keys(delivered[0])).toHaveLength(COUNT);
+      });
+
+      it("returns `false` when the session loses `READ` while the resolution waits", async () => {
+        // The access list is written through a second connection to the
+        // store, since a transaction that wrote it would wait for the walk.
+        const directory = await Deno.makeTempDir({
+          prefix: "watch-extend-acl-",
+        });
+        const store = toFileUrl(`${directory}/`);
+        const opener = serverNamed("select-read-lost-opener", false, store);
+        await opener.engineForSpace(SPACE);
+        const other = await open({
+          url: resolveSpaceStoreUrl(store, SPACE as `did:${string}:${string}`),
+        });
+        const write = (documents: Record<string, FabricValue>) =>
+          applyCommit(other, {
+            sessionId: "session:elsewhere",
+            commit: {
+              localSeq: serverSeq(other) + 1,
+              reads: { confirmed: [], pending: [] },
+              operations: setsOf(documents),
+            },
+          });
+        try {
+          write({ [`of:${SPACE}`]: { [PRINCIPAL]: "OWNER" } });
+          write(lists());
+          await opener.close();
+          const { viewingServer, handle } = await viewing(
+            "select-read-lost",
+            true,
+            [view],
+            store,
+          );
+          server = viewingServer;
+          whileWaiting = (turn) => {
+            if (turn !== 3) return;
+            write({
+              [`of:${SPACE}`]: {
+                "did:key:z6Mk-watch-extend-slices-other": "OWNER",
+              },
+            });
+          };
+
+          const accepted = await selectThree(server, handle);
+
+          expect(turns).toBeGreaterThan(COUNT);
+          expect(accepted).toBe(false);
+          const held = server.accessForTestingOnly.sessionsForSpace(SPACE);
+          expect(held.every((state) => state.viewSelections.size === 0)).toBe(
+            true,
+          );
+        } finally {
+          close(other);
+          await server.close();
+          closed = true;
+          await Deno.remove(directory, { recursive: true });
+        }
       });
 
       it("returns `false` when the session is resumed elsewhere while the resolution waits", async () => {
