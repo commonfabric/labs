@@ -773,7 +773,7 @@ serving worker reached its heap limit alone on it
 pattern-lifecycle verb. For such a space the serving loop has the memory server
 record why (`Server.setSpaceUnserved()`), and while the record stands every
 plan of a view on the space carries the reason as `unserved` (`heap-limit`):
-the plan a view's registration returns, and, when the record is made, a
+the plan a view's registration returns, and, whenever the record changes, a
 plan-only frame to each session holding a view on the space. A plan without
 `unserved` after one with it says the record was cleared, which happens once a
 placement is owed. Nothing settles a `read` view meanwhile, so a client that

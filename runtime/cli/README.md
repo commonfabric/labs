@@ -3094,7 +3094,7 @@ pattern graph and no commit.
 
 `cf cell get`, `cf piece inspect`, `cf piece view`, `cf piece step`, and
 `cf piece
-render` pull what they read from the server. A pull first waits until
+render` pull what they read from the server. A pull waits until
 the serving runtime has reacted to every authored commit at or below the
 server's head as it stands when the read begins. A `cf cell set` that sends an
 event returns with the event committed and that run still ahead, and a
