@@ -672,9 +672,9 @@ function factoryFromPattern<T, R>(
     nodes: serializedNodes,
   };
   if (isObjectOrArray(pattern.resultSchema)) {
-    resultLoadSchemas.set(
+    declaredResultSchemas.set(
       pattern.resultSchema,
-      sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.Unread),
+      sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.All),
     );
   }
   freezePartialCauses(pattern);
@@ -856,18 +856,23 @@ function factoryFromPattern<T, R>(
 }
 
 /**
- * The schema each pattern's result is loaded under, by the pattern's
- * `resultSchema`: that schema with the opaque positions its author declared
- * still marked. A pattern's `resultSchema` is what a reader of the result
- * gets, and it describes an opaque position by the shape of what the
- * position refers to, so a load under it reads every document those
- * references name.
+ * The result schema each pattern's author declared, every handle still
+ * marked, by the pattern's `resultSchema`. A pattern's `resultSchema` is
+ * what a reader of the result gets, and it describes an opaque position by
+ * the shape of what the position refers to, so a load under it reads every
+ * document those references name.
  */
-const resultLoadSchemas = new WeakMap<object, JSONSchema>();
+const declaredResultSchemas = new WeakMap<object, JSONSchema>();
 
 /**
  * The schema to load a result under, given the `resultSchema` of the pattern
- * that made it: `resultSchema` itself for one no pattern built here carries.
+ * that made it: the declared schema with its opaque positions still marked,
+ * or `resultSchema` itself for a pattern no builder in this realm made.
+ *
+ * The strip is made on each call and not kept here. It can re-externalize a
+ * schema document it changes, which mints a reference good for one epoch of
+ * the schema registry, and the strip's own memo is dropped when the registry
+ * clears.
  */
 export function resultLoadSchemaFor(
   resultSchema: JSONSchema,
@@ -878,9 +883,11 @@ export function resultLoadSchemaFor(
 export function resultLoadSchemaFor(
   resultSchema: JSONSchema | undefined,
 ): JSONSchema | undefined {
-  return isObjectOrArray(resultSchema)
-    ? resultLoadSchemas.get(resultSchema) ?? resultSchema
-    : resultSchema;
+  if (!isObjectOrArray(resultSchema)) return resultSchema;
+  const declared = declaredResultSchemas.get(resultSchema);
+  return declared === undefined
+    ? resultSchema
+    : sanitizeAndInternSchemaForLinks(declared, KeepAsCell.Unread);
 }
 
 /**
