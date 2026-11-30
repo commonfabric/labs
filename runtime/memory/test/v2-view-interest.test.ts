@@ -779,6 +779,68 @@ describe("view interests", () => {
     ).toEqual(["of:ordinary"]);
   });
 
+  it("answers an ordinary watch added before the pass with the documents a selected link was retargeted to", async () => {
+    const linked = (id: string) => ({
+      primary: { "/": { "link@1": { id, path: [], space } } },
+    });
+    const following = {
+      roots: [{
+        id: "of:support",
+        selector: {
+          path: [],
+          schema: {
+            type: "object" as const,
+            properties: {
+              primary: {
+                type: "object" as const,
+                properties: { label: { type: "string" as const } },
+              },
+            },
+          },
+        },
+      }],
+    };
+    for (const id of ["of:before", "of:after", "of:extra"]) {
+      await server.writeDocument(space, id, { label: id });
+    }
+    await server.writeDocument(space, "of:support", linked("of:before"));
+    await set([], [view()]);
+    const [{ handle }] = server.viewInterestsForSpace(space);
+    await server.setViewSelection(space, handle, {
+      generation: 1,
+      delivery: [following],
+    });
+    await server.flushSessions();
+    await server.setViewSelection(space, handle, {
+      generation: 2,
+      delivery: [following, query("of:ordinary")],
+    });
+    await server.writeDocument(space, "of:support", linked("of:after"));
+    const added = await server.watchAdd({
+      type: "session.watch.add",
+      requestId: "add-after-retarget",
+      space,
+      sessionId,
+      watches: [watch("of:extra")],
+    });
+    expect(added.error).toBeUndefined();
+    expect(added.ok?.sync.viewPlans?.[0].generation).toBe(2);
+    expect(added.ok?.sync.upserts.map((entry) => entry.id).toSorted())
+      .toEqual(["of:after", "of:extra", "of:ordinary", "of:support"]);
+    expect(added.ok?.sync.removes.map((entry) => entry.id)).toEqual([
+      "of:before",
+    ]);
+    messages.length = 0;
+    await server.flushSessions();
+    expect(
+      messages.flatMap((message) =>
+        message.type === "session/effect"
+          ? [...message.effect.upserts, ...message.effect.removes]
+          : []
+      ),
+    ).toEqual([]);
+  });
+
   it("adds a watch on another branch while retaining the active view", async () => {
     const engine = await server.engineForSpace(space);
     createBranch(engine, "feature");

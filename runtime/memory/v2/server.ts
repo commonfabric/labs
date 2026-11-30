@@ -9935,6 +9935,30 @@ export class Server {
     for (const [key, graph] of demandGraphs) {
       graphs.set(`view-demand:${key}`, graph);
     }
+    // The plans describe the selections as they stand, so an answer that
+    // carries a growth first brings the session's graphs to the documents
+    // awaiting the next pass, as a replacement does: what a changed document
+    // now reaches comes with the plans. The batch stays for the pass and
+    // for the other sessions. A batch that names no documents cannot be
+    // applied here, and the pass that evaluates the session whole delivers
+    // what it changed.
+    const dirtyIds = this.#dirtyDocsBySpace.get(session.space);
+    if (
+      session.viewSupportGrown && dirtyIds !== undefined && dirtyIds.size > 0
+    ) {
+      for (const [key, graph] of demandGraphs) {
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        demandGraphs.set(key, refreshed);
+        graphs.set(`view-demand:${key}`, refreshed);
+      }
+      for (const [key, graph] of graphs) {
+        if (!key.startsWith("view-support:")) continue;
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        graphs.set(key, refreshed);
+      }
+    }
     if (session.viewSupportGrown) {
       graphs = this.#extendWatchGraphs(
         session,

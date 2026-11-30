@@ -131,10 +131,12 @@ export type SessionState = {
 
   /**
    * Set when a planner selection added delivery roots to a view and took
-   * none away: the next pass extends the view's support graph by the added
-   * roots, inside the incremental refresh, instead of re-evaluating the
-   * whole watch set. Cleared as that pass commits. A selection that removes
-   * a root takes `viewSupportReplaced`.
+   * none away, a view's first selection among them: the session's next pass
+   * extends the view's support graph by the added roots, inside the
+   * incremental refresh, instead of re-evaluating the whole watch set, and
+   * a watch addition that arrives ahead of that pass extends it the same
+   * way. Cleared as that pass commits, and by any watch request that
+   * succeeds. A selection that removes a root takes `viewSupportReplaced`.
    */
   viewSupportGrown: boolean;
 

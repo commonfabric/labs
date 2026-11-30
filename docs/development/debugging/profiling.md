@@ -651,9 +651,12 @@ process:
   `unscoped-flush` (a pass that names no dirty documents). A request sent while
   the session owes a full evaluation is filed under that reason instead of
   `request`. A planner selection's check is filed under `view.selection`, and
-  for a view's first selection it is the one walk the selection costs: the pass
-  that delivers the selection installs the graphs of that check, which records
-  no entry. A
+  for a view's first selection it is the one walk the selection costs while
+  nothing is committed to the space before the selection is delivered: the
+  pass or watch request that delivers it then installs the graphs of that
+  check, which records no entry. After a commit in between, the delivery is
+  walked once more as the support graph grows, which records no entry
+  either. A
   `transact` entry also
   carries the commit's operation and read counts, its outcome (`ok`, the error
   name, or `threw` — a slow rejected commit records like a slow applied one),
