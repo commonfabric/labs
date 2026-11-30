@@ -1,6 +1,8 @@
 import { isKeyableObjectOrArray } from "@commonfabric/data-model";
 import { getLogger } from "@commonfabric/logger";
+import type { JSONSchema } from "./builder/types.ts";
 import type { Cell } from "./cell.ts";
+import { ContextualFlowControl } from "./cfc.ts";
 import {
   areNormalizedLinksSame,
   getMetaLink,
@@ -18,6 +20,7 @@ import type { Runtime } from "./runtime.ts";
 import { PieceStateMovedError } from "./stored-setup-build.ts";
 import type { IExtendedStorageTransaction } from "./storage/interface.ts";
 import { ignoreReadForScheduling } from "./storage/reactivity-log.ts";
+import { isOpaquePosition } from "./traverse.ts";
 
 const logger = getLogger("ensure-piece-running", {
   enabled: false,
@@ -221,9 +224,10 @@ async function startInputSources(
  * however many links name it. With `internalOnly`, a linked document that is
  * its own owning root, another piece's result root, is left out, and the
  * pieces each chain passes through on the way to its owning root are
- * included beside it. A linked document whose `result` chain cycles or runs
- * too deep names no source: it is no evidence of a piece the owner's inputs
- * come from.
+ * included beside it, and a link at a position the argument's schema types
+ * `unknown` is not followed (`linksIn()` says why). A linked document whose
+ * `result` chain cycles or runs too deep names no source: it is no evidence
+ * of a piece the owner's inputs come from.
  */
 async function inputSourcesOf(
   runtime: Runtime,
@@ -239,13 +243,30 @@ async function inputSourcesOf(
       "argument",
     );
     if (argumentLink === undefined) return [];
-    const argument = runtime.getCellFromLink(argumentLink, undefined, tx);
+    // The document alone: the walk below reads it raw, and the schema the
+    // meta link carries is the pattern's authored one, under which a load
+    // reads everything the argument's type reaches.
+    const argument = runtime.getCellFromLink(
+      { ...argumentLink, schema: undefined },
+      undefined,
+      tx,
+    );
     await argument.sync();
     signal?.throwIfAborted();
     const ownerKey = rootKey(owner);
     const followed = new Set([ownerKey, rootKey(argumentLink)]);
     const documents: { link: NormalizedFullLink; document: string }[] = [];
-    for (const link of linksIn(argument.getRaw(), argument)) {
+    // Only the search for an enclosing piece leaves out the references the
+    // argument holds unread. The walk that starts the pieces the inputs come
+    // from follows them all: a reference handed on to something that reads
+    // it names a piece whose output that reader depends on.
+    const links = linksIn(
+      argument.getRaw(),
+      argument,
+      internalOnly ? argumentLink.schema : undefined,
+      [],
+    );
+    for (const link of links) {
       if (link.space !== owner.space) continue;
       const document = rootKey(link);
       if (followed.has(document)) continue;
@@ -425,14 +446,46 @@ async function enclosesAsNested(
 }
 
 /**
- * Every link `value` holds, at any depth. A link is taken whole rather than
- * walked into, since what it names is another document.
+ * Every link `value` holds, at any depth, that `schema` does not declare an
+ * unread reference. A link is taken whole rather than walked into, since what
+ * it names is another document. `path` is where `value` sits under `schema`,
+ * and with no `schema` every link is returned.
+ *
+ * A link at a position `schema` types `unknown` is one the piece holds
+ * without reading through it. A piece that encloses another sets it up by
+ * linking the inputs the nested one reads into its own documents, so a
+ * reference the nested one does not read is no evidence of a piece enclosing
+ * it. A map of references a handler fills is the case this leaves out: it
+ * holds one link for each entry, and following them would load a document
+ * for each.
  */
-function linksIn(value: unknown, base: Cell<any>): NormalizedFullLink[] {
+function linksIn(
+  value: unknown,
+  base: Cell<any>,
+  schema: JSONSchema | undefined,
+  path: readonly string[],
+): NormalizedFullLink[] {
   const link = parseLink(value, base);
-  if (link !== undefined) return [link];
+  if (link !== undefined) {
+    return isUnreadReference(schema, path) ? [] : [link];
+  }
   if (!isKeyableObjectOrArray(value)) return [];
-  return Object.values(value).flatMap((member) => linksIn(member, base));
+  return Object.entries(value).flatMap(([key, member]) =>
+    linksIn(member, base, schema, [...path, key])
+  );
+}
+
+/**
+ * Helper for {@link linksIn}, which says whether `schema` types the position
+ * at `path` `unknown`, so that a link there is a reference nothing reads
+ * through. A position `schema` says nothing of is not one.
+ */
+function isUnreadReference(
+  schema: JSONSchema | undefined,
+  path: readonly string[],
+): boolean {
+  const at = ContextualFlowControl.getSchemaAtPath(schema, [...path]);
+  return at !== undefined && isOpaquePosition(at, "object");
 }
 
 /**
