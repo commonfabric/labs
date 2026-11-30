@@ -12,7 +12,8 @@
  * A request names the host and the time of its tap, a host leaves a request
  * naming another host alone, and with no host or no pattern id the button
  * says so and adds nothing. The button names the pattern by the catalog's own
- * title for its id, whatever text a caller passes, and the place it installs
+ * title for its id (from `entries`, else `titles`, as for a part), whatever
+ * text a caller passes, and the place it installs
  * onto by the name the caller gives.
  *
  * Run: deno task cf test patterns/system/pattern-catalog/pattern-catalog.test.tsx --verbose
@@ -249,6 +250,8 @@ export default pattern(() => {
       split_.patternTitle === "Bill splitter" &&
       split_.destinationName === "Home" &&
       posing_.patternTitle === "Bill splitter" &&
+      // A part is not in `entries`; the catalog's `titles` name it.
+      installShows(later[UI]).patternTitle === "Reading tracker" &&
       missing_.patternId === "gone-1" && missing_.patternTitle === "" &&
       missing_.destinationName === undefined;
   });

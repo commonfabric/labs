@@ -1,6 +1,7 @@
 /**
  * A pattern catalog over a fixed list of entries, for tests and for building
- * callers without a host. Its `entries` are the list's standalone ones. It
+ * callers without a host. Its `entries` are the list's standalone ones, and its
+ * `titles` name every entry in the list. It
  * answers `page` by filtering the list by substring (its standalone entries
  * unless the request asks for `parts`), and answers each get request that
  * names its `host` once: placed for an id it holds, failed for one it does
@@ -42,6 +43,7 @@ export interface FakeCatalogOutput {
   [UI]: VNode;
   status: CatalogStatus;
   entries: CatalogEntry[];
+  titles: Record<string, string>;
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   getItAnswers: Record<string, GetItAnswer>;
@@ -60,6 +62,11 @@ export const FakeCatalog = pattern<FakeCatalogInput, FakeCatalogOutput>(
   ({ entries, status, getItRequests, getItAnswers, host }) => {
     const standalone = computed((): CatalogEntry[] =>
       (entries.get() ?? []).filter((entry) => entry.standalone === true)
+    );
+    const titles = computed((): Record<string, string> =>
+      Object.fromEntries(
+        (entries.get() ?? []).map((entry) => [entry.patternId, entry.title]),
+      )
     );
     const page = action(({ text, parts, result }: CatalogPageRequest) => {
       const current = status.get();
@@ -104,6 +111,7 @@ export const FakeCatalog = pattern<FakeCatalogInput, FakeCatalogOutput>(
       ),
       status,
       entries: standalone,
+      titles,
       page,
       getItRequests,
       getItAnswers,

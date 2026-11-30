@@ -8,7 +8,8 @@
  * that fronts the cloud pattern index; later the index as a pattern. A caller
  * that uses this module and nothing else does not change when that moves.
  *
- * The catalog exposes data cells (`status`, `entries`), a `page` stream whose
+ * The catalog exposes data cells (`status`, `entries`, `titles`), a `page`
+ * stream whose
  * requests carry a cell the caller owns for the answer, and the requests to
  * get a pattern. Only `GetItButton` can add one of those: each request's type
  * declares its one trusted writer, and labels it with who tapped.
@@ -284,6 +285,13 @@ export interface PatternCatalog {
    * only by asking `page` with `parts`.
    */
   entries: CatalogEntry[];
+  /**
+   * The title of each pattern the catalog has answered a `page` with, by
+   * `patternId`, so a pattern found by a search or with parts is named as
+   * one in `entries` is. Written by the host alone, never from a caller's
+   * text; bounded, so an old title may be gone.
+   */
+  titles: Record<string, string>;
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   /** The host's answer to each request, by `requestId`. */
@@ -336,8 +344,8 @@ export interface GetItButtonOutput {
  * The one way to get a pattern: a person's tap on this button. The button is a
  * `cf-pattern-install`, which says in its own words what a tap does: "Install
  * “title” onto destination", with the title taken from the catalog's own
- * `entries` for `patternId` (the id when the window does not hold it), never
- * from text the caller passes. It shows the answer to the latest request for
+ * `entries`, else its `titles`, for `patternId` (the id when neither holds
+ * it), never from text the caller passes. It shows the answer to the latest request for
  * its pattern and destination, and stays
  * disabled while that request is open, once it is placed, and while the
  * catalog cannot answer, no host acts on its requests, or there is nowhere to
@@ -355,7 +363,7 @@ export const GetItButton = pattern<GetItButtonInput, GetItButtonOutput>(
     });
     const patternTitle = computed(() =>
       (catalog.entries ?? []).find((entry) => entry?.patternId === patternId)
-        ?.title ?? ""
+        ?.title ?? catalog.titles?.[patternId] ?? ""
     );
     const latest = computed(() =>
       latestRequest(catalog.getItRequests, patternId, destination)
