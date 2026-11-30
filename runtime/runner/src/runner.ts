@@ -11426,6 +11426,10 @@ export class Runner {
       return chain;
     }
     const parentChain = this.#demandRootChainFor(parentPieceRootId);
+    // Every chain that names this piece holds this piece's whole chain, so
+    // one that lacks nothing here leaves nothing to add anywhere. This is
+    // the usual case for a start that names a parent the piece already has.
+    if (parentChain.every((root) => chain.includes(root))) return chain;
     if (!known) {
       // No chain names a piece that has none of its own, and it has no nodes
       // yet, so there is nothing beneath it to extend or to re-arm.
