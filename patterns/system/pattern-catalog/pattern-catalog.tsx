@@ -8,7 +8,8 @@
  * that fronts the cloud pattern index; later the index as a pattern. A caller
  * that uses this module and nothing else does not change when that moves.
  *
- * The catalog exposes data cells (`status`, `entries`), a `page` stream whose
+ * The catalog exposes data cells (`status`, `entries`, `standaloneEntries`), a
+ * `page` stream whose
  * requests carry a cell the caller owns for the answer, and the requests to
  * get a pattern. Only `GetItButton` can add one of those: each request's type
  * declares its one trusted writer, and labels it with who tapped.
@@ -155,7 +156,8 @@ export interface CatalogPage {
 
 /**
  * Ask for entries matching `text`. Blank text with no `after` asks for the
- * default listing, which is what `entries` holds.
+ * default listing, which is what `entries` holds (`standaloneEntries` with
+ * `standalone`).
  */
 export interface CatalogPageRequest {
   text: string;
@@ -164,8 +166,9 @@ export interface CatalogPageRequest {
   /**
    * `true` asks only for entries that are `standalone`, as a person choosing
    * what to place wants; blank text then asks for the default listing
-   * narrowed to them, answered to this caller only (`entries` stays whole).
-   * Without it a host answers with every entry, parts included.
+   * narrowed to them, which is what `standaloneEntries` holds. The answer is
+   * this caller's alone: `entries` stays whole. Without it a host answers
+   * with every entry, parts included.
    */
   standalone?: boolean;
   result: Writable<CatalogPage | null>;
@@ -278,6 +281,15 @@ export interface PatternCatalog {
   status: CatalogStatus;
   /** A bounded window of the catalog's top entries: the default listing. */
   entries: CatalogEntry[];
+  /**
+   * A bounded window of the catalog's top `standalone` entries: the default
+   * listing narrowed to them, as a blank `page` with `standalone` answers.
+   * It is a window of its own, not `entries` filtered: parts may fill
+   * `entries`, so a caller that offers only standalone patterns reads this
+   * one and has them before it asks anything. A host refreshes it whenever
+   * it refreshes `entries`.
+   */
+  standaloneEntries: CatalogEntry[];
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   /** The host's answer to each request, by `requestId`. */
@@ -330,8 +342,8 @@ export interface GetItButtonOutput {
  * The one way to get a pattern: a person's tap on this button. The button is a
  * `cf-pattern-install`, which says in its own words what a tap does: "Install
  * “title” onto destination", with the title taken from the catalog's own
- * `entries` for `patternId` (the id when the window does not hold it), never
- * from text the caller passes. It shows the answer to the latest request for
+ * windows (`entries`, then `standaloneEntries`) for `patternId` (the id when
+ * neither holds it), never from text the caller passes. It shows the answer to the latest request for
  * its pattern and destination, and stays
  * disabled while that request is open, once it is placed, and while the
  * catalog cannot answer, no host acts on its requests, or there is nowhere to
@@ -348,8 +360,8 @@ export const GetItButton = pattern<GetItButtonInput, GetItButtonOutput>(
       destination,
     });
     const patternTitle = computed(() =>
-      (catalog.entries ?? []).find((entry) => entry?.patternId === patternId)
-        ?.title ?? ""
+      [...(catalog.entries ?? []), ...(catalog.standaloneEntries ?? [])]
+        .find((entry) => entry?.patternId === patternId)?.title ?? ""
     );
     const latest = computed(() =>
       latestRequest(catalog.getItRequests, patternId, destination)

@@ -12,7 +12,9 @@
  * naming another host alone, and with no host or no pattern id the button
  * says so and adds nothing. The button names the pattern by the catalog's own
  * title for its id, whatever text a caller passes, and the place it installs
- * onto by the name the caller gives.
+ * onto by the name the caller gives. Beside `entries`, the catalog keeps a
+ * window of its standalone entries, so parts that fill `entries` hide none
+ * of them, and a button names a pattern found only in that window.
  *
  * Run: deno task cf test patterns/system/pattern-catalog/pattern-catalog.test.tsx --verbose
  */
@@ -153,6 +155,20 @@ export default pattern(() => {
     destination: "board-c",
     label: "Bill splitter",
   } as GetItButtonInput);
+  // Parts fill the first window; the standalone pattern is past its end.
+  const crowded = FakeCatalog({
+    entries: new Writable<CatalogEntry[]>([
+      { patternId: "part-1", title: "Share row", standalone: false },
+      { patternId: "part-2", title: "Tip line", standalone: false },
+      ENTRIES[0],
+    ]),
+    windowSize: new Writable<number>(2),
+  });
+  const crowdedSplit = GetItButton({
+    catalog: crowded,
+    patternId: "split-1",
+    destination: "board-a",
+  });
   const forge = forgeRequest({ getItRequests: catalog.getItRequests });
   const clear = clearRequests({ getItRequests: catalog.getItRequests });
 
@@ -234,6 +250,15 @@ export default pattern(() => {
   const assert_standalone_page_leaves_out_parts = assert(() =>
     narrowed.get()?.entries.map((e) => e.patternId).join() === "split-1" &&
     narrowedSearch.get()?.entries.map((e) => e.patternId).join() === "split-1"
+  );
+
+  // The standalone window is the default listing narrowed to standalone
+  // entries, which `entries` cannot stand in for once parts fill it.
+  const assert_standalone_window_holds_what_parts_crowd_out = assert(() =>
+    catalog.standaloneEntries.map((e) => e.patternId).join() === "split-1" &&
+    crowded.entries.map((e) => e.patternId).join() === "part-1,part-2" &&
+    crowded.standaloneEntries.map((e) => e.patternId).join() === "split-1" &&
+    installShows(crowdedSplit[UI]).patternTitle === "Bill splitter"
   );
 
   const assert_button_names_catalog_title_and_destination = assert(() => {
@@ -432,6 +457,7 @@ export default pattern(() => {
       { assertion: assert_page_answers_in_callers_cell },
       { assertion: assert_standalone_page_leaves_out_parts },
       { assertion: assert_entries_say_which_stand_alone },
+      { assertion: assert_standalone_window_holds_what_parts_crowd_out },
       { assertion: assert_button_names_catalog_title_and_destination },
       { assertion: assert_anonymous_shows_pseudonym_only },
       { assertion: assert_named_shows_profile_not_pseudonym },
