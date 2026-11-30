@@ -236,7 +236,12 @@ enforcement mode and under every prompt-slot role, with the policy reason
 schema (AH-TOOL-4's explicit grant), it is absent from a run configured with
 none, and it reaches nothing but that run's own result file. A subagent run is
 not offered it. The model writing the file itself remains available to a run
-that holds a tool able to.
+that holds a tool able to. A run that offers the tool, holds no result, and ends
+a turn with words and no tool call gets one fixed host notice asking for the
+submission, when a turn that still offers tools follows and no message is
+pending; a second such turn ends the run without a result. The notice is host
+text that carries nothing the run observed, so it adds no observation to the
+model context and changes no label.
 
 `report_progress` is the opt-in interim return channel. The host supplies its
 publication callback, and the tool is absent without that callback and in child
@@ -439,10 +444,15 @@ placeholders resolve only at the SQLite query boundary.
     not by who asked. A row whose `ifc` is present and unreadable is still
     refused, and loom's own facet filtering still runs first on the host. The
     rule is `labelForUnlabeledLoomRow()` in `src/tools/loom-retrieval.ts`, and a
-    host command's answer, measured as one row, takes the same path; see
+    host command's answer, measured as one row, takes the same path unless it
+    declares the reads it made: such an answer is labeled by its reads' own
+    labels joined with its arguments', and only a command that has not declared
+    yet still takes the assumed label; see
     [Read-only Loom retrieval](LOOM_RETRIEVAL.md) and
     [Host commands](LOOM_COMMANDS.md). Owner: `cf-harness` and loom. Retirement:
-    loom returns a label per row and the function reads it.
+    loom returns a label per row and the function reads it, and every command a
+    run may be granted declares its reads, so that an answer declaring none is
+    refused.
 
 ## Test evidence
 
