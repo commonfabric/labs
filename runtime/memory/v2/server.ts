@@ -203,6 +203,7 @@ import {
   type InviteRequest,
   type InviteResult,
   parseInviteOperation,
+  retireUnownedInvites,
 } from "./invites.ts";
 import {
   type RedeemReceipt,
@@ -5641,7 +5642,8 @@ export class Server {
    * list: decides again whether the space's own key is a person's for each,
    * binds the owner-bound sessions that had no owner to bind to
    * ({@link #bindToNewOwner}), revokes those the list no longer admits, and
-   * notices the admissions it now allows.
+   * notices the admissions it now allows. It also retires the invitations
+   * whose issuer the list no longer names an owner.
    * `writerSessionId` names the session whose commit made the change, as
    * {@link #revokeDeauthorizedSessions} takes it.
    */
@@ -5659,6 +5661,20 @@ export class Server {
     // A space that rests on `space` may hold an instance of an actor the
     // list no longer grants, so each pulls again before it rests on.
     this.#disarmCurrencyReaders(space);
+    // An issuer the list no longer names an owner cannot honor their
+    // invitations. The move of the ledger's revision document is published
+    // as an invitation operation's is.
+    const revision = retireUnownedInvites(engine, space, Date.now());
+    if (revision !== undefined) {
+      this.markSpaceDirty(space, [toDirtyKey(SPACE_INVITES_REVISION_DOC_ID)]);
+      this.#notifyCommitAdmitted({
+        space,
+        seq: revision.seq,
+        class: "system",
+        sessionId: "invite-service",
+        writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
+      });
+    }
   }
 
   /**
@@ -6294,8 +6310,8 @@ export class Server {
           writes: [{ id: aclDocId(request.space), scopeKey: "space" }],
         });
       }
-      // Published before a refusal is thrown, since a refused preview or
-      // redemption can have retired an invitation.
+      // Published before a refusal is thrown, since a refused redemption can
+      // have retired an invitation.
       if (revision !== undefined) {
         this.markSpaceDirty(request.space, [
           toDirtyKey(SPACE_INVITES_REVISION_DOC_ID),

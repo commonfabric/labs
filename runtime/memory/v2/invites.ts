@@ -183,8 +183,9 @@ export interface InviteResult {
 /**
  * What {@link applyInvite} did: the operation's result, or the code the service
  * refused it with, beside every commit it made. A refusal can have committed
- * too, since cleanup is committed whatever the outcome, and so is the
- * retirement of an invitation whose issuer no longer owns the space.
+ * too, since cleanup is committed whatever the outcome, and so is a
+ * redemption's retirement of an invitation whose issuer no longer owns the
+ * space.
  */
 export type InviteOutcome =
   | InviteResult
@@ -230,6 +231,45 @@ CREATE TABLE IF NOT EXISTS space_invite_previews (
   spaceName TEXT, issuerName TEXT, expiresAt REAL NOT NULL
 );`;
 
+/** Returns how many principals have redeemed the invitation `inviteId`. */
+function usedCountOf(db: Engine["database"], inviteId: string): number {
+  return db.prepare(
+    "SELECT count(*) AS count FROM space_invite_redemptions WHERE inviteId = ?",
+  ).get<{ count: number }>(inviteId)!.count;
+}
+
+/**
+ * Deletes the active invitation `inviteId`, and returns whether there was one
+ * to delete. One nobody has redeemed is recorded as rejected until `now` plus
+ * the creation replay window, so a `create` sent again in that time does not
+ * make it anew.
+ */
+function removeInvite(
+  db: Engine["database"],
+  inviteId: string,
+  now: number,
+): boolean {
+  const deleted = db.prepare("DELETE FROM space_invites WHERE inviteId = ?")
+    .run(inviteId) > 0;
+  if (usedCountOf(db, inviteId) === 0) {
+    db.prepare(
+      "INSERT INTO space_invite_rejections VALUES (?, ?) ON CONFLICT(inviteId) DO UPDATE SET rejectUntil = max(rejectUntil, excluded.rejectUntil)",
+    ).run(inviteId, now + CREATE_REPLAY_WINDOW_MS);
+  }
+  return deleted;
+}
+
+/**
+ * Deletes what the invitation `inviteId` shows a holder: its suggested
+ * profile and its preview.
+ */
+function forgetShown(db: Engine["database"], inviteId: string): void {
+  db.prepare("DELETE FROM space_invite_suggestions WHERE inviteId = ?")
+    .run(inviteId);
+  db.prepare("DELETE FROM space_invite_previews WHERE inviteId = ?")
+    .run(inviteId);
+}
+
 /**
  * Applies admission, receipts, and any ACL grant in one durable transaction,
  * and in that same transaction moves the ledger's revision document on when the
@@ -263,32 +303,14 @@ export function applyInvite(
     if (isDeletionTombstone(read(engine, { id: aclDocId(space) })?.value)) {
       throw new SpaceInviteError("space-deleted");
     }
-    // Returns whether an active row was deleted.
-    const remove = (inviteId: string) => {
-      const deleted = db.prepare("DELETE FROM space_invites WHERE inviteId = ?")
-        .run(inviteId) > 0;
-      if (usedCount(inviteId) === 0) {
-        db.prepare(
-          "INSERT INTO space_invite_rejections VALUES (?, ?) ON CONFLICT(inviteId) DO UPDATE SET rejectUntil = max(rejectUntil, excluded.rejectUntil)",
-        ).run(inviteId, now + CREATE_REPLAY_WINDOW_MS);
-      }
-      return deleted;
-    };
-    const usedCount = (inviteId: string) =>
-      db.prepare(
-        "SELECT count(*) AS count FROM space_invite_redemptions WHERE inviteId = ?",
-      ).get<{ count: number }>(inviteId)!.count;
+    const remove = (inviteId: string) => removeInvite(db, inviteId, now);
+    const usedCount = (inviteId: string) => usedCountOf(db, inviteId);
     // An invitation's suggested profile, and what its preview shows, outlive
     // the row's exhaustion, so a redeemer whose receipt was lost reads them
     // again on retry. They are forgotten when the invitation expires or is
     // revoked, and when the issuer they keep for this no longer owns the
     // space.
-    const forgetSuggestion = (inviteId: string) => {
-      db.prepare("DELETE FROM space_invite_suggestions WHERE inviteId = ?")
-        .run(inviteId);
-      db.prepare("DELETE FROM space_invite_previews WHERE inviteId = ?")
-        .run(inviteId);
-    };
+    const forgetSuggestion = (inviteId: string) => forgetShown(db, inviteId);
     const previewNames = (inviteId: string) => {
       const row = db.prepare(
         "SELECT issuedBy, access, spaceName, issuerName FROM space_invite_previews WHERE inviteId = ?",
@@ -403,12 +425,10 @@ export function applyInvite(
       if (issuedBy === undefined || access === undefined) {
         return failure("invite-unavailable");
       }
+      // An issuer who no longer owns the space cannot honor the invitation.
+      // Retiring it is `retireUnownedInvites()`'s, and a redemption's: a
+      // preview changes nothing that `list` or `receipts` return.
       if (acl?.[issuedBy as keyof ACL] !== "OWNER") {
-        // As redemption does, an issuer who no longer owns the space retires
-        // the invitation and what it shows, so restoring their ownership
-        // later does not bring back an invitation they could not honour.
-        if (row !== undefined && remove(inviteId)) moved = true;
-        forgetSuggestion(inviteId);
         return failure("invite-unavailable");
       }
       const held = suggestion(inviteId)?.profile;
@@ -445,6 +465,8 @@ export function applyInvite(
       const row = db.prepare("SELECT * FROM space_invites WHERE inviteId = ?")
         .get<ActiveRow>(inviteId);
       if (!row) return failure("invite-unavailable");
+      // An invitation `retireUnownedInvites()` did not reach is retired by
+      // the redemption that finds its issuer no longer owns the space.
       if (!acl || acl[row.issuedBy as keyof ACL] !== "OWNER") {
         if (remove(inviteId)) moved = true;
         forgetSuggestion(inviteId);
@@ -622,7 +644,7 @@ export function applyInvite(
   return runAtomicCommit(engine, (apply) => {
     const outcome = decide(apply);
     return moved
-      ? { ...outcome, revision: moveRevision(engine, apply, request) }
+      ? { ...outcome, revision: moveRevision(engine, apply, request.space) }
       : outcome;
   }, { durable: true });
 }
@@ -644,17 +666,81 @@ export function executeInvite(
 }
 
 /**
- * Helper for {@link applyInvite}, which moves the ledger's revision document on
- * by one in a system commit of its own, so that a redemption's grant stays the
- * ACL-only commit INV-12 requires. The commit is the service's and names no
- * principal: a space's history, which every reader of the space may list,
- * would otherwise name whoever's operation moved the ledger, a stranger whose
- * refused preview retired an invitation among them.
+ * Retires every invitation of `space` whose issuer does not hold `OWNER`
+ * there, with what each shows a holder, and returns the commit that moved the
+ * ledger's revision document on, for the caller to publish: `undefined` when
+ * it retired no invitation that `list` returns. An issuer who no longer owns
+ * the space cannot honor their invitations, and retiring them as the access
+ * list changes means that restoring the issuer's ownership later brings none
+ * back.
+ *
+ * This runs after the commit that changed the access list, not in its
+ * transaction. A server that stops between the two leaves the invitations as
+ * they were until the access list next changes, or until a redemption retires
+ * the one it was sent ({@link applyInvite}); no preview shows one in the
+ * meantime. A deleted space is left alone, and so is one that has never held
+ * an invitation, which gains no invitation table.
+ */
+export function retireUnownedInvites(
+  engine: Engine,
+  space: string,
+  now: number,
+): AppliedCommit | undefined {
+  const db = engine.database;
+  if (
+    db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_invites'",
+    ).get() === undefined
+  ) return undefined;
+  return runAtomicCommit(engine, (apply) => {
+    const value = read(engine, { id: aclDocId(space) })?.value;
+    if (isDeletionTombstone(value)) return undefined;
+    const acl: ACL | null = isACL(value) && hasConcreteOwner(value)
+      ? value
+      : null;
+    const unowned = (issuedBy: string) =>
+      acl?.[issuedBy as keyof ACL] !== "OWNER";
+    let moved = false;
+    for (
+      const row of db.prepare(
+        "SELECT inviteId, issuedBy, expiresAt FROM space_invites",
+      ).all<{ inviteId: string; issuedBy: string; expiresAt: number }>()
+    ) {
+      if (!unowned(row.issuedBy)) continue;
+      // An expired invitation is already gone from `list`.
+      if (removeInvite(db, row.inviteId, now) && row.expiresAt > now) {
+        moved = true;
+      }
+      forgetShown(db, row.inviteId);
+    }
+    // What an invitation shows outlives its row once every use is taken.
+    for (
+      const table of ["space_invite_suggestions", "space_invite_previews"]
+    ) {
+      for (
+        const row of db.prepare(`SELECT inviteId, issuedBy FROM ${table}`)
+          .all<{ inviteId: string; issuedBy: string }>()
+      ) {
+        if (unowned(row.issuedBy)) forgetShown(db, row.inviteId);
+      }
+    }
+    return moved ? moveRevision(engine, apply, space) : undefined;
+  }, { durable: true });
+}
+
+/**
+ * Helper for {@link applyInvite} and {@link retireUnownedInvites}, which moves
+ * the ledger's revision document on by one in a system commit of its own, so
+ * that a redemption's grant stays the ACL-only commit INV-12 requires. The
+ * commit is the service's and names no principal: a space's history, which
+ * every reader of the space may list, would otherwise name whoever's operation
+ * moved the ledger, a stranger whose refused redemption retired an invitation
+ * among them.
  */
 function moveRevision(
   engine: Engine,
   apply: Apply,
-  { space }: InviteRequest,
+  space: string,
 ): AppliedCommit {
   const held = read(engine, { id: SPACE_INVITES_REVISION_DOC_ID })?.value;
   const value: InviteLedgerRevision = {

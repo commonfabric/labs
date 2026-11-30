@@ -5,7 +5,7 @@ import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { Identity } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
-import { type ACL, aclDocId } from "../acl.ts";
+import { type ACL, aclDocId, type DeletionTombstone } from "../acl.ts";
 import {
   createInviteCredentials,
   type InviteAccess,
@@ -24,6 +24,7 @@ import {
   executeInvite,
   type InviteOperation,
   parseInviteOperation,
+  retireUnownedInvites,
 } from "../v2/invites.ts";
 
 const space = "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
@@ -38,7 +39,7 @@ async function fixture() {
   const guest = (await Identity.generate()).did();
   const second = (await Identity.generate()).did();
   let now = initialTime;
-  const acl = (value: ACL) =>
+  const acl = (value: ACL | DeletionTombstone) =>
     Engine.applyCommit(engine, {
       sessionId: crypto.randomUUID(),
       space,
@@ -90,6 +91,7 @@ async function fixture() {
       applyInvite(engine, { host, space, principal, now, ...operation }),
     run,
     create,
+    retire: () => retireUnownedInvites(engine, space, now),
     advance(ms: number) {
       now += ms;
     },
@@ -1013,34 +1015,31 @@ describe("invites", () => {
       await f.close();
     }
   });
-  it("retires an invitation whose preview finds its issuer no longer owns the space, so restoring them does not revive it", async () => {
+  it("returns `invite-unavailable` for a preview of an invitation whose issuer no longer owns the space, and retires nothing", async () => {
+    // The access list changes here with no retirement after it, as when a
+    // server stops between the two.
+
     const f = await fixture();
     try {
-      const look = (
-        invite: { inviteId: string; code: string },
-        principal = f.guest,
-      ) =>
-        f.run({
-          operation: "preview",
-          body: { inviteId: invite.inviteId, code: invite.code },
-        }, principal);
       const named = {
         suggestedProfile: sam,
         spaceName: "Garden plans",
         issuerName: "Pat Example",
       };
       const fresh = f.create(named);
-      const redeemed = f.create(named);
-      f.run({ operation: "redeem", body: redeemed }, f.second);
       f.acl({ [f.guest]: "OWNER" });
-      unavailable(() => look(fresh));
-      unavailable(() => look(redeemed, f.second));
-      expect(previewRows(f)).toEqual([]);
-      expect(suggestionRows(f)).toEqual([]);
-      f.acl({ [f.owner]: "OWNER" });
-      unavailable(() => look(fresh));
-      unavailable(() => look(redeemed, f.second));
-      expect(f.run({ operation: "list", body: {} })).toEqual([]);
+      const preview = f.apply({
+        operation: "preview",
+        body: { inviteId: fresh.inviteId, code: fresh.code },
+      }, f.second);
+      expect(preview).toMatchObject({ failure: "invite-unavailable" });
+      expect(preview.revision).toBeUndefined();
+      expect(revisionOf(f)).toBe(1);
+      expect(previewRows(f)).toEqual([{ inviteId: fresh.inviteId }]);
+      expect(suggestionRows(f)).toEqual([{ inviteId: fresh.inviteId }]);
+      const listed = f.run({ operation: "list", body: {} }, f.guest);
+      expect(listed).toHaveLength(1);
+      expect(listed).toMatchObject([{ inviteId: fresh.inviteId }]);
     } finally {
       await f.close();
     }
@@ -1416,27 +1415,34 @@ describe("invites", () => {
         await f.close();
       }
     });
-    it("moves when a refused preview or redemption retires an invitation whose issuer no longer owns the space", async () => {
+    it("moves when a change to the access list, or a refused redemption, retires an invitation whose issuer no longer owns the space", async () => {
       const f = await fixture();
       try {
-        const previewed = f.create();
-        const redeemed = f.create();
+        f.create();
         f.acl({ [f.second]: "OWNER", [f.owner]: "WRITE" });
-        const preview = f.apply(
-          { operation: "preview", body: previewed },
-          f.guest,
-        );
-        expect(preview).toMatchObject({ failure: "invite-unavailable" });
-        expect(preview.revision?.revisions.map(({ id }) => id)).toEqual([
+        const retired = f.retire();
+        expect(retired?.revisions.map(({ id }) => id)).toEqual([
           SPACE_INVITES_REVISION_DOC_ID,
         ]);
+        expect(Engine.commitClassOfSeq(f.engine, retired?.seq ?? 0)).toBe(
+          "system",
+        );
+        expect(revisionOf(f)).toBe(2);
+        expect(f.retire()).toBeUndefined();
+        expect(revisionOf(f)).toBe(2);
+
+        // One the retirement never reached: its issuer stops owning the
+        // space with no retirement after.
+        f.acl({ [f.second]: "OWNER", [f.owner]: "OWNER" });
+        const missed = f.create();
+        f.acl({ [f.second]: "OWNER", [f.owner]: "WRITE" });
         expect(revisionOf(f)).toBe(3);
         unavailable(() =>
-          f.run({ operation: "redeem", body: redeemed }, f.guest)
+          f.run({ operation: "preview", body: missed }, f.guest)
         );
-        expect(revisionOf(f)).toBe(4);
+        expect(revisionOf(f)).toBe(3);
         unavailable(() =>
-          f.run({ operation: "preview", body: previewed }, f.guest)
+          f.run({ operation: "redeem", body: missed }, f.guest)
         );
         expect(revisionOf(f)).toBe(4);
         expect(f.run({ operation: "list", body: {} }, f.second)).toEqual([]);
@@ -1510,6 +1516,110 @@ describe("invites", () => {
       }
     });
   });
+  describe("retireUnownedInvites()", () => {
+    it("retires each invitation whose issuer no longer owns the space, with what it shows, so restoring them does not revive it", async () => {
+      const f = await fixture();
+      try {
+        const look = (
+          invite: { inviteId: string; code: string },
+          principal = f.guest,
+        ) =>
+          f.run({
+            operation: "preview",
+            body: { inviteId: invite.inviteId, code: invite.code },
+          }, principal);
+        const named = {
+          suggestedProfile: sam,
+          spaceName: "Garden plans",
+          issuerName: "Pat Example",
+        };
+        const fresh = f.create(named);
+        const redeemed = f.create(named);
+        f.run({ operation: "redeem", body: redeemed }, f.second);
+        f.acl({ [f.guest]: "OWNER" });
+        f.retire();
+        expect(previewRows(f)).toEqual([]);
+        expect(suggestionRows(f)).toEqual([]);
+        f.acl({ [f.owner]: "OWNER" });
+        f.retire();
+        unavailable(() => look(fresh));
+        unavailable(() => look(redeemed, f.second));
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("keeps the invitations of an issuer who still owns the space", async () => {
+      const f = await fixture();
+      try {
+        f.acl({ [f.owner]: "OWNER", [f.second]: "OWNER" });
+        const kept = f.create({ suggestedProfile: sam });
+        const credentials = createInviteCredentials();
+        f.run({
+          operation: "create",
+          body: {
+            inviteId: credentials.inviteId,
+            codeVerifier: inviteCodeVerifier({ host, space, ...credentials }),
+            access: "READ",
+            ttlSeconds: 60,
+          },
+        }, f.second);
+        f.acl({ [f.owner]: "OWNER", [f.second]: "WRITE" });
+        expect(f.retire()).not.toBeUndefined();
+        const listed = f.run({ operation: "list", body: {} });
+        expect(listed).toHaveLength(1);
+        expect(listed).toMatchObject([{ inviteId: kept.inviteId }]);
+        expect(suggestionRows(f)).toEqual([{ inviteId: kept.inviteId }]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for an invitation that expired before its issuer stopped owning the space", async () => {
+      const f = await fixture();
+      try {
+        f.create({ ttlSeconds: 60 });
+        f.advance(61_000);
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).toBeUndefined();
+        expect(revisionOf(f)).toBe(1);
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for a deleted space, and leaves its invitations", async () => {
+      const f = await fixture();
+      try {
+        const held = f.create();
+        f.acl({ deleted: { by: f.owner } });
+        expect(f.retire()).toBeUndefined();
+        expect(
+          f.engine.database.prepare("SELECT inviteId FROM space_invites").all(),
+        ).toEqual([{ inviteId: held.inviteId }]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for a space that has held no invitation, and makes it no invitation table", async () => {
+      const f = await fixture();
+      try {
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).toBeUndefined();
+        expect(
+          f.engine.database.prepare(
+            "SELECT name FROM sqlite_master WHERE name LIKE 'space_invite%'",
+          ).all(),
+        ).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+  });
+
   describe("parseInviteOperation()", () => {
     const inviteId = "A".repeat(22);
 
