@@ -43,7 +43,7 @@ was last checked against the code.
 | [`localFold`](#localfold) | `EXPERIMENTAL_LOCAL_FOLD` env / shell build define, or `RuntimeOptions.experimental` | off | Robin McCollum (2026-10-14) | decide between the fold and reverting a refused derived write, then delete the flag and the losing arm | implemented, off by default |
 | [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | off | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, off by default |
 | [`cfcCommittedSubjectCandidates`](#cfccommittedsubjectcandidates) | `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | alex-claude (2026-11-26) | graduate once [specs pull request 110](https://github.com/commonfabric/specs/pull/110) merges and the kernel is re-derived at the reconciled pin, then delete the flag | implemented, on by default |
-| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; a toolshed keeps it off unless `MEMORY_ACL_MODE` is `enforce` | implemented, off by default, experiment only |
+| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, off by default, experiment only |
 | [`instanceNames`](#instancenames) | `RuntimeOptions.experimental` only (mapped `null` in the canonical env registry); the shell adopts it from its deployment | off | Dan Bornstein (2026-10-23) | make it reachable on servers, turn deployments' posture on, turn it on, then delete the flag and the positional compile of `const`-bound instances | implemented, off by default, with a runtime whose naming mode differs from its space's refused that space; must not turn on before deployments' posture names instances |
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
@@ -1173,13 +1173,7 @@ holds the measurements and the conditions for revisiting.
   transaction it creates the flag and `pieceCreatorRecord` together
   (`setCfcPatternReclassification` in `#newTransaction`, in
   [`runtime/runner/src/runtime.ts`](../../runtime/runner/src/runtime.ts)), so
-  with `pieceCreatorRecord` off the flag has no effect. A toolshed whose
-  `MEMORY_ACL_MODE` is anything but `enforce` runs its own runtimes, its
-  serving runtimes and the posture it publishes with the flag off, whatever
-  the environment or a followed posture says (`withAclGatedFlags` in
-  [`runtime/toolshed/lib/acl-gated-flags.ts`](../../runtime/toolshed/lib/acl-gated-flags.ts)):
-  the condition a release is honored under is read from the access list as
-  declared, and only an enforcing store makes the declared list the writers.
+  with `pieceCreatorRecord` off the flag has no effect.
 - **Added by.** alex-claude, 2026-11-25, for the share-space experiment
   ([`patterns/dev/test/share-space-declassify/PROPOSAL.md`](../../patterns/dev/test/share-space-declassify/PROPOSAL.md)).
 - **Purpose.** Gates the reclassification a pattern declares with
@@ -1194,10 +1188,14 @@ holds the measurements and the conditions for revisiting.
   the document and every writer there is the module the piece's
   `patternIdentity` names. It is honored only where the access list of the
   piece's space, and of the written document's space, lets the creator and no
-  one else write (readers may hold READ; a missing list fails closed), and
-  only in a run acting for no one or for the creator. Otherwise, with the flag
+  one else write (readers may hold READ; a missing list fails closed), only
+  where the store serving each of those spaces says at the handshake that it
+  enforces access lists (`accessListsEnforced`, which a server sets when
+  `MEMORY_ACL_MODE` is `enforce`), and only in a run acting for no one or for
+  the creator. Otherwise, with the flag
   off, with no recorded creator, with no such clause, in a space another
-  principal may write, or in another principal's run, the join is stored as
+  principal may write, against a store that does not enforce access lists, or
+  in another principal's run, the join is stored as
   derived, and a
   diagnostic says why. Whatever the flag, a malformed declaration refuses
   the write, and so does one that covers a value written on a document the
@@ -1226,15 +1224,16 @@ holds the measurements and the conditions for revisiting.
   ([specs pull request 87](https://github.com/commonfabric/specs/pull/87)),
   the store's admission of it
   ([specs pull request 112](https://github.com/commonfabric/specs/pull/112))
-  and the reclassification itself (#111). The access-list condition is held
-  by the toolshed's own guard above wherever the store does not enforce
-  lists. The fixture's `PROPOSAL.md`, Risks,
+  and the reclassification itself (#111). A store that does not enforce
+  access lists admits writes its lists do not grant, so the release reads the
+  store's own handshake rather than any deployment setting, and a runtime
+  connected to such a store releases nothing whatever its flags. The
+  fixture's `PROPOSAL.md`, Risks,
   lists the risks that remain, and its "CFC debt" section states the policy the sole-writer condition
   stands in for.
 - **Status on 2026-11-27.** Implemented and off. The substitution is covered
   by `runtime/runner/test/cfc-reclassify.test.ts`, the plumbing by
-  `runtime/runner/test/experimental-options.test.ts`, and the toolshed's
-  access-list guard by `runtime/toolshed/lib/acl-gated-flags.test.ts`. With
+  `runtime/runner/test/experimental-options.test.ts`. With
   this flag and `pieceCreatorRecord` on, the end-to-end share in
   `patterns/dev/test/share-space-declassify/` lands and a reader of the share
   space sees it (README, finding 7, and
@@ -1242,9 +1241,8 @@ holds the measurements and the conditions for revisiting.
   conditions for turning it on are in that fixture's `PROPOSAL.md`, Risks.
 - **Path to removal.** Once the three rulings merge, remove the env mapping,
   the runtime option and its authority and shell-source entries, the default,
-  and the transaction dial. The substitution in `prepare.ts` stays, and the
-  toolshed's access-list guard becomes a condition on it rather than on the
-  flag.
+  and the transaction dial. The substitution in `prepare.ts` stays, with its
+  store-enforcement condition.
 
 ### `instanceNames`
 

@@ -1556,6 +1556,18 @@ export type MemoryProtocolFlags = {
   sessionOpenProofs?: boolean;
 
   /**
+   * Server capability: the server refuses every read and write a space's
+   * access list does not grant (`MEMORY_ACL_MODE=enforce`), so the list a
+   * replica holds names everyone who may write the space. A server advertises
+   * it in every `hello.ok`, true or false; absent (an older server) parses to
+   * false. A client's own `hello` never carries it, since it means nothing
+   * there. A release a creator's sole write access vouches for is honored
+   * only over a connection that advertises it (`writableOnlyBy`'s caller in
+   * the runner's CFC commit preparation).
+   */
+  accessListsEnforced?: boolean;
+
+  /**
    * The peer takes part in `session/admissible` (04-protocol.md §4.2.2). A
    * client advertising it may be sent the notice; a server advertising it
    * sends one to such a client, on any connection but a routed one.
@@ -1725,6 +1737,7 @@ export type WireMemoryProtocolFlags = {
   sessionClose?: boolean;
   connectionAuth?: boolean;
   sessionOpenProofs?: boolean;
+  accessListsEnforced?: boolean;
   admissionNotice?: boolean;
   elidedVerdicts?: boolean;
   sessionReportV1?: boolean;
@@ -3406,6 +3419,10 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   // What this build can do. A server advertises it only when its
   // access-list policy admits delegations (`Server.memoryProtocolFlags()`).
   sessionOpenProofs: true,
+  // A property of a server's configuration, not of the build: a server sets
+  // it from its access-list mode (`Server.memoryProtocolFlags()`), and a
+  // client's `hello` claims nothing.
+  accessListsEnforced: false,
   // Build-inherent: this build's server tells a connection it refused a
   // space once a grant admits the refused principal, and its client acts on
   // the notice. A routed connection records no refusal, so it is told
@@ -3506,6 +3523,7 @@ const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   sessionClose: true,
   connectionAuth: true,
   sessionOpenProofs: true,
+  accessListsEnforced: true,
   admissionNotice: true,
   elidedVerdicts: true,
   sessionReportV1: true,
@@ -3603,6 +3621,9 @@ export const parseMemoryProtocolFlags = (
     connectionAuth: value.connectionAuth === true,
     // Absent parses to false: a client then presents no proof chain.
     sessionOpenProofs: value.sessionOpenProofs === true,
+    // Absent (an older server) parses to false: a release resting on an
+    // access list is then not honored over that connection.
+    accessListsEnforced: value.accessListsEnforced === true,
     // Absent (an older peer) parses to false: a server then sends that
     // client no `session/admissible`.
     admissionNotice: value.admissionNotice === true,
@@ -3691,6 +3712,7 @@ export const wireMemoryProtocolFlags = (
   sessionClose: flags.sessionClose,
   connectionAuth: flags.connectionAuth,
   sessionOpenProofs: flags.sessionOpenProofs,
+  accessListsEnforced: flags.accessListsEnforced,
   admissionNotice: flags.admissionNotice,
   elidedVerdicts: flags.elidedVerdicts,
   sessionReportV1: flags.sessionReportV1,

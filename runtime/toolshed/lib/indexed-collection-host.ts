@@ -29,9 +29,7 @@ let host: IndexedCollectionHost | undefined;
 export function startIndexedCollectionHost(options: {
   server: MemoryServer;
   identity: Identity;
-  config:
-    & Pick<ToolshedEnv, "MEMORY_URL" | "API_URL" | "API_INTERNAL_URL">
-    & Partial<Pick<ToolshedEnv, "MEMORY_ACL_MODE">>;
+  config: Pick<ToolshedEnv, "MEMORY_URL" | "API_URL" | "API_INTERNAL_URL">;
   envGet?: EnvReader;
 }): IndexedCollectionHost | undefined {
   const envGet = options.envGet ?? Deno.env.get;

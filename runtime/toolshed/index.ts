@@ -116,7 +116,6 @@ if (import.meta.main) {
           store: memoryEngineStoreUrl,
           memoryUrl: new URL(env.MEMORY_URL),
           compileCacheDir: `${env.CACHE_DIR}/compiled-modules`,
-          aclMode: env.MEMORY_ACL_MODE,
           ...(fetch !== undefined ? { fetch } : {}),
         }) !== undefined,
       memoryServer,

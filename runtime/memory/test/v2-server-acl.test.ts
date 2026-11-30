@@ -282,6 +282,41 @@ const deleteElsewhere = async (
 };
 
 describe("v2-server-acl", () => {
+  describe("the `accessListsEnforced` handshake flag", () => {
+    for (
+      const [mode, enforced] of [
+        ["enforce", true],
+        ["observe", false],
+        ["off", false],
+        [undefined, false],
+      ] as const
+    ) {
+      it(
+        `is ${enforced} in \`hello.ok\` from a server ${
+          mode === undefined ? "given no access-list policy" : `in ${mode} mode`
+        }`,
+        async () => {
+          const server = createAclServer(
+            `memory://acl-advertised-${mode ?? "none"}`,
+            mode === undefined ? undefined : { mode },
+          );
+          try {
+            const messages: ServerMessage[] = [];
+            const connection = server.connect((message) =>
+              messages.push(message)
+            );
+            await connection.receive(encodeMemoryBoundary(HELLO));
+            const hello = shiftMessage(messages) as HelloOkMessage;
+
+            expect(hello.flags?.accessListsEnforced).toBe(enforced);
+          } finally {
+            await server.close();
+          }
+        },
+      );
+    }
+  });
+
   describe("`enforce` mode", () => {
     it("leaves a new space unclaimed by an ordinary opener and returns `AuthorizationError` for their write", async () => {
       const server = createAclServer("memory://acl-enforce-stranger", {

@@ -377,8 +377,9 @@ with `pieceCreatorRecord`, so the strict default is unchanged. Its deciding
 site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
 naming #111. The same site honors a reclassification only where the creator
 alone may write the piece's space and the written document's space, as
-their access lists say, and only in a run
-acting for no one or for the creator, conditions #111 does not state. They
+their access lists say, only where the store serving each says at the
+handshake that it enforces those lists (`accessListsEnforced`), and only in a
+run acting for no one or for the creator, conditions #111 does not state. They
 refuse more than #111 and persist nothing, so they sit under the same marker.
 
 The store's admission of the creator record is a semantic gap pending a

@@ -42,8 +42,15 @@ export const newLoopbackServer = (options?: {
 
   /** The server's delegating class (tests): the service identity a serving
    * runtime's sessions carry, as a toolshed running server execution lists
-   * its own process identity. Access lists stay off. */
+   * its own process identity. */
   delegatingDids?: readonly string[];
+
+  /**
+   * The server's access-list mode (tests), `"off"` when absent, as for a
+   * memory server given no `acl` option. Under `"enforce"` the server refuses
+   * what a space's list does not grant and advertises `accessListsEnforced`.
+   */
+  aclMode?: MemoryV2Server.MemoryAclMode;
 
   /**
    * The server's posture (INV-16), asked at each open of an unmarked space
@@ -58,8 +65,15 @@ export const newLoopbackServer = (options?: {
     sessionOpenAuth: {
       audience: options?.audience ?? emulatedMemoryAudience,
     },
-    ...(options?.delegatingDids !== undefined
-      ? { acl: { mode: "off", delegatingDids: options.delegatingDids } }
+    ...(options?.delegatingDids !== undefined || options?.aclMode !== undefined
+      ? {
+        acl: {
+          mode: options?.aclMode ?? "off",
+          ...(options?.delegatingDids !== undefined
+            ? { delegatingDids: options.delegatingDids }
+            : {}),
+        },
+      }
       : {}),
     ...(options?.subscriptionRefreshDelayMs !== undefined
       ? { subscriptionRefreshDelayMs: options.subscriptionRefreshDelayMs }

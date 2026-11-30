@@ -320,10 +320,9 @@ multi-writer release needs.
 - **The access list is read where the release happens.** The releasing runtime
   decides from the access list it holds, so a grant it has not yet synced does
   not stop a release, and the store does not check the condition. It rests on
-  the store enforcing access lists, so a toolshed whose `MEMORY_ACL_MODE` is not
-  `enforce` keeps the flag off (`runtime/toolshed/lib/acl-gated-flags.ts`). A
-  runtime built outside a toolshed, which adopts no deployment's posture, gets
-  no such guard.
+  the store enforcing access lists, so a release is honored only where the store
+  serving the space says at the handshake that it does (`accessListsEnforced`);
+  against any other store it releases nothing.
 - **No per-value review.** Whatever `fn` returns is released, live. The trust is
   in the installed pattern.
 - **Unsharing does not reach values already derived** from the window. Access to

@@ -5,15 +5,12 @@ import {
   type RuntimeOptions,
   runtimePresets,
 } from "@commonfabric/runner";
-import { withAclGatedFlags } from "@/lib/acl-gated-flags.ts";
 import { publishCfcPosture } from "@/lib/cfc-posture.ts";
 import { publishExperimentalPosture } from "@/lib/experimental-posture.ts";
 import { selfDirectedFetch } from "@/lib/internal-api-origin.ts";
 import type { env as ToolshedEnv } from "@/env.ts";
 
-type UrlEnv =
-  & Pick<ToolshedEnv, "MEMORY_URL" | "API_URL" | "API_INTERNAL_URL">
-  & Partial<Pick<ToolshedEnv, "MEMORY_ACL_MODE">>;
+type UrlEnv = Pick<ToolshedEnv, "MEMORY_URL" | "API_URL" | "API_INTERNAL_URL">;
 
 /**
  * Assemble this toolshed's `RuntimeOptions` (CT-1814), extracted pure from
@@ -25,10 +22,7 @@ type UrlEnv =
  * API_URL to that origin instead (`selfDirectedFetch`); the URLs themselves
  * are unchanged. EXPERIMENTAL_* flags come from the injected env reader via
  * the canonical mapping, over the posture of the deployment this toolshed
- * follows, if it follows one (`EXPERIMENTAL_FOLLOWED_POSTURE`), with the
- * flags that rest on enforced access lists off unless `MEMORY_ACL_MODE` is
- * `enforce` (`withAclGatedFlags`); a config that leaves the mode unset counts
- * as one that does not enforce.
+ * follows, if it follows one (`EXPERIMENTAL_FOLLOWED_POSTURE`).
  */
 export function toolshedRuntimeOptions(
   config: UrlEnv,
@@ -41,10 +35,7 @@ export function toolshedRuntimeOptions(
     patternApiUrl: new URL(config.API_URL),
     ...(fetch !== undefined ? { fetch } : {}),
     storageManager,
-    experimental: withAclGatedFlags(
-      experimentalOptionsWithFollowedPosture(envGet),
-      config.MEMORY_ACL_MODE,
-    ),
+    experimental: experimentalOptionsWithFollowedPosture(envGet),
   });
 }
 

@@ -4540,6 +4540,7 @@ export class Server {
       operationCodecs: this.#operationCodecs.ids(),
       connectionAuth: this.options.authorizeConnection !== undefined,
       sessionOpenProofs: this.#admitsDelegations(),
+      accessListsEnforced: this.#aclMode() === "enforce",
       patternLifecycle: this.#patternLifecycle !== undefined,
       servedRequests: this.#servedRequests !== undefined,
       spaceInvites: this.options.inviteHost !== undefined,

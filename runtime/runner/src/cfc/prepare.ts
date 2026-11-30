@@ -2729,10 +2729,17 @@ const reclassifiedFlowConfidentiality = (
   // anything it reads, and so choose what is released in the creator's name.
   // Until the store can attest that the creator chose a release's inputs
   // (§3.8.4), a release is honored only where no one else can write there,
-  // as the space's access list says.
+  // as the space's access list says, and only where the store serving the
+  // space enforces that list, since a list it does not enforce names no one
+  // who may write.
   for (
     const space of new Set([result!.space, target.space])
   ) {
+    if (tx.storeEnforcesAccessLists?.(space) !== true) {
+      return unchanged(
+        `the store serving ${space} does not enforce access lists`,
+      );
+    }
     if (!writableOnlyBy(readAccessList(tx, space), creator)) {
       return unchanged(
         `${creator} is not the only principal who may write ${space}`,

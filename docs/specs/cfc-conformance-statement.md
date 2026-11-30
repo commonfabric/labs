@@ -485,8 +485,11 @@ dials.
   gap under #87's marker.
 - With both dials on, a reclassification is honored only where the access list
   of the piece's space, and of the written document's space, lets its creator
-  and no one else write, and only in a run acting for no one or for the
-  creator (`reclassifiedFlowConfidentiality` in
+  and no one else write, only where the store serving each of those spaces
+  advertises at the handshake that it enforces access lists
+  (`accessListsEnforced`, set under `MEMORY_ACL_MODE=enforce`), and only in a
+  run acting for no one or for the creator
+  (`reclassifiedFlowConfidentiality` in
   `runtime/runner/src/cfc/prepare.ts`, `writableOnlyBy` in
   `runtime/runner/src/cfc/space-membership.ts`). This approximates §3.8.4's
   requirement that low-integrity values not choose what is released, which no

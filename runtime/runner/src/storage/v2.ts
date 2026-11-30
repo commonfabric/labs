@@ -8004,6 +8004,17 @@ export class SpaceReplica
     return advertisesMarkedSplices(this.#sessionClient);
   }
 
+  /**
+   * Whether the server this replica is connected to advertises
+   * `accessListsEnforced` on the connection that is up now. `false` until a
+   * session exists, and while its connection is down or reconnecting, when
+   * the flags it holds are the last connection's.
+   */
+  accessListsEnforced(): boolean {
+    return this.#sessionClient?.connectionState === "connected" &&
+      this.#sessionClient.serverFlags?.accessListsEnforced === true;
+  }
+
   async registerSqliteDiskSource(
     id: string,
     path: string,

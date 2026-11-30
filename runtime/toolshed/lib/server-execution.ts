@@ -15,8 +15,6 @@ import {
   experimentalOptionsWithFollowedPosture,
   type RuntimeFetch,
 } from "@commonfabric/runner";
-import type { env as ToolshedEnv } from "@/env.ts";
-import { withAclGatedFlags } from "./acl-gated-flags.ts";
 import { toolshedClientBuild } from "./build-info.ts";
 import { publishServingExperimentalOverrides } from "./experimental-posture.ts";
 import { serverExecutionEnabledFromEnv } from "./server-execution-flag.ts";
@@ -641,13 +639,6 @@ export function startServerExecutionHost(options: {
    */
   compileCacheDir?: string;
 
-  /**
-   * The deployment's `MEMORY_ACL_MODE`. Anything but `enforce`, unset
-   * included, keeps the flags that rest on enforced access lists off in the
-   * serving runtimes (`withAclGatedFlags`).
-   */
-  aclMode?: ToolshedEnv["MEMORY_ACL_MODE"];
-
   envGet?: EnvReader;
 }): ServingLoop | undefined {
   const envGet = options.envGet ?? Deno.env.get;
@@ -659,10 +650,7 @@ export function startServerExecutionHost(options: {
   }
   // The other experimental flags reach the serving runtimes from env, over
   // the followed deployment's posture, as the toolshed's own runtime's do.
-  const experimental = withAclGatedFlags(
-    experimentalOptionsWithFollowedPosture(envGet),
-    options.aclMode,
-  );
+  const experimental = experimentalOptionsWithFollowedPosture(envGet);
   console.log(
     `Server-execution v2: serving loop ON (service ${options.identity.did()})`,
   );

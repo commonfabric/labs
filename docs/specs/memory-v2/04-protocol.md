@@ -163,6 +163,16 @@ not a safe integer at or above the default fails the handshake. A routed
 connection takes its bounds from the router instead (`routerFrameSlots`,
 [routed Mode A](routed-mode-a.md)).
 
+`accessListsEnforced` in `hello.ok` says whether the server refuses every read
+and write a space's access list does not grant, which it does when its
+access-list mode is `enforce`. It describes the server's configuration rather
+than the build, so a server sends it true or false and a client's `hello`
+claims nothing; an absent flag, from an older server, reads as false, and a
+routed host passes on its server's value. A client reads it where a decision
+rests on the access list naming everyone who may write a space: a pattern
+reclassification, whose release requires that the piece's creator alone may
+write, is not honored over a connection that does not advertise it.
+
 `stableExpressionResultIds` declares the expression result identity contract:
 `ifElse`, `when`, and `unless` key their result stores on the owning piece and
 output spot. It is inherent to the build, and an absent marker means false.
