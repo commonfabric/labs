@@ -70,16 +70,15 @@ export const EXPERIMENTAL_ENV_VARS = {
   // The local fold of a refused derived write is default-off; env-reachable
   // so a process can opt in with an explicit "true".
   localFold: "EXPERIMENTAL_LOCAL_FOLD",
-  // The creator record is default-on; env-reachable so a process can opt out
-  // with an explicit "false".
+  // The creator record is default-off; env-reachable so a process can opt in
+  // with an explicit "true".
   pieceCreatorRecord: "EXPERIMENTAL_PIECE_CREATOR_RECORD",
   // Default-on until commonfabric/specs#110 rules; env-reachable so a process
   // can opt out with an explicit "false", restoring specs#49's §4.9.3.
   cfcCommittedSubjectCandidates:
     "EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES",
-  // Pattern reclassification is default-on; env-reachable so a process can
-  // opt out with an explicit "false". Whatever it says, a release is honored
-  // only over a store that enforces space access lists.
+  // Pattern reclassification is default-off; env-reachable so a process can
+  // opt in with an explicit "true".
   cfcPatternReclassification: "EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION",
   // Instance naming is default-off, and reachable programmatically only: one
   // process naming instances binds a parent's children to other documents

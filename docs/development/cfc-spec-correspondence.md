@@ -372,9 +372,8 @@ holds only when one declaration covers every path the transaction writes on
 the document and every writer there is the module the piece's
 `patternIdentity` names; otherwise the join is stored as derived. §3.1.8 and
 §8.12.7 do not permit the widening today. It sits behind the
-`cfcPatternReclassification` dial, which defaults to on and has effect only
-with `pieceCreatorRecord`, also on by default, so the default runtime departs
-from the pinned text here until #111 rules. Its deciding
+`cfcPatternReclassification` dial, which defaults to off and has effect only
+with `pieceCreatorRecord`, so the strict default is unchanged. Its deciding
 site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
 naming #111. The same site honors a reclassification only where the creator
 alone may write the piece's space and the written document's space, as
@@ -393,7 +392,7 @@ are not: `derived` ones, which carry a serving runtime's writes, `system`
 ones, and delegated ones. That refuses more than #87
 and stores nothing new, so it runs at the strict default, and its site in
 `runtime/memory/v2/cfc-creator-record.ts` carries a `SPEC-PENDING` marker
-naming #112, with #87 as the ruling it stacks on. Behind the `pieceCreatorRecord` dial, on by default, a runtime on a
+naming #112, with #87 as the ruling it stacks on. Behind the default-off `pieceCreatorRecord` dial, a runtime on a
 client then records no creator where #87 records another principal, which
 leaves that piece's update-added owner fields to their first writer.
 
@@ -409,14 +408,6 @@ piece's pattern pointer where none was stored, so a pointer cleared and
 installed again counts as creation. Only a writer of the piece's result
 document can clear it, and under `cfcPatternReclassification` the record it
 writes releases only that writer's own data.
-
-Both dials default on ahead of #87, #111 and #112, so reclassification admits
-more at the default posture, which does not satisfy step 4 above. Berni
-directed doing the least complex thing that works, and since a piece records
-its creator only when it is created, a piece made while the record is off
-releases nothing unless its pattern pointer is cleared and installed again. That direction does not supply a ruling: the deciding sites keep
-their `SPEC-PENDING` markers, and the conformance statement records the gap
-until the rulings merge and a reconciled pin addresses them.
 
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending

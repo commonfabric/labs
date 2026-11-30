@@ -478,7 +478,7 @@ export interface ExperimentalOptions {
    * piece from before the record gains none
    * (`docs/plans/piece-creator-owns-update-added-fields.md`). The record is
    * what binds a field a later release adds to the piece's creator. Defaults
-   * to on; off, no record is written and a stored one is left as it is.
+   * to off; off, no record is written and a stored one is left as it is.
    */
   pieceCreatorRecord?: boolean | undefined;
 
@@ -501,9 +501,7 @@ export interface ExperimentalOptions {
    * recorded creator, as that clause or the declared policy
    * (`patterns/dev/test/share-space-declassify/PROPOSAL.md`). Has effect only
    * with `pieceCreatorRecord` on, since the creator is the authority.
-   * Defaults to on; off, the flow join is stored as derived. On or off,
-   * nothing is released over a store that does not enforce space access
-   * lists.
+   * Defaults to off; off, the flow join is stored as derived.
    */
   cfcPatternReclassification?: boolean | undefined;
 
