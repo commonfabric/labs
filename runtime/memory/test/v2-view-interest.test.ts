@@ -1954,6 +1954,51 @@ describe("view interests", () => {
       ).toEqual(["of:support"]);
     });
 
+    it("delivers two views' first selections in one pass, reading again only the delivery the later resolution did not walk", async () => {
+      const panel: ViewInterest = {
+        ...view(),
+        id: "panel",
+        query: query("of:render"),
+      };
+      await set([], [view(), panel]);
+      const handles = server.viewInterestsForSpace(space).map((interest) =>
+        interest.handle
+      );
+      messages.length = 0;
+      await server.setViewSelection(
+        space,
+        handles.find((handle) => handle.viewId === "screen")!,
+        { generation: 1, delivery: selection("of:support") },
+      );
+      await server.setViewSelection(
+        space,
+        handles.find((handle) => handle.viewId === "panel")!,
+        { generation: 1, delivery: selection("of:ordinary") },
+      );
+      const before = reads();
+      await server.flushSessions();
+      // The session keeps the graphs of the later resolution, so the pass
+      // walks the earlier selection's one root and no other.
+      expect(reads() - before).toBe(1);
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:support"]);
+      expect(
+        effects().at(-1)?.viewPlans?.map((plan) => [plan.id, plan.generation]),
+      ).toEqual([["screen", 1], ["panel", 1]]);
+      // Both selections' documents are tracked from here on.
+      messages.length = 0;
+      for (const id of ["of:ordinary", "of:support"]) {
+        await server.writeDocument(space, id, { label: "updated" });
+      }
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:support"]);
+    });
+
     it("extends the support graph for a second view's first selection without evaluating the first view's again", async () => {
       const panel: ViewInterest = {
         ...view(),
