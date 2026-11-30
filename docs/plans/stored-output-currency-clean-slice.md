@@ -51,16 +51,14 @@ holds, a **grant** for the root's own piece when all of these hold:
 
 1. the piece's `space` slice has mark `0` and is of the judgment's epoch. A
    slice marked `1`, stale only upstream, gets no grant;
-2. no read row of that slice names another space, and the slice has no
-   expiry time (`currency_expiry`);
-3. the root is space-scoped and its piece's result document is declared at
+2. the root is space-scoped and its piece's result document is declared at
    the space.
 
 The refusal reason does not matter. A root refused `no-record`, `marked` or
 `other-epoch` fails the first condition. A root refused
 `unvouched-instance`, `absent-owned` or `owner-not-clean`, and a root a
-`skip` loop loads as `stale-upstream`, each qualifies when the three
-conditions hold, whichever slice or piece the reason came from.
+`skip` loop loads as `stale-upstream`, each qualifies when both conditions
+hold, whichever slice or piece the reason came from.
 
 The grant carries the ids of the slice's vouch rows (`currency_vouch`), and
 nothing else. No read row leaves the memory server.
@@ -152,6 +150,20 @@ so they are the one mechanism:
   invalidates at once and re-arms the root's key at the marking seq with
   `#noteRearmed()`, as `onMarked` does for a root left unloaded, so
   `#visibleInputHead()` keeps the watermark below that seq until the retry.
+- **A mark with no commit in this space.** A slice is also marked when
+  another space reports a change to an instance it read, when its record
+  expires, and when either happens to a slice upstream of it in its own
+  space, which marks it `1` (`markDownstream()`). The store's head does not
+  move then, and `advance()` returns early on an unmoved head. So a grant
+  counts among what rests on the index (`#restsOnRecords`):
+  `noteIndexChanged()` then wakes the loop for it, from
+  `noteCurrencyChanged()` and from the expiry timer, and the advance that
+  follows calls the memory server whether or not the head moved. The
+  advance returns the index's next expiry time, as a judgment does, and
+  the loop keeps the timer set from it (`#armCurrencyExpiry()`) while a
+  grant stands. A root left unloaded is followed on these paths now, by
+  the judgment such a wake brings; a grant's root is loaded and no longer
+  judged, which is why the advance takes that part.
 - **Between the judgment and the registration.** The judgment advances the
   cursor to the store's head in the call that returns the grant, so the
   grant is proven through that head. A later revision is found by the next
@@ -219,9 +231,6 @@ Among the `currency` counters (`serving-loop.md` §7):
 - `adoptableFalseClean`: the pieces counted in `falseClean` that held a
   grant in the tenure. This is the count of adoptions that would have served
   a stale value.
-- `adoptionDeclined`: the roots refused or held whose piece's `space` slice
-  was clean and of the epoch and got no grant, by reason: `foreign-read`,
-  `expiry`, `scoped-root`.
 - `adoptedComputations`: the computations registered clean.
 - `adoptionEnded`: the grants a mark ended, with `before-registration` and
   `after-registration` apart.
@@ -291,15 +300,15 @@ With stage A:
   computation that first runs at the space's key in such a tenure stays
   unvouched, so a later demand of its output starts the piece. Nothing stale
   is served.
-- **A slice that read another space, or a clock, is not adopted.** Their
-  marks arrive without a commit in this space, through
-  `noteIndexChanged()` and the expiry wake, and following a grant on those
-  paths is left out. `adoptionDeclined` says how often this costs a run.
+- **A change in another space, or a clock's tick, holds no watermark.** It
+  is no input of this space, so the adopted computations it marks run at the
+  wake it brings, as a root left unloaded is loaded then.
 
 ## Stages
 
 A. **Adoption for the root's own piece.** The judgment returns grants.
-   `StoreCurrency` holds them, follows marks while one stands, and ends them.
+   `StoreCurrency` holds them, follows marks while one stands, those that
+   arrive with no commit in the space among them, and ends them.
    The scheduler registers the covered computations clean, leaves them alone
    when a demander arrives, and invalidates them when the grant ends. The
    snapshot names no `space` slice while one is adopted. The switch and the
@@ -315,9 +324,8 @@ B. **The experiment.** On a clone of a board's space, as under "Measuring
    recorded beside it. Test 14. The switch's default changes after this.
 
 Left out on purpose, each to be taken up only if stage B's counts show the
-cost: grants for the pieces beneath a root, builtins, slices that read
-another space or a clock, read sets per computation, and the one-cycle gap
-for the loop's own writes.
+cost: grants for the pieces beneath a root, builtins, read sets per
+computation, and the one-cycle gap for the loop's own writes.
 
 ## Acceptance tests
 
@@ -353,9 +361,11 @@ that reads the lift's output, recorded by a first tenure for one session:
 8. A lift whose declared writes include a document the slice does not vouch
    for runs, and so does a `map` of the piece, while a vouched lift beside
    them stays at zero runs.
-9. A piece whose `space` slice read another space, and one whose slice read
-   the interval clock, each run every computation, and `adoptionDeclined`
-   counts them.
+9. With no commit in the piece's space: a change in another space to an
+   instance the lift read, the tick after the one a clock's document held
+   when the lift read it, and each of the two for a recorded piece of the
+   same space whose output the lift read, each run the adopted lift, and the
+   session reads the value derived after it.
 10. With the switch off, and under `record` with it on, the lift runs once,
     `adoptable` counts the piece, and `falseClean` and `adoptableFalseClean`
     stay zero.
@@ -364,8 +374,9 @@ For the judgment, in `runtime/memory/test/v2-server-currency.test.ts`:
 
 11. A refused root whose piece's `space` slice is clean and of the epoch is
     returned with a grant that names the ids the slice vouches for. A root
-    whose slice is marked `1` or `2`, is of another epoch, read another
-    space or has an expiry time is returned with none.
+    whose slice is marked `1` or `2`, or is of another epoch, is returned
+    with none. An advance on an unmoved head returns the slices another
+    space's report or an expiry marked, and the next expiry time.
 
 For the scheduler, in `runtime/runner/test/scheduler/`:
 
