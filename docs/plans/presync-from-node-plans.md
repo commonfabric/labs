@@ -74,12 +74,12 @@ the result schema does not declare it, and the policy manifests the pattern
 names. The result is loaded under the schema `resultLoadSchemaFor()` returns:
 the result schema the pattern's author declared, with the positions declared
 opaque still marked, so that the load stops at them. A pattern's
-`resultSchema` describes an opaque position by the shape of what the position
-refers to, which is what a reader of the result is given, and a load under
-it reads every document such references name. That is the schema
-`resultLoadSchemaFor()` falls back to for a pattern no builder in the realm
-made, which carries no declared schema, so such a pattern's result is loaded
-through its opaque positions. Once those have landed it names what the
+`resultSchema` keeps those markers too, and is what
+`resultLoadSchemaFor()` returns for a pattern no builder in the realm made.
+A stored result schema that carries no such markers describes an opaque
+position by the shape of what the position refers to, and a reader that has
+only that schema reads through its opaque positions. Once the documents
+named so far have landed it names what the
 plans' reads reach in other spaces (`#syncCrossSpaceReads`), the list
 coordinators' children and the cells those children own
 (`#syncResumeListChildren`), and what the nested instances' nodes read

@@ -665,7 +665,7 @@ function factoryFromPattern<T, R>(
     ),
     resultSchema: sanitizeAndFreezeSchemaForLinks(
       resultSchema,
-      KeepAsCell.OnlyStream,
+      KeepAsCell.Unread,
     ),
     ...(derivedInternalCells.length > 0 ? { derivedInternalCells } : {}),
     result,

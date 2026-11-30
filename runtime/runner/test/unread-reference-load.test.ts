@@ -10,9 +10,10 @@ import {
 } from "@commonfabric/test-support/test";
 
 import type { JSONSchema } from "../src/builder/types.ts";
-import type { Cell } from "../src/cell.ts";
+import { type Cell, isCell } from "../src/cell.ts";
 import type { RuntimeProgram } from "../src/harness/types.ts";
 import { getMetaLink, parseLink } from "../src/link-utils.ts";
+import { getResultCellWithSourceSchema } from "../src/piece-helpers.ts";
 import { Runtime } from "../src/runtime.ts";
 import {
   EmulatedStorageManager,
@@ -338,6 +339,42 @@ describe("unread-reference-load", () => {
       await topic.pull();
 
       expect(topic.get()).toEqual({ label: "a", shown: "a!" });
+    });
+  });
+
+  describe("a read of a piece through its stored result schema", () => {
+    /** The board as a reader holding only what setup stored reads it. */
+    const storedView = async (board: Cell<any>) => {
+      const document = reader.getCellFromLink({
+        ...board.getAsNormalizedFullLink(),
+        schema: undefined,
+      });
+      await document.sync();
+      return getResultCellWithSourceSchema(document);
+    };
+
+    it("loads none of the documents a row's reference links to", async () => {
+      const { board, children } = await spawned(ROW_BOARD, rowTopic);
+      const view = await storedView(board);
+      await view.sync();
+      await reader.storageManager.synced();
+
+      for (const child of children) {
+        expect(arrived.has(child.slot)).toBe(false);
+        expect(arrived.has(child.result)).toBe(false);
+      }
+    });
+
+    it("returns each row's label beside a reference to its topic", async () => {
+      const { board } = await spawned(ROW_BOARD, rowTopic);
+      const view = await storedView(board);
+      const rows = await view.key("rows").pull() as {
+        label: string;
+        topic: unknown;
+      }[];
+
+      expect(rows.map((row) => row.label)).toEqual(NAMES);
+      for (const row of rows) expect(isCell(row.topic)).toBe(true);
     });
   });
 

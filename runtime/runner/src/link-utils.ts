@@ -505,9 +505,9 @@ export enum KeepAsCell {
   // two kinds a result publishes as a capability rather than as a value.
   OnlyStream = "OnlyStream",
   // Keep what `OnlyStream` keeps, and an opaque entry beside it: the form a
-  // load of a result takes, since an opaque position is a reference its
-  // holder does not read through, and a load that follows it reads documents
-  // nobody asked for.
+  // pattern's result schema takes, since an opaque position is a reference
+  // its holder does not read through, and a load or a read that follows it
+  // reads documents nobody asked for.
   Unread = "Unread",
   // Keep the entire asCell entry (preserves cell, opaque, and stream).
   All = "All",
