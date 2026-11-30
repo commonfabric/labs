@@ -23,7 +23,9 @@ int main(void) {
     printf("stat_st_uid=%zu\n", offsetof(struct stat, st_uid));
     printf("stat_st_gid=%zu\n", offsetof(struct stat, st_gid));
     printf("stat_st_size=%zu\n", offsetof(struct stat, st_size));
+    printf("stat_st_atim=%zu\n", offsetof(struct stat, st_atim));
     printf("stat_st_mtim=%zu\n", offsetof(struct stat, st_mtim));
+    printf("stat_st_ctim=%zu\n", offsetof(struct stat, st_ctim));
 
     // fuse_entry_param
     printf("entry_param_size=%zu\n", sizeof(struct fuse_entry_param));
@@ -34,15 +36,16 @@ int main(void) {
     printf("entry_param_entry_timeout=%zu\n", offsetof(struct fuse_entry_param, entry_timeout));
 
     // fuse_file_info
-    printf("file_info_size=%zu\n", sizeof(struct fuse_file_info));
     printf("file_info_flags=%zu\n", offsetof(struct fuse_file_info, flags));
     printf("file_info_fh=%zu\n", offsetof(struct fuse_file_info, fh));
 
     // fuse_args
     printf("fuse_args_size=%zu\n", sizeof(struct fuse_args));
+    printf("fuse_args_argc=%zu\n", offsetof(struct fuse_args, argc));
+    printf("fuse_args_argv=%zu\n", offsetof(struct fuse_args, argv));
+    printf("fuse_args_allocated=%zu\n", offsetof(struct fuse_args, allocated));
 
-    // fuse_lowlevel_ops — sizes and key offsets
-    printf("ops_size=%zu\n", sizeof(struct fuse_lowlevel_ops));
+    // fuse_lowlevel_ops
     printf("ops_init=%zu\n", offsetof(struct fuse_lowlevel_ops, init));
     printf("ops_destroy=%zu\n", offsetof(struct fuse_lowlevel_ops, destroy));
     printf("ops_lookup=%zu\n", offsetof(struct fuse_lowlevel_ops, lookup));

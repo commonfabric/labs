@@ -10,13 +10,21 @@ and link pieces together with `ln -s`.
 Install [FUSE-T](https://www.fuse-t.org/) (preferred) or
 [macFUSE](https://osxfuse.github.io/) on macOS.
 
-On Linux (Debian/Ubuntu), install FUSE plus the toolchain and runtime library
-expected by this package:
+On Linux, install FUSE and its runtime library:
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y fuse3 libfuse3-dev pkg-config gcc
+sudo apt-get install fuse3   # Debian/Ubuntu
+sudo dnf install fuse3       # Fedora/RHEL
+sudo pacman -S fuse3         # Arch
 ```
+
+The bindings work with each release of libfuse 3 whose library is
+`libfuse3.so.3` or `libfuse3.so.4`. Those releases lay out some structs
+differently, and the bindings use only the parts that they all lay out alike. On
+a Linux machine with Docker, `test/linux-distributions.sh` runs the tests that
+depend on the installed libfuse on each Linux distribution it lists. The "FUSE
+on Linux" workflow runs that script. On Linux, the package's own tests also need
+`libfuse3-dev` (`fuse3-devel` on Fedora/RHEL), `pkg-config`, and `gcc`.
 
 ## Quick Start
 
@@ -477,6 +485,17 @@ brew install --cask macfuse
 
 After installing macFUSE, go to **System Settings > Privacy & Security** and
 allow the kernel extension. A reboot may be required.
+
+On Linux, install the packages listed under [Prerequisites](#prerequisites). The
+error names each location that was tried. A location is named by the version of
+the library's binary interface, so a libfuse with a later version is not used.
+
+### `fusermount3: mount failed: Permission denied`
+
+Ubuntu 25.04 and later let an unprivileged user mount a FUSE filesystem only
+under the home directory, `/tmp`, `/mnt`, `/media`, and `/run/user/<uid>`.
+Choose a mount point in one of them, or allow another in
+`/etc/apparmor.d/local/fusermount3`.
 
 ### Mount point is not empty / stale mount
 

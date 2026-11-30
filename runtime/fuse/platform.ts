@@ -194,7 +194,6 @@ export interface FusePlatform {
   // Struct sizes
   STAT_SIZE: number;
   ENTRY_PARAM_SIZE: number;
-  FUSE_FILE_INFO_SIZE: number;
   OPS_SIZE: number;
   OPS_OFFSETS: Readonly<Record<string, number>>;
   FUSE_ARGS_STRUCT_SIZE: number;
@@ -429,6 +428,28 @@ export function makeWriteEntryParam(
     const timeoutBase = 16 + statSize;
     view.setFloat64(timeoutBase, opts.attrTimeout ?? 1.0, true);
     view.setFloat64(timeoutBase + 8, opts.entryTimeout ?? 1.0, true);
+  };
+}
+
+/**
+ * Returns functions which read the open flags and file handle of a
+ * `fuse_file_info`, and write its file handle, where the handle is `fhOffset`
+ * bytes into the struct. They touch none of the struct's other members.
+ */
+export function fileInfoAccessors(
+  fhOffset: number,
+): Pick<FusePlatform, "readFileInfo" | "writeFileInfo"> {
+  return {
+    readFileInfo(ptr) {
+      if (!ptr) return { flags: 0, fh: 0n };
+      const view = new Deno.UnsafePointerView(ptr);
+      return { flags: view.getInt32(0), fh: view.getBigUint64(fhOffset) };
+    },
+    writeFileInfo(ptr, fh) {
+      if (!ptr) return;
+      const at = Deno.UnsafePointerView.getArrayBuffer(ptr, 8, fhOffset);
+      new DataView(at).setBigUint64(0, fh, true);
+    },
   };
 }
 
