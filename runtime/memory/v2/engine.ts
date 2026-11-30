@@ -1383,10 +1383,15 @@ export type DocumentCacheEntry = {
  * replay a rebuild pays where the cache did not shorten it. */
 export type DocumentCacheStats = {
   /** Reads served from the cache. A read that resolved to a stored revision
-   * lands in this or in `misses`. A read of an entity that has no revision
-   * at all moves neither. */
+   * lands in this, in `heldHits` or in `misses`. A read of an entity that
+   * has no revision at all moves none of them. */
   hits: number;
 
+  /** Reads the cache did not serve that took the copy a reader still holds
+   * ({@link Engine.heldDocuments}), decoding and rebuilding nothing. */
+  heldHits: number;
+
+  /** Reads that decoded or rebuilt the revision. */
   misses: number;
   evictions: number;
 
@@ -1487,10 +1492,11 @@ export type Engine = {
 
   /**
    * The decoded copy of each durable revision that a reader still holds,
-   * whether or not {@link Engine.documentCache} still caches it. A read that
-   * decodes a revision again takes the held copy instead of its own, so
-   * readers that hold the same revision, such as the memory server's
-   * sessions watching the same documents, hold one copy between them.
+   * whether or not {@link Engine.documentCache} still caches it. A read the
+   * cache does not serve takes the held copy in place of decoding the
+   * revision, so readers that hold the same revision, such as the memory
+   * server's sessions watching the same documents, hold one copy between
+   * them, and a walk over documents a session holds decodes none of them.
    */
   heldDocuments: HeldDocuments<EntityDocument>;
 
@@ -2823,6 +2829,7 @@ export const open = async (
     documentCacheMaxEntries,
     documentCacheStats: {
       hits: 0,
+      heldHits: 0,
       misses: 0,
       evictions: 0,
       patchReplays: 0,
@@ -3374,9 +3381,15 @@ const readStateForScopeKey = (
   );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
+  const held = cached === undefined
+    ? heldDocumentForRevision(engine, cacheKey)
+    : undefined;
   if (cached !== undefined) {
     engine.documentCacheStats.hits++;
     document = cached.document;
+  } else if (held !== undefined) {
+    engine.documentCacheStats.heldHits++;
+    document = held;
   } else {
     engine.documentCacheStats.misses++;
     let weight = storedByteLength(row.data);
@@ -11488,6 +11501,19 @@ const cachedDocumentForRevision = (
   }
   return cached;
 };
+
+/**
+ * The copy of a durable revision that a reader still holds, if any. Inside a
+ * commit or an external transaction it returns none: a row read there may not
+ * be durable, and {@link cacheDocumentForRevision} records no copy of one.
+ */
+const heldDocumentForRevision = (
+  engine: Engine,
+  key: string,
+): EntityDocument | undefined =>
+  engine.stagedDocumentCache !== undefined || engine.database.inTransaction
+    ? undefined
+    : engine.heldDocuments.get(key);
 
 /**
  * Remember the document a revision decodes to, and return the copy of it

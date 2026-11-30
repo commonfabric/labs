@@ -1794,6 +1794,7 @@ test("keeps a document stored with a numeric label writable while a write leaves
       ).run({ data: encodeMemoryBoundary(document(1, 3)), id: target });
     }
     evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+    engine.heldDocuments.clear();
     // Writes that leave the label map as stored are admitted: a set of the
     // content-addressed document as stored, a set that changes only other
     // fields, and a metadata patch beside the label map.

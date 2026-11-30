@@ -205,6 +205,8 @@ describe("v2 document cache", () => {
       const evicted = documentCacheDiagnostics(engine);
       assertEquals(evicted.entries, 8);
       assertEquals(evicted.evictions - filled.evictions, 1);
+      // With no copy held, a read the cache does not serve decodes.
+      engine.heldDocuments.clear();
       const beforeProbe = documentCacheDiagnostics(engine);
       storedValue(engine, 0);
       assertEquals(documentCacheDiagnostics(engine).hits - beforeProbe.hits, 1);
@@ -233,10 +235,12 @@ describe("v2 document cache", () => {
       assertEquals(filled.bytes <= budget, true, `bytes ${filled.bytes}`);
       assertEquals(filled.entries < small, true, "the budget evicted nothing");
       assertEquals(filled.evictions > 0, true);
-      // The heavy document is served but not remembered: reading it twice
-      // misses twice, and the cache's occupancy does not move.
+      // The heavy document is served but not remembered: with no copy of
+      // it held, reading it twice misses twice, and the cache's occupancy
+      // does not move.
       const before = documentCacheDiagnostics(engine);
       assertEquals(storedValue(engine, small), { value: "x".repeat(20_000) });
+      engine.heldDocuments.clear();
       assertEquals(storedValue(engine, small), { value: "x".repeat(20_000) });
       const after = documentCacheDiagnostics(engine);
       assertEquals(after.misses - before.misses, 2);
@@ -357,6 +361,7 @@ describe("v2 document cache", () => {
       // Read outside any commit, cold: drop whatever the commits' own reads
       // left cached so this read decodes and weighs the document itself.
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       const body = storedValue(engine, 0) as { value: Record<string, unknown> };
       assertEquals(body.value.p9, chunk);
@@ -642,6 +647,7 @@ describe("v2 document cache", () => {
         }),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const stored = storedValue(engine, 0);
 
       expect(stored).toEqual({ value: { x: {}, keep: 1 } });
@@ -657,6 +663,7 @@ describe("v2 document cache", () => {
       commitCountIncrement(engine, 2);
       commitCountIncrement(engine, 3);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       commitCountIncrement(engine, 4);
       const after = documentCacheDiagnostics(engine);
@@ -786,6 +793,7 @@ describe("v2 document cache", () => {
         commit: commit(1, { operations: [setOp(entityId(0), cjk)] }),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const before = documentCacheDiagnostics(engine);
       assertEquals(storedValue(engine, 0), { value: cjk });
       const after = documentCacheDiagnostics(engine);
@@ -814,6 +822,7 @@ describe("v2 document cache", () => {
       assertEquals(drained.evictions - filled.evictions, 2);
       assertEquals(drained.entries, filled.entries - 2);
       assertEquals(drained.bytes, filled.bytes - freed);
+      engine.heldDocuments.clear();
       const probe = documentCacheDiagnostics(engine);
       storedValue(engine, 4);
       assertEquals(documentCacheDiagnostics(engine).hits - probe.hits, 1);
@@ -1154,6 +1163,7 @@ describe("v2 document cache", () => {
       // is staged and reaches the cache only once the commit's rows are
       // durable — as the one entry here.
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const cold = documentCacheDiagnostics(engine);
       assertEquals(cold.entries, 0);
       patch(2, "edited");
@@ -1298,6 +1308,7 @@ describe("v2 document cache", () => {
         // resume buys, and `patchReplays` alone does not say which of the
         // two happened.
         evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+        engine.heldDocuments.clear();
         const emptied = documentCacheDiagnostics(engine);
         commitCountPatch(engine, 3, 2);
         const rebuilt = documentCacheDiagnostics(engine);

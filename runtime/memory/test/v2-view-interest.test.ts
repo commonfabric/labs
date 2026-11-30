@@ -1688,7 +1688,7 @@ describe("view interests", () => {
     /** The document reads the space's engine has served. */
     const reads = () => {
       const cache = server.documentCachesDiagnostics().spaces[space];
-      return cache.hits + cache.misses;
+      return cache.hits + cache.heldHits + cache.misses;
     };
     const effects = () =>
       messages.flatMap((message) =>
