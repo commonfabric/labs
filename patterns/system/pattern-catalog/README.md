@@ -47,8 +47,10 @@ a pattern later both implement the same shape.
   does: "Install “title” onto loom". The title is the catalog's own, from the
   entry in `entries` with the button's `patternId`, else from `titles`: the
   title of each pattern the catalog has answered a `page` with, written by the
-  host alone, so a part or a search result is named too. When neither holds it
-  (a bounded `titles` may have dropped an old one) or its title is blank, it
+  host alone, so a part or a search result is named too. `titles` is a cache of
+  the index, not a record: a host may keep none, or a bounded few, and it holds
+  the titles of whatever the catalog's callers searched for. When neither holds
+  it (a bounded `titles` may have dropped an old one) or its title is blank, it
   shows the pattern's id instead, as the id's first and last eight characters
   when it is longer than seventeen. Each name is flattened to one line, its
   quotation marks turned into apostrophes, and cut short past sixty characters.

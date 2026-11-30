@@ -289,9 +289,10 @@ export interface PatternCatalog {
    * The title of each pattern the catalog has answered a `page` with, by
    * `patternId`, so a pattern found by a search or with parts is named as
    * one in `entries` is. Written by the host alone, never from a caller's
-   * text; bounded, so an old title may be gone.
+   * text. A cache of the index, not a record: bounded, so an old title may
+   * be gone, and absent from a host that keeps none.
    */
-  titles: Record<string, string>;
+  titles?: Record<string, string>;
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   /** The host's answer to each request, by `requestId`. */
