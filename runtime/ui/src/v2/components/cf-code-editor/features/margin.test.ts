@@ -80,19 +80,22 @@ function lay(element: HTMLElement, top: number, height: number): void {
 /**
  * A view of {@link TEXT}, each line {@link LINE_HEIGHT} tall from the top of
  * the page, with `anchors` and `highlights`, and a margin showing the
- * children of a host element. The margin's top is the page's top when it is
- * beside the text and below the text when `wrapped`.
+ * children of a host element, both in `parent`. The margin's top is the
+ * page's top when it is beside the text and below the text when `wrapped`.
  */
 function openMargin(
   anchors: FieldAnchors = {},
   highlights: readonly EditorHighlight[] = [],
-  { wrapped = false } = {},
+  {
+    wrapped = false,
+    parent = document.body,
+  }: { wrapped?: boolean; parent?: HTMLElement } = {},
 ): OpenMargin {
   const host = document.createElement("div");
   const layout = document.createElement("div");
   const column = document.createElement("div");
   column.style.rowGap = "10px";
-  document.body.append(host, layout);
+  parent.append(host, layout);
   const view = new EditorView({
     state: EditorState.create({
       doc: TEXT,
@@ -498,6 +501,44 @@ describe("margin", () => {
       // Line 5 is 80px down, so the margin reaches 100px down, and the
       // header can move the 50px down to the layout's top.
       expect(shifts(header, note)).toEqual(["0px 50px", "0px 40px"]);
+    });
+
+    it("moves the children before the first that names an anchor down to the top of a clipping element in the shadow tree the margin is slotted into", async () => {
+      // happy-dom assigns no slots, so the layout is given the one a browser
+      // would assign it.
+
+      const outer = document.createElement("div");
+      document.body.append(outer);
+      const frame = document.createElement("div");
+      frame.style.overflowY = "auto";
+      const slot = document.createElement("slot");
+      frame.append(slot);
+      outer.attachShadow({ mode: "open" }).append(frame);
+      lay(frame, 50, 400);
+      const { host, layout } = openMargin({ a: lineStart(5) }, [], {
+        parent: outer,
+      });
+      Object.defineProperty(layout, "assignedSlot", { value: slot });
+      const header = child(host, 0, 30);
+      child(host, 40, 20, "a");
+      await settle();
+
+      expect(shifts(header)).toEqual(["0px 50px"]);
+    });
+
+    it("places the children again when the window scrolls", async () => {
+      const { host, layout } = openMargin({ a: lineStart(5) });
+      const header = child(host, 0, 30);
+      child(host, 40, 20, "a");
+      await settle();
+      expect(shifts(header)).toEqual([""]);
+
+      layout.style.overflowY = "auto";
+      lay(layout, 50, 400);
+      window.dispatchEvent(new window.Event("scroll"));
+      await settle();
+
+      expect(shifts(header)).toEqual(["0px 50px"]);
     });
 
     it("leaves every child in the column once the margin wraps below the text", async () => {
