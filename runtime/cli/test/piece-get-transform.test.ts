@@ -685,6 +685,91 @@ describe("cf cell get transforms", () => {
     ]);
   });
 
+  it("runs no pattern instance per element for an unfiltered array projection", async () => {
+    // The map builtin starts one instance for each element it maps, which a
+    // listing of a few thousand rows pays for one read. A projection with no
+    // filter is one lift over the array; the filter keeps the per-element
+    // graph, and is what shows the spy sees an instance when there is one.
+
+    const tx = runtime.edit();
+    const source = runtime.getCell(
+      space,
+      "whole-array-projection-source",
+      {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "number" },
+            title: { type: "string" },
+            body: { type: "string" },
+          },
+        },
+      },
+      tx,
+    );
+    source.set([
+      { id: 1, title: "First", body: "a" },
+      { id: 2, title: "Second", body: "b" },
+      { id: 3, title: "Third", body: "c" },
+    ]);
+    expect((await tx.commit().settled).ok).toBeDefined();
+
+    using instances = spy(runtime.runner, "runInTransaction");
+    expect(
+      await deriveSelectedValue(runtime, space, source, {
+        projection: parseSelectProjection("id,title"),
+      }),
+    ).toEqual([
+      { id: 1, title: "First" },
+      { id: 2, title: "Second" },
+      { id: 3, title: "Third" },
+    ]);
+    expect(instances.calls).toHaveLength(0);
+
+    await deriveSelectedValue(runtime, space, source, {
+      filter: parseSelectionFilter(".id > 1"),
+      projection: parseSelectProjection("id"),
+    });
+    expect(instances.calls.length).toBeGreaterThan(0);
+  });
+
+  it("decides an unfiltered array projection from the source's current value on a repeat read", async () => {
+    // A repeat read reuses the result cell the first read set up, which holds
+    // what that read projected. The source has since stopped being an array,
+    // and the answer is decided from what it holds now.
+
+    const sourceSchema = {
+      type: "array",
+      items: { type: "object", properties: { id: { type: "number" } } },
+    } as const satisfies JSONSchema;
+    // Written under no schema, since two of the values are not arrays.
+    const write = async (value: FabricValue | undefined) => {
+      const tx = runtime.edit();
+      runtime.getCell(space, "repeat-whole-array-source", undefined, tx)
+        .setRaw(value);
+      expect((await tx.commit().settled).ok).toBeDefined();
+    };
+    const read = () =>
+      deriveSelectedValue(
+        runtime,
+        space,
+        runtime.getCell(space, "repeat-whole-array-source", sourceSchema),
+        { projection: parseSelectProjection("id") },
+      );
+
+    await write([{ id: 1 }, { id: 2 }]);
+    expect(await read()).toEqual([{ id: 1 }, { id: 2 }]);
+
+    await write({ id: 1 });
+    await expect(read()).rejects.toThrow(
+      /^--select can only project array items from an array value$/,
+    );
+
+    await write(undefined);
+    expect(await read()).toEqual([]);
+  });
+
   it("projects through a union arm whose own `$defs` conflicts with the root's", async () => {
     const tx = runtime.edit();
     const source = runtime.getCell(
@@ -2508,6 +2593,63 @@ describe("cf cell get transforms", () => {
       );
       expect(labels).toContain("alice-secret");
       expect(labels).toContain("bob-secret");
+    });
+
+    it("labels every element of an unfiltered array projection with the join of the elements' labels", async () => {
+      // One lift projects the whole array, so each element of the output
+      // carries every element's label, where the map builtin would label
+      // each by its own. That is accepted: the output is the session-scoped
+      // document this read renders from, which nothing else reads, and a
+      // filtered projection keeps the per-element graph.
+      await seedLabeledDoc(measuring, "projection-element-a", {
+        id: 1,
+      }, "alice-secret");
+      await seedLabeledDoc(measuring, "projection-element-b", {
+        id: 2,
+      }, "bob-secret");
+
+      const setup = measuring.edit();
+      const source = measuring.getCell(
+        space,
+        "labeled-projection-source",
+        { type: "array", items: { asCell: ["cell"] } },
+        setup,
+      );
+      source.set([
+        measuring.getCell(space, "projection-element-a", undefined, setup),
+        measuring.getCell(space, "projection-element-b", undefined, setup),
+      ]);
+      setup.prepareCfc();
+      expect((await setup.commit().settled).ok).toBeDefined();
+
+      let outputCell: Cell<unknown> | undefined;
+      const result = await deriveSelectedValue(
+        measuring,
+        space,
+        measuring.getCell(space, "labeled-projection-source", {
+          type: "array",
+          items: { type: "object", properties: { id: { type: "number" } } },
+        }),
+        { projection: parseSelectProjection("id") },
+        { onOutputCell: (cell) => outputCell = cell },
+      );
+      expect(result).toEqual([{ id: 1 }, { id: 2 }]);
+
+      const probeTx = measuring.edit();
+      const projectedId = outputCell!.key(1).key("id").withTx(probeTx).get();
+      const probe = measuring.getCell(
+        space,
+        "projection-sibling-probe",
+        undefined,
+        probeTx,
+      );
+      probe.set({ projectedId });
+      probeTx.prepareCfc();
+      expect((await probeTx.commit().settled).ok).toBeDefined();
+
+      const labels = derivedConfidentiality(probe.getAsNormalizedFullLink().id);
+      expect(labels).toContain("bob-secret");
+      expect(labels).toContain("alice-secret");
     });
 
     it("derives projected field labels from source CFC metadata", async () => {

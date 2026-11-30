@@ -2341,7 +2341,13 @@ export async function setPieceSlug(
     options?.sourceScope,
     deps,
   );
-  await timeCliPhase("setPieceSlug.source.sync", () => source.sync());
+  // The source's document alone: binding a name reads where the source is,
+  // and a load under the schema of the position it names reads what the
+  // position holds, which for a collection is every member.
+  await timeCliPhase(
+    "setPieceSlug.source.sync",
+    () => source.asSchema(false).sync(),
+  );
   try {
     await timeCliPhase(
       "setPieceSlug.setSlugLink",
@@ -3206,6 +3212,9 @@ async function loadPieceForCallables(
       resolvedConfig.pieceScope,
     )
     : prepareDispatch && pieces.runtime?.experimental?.serverExecution !== true
+    // The piece is taken as the start leaves it: the start has loaded what
+    // the piece's run reads, and resolving the callable reads the callable's
+    // own cell.
     ? pieces.get(
       resolvedConfig.piece,
       true,
@@ -4686,7 +4695,8 @@ export async function linkPieces(
         ),
     );
     const sourceHasPattern =
-      getPatternIdentityRef(sourcePiece.getCell()) !== undefined;
+      getPatternIdentityRef(sourcePiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!sourceHasPattern) {
       errors.push(
         `Source piece ${resolvedSourcePieceId} does not have pattern`,
@@ -4730,7 +4740,8 @@ export async function linkPieces(
         ),
     );
     const targetHasPattern =
-      getPatternIdentityRef(targetPiece.getCell()) !== undefined;
+      getPatternIdentityRef(targetPiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!targetHasPattern) {
       errors.push(
         `Target piece ${resolvedTargetPieceId} does not have pattern`,

@@ -99,6 +99,23 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/iframe-verb-list-state-items-break.md",
   },
   {
+    // The result schema of every pattern began to keep the opaque markers
+    // its author declared, so that a reader through the stored schema stops
+    // at them. This pattern is the one in the tree that declares such an
+    // output: a listing row's `topic`, and the `topic` a `select` or
+    // `mention` event carries, are `OpaqueCell<TopicFields>`. The value
+    // stored at each is a link under both contracts.
+    pattern: "examples/indexed-topics/main.tsx",
+    baselines: [
+      "20261119T054010Z-A5kPXT8HMOVgEjSu",
+      "20261126T123946Z-B2EbUjMkHE8AKG93",
+    ],
+    paths: ["result.select.topic", "result.selected", "result.titles.result"],
+    reason:
+      "a pattern's stored result schema keeps its opaque positions, so a reader is handed a reference where the pattern declares one",
+    record: "docs/history/stored-result-schema-keeps-opaque-break.md",
+  },
+  {
     // The profile gained its owner-protected share inbox pointer (`inbox`,
     // optional, undefaulted). The picker consumes a stored profile, and the
     // proof compares the new property's `ifc` label against a baseline that
