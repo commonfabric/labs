@@ -494,7 +494,7 @@ async function registeredOutsideSelection(
   for (const candidate of registered) {
     if (selectedIds.has(candidate.id)) continue;
     const synced = await pieces.get(candidate.id, false);
-    const ref = getPatternIdentityRef(synced.getCell());
+    const ref = getPatternIdentityRef(synced.getCell().asSchema(undefined));
     if (
       ref !== undefined && inScope.has(`${ref.identity}\x00${ref.symbol}`)
     ) {
