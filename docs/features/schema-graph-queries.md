@@ -56,6 +56,20 @@ caller keeps them, walks them under a schema, and records what it reached.
   wants the target of a document's `pattern`, `argument`, `result`, or
   `internal` link names it (`../specs/memory-v2/05-queries.md`, "Metadata /
   Provenance Resolution").
+- `visitInSlices(document, selector, pause)` is `visit()` for a walk too long
+  to hold the thread for: a generator that yields wherever `pause()` returns
+  `true` as the traversal hands a position over, and continues from there when
+  resumed. It records what `visit()` records. Between slices the walk holds
+  its place in the `GraphQueryWalk`, so nothing else uses the walk, its
+  tracker or its memo until it ends, and a walk given up part way is discarded
+  with all three, since its tracker then holds records whose reach was not
+  walked. The traversal underneath is
+  `SchemaObjectTraverser.traverseInSlices()`, which hands every position to a
+  runner that can stop between two of them, where `traverse()` runs shallow
+  positions on the JavaScript stack. `memory` walks a `session.watch.set`
+  through it where a deployment turns
+  [`MEMORY_WATCH_WALK_YIELD`](../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)
+  on.
 - `schemaTrackerKey(space, id, scope, identity)` is the key a walk records
   under: one entry per scope INSTANCE, the middle segment the shared
   `scope_key` vocabulary resolved from the scope and the acting identity

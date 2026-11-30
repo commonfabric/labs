@@ -1,3 +1,4 @@
+import type { PreviewService } from "../sandbox/preview-service.ts";
 import type { PatternIndexClient } from "@commonfabric/pattern-index/client";
 import type { JSONSchema } from "@commonfabric/api";
 import type {
@@ -264,7 +265,16 @@ export interface HarnessToolContext {
    */
   requestClientActions?: HarnessClientActionRequester;
 
+  /** The service owned by this root author job. */
+  previewService?: Promise<PreviewService>;
+
   sandbox: SandboxRuntime;
+
+  /**
+   * Builds the runtime of one sealed call, whose every channel out is off;
+   * absent where the run cannot build one. The caller closes what it gets.
+   */
+  sealedSandboxRuntime?: () => SandboxRuntime;
   hostProcessRunner: ProcessRunner;
 
   /** Host-owned Loom command routing, absent when the run has no grant. */
