@@ -556,7 +556,11 @@ CREATE INDEX IF NOT EXISTS idx_currency_under_root
 -- at. entity_scope_key = '*' is a read whose instance the recording loop
 -- could not name, which a change to any instance of the document is ahead
 -- of. derived = 1 names a document some computation writes, which a slice is
--- only as current as.
+-- only as current as. paths is the JSON of the paths the slice read in the
+-- instance, cut to their first component, and NULL for a read of the whole
+-- document: a revision is ahead of the row only where it wrote one of them
+-- (currency-index.ts). A store whose table predates the column gains it when
+-- it is opened (migrateCurrencyRowPaths), and its rows read as NULL.
 CREATE TABLE IF NOT EXISTS currency_read (
   branch           TEXT    NOT NULL,
   slice            TEXT    NOT NULL,
@@ -566,6 +570,7 @@ CREATE TABLE IF NOT EXISTS currency_read (
   entity_scope_key TEXT    NOT NULL,
   derived          INTEGER NOT NULL,
   seq              INTEGER NOT NULL,
+  paths            TEXT,
   PRIMARY KEY (branch, slice, piece, entity_space, entity, entity_scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_read_entity
@@ -588,7 +593,9 @@ CREATE INDEX IF NOT EXISTS idx_currency_write_id
 -- wrote it, and seq is where the instance stood then. held = 0 is a row the
 -- slice's latest record no longer vouches for, kept for its seq: the piece
 -- last answered for the instance there, which says whether a later head is
--- an overwrite.
+-- an overwrite. paths is the JSON of the paths the slice's computations
+-- declare they write in the document, as currency_read.paths holds a read's,
+-- and NULL for the whole document.
 CREATE TABLE IF NOT EXISTS currency_vouch (
   branch TEXT    NOT NULL,
   slice  TEXT    NOT NULL,
@@ -596,6 +603,7 @@ CREATE TABLE IF NOT EXISTS currency_vouch (
   id     TEXT    NOT NULL,
   seq    INTEGER NOT NULL,
   held   INTEGER NOT NULL,
+  paths  TEXT,
   PRIMARY KEY (branch, slice, piece, id)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_vouch_id
@@ -2664,6 +2672,21 @@ const dropCurrencyRecordsBeforeDecides = (database: Database): void => {
 };
 
 /**
+ * Gives the read and vouch rows of a currency index laid out before a row
+ * held paths a column for them. A row without paths covers the whole
+ * document, which is what every row of such an index means, so no record is
+ * dropped. One guard per table, as `migrateCommitWaveCarriage()` keeps one
+ * per column.
+ */
+const migrateCurrencyRowPaths = (database: Database): void => {
+  for (const table of ["currency_read", "currency_vouch"]) {
+    if (!hasColumn(database, table, "paths")) {
+      database.exec(`ALTER TABLE ${table} ADD COLUMN paths TEXT;`);
+    }
+  }
+};
+
+/**
  * Brings a store's tables to the current schema: drops the layouts the schema
  * replaces, creates whatever it lacks, and migrates what remains.
  */
@@ -2682,6 +2705,7 @@ const prepareSchema = (database: Database): void => {
   migrateExecutionOutboxPayloadEncoding(database);
   migrateSchedulerObservationTablesToBasis(database);
   migrateIntegratedOperationIds(database);
+  migrateCurrencyRowPaths(database);
 };
 
 /**
@@ -10195,6 +10219,200 @@ export const patchOverlapsNonRecursiveRead = (
   return patches.some((patch) =>
     touchedPathsForPatch(patch).some((path) => isPrefixPath(path, readPath))
   );
+};
+
+/** Why the revisions of one instance above a seq touched every path. */
+export type RevisionsTouchedWholeReason =
+  /** One of them is a `set`, which replaced the document. */
+  | "set"
+  /** One of them is a `delete`. */
+  | "delete"
+  /** The instance did not exist at the seq, so one of them made it. */
+  | "first"
+  /** One of them holds an operation whose paths cannot be read. */
+  | "unreadable"
+  /** They pass the bound on the revisions or the bytes of patch data read. */
+  | "revisions";
+
+/** What the revisions of one instance above a seq wrote. */
+export type RevisionsTouched =
+  /** One of them touched every path. `seq` is the newest such revision. */
+  | { whole: true; seq: number; reason: RevisionsTouchedWholeReason }
+  | {
+    whole: false;
+
+    /**
+     * The first component of each path touched, `""` for the document's
+     * root, each with the seq of the newest revision that touched a path
+     * that begins with it.
+     */
+    roots: ReadonlyMap<string, number>;
+
+    /**
+     * Returns the seq of the newest revision that touched a path matching
+     * `path`, read deep or `shallow`, or `undefined` when none did. The
+     * match is the one that decides whether a commit's read of `path`
+     * conflicts with a stored patch (`findConflictSeq()`).
+     */
+    newestMatching(
+      path: readonly string[],
+      shallow: boolean,
+    ): number | undefined;
+  };
+
+/**
+ * The newest seqs of the revisions {@link revisionsTouchedSince} is asked
+ * about, newest first, at most `:revisions`: one more than its bound, so
+ * that a long history is not read to find that it passes the bound.
+ */
+const SELECT_REVISIONS_TOUCHED_SEQS = `
+SELECT DISTINCT seq
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC
+LIMIT :revisions
+`;
+
+/**
+ * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound.
+ */
+const SELECT_REVISIONS_TOUCHED_BYTES = `
+SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+  AND op = 'patch'
+`;
+
+/** The revisions {@link revisionsTouchedSince} reads, newest first. */
+const SELECT_REVISIONS_TOUCHED = `
+SELECT seq, op, CASE WHEN op = 'patch' THEN data END AS data
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC, op_index DESC
+`;
+
+/** The operation of the newest revision of an instance at or below a seq. */
+const SELECT_OP_AT_OR_BELOW = `
+SELECT op
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq <= :seq
+ORDER BY seq DESC, op_index DESC
+LIMIT 1
+`;
+
+/**
+ * Returns what the revisions of the instance `(id, scopeKey)` on the default
+ * branch above `afterSeq`, and at or below `throughSeq` where it is given,
+ * wrote, or `undefined` when there are none. A `set`, a `delete`, a revision
+ * of an instance that did not exist at `afterSeq`, and an operation whose
+ * paths cannot be read each touch every path. `limit` bounds the revisions
+ * and the bytes of patch data read, past which every path is returned as
+ * touched.
+ *
+ * The paths are indexed as `findConflictSeq()` indexes a commit's: a patch's
+ * leaf paths for a deep read, and those with the parent of a key an operation
+ * adds or removes for a shallow one. A stored patch at an array index is
+ * matched as that function matches it (08-conflict-granularity.md).
+ */
+export const revisionsTouchedSince = (
+  engine: Engine,
+  options: {
+    id: string;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    limit: { revisions: number; bytes: number };
+  },
+): RevisionsTouched | undefined => {
+  const params = {
+    branch: DEFAULT_BRANCH,
+    id: options.id,
+    scope_key: options.scopeKey,
+    after_seq: options.afterSeq,
+    through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+  };
+  const seqs = engine.prepare(SELECT_REVISIONS_TOUCHED_SEQS).all({
+    ...params,
+    revisions: options.limit.revisions + 1,
+  }) as Array<{ seq: number }>;
+  if (seqs.length === 0) return undefined;
+  const newest = seqs[0].seq;
+  if (seqs.length > options.limit.revisions) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
+    params,
+  ) as { bytes: number };
+  if (bytes > options.limit.bytes) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
+    { seq: number; op: string; data: string | null }
+  >;
+  const indexes: PatchIndexes = {
+    leaves: new TouchedPathIndex(),
+    shapes: new TouchedPathIndex(),
+  };
+  const roots = new Map<string, number>();
+  for (const { seq, op, data } of rows) {
+    if (op === "set" || op === "delete") {
+      return { whole: true, seq, reason: op };
+    }
+    if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
+    let patches: PatchOp[];
+    let touched: Array<{ leaves: string[][]; shapes: string[][] }>;
+    // A revision whose operations do not decode, or name a kind or a path
+    // this build does not read, says nothing of where it wrote, which is an
+    // answer here: it touched every path.
+    try {
+      patches = decodeStoredPatchList(data);
+      touched = patches.map((patch) => {
+        const leaves = touchedLeafPathsForPatch(patch);
+        return { leaves, shapes: touchedPathsForPatch(patch, leaves) };
+      });
+    } catch {
+      return { whole: true, seq, reason: "unreadable" };
+    }
+    for (const { leaves, shapes } of touched) {
+      for (const path of leaves) {
+        indexes.leaves.add(path, seq);
+        const root = path[0] ?? "";
+        if (!roots.has(root)) roots.set(root, seq);
+      }
+      for (const path of shapes) indexes.shapes.add(path, seq);
+    }
+  }
+  const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
+    branch: params.branch,
+    id: params.id,
+    scope_key: params.scope_key,
+    seq: params.after_seq,
+  }) as { op: string } | undefined;
+  if (before === undefined || before.op === "delete") {
+    return { whole: true, seq: rows[rows.length - 1].seq, reason: "first" };
+  }
+  return {
+    whole: false,
+    roots,
+    newestMatching: (path, shallow) =>
+      newestPatchConflict(indexes, path, shallow) ?? undefined,
+  };
 };
 
 const touchedPathsForPatch = (

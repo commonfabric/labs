@@ -233,7 +233,7 @@ describe("StoreCurrency", () => {
         },
         advanceCurrency: () => {
           advances += 1;
-          return Promise.resolve(advanced);
+          return Promise.resolve({ marked: advanced });
         },
       } as Pick<
         HostMemoryServer,
@@ -272,6 +272,7 @@ describe("StoreCurrency", () => {
           unvouched: [],
           reads: [],
           vouches: [],
+          vouchPaths: {},
           decides: [],
           superseded: [],
         }],
@@ -324,6 +325,7 @@ describe("StoreCurrency", () => {
     stored = {
       marked: [],
       falseClean: [],
+      falseCleanUndecided: [],
       blocked: [],
       blockedBy: [],
       behind: [],
@@ -497,6 +499,7 @@ describe("StoreCurrency", () => {
                   derived: false,
                 })),
                 vouches: [],
+                vouchPaths: {},
                 decides: slots.get(piece)?.decides ?? [],
                 superseded: slots.get(piece)?.superseded ?? [],
               }],
@@ -1349,6 +1352,7 @@ describe("StoreCurrency", () => {
               Promise.resolve({
                 marked: [],
                 falseClean: [],
+                falseCleanUndecided: [],
                 blocked: ["of:reader"],
                 blockedBy: [],
                 behind: [],
@@ -1417,6 +1421,7 @@ describe("StoreCurrency", () => {
                   upstream: true as const,
                 }],
                 falseClean: [],
+                falseCleanUndecided: [],
                 blocked: ["of:reader"],
                 blockedBy: [],
                 behind: [],

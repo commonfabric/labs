@@ -32,9 +32,12 @@
 
 import {
   fabricAwareEqual,
+  type FabricValue,
   isFabricPlainObject,
 } from "@commonfabric/data-model";
 import { isLinkRef, linkRefPayload } from "@commonfabric/data-model/cell-rep";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { utf8Compare } from "@commonfabric/text/utf8";
 import {
   decodeTrustedMemoryBoundary,
   DEFAULT_BRANCH,
@@ -42,8 +45,20 @@ import {
   type ScopeKey,
   scopeOfScopeKey,
 } from "../v2.ts";
-import { ANY_INSTANCE, sliceChain, SPACE_SLICE } from "./currency-keys.ts";
-import { type Engine, read, serverSeq } from "./engine.ts";
+import {
+  ANY_INSTANCE,
+  CURRENCY_RECORD_ONLY_FIELDS,
+  sliceChain,
+  SPACE_SLICE,
+} from "./currency-keys.ts";
+import {
+  type Engine,
+  read,
+  type RevisionsTouched,
+  revisionsTouchedSince,
+  type RevisionsTouchedWholeReason,
+  serverSeq,
+} from "./engine.ts";
 
 /** What the id of a document some computation derives begins with. */
 const COMPUTED_ID_PREFIX = "computed:";
@@ -66,6 +81,47 @@ const SUPERSEDED_SEQ = -1;
 const WRITTEN = 0;
 const OWNED = 1;
 const OWNED_ABSENT_AS_DEFAULT = 2;
+
+/**
+ * The most components of a path a row holds. A longer path is cut to its
+ * first components and read deep, which covers every write the longer path
+ * is sensitive to.
+ */
+const PATH_DEPTH = 1;
+
+/**
+ * The most paths one row holds. A row past it, or past `ROW_PATH_BYTES`,
+ * has its longest paths shortened by one component until it fits. Both are
+ * placeholders until `pathRowsShortened` and `pathBytes` are measured on a
+ * real space.
+ */
+const ROW_PATHS = 8;
+
+/** The most bytes the encoded paths of one row take. */
+const ROW_PATH_BYTES = 256;
+
+/**
+ * The most revisions of one instance, and the most bytes of their patch
+ * data, that the paths of what they wrote are read from. Past either the
+ * revisions touched every path. Placeholders until `pathWhole` is measured.
+ */
+const REVISION_LIMIT = { revisions: 64, bytes: 256 * 1024 };
+
+/**
+ * The root fields a write inside which is ahead of a row only where the row
+ * names a path it wrote. A write to any other root field decides how the
+ * document is read or what its piece runs, and touches every path.
+ */
+const PATH_MATCHED_FIELDS: ReadonlySet<string> = new Set([
+  "value",
+  ...CURRENCY_RECORD_ONLY_FIELDS,
+]);
+
+/** The paths of a read of a document's content, all of it. */
+const VALUE_READ: CurrencyReadPaths = { deep: [["value"]], shallow: [] };
+
+/** Measures the bytes of encoded paths. */
+const textEncoder = new TextEncoder();
 
 /**
  * The scope key of the run that made the write at `opIndex` of a serving
@@ -113,6 +169,28 @@ export { ANY_INSTANCE };
  */
 export type CurrencyMark = 0 | 1 | 2;
 
+/**
+ * The paths of one document instance that a slice's computations read, as
+ * the scheduler's read log names them: each path starts at the document's
+ * root, so the first component of a read of the document's content is
+ * `value`.
+ */
+export type CurrencyReadPaths = {
+  /**
+   * The paths read with everything beneath them. A write at such a path,
+   * above it or beneath it changes what the read saw.
+   */
+  deep: readonly (readonly string[])[];
+
+  /**
+   * The paths read for their own value and their keys alone. A write at
+   * such a path or above it, or one that adds or removes one of its keys,
+   * changes what the read saw, and a write to the value of a key it
+   * already holds does not.
+   */
+  shallow: readonly (readonly string[])[];
+};
+
 /** One document instance a slice read. */
 export type CurrencyRead = {
   /** The space the document is in. */
@@ -126,6 +204,14 @@ export type CurrencyRead = {
 
   /** Whether some computation writes the document. */
   derived: boolean;
+
+  /**
+   * The paths of the instance that were read. Absent for a read of the
+   * whole document, which covers a read of any paths of it. The row stores
+   * them cut to `PATH_DEPTH` components and read deep, and a revision is
+   * ahead of it only where it wrote one of them or touched every path.
+   */
+  paths?: CurrencyReadPaths;
 
   /**
    * For a read in another space, the seq of that space the run read the
@@ -179,6 +265,14 @@ export type CurrencySliceRecord = {
   vouches: readonly string[];
 
   /**
+   * The paths the slice's clean computations declare they write in each
+   * document of `vouches`, by id. A revision of the instance is ahead of
+   * the vouch only where it wrote one of them or touched every path. A
+   * document with no entry is vouched for whole.
+   */
+  vouchPaths?: Readonly<Record<string, readonly (readonly string[])[]>>;
+
+  /**
    * The instances at another key that a live, clean computation of the
    * slice wrote, as a run made for one viewer leaves a redirect at the
    * user's and the space's key. What such a slot holds was decided by the
@@ -210,7 +304,12 @@ export type CurrencyRecord = {
   /** The raw id of the piece's result document. */
   piece: string;
 
-  /** The pieces that enclose this one. */
+  /**
+   * The pieces whose start instantiated this one in the recording runtime.
+   * Each is kept as a piece that encloses this one, beside those earlier
+   * records named: a piece started alone names none, and is still beneath
+   * the pieces an earlier record named.
+   */
   under: readonly string[];
 
   /**
@@ -295,7 +394,7 @@ export type CurrencyMarked = {
    */
   seq: number;
 
-  /** The pieces that enclose the piece. */
+  /** The pieces any record of the piece has named as enclosing it. */
   under: string[];
 
   /**
@@ -319,8 +418,17 @@ export type CurrencyStored = {
    * where every revision since is attributed to a run at the slice's key
    * and the batch names the instance as one the slice decides, so a slot
    * another slice's run wrote in between is not counted.
+   *
+   * An input changed where a revision above its row is ahead of the row.
    */
   falseClean: string[];
+
+  /**
+   * The pieces with a slice that would be named in `falseClean` but for an
+   * input whose revisions above its row pass `REVISION_LIMIT`, so that
+   * whether one of them is ahead of the row is not read.
+   */
+  falseCleanUndecided: string[];
 
   /**
    * The pieces of the batch with a slice stored `1`, every row of which is
@@ -360,6 +468,285 @@ export type CurrencySliceRow = {
   /** The epoch it was recorded under. */
   epoch: string;
 };
+
+/**
+ * Why the revisions of an instance above a row touched every path: one of
+ * the reasons `revisionsTouchedSince()` returns, or `root-field`, a write to
+ * a root field outside `PATH_MATCHED_FIELDS`, the document's root included.
+ */
+export type CurrencyWholeReason = RevisionsTouchedWholeReason | "root-field";
+
+/**
+ * What one store's index did with paths since `takeCurrencyPathCounts()`
+ * last returned (serving-loop.md §7).
+ */
+export type CurrencyPathCounts = {
+  /** Rows an advance found a revision above that was not ahead of them. */
+  spared: number;
+
+  /**
+   * Instances an advance found with revisions above the cursor that touched
+   * every path, by the reason of the newest such revision, counted where a
+   * row behind them names paths.
+   */
+  whole: Partial<Record<CurrencyWholeReason, number>>;
+
+  /**
+   * Read rows stored with no paths, by reason: `root` for a read of the
+   * document's root, a row shortened to it among them, and `none` for a read
+   * the record named no paths for.
+   */
+  rowsWhole: Partial<Record<"root" | "none", number>>;
+
+  /**
+   * Read rows stored with a path shortened to fit `ROW_PATHS` and
+   * `ROW_PATH_BYTES`.
+   */
+  rowsShortened: number;
+
+  /** The bytes of encoded paths stored in read and vouch rows. */
+  bytes: number;
+
+  /**
+   * Microseconds advances spent reading what revisions wrote and deciding
+   * rows by it.
+   */
+  advanceMicros: number;
+};
+
+/**
+ * What each store's index did with paths since its counts were last taken,
+ * by engine, with no entry for one that did nothing since. A call whose
+ * transaction rolls back has counted what it did.
+ */
+const pathCounts = new WeakMap<Engine, CurrencyPathCounts>();
+
+/** The counts `engine`'s index adds to, made where it holds none. */
+const pathCountsOf = (engine: Engine): CurrencyPathCounts => {
+  let counts = pathCounts.get(engine);
+  if (counts === undefined) {
+    counts = {
+      spared: 0,
+      whole: {},
+      rowsWhole: {},
+      rowsShortened: 0,
+      bytes: 0,
+      advanceMicros: 0,
+    };
+    pathCounts.set(engine, counts);
+  }
+  return counts;
+};
+
+/**
+ * Returns what `engine`'s index did with paths since this was last called
+ * for it, or `undefined` where it did nothing, and starts its counts over.
+ */
+export const takeCurrencyPathCounts = (
+  engine: Engine,
+): CurrencyPathCounts | undefined => {
+  const counts = pathCounts.get(engine);
+  pathCounts.delete(engine);
+  return counts;
+};
+
+/**
+ * What a row is stored with for `paths`: each path cut to `PATH_DEPTH`
+ * components, read deep and compacted, and shortened further while the row
+ * is past `ROW_PATHS` or `ROW_PATH_BYTES`, encoded; or `null` for a row that
+ * covers the whole document, with why. A deep read of a path covers every
+ * write a shallow read of it is sensitive to, and a read of a path above
+ * covers every write a read beneath it is, so shortening costs precision
+ * and never a mark. Paths that name nothing are taken as no paths named.
+ */
+const storedPathsOf = (
+  paths: CurrencyReadPaths | undefined,
+): {
+  encoded: string | null;
+  whole?: "root" | "none";
+  shortened: boolean;
+} => {
+  if (paths === undefined) {
+    return { encoded: null, whole: "none", shortened: false };
+  }
+  let deep = [...paths.deep, ...paths.shallow].map((path) =>
+    path.slice(0, PATH_DEPTH)
+  );
+  if (deep.length === 0) {
+    return { encoded: null, whole: "none", shortened: false };
+  }
+  let shortened = false;
+  for (;;) {
+    deep = compactDeepPaths(deep);
+    if (deep.some((path) => path.length === 0)) {
+      return { encoded: null, whole: "root", shortened };
+    }
+    const encoded = JSON.stringify({ deep });
+    if (
+      deep.length <= ROW_PATHS &&
+      textEncoder.encode(encoded).length <= ROW_PATH_BYTES
+    ) return { encoded, shortened };
+    let longest = 0;
+    for (const path of deep) longest = Math.max(longest, path.length);
+    deep = deep.map((path) =>
+      path.length === longest ? path.slice(0, -1) : path
+    );
+    shortened = true;
+  }
+};
+
+/**
+ * `paths`, each read deep, sorted, with every path that another one equals
+ * or lies beneath left out.
+ */
+const compactDeepPaths = (
+  paths: readonly (readonly string[])[],
+): string[][] => {
+  const sorted = [...paths].map((path) => [...path]).sort((a, b) =>
+    a.length - b.length
+  );
+  const kept: string[][] = [];
+  for (const path of sorted) {
+    const covered = kept.some((above) =>
+      above.every((component, at) => path[at] === component)
+    );
+    if (!covered) kept.push(path);
+  }
+  return kept.sort((a, b) => utf8Compare(JSON.stringify(a), JSON.stringify(b)));
+};
+
+/**
+ * The paths a row stored as `encoded` holds, or `undefined` for a row that
+ * covers the whole document: one stored with none, as a row an earlier build
+ * stored is, one whose paths name nothing or name the document's root, or
+ * one in a form this build does not read.
+ */
+const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
+  if (encoded === null) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(encoded);
+  } catch {
+    return undefined;
+  }
+  if (!isObjectNotArray(parsed)) return undefined;
+  const deep = parsed.deep ?? [];
+  const shallow = parsed.shallow ?? [];
+  return isPathList(deep) && isPathList(shallow) &&
+      deep.length + shallow.length > 0 &&
+      [...deep, ...shallow].every((path) => path.length > 0)
+    ? { deep, shallow }
+    : undefined;
+};
+
+/** Whether `value` is a list of paths, each a list of strings. */
+const isPathList = (value: unknown): value is string[][] =>
+  Array.isArray(value) &&
+  value.every((path) =>
+    Array.isArray(path) &&
+    path.every((component) => typeof component === "string")
+  );
+
+/** `left` and `right` together, or `undefined` where either covers all. */
+const unionPaths = (
+  left: CurrencyReadPaths | undefined,
+  right: CurrencyReadPaths | undefined,
+): CurrencyReadPaths | undefined =>
+  left === undefined || right === undefined ? undefined : {
+    deep: [...left.deep, ...right.deep],
+    shallow: [...left.shallow, ...right.shallow],
+  };
+
+/**
+ * The part of `document`, a stored document, that a row holding `paths`
+ * covers: the root fields its paths begin with, and every root field a write
+ * to which touches every path. All of it for a row that covers the whole
+ * document, or for a document that is no record. Each of `paths` names a
+ * root field, as `rowPathsOf()` returns them.
+ */
+const fieldsAt = (
+  document: FabricValue,
+  paths: CurrencyReadPaths | undefined,
+): FabricValue => {
+  if (paths === undefined || !isFabricPlainObject(document)) return document;
+  const named = new Set(
+    [...paths.deep, ...paths.shallow].map((path) => path[0]),
+  );
+  return Object.fromEntries(
+    Object.entries(document).filter(([field]) =>
+      named.has(field) || !PATH_MATCHED_FIELDS.has(field)
+    ),
+  );
+};
+
+/**
+ * What the revisions of an instance above a row wrote, as the index decides
+ * rows by it: a write to a root field outside `PATH_MATCHED_FIELDS` touched
+ * every path.
+ */
+type Touched =
+  | { whole: true; seq: number; reason: CurrencyWholeReason }
+  | Extract<RevisionsTouched, { whole: false }>;
+
+/**
+ * What the revisions of the instance `(id, scopeKey)` above `afterSeq`, and
+ * at or below `throughSeq` where it is given, wrote, or `undefined` where
+ * there are none.
+ */
+const touchedSince = (
+  context: Context,
+  id: string,
+  scopeKey: string,
+  afterSeq: number,
+  throughSeq?: number,
+): Touched | undefined => {
+  const touched = revisionsTouchedSince(context.engine, {
+    id,
+    scopeKey,
+    afterSeq,
+    ...(throughSeq !== undefined && { throughSeq }),
+    limit: REVISION_LIMIT,
+  });
+  if (touched === undefined || touched.whole) return touched;
+  let rootField: number | undefined;
+  for (const [root, seq] of touched.roots) {
+    if (!PATH_MATCHED_FIELDS.has(root)) {
+      rootField = Math.max(rootField ?? seq, seq);
+    }
+  }
+  return rootField === undefined
+    ? touched
+    : { whole: true, seq: rootField, reason: "root-field" };
+};
+
+/**
+ * The seq of the newest revision in `touched` that wrote a path of `paths`,
+ * or `undefined` where none did. `touched` touched every path of none.
+ */
+const newestWriteAt = (
+  touched: Extract<Touched, { whole: false }>,
+  paths: CurrencyReadPaths,
+): number | undefined => {
+  let newest: number | undefined;
+  const note = (seq: number | undefined) => {
+    if (seq !== undefined) newest = Math.max(newest ?? seq, seq);
+  };
+  for (const path of paths.deep) note(touched.newestMatching(path, false));
+  for (const path of paths.shallow) note(touched.newestMatching(path, true));
+  return newest;
+};
+
+/**
+ * Whether a revision of `touched` is ahead of a row that holds `paths`: one
+ * touched every path, the row covers the whole document, or one wrote a path
+ * the row names.
+ */
+const isAhead = (
+  touched: Touched,
+  paths: CurrencyReadPaths | undefined,
+): boolean =>
+  touched.whole || paths === undefined ||
+  newestWriteAt(touched, paths) !== undefined;
 
 /** One slice of one piece. */
 type SliceRef = { piece: string; slice: string };
@@ -434,11 +821,9 @@ SELECT MAX(seq) AS seq FROM head WHERE branch = :branch AND id = :id
 SELECT op FROM head
 WHERE branch = :branch AND id = :id AND scope_key = :scope_key
 `),
-  deleteUnder: engine.prepare(`
-DELETE FROM currency_under WHERE branch = :branch AND piece = :piece
-`),
-  // The pieces a root encloses, read through the index that leads with the
-  // root: the table's own key leads with the piece enclosed.
+  // The pieces any record has named a root as enclosing, read through the
+  // index that leads with the root: the table's own key leads with the piece
+  // enclosed.
   selectBeneath: engine.prepare(`
 SELECT piece FROM currency_under WHERE branch = :branch AND root = :root
 `),
@@ -464,17 +849,22 @@ SELECT root FROM currency_under WHERE branch = :branch AND piece = :piece
 DELETE FROM currency_read
 WHERE branch = :branch AND slice = :slice AND piece = :piece
 `),
+  // A record names each instance once. Were it to name one twice, the row
+  // would cover the whole document.
   insertRead: engine.prepare(`
 INSERT INTO currency_read
-  (branch, slice, piece, entity_space, entity, entity_scope_key, derived, seq)
+  (branch, slice, piece, entity_space, entity, entity_scope_key, derived, seq,
+   paths)
 VALUES
   (:branch, :slice, :piece, :entity_space, :entity, :entity_scope_key,
-   :derived, :seq)
+   :derived, :seq, :paths)
 ON CONFLICT (branch, slice, piece, entity_space, entity, entity_scope_key)
-DO UPDATE SET derived = MAX(derived, excluded.derived), seq = excluded.seq
+DO UPDATE SET derived = MAX(derived, excluded.derived), seq = excluded.seq,
+  paths = NULL
 `),
   selectReads: engine.prepare(`
-SELECT entity_space, entity, entity_scope_key, derived, seq FROM currency_read
+SELECT entity_space, entity, entity_scope_key, derived, seq, paths
+FROM currency_read
 WHERE branch = :branch AND slice = :slice AND piece = :piece
 `),
   deleteWrites: engine.prepare(`
@@ -503,10 +893,10 @@ UPDATE currency_vouch SET held = 0
 WHERE branch = :branch AND slice = :slice AND piece = :piece
 `),
   upsertVouch: engine.prepare(`
-INSERT INTO currency_vouch (branch, slice, piece, id, seq, held)
-VALUES (:branch, :slice, :piece, :id, :seq, 1)
+INSERT INTO currency_vouch (branch, slice, piece, id, seq, held, paths)
+VALUES (:branch, :slice, :piece, :id, :seq, 1, :paths)
 ON CONFLICT (branch, slice, piece, id)
-DO UPDATE SET seq = excluded.seq, held = 1
+DO UPDATE SET seq = excluded.seq, held = 1, paths = excluded.paths
 `),
   selectVouch: engine.prepare(`
 SELECT seq FROM currency_vouch
@@ -514,7 +904,7 @@ WHERE branch = :branch AND slice = :slice AND piece = :piece AND id = :id
   AND held = 1
 `),
   selectVouches: engine.prepare(`
-SELECT id, seq, held FROM currency_vouch
+SELECT id, seq, held, paths FROM currency_vouch
 WHERE branch = :branch AND slice = :slice AND piece = :piece
 `),
   deleteDecides: engine.prepare(`
@@ -574,15 +964,19 @@ SELECT DISTINCT seq FROM revision
 WHERE branch = :branch AND id = :id AND seq > :seq
 `),
   selectReadersBehind: engine.prepare(`
-SELECT slice, piece, seq FROM currency_read
+SELECT slice, piece, seq, paths FROM currency_read
 WHERE branch = :branch AND entity_space = :space AND entity = :id
   AND (entity_scope_key = :scope_key OR entity_scope_key = '${ANY_INSTANCE}')
   AND seq < :seq
 `),
   selectVouchesBehind: engine.prepare(`
-SELECT piece, seq FROM currency_vouch INDEXED BY idx_currency_vouch_id
+SELECT piece, seq, paths FROM currency_vouch INDEXED BY idx_currency_vouch_id
 WHERE branch = :branch AND slice = :scope_key AND id = :id AND seq < :seq
   AND held = 1
+`),
+  selectInstancesChangedAbove: engine.prepare(`
+SELECT DISTINCT scope_key FROM revision
+WHERE branch = :branch AND id = :id AND seq > :seq
 `),
   // The readers of every slot one slice decides, where the slice's row
   // stands at the slot's head. One statement for the slice, starting from
@@ -1307,7 +1701,7 @@ const hasStaleInput = (
   return false;
 };
 
-/** The pieces that enclose `piece`. */
+/** The pieces any record of `piece` has named as enclosing it. */
 const underOf = (context: Context, piece: string): string[] =>
   (context.statements.selectUnder.all({
     branch: context.branch,
@@ -1444,19 +1838,42 @@ const advance = (context: Context): CurrencyMarked[] => {
         id,
         scope_key,
         seq: highest,
-      }) as Array<SliceRef & { seq: number }>,
+      }) as Array<SliceRef & { seq: number; paths: string | null }>,
       // An instance is vouched for in the slice at its own scope key.
       ...(statements.selectVouchesBehind.all({
         branch,
         scope_key,
         id,
         seq: highest,
-      }) as Array<{ piece: string; seq: number }>).map((row) => ({
-        ...row,
-        slice: scope_key,
-      })),
+      }) as Array<{ piece: string; seq: number; paths: string | null }>)
+        .map((row) => ({ ...row, slice: scope_key })),
     ];
+    // What the revisions above the cursor wrote is read once for the
+    // instance, where a row behind them names paths. Every row stands at or
+    // below the cursor, and each revision at or below it was decided by the
+    // advance that passed it.
+    let touched: Touched | undefined;
+    let asked = false;
+    const started = performance.now();
     for (const row of behind) {
+      const paths = rowPathsOf(row.paths);
+      if (paths !== undefined) {
+        if (!asked) {
+          asked = true;
+          touched = touchedSince(context, id, scope_key, cursor ?? head);
+          if (touched?.whole === true) {
+            const { whole } = pathCountsOf(context.engine);
+            whole[touched.reason] = (whole[touched.reason] ?? 0) + 1;
+          }
+        }
+        // A row that no revision is ahead of keeps its seq and is not
+        // written: moving it up would write every reader of a document at
+        // each commit to it.
+        if (touched !== undefined && !isAhead(touched, paths)) {
+          pathCountsOf(context.engine).spared += 1;
+          continue;
+        }
+      }
       const ref = { piece: row.piece, slice: row.slice };
       const key = refKey(ref);
       // The first revision above the row is at `lowest` when the row is
@@ -1469,6 +1886,10 @@ const advance = (context: Context): CurrencyMarked[] => {
       if (mark === 2) continue;
       setMark(context, ref, 2);
       if (mark === 0) becameMarked.push(ref);
+    }
+    if (asked) {
+      pathCountsOf(context.engine).advanceMicros +=
+        (performance.now() - started) * 1000;
     }
   }
   markDownstream(context, becameMarked, seqs);
@@ -1600,6 +2021,7 @@ export const storeCurrencyRecords = (
   const result: CurrencyStored = {
     marked: [],
     falseClean: [],
+    falseCleanUndecided: [],
     blocked: [],
     blockedBy: [],
     behind: [],
@@ -1693,6 +2115,92 @@ export const storeCurrencyRecords = (
     return known;
   };
 
+  const counts = pathCountsOf(engine);
+
+  /**
+   * The rows a slice of `piece` that read `reads` is stored with, one for
+   * each instance. The piece's own result document is an input of every
+   * slice of it, read deep at `value`: a write beneath `value`, to its
+   * pattern pointer, or to any other root field but the record-only ones
+   * marks every slice, and a write inside its reconciliation record marks
+   * none. A read the log supplies of an instance of that document is widened
+   * to cover `value` the same way, since a start reads that instance's
+   * pattern pointer by a read the log does not hold.
+   */
+  const readsOfSlice = (
+    piece: string,
+    reads: readonly CurrencyRead[],
+  ): CurrencyRead[] => {
+    const merged = new Map<string, CurrencyRead>();
+    const own: CurrencyRead = {
+      space: batch.space,
+      id: piece,
+      scopeKey: SPACE_SLICE,
+      derived: false,
+      paths: VALUE_READ,
+    };
+    for (const read of [own, ...reads]) {
+      const widened = read.space === batch.space && read.id === piece
+        ? { ...read, paths: unionPaths(read.paths, VALUE_READ) }
+        : read;
+      const key = `${read.space}\0${read.scopeKey}\0${read.id}`;
+      const known = merged.get(key);
+      if (known === undefined) {
+        merged.set(key, widened);
+        continue;
+      }
+      const seq = known.seq === undefined || widened.seq === undefined
+        ? undefined
+        : Math.min(known.seq, widened.seq);
+      merged.set(key, {
+        space: known.space,
+        id: known.id,
+        scopeKey: known.scopeKey,
+        derived: known.derived || widened.derived,
+        ...(known.paths !== undefined && widened.paths !== undefined &&
+          { paths: unionPaths(known.paths, widened.paths) }),
+        ...(seq !== undefined && { seq }),
+      });
+    }
+    return [...merged.values()];
+  };
+
+  /**
+   * Whether a commit that is no derivation overwrote what a piece writes in
+   * the instance `(id, scopeKey)`, which stands at `head`, since `last`, the
+   * seq the piece last answered for the instance at. Such an overwrite is
+   * one the piece's writer did not answer: it reads nothing it writes, so
+   * the change did not wake it.
+   *
+   * A head a derivation put there answers for the instance. A head no
+   * derivation put there is tested by the newest revision above `last` that
+   * wrote a path of `paths` or touched every path, the head itself where
+   * what the revisions wrote is not read, so a write beside what the piece
+   * writes is no overwrite. A piece that never answered for the instance is
+   * tested at the head: an instance no derivation ever wrote is one a client
+   * computed before a serving loop did, which a clean run that left it alone
+   * agrees with.
+   */
+  const overwrittenFromOutside = (
+    id: string,
+    scopeKey: string,
+    head: number,
+    last: number | undefined,
+    paths: CurrencyReadPaths | undefined,
+  ): boolean => {
+    if (last === undefined) {
+      return head > 0 && !isDerivation(head) && derivedBefore(id, scopeKey);
+    }
+    if (head <= last || isDerivation(head)) return false;
+    const touched = touchedSince(context, id, scopeKey, last);
+    const tested = touched === undefined
+      ? undefined
+      : touched.whole || paths === undefined
+      ? head
+      : newestWriteAt(touched, paths);
+    return tested !== undefined && !isDerivation(tested);
+  };
+
   /**
    * Whether every write the commit at `seq` made to the instance
    * `(id, scopeKey)` is one it attributes to a run at the scope key `slice`.
@@ -1729,19 +2237,30 @@ export const storeCurrencyRecords = (
    * instance as one that holds what the slice's run left. Where another
    * slice's run wrote it in between, what the slice's run then wrote may
    * have been prompted by that write, and is not counted.
+   *
+   * An input changed where a revision above its row is ahead of the row,
+   * and a revision from outside of an instance the slice vouched for
+   * prompted it where it is ahead of the vouch row. `undecided` is returned
+   * where nothing else says no and an input's revisions pass
+   * `REVISION_LIMIT`.
    */
   const wroteAgainUnprompted = (
     ref: SliceRef,
     decides: readonly CurrencyInstance[],
-  ): boolean => {
+  ): "yes" | "no" | "undecided" => {
     /** The instances at its own key the slice vouched for. */
     const vouched = (statements.selectVouches.all({
       branch,
       slice: ref.slice,
       piece: ref.piece,
-    }) as Array<{ id: string; seq: number; held: number }>).filter((row) =>
-      row.held === 1
-    ).map(({ id, seq }) => ({ id, scopeKey: ref.slice, seq }));
+    }) as Array<
+      { id: string; seq: number; held: number; paths: string | null }
+    >).filter((row) => row.held === 1).map(({ id, seq, paths }) => ({
+      id,
+      scopeKey: ref.slice,
+      seq,
+      paths: rowPathsOf(paths),
+    }));
 
     /** The instances at another key it answered for that were written since. */
     const decided = (statements.selectDecidesBehind.all({
@@ -1750,19 +2269,30 @@ export const storeCurrencyRecords = (
       piece: ref.piece,
     }) as Array<{ id: string; instance_key: string; seq: number }>).map((
       { id, instance_key, seq },
-    ) => ({ id, scopeKey: instance_key, seq }));
+    ) => ({ id, scopeKey: instance_key, seq, paths: undefined }));
 
     // A revision that is no derivation is a change from outside, and
-    // whatever the piece wrote after it was prompted.
-    for (const { id, scopeKey, seq } of [...vouched, ...decided]) {
-      const above = revisionsAbove(id, scopeKey, seq);
-      if (above.some((revision) => !isDerivation(revision))) return false;
+    // whatever the piece wrote after it was prompted, where it wrote what
+    // the piece writes.
+    for (const { id, scopeKey, seq, paths } of [...vouched, ...decided]) {
+      for (const revision of revisionsAbove(id, scopeKey, seq)) {
+        if (isDerivation(revision)) continue;
+        const touched = touchedSince(
+          context,
+          id,
+          scopeKey,
+          revision - 1,
+          revision,
+        );
+        if (touched === undefined || isAhead(touched, paths)) return "no";
+      }
     }
     const written = new Set(
       (statements.selectWrites.all({ branch, piece: ref.piece }) as Array<
         { id: string }
       >).map((row) => row.id),
     );
+    let undecided = false;
     // What decided the instance was read by the slice at its key, or by a
     // broader one it is resolved under.
     for (const slice of sliceChain(ref.slice)) {
@@ -1773,6 +2303,7 @@ export const storeCurrencyRecords = (
       }) as Array<
         { entity_space: string; entity: string; entity_scope_key: string } & {
           seq: number;
+          paths: string | null;
         }
       >;
       for (const row of reads) {
@@ -1788,7 +2319,7 @@ export const storeCurrencyRecords = (
           if (
             imported === undefined || imported.head > row.seq ||
             imported.stale !== 0
-          ) return false;
+          ) return "no";
           continue;
         }
         if (written.has(row.entity)) {
@@ -1805,32 +2336,41 @@ export const storeCurrencyRecords = (
                 scopeKey: row.entity_scope_key as ScopeKey,
                 seq: row.seq,
               }) === null
-          ) return false;
+          ) return "no";
           continue;
         }
-        if (headOf(row.entity, row.entity_scope_key) > row.seq) return false;
+        const change = inputChange(row);
+        if (change === "changed") return "no";
+        undecided ||= change === "undecided";
       }
     }
 
     /**
-     * Whether the instance holds another document than it did at `seq`. A
-     * start derives every output of a piece afresh, those of a slice that
-     * was current among them, so an instance written again as it stood is
-     * no sign that the stored value was stale. A stored value can hold a
-     * link, a byte sequence or another special object, which keeps its
-     * state out of its properties, so the comparison is the one that
-     * decides those by content.
+     * Whether the instance holds another document than it did at `seq`, at
+     * the paths its row names and at every root field a write to which
+     * touches every path. A start derives every output of a piece afresh,
+     * those of a slice that was current among them, so an instance written
+     * again as it stood is no sign that the stored value was stale. A stored
+     * value can hold a link, a byte sequence or another special object,
+     * which keeps its state out of its properties, so the comparison is the
+     * one that decides those by content.
      */
     const differs = (
-      { id, scopeKey, seq }: CurrencyInstance & { seq: number },
+      { id, scopeKey, seq, paths }: CurrencyInstance & {
+        seq: number;
+        paths: CurrencyReadPaths | undefined;
+      },
     ): boolean =>
       headOf(id, scopeKey) > seq &&
       !fabricAwareEqual(
-        read(engine, { id, scopeKey: scopeKey as ScopeKey, seq }),
-        read(engine, { id, scopeKey: scopeKey as ScopeKey }),
+        fieldsAt(
+          read(engine, { id, scopeKey: scopeKey as ScopeKey, seq }),
+          paths,
+        ),
+        fieldsAt(read(engine, { id, scopeKey: scopeKey as ScopeKey }), paths),
       );
 
-    return vouched.some(differs) ||
+    const wrote = vouched.some(differs) ||
       decided.some((slot) =>
         decides.some(({ id, scopeKey }) =>
           id === slot.id && scopeKey === slot.scopeKey
@@ -1839,6 +2379,47 @@ export const storeCurrencyRecords = (
           writtenAs(slot.id, slot.scopeKey, revision, ref.slice)
         ) && differs(slot)
       );
+    return !wrote ? "no" : undecided ? "undecided" : "yes";
+  };
+
+  /**
+   * Whether a revision of the instance `row` read is ahead of the row: one
+   * wrote a path the row names or touched every path. `undecided` where
+   * that is not read because the revisions pass `REVISION_LIMIT`. A row
+   * that names no one instance is decided against each instance of its
+   * document that changed.
+   */
+  const inputChange = (
+    row: {
+      entity: string;
+      entity_scope_key: string;
+      seq: number;
+      paths: string | null;
+    },
+  ): "changed" | "unchanged" | "undecided" => {
+    if (headOf(row.entity, row.entity_scope_key) <= row.seq) {
+      return "unchanged";
+    }
+    const paths = rowPathsOf(row.paths);
+    if (paths === undefined) return "changed";
+    const instances = row.entity_scope_key === ANY_INSTANCE
+      ? (statements.selectInstancesChangedAbove.all({
+        branch,
+        id: row.entity,
+        seq: row.seq,
+      }) as Array<{ scope_key: string }>).map(({ scope_key }) => scope_key)
+      : [row.entity_scope_key];
+    let undecided = false;
+    for (const instance of instances) {
+      // Each instance asked about has a revision above the row.
+      const touched = touchedSince(context, row.entity, instance, row.seq);
+      if (touched?.whole === true && touched.reason === "revisions") {
+        undecided = true;
+      } else if (touched !== undefined && isAhead(touched, paths)) {
+        return "changed";
+      }
+    }
+    return undecided ? "undecided" : "unchanged";
   };
 
   engine.database.transaction(() => {
@@ -1888,11 +2469,21 @@ export const storeCurrencyRecords = (
         decides: slice.decides ?? [],
       }))
     ).filter(({ ref }) => rowOf(context, ref)?.was_clean === 1);
-    result.falseClean = [
+    const verdicts = wasClean.map(({ ref, decides }) => ({
+      piece: ref.piece,
+      verdict: wroteAgainUnprompted(ref, decides),
+    }));
+    const falseClean = new Set(
+      verdicts.filter(({ verdict }) => verdict === "yes").map(({ piece }) =>
+        piece
+      ),
+    );
+    result.falseClean = [...falseClean];
+    result.falseCleanUndecided = [
       ...new Set(
-        wasClean.filter(({ ref, decides }) =>
-          wroteAgainUnprompted(ref, decides)
-        ).map(({ ref }) => ref.piece),
+        verdicts.filter(({ piece, verdict }) =>
+          verdict === "undecided" && !falseClean.has(piece)
+        ).map(({ piece }) => piece),
       ),
     ];
 
@@ -1912,8 +2503,11 @@ export const storeCurrencyRecords = (
         >;
         for (const { id } of before) context.touched.ids.add(id);
       }
-      statements.deleteUnder.run({ branch, piece });
       statements.deleteWrites.run({ branch, piece });
+      // A record names the pieces whose start instantiated this one in the
+      // recording runtime, which is evidence that they enclose it and never
+      // that another piece does not: a piece a load starts alone names none.
+      // So the rows are added to and never replaced.
       for (const root of record.under) {
         if (root !== piece) statements.insertUnder.run({ branch, piece, root });
       }
@@ -1944,9 +2538,9 @@ export const storeCurrencyRecords = (
             branch,
             slice: slice.key,
             piece,
-          }) as Array<{ id: string; seq: number; held: number }>).map((
-            row,
-          ) => [row.id, row]),
+          }) as Array<
+            { id: string; seq: number; held: number; paths: string | null }
+          >).map((row) => [row.id, row]),
         );
         const vouching = new Set(slice.vouches);
         for (const [id, row] of lastVouches) {
@@ -1974,18 +2568,7 @@ export const storeCurrencyRecords = (
         // has said where the instance stands.
         let foreign = false;
         let behindSource = false;
-        // The piece's own result document is an input of every slice of it:
-        // its pattern pointer decides what the piece computes.
-        const reads: CurrencyRead[] = [
-          {
-            space: batch.space,
-            id: piece,
-            scopeKey: SPACE_SLICE,
-            derived: false,
-          },
-          ...slice.reads,
-        ];
-        for (const read of reads) {
+        for (const read of readsOfSlice(piece, slice.reads)) {
           const local = read.space === batch.space;
           const at = local
             ? standingOf(read.id, read.scopeKey)
@@ -2008,6 +2591,15 @@ export const storeCurrencyRecords = (
               foreign = true;
             } else if (read.seq < imported.head) behindSource = true;
           }
+          const paths = storedPathsOf(read.paths);
+          if (paths.whole !== undefined) {
+            counts.rowsWhole[paths.whole] = (counts.rowsWhole[paths.whole] ??
+              0) + 1;
+          }
+          if (paths.shortened) counts.rowsShortened += 1;
+          if (paths.encoded !== null) {
+            counts.bytes += textEncoder.encode(paths.encoded).length;
+          }
           statements.insertRead.run({
             branch,
             slice: slice.key,
@@ -2017,12 +2609,22 @@ export const storeCurrencyRecords = (
             entity_scope_key: read.scopeKey,
             derived: read.derived ? 1 : 0,
             seq: at.seq,
+            paths: paths.encoded,
           });
         }
         for (const id of slice.vouches) {
+          const declared = slice.vouchPaths?.[id];
+          const { encoded } = storedPathsOf(
+            declared === undefined
+              ? undefined
+              : { deep: declared, shallow: [] },
+          );
+          if (encoded !== null) {
+            counts.bytes += textEncoder.encode(encoded).length;
+          }
           const at = standingOf(id, slice.key);
           unseen ||= at.unseen;
-          const last = lastVouches.get(id)?.seq;
+          const last = lastVouches.get(id);
           if (at.unseen) {
             // A record taken below a commit to the instance answers for it
             // at no seq. Its row keeps the seq the piece last answered at,
@@ -2035,27 +2637,32 @@ export const storeCurrencyRecords = (
                 slice: slice.key,
                 piece,
                 id,
-                seq: last,
+                seq: last.seq,
+                paths: encoded,
               });
             }
             continue;
           }
-          // A head no derivation put there, above the seq the piece last
-          // answered for the instance at, or on an instance a derivation
-          // had written, is an overwrite from outside, which the piece's
-          // writer did not answer: it reads nothing it writes, so the
-          // change did not wake it. An instance no derivation ever wrote
-          // is one a client computed before a serving loop did, which a
-          // clean run that left it alone agrees with.
-          const outside = at.seq > 0 && !isDerivation(at.seq) &&
-            (last === undefined ? derivedBefore(id, slice.key) : at.seq > last);
+          const outside = overwrittenFromOutside(
+            id,
+            slice.key,
+            at.seq,
+            last?.seq,
+            // The row this replaces names what the piece wrote when it last
+            // answered for the instance, which an overwrite since would have
+            // overwritten.
+            last === undefined
+              ? rowPathsOf(encoded)
+              : unionPaths(rowPathsOf(encoded), rowPathsOf(last.paths)),
+          );
           overwritten ||= outside;
           statements.upsertVouch.run({
             branch,
             slice: slice.key,
             piece,
             id,
-            seq: outside ? last ?? 0 : at.seq,
+            seq: outside ? last?.seq ?? 0 : at.seq,
+            paths: encoded,
           });
         }
         // The broader slots the slice's runs wrote are answered for here,
