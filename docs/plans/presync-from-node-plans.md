@@ -69,13 +69,17 @@ result cell under the child's result schema, and nothing of its inputs. Each
 plan's write targets are synced under the schema their output binding
 carries. Beside the plans it names the argument document whole under no
 schema, the derived internal cells of the pattern and of every nested
-instance, the result under the pattern's result schema with the positions
-its author declared opaque kept opaque (`resultLoadSchemaFor()`), the
-result's `[UI]` where the pattern returns one and that schema does not
-declare it, and the policy manifests the pattern names. A pattern's result
-schema describes an opaque position by the shape of what the position refers
-to, which is what a reader of the result is given, so a load under that
-schema as it stands reads every document such references name. Once those have landed it names what the
+instance, the result, the result's `[UI]` where the pattern returns one and
+the result schema does not declare it, and the policy manifests the pattern
+names. The result is loaded under the schema `resultLoadSchemaFor()` returns:
+the result schema the pattern's author declared, with the positions declared
+opaque still marked, so that the load stops at them. A pattern's
+`resultSchema` describes an opaque position by the shape of what the position
+refers to, which is what a reader of the result is given, and a load under
+it reads every document such references name. That is the schema
+`resultLoadSchemaFor()` falls back to for a pattern no builder in the realm
+made, which carries no declared schema, so such a pattern's result is loaded
+through its opaque positions. Once those have landed it names what the
 plans' reads reach in other spaces (`#syncCrossSpaceReads`), the list
 coordinators' children and the cells those children own
 (`#syncResumeListChildren`), and what the nested instances' nodes read
@@ -97,7 +101,9 @@ with is set up again by its parent's start, and that setup judges every slot
 its stored argument holds against the new argument schema, slots no plan
 reads among them. Once the round's syncs have landed, such an instance's
 stored argument has its direct link targets, and the result document owning
-each, named the way the root's are (`#syncStoredArgumentLinkTargets`).
+each, named by the same walk (`#syncStoredArgumentLinkTargets`), and with no
+schema, so that a link at an opaque position is named too: the setup judges
+the slot against another argument schema, under which it may not be opaque.
 
 `runSynced` runs the same pre-sync before setup. On a fresh start the result
 document has no `argument` meta link yet, so the plans bind against an

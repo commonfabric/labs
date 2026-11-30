@@ -1754,41 +1754,53 @@ export function selectorSchemaForLink(
   schema: JSONSchema | undefined,
 ): JSONSchema | false {
   if (!isObjectOrArray(schema)) return schema ?? false;
-  // A write-only handle reads nothing, so the target is asked for as a
-  // document and under no schema: a write through the handle needs the
-  // document it lands in, and nothing that document links to.
-  if (
-    ContextualFlowControl.getAsCellKind(
-      ContextualFlowControl.getAsCellValues(schema).at(0),
-    ) === "writeonly"
-  ) return false;
   if (!isDeepFrozen(schema)) return withoutOuterHandles(schema);
   const interned = internSchema(schema);
   let remembered = selectorSchemasForLinks.get(interned);
   if (remembered === undefined) {
-    remembered = internSchema(withoutOuterHandles(interned));
+    const selected = withoutOuterHandles(interned);
+    remembered = selected === false ? false : internSchema(selected);
     selectorSchemasForLinks.set(interned, remembered);
   }
   return remembered;
+}
+
+/** Whether `schema`'s outermost handle is a write-only one. */
+function isWriteOnlyHandle(schema: JSONSchema): boolean {
+  return isObjectOrArray(schema) &&
+    ContextualFlowControl.getAsCellKind(
+        ContextualFlowControl.getAsCellValues(schema).at(0),
+      ) === "writeonly";
 }
 
 /**
  * Helper for `selectorSchemaForLink()`, which returns `schema` rebuilt
  * without its outermost handle boundary, at its root and at the root of each
  * `anyOf`/`oneOf` branch.
+ *
+ * A write-only handle reads nothing, so it asks for nothing of the target but
+ * the document: a write through the handle needs the document it lands in,
+ * and nothing that document links to. At the root that is `false`, the
+ * selector of a document under no schema. A union branch that is one is left
+ * out, and a union left with no branch is `false` as well.
  */
-function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj {
+function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj | false {
+  if (isWriteOnlyHandle(schema)) return false;
   const unwrapped = unwrapOuterHandle(schema);
+  let emptied = false;
   const branches = (key: "anyOf" | "oneOf"): Partial<JSONSchemaObj> => {
     const list = unwrapped[key];
     if (!Array.isArray(list)) return {};
+    const read = list.filter((branch) => !isWriteOnlyHandle(branch));
+    if (read.length === 0 && list.length > 0) emptied = true;
     return {
-      [key]: list.map((branch) =>
+      [key]: read.map((branch) =>
         isObjectOrArray(branch) ? unwrapOuterHandle(branch) : branch
       ),
     };
   };
-  return { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  const rebuilt = { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  return emptied ? false : rebuilt;
 }
 
 /** `schema` with its outermost `asCell` boundary removed, if it has one. */

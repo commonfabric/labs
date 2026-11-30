@@ -155,6 +155,7 @@ import { MAP_INPUT_SCHEMA } from "./builtins/map.ts";
 import {
   areNormalizedLinksSame,
   createSigilLinkFromParsedLink,
+  declaresOpaqueReference,
   getDerivedInternalCell,
   getDerivedInternalCellLink,
   getMetaCell,
@@ -11586,13 +11587,14 @@ export class Runner {
   ): Promise<void> {
     const home = argumentCell.getAsNormalizedFullLink();
     const targets: Cell<unknown>[] = [];
+    // The schema at a path keeps a reference it ends on, and names its
+    // definitions by the root's.
     const declaredOpaque = (path: readonly string[]): boolean =>
       schema !== undefined &&
-      ContextualFlowControl.getAsCellKind(
-          ContextualFlowControl.getAsCellValues(
-            ContextualFlowControl.getSchemaAtPath(schema, [...path]),
-          ).at(0),
-        ) === "opaque";
+      declaresOpaqueReference(
+        ContextualFlowControl.getSchemaAtPath(schema, [...path]),
+        isObjectOrArray(schema) ? schema.$defs : undefined,
+      );
     const collect = (value: unknown, path: readonly string[]): void => {
       const link = parseLink(value, argumentCell);
       if (link !== undefined) {
