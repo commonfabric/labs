@@ -35,6 +35,11 @@ a pattern later both implement the same shape.
   patterns (a picker for what to place) reads it and shows them from its first
   load, before it has asked anything. A host refreshes it whenever it refreshes
   `entries`.
+- A window is the host's held answer to one blank `page` request: `entries` to
+  the plain one, `standaloneEntries` to the one with `standalone: true`. A
+  narrowing a caller applies by default, before any gesture, gets a window, so
+  its first load has something to show; a narrowing a person picks (a search)
+  goes through `page`.
 - `GetItButton` is the only way to get a pattern. A person's tap appends
   `{requestId, patternId, destination, requestedAt, host}` to the catalog's
   `getItRequests` as a document of its own. Each request's type (`GetItEntry`)
@@ -121,6 +126,10 @@ two windows hold the first `windowSize` (50) of the list and of its standalone
 entries, and `pattern-catalog.test.tsx` pins the behavior through it.
 
 ## Not yet settled
+
+- Windows are named fields. A second narrowing that must show on first load
+  should turn them into one map keyed by the request's narrowing fields, rather
+  than a third named field (`GetItButton` reads titles from every window).
 
 - "Remix of" is text. Linking a step to its original waits for a way to open a
   pattern by id from the catalog.
