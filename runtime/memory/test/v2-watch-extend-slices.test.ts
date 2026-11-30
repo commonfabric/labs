@@ -44,7 +44,7 @@ import {
   trackGraph,
   trackGraphInSlices,
 } from "../v2/query.ts";
-import { Server } from "../v2/server.ts";
+import { Server, SessionRegistry } from "../v2/server.ts";
 import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import {
   afterEach,
@@ -249,6 +249,7 @@ describe("watch extension in slices", () => {
     let whileWaiting: ((turn: number) => Promise<void> | void) | undefined;
     let requests: number;
     let closed: boolean;
+    let registry: SessionRegistry | undefined;
 
     const view: ViewInterest = {
       id: "screen",
@@ -266,6 +267,7 @@ describe("watch extension in slices", () => {
     /** A server whose store is named for `name`, walking in slices or not. */
     const serverNamed = (name: string, slices: boolean, enforced?: URL) =>
       new Server({
+        ...(registry === undefined ? {} : { sessions: registry }),
         ...(enforced === undefined ? {} : { acl: { mode: "enforce" } }),
         store: enforced ?? new URL(`memory://watch-extend-slices-${name}`),
         subscriptionRefreshDelayMs: "manual",
@@ -458,6 +460,7 @@ describe("watch extension in slices", () => {
       requests = 0;
       whileWaiting = undefined;
       closed = false;
+      registry = undefined;
       setServerExecutionConfig(true);
     });
 
@@ -903,6 +906,32 @@ describe("watch extension in slices", () => {
         expect(held.viewSelections.size).toBe(0);
         expect(held.viewSupportResolved).toBeUndefined();
         expect(held.viewSupportGrown).toBe(false);
+      });
+
+      it("returns `false` when the session's views are cleared while the resolution waits", async () => {
+        // A routed context restored afresh has its session's interests
+        // cleared in place, which leaves the session it was and the view the
+        // selection was made for gone.
+        registry = new SessionRegistry();
+        const { viewingServer, session, handle } = await viewing(
+          "select-cleared",
+          true,
+        );
+        server = viewingServer;
+        whileWaiting = (turn) => {
+          if (turn === 3) {
+            registry!.clearRoutedInterests(SPACE, session.opened.sessionId);
+          }
+        };
+
+        const accepted = await selectThree(server, handle);
+
+        expect(accepted).toBe(false);
+        expect(turns).toBe(3);
+        const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
+        expect(held.ownerConnectionId).not.toBeNull();
+        expect(held.viewSelections.size).toBe(0);
+        expect(held.viewSupportResolved).toBeUndefined();
       });
 
       it("returns `false` when the session is resumed elsewhere while the resolution waits", async () => {
