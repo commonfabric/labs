@@ -63,8 +63,24 @@ view's do. The planner walks nothing for it and selects nothing, and sends one
 plan marked `settled` once the serving loop owes nothing it knows of
 ([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)).
 A `read` view needs a server that accepts that mode, and no matching component
-contract, and it holds no handler observations. `pullFromServer()` returns `false`
-from a server that refuses the mode or has no view protocol.
+contract, and it holds no handler observations. `pullFromServer()` returns
+`settled` once that plan arrives, and `unasked` from a server that refuses the
+mode or has no view protocol.
+
+A space can be left with no serving loop that will start for the view, as one
+whose serving worker reached its heap limit is. The server then marks every
+plan of a view on the space `unserved`, with the reason
+([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)),
+in the plan the registration returns or in a later plan-only frame, and
+`pullFromServer()` returns `unserved` with it rather than wait for a plan that
+will never be marked `settled`. What the client reads then is what the store
+holds, which may be stale. `registerServedRead()` returns the registered view
+itself, for a reader that waits on something else while holding it: its
+`unserved` signal aborts when the mark arrives, which ends the CLI's wait for
+the space's watermark, and its `outcome()` reports `unserved` once any plan has
+said so, even after a `settled` one. Once a commit or a pattern-lifecycle verb
+places the space again, the mark is cleared, and a read made then settles as
+usual.
 
 Any runtime can make such a read. It does not depend on the web client class or
 on view-scoped replication being requested for the runtime.

@@ -136,6 +136,7 @@ import {
   type StreamLinkRef,
   type SyncCrossing,
   type TransactRequest,
+  type UnservedReason,
   type V2Error,
   type ViewInterest,
   type ViewPlan,
@@ -4213,6 +4214,12 @@ export class Server {
    * host per process.
    */
   #serverExecutionObserver: ServerExecutionObserver | undefined;
+
+  /**
+   * The spaces no serving loop serves, each with why, as the process's
+   * serving loop last said (`setSpaceUnserved()`).
+   */
+  readonly #unservedSpaces = new Map<string, UnservedReason>();
 
   /**
    * The spaces each space has told nothing since they last pulled from it
@@ -9929,10 +9936,12 @@ export class Server {
 
   /**
    * Publishes eligibility only with the document frame that supplies its
-   * inputs; the frame carries the plans a changed selection owed.
+   * inputs; the frame carries the plans a changed selection, or a change of
+   * whether a serving loop serves the space (`setSpaceUnserved()`), owed.
    */
   #attachViewPlans(session: SessionState, sync: SessionSync): void {
     session.viewPlansPending = false;
+    const unserved = this.#unservedSpaces.get(session.space);
     sync.viewPlans = session.views.map((view) => {
       const selection = session.viewSelections.get(view.id);
       return {
@@ -9940,6 +9949,7 @@ export class Server {
         revision: view.revision,
         generation: selection?.generation ?? 0,
         ...(selection?.settled === true ? { settled: true as const } : {}),
+        ...(unserved === undefined ? {} : { unserved }),
         eligibleActions: [...(selection?.eligibleActions ?? [])],
         pieces: [...(selection?.pieces ?? [])],
         inputs: [...(selection?.inputs ?? [])],
@@ -14569,6 +14579,30 @@ export class Server {
         }
       }
     }
+  }
+
+  /**
+   * Records that no serving loop serves `space`, and why, or with `undefined`
+   * that one may again. Every view on the space carries the reason in its
+   * plan while the record stands (`ViewPlan.unserved`), a view registered
+   * meanwhile in the plan its registration returns, and each session holding
+   * a view on the space is sent its plans again when the record changes. It
+   * places, starts and parks nothing: what serves the space is the serving
+   * loop's to decide, and this only reports what it decided.
+   */
+  setSpaceUnserved(space: string, reason: UnservedReason | undefined): void {
+    if (this.#unservedSpaces.get(space) === reason) return;
+    if (reason === undefined) this.#unservedSpaces.delete(space);
+    else this.#unservedSpaces.set(space, reason);
+    let viewing = false;
+    for (const session of this.#sessions.sessionsForSpace(space)) {
+      if (session.views.length === 0) continue;
+      session.viewPlansPending = true;
+      viewing = true;
+    }
+    // A pass in which the space's documents count as untouched sends each
+    // viewing session a frame of its plans alone.
+    if (viewing) this.markSpaceDirty(space, []);
   }
 
   /**

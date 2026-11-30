@@ -142,7 +142,17 @@ execution observer and decides which worker serves which space:
     The commits the worker had taken or was owed place nothing. Each such
     placement waits out the failure-park backoff, counted across the workers
     the space has had ended at the limit; a committed wave does not clear
-    that count.
+    that count. Until a placement is owed, the pool has the memory server
+    record that no serving loop serves the space (`Server.setSpaceUnserved()`,
+    reason `heap-limit`), and every view on it is told so in its plan
+    ([protocol.md §3](protocol.md#3-subscription-and-push)): a `read` view
+    registered then gets the mark in the plan its registration returns, and
+    one registered before the worker failed gets it in a plan-only frame. A
+    one-shot read therefore ends with what the store holds, marked as
+    possibly stale, rather than waiting for a settle no loop will make. The
+    mark is cleared when a commit owes the space a placement, when a placement
+    places it, and when the pool closes; no demand, view or session places
+    it.
   - Spaces that shared the worker are each placed again on a worker of
     their own, past `maxWorkers` if need be, and no other space joins those
     workers. The one that grows then ends a worker nothing else is on, and

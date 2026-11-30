@@ -1,0 +1,1 @@
+{"date":"2026-11-30","from":{"k":"unit","s":"cli","n":"piece-library > pullServed() > throws any other failure to read the authored boundary, and pulls nothing"},"to":{"k":"unit","s":"cli","n":"piece-library > pullServed() > throws any other failure to read the authored boundary, and warns of nothing"}}

@@ -2808,7 +2808,9 @@ describe("Home chat manager's people", () => {
           (value) => value?.length === spaces.length,
           { stuckLabel: "every room listed" },
         );
-        expect(await pullFromServer(runtime, rooms)).toBe(true);
+        expect(await pullFromServer(runtime, rooms)).toEqual({
+          outcome: "settled",
+        });
         const homeRuntime = serving.get(owner.did())!;
         await homeRuntime.idle();
 
@@ -2894,11 +2896,15 @@ describe("Home's Social spaces list", () => {
           `did:key:social-list-${name}`
         );
         await registerAll(runtime, home, spaces.slice(0, 1));
-        expect(await pullFromServer(runtime, list)).toBe(true);
+        expect(await pullFromServer(runtime, list)).toEqual({
+          outcome: "settled",
+        });
         const homeRuntime = serving.get(owner.did())!;
         const forOne = nodeCount(homeRuntime);
         await registerAll(runtime, home, spaces.slice(1));
-        expect(await pullFromServer(runtime, list)).toBe(true);
+        expect(await pullFromServer(runtime, list)).toEqual({
+          outcome: "settled",
+        });
         const saved = await home.key("sharedSpaces").key("view").pull();
 
         expect(saved.status === "ready" ? saved.saved.length : 0).toBe(3);
@@ -2928,7 +2934,9 @@ describe("Home's Social spaces list", () => {
         tab!.withTx(tx).set("social-spaces");
       });
       expect(error).toBeUndefined();
-      expect(await pullFromServer(runtime, list)).toBe(true);
+      expect(await pullFromServer(runtime, list)).toEqual({
+        outcome: "settled",
+      });
       const text = await renderedText(runtime, list);
 
       for (const space of spaces) expect(text).toContain(space);

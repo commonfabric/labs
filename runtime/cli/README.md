@@ -3104,12 +3104,21 @@ server that does not report which commits are authored gets no such wait, and
 the command says so on stderr, since the read may not show a run a send just
 started.
 
-A pull then asks the server for the value, as a client rendering it would, and
+A pull also asks the server for the value, as a client rendering it would, and
 waits until the serving loop has settled with that demand included
-(`pullFromServer()`, `docs/features/view-scoped-client-replication.md`), so a
-derived value nothing else was demanding is current when it is read. A server
-with no view protocol, or one that predates `read` views, gets no such request:
-the command says so on stderr and reads what the server has stored.
+(`registerServedRead()`, `docs/features/view-scoped-client-replication.md`), so
+a derived value nothing else was demanding is current when it is read. It
+registers that request before the wait for the head. A server with no view
+protocol, or one that predates `read` views, gets no such request: the command
+says so on stderr and reads what the server has stored.
+
+A space can have no serving loop that will start for the read: one whose serving
+worker was stopped after its heap reached its limit is served again only when a
+commit or a pattern-lifecycle verb names it. The server says so in answer to the
+request, at once or when the worker stops during the wait, and the command stops
+waiting for either step, warns on stderr that the space is not being served and
+that the value may be stale, and reads what the server has stored. The command
+still succeeds.
 
 `cf piece step` is therefore only a pull, and writes nothing, and `--step` on
 `cf

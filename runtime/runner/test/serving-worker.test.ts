@@ -36,6 +36,7 @@ import { ModuleCompilerPool } from "../src/harness/module-compiler-pool.ts";
 import { setCompileCacheRuntimeVersionForTesting } from "../src/compilation-cache/cell-cache.ts";
 import { readWatermarkSeq } from "../src/executor/watermark-engine.ts";
 import { Runtime, type RuntimeOptions } from "../src/runtime.ts";
+import { pullFromServer } from "../src/served-read.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
@@ -530,6 +531,63 @@ describe("serving-worker", () => {
       failed: 1,
       heapStopped: 0,
     });
+  });
+
+  it("answers a read of the space a worker ended at its heap limit left unplaced with what the store holds and the `unserved` mark, and a read once a commit places it again with the fresh worker's settle", async () => {
+    const workerModule = new URL(
+      "./fixtures/serving-worker-that-grows.ts",
+      import.meta.url,
+    );
+    workerModule.searchParams.set("marker", `${directory}/grew`);
+    await start({ workerModule, heapLimitMb: 160, watchdogIntervalMs: 200 });
+    await startParent(space, 1);
+    await closures.matching((entry) =>
+      entry.cause === "failed" && entry.spaces.includes(space)
+    );
+
+    // The space is left unplaced, so no loop will ever settle a read of it:
+    // the read returns at the mark rather than waiting.
+    const reader = newClient();
+    const argument = reader.getCell<{ n: number }>(space, "worker-arg");
+    await argument.sync();
+    expect(
+      await withStuckNet(
+        pullFromServer(reader, argument),
+        "the read of the unplaced space",
+      ),
+    ).toEqual({ outcome: "unserved", reason: "heap-limit" });
+    expect(argument.get()).toEqual({ n: 1 });
+    expect(worker.stats().workers).toMatchObject({
+      serving: 0,
+      heapStopped: 1,
+    });
+
+    // A commit places it again, and the same reader's read then settles on
+    // the fresh worker's derivation, reaching it through its subscription.
+    const writer = newClient();
+    const written = writer.getCell<{ n: number }>(space, "worker-arg");
+    await written.sync();
+    const tx = writer.edit();
+    written.withTx(tx).set({ n: 2 });
+    expect((await tx.commit().settled).error).toBeUndefined();
+    const result = reader.getCell<{ total: number }>(
+      space,
+      "worker-result",
+      TOTAL_SCHEMA,
+    );
+    await result.sync();
+    expect(
+      await withStuckNet(
+        pullFromServer(reader, result),
+        "the read of the space placed again",
+      ),
+    ).toEqual({ outcome: "settled" });
+    await waitForCellValue(
+      reader,
+      result,
+      (value: { total: number } | undefined) => value?.total === 3,
+      { stuckLabel: "the reader's total to reach 3 once the space is served" },
+    );
   });
 
   it("writes the error as the consequence of the event whose handler ran past the watchdog, runs that handler on no later worker, and runs the space's next event", async () => {
