@@ -2337,7 +2337,13 @@ export async function setPieceSlug(
     options?.sourceScope,
     deps,
   );
-  await timeCliPhase("setPieceSlug.source.sync", () => source.sync());
+  // The source's document alone: binding a name reads where the source is,
+  // and a load under the schema of the position it names reads what the
+  // position holds, which for a collection is every member.
+  await timeCliPhase(
+    "setPieceSlug.source.sync",
+    () => source.asSchema(false).sync(),
+  );
   try {
     await timeCliPhase(
       "setPieceSlug.setSlugLink",
