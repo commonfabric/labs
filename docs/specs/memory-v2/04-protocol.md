@@ -2924,7 +2924,9 @@ lock covers each complete turn, so a transaction arriving during fan-out for
 its space waits for that fan-out to finish.
 
 A server may walk a `session.watch.set` in slices (the experimental
-[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)).
+[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)),
+and with it the roots a `session.watch.add` adds to a session that holds
+views and the delivery a planner's selection resolves.
 The request then holds its space's publication lock from before its walk to its
 response, whether or not its session holds views, and gives up the thread
 between slices: frames for other spaces are handled while it waits, and
@@ -2936,11 +2938,15 @@ with three differences that follow from other work running part way through it:
   while the walk waits. The walk reads each document as it stands when the walk
   reaches it, so before the request builds its sync it refreshes what it walked
   by the documents marked dirty since, and the sync it sends is of the store
-  after that commit. A commit whose marks arrive later is delivered by the
-  fan-out those marks schedule
+  after that commit. A graph the session already held, which an addition
+  leaves as it is, is not refreshed by the request: what the commit changed in
+  it is delivered by the next fan-out, as it is for any other session. A
+  commit whose marks arrive later is delivered by the fan-out those marks
+  schedule
 - a session replaced, closed, or left without its authority or its `READ`
   capability while the walk waited is refused, with `SessionError` for the
-  first two, and nothing of the walk is kept
+  first two, and nothing of the walk is kept. A selection whose view is no
+  longer the one it was made for is not installed
 - a graph walked across such a commit is not kept for other sessions to share
 
 The remaining ordering contract is
