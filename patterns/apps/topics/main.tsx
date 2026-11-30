@@ -15,6 +15,7 @@ import {
   NAME,
   pattern,
   type PerSession,
+  type PerUser,
   type ReadonlyCell,
   Stream,
   UI,
@@ -527,7 +528,7 @@ export function activityOrderOf(
  * card list is a mapped sub-pattern, so any helper call or conditional in the
  * card's JSX — `snippet(card.body)`, `topicAuthorLabel(card.createdBy)`,
  * `whenLabel(...)`, `x ? <a/> : null` — becomes a computed cell of its own,
- * minted per card, persisted per session and watched by every reader. On the
+ * minted per card, persisted per user and watched by every reader. On the
  * Topics board that was six computed documents a card, 934 cards deep, and
  * the commits that re-persisted them on every headless survey. Deriving the
  * strings here, in one lift over the board, is the same bound the mention
@@ -575,17 +576,17 @@ export interface CardSource {
 }
 
 /**
- * How many cards a session shows at first, and how many each press of "Show
+ * How many cards a user is shown at first, and how many each press of "Show
  * more…" adds: the most recently active topics, a page at a time.
  *
- * Every card a session shows is an instance of the card list's mapped
+ * Every card a user is shown is an instance of the card list's mapped
  * sub-pattern, and a browser rendering the list watches each instance. Under
  * server execution each watched instance is demand, so the server starts every
  * card, and the topic it links to, for every viewer. Unbounded, that is the
  * whole board per viewer: on a copy of the team's board at 3,441 topics, one
- * viewer took a serving worker past its 8 GB heap limit. So a session starts
- * at one page and holds more only once it asks for them, and what it asks for
- * grows no other session's list.
+ * viewer took a serving worker past its 8 GB heap limit. So a user starts at
+ * one page and holds more only once they ask for them, and what one user asks
+ * for grows no other user's list.
  */
 export const CARD_PAGE = 50;
 
@@ -603,7 +604,7 @@ export function byActivity<T extends { value: CardSource }>(
 
 /**
  * The rows of every card the board can show, most recently active first, from
- * the topics as cells. A session shows the first of them, as many as
+ * the topics as cells. A user is shown the first of them, as many as
  * `cardsShown()` says.
  *
  * Each topic is read ONCE, into a plain value, and sorted and rendered from
@@ -651,8 +652,8 @@ export function cardRowsOf(
 
 /**
  * Every card's row, derived once for the whole board. It reads nothing of any
- * session, so it runs at space scope, once per change to the board, and every
- * session's page is a prefix of what it returns.
+ * user or session, so it runs at space scope, once per change to the board,
+ * and every user's page is a prefix of what it returns.
  */
 const cardRowsByActivity = lift(
   (
@@ -661,26 +662,32 @@ const cardRowsByActivity = lift(
 );
 
 /**
- * How many cards a session shows, out of the `count` the board has: as many
- * as it asked for, `shown`, and never more than there are. A session that has
- * not asked yet shows one page, and its `shown` may read as `undefined` until
- * the page it starts at has been stored.
+ * How many cards a user is shown, out of the `count` the board has: as many
+ * as they asked for, `shown`, and never more than there are. A user who has
+ * not asked yet is shown one page, and their `shown` may read as `undefined`
+ * until the page they start at has been stored.
  */
 export function cardsShown(count: number, shown: number | undefined): number {
   return Math.min(count, shown ?? CARD_PAGE);
 }
 
 /**
- * The session's cards: the first `cardsShown()` of every card's row.
+ * The user's cards: the first `cardsShown()` of every card's row.
  *
  * It takes the board's rows as CELLS, as the board-wide derivations take the
  * topics: it reads the list of rows and follows each link to its row, and
  * reads none of the topics behind them. A cell always writes as a link, so
  * what it returns holds the same rows, as links. The cards map keys each card
  * by its row's link, so a card keeps the identity the board-wide derivation
- * gave it wherever its row moves. The list is the session's, as the count it
- * reads is, and the cards mapped from it are stored per session with it, so
- * no session's choice replaces another's.
+ * gave it wherever its row moves.
+ *
+ * The list is the user's, as the count it reads is, and the cards mapped from
+ * it are stored per user with it, so no user's choice replaces another's. A
+ * page load is a new session, and a list stored per session would be derived
+ * and committed again, cards and all, by every load; under server execution a
+ * new session would also find no stored instance of it to be served from, so
+ * its first card would wait for the board to start. Stored per user, a later
+ * session of the same user starts from what an earlier one stored.
  */
 export const shownCardRows = lift(
   (
@@ -688,13 +695,13 @@ export const shownCardRows = lift(
       rows: ReadonlyCell<CardRow>[] | Default<[]>;
       shown: number | undefined;
     },
-  ): PerSession<CardRow[]> => {
+  ): PerUser<CardRow[]> => {
     const listed: unknown[] = Array.from(rows);
     return listed.slice(0, cardsShown(listed.length, shown)) as CardRow[];
   },
 );
 
-/** Whether the board has more cards than the session shows. */
+/** Whether the board has more cards than the user is shown. */
 const hasMoreCardsOf = lift(
   (
     { rows, shown }: {
@@ -873,7 +880,10 @@ export const submitProfileTopic = handler<void, {
   newTitle.set("");
 });
 
-/** Shows another page of cards, in the session that asked for it. */
+/**
+ * Shows another page of cards to the user who asked for it, in every session
+ * of theirs.
+ */
 const showMoreCards = handler<void, { shown: Writable<number> }>(
   (_, { shown }) => {
     shown.set((shown.get() ?? CARD_PAGE) + CARD_PAGE);
@@ -882,10 +892,18 @@ const showMoreCards = handler<void, { shown: Writable<number> }>(
 
 export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
   const newTitle = new Writable.perSession("");
-  // How many cards this session shows. The board is read most recently active
-  // first, so a session that wants older topics asks for them a page at a
-  // time, and no other session's list grows with it.
-  const shown = new Writable.perSession(CARD_PAGE);
+  // How many cards this user is shown. The board is read most recently active
+  // first, so a user who wants older topics asks for them a page at a time,
+  // and no other user's list grows with it.
+  //
+  // The name of each paging binding is the name of the document it is stored
+  // in. A board that has run per-session paging holds session instances under
+  // the names that paging used, `shown`, `shownCards` and `hasMoreCards`, and a
+  // document whose broader instance links to a narrower one goes on being
+  // written behind that link: under its old name the button's check still
+  // runs per session. So the user's count, list and check are stored under
+  // names of their own.
+  const userCardCount = new Writable.perUser(CARD_PAGE);
 
   // `.length` alone is what makes this cheap: the shrunk schema declares
   // `items: unknown`, so counting the board expands no topic. Reaching past
@@ -894,17 +912,20 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
   const topicCount = topics.get().length;
   // Derived once for the whole board: the strings each card renders, so the
   // card map mints nothing of its own beyond its two conditionals. Every
-  // session's page is a prefix of these rows, so no session runs the
-  // board-wide walk for itself.
+  // user's page is a prefix of these rows, so no user runs the board-wide walk
+  // for themselves.
   //
   // The binding's name is the name of the document the rows are stored in,
   // and a deployed board holds that document at space scope, where this run
-  // writes it. The session's page reads the session's count, so it is stored
-  // under a name of its own rather than this one.
+  // writes it. The user's page reads the user's count, so it is stored under a
+  // name of its own rather than this one.
   const cards = cardRowsByActivity({ rows: topics });
-  const shownCards = shownCardRows({ rows: cards, shown });
-  const hasMoreCards = hasMoreCardsOf({ rows: cards, shown });
-  const showMore = showMoreCards({ shown });
+  const userCards = shownCardRows({ rows: cards, shown: userCardCount });
+  const userHasMoreCards = hasMoreCardsOf({
+    rows: cards,
+    shown: userCardCount,
+  });
+  const showMore = showMoreCards({ shown: userCardCount });
   // Derived once for the whole board; every topic reads its own row out of it.
   //
   // The binding's name is the name of the document the rows are stored in.
@@ -1039,7 +1060,7 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
           </cf-vstack>
 
           <cf-vstack gap="2" padding="4">
-            {shownCards.map((card) => (
+            {userCards.map((card) => (
               <cf-card>
                 <cf-hstack gap="3" align="center">
                   {card.badge
@@ -1069,7 +1090,7 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
               </cf-card>
             ))}
 
-            {hasMoreCards
+            {userHasMoreCards
               ? (
                 <cf-button
                   id="show-more-cards"

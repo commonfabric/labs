@@ -776,8 +776,8 @@ export default pattern(() => {
         "filed fourth, as active as the third|filed second, never active";
   });
 
-  // A session shows one page of cards until it asks for more, each press adds
-  // a page, and it never shows more cards than the board has.
+  // A user is shown one page of cards until they ask for more, each press adds
+  // a page, and they are never shown more cards than the board has.
   const assert_cards_shown_page_by_page = assert(() =>
     cardsShown(120, undefined) === CARD_PAGE &&
     cardsShown(120, CARD_PAGE + CARD_PAGE) === 2 * CARD_PAGE &&

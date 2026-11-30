@@ -193,36 +193,42 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   The card rows are strings, and that is deliberate: the card list is a mapped
   sub-pattern, and every helper call or conditional in a mapped body —
   `snippet(card.body)`, `topicAuthorLabel(card.createdBy)`, a ternary — compiles
-  to a computed cell of its own, minted per card, persisted per session and
-  watched by every reader. On a board of nine hundred topics that was six
-  computed documents a card on every load. Deriving the strings once, in the
-  board-level lift, is the same bound the mention universe takes: one derivation
-  pays the board-wide walk, once per change, in place of every card paying it on
-  every load. The card keeps only the two conditionals it cannot precompute (the
-  badge and the snippet line are present or absent).
+  to a computed cell of its own, minted per card, persisted per user and watched
+  by every reader. On a board of nine hundred topics that was six computed
+  documents a card on every load. Deriving the strings once, in the board-level
+  lift, is the same bound the mention universe takes: one derivation pays the
+  board-wide walk, once per change, in place of every card paying it on every
+  load. The card keeps only the two conditionals it cannot precompute (the badge
+  and the snippet line are present or absent).
 
-  A session shows the board's cards a page at a time, `CARD_PAGE` (50) of them
+  A user is shown the board's cards a page at a time, `CARD_PAGE` (50) of them
   at first, because each card costs a piece per viewer, not just a row. Every
   card is an instance of the mapped sub-pattern, and a browser rendering the
   list watches each one. Under server execution each watched instance is demand,
   so the server starts every card, and the topic it links to, for every viewer.
   On a copy of the team's board at 3,441 topics, one viewer of the unbounded
   list took a serving worker past its 8 GB heap limit. While the board holds
-  more topics than the session shows, a "Show more…" button adds another page.
-  The page bounds what a session shows and demands, not the board-wide
+  more topics than the user is shown, a "Show more…" button adds another page.
+  The page bounds what a user is shown and demands, not the board-wide
   derivation: `cardRowsByActivity` builds the rows of every topic, not only of
-  those a session shows, once per change to the board, since a session may ask
-  for any number of them.
+  those a user is shown, once per change to the board, since a user may ask for
+  any number of them.
 
-  How many cards a session shows is that session's own count, a
-  `Writable.perSession`, so a press in one session grows no other session's list
-  and starts no cards for it. The count reaches no board-wide work: the
-  session's list is the first rows of the one `cardRowsByActivity` builds, so a
-  session reads the list of rows and follows each link to its row, reads none of
-  the topics behind them, and holds each row it shows as a link to it. That
-  list, and the cards mapped from it, are stored per session, which is what
-  keeps each session's cards its own; a page load is a new session, so it starts
-  at one page again.
+  How many cards a user is shown is that user's own count, a `Writable.perUser`,
+  so a press grows the list in every session of that user's, open or opened
+  later, and grows no other user's list or starts cards for them. The count
+  persists: once a user has pressed, each later page load of theirs shows the
+  pages they asked for. The count reaches no board-wide work: the user's list is
+  the first rows of the one `cardRowsByActivity` builds, so it reads the list of
+  rows and follows each link to its row, reads none of the topics behind them,
+  and holds each row it shows as a link to it. That list, and the cards mapped
+  from it, are stored per user. A page load is a new session, so a list stored
+  per session would be derived and committed again, cards and all, by every
+  load, and under server execution a new session would find no stored instance
+  of it to be served from, so its first card would wait for the board to start.
+  Stored per user, a new session of a user who has loaded the board before is
+  served what an earlier session stored; a user's first load still waits for the
+  board to start.
 
   What each reader of a topic gets is then its own declared schema's business.
   The published `index` declares the six scalars a survey reads, so a survey

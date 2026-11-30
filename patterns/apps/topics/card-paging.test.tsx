@@ -9,9 +9,13 @@
  * value carrying those is all a card needs. The topic numbered `i` was active
  * at time `i + 1`, so the cards run from the highest number down.
  *
- * The session's page is also checked on its own, over three rows: each card
- * it holds is the row it shows, by identity rather than a copy, so a row that
+ * The user's page is also checked on its own, over three rows: each card it
+ * holds is the row it shows, by identity rather than a copy, so a row that
  * moves keeps the card mapped from it.
+ *
+ * Whose page a press grows, every session of the pressing user's and no other
+ * user's, is a matter of scope that one runtime cannot show; the browser test
+ * `patterns/integration/topic-board-paging.test.ts` checks it.
  */
 import {
   action,
@@ -87,8 +91,8 @@ export default pattern(() => {
   const topics = new Writable<TopicDemand[] | Default<[]>>(TOPICS);
   const board = Topics({ topics });
 
-  // The rows a board-wide derivation would hand the session, and a session
-  // that shows two of them.
+  // The rows a board-wide derivation would hand a user, and a page that shows
+  // two of them.
   const rowA = new Writable<CardRow>(rowTitled("A"));
   const rowB = new Writable<CardRow>(rowTitled("B"));
   const rowC = new Writable<CardRow>(rowTitled("C"));

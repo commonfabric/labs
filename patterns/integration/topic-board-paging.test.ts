@@ -1,8 +1,9 @@
 /**
- * The Topics board's "Show more…" button in a real shell: a session sees one
- * page of cards, a press shows it the next ones, and the count it raised is
- * its own, so a second session of the same user still sees one page, and so
- * does a page loaded after the press.
+ * The Topics board's "Show more…" button in a real shell: a user sees one page
+ * of cards, and a press shows them the next ones. The count they raised is
+ * theirs, so another open session of the same user shows the next cards too,
+ * and so does a page loaded after the press, while another user still sees
+ * one page.
  *
  * The cards are compared by which seeded titles they carry rather than by a
  * fixed order. The seed files one topic at a time and a handler's clock is
@@ -44,17 +45,23 @@ async function openBoard(
 }
 
 describe("Topics board paging", () => {
+  // A browser for each user, so that the two never share a page's identity.
   const shell = new ShellIntegration();
+  const otherShell = new ShellIntegration();
   shell.bindLifecycle();
+  otherShell.bindLifecycle();
 
   let identity: Identity;
+  let otherIdentity: Identity;
   let fixture: TopicBoardFixture;
 
   beforeAll(async () => {
     identity = await seedIdentity(crypto.randomUUID());
+    otherIdentity = await seedIdentity(crypto.randomUUID());
     fixture = await seedTopicBoard({
       apiUrl: new URL(API_URL),
       identity,
+      grants: { [otherIdentity.did()]: "WRITE" },
       topicCount: TOPIC_COUNT,
       crossrefsPerTopic: 0,
       citingTopics: 0,
@@ -62,7 +69,7 @@ describe("Topics board paging", () => {
     });
   });
 
-  it("shows the next cards in the session that presses Show more, and in no other", async () => {
+  it("shows the next cards in every session of the user who presses Show more, and to no other user", async () => {
     const titles = fixture.topics.map(({ title }) => title);
 
     const pressing = shell.page();
@@ -98,12 +105,22 @@ describe("Topics board paging", () => {
       new Set(titles.filter((title) => !firstPage.includes(title))),
     );
 
-    // The other session still shows one page, and so does a page loaded once
-    // the press has landed, which is a new session too.
-    expect(await waitForBoardCards(watching, fixture, CARD_PAGE, true))
-      .toEqual(firstPage);
+    // The user's other open session shows every card too, and so does a page
+    // loaded once the press has landed, which is a new session.
+    expect(await waitForBoardCards(watching, fixture, TOPIC_COUNT, false))
+      .toEqual(everyCard);
     await openBoard(watching, fixture, identity);
-    expect(await waitForBoardCards(watching, fixture, CARD_PAGE, true))
-      .toEqual(firstPage);
+    expect(await waitForBoardCards(watching, fixture, TOPIC_COUNT, false))
+      .toEqual(everyCard);
+
+    // Another user's count is their own, so they are shown the first page.
+    await otherShell.goto({
+      frontendUrl: FRONTEND_URL,
+      view: { spaceDid: fixture.spaceDid, pieceId: fixture.boardId },
+      identity: otherIdentity,
+    });
+    expect(
+      await waitForBoardCards(otherShell.page(), fixture, CARD_PAGE, true),
+    ).toEqual(firstPage);
   });
 });

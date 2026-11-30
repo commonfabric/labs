@@ -41,9 +41,13 @@ export const CARD_PAGE = 50;
 
 /**
  * In-page predicate: once the view has settled, the board shows `count`
- * cards, each carrying one of `titles`, and offers another page exactly when
- * `more`. Answers with the title each card carries, in the order the cards are
+ * cards, each carrying the title of one of `topics` and, for a topic with a
+ * number, a badge showing that number, and offers another page exactly when
+ * `more`. Returns the title each card carries, in the order the cards are
  * shown.
+ *
+ * A card's title and its badge arrive in different waves, the badge after the
+ * title, so a card is counted only once both are there.
  *
  * Settling on each check is what drives the page to render the effect of its
  * own work, such as a press of "Show more…"; a wait that only watched the DOM
@@ -53,7 +57,7 @@ const settledCards = async (
   probe: ProbeApi,
   count: number,
   more: boolean,
-  titles: readonly string[],
+  topics: readonly { title: string; name?: string }[],
 ): Promise<false | string[]> => {
   const settle = (globalThis as typeof globalThis & {
     commonfabric?: { viewSettled?: () => Promise<void> };
@@ -63,17 +67,40 @@ const settledCards = async (
   const cards = probe.collect("cf-card");
   const offersMore = probe.collect("#show-more-cards").length > 0;
   if (cards.length !== count || offersMore !== more) return false;
-  const shown = cards.map((card) => {
+  // Each badge's text, by the card it sits in. The walk out of a badge
+  // crosses each shadow boundary by its host, because `closest` stops at the
+  // first one.
+  const badges = new Map<Element, string>();
+  for (const badge of probe.collect("cf-badge")) {
+    let current: Node | null = badge;
+    while (current) {
+      if (current instanceof Element && current.matches("cf-card")) {
+        badges.set(current, badge.textContent?.trim() ?? "");
+        break;
+      }
+      const root = current.getRootNode();
+      current = current.parentNode ??
+        (root instanceof ShadowRoot ? root.host : null);
+    }
+  }
+  const shown: string[] = [];
+  for (const card of cards) {
     const text = probe.deepText(card);
-    return titles.find((title) => text.includes(title)) ?? "";
-  });
-  return shown.includes("") ? false : shown;
+    const topic = topics.find(({ title }) => text.includes(title));
+    if (topic === undefined) return false;
+    if (topic.name !== undefined && badges.get(card) !== topic.name) {
+      return false;
+    }
+    shown.push(topic.title);
+  }
+  return shown;
 };
 
 /**
  * Waits for the board on `page` to show `count` cards, each carrying a title
- * `fixture` seeded, and to offer another page exactly when `more`. Returns the
- * title on each card, in the order the cards are shown.
+ * `fixture` seeded and the number the board filed that topic under, and to
+ * offer another page exactly when `more`. Returns the title on each card, in
+ * the order the cards are shown.
  */
 export async function waitForBoardCards(
   page: Page,
@@ -82,7 +109,11 @@ export async function waitForBoardCards(
   more: boolean,
 ): Promise<string[]> {
   const shown = await waitForCondition(page, settledCards, {
-    args: [count, more, fixture.topics.map(({ title }) => title)],
+    args: [
+      count,
+      more,
+      fixture.topics.map(({ title, name }) => ({ title, name })),
+    ],
   });
   if (shown === undefined) {
     throw new Error("The wait for the board's cards returned no titles.");
