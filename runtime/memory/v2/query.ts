@@ -224,8 +224,11 @@ export type SlowestQueryRoot = {
   /** The walk this root ran, as counters: how many documents it crossed
    * (`dagTraversals`), what kind of structure it crossed them through, how
    * much the schema memo saved, and how many positions it ran from the
-   * traversal's own stack because the data was deep enough
-   * (`nativeDepthHandoffs`). `elapsedMs` says a root was expensive; this
+   * traversal's own stack (`nativeDepthHandoffs`). A walk in one piece runs
+   * a position from there only where the data is deep enough, so the count
+   * says the root was deep; a walk in slices (`trackGraphInSlices()`) runs
+   * every position from there, so the count rises with the root's size and
+   * says nothing of its depth. `elapsedMs` says a root was expensive; this
    * says what it did to get that way — a wide root crossing thousands of
    * documents and one deep root re-walking a schema are the same duration
    * and different bugs. */

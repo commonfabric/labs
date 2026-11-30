@@ -93,8 +93,10 @@ export type GraphQueryWalkStats = {
   schemaMemoHits: number;
 
   /** Positions the traversal ran from its own stack rather than on the
-   * JavaScript stack, which it does once the data is deep enough
-   * (`SchemaObjectTraverser.nativeDepthHandoffs`). */
+   * JavaScript stack (`SchemaObjectTraverser.nativeDepthHandoffs`). A
+   * `visit()` runs a position from there once the data is deep enough; a
+   * `visitInSlices()` runs every position from there, so its count says how
+   * large the walk was and nothing of how deep. */
   nativeDepthHandoffs: number;
 
   /**

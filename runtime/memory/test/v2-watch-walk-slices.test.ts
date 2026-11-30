@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { toFileUrl } from "@std/path";
 
 import type { FabricValue } from "@commonfabric/data-model";
 
@@ -17,7 +18,13 @@ import {
   type WatchSetResult,
   type WatchSpec,
 } from "../v2.ts";
-import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
+import {
+  applyCommit,
+  close,
+  type Engine,
+  open,
+  serverSeq,
+} from "../v2/engine.ts";
 import {
   createQueryEvaluationCache,
   toDirtyKey,
@@ -26,6 +33,7 @@ import {
   trackGraphInSlices,
 } from "../v2/query.ts";
 import { Server } from "../v2/server.ts";
+import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import {
   afterEach,
   beforeEach,
@@ -179,6 +187,29 @@ describe("watch walk in slices", () => {
       expect(evaluationCache.entries.size).toBe(1);
     });
 
+    it("returns the graph the evaluation cache holds without walking", () => {
+      const evaluationCache = createQueryEvaluationCache();
+      const whole = trackGraph(SPACE, engine, boardQuery, undefined, {
+        evaluationCache,
+      });
+
+      const slices = trackGraphInSlices(
+        SPACE,
+        engine,
+        boardQuery,
+        () => true,
+        undefined,
+        { evaluationCache },
+      );
+      const step = slices.next();
+
+      expect(evaluationCache.hitsPure).toBe(1);
+      expect(step.done).toBe(true);
+      expect(step.value && heldBy(step.value.state)).toEqual(
+        heldBy(whole.state),
+      );
+    });
+
     it("reports the later sequence, and keeps the graph out of the evaluation cache, when a commit lands while it waits", () => {
       const evaluationCache = createQueryEvaluationCache();
       const before = trackGraph(SPACE, engine, boardQuery).serverSeq;
@@ -210,13 +241,15 @@ describe("watch walk in slices", () => {
     let turns: number;
     let whileWaiting: ((turn: number) => Promise<void> | void) | undefined;
     let requests: number;
+    let closed: boolean;
 
     const watch: WatchSpec = { id: "board", kind: "graph", query: boardQuery };
 
     /** A server whose stores are named for `name`, walking in slices or not. */
-    const serverNamed = (name: string, slices: boolean) =>
+    const serverNamed = (name: string, slices: boolean, enforced?: URL) =>
       new Server({
-        store: new URL(`memory://watch-walk-slices-${name}`),
+        ...(enforced === undefined ? {} : { acl: { mode: "enforce" } }),
+        store: enforced ?? new URL(`memory://watch-walk-slices-${name}`),
         subscriptionRefreshDelayMs: "manual",
         authorizeSessionOpen: (message) =>
           typeof message.invocation?.iss === "string"
@@ -335,10 +368,11 @@ describe("watch walk in slices", () => {
       turns = 0;
       requests = 0;
       whileWaiting = undefined;
+      closed = false;
     });
 
     afterEach(async () => {
-      await server.close();
+      if (!closed) await server.close();
       resetServerExecutionConfig();
     });
 
@@ -496,6 +530,144 @@ describe("watch walk in slices", () => {
       const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
       expect(held.trackedIds.has(toDirtyKey("of:new", "space"))).toBe(true);
       expect(held.trackedIds.has(toDirtyKey(cardId(1), "space"))).toBe(true);
+    });
+
+    it("delivers what a commit whose marks come after the walk wrote at the fan-out they schedule", async () => {
+      const { seededServer, session } = await seeded("marks-later", true);
+      server = seededServer;
+      // The marks of the transaction that wrote the board are consumed.
+      await server.flushSessions([SPACE]);
+      session.messages.length = 0;
+      const engine = await server.engineForSpace(SPACE);
+      let landedAt: number | undefined;
+      whileWaiting = (turn) => {
+        if (turn !== CARD_COUNT) return;
+        landedAt = applyCommit(engine, {
+          sessionId: "session:serving",
+          commit: {
+            localSeq: 1,
+            reads: { confirmed: [], pending: [] },
+            operations: setsOf({ [cardId(0)]: { title: "Changed" } }),
+          },
+        }).seq;
+      };
+
+      const result = await watchBoard(server, session);
+      expect(landedAt).toBeDefined();
+      expect(titlesIn(result.ok?.sync)[cardId(0)]).toBe("Card 0");
+      server.noteExecutorCommit({
+        space: SPACE,
+        seq: landedAt!,
+        class: "derived",
+        sessionId: "session:serving",
+        writes: [{ id: cardId(0), scopeKey: "space" }],
+      });
+      await server.flushSessions([SPACE]);
+
+      const effects = session.messages.filter((message) =>
+        message.type === "session/effect"
+      );
+      expect(effects.map((message) => titlesIn(message.effect))).toEqual([
+        { [cardId(0)]: "Changed" },
+      ]);
+    });
+
+    it("holds what a commit that lands while the walk waits wrote in a view session's demand", async () => {
+      setServerExecutionConfig(true);
+      const { seededServer, session } = await seeded("commit-views", true);
+      server = seededServer;
+      const engine = await server.engineForSpace(SPACE);
+      whileWaiting = (turn) => {
+        if (turn !== CARD_COUNT) return;
+        const applied = applyCommit(engine, {
+          sessionId: "session:serving",
+          commit: {
+            localSeq: 1,
+            reads: { confirmed: [], pending: [] },
+            operations: setsOf({
+              [cardId(0)]: {
+                title: "Changed",
+                blockedBy: link("of:new" as URI),
+              },
+              "of:new": { title: "New" },
+            }),
+          },
+        });
+        server.noteExecutorCommit({
+          space: SPACE,
+          seq: applied.seq,
+          class: "derived",
+          sessionId: "session:serving",
+          writes: [cardId(0), "of:new"].map((id) => ({
+            id,
+            scopeKey: "space",
+          })),
+        });
+      };
+
+      const result = await watchBoard(server, session, [{
+        id: "screen",
+        revision: 0,
+        query: boardQuery,
+        mode: "speculate",
+        componentContractVersion: "1",
+      }]);
+
+      const titles = titlesIn(result.ok?.sync);
+      expect(titles[cardId(0)]).toBe("Changed");
+      expect(titles["of:new"]).toBe("New");
+      const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
+      const demanded = [...held.viewDemandEntities.values()].map((entry) =>
+        entry.id
+      );
+      expect(demanded).toContain("of:new");
+      expect(demanded).toContain(cardId(1));
+    });
+
+    it("refuses the request when the session loses `READ` while the walk waits", async () => {
+      // The access list is written through a second connection to the
+      // store, since a transaction that wrote it would wait for the walk.
+      const directory = await Deno.makeTempDir({ prefix: "watch-walk-acl-" });
+      const store = toFileUrl(`${directory}/`);
+      server = serverNamed("read-lost", true, store);
+      await server.engineForSpace(SPACE);
+      const other = await open({
+        url: resolveSpaceStoreUrl(store, SPACE as `did:${string}:${string}`),
+      });
+      const write = (documents: Record<string, FabricValue>) =>
+        applyCommit(other, {
+          sessionId: "session:elsewhere",
+          commit: {
+            localSeq: serverSeq(other) + 1,
+            reads: { confirmed: [], pending: [] },
+            operations: setsOf(documents),
+          },
+        });
+      try {
+        write({ [`of:${SPACE}`]: { [PRINCIPAL]: "OWNER" } });
+        write(boardDocuments());
+        const session = await openSession(server, SPACE);
+        whileWaiting = (turn) => {
+          if (turn !== 3) return;
+          write({
+            [`of:${SPACE}`]: {
+              "did:key:z6Mk-watch-walk-slices-other": "OWNER",
+            },
+          });
+        };
+
+        const result = await watchBoard(server, session);
+
+        expect(turns).toBeGreaterThan(CARD_COUNT);
+        expect(result.error?.name).toBe("AuthorizationError");
+        const held = server.accessForTestingOnly.sessionsForSpace(SPACE);
+        expect(held.every((state) => state.graphs.size === 0)).toBe(true);
+      } finally {
+        close(other);
+        await server.close();
+        closed = true;
+        await Deno.remove(directory, { recursive: true });
+      }
     });
 
     it("refuses the request when the session is resumed elsewhere while the walk waits", async () => {

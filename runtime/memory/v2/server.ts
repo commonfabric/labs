@@ -10526,7 +10526,7 @@ export class Server {
           sliced,
         );
       this.#assertRoutedAuthority(session);
-      if (sliced !== undefined && sliced.turns > 0) {
+      if (sliced?.began !== undefined && sliced.turns > 0) {
         // The session was admitted before the walk first gave up the
         // thread, and is installed on only while it still is.
         sliced.assertWanted();
@@ -10540,7 +10540,7 @@ export class Server {
             "READ",
           );
         if (deny) throw new WalkGivenUp(deny);
-        this.#catchUpSlicedWalk(session, evaluated, sliced);
+        this.#catchUpSlicedWalk(session, evaluated, sliced.began);
       }
       const { serverSeq, graphs, entities } = evaluated;
       const demandGraphs = evaluated.demandGraphs ?? graphs;
@@ -11556,7 +11556,7 @@ export class Server {
 
   /**
    * Brings the graphs `evaluated` holds up to date with the commits that
-   * landed while `sliced`'s walks waited, and `evaluated` with them. A walk
+   * landed while the walks that `began` waited, and `evaluated` with them. A walk
    * reads each document as it stands when the walk reaches it, so such a
    * commit leaves the graphs holding documents read on both sides of it.
    *
@@ -11576,10 +11576,8 @@ export class Server {
       demandGraphs?: Map<string, TrackedGraphState>;
       demandEntities?: Map<string, SessionCacheEntry>;
     },
-    sliced: SlicedWalk,
+    { engine, seq }: NonNullable<SlicedWalk["began"]>,
   ): void {
-    if (sliced.began === undefined) return;
-    const { engine, seq } = sliced.began;
     if (Engine.serverSeq(engine) === seq) return;
     // A space dirtied without a batch has every session evaluated whole at
     // the next fan-out, this one included.
