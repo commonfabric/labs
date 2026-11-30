@@ -645,13 +645,15 @@ process:
   selection checked before it is accepted), and the `cause`. A request is filed
   under its own operation with cause `request`. A refresh pass that evaluates a
   session whole is filed under `session.watch.refresh`, with the reason the
-  session owed that evaluation as the cause: `first-selection` (a view's first
-  planner selection, or the first for a new revision of one), `resume`,
+  session owed that evaluation as the cause: `resume`,
   `lost-frame`, `failed-pass`, `routed-restore`, `support-replaced` (a
   selection that dropped a delivered root rebuilds the support part alone), or
   `unscoped-flush` (a pass that names no dirty documents). A request sent while
   the session owes a full evaluation is filed under that reason instead of
-  `request`. A planner selection's check is filed under `view.selection`. A
+  `request`. A planner selection's check is filed under `view.selection`, and
+  for a view's first selection it is the one walk the selection costs: the pass
+  that delivers the selection installs the graphs of that check, which records
+  no entry. A
   `transact` entry also
   carries the commit's operation and read counts, its outcome (`ok`, the error
   name, or `threw` — a slow rejected commit records like a slow applied one),

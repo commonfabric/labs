@@ -23,8 +23,6 @@ import { trackedIdsFromEntries } from "./server-sync.ts";
 
 /**
  * Why a session owes a full watch evaluation:
- * - `first-selection`: the planner sent the first selection for a view, or
- *   the first for a new revision of one;
  * - `resume`: the session was resumed over a new connection, which replaced
  *   the delivery state its next sync diffs against;
  * - `lost-frame`: a frame that never reached the client was rolled back,
@@ -35,7 +33,6 @@ import { trackedIdsFromEntries } from "./server-sync.ts";
  *   ahead of a fresh-context restore.
  */
 export type FullResyncCause =
-  | "first-selection"
   | "resume"
   | "lost-frame"
   | "failed-pass"
@@ -150,6 +147,20 @@ export type SessionState = {
    * the demand being walked again. Cleared as that pass begins.
    */
   viewSupportReplaced: boolean;
+
+  /**
+   * The graphs the walk that resolved a view's first planner selection
+   * built, by graph key (`watchGraphGroups()`), and the sequence the space
+   * stood at when it did. While the space stands at that sequence they are
+   * the support graphs of that selection's delivery, so whatever installs
+   * the selection's support next takes them in place of walking the
+   * delivery again. Cleared by the session's next pass or watch request,
+   * whether or not it took them.
+   */
+  viewSupportResolved?: {
+    serverSeq: number;
+    graphs: Map<string, TrackedGraphState>;
+  };
 
   /** Set once this session was admitted an explicit `entity_scope_key`
    * read (protocol.md §2's read row — the space's serving session, or the
@@ -511,6 +522,9 @@ export class SessionRegistry {
       viewPlansPending: existing?.viewPlansPending ?? false,
       viewSupportGrown: existing?.viewSupportGrown ?? false,
       viewSupportReplaced: existing?.viewSupportReplaced ?? false,
+      ...(existing?.viewSupportResolved !== undefined
+        ? { viewSupportResolved: existing.viewSupportResolved }
+        : {}),
       ...(existing?.leaseHolderReads === true
         ? { leaseHolderReads: true }
         : {}),
@@ -658,6 +672,7 @@ export class SessionRegistry {
     session.viewPlansPending = false;
     session.viewSupportGrown = false;
     session.viewSupportReplaced = false;
+    session.viewSupportResolved = undefined;
   }
 
   detach(space: string, sessionId: string, ownerConnectionId: string): void {
