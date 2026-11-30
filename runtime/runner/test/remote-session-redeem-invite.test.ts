@@ -1,5 +1,7 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { Identity } from "@commonfabric/identity";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { aclDocId } from "@commonfabric/memory/acl";
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import {
@@ -119,6 +121,43 @@ describe("RemoteSessionFactory.redeemInvite()", () => {
         excludePrincipal: owner.did(),
       }),
     ).toBe(false);
+  });
+
+  it("stops waiting for the answer to its close once the caller aborts, and leaves no socket open", async () => {
+    // The stub holds the server's answer to the close: a request on an open
+    // session asks first whether its space was deleted, and the one asked
+    // once the invitation has been redeemed is the close's. The open asks
+    // before it redeems.
+
+    const controller = new AbortController();
+    const cancelled = new Error("redemption cancelled for the test");
+    const deletedSpaceRefusal = server.server.deletedSpaceRefusal.bind(
+      server.server,
+    );
+    using _held = stub(
+      server.server,
+      "deletedSpaceRefusal",
+      async (asked: string) => {
+        const acl = await server.server.readDocument(space, aclDocId(space));
+        if (
+          !isObjectNotArray(acl?.value) || acl.value[guest.did()] === undefined
+        ) {
+          return deletedSpaceRefusal(asked);
+        }
+        controller.abort(cancelled);
+        return await new Promise<never>(() => {});
+      },
+    );
+
+    const failure = await factory.redeemInvite(
+      space,
+      await issue(),
+      undefined,
+      controller.signal,
+    ).then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBe(cancelled);
+    expect(factory.getSizes().socketsOpen).toBe(0);
   });
 
   it("throws the service's refusal for a wrong code, and grants nothing", async () => {

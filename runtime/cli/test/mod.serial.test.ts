@@ -94,20 +94,30 @@ describe("main()", () => {
   });
 
   describe("the runtimes a command held", () => {
-    // A runtime still open as the process exits takes its memory sessions
-    // down with their connections, which the server holds as client demand
-    // for their detach grace; disposed first, it ends them.
+    // A runtime still open as the process exits closes its memory
+    // connections with their sessions never ended, which the server holds as
+    // client demand for their detach grace; disposed first, it ends them.
 
-    /** Holds a runtime that records its disposals in `steps`. */
-    const holdRecorded = (steps: string[], name: string, fails = false) =>
-      holdRuntime({
+    /**
+     * Holds a runtime that records its disposals in `steps`, and returns it.
+     * Its disposal aborts its teardown signal as it begins, as a `Runtime`'s
+     * does.
+     */
+    const holdRecorded = (steps: string[], name: string, fails = false) => {
+      const teardown = new AbortController();
+      const runtime = {
+        writeTeardownSignal: teardown.signal,
         dispose: () => {
           steps.push(`dispose ${name}`);
+          teardown.abort();
           return fails
             ? Promise.reject(new Error(`${name} would not close`))
             : Promise.resolve();
         },
-      });
+      };
+      holdRuntime(runtime);
+      return runtime;
+    };
 
     it("disposes each before the process exits", async () => {
       const steps: string[] = [];
@@ -167,6 +177,27 @@ describe("main()", () => {
 
       expect(steps).toEqual(["dispose stuck", "exit 0"]);
       expect(warned.join("\n")).toContain("stuck would not close");
+    });
+
+    it("disposes no runtime its command disposed already, and disposes the rest", async () => {
+      // A bulk run disposes each group's runtime as the group ends; one held
+      // past that would stay alive for the rest of the run.
+
+      const steps: string[] = [];
+
+      await main([], {
+        parse: async () => {
+          const group = holdRecorded(steps, "group");
+          holdRecorded(steps, "open");
+          await group.dispose();
+        },
+        exitCode: () => 0,
+        exit: (code) => {
+          steps.push(`exit ${code}`);
+        },
+      });
+
+      expect(steps).toEqual(["dispose group", "dispose open", "exit 0"]);
     });
 
     it("disposes nothing a previous run disposed", async () => {

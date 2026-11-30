@@ -8681,9 +8681,10 @@ export class SpaceReplica
         resolved = undefined;
       }
       if (resolved !== undefined) {
-        // Ended on the server first, so the server stops counting it as
-        // client demand now: a session whose connection only closes stays
-        // demand there for its detach grace, as one that may come back.
+        // Ended on the server first, so a server that ends a closed
+        // session's demand stops counting it as client demand now: a session
+        // whose connection only closes stays demand there for its detach
+        // grace, as one that may come back.
         await resolved.session.endOnServer();
         // Closing the client rejects every in-flight request (pulls/watch
         // refreshes) with a ConnectionError and closes the session's watch

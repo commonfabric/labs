@@ -1942,7 +1942,10 @@ Semantics:
   loop derives values for it, and it no longer counts as a live client
   session of its space (`docs/specs/server-side-execution/serving-loop.md`
   §1). A session whose connection closes with no `session.close` stays client
-  demand for its detach grace, since its client may come back
+  demand for its detach grace, since its client may come back. A server that
+  advertises `sessionClose` but predates this rule keeps a closed session as
+  client demand for the grace as well; the handshake does not tell the two
+  apart, and a client sends the same request to either
 - the session stays resumable for the detach grace a session keeps after its
   connection closes, so a client that opens it again soon after, presenting
   its latest `sessionToken`, resumes it. Its read ceiling stays recorded

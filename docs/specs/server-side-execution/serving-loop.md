@@ -233,8 +233,11 @@ with still counts that client's sessions as client sessions, for
 activation, parking and demand alike.
 A session stops being a client session when its client closes it with
 `session.close` (memory-v2 04-protocol.md §4.3.7), which a client does for
-each session it ends on purpose: a runtime's `dispose()`, a command-line
-process that exits, a space the runtime released. The memory server keeps
+each session it ends on purpose, where the memory server advertises
+`sessionClose`: a runtime's `dispose()`, a command-line process that exits,
+a space the runtime released. A memory server that does not advertise it,
+or that predates this rule, keeps such a session a client session for its
+detach grace, as below. The memory server keeps
 such a session resumable for its detach grace, read ceiling included, and an
 open that resumes it decides again whether it is demand. A session whose
 connection closes with no `session.close`, as when the network drops or a

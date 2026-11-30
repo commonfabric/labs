@@ -199,9 +199,12 @@ export interface SessionFactory {
    * Redeems `invite` in `space` as `signer`, the factory's default signer
    * when absent, by opening a session there whose open carries the
    * invitation (04-protocol.md §4.1.2), and returns the redemption's
-   * receipt. Before this returns, the session sends its close, waits for the
-   * answer, and the connection closes, so the server keeps the session only
-   * as one that may be resumed, not as client demand.
+   * receipt. Before this returns, the session sends its close where the
+   * server advertises `sessionClose`, waits for the answer, and the
+   * connection closes, so a server that ends a closed session's demand keeps
+   * the session only as one that may be resumed, not as client demand. An
+   * abort of `signal` while it waits for that answer rejects with the abort
+   * reason, and the connection closes all the same.
    *
    * @throws `SpaceInviteRefusal`, as the memory client's `mountRedeeming()`
    *   throws it, when the redemption is refused or the server does not
@@ -1769,9 +1772,12 @@ export class RemoteSessionFactory implements SessionFactory {
         this.#sessionPrincipal(signer ?? this.#defaultSigner),
         signal,
       );
-      // Ended on the server first, as a replica ends its session, so the
-      // server does not keep it as client demand after the connection goes.
-      await session.endOnServer();
+      // Ended on the server first, as a replica ends its session, so a server
+      // that ends a closed session's demand does not keep it as client demand
+      // after the connection goes. The caller can stop the wait for the
+      // answer as it can stop the mount, and the connection closes below
+      // either way.
+      await abortable(session.endOnServer(), signal);
       await session.close();
       return redemption;
     } finally {

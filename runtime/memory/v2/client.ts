@@ -5104,10 +5104,11 @@ export class SpaceSession {
    * Asks the server to end this session with `session.close`, where the
    * server advertises `sessionClose` and the session is open on the
    * connection that is up, and resolves once the server has answered or the
-   * request has failed. The server then counts the session as client demand
-   * no longer, ends its presence memberships, and keeps it resumable for its
-   * detach grace; a session whose connection only closes stays demand for
-   * that grace, since its client may come back. Asks once: a later call
+   * request has failed. The server ends the session's presence memberships
+   * and keeps it resumable for its detach grace, and a server that ends a
+   * closed session's demand (04-protocol.md §4.3.7) counts it as client
+   * demand no longer; a session whose connection only closes stays demand
+   * for that grace, since its client may come back. Asks once: a later call
    * resolves with the first, and `close()` sends nothing more.
    *
    * The session serves no request once the server has ended it, so its

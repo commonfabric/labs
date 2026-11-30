@@ -858,8 +858,8 @@ export async function loadPieces(
   (runtime as Runtime & { [CF_RUNTIME_ERROR_LOG]?: CliRuntimeErrorRecord[] })[
     CF_RUNTIME_ERROR_LOG
   ] = runtimeErrors;
-  // Disposed as the process exits, which ends its memory sessions on the
-  // server, where most commands leave the runtime open.
+  // Disposed as the process exits unless its command disposes it first, which
+  // ends its memory sessions on the server; most commands leave it open.
   holdRuntime(runtime);
 
   return await withRuntimeCleanupOnFailure(runtime, async () => {

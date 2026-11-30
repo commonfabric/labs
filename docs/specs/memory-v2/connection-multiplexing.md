@@ -138,9 +138,10 @@ it, which is what lets a client hand over a `session.open` behind the
 `connection.auth` it depends on without waiting for the response.
 
 **`session.close`** (section 4.3.7 there). Ends one session and leaves the
-connection open. The session is no longer client demand from then on, and
-stays resumable for the detach grace a session keeps after its connection
-closes.
+connection open. On a server that ends a closed session's demand (section
+4.3.7 there says which do), the session is no longer client demand from then
+on; it stays resumable for the detach grace a session keeps after its
+connection closes.
 
 **Presence membership per session** (section 4.13.1 there). Two sessions on
 one connection each hold a membership of their own in a room.
