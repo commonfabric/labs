@@ -990,12 +990,12 @@ the piece vouches for is no overwrite of it. *(RULED 2026-11-29.)* A head
 a derivation put there answers for the instance, as does every head of an
 instance the piece never answered for that no derivation wrote, and nothing
 is read for either. Where what the revisions since wrote is not read, the
-head is what is tested. A vouch row is decided by the paths of the record being stored
-together with those of the row it replaces. And the check behind
-`currency.falseClean` asks it, as "Checking it" below says. The store of a
-record still leaves a read row behind any commit above `as_of` that the
-record does not name as seen, whatever that commit wrote, which costs one
-further record and no start.
+head is what is tested. A vouch row is decided by the paths of the record
+being stored together with those of the row it replaces. And the check
+behind `currency.falseClean` asks it, as "Checking it" below says. The
+store of a record still leaves a read row behind any commit above `as_of`
+that the record does not name as seen, whatever that commit wrote, which
+costs one further record and no start.
 
 ### A slice's read of its own result document
 
