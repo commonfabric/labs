@@ -18,6 +18,7 @@ import {
   ANY_INSTANCE,
   sliceChain,
 } from "@commonfabric/memory/v2/currency-keys";
+import { encodePointer } from "@commonfabric/memory/v2/path";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { CellScope } from "../builder/types.ts";
 import { normalizeCellScope, scopeRank } from "../scope.ts";
@@ -296,7 +297,7 @@ const noteRead = (
     reads.set(key, entry);
   }
   (shallow ? entry.shallow : entry.deep).set(
-    JSON.stringify(address.path),
+    encodePointer(address.path),
     [...address.path],
   );
 };
@@ -444,7 +445,7 @@ export function snapshotPieceCurrency(
               paths = new Map();
               slice.vouchPaths.set(write.id, paths);
             }
-            paths.set(JSON.stringify(write.path), [...write.path]);
+            paths.set(encodePointer(write.path), [...write.path]);
             continue;
           }
           const slots = run.holds?.(key, write.id) !== false
