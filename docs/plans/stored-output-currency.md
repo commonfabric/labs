@@ -1656,3 +1656,6 @@ For the serving loop, in `space-server-currency.test.ts`:
   purpose of and does not read.
 - labs #9788: the compiled pattern language keys the same kind of record by
   compiled instance and cone.
+- [`stored-output-currency-clean-slice.md`](stored-output-currency-clean-slice.md):
+  a piece that starts while its `space` slice is clean leaves the
+  computations that slice vouches for unrun.
