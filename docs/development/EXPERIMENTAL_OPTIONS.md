@@ -41,9 +41,9 @@ was last checked against the code.
 | [`localSessionDocuments`](#localsessiondocuments) | `EXPERIMENTAL_LOCAL_SESSION_DOCUMENTS` env / shell build define, or `RuntimeOptions.experimental`; clients adopt the deployment value | off | Bernhard Seefeld (#8919) | validate local session semantics and performance, then graduate for client execution | implemented, opt-in; requires validation-only commit support |
 | [`sharedMemoryConnection`](#sharedmemoryconnection) | `EXPERIMENTAL_SHARED_MEMORY_CONNECTION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment, and an explicit build define of the same name overrides it | off | Bernhard Seefeld (2026-09-29) | turn on once a deployment's routing serves a connection carrying several spaces, then delete the flag and the connection-per-space path | implemented, off by default |
 | [`localFold`](#localfold) | `EXPERIMENTAL_LOCAL_FOLD` env / shell build define, or `RuntimeOptions.experimental` | off | Robin McCollum (2026-10-14) | decide between the fold and reverting a refused derived write, then delete the flag and the losing arm | implemented, off by default |
-| [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | off | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, off by default |
+| [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, on by default |
 | [`cfcCommittedSubjectCandidates`](#cfccommittedsubjectcandidates) | `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | alex-claude (2026-11-26) | graduate once [specs pull request 110](https://github.com/commonfabric/specs/pull/110) merges and the kernel is re-derived at the reconciled pin, then delete the flag | implemented, on by default |
-| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, off by default, experiment only |
+| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | on | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, on by default |
 | [`instanceNames`](#instancenames) | `RuntimeOptions.experimental` only (mapped `null` in the canonical env registry); the shell adopts it from its deployment | off | Dan Bornstein (2026-10-23) | make it reachable on servers, turn deployments' posture on, turn it on, then delete the flag and the positional compile of `const`-bound instances | implemented, off by default, with a runtime whose naming mode differs from its space's refused that space; must not turn on before deployments' posture names instances |
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
@@ -1096,9 +1096,10 @@ holds the measurements and the conditions for revisiting.
   to the piece's creator rather than to whoever first writes it; that binding
   follows the record wherever one is stored and is gated by nothing else, so
   the flag decides which pieces carry a record and so which bind.
-- **Current default and planned end state.** Off by default. Set
-  `EXPERIMENTAL_PIECE_CREATOR_RECORD=true` or pass
-  `RuntimeOptions.experimental.pieceCreatorRecord: true` to record creators.
+- **Current default and planned end state.** On by default. Set
+  `EXPERIMENTAL_PIECE_CREATOR_RECORD=false` or pass
+  `RuntimeOptions.experimental.pieceCreatorRecord: false` to stop recording
+  creators.
   The record and its admission rule are spec text under the CFC
   correspondence procedure, so they land behind `SPEC-PENDING` markers in
   `runtime/runner/src/cfc/prepare.ts` naming the ruling,
@@ -1109,7 +1110,7 @@ holds the measurements and the conditions for revisiting.
   so it runs unconditionally; the ruling that states it is
   [specs pull request 112](https://github.com/commonfabric/specs/pull/112), stacked on pull request 87. Once those rulings merge, the record becomes unconditional
   and the flag is deleted.
-- **Status on 2026-11-01.** Implemented and off. The record and the writes
+- **Status on 2026-11-30.** Implemented and on. The record and the writes
   refused are covered by `runtime/runner/test/cfc-piece-creator.test.ts`, the
   binding, and the absence of a record on a legacy piece, by
   `runtime/runner/test/cfc-creator-owner-binding.test.ts`, and the plumbing by
@@ -1206,7 +1207,8 @@ holds the measurements and the conditions for revisiting.
   declaration at that path. Also whatever the flag, a lift whose result schema declares a
   reclassification stores its result as a copy rather than as references into
   its inputs, whose labels a reference keeps.
-- **Current default and planned end state.** Off by default. The rule is a
+- **Current default and planned end state.** On by default, and releasing nothing
+  against a store that does not enforce access lists. The rule is a
   semantic gap under the CFC correspondence procedure, and its deciding site
   in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker naming
   [specs pull request 111](https://github.com/commonfabric/specs/pull/111)
@@ -1234,7 +1236,7 @@ holds the measurements and the conditions for revisiting.
   fixture's `PROPOSAL.md`, Risks,
   lists the risks that remain, and its "CFC debt" section states the policy the sole-writer condition
   stands in for.
-- **Status on 2026-11-27.** Implemented and off. The substitution is covered
+- **Status on 2026-11-30.** Implemented and on. The substitution is covered
   by `runtime/runner/test/cfc-reclassify.test.ts`, the plumbing by
   `runtime/runner/test/experimental-options.test.ts`. With
   this flag and `pieceCreatorRecord` on, the end-to-end share in
