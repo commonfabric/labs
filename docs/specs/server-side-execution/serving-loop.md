@@ -613,6 +613,43 @@ from, such as its argument and a `computed:` document it was sent that holds
 a link to the nested instance. The walk does not reach past a piece a handler made to the
 piece whose handler made it.
 
+**A nested piece started before the piece that encloses it.** A nested piece
+whose root a load starts alone, because the walk finds no piece that encloses
+it, runs with its own root as its only demand root. When a piece that
+encloses it starts later in the same tenure, that start finds the nested
+piece running and leaves its registration as it is, and the nested piece's
+demand roots gain the enclosing piece's: a piece's computations and handlers
+read their demand roots as the chain stands, not as it stood when they were
+instantiated. The same holds for every piece beneath the nested one. From
+then on the nested piece's computations run for the demanders of the
+enclosing roots, a demand arriving at one of those roots re-arms them, a
+served event for one of its handlers counts its actor as a demander of them,
+and the piece's currency record names the enclosing pieces. The scheduler
+re-arms the nested piece's computations when the chain grows, as it does for
+an arriving demand (scopes.md, the arrival re-arm), where one of the roots
+gained has a demander; where none has, the computations stay as they are, and
+the demand that arrives later re-arms them. A chain only grows within
+a tenure, so a piece stays beneath an enclosing piece that has since stopped.
+
+The chain is extended when the enclosing piece's instantiation reaches the
+nested piece, ahead of that instantiation's commit, as the chain of a piece
+the instantiation starts is recorded. An instantiation that is refused or
+withdrawn therefore leaves the nested piece beneath that enclosing piece for
+the tenure. Two things follow, and neither serves a stale value. The nested
+piece's computations run for the demanders of that root, each writing the
+demander's own instance of what the nested piece derives. And the nested
+piece's currency record names that piece as enclosing it, in an index that
+keeps every enclosing piece a record has named
+(`docs/plans/stored-output-currency.md`, "What is recorded"): where the
+instantiation that lands in its place does not reach the nested piece, the
+link is one more than the structure holds, and costs a start of the piece it
+names where the nested piece is stale and demanded.
+Impl: `Runner.#demandRootChainFor()` in `runtime/runner/src/runner.ts` and
+`Scheduler.noteDemandRootsExtended()` in
+`runtime/runner/src/scheduler/facade.ts`; pinned in
+`runtime/runner/test/demand-root-chain.test.ts` and
+`runtime/runner/test/executor/space-server-currency.test.ts`.
+
 **Parking.** A park releases the lease and stops the loop. A park for a
 failed loop, a failed initialization or a closing host disposes the runtime. An IDLE park (§3's "on idle") that abandoned no
 open wave and left no effect unretired in its outbox (§4: an effect

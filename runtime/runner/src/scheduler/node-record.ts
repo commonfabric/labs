@@ -177,7 +177,8 @@ export class NodeRegistry {
    * active membership, and a reactivated node re-enters under the roots its
    * action names then. An identity set on a node that is already active moves
    * it only through `noteObservationIdentity()`, which the scheduler calls
-   * wherever it sets one.
+   * wherever it sets one, and demand roots added to an identity in place move
+   * it only through `noteDemandRootsExtended()`.
    */
   #nodesByDemandRoot = new Map<string, Set<SchedulerNode>>();
 
@@ -220,11 +221,12 @@ export class NodeRegistry {
   #membership = 0;
 
   /**
-   * The pieces a node of which joined or left the active set, or had its
-   * status written, since `takeChangedPieces()` last ran: each one named by
-   * the `pieceRootId` of the node's action, or, for a node that names none,
-   * each piece that answers for it. `undefined` until `trackChangedPieces()`
-   * asks for the record, so a runtime nothing reads it from keeps none.
+   * The pieces a node of which joined or left the active set, had its
+   * status written, or gained a demand root, since `takeChangedPieces()` last
+   * ran: each one named by the `pieceRootId` of the node's action, or, for a
+   * node that names none, each piece that answers for it. `undefined` until
+   * `trackChangedPieces()` asks for the record, so a runtime nothing reads it
+   * from keeps none.
    */
   #changedPieces: Set<string> | undefined;
 
@@ -652,6 +654,18 @@ export class NodeRegistry {
     if (record !== undefined && this.#all.has(record)) {
       this.#fileUnderDemandRoots(record, { joining: false });
     }
+  }
+
+  /**
+   * Like `noteObservationIdentity()`, for an action whose demand roots grew
+   * in place. It also records the action's piece as changed, since what is
+   * recorded of a piece names the roots it is beneath.
+   */
+  noteDemandRootsExtended(action: Action): void {
+    const record = this.#records.get(action);
+    if (record === undefined || !this.#all.has(record)) return;
+    this.#fileUnderDemandRoots(record, { joining: false });
+    this.#noteChangedPiece(record);
   }
 
   #fileUnderDemandRoots(

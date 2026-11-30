@@ -213,7 +213,9 @@ faced them:
   input her handler reads is materialized before the handler runs even
   if the actor watches nothing — never another principal's. A nested
   pattern's handler reads inputs its enclosing piece derives, so the
-  handler carries the demand-root chain its piece's own nodes carry. The
+  handler carries the demand-root chain its piece's own nodes carry, and
+  reads it as it stands when the event is queued (serving-loop.md, "A
+  nested piece started before the piece that encloses it"). The
   preflight tests instance-level currency, not
   node-level: a per-user node the WATCHERS made node-level clean can
   still be MISSING the actor's instance (B7 made cleanliness per
