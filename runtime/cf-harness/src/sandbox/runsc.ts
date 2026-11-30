@@ -346,6 +346,16 @@ export interface RunscSandboxConfig {
 
   workspaceHostPath: string;
   workspaceMountPath: string;
+
+  /** Whether the workspace is bound read-only; writable unless set. */
+  workspaceReadOnly?: boolean;
+
+  /**
+   * Sandbox paths each covered by an empty read-only tmpfs, mounted over the
+   * binds so that what a bind would show there is hidden.
+   */
+  maskedPaths?: readonly string[];
+
   shellPath: string;
   networkMode: RunscNetworkMode;
   additionalMounts: readonly SandboxAdditionalMount[];
@@ -1503,7 +1513,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         kind: "workspace",
         hostPath: this.config.workspaceHostPath,
         sandboxPath: this.config.workspaceMountPath,
-        readOnly: false,
+        readOnly: this.config.workspaceReadOnly === true,
       },
       ...this.config.additionalMounts.map((m) => ({
         kind: m.kind,
@@ -1644,6 +1654,12 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         type: "bind",
         source: m.hostPath,
         options: ["rbind", m.readOnly ? "ro" : "rw"],
+      })),
+      ...(this.config.maskedPaths ?? []).map((path) => ({
+        destination: path,
+        type: "tmpfs",
+        source: "tmpfs",
+        options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
       })),
       ...(this.#pasta() !== undefined
         ? [{
