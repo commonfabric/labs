@@ -1087,8 +1087,10 @@ holds the measurements and the conditions for revisiting.
   delegating identity included; only the commits the server makes itself are
   not, and a serving runtime's writes reach the store as its wave's `derived`
   commit. So a runtime on a client records only its own identity, and logs
-  `piece-creator-record-skipped` where it records none: a child it
-  instantiates under another principal's piece. The
+  `piece-creator-record-skipped` where it records none: at `info` for a
+  child it instantiates under another principal's piece, which every
+  participant but the parent's creator does, and at `warn` for a piece it
+  creates for another principal. The
   store's check is a stopgap against a forged record, not what makes the
   record trustworthy (`cfcPatternReclassification` below lists what remains). With the flag off, no record is written and a stored one is left as it
   is. The record exists so that a

@@ -208,7 +208,9 @@ when that is its own identity, and none otherwise (logging
 it names a principal the session authenticated as, its key or the root issuer
 of the proof chain it presented (`runtime/memory/v2/cfc-creator-record.ts`).
 So a client records its own creations, and a child of its own piece, but not
-a child of another principal's piece.
+a child of another principal's piece. Every participant but the parent's
+creator instantiates such children, so that case is logged at `info`, and a
+piece the client creates for another principal at `warn`.
 
 ### Admission at commit preparation
 
