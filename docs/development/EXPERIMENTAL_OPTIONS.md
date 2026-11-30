@@ -43,7 +43,7 @@ was last checked against the code.
 | [`localFold`](#localfold) | `EXPERIMENTAL_LOCAL_FOLD` env / shell build define, or `RuntimeOptions.experimental` | off | Robin McCollum (2026-10-14) | decide between the fold and reverting a refused derived write, then delete the flag and the losing arm | implemented, off by default |
 | [`pieceCreatorRecord`](#piececreatorrecord) | `EXPERIMENTAL_PIECE_CREATOR_RECORD` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | off | Bernhard Seefeld (2026-11-01) | graduate once the ruling that binds an update-added owner field to the piece's creator merges, then delete the flag | implemented, off by default |
 | [`cfcCommittedSubjectCandidates`](#cfccommittedsubjectcandidates) | `EXPERIMENTAL_CFC_COMMITTED_SUBJECT_CANDIDATES` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment | on | alex-claude (2026-11-26) | graduate once [specs pull request 110](https://github.com/commonfabric/specs/pull/110) merges and the kernel is re-derived at the reconciled pin, then delete the flag | implemented, on by default |
-| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once the specs rulings on a creator's reclassification and on the creator record merge, only the creator may change a piece's source, a legacy piece's creator record needs its principal's act, and documents created before the flag can be rebuilt, then delete the flag | implemented, off by default, experiment only |
+| [`cfcPatternReclassification`](#cfcpatternreclassification) | `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` env, or `RuntimeOptions.experimental`; the shell adopts it from its deployment; has effect only beside `pieceCreatorRecord` | off | alex-claude (2026-11-25) | graduate once specs pull requests 87, 112 and 111 merge, then delete the flag; releases nothing against a store that does not enforce access lists | implemented, off by default, experiment only |
 | [`instanceNames`](#instancenames) | `RuntimeOptions.experimental` only (mapped `null` in the canonical env registry); the shell adopts it from its deployment | off | Dan Bornstein (2026-10-23) | make it reachable on servers, turn deployments' posture on, turn it on, then delete the flag and the positional compile of `const`-bound instances | implemented, off by default, with a runtime whose naming mode differs from its space's refused that space; must not turn on before deployments' posture names instances |
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
@@ -1057,8 +1057,7 @@ holds the measurements and the conditions for revisiting.
   pieces carry the record is the deployment's decision, since its serving side
   is what binds an update-added field to it. The flag is consumed from the
   Runtime instance, at the one place a setup writes the record, where it
-  brings a piece into being or moves a legacy piece's pattern pointer
-  (`#setupInternal` in
+  brings a piece into being (`#setupInternal` in
   [`runtime/runner/src/runner.ts`](../../runtime/runner/src/runner.ts)); there
   is no ambient control point.
 - **Added by.** Bernhard Seefeld, 2026-11-01.
@@ -1067,14 +1066,16 @@ holds the measurements and the conditions for revisiting.
   the `creator` meta field a setup writes on a new piece's result document,
   naming the DID of the principal the piece was created for. A child a piece
   instantiates records its parent's creator; a piece a served run creates
-  records the run's actor; a run that acts for no one records nothing. A
-  piece from before the record gains one at its next source transition: a
-  space root takes the owner its space's access list names, any other piece
-  the one principal its owner-protected fields' stored labels name, and none
-  where they name two or none. Commit preparation admits a write to the field
-  only in the transaction that installs the piece's first pattern pointer, or
-  in a source transition that finds the field absent, with the runtime's own
-  mark vouching for the value either way, and refuses every other write to
+  records the run's actor; a run that acts for no one records nothing. The
+  runtime never records one for a piece from before the record, and keeps a
+  record an earlier build stored: what a later transaction could take as
+  evidence of its creator, the stored labels of its
+  owner-protected fields or which piece is its space's root, is something
+  any other writer of the space can arrange. Such a piece releases nothing,
+  and a field an update adds to it binds its first writer, as before the
+  record. Commit preparation admits a write to the field only in the
+  transaction that installs the piece's first pattern pointer, with the
+  runtime's own mark vouching for the value, and refuses every other write to
   it, whatever grant the writer holds. The memory store judges the record
   too, whatever the flag: a session's commit may write one only where none is
   stored and only naming a principal the session authenticated as (its key,
@@ -1086,8 +1087,7 @@ holds the measurements and the conditions for revisiting.
   not, and a serving runtime's writes reach the store as its wave's `derived`
   commit. So a runtime on a client records only its own identity, and logs
   `piece-creator-record-skipped` where it records none: a child it
-  instantiates under another principal's piece, and a first source transition
-  it makes of a legacy piece whose evidence names another principal. The
+  instantiates under another principal's piece. The
   store's check is a stopgap against a forged record, not what makes the
   record trustworthy (`cfcPatternReclassification` below lists what remains). With the flag off, no record is written and a stored one is left as it
   is. The record exists so that a
@@ -1100,8 +1100,7 @@ holds the measurements and the conditions for revisiting.
   `RuntimeOptions.experimental.pieceCreatorRecord: true` to record creators.
   The record and its admission rule are spec text under the CFC
   correspondence procedure, so they land behind `SPEC-PENDING` markers in
-  `runtime/runner/src/cfc/prepare.ts`,
-  `runtime/runner/src/cfc/piece-creator-evidence.ts` naming the ruling,
+  `runtime/runner/src/cfc/prepare.ts` naming the ruling,
   [specs pull request 87](https://github.com/commonfabric/specs/pull/87), and
   in `runtime/memory/v2/cfc-creator-record.ts` naming the store's ruling
   stacked on it. The
@@ -1111,7 +1110,7 @@ holds the measurements and the conditions for revisiting.
   and the flag is deleted.
 - **Status on 2026-11-01.** Implemented and off. The record and the writes
   refused are covered by `runtime/runner/test/cfc-piece-creator.test.ts`, the
-  binding and the legacy record by
+  binding, and the absence of a record on a legacy piece, by
   `runtime/runner/test/cfc-creator-owner-binding.test.ts`, and the plumbing by
   `runtime/runner/test/experimental-options.test.ts`. The store's admission
   (2026-11-27) is covered by `runtime/memory/test/v2-cfc-creator-record.test.ts`.
@@ -1190,10 +1189,15 @@ holds the measurements and the conditions for revisiting.
   the document and every writer there is the module the piece's
   `patternIdentity` names. It is honored only where the access list of the
   piece's space, and of the written document's space, lets the creator and no
-  one else write (readers may hold READ; a missing list fails closed), and
-  only in a run acting for no one or for the creator. Otherwise, with the flag
+  one else write (readers may hold READ; a missing list fails closed), only
+  where the store serving each of those spaces said, when the session opened,
+  that it enforces the space's access list (`accessListsEnforced` in the
+  `session.open` result, which a server sets when `MEMORY_ACL_MODE` is
+  `enforce`), and only in a run acting for no one or for
+  the creator. Otherwise, with the flag
   off, with no recorded creator, with no such clause, in a space another
-  principal may write, or in another principal's run, the join is stored as
+  principal may write, against a store that does not enforce access lists, or
+  in another principal's run, the join is stored as
   derived, and a
   diagnostic says why. Whatever the flag, a malformed declaration refuses
   the write, and so does one that covers a value written on a document the
@@ -1216,27 +1220,31 @@ holds the measurements and the conditions for revisiting.
   beyond those two is not checked, so a member who may write one of those can
   still change what it holds. The deployment's service principals, which hold
   an implicit OWNER on every space, are trusted runtimes and are not counted
-  as other writers. The flag must stay off in every deployment until the
-  store enforces space access lists, which that condition rests on, the
-  creator-record ruling
-  ([specs pull request 87](https://github.com/commonfabric/specs/pull/87))
-  lands, and documents created before the flag can be rebuilt, since their
-  stored shape stays the creator's alone. The fixture's `PROPOSAL.md`, Risks,
-  lists these and the rest, and its "CFC debt" section states the policy the sole-writer condition
+  as other writers. A piece created before the creator record has none and
+  releases nothing. What stands between the flag and on by default is the
+  rulings: the creator record
+  ([specs pull request 87](https://github.com/commonfabric/specs/pull/87)),
+  the store's admission of it
+  ([specs pull request 112](https://github.com/commonfabric/specs/pull/112))
+  and the reclassification itself (#111). A store that does not enforce
+  access lists admits writes its lists do not grant, so the release reads what the
+  store itself reports for the space rather than any deployment setting, and a runtime
+  connected to such a store releases nothing whatever its flags. The
+  fixture's `PROPOSAL.md`, Risks,
+  lists the risks that remain, and its "CFC debt" section states the policy the sole-writer condition
   stands in for.
 - **Status on 2026-11-27.** Implemented and off. The substitution is covered
   by `runtime/runner/test/cfc-reclassify.test.ts`, the plumbing by
-  `runtime/runner/test/experimental-options.test.ts`. With this flag and
-  `pieceCreatorRecord` on, the end-to-end share in
+  `runtime/runner/test/experimental-options.test.ts`. With
+  this flag and `pieceCreatorRecord` on, the end-to-end share in
   `patterns/dev/test/share-space-declassify/` lands and a reader of the share
   space sees it (README, finding 7, and
   `patterns/integration/share-space-reclassify-two-browsers.test.ts`). The
   conditions for turning it on are in that fixture's `PROPOSAL.md`, Risks.
-- **Path to removal.** Once both rulings merge, access lists are enforced
-  wherever the flag is on, and documents created before
-  the flag can be rebuilt, remove the env mapping, the runtime option and its authority and
-  shell-source entries, the default, and the transaction dial; the
-  substitution in `prepare.ts` stays.
+- **Path to removal.** Once the three rulings merge, remove the env mapping,
+  the runtime option and its authority and shell-source entries, the default,
+  and the transaction dial. The substitution in `prepare.ts` stays, with its
+  store-enforcement condition.
 
 ### `instanceNames`
 
