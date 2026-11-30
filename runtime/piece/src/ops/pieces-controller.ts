@@ -161,19 +161,6 @@ ensureNotRenderThread();
  */
 export type PieceOpen = { reconcile: boolean; start: boolean };
 
-/** What a caller of `PiecesController.get()` asks of the open. */
-export type PieceGetOptions = {
-  /**
-   * Whether the piece's result is loaded under the schema the returned
-   * controller reads it by, which is the default. That schema describes
-   * each position by the shape of what it holds, so the load reads every
-   * document the result reaches, the ones behind a reference the pattern
-   * declares opaque among them. A caller that goes on to read one cell of
-   * the result says `false` and loads that cell.
-   */
-  loadResult?: boolean;
-};
-
 const normalizePieceOpen = (open: boolean | PieceOpen): PieceOpen =>
   typeof open === "boolean" ? { reconcile: open, start: open } : open;
 
@@ -1134,24 +1121,33 @@ export class PiecesController<T = unknown> {
     runIt: boolean,
     schema: S,
     scope?: CellScope,
-    options?: PieceGetOptions,
   ): Promise<PieceController<Schema<S>>>;
   async get<T = unknown>(
     pieceId: string,
     runIt?: boolean,
     schema?: JSONSchema,
     scope?: CellScope,
-    options?: PieceGetOptions,
   ): Promise<PieceController<T>>;
   async get(
     pieceId: string,
     runIt: boolean = false,
     schema?: JSONSchema,
     scope?: CellScope,
-    { loadResult = true }: PieceGetOptions = {},
   ): Promise<PieceController> {
     const cell = await this.getPieceCell(pieceId, runIt, schema, scope);
-    return new PieceController(this, loadResult ? await cell.sync() : cell);
+    // The piece's result is not loaded here. The cell carries the stored
+    // result schema, which describes each position by the shape of what it
+    // holds, so a load under it reads every document the result reaches, the
+    // ones behind a reference the pattern declares opaque among them: tens
+    // of thousands on a board of a few thousand rows. The controller's reads
+    // load what they read (`result.get()` pulls the path it is asked for),
+    // and its other operations read the piece's own document, which
+    // `getPieceCell()` has loaded.
+    //
+    // The display name is the exception: `PieceController.name()` reads it
+    // synchronously, so it is loaded with the piece.
+    await cell.asSchema(nameSchema).sync();
+    return new PieceController(this, cell);
   }
 
   /**
