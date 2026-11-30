@@ -1224,8 +1224,8 @@ holds the measurements and the conditions for revisiting.
   still change what it holds. The deployment's service principals, which hold
   an implicit OWNER on every space, are trusted runtimes and are not counted
   as other writers. A piece created before the creator record has none and
-  releases nothing. What stands between the flag and on by default is the
-  rulings: the creator record
+  releases nothing. The flag is on ahead of the rulings, which stand between
+  it and its removal: the creator record
   ([specs pull request 87](https://github.com/commonfabric/specs/pull/87)),
   the store's admission of it
   ([specs pull request 112](https://github.com/commonfabric/specs/pull/112))

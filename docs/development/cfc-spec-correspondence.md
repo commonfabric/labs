@@ -413,8 +413,8 @@ writes releases only that writer's own data.
 Both dials default on ahead of #87, #111 and #112, so reclassification admits
 more at the default posture, which does not satisfy step 4 above. Berni
 directed doing the least complex thing that works, and since a piece records
-its creator only when it is created, a piece made while the record is off can
-never release. That direction does not supply a ruling: the deciding sites keep
+its creator only when it is created, a piece made while the record is off
+releases nothing unless its pattern pointer is cleared and installed again. That direction does not supply a ruling: the deciding sites keep
 their `SPEC-PENDING` markers, and the conformance statement records the gap
 until the rulings merge and a reconciled pin addresses them.
 
