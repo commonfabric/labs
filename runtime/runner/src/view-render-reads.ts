@@ -217,6 +217,14 @@ export function collectViewRenderReads(
 }
 
 /**
+ * A reader for the memo's index to know one walked cell by. It is made here
+ * and not where the cell is walked: a function made in that scope would keep
+ * the scope's variables for as long as the memo keeps it, the walk's
+ * transaction among them.
+ */
+const newReader = (): Action => () => {};
+
+/**
  * Reads one visible cell's node under the renderer's schema, in a
  * transaction of its own so that the reads recorded are that node's alone,
  * and collects the cells the node holds without reading them.
@@ -311,7 +319,7 @@ function walkCell(
       bindings,
       streams,
       children,
-      reader: () => {},
+      reader: newReader(),
       readKeys: log.reads.map(addressKey),
       shallowReadKeys: log.shallowReads.map(addressKey),
       childKeys: children.map(linkKey),

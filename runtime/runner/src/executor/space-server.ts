@@ -1892,14 +1892,17 @@ export class SpaceServer implements TransactionSealDestination {
    * The own derived commits the quiescence advance may step over, and the
    * step that records one, which a test drives past the set's bound; and the
    * ids of the documents whose keys the demand pass has structure-loaded as
-   * roots this tenure, while a session still demands them.
+   * roots this tenure, while a session still demands them; and the view
+   * planner.
    */
   get accessForTestingOnly(): {
     readonly ownDerivedSeqs: Set<number>;
     recordOwnDerivedCommit(seq: number, hasContent: boolean): void;
     readonly demandedRootIds: ReadonlySet<string>;
+    readonly viewPlanPublisher: ViewPlanPublisher;
   } {
     return {
+      viewPlanPublisher: this.#viewPlanPublisher,
       ownDerivedSeqs: this.#ownDerivedSeqs,
       recordOwnDerivedCommit: (seq, hasContent) =>
         this.#recordOwnDerivedCommit(seq, hasContent),
@@ -2621,6 +2624,24 @@ export class SpaceServer implements TransactionSealDestination {
     }
     this.#pendingDemandWake = true;
     this.#feedArrived?.resolve();
+  }
+
+  /**
+   * Has the view planner let go of what it holds for the views of a session
+   * that has detached or been removed. Nothing else tells the planner: a
+   * detach changes no demand and commits nothing, so no cycle follows it,
+   * and the planner would hold the session's walks until its next plan.
+   */
+  noteSessionDetached(sessionId: string): void {
+    this.#viewPlanPublisher.releaseSession(sessionId);
+  }
+
+  /**
+   * Has the view planner keep what it holds for the views of a session that
+   * has opened or come back, where a plan under way was to let go of it.
+   */
+  noteSessionAttached(sessionId: string): void {
+    this.#viewPlanPublisher.retainSession(sessionId);
   }
 
   /**
