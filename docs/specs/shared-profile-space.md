@@ -2,136 +2,105 @@
 
 ## Status
 
-Implementation spec — **partially superseded** by multi-profile support
-(PR #3830). This document describes the original *single* shared profile linked
-at `homeSpaceCell.defaultPattern.profile`. The home space now stores a **list**
-of profiles (`defaultPattern.profiles`) plus `defaultProfile` and a
-recency-ordered `mru`, and `#profile` resolves the default (then by MRU) and
-launches a picker for 2+ profiles. For the current model see
-`docs/common/conventions/HOME_SPACE.md` (Profile section) and
-`docs/common/conventions/wish.md` (Well-Known Profile Targets). The per-profile
-*space* shape, owner-protection, and `wish()` resolution described below still
-hold per profile.
+Implemented. This document describes a profile's space, the contract of the
+profile pattern, and who may write what. Two other documents describe how
+profiles are listed and found:
 
-This document captures the target behavior for shared user profiles across
-multi-user patterns. It is intended to drive implementation across home-space
-schema, profile-space creation, default-pattern selection, `wish()` resolution,
-authorization, and integration tests.
+- [`HOME_SPACE.md`](../common/conventions/HOME_SPACE.md#profile): the profile
+  lists a user's home holds, the rule that decides whether a listed profile is
+  the user's own, retiring and restoring a profile, and how a field's owner is
+  decided.
+- [`wish.md`](../common/conventions/wish.md#well-known-profile-targets): how
+  `wish()` finds a profile, and the interface it offers in its `[UI]`.
 
 ## Summary
 
-Multi-user patterns should not ask each user for their display name and avatar
-inside every pattern. A user has one shared profile space, linked from their
-home space. Patterns can discover profile data and profile-hosted pieces through
-`wish()` without knowing the profile space DID up front.
+Multi-user patterns do not ask each user for their name and picture. A user has
+one or more profiles, each in a space of its own, and the user's home lists
+them. A pattern finds the current user's profile, and the pieces pinned to it,
+through `wish()`, without knowing the profile's space.
 
-The profile is a real space. Its `spaceCell.defaultPattern` is a new
-profile-specific default pattern, not the normal space default app. The profile
-default pattern initially owns:
+The root of a new profile's space is a piece of the profile pattern,
+`system/profile-home/profile-home.tsx`. It holds the owner's name, picture, bio,
+external links, verified identities, inbox pointer, and a list of profile
+elements, which are cards and links to pieces. Only the owner is meant to change
+these. [Authorization](#authorization) describes what enforces that.
 
-- the profile owner's name and avatar
-- a list of profile elements, implemented as pieces in the profile space
-- owner-only handlers for adding profile elements from a fixed catalog or a
-  pattern URL
-
-The user's home space links to the profile through a well-known field on the
-home default pattern, following the same durable field pattern as favorites. If
-the link is missing, the home pattern renders a profile-name input. Submitting a
-name starts the profile default pattern in a new profile space via
-`PatternFactory.inSpace(...)` and stores the created profile default-pattern link
-on the home default pattern.
-
-`wish()` gains a profile search scope for hashtag queries. A profile-scoped wish
-searches pieces in the current user's profile space whose descriptions or user
-tags contain the requested hashtag, analogous to the existing favorites and
-mentionables hashtag paths.
-
-Patterns that render viewer-specific profile data from a shared space should
-make that rendered result user-scoped. For example, a shared demo pattern that
-directly renders `wish({ query: "#profileName" })` should use a user-scoped
-result schema so each viewer sees their own profile projection.
+A shared pattern that renders the viewer's own profile should use a user-scoped
+result schema for that output, so that each viewer sees their own profile.
 
 ## Goals
 
-- Provide one durable profile per authenticated user.
-- Keep profile data separate from ordinary home-space settings and from
-  per-collaboration-space data.
-- Make profile discovery work from any space the user visits.
-- Let profile owners add profile elements without exposing direct mutation of
-  the profile element list.
-- Add an integration test that creates a profile and proves a demo multi-user
-  pattern can render the user's shared name.
-- Make `wish({ query: "#profile" })` resolve to the current user's profile
-  default pattern. Existing learned-summary consumers must migrate to a more
-  explicit target before relying on this feature.
+- Give each user durable profiles that every pattern they use can read.
+- Keep profile data separate from home settings and from the data of any shared
+  space.
+- Make a profile discoverable from any space the user visits.
+- Let the owner add profile elements without exposing the element list to direct
+  writes.
 
 ## Non-Goals
 
-- Replacing the home space. The home space remains the user's singleton root for
-  settings, favorites, spaces, and the profile-space link.
-- Designing a full rich profile data model. The first profile default pattern
-  only needs name, avatar, and add-element mechanics.
-- Migrating every current profile-like pattern in one change.
-- Making `wish()` scope strings part of the cell storage scope lattice. This
-  document uses "wish scope" for search domains; it is separate from
-  `space | user | session` cell instance scopes.
+- Replacing the home space. The home remains the user's root for settings,
+  favorites, spaces, and the list of profiles.
+- Making `wish()` scopes part of the cell storage scope lattice. A wish scope is
+  a search domain, and is separate from the `space`, `user`, and `session`
+  scopes of a cell instance.
 
 ## Current Repo Facts
 
-- `Runtime.getHomeSpaceCell()` creates the home space cell at
-  `(space = userIdentityDID, cause = userIdentityDID)`.
-- `PiecesController.ensureDefaultPattern()` links a default pattern at
-  `spaceCell.defaultPattern`. Today it chooses `system/home/home.tsx` for the
-  home space and `system/default-app/default-app.tsx` for other spaces.
-- The current home pattern owns durable cells such as `favorites`, `journal`,
-  `learned`, `spaces`, and `defaultAppUrl` on the home default pattern.
-- The current docs say favorites are on `spaceCell.favorites`, but current code
-  uses `homeSpaceCell.defaultPattern.favorites`. The implemented profile flow
-  follows that actual shape and stores the profile link at
-  `homeSpaceCell.defaultPattern.profile`.
-- `PatternFactory.inSpace(space?: string | AnyCell<unknown>)` exists. DID
-  strings and cell arguments resolve synchronously; named spaces and omitted
-  spaces resolve during async action/handler post-run. Post-run resolution
-  replaces the runtime annotation itself with the resolved DID; unresolved names
-  must not survive outside the handler frame.
-- `wish()` currently supports scope values `"~"` for home favorites, `"."` for
-  current-space mentionables, and arbitrary DIDs for other spaces.
-- The string `#profile` was previously a well-known home target that resolved
-  to `home.defaultPattern.learned.summary`. This implementation intentionally
-  retargets it to the profile default pattern so profile-aware patterns have a
-  direct well-known profile entry point.
+- `Runtime.getHomeSpaceCell()` returns the space cell of a home space, the cell
+  at `(space = principal, cause = principal)`. On a client, the principal is the
+  runtime's `userIdentityDID`. On a serving runtime, the principal comes from
+  the run (`homeSpacePrincipalFor()`), and the call throws when the run has
+  none.
+- A space's root is linked at `spaceCell.defaultPattern`. When a space has no
+  root, `PiecesController.ensureDefaultPattern()` creates one from
+  `system/home/home.tsx` if the space is the user's home space. For any other
+  existing space, it creates one from the `defaultAppUrl` the user's home holds,
+  or from `system/default-app/default-app.tsx` when that gives no usable source.
+- The server's own ensure, `ensureSpaceRootPattern()`, does not read
+  `defaultAppUrl`. Where a space's genesis commit reserves a root, it creates
+  that root from the source the reservation names, and creates nothing when the
+  reservation names no source, which leaves the root to the space's creator.
+  Without a reservation, it creates the root from `system/home/home.tsx` in a
+  home space, and from `system/default-app/default-app.tsx` in any other.
+- Neither ensure has a case for profile spaces. A new profile is its space's
+  root because the call that creates it passes `root: true`
+  ([Profile Space Identity](#profile-space-identity)).
+- The system home pattern holds durable cells on `homeSpaceCell.defaultPattern`.
+  Among them are `favorites`, `journal`, `spaces`, and `defaultAppUrl`. It has
+  no `learned` cell, so the wish targets `#learned` and `#learnedSummary`, which
+  resolve to `learned` and `learned.summary` there, name cells that this pattern
+  does not have.
+- The system home pattern holds a list of links to profiles in `profiles`, with
+  the chosen default in `defaultProfile` (under the key `profile`), the recency
+  order in `mru`, and the profiles the user retired in `retiredProfiles`. A
+  default held as a link at the root of its cell is in `legacyDefaultProfile`.
+  There is no `profile` or `profileName` field. The Profile section of
+  [`HOME_SPACE.md`](../common/conventions/HOME_SPACE.md#profile) describes these
+  fields.
+- `PatternFactory.inSpace(space?, options?)` routes a pattern's result into
+  another space. A DID string or a cell resolves synchronously. A name, or no
+  argument, resolves through an allocation record in the calling space. A name
+  the run cannot resolve stays pending on the run's frame. After the run, the
+  runner resolves the pending names and throws `RetryImmediately`, so that the
+  scheduler can run the handler or action again. Under server execution, only
+  the serving runtime creates a space for a name.
+- A hashtag search by `wish()` takes the scope values `"~"`, `"."`, `"profile"`,
+  and space DIDs, and fails on any other value. `"~"` searches the favorites in
+  the user's home, `"."` the mentionables of the current space, `"profile"` the
+  `elements` of the user's current profile, and a DID the mentionables of that
+  space. With no scope, it searches the favorites.
+- The wish targets `#profile`, `#profileName`, `#profileBio`, and
+  `#profileSpace` resolve from the profiles the home lists that are the user's
+  own and are not retired. The current profile is the default, or else the most
+  recently used, or else the first in the list. A runtime that sets
+  `preferredProfileSpace` puts that profile first, and these targets fail when
+  it is not among those profiles.
+  [`wish.md`](../common/conventions/wish.md#well-known-profile-targets)
+  describes the targets.
 
 ## Data Model
-
-### Home Default Pattern Link
-
-Add a well-known field to the home default pattern:
-
-```ts
-// Shown at module scope.
-// v1 single-profile shape (historical). Superseded by multi-profile support
-// (PR #3830): the home default pattern now carries
-//   profiles: Cell<ProfileDefaultPattern>[]; defaultProfile; mru
-// and there is no `profileName` mirror field — see HOME_SPACE.md for the
-// current shape. The per-profile space behavior described below still holds.
-type HomeDefaultPattern = {
-  favorites: Favorite[];
-  profile?: Cell<ProfileDefaultPattern>;
-  profileName?: string;
-};
-```
-
-`profile` is a cell link to the profile default pattern. The linked cell lives
-in the profile space, so its normalized link carries the profile space DID:
-
-```ts
-// Shown for illustration only.
-homeSpaceCell.defaultPattern.profile -> profile default pattern cell
-```
-
-`homeSpaceCell.profileSpace` is not part of the target v1 shape. Earlier
-implementation notes used that name for the durable link, but the implemented
-home-field convention is `homeSpaceCell.defaultPattern.profile`.
 
 ### Profile Space Identity
 
@@ -188,15 +157,14 @@ name through `setName`, the cell's owner-protected writer, once the profile's
 docs have loaded, so `#profile` readers find the name in storage without
 running the profile. The step fails loudly when its profile does not resolve.
 A profile renamed under an earlier release, whose `name` cell was derived from
-`initialName`, loses that saved name once, at its first release under the
-static initializer, and keeps every name saved after. The home default
-pattern's `profile` link is the durable source of truth after creation, and
-runtime-only `.inSpace` annotations are rewritten to the resolved DID during
-post-run.
+`initialName`, loses that saved name once, at its first release under the static
+initializer, and keeps every name saved after. After creation, the home reaches
+the profile through its link in `profiles`.
 
-### Profile Default Pattern Output
+### Profile Pattern Output
 
-The initial profile default pattern should export this contract:
+The profile pattern's result has this shape. The types of its owner-protected
+fields also carry the policies that [Authorization](#authorization) describes.
 
 ```ts
 // Shown at module scope.
@@ -205,9 +173,9 @@ import type { Cell, FabricBytes, RequiresIntegrity } from "commonfabric";
 type ProfileElement = {
   cell: Cell<unknown>;
   tag: string;
-  userTags: string[];
+  userTags: readonly string[];
   title?: string;
-  source?: "catalog" | "url";
+  source?: "catalog" | "url" | "piece";
 };
 
 type ExternalProfileLink = {
@@ -228,33 +196,6 @@ type VerifiedExternalIdentity = RequiresIntegrity<
 
 type VerifiedExternalIdentityCell = Cell<VerifiedExternalIdentity>;
 
-type ProfileDefaultPattern = {
-  [NAME]: string;
-  [UI]: VNode;
-  name: string;
-  avatar: string;
-  pictureBlob?: { space?: string; id?: string };
-  picture?: FabricBytes;
-  bio: string;
-  externalLinks: ExternalProfileLink[];
-  verifiedIdentities: VerifiedExternalIdentityCell[];
-  elements: ProfileElement[];
-  addExternalLink: Stream<{ label?: string; url?: string }>;
-  removeExternalLink: Stream<{ url?: string }>;
-  publishVerifiedIdentities: Stream<{
-    identities?: readonly VerifiedExternalIdentityCell[];
-  }>;
-  revokeVerifiedIdentities: Stream<{
-    identities?: readonly VerifiedExternalIdentityCell[];
-  }>;
-  addElement: Stream<AddProfileElementEvent>;
-  removeElement: Stream<{ cell: Cell<unknown> }>;
-  setBio: Stream<SetProfileBioEvent>;
-  inbox?: ProfileInbox;
-  setInbox: Stream<SetProfileInboxEvent>;
-  initialNameApplied: string;
-};
-
 type ShareInboxPiece = {
   [NAME]?: string;
 };
@@ -263,11 +204,72 @@ type ProfileInbox = {
   piece?: Cell<ShareInboxPiece>;
 };
 
-type SetProfileInboxEvent = {
-  inbox?: Cell<ShareInboxPiece>;
-  replacing?: Cell<ShareInboxPiece> | undefined;
+type ProfilePictureBlob = { space?: string; id?: string };
+
+type ProfileHomeOutput = {
+  [NAME]: string;
+  [UI]: VNode;
+  name: string;
+  avatar: string;
+  pictureBlob?: ProfilePictureBlob;
+  picture?: FabricBytes;
+  bio: string;
+  inbox?: ProfileInbox;
+  externalLinks: ExternalProfileLink[];
+  verifiedIdentities: VerifiedExternalIdentityCell[];
+  elements: ProfileElement[];
+  initialNameApplied: string;
+  isEditing: boolean;
+  setName: Stream<{ name?: string }>;
+  setAvatar: Stream<{ avatar?: string; clear?: boolean }>;
+  setPicture: Stream<{
+    pictureBlob?: { space: string; id: string };
+    picture?: FabricBytes;
+    clear?: boolean;
+  }>;
+  setBio: Stream<{ bio?: string }>;
+  setInbox: Stream<{
+    inbox?: Cell<ShareInboxPiece>;
+    replacing?: Cell<ShareInboxPiece> | undefined;
+  }>;
+  addExternalLink: Stream<{ label?: string; url?: string }>;
+  removeExternalLink: Stream<{ label?: string; url?: string }>;
+  publishVerifiedIdentities: Stream<{
+    identities?: readonly VerifiedExternalIdentityCell[];
+  }>;
+  revokeVerifiedIdentities: Stream<{
+    identities?: readonly VerifiedExternalIdentityCell[];
+  }>;
+  addElement: Stream<MutateProfileElementsEvent>;
+  removeElement: Stream<MutateProfileElementsEvent>;
+  addPiece: Stream<MutateProfileElementsEvent>;
+  toggleEditing: Stream<void>;
+};
+
+type MutateProfileElementsEvent = {
+  catalogId?: string;
+  patternUrl?: string;
+  title?: string;
+  tag?: string;
+  userTags?: readonly string[];
+  cell?: Cell<unknown>;
+  pieceSpace?: string;
+  pieceId?: string;
 };
 ```
+
+The streams that form controls send to also take those controls' event fields,
+such as `detail`, `target`, and `key`.
+
+`name` is the stored name. `initialNameApplied` is the stored name, or else the
+name given at creation, and is what `#profileName` resolves to. `isEditing` and
+`toggleEditing` are the state of one session's view of the profile, and are not
+owner-protected.
+
+A stored profile may predate a field or stream. A consumer of stored profiles
+uses `BackwardsCompatibleProfile` from `profile-home.tsx`, in which the streams
+added since the first version are optional. The fields `bio`, `externalLinks`,
+`verifiedIdentities`, and `isEditing` have defaults for the same reason.
 
 `pictureBlob` is the profile picture as a blob: a raster image, in any format
 an HTML `<img>` decodes, named by the DID of the space whose blob store holds
@@ -308,8 +310,7 @@ else initials: `<cf-profile-badge>` does so from the live profile, and a
 pattern that snapshots a profile's appearance copies the picture's reference or
 bytes when there is a picture and the avatar text when there is not.
 
-`bio` (CT-1648) is a short, owner-authored free-text description, the canonical
-shared-profile bio — distinct from Home's legacy `learned.summary`. Like `name`
+`bio` (CT-1648) is a short, owner-authored free-text description. Like `name`
 and `avatar` it is owner-protected (written only through `setBio`), readable
 from the profile result, and exposed as the well-known wish target
 `#profileBio`.
@@ -412,287 +413,120 @@ reports the integrity label the runtime holds for the text beside it, and a
 value that lacks the `loom-verified-external-identity` integrity atom shows as
 unverified.
 
-`elements` is the profile-space analog of favorites and mentionables. Each
-entry points at a piece that lives in the profile space. `tag` stores the
-snapshot string used for hashtag search, following the favorites pattern:
-explicit tag if supplied, otherwise a serialized schema/description snapshot.
-`userTags` stores user-supplied tags without `#`.
+`elements` is the profile's counterpart of favorites and mentionables. [Adding
+Profile Elements](#adding-profile-elements) describes how entries are made.
+Ignoring case, an entry matches a hashtag search whose term equals one of its
+`userTags`, or a hashtag written in its `tag`, such as the `profileCard` of
+`#profileCard`. A user tag is written without `#`.
 
-The profile default pattern may also include an internal `pieceRegistry` if
-that is useful for rendering, but external code must depend on `elements` and
-`addElement`, not `pieceRegistry`.
+## Creating a Profile
 
-## Profile Default Pattern Selection
+A profile is created from the trusted create surface,
+`system/profile-create/profile-create.tsx`. The profile picker includes it, in
+Home's Profile tab and in the `[UI]` of `wish({ query: "#profile" })` when that
+shows the picker. The wish's `[UI]` shows the surface alone when the user has no
+profile ([`wish.md`](../common/conventions/wish.md#well-known-profile-targets)).
+All of them send the same `createProfile` event, which carries the name.
 
-Default pattern creation needs a third case:
-
-1. Home space: `/api/patterns/system/home/home.tsx`
-2. Profile space: `/api/patterns/system/profile-home/profile-home.tsx`
-3. Other spaces: home `defaultPattern.defaultAppUrl` or
-   `/api/patterns/system/default-app/default-app.tsx`
-
-A profile space is not identified by `space === userIdentityDID`. It is
-identified by the profile default-pattern link at
-`homeSpaceCell.defaultPattern.profile`, whose normalized link carries the
-profile space DID, or by the explicit profile-creation path before the link
-exists. Implementation options:
-
-- Add `ensureProfileDefaultPattern(profileSpaceDID)` and
-  `recreateProfileDefaultPattern(profileSpaceDID)` instead of overloading
-  `ensureDefaultPattern()`.
-- Or add a `defaultPatternKind: "home" | "profile" | "space"` option to the
-  default-pattern controller, with profile creation passing `"profile"`.
-
-The first option is safer because opening an arbitrary non-home space should
-continue to use the ordinary default app unless it is reached through the
-profile-space creation/link path.
-
-## Home Pattern Flow
-
-The home pattern owns `homeDefaultPattern.profile`.
-
-If `profile` is missing:
-
-- render an input field for the user's profile name
-- submitting it stores the requested name, which drives a profile-creation
-  action/lift
-- that action starts `system/profile-home/profile-home.tsx` with the anonymous
-  `.inSpace()` (see Profile Space Identity above), passes the submitted name as
-  the initial profile name, and writes the resulting profile
-  default-pattern link to `homeDefaultPattern.profile`
-
-If `profile` is present:
-
-- render the profile default pattern or a compact summary based on
-  `profile.name` and the profile's face (`profileFace()`)
-
-This write targets the home default pattern because that is the current durable
-home-field convention used by favorites. If custom home pattern replacement
-needs to preserve profile links independently, that should be handled as a
-separate migration.
+The handler, `submitProfileCreation`, creates the profile in a space of its own
+([Profile Space Identity](#profile-space-identity)), appends its link to the
+home's `profiles` list, and queues the step that stores the name
+(`seedProfileName`). That step also points the profile at the home's private
+inbox, when the profile points at none, and sets the picture chosen on the
+surface, or, where the user's host suggested one and the user did not remove it,
+that one. Choosing a picture needs no gesture, as
+`system/profile-create/README.md` describes. The current view does not navigate
+away. A `#profile` wish that found no profile resolves to the new one once the
+home lists it. With other profiles listed, creating one does not change which is
+current.
 
 ## Adding Profile Elements
 
-Profile elements are added through the profile default pattern's `addElement`
-stream. Callers must not push to `elements` directly.
+The profile's streams add and remove elements. They and the edit form's controls
+are bindings of one handler, `mutateElements`, which is the only writer of
+`elements`. Callers do not push to `elements` directly. An element whose `cell`
+is already in the list is not added again.
 
-`AddProfileElementEvent` initially supports two sources:
+- `addElement` adds a card. An event with a `patternUrl` adds a reference card
+  that shows the URL and is not compiled or run. Any other event adds a titled
+  card. The tag of either is the event's `tag`, or else its `catalogId`, or else
+  its `patternUrl`, or else `profile`.
+- `addPiece` adds a link to an existing piece, named by `pieceSpace` (a space
+  DID) and `pieceId`. The piece can be in any space.
+- `removeElement` removes the element whose cell the event names.
 
-```ts
-type AddProfileElementEvent =
-  | { catalogId: string }
-  | { patternUrl: string; title?: string; tag?: string };
-```
-
-The fixed catalog is a small allowlist of pattern URLs or module descriptors
-owned by the profile default pattern. URL-based creation compiles the supplied
-pattern URL using the same resolver path as ordinary piece creation.
-
-The handler creates the piece in the profile space, snapshots its searchable
-tag, deduplicates by cell identity, and appends a `ProfileElement`.
+The edit form shows a card button, a link form, a form that pins a piece, a tags
+field that these share, and a remove control on each element.
 
 ## Authorization
 
-The v1 protected data is the profile default pattern's owner-controlled fields
-and element mutations:
+Each owner-protected field has the type `OwnerProtectedProfileWrite`, which
+combines three things:
 
-- `profileDefault.name`
-- `profileDefault.avatar`
-- `profileDefault.pictureBlob`
-- `profileDefault.picture`
-- `profileDefault.elements`
-- `profileDefault.addElement` / `profileDefault.removeElement` writes that
-  mutate `elements`
+- `WriteAuthorizedBy` names the one handler that may write the field.
+- `RepresentsCurrentUser` labels what that handler writes with the principal the
+  write acts for.
+- `ownerPrincipal` refuses a write by anyone but the field's owner, once the
+  field's stored label names one.
 
-Those protected fields must carry owner integrity shaped like:
+The label's integrity atom has this shape:
 
 ```ts
 // Shown for illustration only.
-{ kind: "represents-principal", subject: ownerDid }
+{ kind: "represents-principal", subject: principalDid }
 ```
 
-Writes to those fields must satisfy the owner integrity and must be
-`WriteAuthorizedBy` the trusted profile handlers or trusted profile UI actions.
-This is CFC-enforced, not UI-only. The UI may hide editing controls for
-non-owners, but that is only a convenience check.
+| Field | Writer |
+|--|--|
+| `name` | `setName` |
+| `avatar` | `setAvatar` |
+| `pictureBlob`, `picture` | `setPicture` |
+| `bio` | `setBio` |
+| `inbox` | `setInbox` |
+| `externalLinks` | `mutateExternalProfileLinks` |
+| `verifiedIdentities` | `publishVerifiedIdentities` |
+| `elements` | `mutateElements` |
 
-The home link write to `homeSpaceCell.defaultPattern.profile` is durable and
-protected by CFC as profile-link data. It carries static `"profile-link"`
-integrity and is `WriteAuthorizedBy` the profile-link creation flow in the home
-default pattern. This is separate from the profile owner's
-`represents-principal` integrity on the profile default fields: v1 protects the
-link against direct untrusted writes, but does not add a second owner-specific
-atom to the home link itself.
+`setPicture` also checks in its own code that the writer is the profile's owner,
+the person `profileOwnerOf()` names. The policy that handler declares for its
+two fields names it as their writer but binds no owner.
 
-Profile creation UI rendered by `wish({ query: "#profile" })[UI]` must be
-vended through a trusted pattern surface, not raw runner-owned input markup. The
-trusted surface sends the same create-profile event used by the home profile tab
-and leaves navigation unchanged. The transient requested-name trigger that feeds
-this flow is ordinary home default-pattern state; the durable protected surface
-is the resulting `homeSpaceCell.defaultPattern.profile` link.
+The policies ask for no gesture, so a pattern that runs for the owner can send
+to the streams. The edit form is shown only to the owner, for convenience: it
+treats the viewer as the owner when the profile is one of the candidates of the
+viewer's own `#profile` wish, which a retired profile is not.
 
-The owner check should use `runtime.userIdentityDID` / `storageManager.as.did()`
-as the authenticated principal. It should not use the current collaboration
-space DID. If static CFC authoring aliases cannot express exact owner-DID
-requirements, profile creation should use a profile schema factory that embeds
-the owner DID into the profile default schema.
+The Profile section of
+[`HOME_SPACE.md`](../common/conventions/HOME_SPACE.md#profile) describes which
+principal becomes the owner of a field, which fields store no policy, and which
+claims bind only honest runtimes.
 
-## Wish Scope
+Each of the home's lists of profile links carries `"profile-link"` integrity and
+declares the one handler that may write it. None has an `ownerPrincipal`. A new
+link in `profiles` is written by `submitProfileCreation`, and also needs a click
+that carries the markers of the trusted create surface. That contract covers the
+entry in the list. The same section of `HOME_SPACE.md` gives the writers of the
+other lists.
 
-### Scope Value
+## Tests
 
-Add a profile wish scope value:
-
-```ts
-// Shown at module scope.
-type WishScope = "~" | "." | "profile" | DID;
-```
-
-The string `"profile"` is reserved and must be removed from the arbitrary-DID
-bucket. Today `getArbitraryDIDs()` treats every non-`"~"`/`"."` value as a DID;
-that must change before `scope: ["profile"]` is exposed.
-
-### Hashtag Search
-
-For hashtag queries, `scope: ["profile"]` searches
-`homeSpaceCell.defaultPattern.profile.elements`.
-
-Matching follows the favorites behavior:
-
-1. `userTags` exact match, lowercased, without `#`
-2. `tag` hashtag match using the existing hashtag extractor
-
-The result maps each matching `ProfileElement` to `element.cell`, then applies
-the query path suffix the same way favorites and mentionables do.
-
-Examples:
-
-```tsx
-// Shown inside a pattern body.
-// Search profile elements only.
-const profileCard = wish({ query: "#profile-card", scope: ["profile"] });
-
-// Search favorites, current space, and profile elements.
-const person = wish({
-  query: "#person",
-  scope: ["~", ".", "profile"],
-});
-```
-
-Search order for mixed scopes is:
-
-1. favorites (`"~"`)
-2. current-space mentionables (`"."`)
-3. profile elements (`"profile"`)
-4. explicit DID spaces, in caller-provided order
-
-This preserves existing favorites-first behavior and makes profile an explicit
-extension rather than a new default.
-
-### Well-Known Profile Targets
-
-`wish({ query: "#profile" })` resolves to the current user's profile default
-pattern.
-
-Add these explicit profile targets:
-
-```tsx
-// Shown at module scope.
-wish({ query: "#profile" })            // homeDefault.profile
-wish({ query: "#profileSpace" })       // the profile space cell, derived from the profile link
-wish({ query: "#profileName" })        // default profile's initialNameApplied (no `profileName` mirror field post-#3830)
-wish({ query: "#profileBio" })         // homeDefault.profile.bio (CT-1648)
-```
-
-The optional `[UI]` for `wish({ query: "#profile" })` is persona-aware:
-
-- when the profile exists, render a link to the profile default pattern
-- when the profile is missing, render the same profile-name input as the home
-  profile tab through the trusted profile-create pattern surface
-- submitting the input creates the profile through the home default pattern but
-  does not navigate away from the current view
-- the wish UI should then reactively replace itself with the profile link once
-  `homeDefault.profile` is written
-
-If the old learned-summary shortcut remains useful, it should get a new explicit
-target instead of overloading `#profile`.
-
-## Integration Test Plan
-
-Add a browser integration test with a demo pattern.
-
-### Demo Pattern
-
-Create a small test/demo pattern that renders the current user's shared profile
-name and profile wish UI:
-
-```tsx
-// Shown for illustration only.
-export default pattern(() => {
-  const profile = wish({ query: "#profile" });
-  const name = wish<string>({ query: "#profileName" });
-  return {
-    [NAME]: "Profile Name Demo",
-    [UI]: (
-      <div>
-        <div>{name.result ?? "No profile"}</div>
-        <div>{profile}</div>
-      </div>
-    ),
-  };
-});
-```
-
-The test should assert both states:
-
-1. before profile creation, the demo renders the missing-profile state and the
-   inline profile creation input from `wish({ query: "#profile" })[UI]`
-2. after profile creation and name entry, the demo renders the profile name
-   and the profile wish UI renders a link to the profile
-
-### Browser Flow
-
-The integration test should:
-
-1. create a fresh browser identity
-2. navigate to a fresh ordinary space
-3. add or open the demo pattern
-4. assert the demo has no profile name yet
-5. submit the profile name through the demo's inline profile wish UI
-6. assert the rendered text is the profile name
-7. assert the inline profile wish UI has reacted into a profile link
-8. optionally create a second ordinary space with the same identity and assert
-    the same profile name renders there too
-9. for multi-user coverage, log in as a second identity against the same
-    shared ordinary space/piece, create that user's profile, and assert the demo
-    renders the second user's name without changing the first user's profile
-
-The test should use the existing shell integration harness style from
-`patterns/integration/default-app.test.ts`, including fresh noble
-identities and `waitForRuntimeIdle` before assertions. The CFC browser helpers
-already provide useful primitives such as `waitForText`, `fillCfInput`, and
-`waitForRuntimeIdle`; the CFC group-chat integration tests show the existing
-shape for switching identities while keeping a shared piece under test.
-
-### Runner-Level Tests
-
-Add focused runner tests for `wish()`:
-
-- `scope: ["profile"]` is not treated as a DID
-- profile hashtag search reads `homeSpaceCell.defaultPattern.profile`
-- mixed scope ordering is stable
-- missing profile link returns an empty/error `WishState` without throwing out
-  of the scheduler action
-- `wish({ query: "#profile" })` returns the profile default pattern
+| What is covered | Where |
+|--|--|
+| A shared pattern shows each user their own profile and offers the create surface | `patterns/integration/shared-profile.test.ts`, which runs `patterns/examples/shared-profile-demo/main.tsx` |
+| Creating, adding, editing, and defaulting profiles from Home | `patterns/integration/home-profile.test.ts` |
+| A profile survives a reload | `patterns/integration/home-profile-reload-durability.test.ts` |
+| A profile created before Home exists | `patterns/integration/profile-before-home.test.ts` |
+| Wish targets, the `"profile"` scope, profile ordering, and the create surface | `runtime/runner/test/wish.test.ts`, `runtime/runner/test/wish-scope.test.ts` |
+| Owner protection of profile fields, and writer protection of home lists | `runtime/runner/test/profile-owner-cfc.test.ts`, `runtime/runner/test/home-profile-lists.test.ts` |
+| The profile pattern, the create surface, and profile ownership, ordering, and retirement | `patterns/system/profile-home/`, `patterns/system/profile-create/`, and the `profile-*.test.ts` files in `runtime/runner/test/` |
 
 The [shared-profile participant roster guide](shared-profile-rosters.md) shows
-how multi-user patterns build live participant lists on this profile model.
+how multi-user patterns build live participant lists on this model.
 
 ## Open Questions
 
-- Should profile spaces be readable by all collaborators by default, or private
-  until explicitly shared?
-- Should the profile default pattern expose `elements` only, or also a
-  default-app-compatible `addPiece` stream for reuse?
-- How should a user intentionally reset or migrate their profile space if the
-  home-space link points to a broken or obsolete profile?
+- How should a user remove a profile that is listed, not deleted, and absent?
+  Retiring refuses a profile that is not one of the user's own, and an absent
+  profile has no label that makes it so. When every profile the home lists and
+  has not retired is absent, `#profile` reports a failure and does not offer to
+  create another.

@@ -133,6 +133,12 @@ The `scope` parameter controls where wish searches for matching pieces:
 - `"~"` - Search favorites in the [home space](HOME_SPACE.md) (global, cross-space)
 - `"."` - Search [mentionable](mentionable.md) items in the current space
 - `"profile"` - Search elements in the current user's shared profile
+- A space DID - Search mentionable items in that space
+
+With several scopes, a hashtag search orders its matches: favorites first, then
+the current space's mentionables, then profile elements, then each DID's
+mentionables in the order the DIDs are given. The order in which the scopes are
+written makes no other difference.
 
 By default (no scope), wish searches **favorites only** for backward
 compatibility.
