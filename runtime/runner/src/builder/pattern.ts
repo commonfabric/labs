@@ -671,6 +671,12 @@ function factoryFromPattern<T, R>(
     result,
     nodes: serializedNodes,
   };
+  if (isObjectOrArray(pattern.resultSchema)) {
+    declaredResultSchemas.set(
+      pattern.resultSchema,
+      sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.All),
+    );
+  }
   freezePartialCauses(pattern);
 
   const makePatternFactory = (
@@ -847,6 +853,41 @@ function factoryFromPattern<T, R>(
   const patternFactory = makePatternFactory();
 
   return patternFactory;
+}
+
+/**
+ * The result schema each pattern's author declared, every handle still
+ * marked, by the pattern's `resultSchema`. A pattern's `resultSchema` is
+ * what a reader of the result gets, and it describes an opaque position by
+ * the shape of what the position refers to, so a load under it reads every
+ * document those references name.
+ */
+const declaredResultSchemas = new WeakMap<object, JSONSchema>();
+
+/**
+ * The schema to load a result under, given the `resultSchema` of the pattern
+ * that made it: the declared schema with its opaque positions still marked,
+ * or `resultSchema` itself for a pattern no builder in this realm made.
+ *
+ * The strip is made on each call and not kept here. It can re-externalize a
+ * schema document it changes, which mints a reference good for one epoch of
+ * the schema registry, and the strip's own memo is dropped when the registry
+ * clears.
+ */
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema,
+): JSONSchema;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined {
+  if (!isObjectOrArray(resultSchema)) return resultSchema;
+  const declared = declaredResultSchemas.get(resultSchema);
+  return declared === undefined
+    ? resultSchema
+    : sanitizeAndInternSchemaForLinks(declared, KeepAsCell.Unread);
 }
 
 /**

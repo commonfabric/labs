@@ -62,6 +62,7 @@ import {
 import {
   ContextualFlowControl,
   resolveExternalRootRefForStructure,
+  resolveRootRefForStructure,
 } from "./cfc.ts";
 import { resolveExternalCfcSchemaRefAsDocument } from "./cfc/schema-refs.ts";
 import { createRef } from "./create-ref.ts";
@@ -503,8 +504,72 @@ export enum KeepAsCell {
   // Keep the asCell entry only when it's a stream or a database handle: the
   // two kinds a result publishes as a capability rather than as a value.
   OnlyStream = "OnlyStream",
+  // Keep what `OnlyStream` keeps, and an opaque entry beside it: the form a
+  // load of a result takes, since an opaque position is a reference its
+  // holder does not read through, and a load that follows it reads documents
+  // nobody asked for.
+  Unread = "Unread",
   // Keep the entire asCell entry (preserves cell, opaque, and stream).
   All = "All",
+}
+
+/** Whether `mode` keeps what {@link KeepAsCell.OnlyStream} keeps. */
+function keepsStreams(mode: KeepAsCell): boolean {
+  return mode === KeepAsCell.OnlyStream || mode === KeepAsCell.Unread;
+}
+
+/**
+ * Whether `schema` declares its position an opaque reference: one whose
+ * holder does not read through it. That is a schema whose outermost handle
+ * is opaque, a reference to a definition that is one, among `definitions`
+ * where the schema carries none of its own, or a union whose every option is
+ * one. A union with any other option is not: which option holds turns on the
+ * value, and a read that tries the other option follows the link.
+ */
+export function declaresOpaqueReference(
+  schema: JSONSchema | undefined,
+  definitions?: JSONSchemaObj["$defs"],
+): boolean {
+  return declaresOpaqueReferenceWithin(schema, definitions, new Set());
+}
+
+/**
+ * Helper for {@link declaresOpaqueReference}, which holds the schemas being
+ * read in `open`, so that a union reaching itself through an option reads as
+ * declaring none by way of itself.
+ */
+function declaresOpaqueReferenceWithin(
+  schema: JSONSchema | undefined,
+  definitions: JSONSchemaObj["$defs"],
+  open: Set<object>,
+): boolean {
+  if (!isObjectOrArray(schema) || open.has(schema)) return false;
+  const kindOf = (declaring: JSONSchemaObj) =>
+    ContextualFlowControl.getAsCellKind(
+      ContextualFlowControl.getAsCellValues(declaring).at(0),
+    );
+  // The handle written beside a reference is the position's own.
+  const own = kindOf(schema);
+  if (own !== undefined) return own === "opaque";
+  const declaring = resolveRootRefForStructure(
+    schema.$defs === undefined && definitions !== undefined
+      ? { ...schema, $defs: definitions }
+      : schema,
+  );
+  const resolved = kindOf(declaring);
+  if (resolved !== undefined) return resolved === "opaque";
+  open.add(schema);
+  try {
+    const within = declaring.$defs ?? definitions;
+    return [declaring.anyOf, declaring.oneOf].some((options) =>
+      Array.isArray(options) && options.length > 0 &&
+      options.every((option) =>
+        declaresOpaqueReferenceWithin(option, within, open)
+      )
+    );
+  } finally {
+    open.delete(schema);
+  }
 }
 
 const PRESERVE_PATTERN_RESULT_CELL = "__ctPreservePatternResultCell";
@@ -871,19 +936,29 @@ function recursiveStripAsCellFromSchema(
     // Pattern results ordinarily materialize cells. A schema assembled by
     // trusted pattern code can retain one explicitly scoped link; the private
     // marker is consumed here and never reaches the serialized contract.
-    const keepMarkedCell = context.keepAsCell === KeepAsCell.OnlyStream &&
+    const keepMarkedCell = keepsStreams(context.keepAsCell) &&
       preservePatternResultCell === true && outerKind === "cell" &&
       (schema.scope !== undefined ||
         (typeof outer === "object" && Object.hasOwn(outer, "scope")));
     // A database handle is kept as a stream is: neither is a value a result
     // holds, and a reader that is to be handed one has to be told it is one.
     if (
-      (context.keepAsCell === KeepAsCell.OnlyStream &&
-        (outerKind === "stream" || outerKind === "sqlite")) || keepMarkedCell
+      (keepsStreams(context.keepAsCell) &&
+        (outerKind === "stream" || outerKind === "sqlite")) ||
+      keepMarkedCell
     ) {
       result = { asCell: asCellValues, ...restSchema };
     } else {
-      result = restSchema;
+      // A handle around an opaque one, `["cell", "opaque"]`, is read through
+      // as far as the opaque entry, which is where a load stops.
+      const opaqueAt = context.keepAsCell === KeepAsCell.Unread
+        ? asCellValues.findIndex((entry) =>
+          ContextualFlowControl.getAsCellKind(entry) === "opaque"
+        )
+        : -1;
+      result = opaqueAt === -1
+        ? restSchema
+        : { asCell: asCellValues.slice(opaqueAt), ...restSchema };
     }
     // Do NOT promote the stripped asCell entry's scope onto the resulting
     // schema's top-level `scope`. The scope of an asCell value belongs to the
@@ -987,7 +1062,7 @@ function schemaLosesStreamCellMarker(
   if (!hasStreamMarker) return false;
 
   return !(
-    context.keepAsCell === KeepAsCell.OnlyStream &&
+    keepsStreams(context.keepAsCell) &&
     ContextualFlowControl.getAsCellKind(asCellValues.at(0)) === "stream"
   );
 }

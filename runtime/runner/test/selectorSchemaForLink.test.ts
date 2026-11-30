@@ -112,6 +112,52 @@ describe("selectorSchemaForLink()", () => {
     expect(getContainersHashedForTestingOnly()).toBe(hashedBefore);
   });
 
+  it("returns `false` for a schema whose outermost handle is write-only", () => {
+    const schema = {
+      ...(handleSchema("write-only") as object),
+      asCell: ["writeonly"],
+    } as JSONSchema;
+    for (const each of [schema, deepFreeze({ ...(schema as object) })]) {
+      expect(selectorSchemaForLink(each as JSONSchema)).toBe(false);
+    }
+  });
+
+  it("returns a union without a branch whose outermost handle is write-only", () => {
+    const union = (key: "anyOf" | "oneOf") =>
+      ({
+        title: `write-only branch ${key}`,
+        [key]: [
+          {
+            type: "object",
+            additionalProperties: { type: "unknown" },
+            asCell: ["writeonly"],
+          },
+          { type: "string", asCell: ["cell"] },
+          { type: "null" },
+        ],
+      }) as JSONSchema;
+    for (const key of ["anyOf", "oneOf"] as const) {
+      for (const schema of [union(key), deepFreeze(union(key))]) {
+        expect(selectorSchemaForLink(schema)).toEqual({
+          title: `write-only branch ${key}`,
+          [key]: [{ type: "string" }, { type: "null" }],
+        });
+      }
+    }
+  });
+
+  it("returns `false` for a union whose every branch is a write-only handle", () => {
+    const schema = {
+      title: "write-only branches",
+      anyOf: [
+        { type: "object", asCell: ["writeonly"] },
+        { type: "array", asCell: ["writeonly"] },
+      ],
+    } as JSONSchema;
+
+    expect(selectorSchemaForLink(schema)).toBe(false);
+  });
+
   it("returns a schema of its own for a schema that is not deep-frozen, leaving it unfrozen", () => {
     const schema = handleSchema("mutable");
     const first = selectorSchemaForLink(schema);

@@ -3202,11 +3202,18 @@ async function loadPieceForCallables(
       resolvedConfig.pieceScope,
     )
     : prepareDispatch && pieces.runtime?.experimental?.serverExecution !== true
+    // The piece is taken as the start leaves it, and not loaded again under
+    // its result schema: that schema describes every position by the shape
+    // of what it holds, a reference the pattern declares opaque included, so
+    // a load under it reads each document such a reference names. The start
+    // has loaded what the piece's run reads, and resolving the callable
+    // reads the callable's own cell.
     ? pieces.get(
       resolvedConfig.piece,
       true,
       undefined,
       resolvedConfig.pieceScope,
+      { loadResult: false },
     )
     : new PieceController(
       pieces,
