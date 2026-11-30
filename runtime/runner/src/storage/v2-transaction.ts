@@ -4145,6 +4145,10 @@ export class V2StorageTransaction implements IStorageTransaction {
     };
   }
 
+  storeEnforcesAccessLists(space: MemorySpace): boolean {
+    return this.#replicaForCommit(space).accessListsEnforced?.() === true;
+  }
+
   validateReplicaRoutes(): Result<Unit, IStorageTransactionInconsistent> {
     for (const [space, branch] of this.#branches) {
       const route = this.#validateReplicaRoute(space, branch);

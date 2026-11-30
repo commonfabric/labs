@@ -1315,6 +1315,17 @@ export type SessionOpenResult = {
   /** The kind the space's genesis commit declares, when it declares one. */
   spaceKind?: string;
 
+  /**
+   * Present when the server refuses every write to this space that the
+   * space's access list does not grant (`MEMORY_ACL_MODE=enforce`), so the
+   * list names everyone who may write it, apart from the deployment's service
+   * principals, which hold OWNER on every space. Absent otherwise, and from a
+   * server that predates the field. A pattern reclassification, whose release
+   * rests on the creator alone being able to write, is honored only in a
+   * session whose latest open reported it.
+   */
+  accessListsEnforced?: true;
+
   /** A challenge the connection's next signed request may carry. */
   sessionOpen: SessionOpenAuthMetadata;
 

@@ -42,7 +42,10 @@ import { createRuntimeCfcModulePolicySource } from "../src/cfc/policy-resolver.t
 import { ExecutorHost } from "../src/executor/host.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
-import { setCfcImplementationIdentity } from "../src/storage/extended-storage-transaction.ts";
+import {
+  setCfcImplementationIdentity,
+  setCfcTrustSnapshot,
+} from "../src/storage/extended-storage-transaction.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import {
   EmulatedStorageManager,
@@ -53,10 +56,12 @@ const alice = await Identity.fromPassphrase("reclassify alice");
 const bob = await Identity.fromPassphrase("reclassify bob");
 const service = await Identity.fromPassphrase("reclassify service");
 const space = alice.did();
+const roomIdentity = await Identity.fromPassphrase("reclassify room");
 /** A share space of Alice's, which a reader of hers may read. */
-const room = (await Identity.fromPassphrase("reclassify room")).did();
+const room = roomIdentity.did();
+const sharedIdentity = await Identity.fromPassphrase("reclassify shared");
 /** A space Alice owns and Bob may also write. */
-const shared = (await Identity.fromPassphrase("reclassify shared")).did();
+const shared = sharedIdentity.did();
 
 /** A pattern with one argument field and nothing about any principal. */
 const PIECE_SOURCE = [
@@ -185,18 +190,25 @@ describe("cfc-reclassify", () => {
     return runtime;
   };
 
-  /** Stores `acl` as the access list of `at`, as Alice. */
-  const storeAccessList = async (at: MemorySpace, acl: ACL) => {
-    const storageManager = EmulatedStorageManager.connectTo(server, {
-      as: alice,
-    });
+  /**
+   * Stores `acl` as the access list of `at`, writing as `as`: the space's own
+   * identity, the one principal an enforcing store lets initialize the list.
+   */
+  const storeAccessList = async (at: MemorySpace, acl: ACL, as: Identity) => {
+    const storageManager = EmulatedStorageManager.connectTo(server, { as });
     const runtime = new Runtime({
       apiUrl: new URL("https://fabric.example/"),
       storageManager,
     });
     const manager = new ACLManager(runtime, at as DID);
+    // The writer keeps OWNER until the list is complete, since a list that
+    // stops granting it ends its session.
+    await manager.set(as.did() as ACLUser, "OWNER");
     for (const [user, capability] of Object.entries(acl)) {
       await manager.set(user as ACLUser, capability!);
+    }
+    if (acl[as.did() as ACLUser] === undefined) {
+      await manager.remove(as.did() as ACLUser);
     }
     await runtime.dispose();
     await storageManager.close();
@@ -343,9 +355,10 @@ describe("cfc-reclassify", () => {
       schema?: JSONSchema;
       into?: Cell<unknown>;
       value?: unknown;
+      tx?: IExtendedStorageTransaction;
     } = {},
   ): Promise<{ derived: Cell<unknown>; error?: unknown }> => {
-    const tx = runtime.edit();
+    const tx = options.tx ?? runtime.edit();
     if (options.identity !== undefined) {
       setCfcImplementationIdentity(tx, options.identity);
     }
@@ -417,20 +430,29 @@ describe("cfc-reclassify", () => {
       );
   };
 
-  beforeEach(async () => {
-    server = newLoopbackServer({ subscriptionRefreshDelayMs: 0 });
-    managers = [];
-    runtimes = [];
+  /**
+   * Starts the shared server in `aclMode` and stores each space's access list.
+   * The release rests on the store enforcing those lists, so the tests run
+   * against one that does unless they say otherwise.
+   */
+  const startServer = async (aclMode: "enforce" | "observe" | "off") => {
+    server = newLoopbackServer({ subscriptionRefreshDelayMs: 0, aclMode });
     // Alice alone writes her own space and the share space.
-    await storeAccessList(space, { [alice.did()]: "OWNER" });
+    await storeAccessList(space, { [alice.did()]: "OWNER" }, alice);
     await storeAccessList(room, {
       [alice.did()]: "OWNER",
       [service.did()]: "READ",
-    });
+    }, roomIdentity);
     await storeAccessList(shared, {
       [alice.did()]: "OWNER",
       [bob.did()]: "WRITE",
-    });
+    }, sharedIdentity);
+  };
+
+  beforeEach(async () => {
+    managers = [];
+    runtimes = [];
+    await startServer("enforce");
   });
 
   afterEach(async () => {
@@ -469,6 +491,25 @@ describe("cfc-reclassify", () => {
       expect(stored.some((clause) => releasesTo(clause, alice, space)))
         .toBe(false);
     });
+
+    for (const aclMode of ["observe", "off"] as const) {
+      it(`stores the creator's \`User\` clause alone where the store's access lists are in ${aclMode} mode`, async () => {
+        // Under this mode the store admits writes the list does not grant, so
+        // a list naming Alice alone does not mean she alone wrote the space.
+        await server.close();
+        await startServer(aclMode);
+        const client = await connect(alice);
+        const source = await storeSecret(client, secretSchema(alice), "fix");
+
+        const { shared } = await sharePiece(client, source);
+
+        expect(shared.get()).toBe("fix!");
+        const stored = storedConfidentiality(client, shared);
+        expect(stored).toContainEqual(cfcAtom.user(alice.did()));
+        expect(stored.some((clause) => releasesTo(clause, alice, space)))
+          .toBe(false);
+      });
+    }
 
     it("stores the creator's clause or its module's policy, keeping its `TransformedBy`", async () => {
       const client = await connect(alice);
@@ -688,21 +729,18 @@ describe("cfc-reclassify", () => {
             piece,
             identity: writer(patternModule(piece)),
           });
-          // The same module writes the document again, in a run of Alice's,
-          // or in Bob's runtime, which acts for Bob as a handler he fires
-          // does.
-          const runtime = runs === "creator" ? client : await connect(bob);
+          // The same module writes the document again, in a run that acts for
+          // Alice, or for Bob, as a handler he fires does. An enforcing store
+          // lets only Alice write her space, so both runs are her runtime's.
+          const runtime = client;
           const again = runtime.getCellFromLink(
             derived.getAsNormalizedFullLink(),
           );
-          await again.sync();
-          await runtime.getCell(space, source).sync();
-          await runtime.getCellFromLink(piece.getAsNormalizedFullLink()).sync();
-          await runtime.getCellFromEntityId(
-            space,
-            cfcPolicyManifestDocId(artifact.policyDigest),
-            [],
-          ).sync();
+          const tx = runtime.edit();
+          setCfcTrustSnapshot(tx, {
+            id: `trust-${runs}`,
+            actingPrincipal: (runs === "creator" ? alice : bob).did(),
+          });
 
           const { derived: written, error } = await deriveFrom(
             runtime,
@@ -711,6 +749,7 @@ describe("cfc-reclassify", () => {
               identity: writer(patternModule(piece)),
               into: again,
               value: "again!",
+              tx,
             },
           );
 

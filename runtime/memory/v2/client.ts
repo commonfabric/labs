@@ -1298,6 +1298,7 @@ export class Client {
       result.serverBuild,
       options.branch,
       options.forkBranch,
+      result.accessListsEnforced === true,
     );
     this.#spaces.add(session);
     // The server answered the open on a connection the client has since
@@ -3685,6 +3686,7 @@ export class SpaceSession {
   readonly #genesisRoot?: GenesisRoot;
   readonly #spaceKindIntent?: string;
   #declaredSpaceKind?: DeclaredSpaceKind;
+  #accessListsEnforced: boolean;
   /** See the wire `SessionDescriptor.resumeKey`. */
   readonly #resumeKey: string;
   /** The `resumeAttempt` of this session's latest open. */
@@ -3708,8 +3710,10 @@ export class SpaceSession {
     serverBuild?: string,
     branch?: BranchName,
     forkBranch?: true,
+    accessListsEnforced = false,
   ) {
     this.#client = client;
+    this.#accessListsEnforced = accessListsEnforced;
     this.#branch = branch;
     this.#forkBranch = forkBranch;
     this.#resumeKey = resumeKey;
@@ -3774,6 +3778,15 @@ export class SpaceSession {
    */
   get declaredSpaceKind(): DeclaredSpaceKind | undefined {
     return this.#declaredSpaceKind;
+  }
+
+  /**
+   * Whether this session's latest open reported that the server enforces the
+   * space's access list (`SessionOpenResult.accessListsEnforced`). Kept while
+   * the connection is down, and replaced by each reopen's answer.
+   */
+  get accessListsEnforced(): boolean {
+    return this.#accessListsEnforced;
   }
 
   /** The error this session was terminated with, or undefined while it is open.
@@ -5979,6 +5992,7 @@ export class SpaceSession {
     this.#sessionId = restored.sessionId;
     this.#sessionToken = restored.sessionToken ?? this.#sessionToken;
     this.#declaredSpaceKind = declaredSpaceKindOf(restored);
+    this.#accessListsEnforced = restored.accessListsEnforced === true;
     this.#serverBuild = normalizeBuildMarker(restored.serverBuild);
     logger.debug("peer-build", () => [this.space, this.buildDiagnostics]);
     this.#noteResult(restored.serverSeq);

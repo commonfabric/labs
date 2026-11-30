@@ -1,0 +1,119 @@
+import { assertEquals, assertRejects } from "@std/assert";
+import { test } from "@commonfabric/test-support/test";
+import {
+  PreviewService,
+  publicServiceObservation,
+} from "../src/sandbox/preview-service.ts";
+
+test("pattern preview requires a public lifetime observation for exactly its guest", () => {
+  const publicLabel = { string: "{conf: ⊤, integ: ∅}", xattrJSON: {} };
+  const sample = (
+    tracked: boolean,
+    isPublic: boolean,
+    label: unknown,
+    id = "job",
+  ) =>
+    publicServiceObservation(
+      JSON.stringify({
+        sandboxId: id,
+        observation: { tracked, public: isPublic, label },
+      }),
+      "job",
+    );
+  assertEquals(sample(true, true, publicLabel), true);
+  assertEquals(sample(true, true, publicLabel, "other"), false);
+  assertEquals(sample(false, true, publicLabel), false);
+  assertEquals(sample(true, false, publicLabel), false);
+  assertEquals(
+    sample(true, true, { xattrJSON: { confidentiality: ["fixture"] } }),
+    false,
+  );
+  assertEquals(sample(true, true, {}), false);
+  assertEquals(publicServiceObservation("partial", "job"), false);
+});
+
+test("pattern preview serializes fragmented replies and withholds every reply after a private observation", async () => {
+  let output!: ReadableStreamDefaultController<Uint8Array>;
+  const stdout = new ReadableStream<Uint8Array>({
+    start(c) {
+      output = c;
+    },
+  });
+  const utf8 = new TextEncoder();
+  const write = (s: string) => output.enqueue(utf8.encode(s));
+  let publicReply = true;
+  const seen: string[] = [];
+  const stdin = new WritableStream<Uint8Array>({
+    write(data) {
+      const request = new TextDecoder().decode(data).trim();
+      seen.push(request);
+      if (request === "fixture") publicReply = false;
+      write("reply-");
+      write(request + "\n");
+    },
+  });
+  const service = new PreviewService(
+    stdin,
+    stdout,
+    () => Promise.resolve(publicReply),
+    () => {
+      output.close();
+      return Promise.resolve();
+    },
+  );
+  write('{"ready":true}\n');
+  const request = (s: string) => service.run((send) => send(s));
+  assertEquals(await Promise.all([request("one"), request("two")]), [
+    "reply-one",
+    "reply-two",
+  ]);
+  await assertRejects(() => request("fixture"), Error, "preview unavailable");
+  await assertRejects(() => request("later"), Error, "preview unavailable");
+  assertEquals(seen, ["one", "two", "fixture"]);
+  await service.close();
+});
+
+test("closing during preview startup wakes the first caller and releases the worker once", async () => {
+  let output!: ReadableStreamDefaultController<Uint8Array>;
+  const stdout = new ReadableStream<Uint8Array>({
+    start(c) {
+      output = c;
+    },
+  });
+  let stops = 0;
+  const waiting = Promise.withResolvers<void>();
+  const service = new PreviewService(
+    new WritableStream(),
+    stdout,
+    () => Promise.resolve(true),
+    () => {
+      stops++;
+      output.close();
+      return Promise.resolve();
+    },
+  );
+  const call = service.run((send) => {
+    waiting.resolve();
+    return send("first");
+  });
+  await waiting.promise;
+  const denied = assertRejects(() => call, Error, "preview unavailable");
+  await Promise.all([service.close(), service.close(), denied]);
+  assertEquals(stops, 1);
+});
+
+test("a rejected preview handshake leaves the worker unavailable", async () => {
+  const service = new PreviewService(
+    new WritableStream(),
+    ReadableStream.from([new TextEncoder().encode('{"ready":false}\n')]),
+    () => Promise.resolve(true),
+    () => Promise.resolve(),
+  );
+  assertEquals(await service.ready, false);
+  await assertRejects(
+    () => service.run((send) => send("fixture")),
+    Error,
+    "preview unavailable",
+  );
+  await service.close();
+});

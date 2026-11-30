@@ -8024,6 +8024,17 @@ export class SpaceReplica
     return advertisesMarkedSplices(this.#sessionClient);
   }
 
+  /**
+   * Whether this replica's session, when it last opened, was told that the
+   * server enforces the space's access list
+   * (`SessionOpenResult.accessListsEnforced`). `false` until a session has
+   * opened. A dropped connection keeps the last answer, since the session
+   * reopens against the same server and a reopen replaces it.
+   */
+  accessListsEnforced(): boolean {
+    return this.#sessionSession?.accessListsEnforced === true;
+  }
+
   async registerSqliteDiskSource(
     id: string,
     path: string,
