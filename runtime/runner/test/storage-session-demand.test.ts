@@ -13,6 +13,7 @@ import { StandaloneMemoryServer } from "@commonfabric/memory/v2/standalone";
 
 import { isFabricPlainObject } from "@commonfabric/data-model";
 import { decodeMemoryBoundary } from "@commonfabric/memory/v2";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 import {
   afterEach,
   beforeEach,
@@ -25,6 +26,11 @@ import { StorageManager } from "../src/storage/v2.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
+
+// This file runs on the real clock because it uses real WebSockets. Auto-advance
+// treats I/O in flight as idle time and can jump past a detached session's
+// grace, which would have the server prune sessions a case reads.
+useRealClock();
 
 const service = await Identity.fromPassphrase("storage-session-demand service");
 
