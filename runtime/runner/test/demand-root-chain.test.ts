@@ -286,6 +286,22 @@ describe("demand-root-chain", () => {
       .toSorted();
   };
 
+  /**
+   * Returns a count of the runs of the inner piece's derivation that
+   * `runtime` begins from here on, whoever they are for.
+   */
+  const derivationRuns = (runtime: Runtime): () => number => {
+    let runs = 0;
+    runtime.telemetry.addEventListener("telemetry", (event) => {
+      const marker = (event as RuntimeTelemetryEvent).marker;
+      if (
+        marker.type === "scheduler.run" &&
+        marker.actionId.includes("__cfLift")
+      ) runs += 1;
+    });
+    return () => runs;
+  };
+
   /** Sets the inner piece's `n` in `runtime`. */
   const setN = async (runtime: Runtime, links: Nested, value: number) => {
     const n = runtime.getCellFromLink<number>(links.n, { type: "number" });
@@ -392,11 +408,15 @@ describe("demand-root-chain", () => {
     it("are none, with no further run, when an enclosing root with no demander starts after the piece was started alone, until a demand arrives there", async () => {
       const links = await setUpNested();
       const runtime = openServing();
+      const runs = derivationRuns(runtime);
       await start(runtime, links.inner);
       expect(await derivedFor(runtime, links)).toEqual([undefined]);
+      const alone = runs();
+      expect(alone).toBeGreaterThan(0);
 
       await start(runtime, links.outer);
       expect(await derivedFor(runtime, links)).toEqual([]);
+      expect(runs()).toBe(alone);
 
       demanders.set(links.outer.id, [alice]);
       runtime.scheduler.invalidateActionsForDemandRoots([links.outer.id]);
@@ -465,31 +485,24 @@ describe("demand-root-chain", () => {
     it("does not run again when an enclosing piece starts after the piece was started alone", async () => {
       const links = await setUpNested();
       const runtime = openRuntime(false);
-      let runs = 0;
-      runtime.telemetry.addEventListener("telemetry", (event) => {
-        const marker = (event as RuntimeTelemetryEvent).marker;
-        if (
-          marker.type === "scheduler.run" &&
-          marker.actionId.includes("__cfLift")
-        ) runs += 1;
-      });
+      const runs = derivationRuns(runtime);
       const doubled = runtime.getCellFromLink(links.doubled);
       await start(runtime, links.inner);
       await doubled.pull();
       await runtime.idle();
-      const alone = runs;
+      const alone = runs();
       expect(alone).toBeGreaterThan(0);
 
       await start(runtime, links.outer);
       await doubled.pull();
       await runtime.idle();
-      expect(runs).toBe(alone);
+      expect(runs()).toBe(alone);
 
       // The count follows a run that a changed input causes.
       await setN(runtime, links, 5);
       await doubled.pull();
       await runtime.idle();
-      expect(runs).toBeGreaterThan(alone);
+      expect(runs()).toBeGreaterThan(alone);
     });
   });
 
@@ -516,12 +529,20 @@ describe("demand-root-chain", () => {
       const runtime = openServing();
       await start(runtime, links.inner);
       await start(runtime, links.outer);
-      runtime.scheduler.queueEvent(links.bump, {}, false, undefined, false, {
-        eventId: "demand-root-chain-bump",
-        served: {
-          firedAt: { user: alice.principal!, session: "alice-s1" },
+      const committed = Promise.withResolvers<void>();
+      runtime.scheduler.queueEvent(
+        links.bump,
+        {},
+        false,
+        () => committed.resolve(),
+        false,
+        {
+          eventId: "demand-root-chain-bump",
+          served: {
+            firedAt: { user: alice.principal!, session: "alice-s1" },
+          },
         },
-      });
+      );
 
       expect(runtime.scheduler.transientEventDemandersFor([links.outer.id]))
         .toEqual([alice]);
@@ -529,6 +550,8 @@ describe("demand-root-chain", () => {
         .toBe(true);
       expect(runtime.scheduler.hasQueuedEventFor(space, "of:no-such-piece"))
         .toBe(false);
+      // The handler's commit settles before the runtime closes.
+      await committed.promise;
       await runtime.idle();
     });
   });
