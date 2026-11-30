@@ -54,9 +54,9 @@ export const cutCurrencyPaths = (
 
 /**
  * The paths of one document instance that were read, deep and shallow
- * apart, cut as the currency index holds them: every deep path cut by
- * `cutCurrencyPaths()`, and every shallow path but one of the document's
- * root with them, since a deep read of a path covers every write a shallow
+ * apart, cut as the currency index holds them. Every deep path, and every
+ * shallow path but a read of the document's root, is cut deep by
+ * `cutCurrencyPaths()`: a deep read of a path covers every write a shallow
  * read of it is sensitive to. A shallow read of the document's root stays
  * shallow, once: it saw the root's keys, so a write inside a root field the
  * document holds is not ahead of it, and one that adds or removes a root
