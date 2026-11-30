@@ -44,8 +44,7 @@ import {
   hasText,
   innermostNode,
 } from "../../tools/test-support/vnode-helpers.ts";
-import { type NamesMap } from "../../product/collection-naming/naming.ts";
-import Topics, { submitProfileTopic } from "./main.tsx";
+import Topics, { submitProfileTopic, type TopicNames } from "./main.tsx";
 import Topic, { TOPIC_STATE_VERSION, type TopicOutput } from "./topic.tsx";
 
 /** Whether `value` is a cell, which is what a listing row's `topic` holds. */
@@ -90,7 +89,7 @@ export default pattern(() => {
   // in it.
   const lastNumber = new Writable<number>(0);
   // The map a slug resolves a number through, held here for the same reason.
-  const names = new Writable<NamesMap>({});
+  const names = new Writable<TopicNames>({});
   const board = Topics({ lastNumber, names });
 
   const assert_board_starts_unnumbered = assert(() =>

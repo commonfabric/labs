@@ -393,6 +393,7 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261124T022719Z-cuWchNVcu3UjvKbz",
     ],
     paths: [
+      "argument.names.*",
       "result.adoptTopics",
       "result.backfillNames",
       "result.crossrefIndex",
@@ -409,7 +410,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "board (scripts/topics-recreate.ts), which files every topic through " +
       "`addTopic`." +
       " Over these baselines the entry also forgives the listings read " +
-      "as rows of the collection and the removed outputs (docs/history/topics-collection-board-rework-break.md).",
+      "as rows of the collection, the removed outputs, and the names map's " +
+      "entries declared opaque cells (docs/history/topics-collection-board-rework-break.md).",
     record: "docs/history/topics-adopt-topics-removal-break.md",
   },
   {
@@ -437,6 +439,7 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261127T214607Z-Kt6a6Ck-dT6ognZ2",
     ],
     paths: [
+      "argument.names.*",
       "result.backfillNames",
       "result.crossrefIndex",
       "result.crossrefs",
@@ -453,7 +456,9 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "column finds one. `crossrefs` and `crossrefIndex` go too, since a " +
       "topic asks the collection for its own backlinks. A board on this " +
       "pattern is a fresh recreate, so no deployed board holds what these " +
-      "outputs published.",
+      "outputs published. The names map's entries are declared opaque " +
+      "cells of a topic where they were `unknown`: an entry is stored as a " +
+      "link under either declaration, so no stored map reads differently.",
     record: "docs/history/topics-collection-board-rework-break.md",
   },
   {

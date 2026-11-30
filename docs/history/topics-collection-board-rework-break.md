@@ -45,6 +45,22 @@ record covers what those changes remove from the board's published contract.
   asks the collection for its own backlinks, and a board on this pattern is a
   fresh recreate, so it holds no topic that reads either.
 
+- **The `names` map's entries are opaque cells.** The board's input declared
+  the map `Record<string, unknown>`, the shared `NamesMap`. It now declares
+  `Record<string, OpaqueCell<TopicSummary>>`, and the create handlers hold it
+  write-only under the same type. A load follows a link at an `unknown`
+  position to the end of its chain, to learn whether the position holds
+  anything; on the rehearsal board the start of the board read about three
+  documents for each of 3,776 entries through the map. The owner's ruling is
+  that a load follows none at an opaque cell. The runtime change that makes
+  loads do so is a separate pull request, and at this record's date a load
+  follows both, so the declaration alone changes no load. The compatibility proof reports the change as
+  `argument.names.*: asCell changed` over every baseline whose input carries
+  the map. No stored map reads differently: a create writes its topic at its
+  key with `names.key(name).set(piece)`, which stores a link, and a link is
+  what an opaque cell reads from. The published `names` output keeps the
+  shared type.
+
 ## What was kept
 
 - The `names` map, as an input and an output. The owner's direction was to
@@ -70,5 +86,6 @@ says, and would lose the outputs above.
 The accepted break in `tasks/pattern-compat-accepted-breaks.ts` forgives
 `result.topics`, `result.index` and `result.mentionable` no longer being
 required, and the four removed outputs, over every baseline that publishes
-them. Baselines an earlier entry already names carry the same paths in that
+them. It forgives `argument.names.*` over every baseline whose input
+carries the map. Baselines an earlier entry already names carry the same paths in that
 entry, since the gate reads one entry per baseline.

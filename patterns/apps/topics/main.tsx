@@ -95,6 +95,16 @@ export interface TopicDemand extends TopicSummary {
   shortName?: string;
 }
 
+/**
+ * The board's names map: each number to the topic it names, as a reference
+ * the board stores and reads nothing through. Declared here and not as
+ * `NamesMap`, whose values are `unknown`: a reader of an `unknown` position
+ * is answered whether it holds anything, which takes following a link stored
+ * there, and an opaque cell asks for nothing of what it names. The entry's
+ * type is the least a topic publishes.
+ */
+export type TopicNames = Record<string, OpaqueCell<TopicSummary>>;
+
 export interface TopicsInput {
   /** The last number the board gave a topic, and 0 on a board that has filed
    * none. `addTopic` and the composer's submit each read it, add one, write
@@ -110,7 +120,7 @@ export interface TopicsInput {
    * key. Each create writes its own key and reads none, so nothing on the
    * board reads the map; a number is otherwise looked up in the collection. */
   // deno-lint-ignore ban-types
-  names?: Writable<Default<NamesMap, {}>>;
+  names?: Writable<Default<TopicNames, {}>>;
 }
 
 export interface AddTopicEvent {
@@ -476,7 +486,7 @@ export const submitProfileTopic = handler<void, {
   /** The map a slug resolves a number through, written at the new number.
    * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
-  names: WriteonlyCell<Default<NamesMap, {}>>;
+  names: WriteonlyCell<Default<TopicNames, {}>>;
   newTitle: Writable<string>;
   profileName: string;
 }>((
@@ -527,7 +537,7 @@ interface BoardCreateState {
   /** The map a slug resolves a number through, written at the new number.
    * Declared write-only: a create writes its own key and can read none. */
   // deno-lint-ignore ban-types
-  names: WriteonlyCell<Default<NamesMap, {}>>;
+  names: WriteonlyCell<Default<TopicNames, {}>>;
 }
 
 /**

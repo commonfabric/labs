@@ -28,10 +28,10 @@ import {
   type MentionableRow,
   mentionableRowsOf,
 } from "../../product/collection-naming/mentionable.ts";
-import { type NamesMap } from "../../product/collection-naming/naming.ts";
 import Topics, {
   activityOrderOf,
   submitProfileTopic,
+  type TopicNames,
   type TopicPiece,
 } from "./main.tsx";
 import Topic, {
@@ -273,7 +273,7 @@ export default pattern(() => {
   // topic it files, so a browser create is numbered as a headless one is.
   const profileLastNumber = new Writable<number>(0);
   // The map the composer writes the topic it files into, under its number.
-  const profileNames = new Writable<NamesMap>({});
+  const profileNames = new Writable<TopicNames>({});
   const profileTitleDraft = new Writable("Profile topic");
   const profileComments = new Writable<TopicComment[] | Default<[]>>([]);
   const profileCommentDraft = new Writable("via the profile composer");

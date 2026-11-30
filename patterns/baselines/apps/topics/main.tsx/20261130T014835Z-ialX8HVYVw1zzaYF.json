@@ -1,11 +1,102 @@
 {
   "argumentSchema": {
     "$defs": {
-      "NamesMap": {
+      "TopicAuthor": {
+        "properties": {
+          "avatar": {
+            "description": "Avatar text, snapshotted instead when the author's profile has no\npicture.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Open for the same reason `TopicLinkKind` is: this is provided data, so a\nclosed set here could never gain `\"service\"` or whatever acts next.\nWell-known values are `\"person\"` and `\"agent\"`, the latter marking an\nagent acting with its human user's key. `\"legacy\"` records a display name\nwhose author kind is unknown.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "picture": {
+            "description": "The bytes of the author's profile picture, when their profile holds it\nas bytes.",
+            "type": "FabricBytes"
+          },
+          "pictureBlob": {
+            "description": "The blob holding the author's profile picture, when they have one. Its\ntype is spelled out, not named, because `TOPIC_UPGRADE_SCHEMA` embeds\nthis type's schema where a reference to a named type does not resolve.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "space": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "space",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "TopicNames": {
         "additionalProperties": {
-          "type": "unknown"
+          "$ref": "#/$defs/TopicSummary",
+          "asCell": [
+            "opaque"
+          ]
         },
         "properties": {},
+        "type": "object"
+      },
+      "TopicSummary": {
+        "properties": {
+          "commentCount": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "createdAt": {
+            "description": "When the topic was filed (epoch milliseconds), stamped at create.",
+            "type": "number"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TopicAuthor"
+              },
+              {
+                "type": "undefined"
+              }
+            ],
+            "default": {
+              "kind": "person",
+              "name": ""
+            }
+          },
+          "lastActivityAt": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "title": {
+            "default": "",
+            "description": "The topic's title. Defaulted rather than required, like every other\nfield a board card renders: the card list is a mapped sub-pattern, so\nthis type reaches a piece holding topics written before the field\nexisted as the argument schema its update is checked against, and a\nrequired property those topics lack refuses that update outright.\n`deno task pattern-vintage` is what catches it, by replaying a real\ndeployed board.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt"
+        ],
         "type": "object"
       }
     },
@@ -19,7 +110,7 @@
         "type": "number"
       },
       "names": {
-        "$ref": "#/$defs/NamesMap",
+        "$ref": "#/$defs/TopicNames",
         "asCell": [
           "cell"
         ],

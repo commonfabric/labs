@@ -124,7 +124,10 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   a query cannot serve: a slug bound to it is what makes `top/42` an address,
   and the runtime resolves such an address by reading the map at that key. Each
   create writes its own key and reads none, so the map takes no part in
-  numbering and adds nothing two creates conflict on.
+  numbering and adds nothing two creates conflict on. The board declares the
+  map's entries as opaque cells of a topic (`TopicNames`), where the shared
+  `NamesMap` declares them `unknown`: an opaque cell is a reference its holder
+  reads nothing through, and it says what the reference names.
 - **The board's topics are an indexed collection.** The board holds no list of
   its topics. `addTopic` adds each topic to an
   [indexed collection](../../../docs/features/indexed-collections.md), which

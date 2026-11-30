@@ -325,7 +325,7 @@ interface TopicsInput {
   // The last number the board gave a topic
   lastNumber?: Writable<number | Default<0>>;
   // Each number to the topic it names, written one key per create, for a slug
-  names?: Writable<Default<NamesMap, {}>>;
+  names?: Writable<Default<TopicNames, {}>>;
 }
 // TopicInput additionally takes the two wirings addTopic gives a child —
 // mentionable (the @-mention universe for the body editor) and board (the
