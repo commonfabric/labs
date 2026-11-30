@@ -4102,6 +4102,24 @@ test("memory v2 client reports nothing of the kind from an open of a space with 
   }
 });
 
+test("memory v2 client reports whether its latest open said the server enforces the space's access list", async () => {
+  let reported: { serverSeq: number; accessListsEnforced?: true } = {
+    serverSeq: 3,
+    accessListsEnforced: true,
+  };
+  const { transport } = spaceKindTransport(() => reported);
+  const client = await connect({ transport });
+  try {
+    const session = await client.mount("did:key:reported-enforcement");
+    assertEquals(session.accessListsEnforced, true);
+    reported = { serverSeq: 3 };
+    await session.restore();
+    assertEquals(session.accessListsEnforced, false);
+  } finally {
+    await client.close();
+  }
+});
+
 test("memory v2 client retains its original root intent across caller mutation and reopen", async () => {
   const transport = handshakeTransport({
     ...HELLO_OK,

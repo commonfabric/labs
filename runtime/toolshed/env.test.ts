@@ -70,6 +70,20 @@ test("MEMORY_RETIRE_BARE_DID_LABELS parses strictly: on by default, off only for
   expect(() => enabled("on")).toThrow();
 });
 
+test("MEMORY_WATCH_WALK_YIELD parses strictly: off by default, on only for 'true'/'1', and any other spelling refuses", () => {
+  const enabled = (v: string | undefined) =>
+    EnvSchema.parse(v === undefined ? {} : { MEMORY_WATCH_WALK_YIELD: v })
+      .MEMORY_WATCH_WALK_YIELD;
+
+  assertEquals(enabled(undefined), false);
+  assertEquals(enabled("true"), true);
+  assertEquals(enabled("1"), true);
+  assertEquals(enabled("false"), false);
+  assertEquals(enabled("0"), false);
+  expect(() => enabled("TRUE")).toThrow();
+  expect(() => enabled("on")).toThrow();
+});
+
 test("MEMORY_STORE_READS_DIGEST parses strictly: on by default, off only for 'false'/'0', and any other spelling refuses", () => {
   const enabled = (v: string | undefined) =>
     EnvSchema.parse(v === undefined ? {} : { MEMORY_STORE_READS_DIGEST: v })

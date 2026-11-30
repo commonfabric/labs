@@ -6,8 +6,10 @@
  * document cache shares a copy only while the copy is cached, and its bounds
  * evict revisions that readers still hold: a memory server keeps the
  * documents of each session's watch set for as long as the watch lasts. A
- * read that misses the cache then decodes a second copy, and a server whose
- * sessions watch the same documents holds one copy per session.
+ * read that misses the cache would then decode a second copy, and a server
+ * whose sessions watch the same documents would hold one copy per session and
+ * decode each document again on every walk of them. A read takes the held
+ * copy from this table instead, before it decodes anything.
  *
  * This table refers to each copy weakly, so it keeps nothing alive itself: a
  * copy stays shared exactly while something outside the table holds it, and
@@ -32,13 +34,18 @@ export class HeldDocuments<T extends object> {
     return this.#copies.size;
   }
 
+  /** Returns the copy of the revision `key` names that is still held, if any. */
+  get(key: string): T | undefined {
+    return this.#copies.get(key)?.deref();
+  }
+
   /**
    * Returns the copy of the revision `key` names that is still held, if there
    * is one, and otherwise records `decoded` as that copy and returns it.
    * `decoded` must be what the revision decodes to.
    */
   intern(key: string, decoded: T): T {
-    const held = this.#copies.get(key)?.deref();
+    const held = this.get(key);
     if (held !== undefined) return held;
     const copy = new WeakRef(decoded);
     this.#copies.set(key, copy);

@@ -39,6 +39,7 @@ export type BuiltinToolId =
   | "loom_profile"
   | "list_commands"
   | "run_command"
+  | "pattern_preview"
   | "report_progress"
   | "submit_result";
 
@@ -232,6 +233,9 @@ export interface HarnessToolBackingAvailability {
   /** Whether the run was configured with a structured-result schema. */
   structuredResultAvailable?: boolean;
 
+  /** Whether this root job owns a pattern preview. */
+  previewAvailable?: boolean;
+
   /** Whether the host supplied a milestone return channel. */
   progressAvailable?: boolean;
 
@@ -265,6 +269,7 @@ export const withheldToolIds = (
     ...(availability.structuredResultAvailable
       ? []
       : STRUCTURED_RESULT_TOOL_IDS),
+    ...(availability.previewAvailable ? [] : ["pattern_preview" as const]),
     ...(availability.progressAvailable ? [] : ["report_progress" as const]),
     ...(availability.clientActionsAvailable ? [] : CLIENT_ACTION_TOOL_IDS),
   ]);

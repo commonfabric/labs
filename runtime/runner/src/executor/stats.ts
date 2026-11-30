@@ -322,8 +322,10 @@ export type ServingLoopStats = {
     /** The (piece root, demanding pair) seedings of owed defaults the
      * passes completed — the arrival seed: a pattern-owned cell declaring a
      * default at a scope narrower than its result is seeded in a demanding
-     * pair's instance when the pair's demand for the piece arrives, as the
-     * piece's start seeds it for the identity the start runs under. */
+     * pair's instance when the pair's demand for the piece arrives and
+     * reaches that instance, as the piece's start seeds it for the identity
+     * the start runs under. A pair whose demand later reaches a cell an
+     * earlier seeding passed over is seeded again, and counted again. */
     ownedDefaultSeeds: number;
 
     /** Root documents the pass pulled TOGETHER before its sequential
@@ -446,9 +448,9 @@ export type ServingLoopStats = {
      * `revisions` (past the bound on what is read). */
     pathWhole: Record<string, number>;
 
-    /** Read rows stored with no paths, by reason: `root` for a read of the
-     * document's root, a row shortened to it among them, and `none` for a
-     * read the snapshot named no paths for. */
+    /** Read rows stored with no paths, by reason: `root` for a deep read of
+     * the document's root, a row shortened to it among them, and `none` for
+     * a read the snapshot named no paths for. */
     pathRowsWhole: Record<string, number>;
 
     /** Read rows stored with a path shortened to fit the bound on the
@@ -458,8 +460,8 @@ export type ServingLoopStats = {
     /** The bytes of paths stored in read and vouch rows. */
     pathBytes: number;
 
-    /** Microseconds advances of the marks spent reading what revisions
-     * wrote and deciding rows by it. */
+    /** The microseconds advances spent reading what revisions wrote and
+     * deciding rows by it, the marks they set included. */
     advancePathMicros: number;
 
     /** Rows of demand the loops offer to carry into other spaces now: an

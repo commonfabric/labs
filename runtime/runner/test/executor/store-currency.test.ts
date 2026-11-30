@@ -3,6 +3,7 @@ import { toFileUrl } from "@std/path";
 import {
   type CurrencyBatch,
   type CurrencyMarked,
+  type CurrencyReadPaths,
   type CurrencyRecord,
   type CurrencyStored,
   selectCurrencyPiece,
@@ -456,8 +457,17 @@ describe("StoreCurrency", () => {
     describe("snapshot()", () => {
       const FAR = "did:key:z6Mk-store-currency-test-far";
 
-      /** The reads the scheduler reports for each piece, by piece. */
-      let reads: Map<string, Array<{ space: string; id: string }>>;
+      /**
+       * The reads the scheduler reports for each piece, by piece, each at the
+       * paths it names, or at none.
+       */
+      let reads: Map<
+        string,
+        Array<{ space: string; id: string; paths?: CurrencyReadPaths }>
+      >;
+
+      /** The paths the scheduler reports each piece's slice vouches at. */
+      let vouchPaths: Map<string, Record<string, string[][]>>;
 
       /** The pieces the scheduler reports as changed, once. */
       let changed: string[];
@@ -492,14 +502,15 @@ describe("StoreCurrency", () => {
               slices: [{
                 key: "user:alice",
                 unvouched: [],
-                reads: read.map(({ space, id }) => ({
+                reads: read.map(({ space, id, paths }) => ({
                   space,
                   id,
                   scopeKey: "space",
                   derived: false,
+                  paths: paths ?? { deep: [], shallow: [] },
                 })),
                 vouches: [],
-                vouchPaths: {},
+                vouchPaths: vouchPaths.get(piece) ?? {},
                 decides: slots.get(piece)?.decides ?? [],
                 superseded: slots.get(piece)?.superseded ?? [],
               }],
@@ -514,9 +525,34 @@ describe("StoreCurrency", () => {
 
       beforeEach(() => {
         reads = new Map();
+        vouchPaths = new Map();
         changed = [];
         slots = new Map();
         rootScope = "space";
+      });
+
+      it("sends each path a slice read, and each it vouches at, cut to its first component, with a shallow read of a document's root kept apart", () => {
+        reads.set("of:piece", [{
+          space: SPACE,
+          id: "of:near",
+          paths: {
+            deep: [["value", "a", "b"], ["value", "c"]],
+            shallow: [[], ["pieceReconciliation", "confirmed"]],
+          },
+        }]);
+        vouchPaths.set("of:piece", {
+          "computed:out": [["value", "x"], ["value", "y", "z"]],
+        });
+        changed = ["of:piece"];
+
+        const [slice] = currency.snapshot(runtime, 0, [])?.records[0].slices ??
+          [];
+
+        expect(slice?.reads.map(({ paths }) => paths)).toEqual([{
+          deep: [["value"], ["pieceReconciliation"]],
+          shallow: [[]],
+        }]);
+        expect(slice?.vouchPaths).toEqual({ "computed:out": [["value"]] });
       });
 
       it("records the instances a slice decides and those it holds a later write of, and names neither list for a slice with none", () => {
