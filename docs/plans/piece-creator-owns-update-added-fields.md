@@ -216,7 +216,10 @@ piece the client creates for another principal at `warn`.
 
 A write to `creator` is admitted only when the transaction creates the result
 document, meaning the document holds no stored value and no stored envelope,
-and the write carries the runtime's write-policy authorization. The value
+and the write carries the runtime's write-policy authorization. A pointer
+slot a clear left holding nothing counts as no pointer, as the meta seam
+reads it, so a setup over a document `compileAndRun` cleared while its
+compile was pending records its creator. The value
 must be a well-formed DID and must not be the serving runtime's identity.
 Every other write to the field is refused. That binds only a writer going
 through the runtime: a modified client with a space grant can skip commit

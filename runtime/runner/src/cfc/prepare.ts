@@ -7539,16 +7539,28 @@ const pieceCreatorRecordReasons = (
       }
       const target = { space, id, scope: normalizeCellScope(scope) };
       const key = cfcDocumentKey(target);
-      const installsPointer = details.some((other) =>
-        other.address.id === id &&
-        normalizeCellScope(other.address.scope) === target.scope &&
-        other.previousPresent === false &&
-        (other.address.path.length === 0
-          ? (other.value as { patternIdentity?: unknown } | undefined)
-            ?.patternIdentity !== undefined
-          : other.address.path.length === 1 &&
-            other.address.path[0] === "patternIdentity")
-      );
+      // A pointer slot holding `undefined` holds no pointer, as the meta
+      // seam reads it: `clearInTransaction` leaves the slot so, and the
+      // setup that installs a pointer there brings the piece into being as
+      // one over an absent slot does. A write whose prior presence is unknown
+      // proves nothing.
+      const pointerOf = (value: unknown, root: boolean) =>
+        root
+          ? (value as { patternIdentity?: unknown } | undefined)
+            ?.patternIdentity
+          : value;
+      const installsPointer = details.some((other) => {
+        const root = other.address.path.length === 0;
+        return other.address.id === id &&
+          normalizeCellScope(other.address.scope) === target.scope &&
+          (root ||
+            (other.address.path.length === 1 &&
+              other.address.path[0] === "patternIdentity")) &&
+          pointerOf(other.value, root) !== undefined &&
+          (other.previousPresent === false ||
+            (other.previousPresent === true &&
+              pointerOf(other.previousValue, root) === undefined));
+      });
       if (detail.previousPresent !== false) {
         refuse("a piece records its creator once");
         continue;
