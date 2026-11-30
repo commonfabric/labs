@@ -424,5 +424,58 @@ NEXT_NAME="$(
 [ "$NEXT_NAME" = "2" ] && ok "the next topic filed takes number 2" ||
   bad "the next topic filed was numbered '$NEXT_NAME', expected 2"
 
+step "the fresh board answers for its count and its names with nothing running it"
+# Each create adds one to the board's `topicCount` in the transaction that
+# files its topic, so the stored count is current for a command that only
+# reads it: the recreate filed one topic and the step above filed a second.
+FRESH_COUNT="$(
+  "${CF[@]}" cell get -q --piece "$FRESH" --space "$SPACE" --api-url "$API_URL" \
+    topicCount 2> /dev/null
+)"
+[ "$FRESH_COUNT" = "2" ] && ok "the fresh board counts both topics" ||
+  bad "the fresh board's count is '$FRESH_COUNT', expected 2"
+# A slug bound to the board's `names` map is what makes `<slug>/<number>` an
+# address. Each create writes its topic into the map under its number, so the
+# slug reaches the recreated topic by the number it had on the first board,
+# and a verb sent to that address runs on the topic.
+"${CF[@]}" piece set-slug -q --space "$SPACE" --api-url "$API_URL" \
+  drill "/of:$FRESH/names" > /dev/null 2> "$WORK/set-slug.err" &&
+  ok "a slug is bound to the fresh board's names" || {
+  bad "binding a slug to the fresh board's names failed"
+  cat "$WORK/set-slug.err" >&2
+}
+SLUG_TITLE="$(
+  "${CF[@]}" cell get -q --cell /drill/1 --space "$SPACE" --api-url "$API_URL" \
+    title 2> /dev/null | jq -r '.'
+)"
+[ "$SLUG_TITLE" = "$EXPORT_TITLE" ] &&
+  ok "drill/1 names the recreated topic" ||
+  bad "drill/1 read the title '$SLUG_TITLE', expected '$EXPORT_TITLE'"
+"${CF[@]}" piece call -q --cell /drill/2 --space "$SPACE" --api-url "$API_URL" \
+  addComment '{"body":"reached by its number","agentName":"drill"}' \
+  > /dev/null 2> "$WORK/slug-call.err"
+SLUG_COMMENTS="$(
+  "${CF[@]}" cell get -q --cell /drill/2 --space "$SPACE" --api-url "$API_URL" \
+    commentCount 2> /dev/null
+)"
+[ "$SLUG_COMMENTS" = "1" ] && ok "a verb sent to drill/2 runs on that topic" || {
+  bad "drill/2 holds '$SLUG_COMMENTS' comments after a comment sent to it, expected 1"
+  cat "$WORK/slug-call.err" >&2
+}
+# The refusal is captured and then matched: the read exits non-zero, which
+# would fail a pipeline into the match whatever the match found.
+SLUG_REFUSAL="$(
+  "${CF[@]}" cell get -q --cell /drill/999 --space "$SPACE" --api-url "$API_URL" \
+    title 2>&1 || true
+)"
+case "$SLUG_REFUSAL" in
+  *"no member 999 in drill"*)
+    ok "a number the board has not given is refused by name"
+    ;;
+  *)
+    bad "drill/999 was not refused as a missing member: $SLUG_REFUSAL"
+    ;;
+esac
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

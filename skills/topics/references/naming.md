@@ -44,12 +44,17 @@ integer column `number` and the reference of the Topic's piece as
 `SELECT member_cf_link FROM topics WHERE number = :n`. The board publishes no
 `namesTable` or `backfillNames`. It does keep a `names` map, which each create
 writes its Topic into under its number and nothing on the board reads: a slug
-bound to it is what resolves `top/42`. Its `index`, `topics`, and `mentionable`
-are the rows of one listing query, in number order. A row is not the Topic: it
-holds the Topic's reference as `topic`, and beside it `title`, `shortName`,
-`createdAt`, `commentCount`, `lastActivityAt`, `authorKind`, and `authorName`.
-Select the reference with an address marker to get an address a later command
-takes:
+bound to it is what resolves `top/42`. An entry is a reference the map holds
+unread, so `deno task cf cell get --cell "$TOPICS_BOARD" names/42` prints `{}`;
+`--select @` on that same read prints the address the entry holds. A field list
+does not take a number as a field, so the entry is named in the path and not as
+`--select 42@`. The board also keeps `topicCount`, which each create adds one to
+in its own transaction, so it is current whether or not anything is running the
+board. Its `index`, `topics`, and `mentionable` are the rows of one listing
+query, in number order. A row is not the Topic: it holds the Topic's reference
+as `topic`, and beside it `title`, `shortName`, `createdAt`, `commentCount`,
+`lastActivityAt`, `authorKind`, and `authorName`. Select the reference with an
+address marker to get an address a later command takes:
 
 ```bash
 deno task cf cell get --cell "$TOPICS_BOARD" index --step \
