@@ -5,7 +5,7 @@ import {
   selectCurrencyPiece,
 } from "../v2/currency-index.ts";
 import { aclDocId } from "../acl.ts";
-import { resolveScopeKey } from "../v2.ts";
+import { type PatchOp, resolveScopeKey } from "../v2.ts";
 import { connect, loopback } from "../v2/client.ts";
 import { applyCommit } from "../v2/engine.ts";
 import { getCurrencyDelivery, Server } from "../v2/server.ts";
@@ -480,6 +480,82 @@ describe("v2-server-currency-across-spaces", () => {
 
         expect(await servable()).toBe(false);
         expect(await markOf()).toBe(2);
+      });
+
+      describe("with a slice whose read in the other space names paths", () => {
+        /**
+         * Has the server admit a commit of `patch` to `id` in `space` as one
+         * a client authored, and returns once what it queued has run.
+         */
+        const patch = async (
+          space: string,
+          id: string,
+          patch: PatchOp,
+        ): Promise<void> => {
+          localSeq += 1;
+          const { seq } = applyCommit(await server.engineForSpace(space), {
+            sessionId: "session-one",
+            principal: "did:key:alice",
+            space,
+            commit: {
+              localSeq,
+              reads: { confirmed: [], pending: [] },
+              operations: [{ op: "patch", id, patches: [patch] }],
+            },
+          });
+          server.noteExecutorCommit({
+            space,
+            seq,
+            class: "authored",
+            sessionId: "session-one",
+            writes: [{ id, scopeKey: "space" }],
+          });
+          await server.idle();
+        };
+
+        /** Records `SPACE`'s piece as having read `value` of `of:far`. */
+        const storeAtValue = async () => {
+          const record = reading(
+            SOURCE,
+            "of:far",
+            await write(SOURCE, "of:far"),
+          );
+          const [slice] = record.slices;
+          await store({
+            ...record,
+            slices: [{
+              ...slice,
+              reads: slice.reads.map((read) => ({
+                ...read,
+                paths: { deep: [["value", "n"]], shallow: [] },
+              })),
+            }],
+          });
+        };
+
+        it("registers the paths, so that a write beside them there refuses no root, and one at them refuses it", async () => {
+          server = newServer();
+          await storeAtValue();
+          expect(await servable()).toBe(true);
+
+          await patch(SOURCE, "of:far", {
+            op: "add",
+            path: "/pieceReconciliation",
+            value: { confirmed: { releasedAt: 1 } },
+          });
+
+          expect(await servable()).toBe(true);
+          expect(await markOf()).toBe(0);
+
+          await patch(SOURCE, "of:far", {
+            op: "replace",
+            path: "/value/n",
+            value: 0,
+          });
+
+          expect(await servable()).toBe(false);
+          expect(await markOf()).toBe(2);
+        });
       });
 
       it("asks nothing of a space it pulled from that has told it nothing since", async () => {

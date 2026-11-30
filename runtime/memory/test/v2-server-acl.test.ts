@@ -282,6 +282,44 @@ const deleteElsewhere = async (
 };
 
 describe("v2-server-acl", () => {
+  describe("the `accessListsEnforced` session-open field", () => {
+    for (
+      const [mode, enforced] of [
+        ["enforce", true],
+        ["observe", undefined],
+        ["off", undefined],
+        [undefined, undefined],
+      ] as const
+    ) {
+      it(
+        `is ${
+          enforced ?? "absent"
+        } in a \`session.open\` result from a server ${
+          mode === undefined ? "given no access-list policy" : `in ${mode} mode`
+        }`,
+        async () => {
+          const server = createAclServer(
+            `memory://acl-reported-${mode ?? "none"}`,
+            mode === undefined ? undefined : { mode },
+          );
+          try {
+            const harness = await connect(server);
+            const opened = await openSession(
+              harness,
+              "did:key:z6Mk-acl-reported",
+              ALICE,
+            );
+            expectExists(opened.ok);
+
+            expect(opened.ok.accessListsEnforced).toBe(enforced);
+          } finally {
+            await server.close();
+          }
+        },
+      );
+    }
+  });
+
   describe("`enforce` mode", () => {
     it("leaves a new space unclaimed by an ordinary opener and returns `AuthorizationError` for their write", async () => {
       const server = createAclServer("memory://acl-enforce-stranger", {

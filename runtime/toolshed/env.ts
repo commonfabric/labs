@@ -363,6 +363,14 @@ export const EnvSchema = z.object({
   MEMORY_STORE_READS_DIGEST: z.enum(["true", "1", "false", "0"]).default(
     "true",
   ).transform((v) => v === "true" || v === "1"),
+  // Whether this deployment's memory server gives up the thread between
+  // slices of a watch set's walk, so that one large walk does not hold up
+  // every other session; off unless set to "true" or "1", and any other
+  // spelling refuses startup. See docs/development/EXPERIMENTAL_OPTIONS.md,
+  // `MEMORY_WATCH_WALK_YIELD`.
+  MEMORY_WATCH_WALK_YIELD: z.enum(["true", "1", "false", "0"]).default(
+    "false",
+  ).transform((v) => v === "true" || v === "1"),
   // Client retirement is disabled; reject settings that would enable it.
   MEMORY_MINIMUM_CLIENT_GENERATION: z.literal("0", {
     error:

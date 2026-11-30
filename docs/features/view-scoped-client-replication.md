@@ -166,7 +166,20 @@ execution demand. Ordinary watch additions extend the demand graph and deliver
 differences against the session's current delivery state. A selection that adds
 delivery roots to a view and takes none away extends the view's support graph by
 the added roots within the next incremental refresh, over the demand graph that
-refresh keeps current. A selection that drops a delivered root rebuilds the
+refresh keeps current. A view's first selection is such a selection, added to a
+view that holds none: the server walks its delivery once, to resolve it before
+accepting it, and keeps the graphs of that walk as the view's support graphs
+while nothing is committed to the space, so the refresh, or a watch replacement
+or removal that arrives ahead of it, delivers what the session lacks of them
+without walking the delivery or the demand again. After a commit in between,
+the refresh walks the delivery once more. An ordinary watch addition that
+arrives ahead of the refresh makes the growth itself, after bringing the
+session's graphs to the documents awaiting that refresh, so the plans its
+answer carries come with the documents they select as those now stand. Where
+the pending batch names no documents, the addition grows the graphs as they
+are, and the refresh, which then evaluates the session whole, delivers what
+changed. A selection that drops a
+delivered root rebuilds the
 view's support graphs from the current selections over the demand graphs, which
 the same pass first refreshes by its dirty documents, and diffs the session's
 delivery against the result, so the departed documents are removed without the

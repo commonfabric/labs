@@ -148,6 +148,7 @@ describe("v2 document reconstruction", () => {
       installThenPatch(engine);
       const resident = documentCacheDiagnostics(engine).patchReplays;
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       read(engine, { id: ENTITY } as never);
 
       expect(documentCacheDiagnostics(engine).patchReplays - resident).toBe(
@@ -165,6 +166,7 @@ describe("v2 document reconstruction", () => {
     await withEngine((engine) => {
       installThenPatch(engine);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const floors: unknown[] = [];
       const statement = engine.statement("selectLatestBase");
       const get = statement.get;
@@ -202,6 +204,7 @@ describe("v2 document reconstruction", () => {
         }]),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       floors.length = 0;
       const rebased = read(engine, { id: ENTITY });
       expect(rebased?.value).toEqual({ rows: [], n: -1, m: 1 });
