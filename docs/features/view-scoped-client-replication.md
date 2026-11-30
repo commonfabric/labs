@@ -134,13 +134,15 @@ takes the rest from the last walk, and a cell the walk no longer reaches is
 forgotten with it. Visible stream links
 are retained independently of handler observations, so new handler read sets can
 change eligibility without walking the UI again. Replica resets and replacement
-view lifetimes discard the cached walk.
+view lifetimes discard the cached walk. The cached walk keeps the addresses each
+cell read and none of the transactions it read them through.
 
 Selection and producer certificates have separate dependencies on registration
 metadata and the values they fingerprint. A changed execution snapshot also
 refreshes selection, including producer currency and errors. Quiet cycles reuse
-both results. Invalidation remains active while a view is disconnected and while
-its plan publication is awaiting completion.
+both results. Invalidation remains active while a view's plan publication is
+awaiting completion. A disconnected view holds nothing to invalidate: what
+changed while its session was away is found by the walk made when it returns.
 
 Each plan builds an entity index over its identity-specific execution snapshot.
 Producer traversal checks exact path and shallow-read overlap within matching
@@ -157,8 +159,21 @@ cost follows node count rather than the total number of logged paths.
 
 Disconnected sessions retain their view subscriptions and handler observations
 for reconnection, but plan construction is deferred while no connection owns the
-session. Reopening a session wakes the serving loop and resumes planning from
-the current execution snapshot.
+session. The publisher lets go of a session's cached walk and of the read
+dependencies of its selection as the session disconnects, since they are what a
+view costs the serving runtime to hold, and keeps the selection it published.
+The release is immediate, except that while a plan is under way it comes as
+the plan ends, and not at all for a session that has come back by then: the
+plan may be sharing the session's walk with another session's view, and a walk
+that has been let go hears of no change that would have the plan walk again. A
+plan uses another view's walk only while that view is still held.
+Reopening a session wakes the serving loop and resumes planning from
+the current execution snapshot: the publisher walks the view again, and
+publishes only a selection that differs from the one it kept. That walk covers
+the whole rendered tree, so a session whose connection drops and returns costs
+the serving runtime one walk each time it returns, unless the walk read nothing
+scoped to a user or a session, in which case one walk serves every session
+planned with it over the same roots.
 
 Memory retains demand and supporting delivery as separate tracked graphs. Dirty
 documents refresh those graphs incrementally; support updates do not become
@@ -166,7 +181,20 @@ execution demand. Ordinary watch additions extend the demand graph and deliver
 differences against the session's current delivery state. A selection that adds
 delivery roots to a view and takes none away extends the view's support graph by
 the added roots within the next incremental refresh, over the demand graph that
-refresh keeps current. A selection that drops a delivered root rebuilds the
+refresh keeps current. A view's first selection is such a selection, added to a
+view that holds none: the server walks its delivery once, to resolve it before
+accepting it, and keeps the graphs of that walk as the view's support graphs
+while nothing is committed to the space, so the refresh, or a watch replacement
+or removal that arrives ahead of it, delivers what the session lacks of them
+without walking the delivery or the demand again. After a commit in between,
+the refresh walks the delivery once more. An ordinary watch addition that
+arrives ahead of the refresh makes the growth itself, after bringing the
+session's graphs to the documents awaiting that refresh, so the plans its
+answer carries come with the documents they select as those now stand. Where
+the pending batch names no documents, the addition grows the graphs as they
+are, and the refresh, which then evaluates the session whole, delivers what
+changed. A selection that drops a
+delivered root rebuilds the
 view's support graphs from the current selections over the demand graphs, which
 the same pass first refreshes by its dirty documents, and diffs the session's
 delivery against the result, so the departed documents are removed without the

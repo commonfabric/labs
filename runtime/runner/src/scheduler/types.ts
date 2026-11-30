@@ -64,7 +64,9 @@ export type SchedulerObservationIdentity = {
    * a nested pattern node's or a result-as-pattern child's actions are
    * demanded through the outer piece the client actually watches, so
    * the run supply resolves their instances at any root in the chain
-   * (dedupe per instance). Absent means `[pieceRootId]`. Pre-Phase-7 a
+   * (dedupe per instance). Absent means `[pieceRootId]`. The runner hands
+   * over the array it keeps for the piece and adds to it when an enclosing
+   * piece starts later, so read it at each use and keep no copy. Pre-Phase-7 a
    * nested piece's scoped derivations fell to the wave-level identity —
    * the serving session's own — and landed in the SERVICE identity's
    * instances, unread by any demander (the lunch-gate wall's last

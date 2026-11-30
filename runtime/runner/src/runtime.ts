@@ -474,13 +474,11 @@ export interface ExperimentalOptions {
 
   /**
    * Record the principal a piece was created for on its result document, in
-   * the `creator` meta field, when a setup brings the piece into being, and
-   * give a piece from before the record one at its next source transition,
-   * from the owner its space's access list names for a space root and from
-   * the principal its owner-protected fields represent for any other piece
+   * the `creator` meta field, when a setup brings the piece into being; a
+   * piece from before the record gains none
    * (`docs/plans/piece-creator-owns-update-added-fields.md`). The record is
    * what binds a field a later release adds to the piece's creator. Defaults
-   * to off; off, no record is written and a stored one is left as it is.
+   * to on; off, no record is written and a stored one is left as it is.
    */
   pieceCreatorRecord?: boolean | undefined;
 
@@ -503,7 +501,9 @@ export interface ExperimentalOptions {
    * recorded creator, as that clause or the declared policy
    * (`patterns/dev/test/share-space-declassify/PROPOSAL.md`). Has effect only
    * with `pieceCreatorRecord` on, since the creator is the authority.
-   * Defaults to off; off, the flow join is stored as derived.
+   * Defaults to on; off, the flow join is stored as derived. On or off,
+   * nothing is released over a store that does not enforce space access
+   * lists.
    */
   cfcPatternReclassification?: boolean | undefined;
 

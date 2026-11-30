@@ -2,8 +2,8 @@
 
 Status: In progress. Steps 1 to 4, 7 and 8 are done and step 5 is partly
 built; the rest is a design, with the steps to build it. Step 9, a read
-registered with its paths, is not started; part 9a of the first plan's
-marking by path, which it builds on in the space that is read, is built. It
+registered with its paths, is built in the index and the memory server, on
+part 9a of the first plan's marking by path, which is built too. It
 continues [`stored-output-currency.md`](stored-output-currency.md), whose
 stages 1 to 4 are built, and its steps 1 to 3 come before that plan's
 stage 5.
@@ -175,27 +175,28 @@ A change to the source's access list disarms every space armed with it, so
 each pulls again before it rests on, and a grant that was withdrawn ends
 the rest of the slices that depended on it.
 
-Two reads are left out, and a slice with either is not vouched for: one
-that names no one instance of a document, and one whose seq the serving
-replica cannot name.
+A slice is not vouched for where it read an instance in another space whose
+seq the serving replica cannot name, or read a document there without
+naming one instance of it. The first read is registered for the whole
+document ("A read registered with its paths"); the second is not
+registered, since its scope key names no actor whose grant could admit it.
 
 A reading space that no longer holds a row for an instance names it in its
 next request, and the source drops the registration.
 
 ### A read registered with its paths
 
-Not started. This is the half across spaces of "Marking by path" in the
-first plan, which says what paths a read row holds, what a revision
-touched, and when a revision is ahead of a row. Step 9 and acceptance
-tests 24 to 28 are how it is built.
+Built, with paths of one component. This is the half across spaces of
+"Marking by path" in the first plan, which says what paths a read row
+holds, what a revision touched, and when a revision is ahead of a row.
+Step 9 and acceptance tests 24 to 28 are how it is built.
 
-As built, a source reports one head for an instance to every space that
-registered it, and moves that head at every revision of the instance. A
-reader marks `2` each slice whose read row is below it. So, as built, a
-revision that wrote no path any reader read marks every slice in every
-reading space that read the instance, and tells each of those spaces to
-pull. The rest of this section replaces that: the head a reader is told
-moves only at a revision that touched a path that reader registered.
+With a source reporting one head for an instance to every space that
+registered it, moved at every revision of the instance, a revision that
+wrote no path any reader read would mark every slice in every reading
+space that read the instance, and tell each of those spaces to pull. The
+head a reader is told moves only at a revision that touched a path that
+reader registered.
 
 **The source decides, from the paths each reader registered.** A
 registration names, for each instance, the paths the reading space's
@@ -239,24 +240,39 @@ type CurrencyRegisteredRead =
   );
 ```
 
+The type is `CurrencyRegisteredRead` in
+`runtime/memory/v2/currency-index.ts`, and `currencyRegistrationsOf()` there
+gathers a reading space's registrations for a batch of records: the paths
+the batch's slices read in each instance, taken together with those the
+reading index holds for it already, and the lowest seq among them, bounded
+as a read row's paths are. Rows the batch is to replace are among those
+taken, so a registration can name paths no slice reads any longer, which
+tells the reader of more revisions and of none fewer. An instance one of
+them read whole, or at no seq, is registered whole.
+
 A registration that names paths names the sequence number too, and the
 type allows no other: without it the source could decide only from its
 cursor, and would miss a revision between the read and the cursor that
 touched a registered path. A source that receives paths with no sequence
 number registers the whole document. A read that names no one instance is
-not registered, as today, so every registration is of one instance.
+not registered, so every registration is of one instance.
 
-The source keeps the paths in the row that says who reads what, and beside
-them the sequence number of the newest revision that is ahead of that
-reader, by the first plan's rule, and the position at which that last
-moved. What a reader is told as the instance's head is that sequence
-number. An advance in the source that finds a registered instance changed
-asks, for each reader of it, whether a revision above the cursor touched a
-path the reader registered. Where none did, nothing the reader is told
-moves: no position, no trigger and no pull. Whether an instance is stale
-upstream stays one value for every reader, with a position of its own, so
-a reader is told when its instance's producer is marked whatever paths it
-registered.
+The source keeps the paths in the row that says who reads what
+(`currency_reader.paths`), and beside them the sequence number of the
+newest revision that is ahead of that reader, by the first plan's rule
+(`seq`), and the position at which that last moved (`position`). What a
+reader is told as the instance's head is that sequence number. An advance
+in the source that finds a registered instance changed asks, for each
+reader of it, whether a revision above the cursor touched a path the
+reader registered. Where none did, nothing the reader is told moves: no
+position, no trigger and no pull. Whether an instance is stale upstream
+stays one value for every reader, with a position of its own
+(`currency_export.stale_position`), so a reader is told when its
+instance's producer is marked whatever paths it registered. A build that
+does not keep that position can still move the instance's row, and the
+row says which build moved it last (`known_position`): a reader that
+registered paths is told at the row's position where the position of its
+staleness is not known.
 
 At registration the source decides over the revisions between the
 sequence number the registration names and its head. Those can lie below
@@ -282,8 +298,21 @@ means today.
 Two builds can serve one source's store, as during a deployment. A build
 from before this advances the cursor without bringing the readers' own
 sequence numbers up to date. So the source keeps a second cursor, the
-sequence number those rows are complete through, and an advance that finds
-it below the first decides the readers' rows from there.
+sequence number those rows are complete through
+(`currency_cursor.readers_seq`), and an advance that finds it below the
+first decides the readers' rows from there. Where the second cursor is not
+known, as where the index starts over with no cursor, each reader that
+registered paths is told its instance's head.
+
+*(RULED 2026-11-29.)* A reading slice that read the document's root
+shallow, as a test of whether the document is there does, registers that
+read as a shallow path of the root beside its other paths, and the source
+decides it by the match of a shallow read (the first plan, "What a row
+holds"). Every read a wish makes of the viewer's home space is one. A
+follow's write inside the Home piece's reconciliation record touches no
+path such a reader registered, so it is not told to the reading space and
+the piece stays unstarted (test 28). A write that adds or removes a root
+field of the document is told.
 
 Rejected: **a pull that returns the paths each instance changed at.** The
 source would have to keep what changed for each reader's position, or work
@@ -922,14 +951,15 @@ A third is ruled:
    on each change of demand, and one watching viewer's change starts each
    piece they watch for every viewer; both are costs still to take out.
 
-9. **A read registered with its paths.** Not started. It is part 9b of
-   the first plan's stage 9, built on 9a, which is built, with paths of one
-   component: the registration's paths and sequence number, the reader
-   rows' own sequence number and position, the position of an instance's
-   staleness, the second cursor, and what a registration is told. Together
-   with 9a in the source this is what leaves a piece unstarted when a
-   deploy moves the release time recorded on a result document it reads in
-   another space.
+9. **A read registered with its paths.** Built, as part 9b of the first
+   plan's stage 9 on 9a, with paths of one component: the registration's
+   paths and sequence number, the reader rows' own sequence number and
+   position, the position of an instance's staleness, the second cursor,
+   and what a registration is told. Together with 9a in the source this is
+   what leaves a piece unstarted when a deploy moves the release time
+   recorded on a result document it reads in another space, where its
+   reads there name paths, a wish's reads of the viewer's home space among
+   them ("A read registered with its paths"). Tests 24 to 28.
 
 ## Acceptance tests
 
@@ -1056,10 +1086,12 @@ change to a shared input of the other space, which reaches both viewers:
     which computes no instance for a viewer with no session there
     (`space-server-carried-demand.test.ts`).
 
-For a read registered with its paths, none of which exist. Tests 24 to 27
-are for `v2-currency-index.test.ts` and
-`v2-server-currency-across-spaces.test.ts`, and test 28 for
-`space-server-currency-wish.test.ts`:
+For a read registered with its paths. Tests 24 to 27 exist in
+`v2-currency-index.test.ts`, under "a read registered with its paths", and
+`v2-server-currency-across-spaces.test.ts` registers a slice's paths through
+the memory server. Test 28 exists in `space-server-currency-wish.test.ts`,
+under "recording a piece whose wish reads a home space its serving loop
+created":
 
 24. A revision of a registered instance that touches no path its reader
     registered moves no position of the source, sends no trigger, and

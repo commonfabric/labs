@@ -187,8 +187,9 @@ faced them:
   after a node narrowed finds no instance of their own; the registry's
   new pair re-arms the narrowed nodes beneath the root for THAT
   demander only (the arrival re-arm — later demand, protocol.md §4),
-  and seeds that demander's instances of the piece's owned cells
-  declaring a default narrower than their owner (the arrival seed,
+  and seeds the instances that demander's demand reaches of the
+  piece's owned cells declaring a default narrower than their owner
+  (the arrival seed,
   serving-loop.md §7 `ownedDefaultSeeds`): the start that would have
   seeded them runs on no viewer's runtime under served views. A
   viewer's first write can create its instance before the seed reaches
@@ -213,7 +214,9 @@ faced them:
   input her handler reads is materialized before the handler runs even
   if the actor watches nothing — never another principal's. A nested
   pattern's handler reads inputs its enclosing piece derives, so the
-  handler carries the demand-root chain its piece's own nodes carry. The
+  handler carries the demand-root chain its piece's own nodes carry, and
+  reads it as it stands when the event is queued (serving-loop.md, "A
+  nested piece started before the piece that encloses it"). The
   preflight tests instance-level currency, not
   node-level: a per-user node the WATCHERS made node-level clean can
   still be MISSING the actor's instance (B7 made cleanliness per

@@ -158,11 +158,10 @@ Code lands behind a dial and one marker.
    flow join, after `deriveFlowJoin` (`:12928-12945`) and before writer-fit and
    the stamps, per target that declares `ifc.reclassify`. `// SPEC-PENDING` sits
    here.
-4. **Dial**: `cfcPatternReclassification`, `"off"` by default, in
-   `RuntimeOptions` beside `cfcPolicyEvaluation`
-   (`runtime/runner/src/runtime.ts:862`) and in
+4. **Dial**: `cfcPatternReclassification`, on by default, in `RuntimeOptions`
+   beside `cfcPolicyEvaluation` (`runtime/runner/src/runtime.ts:862`) and in
    `docs/development/EXPERIMENTAL_OPTIONS.md`. It needs `pieceCreatorRecord` on,
-   which is itself off by default pending specs pull request 87.
+   which is also on by default, ahead of specs pull request 87.
 5. **Creator record, two repairs.**
    - A child names its parent's creator, but the parent's record is read in the
      child's space (`runner.ts:5400-5407`). A share placed with `inSpace()`
@@ -246,11 +245,13 @@ release reads, or the event that runs it.
 
 **The cut corner.** "Inputs Alice chose" is approximated by "no one but Alice
 can write where the release happens", read from the space's access list on the
-runtime that releases, together with the run's acting principal. Principled CFC
-would carry the creator's integrity on whatever selects a release (§3.8.4,
-robust declassification), or a store-checked endorsement that the creator chose
-each input link (§3.7.2's `LinkedBy`), so that a release could be honored in a
-space others also write.
+runtime that releases, together with the run's acting principal, and trusted
+only where the store reports that it enforces that list. The list is the store's
+to enforce but the runtime's to read, so the store never checks the release
+itself. Principled CFC would carry the creator's integrity on whatever selects a
+release (§3.8.4, robust declassification), or a store-checked endorsement that
+the creator chose each input link (§3.7.2's `LinkedBy`), so that a release could
+be honored in a space others also write.
 
 **The semantics CFC appears to lack.** §3.8.4 requires that low-integrity values
 not choose which data is released, but no integrity the store holds can tell a
@@ -276,17 +277,16 @@ multi-writer release needs.
   it that remain. The store's check is a stopgap against this one forgery rather
   than a fix for the class: a creator bound into the piece's identity, which the
   store can check against the id itself, would close all five.
-- **An honest owner's runtime can record itself as the creator of a piece it did
-  not choose.** A piece from before the record gains one at its next source
-  transition, from the principal its owner-protected fields' stored labels name,
-  or the space's owner for the space's root. A member with WRITE can make a
-  record-less piece whose argument and internal manifest point at A's
-  owner-labeled documents, or point the space's `defaultPattern` at it. When A
-  opens it and A's runtime reconciles its source, A's runtime records A, and the
-  store admits it, since A's session wrote it. The legacy record wants an
-  explicit act of the principal it names, or evidence the store can check.
-  Closed for a reclassification by decision 5, since no one but the creator
-  writes where one is honored.
+- **A piece from before the record releases nothing, ever.** A legacy piece
+  records no creator: the evidence a later transition could record one from, its
+  owner-protected fields' stored labels or its place as the space's root, is
+  something a member with WRITE can arrange, by pointing a record-less piece of
+  their own at A's owner-labeled documents or the space's `defaultPattern` at
+  it. So only the transaction that creates a piece records its creator. A share
+  made before the flag is turned on has to be made again to release. A malicious
+  client can still write a record naming itself on a legacy piece, since the
+  store admits a session's own principal on any document without one; that
+  releases only its own data.
 - **A `result` link is followed as written.** Commit preparation finds a
   document's piece through the document's `result` meta link
   (`pieceResultOfDocument` in `runtime/runner/src/cfc/prepare.ts`), which a
@@ -321,7 +321,11 @@ multi-writer release needs.
 - **The access list is read where the release happens.** The releasing runtime
   decides from the access list it holds, so a grant it has not yet synced does
   not stop a release, and the store does not check the condition. It rests on
-  the store enforcing access lists, which a deployment must turn on.
+  the store enforcing access lists, so a release is honored only where the store
+  serving the space reported, when the releasing runtime's session last opened,
+  that it does (`accessListsEnforced`); against any other store it releases
+  nothing. That report is the latest open's, so a store restarted under another
+  mode is believed until the session reopens.
 - **No per-value review.** Whatever `fn` returns is released, live. The trust is
   in the installed pattern.
 - **Unsharing does not reach values already derived** from the window. Access to
