@@ -255,8 +255,12 @@ describe("piece-connection", () => {
       cells: { source: unknown; target: unknown },
     ): PiecesController {
       const piece = (result: unknown, input: unknown) => ({
+        // The pointer is read through a view under no schema, which a read
+        // through the piece's own cell would load the whole result for.
         getCell: () => ({
-          getMetaRaw: () => ({ identity: "id-a", symbol: "default" }),
+          asSchema: () => ({
+            getMetaRaw: () => ({ identity: "id-a", symbol: "default" }),
+          }),
         }),
         result: { get: () => Promise.resolve(result) },
         input: {
