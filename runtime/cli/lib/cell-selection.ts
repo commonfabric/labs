@@ -3403,14 +3403,19 @@ async function selectFromRead(
  * collection membership exactly as they do in authored patterns. A filtered
  * array is projected by the map builtin, element by element, for pointwise
  * labels. An unfiltered array is projected whole by one lift, which runs no
- * instance per element and labels the array as one value. Object/scalar
- * projection uses a lift too. Projection nodes construct the caller-requested
- * shape from source-schema-selected reads, preventing an identity alias from
- * widening back to a broader linked target. Caller schemas describe output
- * shape only; source schemas remain authoritative for CFC and other Fabric
- * metadata. The graph's own cells state the source's labels and none of the
- * claims the source makes about its writer, as {@link schemaForSelection}
- * rewrites them: the source is read here and never written.
+ * instance per element and labels the array as one value: every element of
+ * the output carries the join of all the elements' labels. The output is the
+ * session-scoped document this read renders from, which nothing else reads,
+ * and a write of it that CFC refuses fails the read whole, as a refused
+ * per-element write does, since any runtime error fails a selection.
+ * Object/scalar projection uses a lift too. Projection nodes construct the
+ * caller-requested shape from source-schema-selected reads, preventing an
+ * identity alias from widening back to a broader linked target. Caller
+ * schemas describe output shape only; source schemas remain authoritative for
+ * CFC and other Fabric metadata. The graph's own cells state the source's
+ * labels and none of the claims the source makes about its writer, as
+ * {@link schemaForSelection} rewrites them: the source is read here and never
+ * written.
  *
  * A marker is answered beside that graph rather than through it: the marked
  * position contributes the rejecting selector to the read, so nothing behind

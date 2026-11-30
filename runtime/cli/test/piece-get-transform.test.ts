@@ -2595,6 +2595,63 @@ describe("cf cell get transforms", () => {
       expect(labels).toContain("bob-secret");
     });
 
+    it("labels every element of an unfiltered array projection with the join of the elements' labels", async () => {
+      // One lift projects the whole array, so each element of the output
+      // carries every element's label, where the map builtin would label
+      // each by its own. That is accepted: the output is the session-scoped
+      // document this read renders from, which nothing else reads, and a
+      // filtered projection keeps the per-element graph.
+      await seedLabeledDoc(measuring, "projection-element-a", {
+        id: 1,
+      }, "alice-secret");
+      await seedLabeledDoc(measuring, "projection-element-b", {
+        id: 2,
+      }, "bob-secret");
+
+      const setup = measuring.edit();
+      const source = measuring.getCell(
+        space,
+        "labeled-projection-source",
+        { type: "array", items: { asCell: ["cell"] } },
+        setup,
+      );
+      source.set([
+        measuring.getCell(space, "projection-element-a", undefined, setup),
+        measuring.getCell(space, "projection-element-b", undefined, setup),
+      ]);
+      setup.prepareCfc();
+      expect((await setup.commit().settled).ok).toBeDefined();
+
+      let outputCell: Cell<unknown> | undefined;
+      const result = await deriveSelectedValue(
+        measuring,
+        space,
+        measuring.getCell(space, "labeled-projection-source", {
+          type: "array",
+          items: { type: "object", properties: { id: { type: "number" } } },
+        }),
+        { projection: parseSelectProjection("id") },
+        { onOutputCell: (cell) => outputCell = cell },
+      );
+      expect(result).toEqual([{ id: 1 }, { id: 2 }]);
+
+      const probeTx = measuring.edit();
+      const projectedId = outputCell!.key(1).key("id").withTx(probeTx).get();
+      const probe = measuring.getCell(
+        space,
+        "projection-sibling-probe",
+        undefined,
+        probeTx,
+      );
+      probe.set({ projectedId });
+      probeTx.prepareCfc();
+      expect((await probeTx.commit().settled).ok).toBeDefined();
+
+      const labels = derivedConfidentiality(probe.getAsNormalizedFullLink().id);
+      expect(labels).toContain("bob-secret");
+      expect(labels).toContain("alice-secret");
+    });
+
     it("derives projected field labels from source CFC metadata", async () => {
       const setup = measuring.edit();
       const source = measuring.getCell(
