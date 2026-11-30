@@ -671,6 +671,10 @@ function factoryFromPattern<T, R>(
     result,
     nodes: serializedNodes,
   };
+  resultLoadSchemas.set(
+    pattern.resultSchema as object,
+    sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.Unread),
+  );
   freezePartialCauses(pattern);
 
   const makePatternFactory = (
@@ -847,6 +851,34 @@ function factoryFromPattern<T, R>(
   const patternFactory = makePatternFactory();
 
   return patternFactory;
+}
+
+/**
+ * The schema each pattern's result is loaded under, by the pattern's
+ * `resultSchema`: that schema with the opaque positions its author declared
+ * still marked. A pattern's `resultSchema` is what a reader of the result
+ * gets, and it describes an opaque position by the shape of what the
+ * position refers to, so a load under it reads every document those
+ * references name.
+ */
+const resultLoadSchemas = new WeakMap<object, JSONSchema>();
+
+/**
+ * The schema to load a result under, given the `resultSchema` of the pattern
+ * that made it: `resultSchema` itself for one no pattern built here carries.
+ */
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema,
+): JSONSchema;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined {
+  return isObjectOrArray(resultSchema)
+    ? resultLoadSchemas.get(resultSchema) ?? resultSchema
+    : resultSchema;
 }
 
 /**

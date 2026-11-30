@@ -1754,6 +1754,14 @@ export function selectorSchemaForLink(
   schema: JSONSchema | undefined,
 ): JSONSchema | false {
   if (!isObjectOrArray(schema)) return schema ?? false;
+  // A write-only handle reads nothing, so the target is asked for as a
+  // document and under no schema: a write through the handle needs the
+  // document it lands in, and nothing that document links to.
+  if (
+    ContextualFlowControl.getAsCellKind(
+      ContextualFlowControl.getAsCellValues(schema).at(0),
+    ) === "writeonly"
+  ) return false;
   if (!isDeepFrozen(schema)) return withoutOuterHandles(schema);
   const interned = internSchema(schema);
   let remembered = selectorSchemasForLinks.get(interned);

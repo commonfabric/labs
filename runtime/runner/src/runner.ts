@@ -68,6 +68,7 @@ import {
   patternFromFrame,
   popFrame,
   pushFrameFromCause,
+  resultLoadSchemaFor,
 } from "./builder/pattern.ts";
 import { settleSpaceAccessChanges } from "./builder/space-access-change.ts";
 import {
@@ -11570,19 +11571,35 @@ export class Runner {
    * already. The argument and each linked document are read, and named, as
    * `identity`, so a scoped argument is read in the instance that identity's
    * setup reads.
+   *
+   * With `schema`, the schema setup validates the argument under, a link at a
+   * position that schema declares opaque is left unnamed too: the pattern
+   * holds it as a reference it does not read through, and setup judges it as
+   * a link. A resume passes the schema of the pattern it starts; a setup that
+   * stages the argument under another pattern's schema passes none, since the
+   * slot it judges may not be opaque there.
    */
   async #syncStoredArgumentLinkTargets(
     argumentCell: Cell<unknown>,
     identity?: ScopeKeyIdentity,
+    schema?: JSONSchema,
   ): Promise<void> {
     const home = argumentCell.getAsNormalizedFullLink();
     const targets: Cell<unknown>[] = [];
-    const collect = (value: unknown): void => {
+    const declaredOpaque = (path: readonly string[]): boolean =>
+      schema !== undefined &&
+      ContextualFlowControl.getAsCellKind(
+          ContextualFlowControl.getAsCellValues(
+            ContextualFlowControl.getSchemaAtPath(schema, [...path]),
+          ).at(0),
+        ) === "opaque";
+    const collect = (value: unknown, path: readonly string[]): void => {
       const link = parseLink(value, argumentCell);
       if (link !== undefined) {
         if (
           link.space === home.space &&
-          (link.scope ?? "space") === (home.scope ?? "space")
+          (link.scope ?? "space") === (home.scope ?? "space") &&
+          !declaredOpaque(path)
         ) {
           targets.push(
             this.#runtime.getCellFromLink({ ...link, schema: undefined }),
@@ -11594,9 +11611,12 @@ export class Runner {
       // inside a `FabricInstance` held in the stored argument is never named
       // here, and setup's proof over it reads a cold document.
       if (!isKeyableObjectOrArray(value)) return;
-      for (const key in value) collect(value[key]);
+      for (const key in value) collect(value[key], [...path, key]);
     };
-    collect(argumentCell.withTx(this.#familyReadTx(identity)).getRawUntyped());
+    collect(
+      argumentCell.withTx(this.#familyReadTx(identity)).getRawUntyped(),
+      [],
+    );
     const syncNamed = (cells: readonly Cell<unknown>[]): Promise<void> =>
       Promise.all(
         cells.map((cell) =>
@@ -12183,9 +12203,13 @@ export class Runner {
     );
     planTx.abort("resume node plans: read-only resolution");
 
-    // Sync all the previously computed results.
+    // Sync all the previously computed results, as far as the pattern reads
+    // them: a position its author declared opaque is a reference the pattern
+    // holds unread, and the documents such references name are not loaded.
     if (pattern.resultSchema !== undefined) {
-      cells.push(resultCell.asSchema(pattern.resultSchema));
+      cells.push(
+        resultCell.asSchema(resultLoadSchemaFor(pattern.resultSchema)),
+      );
     }
 
     // If the result has a UI and it wasn't already included in the result
@@ -12285,6 +12309,7 @@ export class Runner {
           schema: undefined,
         }),
         identity,
+        pattern.argumentSchema,
       );
       logger.time(argumentLinksStart, "start", "resumeArgumentLinksSync");
     }

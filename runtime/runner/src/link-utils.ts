@@ -503,8 +503,18 @@ export enum KeepAsCell {
   // Keep the asCell entry only when it's a stream or a database handle: the
   // two kinds a result publishes as a capability rather than as a value.
   OnlyStream = "OnlyStream",
+  // Keep what `OnlyStream` keeps, and an opaque entry beside it: the form a
+  // load of a result takes, since an opaque position is a reference its
+  // holder does not read through, and a load that follows it reads documents
+  // nobody asked for.
+  Unread = "Unread",
   // Keep the entire asCell entry (preserves cell, opaque, and stream).
   All = "All",
+}
+
+/** Whether `mode` keeps what {@link KeepAsCell.OnlyStream} keeps. */
+function keepsStreams(mode: KeepAsCell): boolean {
+  return mode === KeepAsCell.OnlyStream || mode === KeepAsCell.Unread;
 }
 
 const PRESERVE_PATTERN_RESULT_CELL = "__ctPreservePatternResultCell";
@@ -871,15 +881,17 @@ function recursiveStripAsCellFromSchema(
     // Pattern results ordinarily materialize cells. A schema assembled by
     // trusted pattern code can retain one explicitly scoped link; the private
     // marker is consumed here and never reaches the serialized contract.
-    const keepMarkedCell = context.keepAsCell === KeepAsCell.OnlyStream &&
+    const keepMarkedCell = keepsStreams(context.keepAsCell) &&
       preservePatternResultCell === true && outerKind === "cell" &&
       (schema.scope !== undefined ||
         (typeof outer === "object" && Object.hasOwn(outer, "scope")));
     // A database handle is kept as a stream is: neither is a value a result
     // holds, and a reader that is to be handed one has to be told it is one.
     if (
-      (context.keepAsCell === KeepAsCell.OnlyStream &&
-        (outerKind === "stream" || outerKind === "sqlite")) || keepMarkedCell
+      (keepsStreams(context.keepAsCell) &&
+        (outerKind === "stream" || outerKind === "sqlite")) ||
+      (context.keepAsCell === KeepAsCell.Unread && outerKind === "opaque") ||
+      keepMarkedCell
     ) {
       result = { asCell: asCellValues, ...restSchema };
     } else {
@@ -987,7 +999,7 @@ function schemaLosesStreamCellMarker(
   if (!hasStreamMarker) return false;
 
   return !(
-    context.keepAsCell === KeepAsCell.OnlyStream &&
+    keepsStreams(context.keepAsCell) &&
     ContextualFlowControl.getAsCellKind(asCellValues.at(0)) === "stream"
   );
 }
