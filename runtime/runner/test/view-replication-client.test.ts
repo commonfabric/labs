@@ -623,6 +623,10 @@ describe("view replication client", () => {
       await author.idle();
       await author.storageManager.synced();
       author.runner.stopAll();
+      // The end of each cycle of the serving loop settles the promise held
+      // from `cycleEnded()`.
+      let cycle = Promise.withResolvers<void>();
+      const cycleEnded = () => cycle.promise;
       host = new ExecutorHost({
         server,
         serviceIdentity: service.did(),
@@ -638,6 +642,10 @@ describe("view replication client", () => {
           return Promise.resolve({ runtime, dispose: () => runtime.dispose() });
         },
         policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+        onWaveCycle: () => {
+          cycle.resolve();
+          cycle = Promise.withResolvers<void>();
+        },
       });
       viewer = new Runtime({
         apiUrl: new URL(import.meta.url),
@@ -662,15 +670,21 @@ describe("view replication client", () => {
       await planned.promise;
       stop();
       await viewer.idle();
-      const kept = () =>
-        host!.accessForTestingOnly.spaces.get(space)?.accessForTestingOnly
+      const planner = () =>
+        host!.accessForTestingOnly.spaceServer(space)!.accessForTestingOnly
           .viewPlanPublisher.accessForTestingOnly;
+      const kept = () => {
+        const { walkedViews, publishedViews } = planner();
+        return { walkedViews, publishedViews };
+      };
       expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
 
       // Closing the viewer's storage detaches its session, which keeps its
       // views for a session that resumes. The detach commits nothing and
-      // changes no demand, so the walk goes at the detach itself.
+      // changes no demand, so the walk goes at the detach itself, or, where
+      // a plan is under way at that moment, as that plan ends.
       await viewer.storageManager.close();
+      if (planner().planning) await cycleEnded();
       expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
     } finally {
       cancel?.();

@@ -162,8 +162,11 @@ for reconnection, but plan construction is deferred while no connection owns the
 session. The publisher lets go of a session's cached walk and of the read
 dependencies of its selection as the session disconnects, since they are what a
 view costs the serving runtime to hold, and keeps the selection it published.
-The release is immediate. A plan under way at that moment finishes with what it
-is working on and keeps none of it for the session.
+The release is immediate, except that while a plan is under way it comes as
+the plan ends, and not at all for a session that has come back by then: the
+plan may be sharing the session's walk with another session's view, and a walk
+that has been let go hears of no change that would have the plan walk again. A
+plan uses another view's walk only while that view is still held.
 Reopening a session wakes the serving loop and resumes planning from
 the current execution snapshot: the publisher walks the view again, and
 publishes only a selection that differs from the one it kept. That walk covers

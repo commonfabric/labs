@@ -2637,6 +2637,14 @@ export class SpaceServer implements TransactionSealDestination {
   }
 
   /**
+   * Has the view planner keep what it holds for the views of a session that
+   * has opened or come back, where a plan under way was to let go of it.
+   */
+  noteSessionAttached(sessionId: string): void {
+    this.#viewPlanPublisher.retainSession(sessionId);
+  }
+
+  /**
    * Has the next cycle judge again each root left unloaded because the
    * store could serve it, and each piece that runs and is stale upstream
    * (serving-loop.md §3b): the space's currency index changed from outside

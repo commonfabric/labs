@@ -421,12 +421,13 @@ export class ExecutorHost {
         if (existing?.active) existing.noteCurrencyChanged();
       },
       // A session whose connection has gone, or that was removed, has
-      // nothing planned for it until it comes back.
+      // nothing planned for it until it comes back, and one that has come
+      // back keeps what a plan under way was to let go of.
       sessionChanged: (event) => {
-        if (event.kind === "opened") return;
-        this.#spaces.get(event.space as MemorySpace)?.noteSessionDetached(
-          event.sessionId,
-        );
+        const existing = this.#spaces.get(event.space as MemorySpace);
+        if (event.kind === "opened") {
+          existing?.noteSessionAttached(event.sessionId);
+        } else existing?.noteSessionDetached(event.sessionId);
       },
     });
     // Merged as the worker pool merges its workers' counters, so the action
@@ -438,14 +439,14 @@ export class ExecutorHost {
 
   /** The failure-park backoff streak of each space that has one, the
    * failed events of each space that keeps a map of them, and the server of
-   * each space this host holds. */
+   * a space this host holds. */
   get accessForTestingOnly(): {
     readonly failureParkStreaks: ReadonlyMap<string, number>;
     readonly failedEvents: ReadonlyMap<string, FailedEvents>;
-    readonly spaces: ReadonlyMap<string, SpaceServer>;
+    spaceServer(space: string): SpaceServer | undefined;
   } {
     return {
-      spaces: this.#spaces,
+      spaceServer: (space) => this.#spaces.get(space as MemorySpace),
       failureParkStreaks: this.#failureParkStreaks,
       failedEvents: this.#failedEvents,
     };
