@@ -41,6 +41,7 @@ import { runPatternTool } from "./run-pattern.ts";
 import { runSkillScriptTool } from "./run-skill-script.ts";
 import { searchPatternsTool } from "./search-patterns.ts";
 import { searchSkillsTool } from "./search-skills.ts";
+import { patternPreviewTool } from "./pattern-preview.ts";
 import { reportProgressTool } from "./report-progress.ts";
 import { submitResultTool } from "./submit-result.ts";
 import { webFetchTool } from "./web-fetch.ts";
@@ -95,6 +96,7 @@ const BUILTIN_TOOL_TABLE: BuiltinToolTable = {
   loom_profile: loomProfileTool,
   list_commands: listCommandsTool,
   run_command: runCommandTool,
+  pattern_preview: patternPreviewTool,
   report_progress: reportProgressTool,
   submit_result: submitResultTool,
 };

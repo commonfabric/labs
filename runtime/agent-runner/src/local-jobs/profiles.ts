@@ -280,6 +280,7 @@ const toolsBackedBy = (
     loomRetrievalAvailable: true,
     loomCommandsAvailable: true,
     structuredResultAvailable: true,
+    previewAvailable: true,
     clientActionsAvailable: true,
   };
   return withheldToolIds({ ...all, [missing]: false });
