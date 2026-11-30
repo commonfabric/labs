@@ -58,8 +58,26 @@ record covers what those changes remove from the board's published contract.
   `argument.names.*: asCell changed` over every baseline whose input carries
   the map. No stored map reads differently: a create writes its topic at its
   key with `names.key(name).set(piece)`, which stores a link, and a link is
-  what an opaque cell reads from. The published `names` output keeps the
-  shared type.
+  what an opaque cell reads from.
+
+- **The published `names` and the mention rows' `piece` are opaque cells
+  too.** The board published `names` under the shared `NamesMap` and each
+  `mentionable` row's `piece` under the shared `MentionableRow`, both
+  `unknown`. It now publishes the map as `PublishedTopicNames`, whose entries
+  are `OpaqueCell<unknown>`, and the rows as `TopicMentionableRow`, whose
+  `piece` is `OpaqueCell<TopicSummary>`. The published map's entries are
+  cells of `unknown` and not of a topic because a stored result schema
+  describes a cell-typed position by what it holds: published as cells of a
+  topic, a reader of the stored schema was handed a projection of each
+  topic, which the vintage replay reported as state the newest pinned
+  vintage held under `names`. On the
+  rehearsal board, with the runtime change merged, a load of the board's
+  result read 11,558 documents in 7.8 s with both as they were, 7,761 in
+  7.4 s with the map's entries opaque, and 3,964 in 0.53 s with the mention
+  rows' `piece` opaque as well. The compatibility proof blames no path for
+  this change. The editor reaches a row's topic by the address of `piece`
+  and never through its value, so a picked completion stores the same topic.
+  The shared types are unchanged.
 
 ## What was kept
 

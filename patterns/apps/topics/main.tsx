@@ -26,9 +26,7 @@ import {
   type WritePolicyAnyOf,
 } from "commonfabric";
 
-import type { MentionableRow } from "../../product/collection-naming/mentionable.ts";
 import {
-  type NamesMap,
   type NamingDeclaration,
   SEQUENCE_NAMING,
 } from "../../product/collection-naming/naming.ts";
@@ -104,6 +102,36 @@ export interface TopicDemand extends TopicSummary {
  * type is the least a topic publishes.
  */
 export type TopicNames = Record<string, OpaqueCell<TopicSummary>>;
+
+/**
+ * The names map as the board publishes it: `TopicNames` with each entry an
+ * opaque cell of nothing in particular. A pattern's stored result schema
+ * describes a cell-typed position by the shape of what it holds, so
+ * publishing the entries as cells of a topic would hand a reader of the
+ * stored schema a projection of each topic where it was handed the topic
+ * whole. Declared over `unknown`, a reader is handed what it was, and a load
+ * that honors the opaque cell follows no entry.
+ */
+export type PublishedTopicNames = Record<string, OpaqueCell<unknown>>;
+
+/**
+ * One row of the board's mention universe: the display name the editor's
+ * autocomplete lists and matches on, the title, the board's number for the
+ * topic, and the topic itself as a reference. It is `MentionableRow` of
+ * `../../product/collection-naming/mentionable.ts` with `piece` declared an
+ * opaque cell of a topic where the shared row declares `unknown`, for the
+ * reason `TopicNames` gives: the universe holds one reference for each topic,
+ * and nothing that reads the universe reads through one.
+ */
+export interface TopicMentionableRow {
+  [NAME]: string;
+  title: string | Default<"">;
+  shortName: string | Default<"">;
+
+  /** The topic, written as a reference and never read through here: the
+   * editor resolves it when a completion is picked. */
+  piece: OpaqueCell<TopicSummary>;
+}
 
 export interface TopicsInput {
   /** The last number the board gave a topic, and 0 on a board that has filed
@@ -428,15 +456,15 @@ export interface TopicsOutput {
    * topic, read out of the board's collection: the topic as an unread
    * reference, its title, and its number, or the empty string where it has
    * none. A reader of the universe expands no topic, and a `#42` query finds
-   * a member without expanding one; see `MentionableRow` in
-   * `../../product/collection-naming/mentionable.ts`. */
-  mentionable?: MentionableRow[] | Default<[]>;
+   * a member without expanding one; `TopicMentionableRow` says how its
+   * declaration differs from the shared `MentionableRow`. */
+  mentionable?: TopicMentionableRow[] | Default<[]>;
 
   /** Each number to the topic it names: what a slug is bound to so that a
    * topic is addressable as `<collection>/<number>`. Published under the
    * default its input carries. */
   // deno-lint-ignore ban-types
-  names: Default<NamesMap, {}>;
+  names: Default<PublishedTopicNames, {}>;
 
   /** What the board declares about its names, for a consumer deciding whether
    * a name may be held rather than an identity. */

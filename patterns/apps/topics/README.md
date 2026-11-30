@@ -125,9 +125,10 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   and the runtime resolves such an address by reading the map at that key. Each
   create writes its own key and reads none, so the map takes no part in
   numbering and adds nothing two creates conflict on. The board declares the
-  map's entries as opaque cells of a topic (`TopicNames`), where the shared
-  `NamesMap` declares them `unknown`: an opaque cell is a reference its holder
-  reads nothing through, and it says what the reference names.
+  map's entries as opaque cells of a topic (`TopicNames`), at its input and
+  where it publishes the map, where the shared `NamesMap` declares them
+  `unknown`: an opaque cell is a reference its holder reads nothing through, and
+  it says what the reference names.
 - **The board's topics are an indexed collection.** The board holds no list of
   its topics. `addTopic` adds each topic to an
   [indexed collection](../../../docs/features/indexed-collections.md), which
@@ -165,9 +166,10 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   reads the mention universe, since each child's editor autocompletes over it,
   so whatever `mentionable` holds is multiplied by the board's own size. It
   holds one row per topic: the display name, the title and the number as copies,
-  and the topic itself as a reference (`MentionableRow` in
-  `../../product/collection-naming/mentionable.ts`). A row carries the empty
-  number for a topic that has none.
+  and the topic itself as a reference (`TopicMentionableRow`, which is
+  `MentionableRow` of `../../product/collection-naming/mentionable.ts` with the
+  reference declared an opaque cell of a topic). A row carries the empty number
+  for a topic that has none.
 
   The reference is what a picked completion stores, and it is deliberately
   outside the demand a topic declares over the universe: a property that demand

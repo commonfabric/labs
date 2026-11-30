@@ -346,13 +346,13 @@ interface TopicsOutput {
   // relation tables `topics_mentioned` and `topics_mentions`
   board: TopicBoard;
   // The same rows, read as { [NAME], title, shortName, piece }
-  mentionable?: MentionableRow[];
+  mentionable?: TopicMentionableRow[];
   topicCount: number;
   // The same rows: the survey surface
   index?: TopicListing[];
   // Each number to its topic, for a slug, and the policy the numbers are
   // held to
-  names: Default<NamesMap, {}>;
+  names: Default<PublishedTopicNames, {}>;
   naming: NamingDeclaration;
   // Returns { topic, name } — the piece it created and the number it allocated
   addTopic: Stream<AddTopicEvent, AddTopicResult>;
