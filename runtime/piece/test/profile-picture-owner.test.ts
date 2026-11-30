@@ -137,7 +137,7 @@ describe("profile picture ownership", () => {
    */
   const open = (
     identity: Identity,
-    options: Pick<RuntimeOptions, "cfcEnforcementMode"> = {},
+    options: Pick<RuntimeOptions, "cfcEnforcementMode" | "experimental"> = {},
   ): Runtime => {
     const runtime = new Runtime({
       ...options,
@@ -172,9 +172,10 @@ describe("profile picture ownership", () => {
     identity: Identity,
     space: MemorySpace,
     source: string,
+    options: Parameters<typeof open>[1] = {},
   ) => {
     await serve(source);
-    const runtime = open(identity);
+    const runtime = open(identity, options);
     const tx = runtime.edit();
     const pattern = await runtime.patternManager.compilePattern({
       main: route,
@@ -191,9 +192,20 @@ describe("profile picture ownership", () => {
     return { runtime, profile };
   };
 
-  /** Creates the owner's profile from `source`, as the served source. */
-  const createProfile = async (source: string) => {
-    ({ runtime, profile } = await startProfile(owner, profileSpace, source));
+  /**
+   * Creates the owner's profile from `source`, as the served source, with a
+   * runtime given `options`.
+   */
+  const createProfile = async (
+    source: string,
+    options: Parameters<typeof open>[1] = {},
+  ) => {
+    ({ runtime, profile } = await startProfile(
+      owner,
+      profileSpace,
+      source,
+      options,
+    ));
   };
 
   /** Moves the profile to `source`, as a release does. */
@@ -409,7 +421,11 @@ describe("profile picture ownership", () => {
 
   describe("on a profile created before the field existed", () => {
     beforeEach(async () => {
-      await createProfile(previous);
+      // A profile from before the runtime recorded creators, which records
+      // none, so the field the update adds binds no one.
+      await createProfile(previous, {
+        experimental: { pieceCreatorRecord: false },
+      });
       await updateSource(current);
     });
 
@@ -429,6 +445,19 @@ describe("profile picture ownership", () => {
       );
       expect(await picture()).toEqual([]);
       expect(await faceShown()).toEqual({});
+    });
+  });
+
+  describe("on a profile that records its creator, created before the field existed", () => {
+    beforeEach(async () => {
+      await createProfile(previous);
+      await updateSource(current);
+    });
+
+    it("holds no picture, credited to its creator, after the update", async () => {
+      // The field the update adds binds the creator the profile records.
+      expect(await picture()).toEqual([]);
+      expect(await pictureBy()).toEqual([owner.did()]);
     });
   });
 
