@@ -3430,6 +3430,7 @@ export class CfHarnessPromptLoop {
       loomRetrievalAvailable: this.engine.config.loomRetrieval !== undefined,
       loomCommandsAvailable: this.engine.config.loomCommands !== undefined,
       structuredResultAvailable: this.engine.structuredResultAvailable,
+      previewAvailable: this.engine.previewService !== undefined,
       progressAvailable: this.engine.progressAvailable,
       clientActionsAvailable: this.engine.clientActionsAvailable,
     };

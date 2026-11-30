@@ -171,7 +171,10 @@ import {
   type CurrencyBatch,
   type CurrencyInstance,
   type CurrencyMarked,
+  type CurrencyPathCounts,
+  type CurrencyRead,
   type CurrencyRefusal,
+  currencyRegistrationsOf,
   type CurrencyStored,
   type CurrencyUpstreamRead,
   dropUnreadCurrencyImports,
@@ -190,6 +193,7 @@ import {
   selectCurrencySources,
   selectCurrencyWriters,
   storeCurrencyRecords,
+  takeCurrencyPathCounts,
   unregisterCurrencyReads,
 } from "./currency-index.ts";
 import { sliceChain, SPACE_SLICE } from "./currency-keys.ts";
@@ -7681,6 +7685,9 @@ export class Server {
             ...(session.resumed === true ? { resumed: true } : {}),
             ...(catchup ? { sync: catchup.effect } : {}),
             ...(spaceKind !== undefined ? { spaceKind } : {}),
+            ...(this.#aclMode() === "enforce"
+              ? { accessListsEnforced: true as const }
+              : {}),
             sessionOpen: nextSessionOpen,
             ...(this.options.serverBuild
               ? { serverBuild: this.options.serverBuild }
@@ -12956,14 +12963,21 @@ export class Server {
    * Brings the marks of `space`'s currency index up to its store's head
    * (serving-loop.md §3b), and returns the slices marked since `space`'s
    * serving loop last asked: the ones this advance marked, and the ones an
-   * advance made on another request did. Server-internal machinery and tests
-   * only, as `engineForSpace()` is.
+   * advance made on another request did. `paths` is what `space`'s index did
+   * with paths since the last call that returned it, where it did anything.
+   * Server-internal machinery and tests only, as `engineForSpace()` is.
    */
-  async advanceCurrency(space: string): Promise<CurrencyMarked[]> {
+  async advanceCurrency(
+    space: string,
+  ): Promise<{ marked: CurrencyMarked[]; paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
     const marked = advanceCurrencyCursor(engine, { space });
     this.#tellCurrencyReaders(space, engine);
-    return this.#takeCurrencyMarks(space, marked);
+    const paths = takeCurrencyPathCounts(engine);
+    return {
+      marked: this.#takeCurrencyMarks(space, marked),
+      ...(paths !== undefined && { paths }),
+    };
   }
 
   /**
@@ -13485,23 +13499,27 @@ export class Server {
    * first, where this server holds its store and the space is not held, so
    * the record is stored against what that space reports of it.
    * Server-internal machinery and tests only.
+   *
+   * @returns What storing the batch found, and what `space`'s index did with
+   * paths since the last call that returned it (`paths`), where it did
+   * anything.
    */
   async storeCurrencyRecords(
     space: string,
     batch: Omit<CurrencyBatch, "space">,
-  ): Promise<CurrencyStored> {
+  ): Promise<CurrencyStored & { paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
-    const reads = new Map<string, Map<string, CurrencyInstance>>();
+    const reads = new Map<string, CurrencyRead[]>();
     for (const record of batch.records) {
       for (const slice of record.slices) {
-        for (const { space: source, id, scopeKey } of slice.reads) {
-          if (source === space) continue;
-          let instances = reads.get(source);
+        for (const read of slice.reads) {
+          if (read.space === space) continue;
+          let instances = reads.get(read.space);
           if (instances === undefined) {
-            instances = new Map();
-            reads.set(source, instances);
+            instances = [];
+            reads.set(read.space, instances);
           }
-          instances.set(`${scopeKey}\0${id}`, { id, scopeKey });
+          instances.push(read);
         }
       }
     }
@@ -13518,7 +13536,11 @@ export class Server {
       // of it is forgotten, which leaves its slice marked too.
       this.#forgetUngrantedCurrencyReads(engine, space, source, sourceEngine);
       const mayBeTold = this.#currencyGrantCheck(sourceEngine, source);
-      const admitted = [...instances.values()].filter(mayBeTold);
+      const admitted = currencyRegistrationsOf(engine, {
+        space,
+        source,
+        reads: instances,
+      }).filter(mayBeTold);
       const registered = registerCurrencyReads(sourceEngine, {
         space: source,
         reader: space,
@@ -13547,7 +13569,12 @@ export class Server {
     // registration returned, and a later change there reaches nobody here.
     // So no reader goes on resting on hearing nothing from `space`.
     if (unheard) this.#disarmCurrencyReaders(space);
-    return { ...stored, marked: this.#takeCurrencyMarks(space, stored.marked) };
+    const paths = takeCurrencyPathCounts(engine);
+    return {
+      ...stored,
+      marked: this.#takeCurrencyMarks(space, stored.marked),
+      ...(paths !== undefined && { paths }),
+    };
   }
 
   /**
@@ -13584,7 +13611,8 @@ export class Server {
    * marked since `space`'s serving loop last asked, and the earliest time a
    * slice of `space` expires at or its arming with a space it reads runs
    * out, where either does: the roots are to be judged again then, since no
-   * commit reports it.
+   * commit reports it. `paths` is what `space`'s index did with paths since
+   * the last call that returned it, where it did anything.
    */
   async judgeCurrencyRoots(
     space: string,
@@ -13613,6 +13641,7 @@ export class Server {
     refused: Partial<Record<CurrencyRefusal, number>>;
     marked: CurrencyMarked[];
     nextExpiry?: number;
+    paths?: CurrencyPathCounts;
   }> {
     const engine = await this.#openEngine(space);
     const advanced = advanceCurrencyCursor(engine, { space });
@@ -13622,10 +13651,12 @@ export class Server {
     /** What every return carries besides the roots that pass. */
     const found = () => {
       const nextExpiry = this.#currencyRestsUntil(space, engine);
+      const paths = takeCurrencyPathCounts(engine);
       return {
         refused,
         marked,
         ...(nextExpiry !== undefined && { nextExpiry }),
+        ...(paths !== undefined && { paths }),
       };
     };
     const running = options.running ?? [];

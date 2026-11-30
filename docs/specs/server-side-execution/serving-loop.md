@@ -1406,13 +1406,14 @@ executing:
   computations ran at: `space` for a run every viewer shares, and a user's
   or a session's key for a run made for that viewer (scopes.md §2's
   instances). Per slice it holds the document instances its live
-  computations read, the instances its clean computations vouch for, and a
-  mark; per piece, the declared write surface of every computation
-  registered under it. It passes the test above, ids + seqs overwritten in
-  place, with the slice as the overwrite unit in place of the (action,
-  instance), and the slice leads every key, so reading one viewer's slices
-  reads no other viewer's rows. Three things set it apart from the basis
-  index:
+  computations read, each with the paths read in it, the instances its
+  clean computations vouch for, each with the paths they declare they
+  write in it, and a mark; per piece, the declared write surface of every
+  computation registered under it. It passes the test above, ids, seqs and
+  paths overwritten in place, a path being an address and no payload, with
+  the slice as the overwrite unit in place of the (action, instance), and
+  the slice leads every key, so reading one viewer's slices reads no other
+  viewer's rows. Three things set it apart from the basis index:
   - It records WRITE links. A piece's write rows are what carry a mark to
     the slices that read what it writes, through documents no session
     demands, and what say which absent document a piece would write.
@@ -1421,11 +1422,39 @@ executing:
     landed, never inside it and never at admission. A record lost between
     the two leaves its slices marked by the wave's own commit.
   - It has a reader. A commit to an instance marks `2` each slice with a
-    read row for that instance that is behind it, and the slice at the
-    instance's own key of each piece that vouches for it. Each clean slice
+    read row for that instance that the commit is ahead of, and the slice
+    at the instance's own key of each piece whose vouch row for it the
+    commit is ahead of. A row holds its paths cut to their first component,
+    the name of a root field of the document, each read with everything
+    beneath it, and holds a shallow read of the document's root, which a
+    test of whether the document is there makes, as a read of the root's
+    keys. The serving loop cuts the paths before it sends a record to the
+    memory server. A row that holds none, as one stored before rows held
+    paths does or one that read the document's root deep, covers the whole
+    document. A commit above a row is ahead
+    of it where it touched every path, where the row holds no paths, or
+    where it wrote a path the row names, matched as a commit's read is
+    matched against a stored patch (memory-v2/08-conflict-granularity.md).
+    A `set`, a `delete`, the first revision of an instance, an operation
+    whose paths are not read, more than 64 revisions or 256 KiB of patch
+    data of one instance above the cursor, and a write to any root field
+    other than `value` and the record-only fields touch every path: the
+    pattern pointer, the argument and result links, the stored schema,
+    `cfc` and a field no build has classified decide how a document is
+    read or what its piece runs. A record-only field holds a record about
+    the piece that no start and no computation reads to decide what it
+    computes or writes; `pieceReconciliation` is the one. A slice's read of
+    its piece's own result document is a deep read of `value`, so a write
+    inside the reconciliation record marks no slice of the piece and no
+    slice that read its result, and a write that can change what a start
+    derives marks them all. A write that adds or removes a root field, the
+    reconciliation record among them, marks a slice that read the
+    document's root shallow. A read row that names no one instance is decided
+    against each instance of its document that changed. A row no commit is
+    ahead of keeps its seq. Each clean slice
     of another piece that reads an instance a marked slice writes, at that
-    slice's key or narrower beneath it, is marked `1`, so a walk stops at a
-    slice already marked. A slice an advance marks is reported at the
+    slice's key or narrower beneath it, is marked `1`, whatever paths
+    either names, so a walk stops at a slice already marked. A slice an advance marks is reported at the
     lowest seq of a commit that reaches it, directly or through a marked
     slice it reads. The marks are brought up to the store's head by a
     cursor the serving loop advances; storing a new record of a slice is
@@ -1466,11 +1495,21 @@ executing:
   looked up at each record and at each pull, an instance whose actor holds
   none any longer is forgotten, which marks `2` each slice that read it,
   and a change to a space's access list disarms every space armed with
-  it. That index
+  it. A registration names the paths the reading space's slices read in
+  the instance, taken together, and the lowest seq of the source any of
+  them read it at, or neither for a read of the whole document. That index
   keeps, for each registered instance, the spaces that read it and what it
-  last told them, the instance's head and whether a piece there computes
-  it and does not answer for it at present, and the reading index keeps
-  what it was last told. A document no recorded piece writes is an input
+  last told them: whether a piece there computes the instance and does
+  not answer for it at present, the same for every reader, and the
+  instance's head, which a reader that registered paths is told as the
+  seq of the newest revision that wrote one of them or touched every path,
+  so a revision beside them moves nothing that reader is told and sends it
+  no trigger. At registration the source decides over the revisions above
+  the seq named, below its cursor too, and tells the head past the bound
+  on what is read of them. A second cursor says how far those readers'
+  seqs are complete, so an advance by a build that keeps none leaves them
+  to the next advance that does. The reading index keeps what it was last
+  told. A document no recorded piece writes is an input
   to its readers, in the space and across spaces, marking them only when
   it changes, unless no computation may have produced it yet: a derived
   document the store holds no instance of, or a cell of a piece (its
@@ -1582,7 +1621,8 @@ executing:
   slice's computation runs again. Another run's write of the slot leaves the
   row behind as well, and a row behind the slot's head answers for nothing,
   marks no slice, and refuses a root to a viewer of its slice who demands
-  the slot. A slice of another piece that read the slot at a viewer's key is
+  the slot. Such a row holds no paths: any commit to the slot leaves it
+  behind, whatever the commit wrote. A slice of another piece that read the slot at a viewer's key is
   stale through the slices of that viewer's chain that hold it, and one that
   read it at the slot's own key through whichever slice holds it.
   The records of one quiescent point reach the memory server in requests of
@@ -1597,7 +1637,9 @@ executing:
   for it. A vouch row does not move up to a head a commit other than a
   derivation put there: the piece's writer reads nothing it writes, so an
   overwrite does not wake it, and the slice stays marked until it writes
-  the instance again. A vouch row a record no longer names is released and
+  the instance again. The head tested is the newest commit since the
+  piece last answered for the instance that is ahead of the vouch row, so
+  a write inside a record-only field of the instance is no overwrite. A vouch row a record no longer names is released and
   kept, so the seq the piece last answered for the instance at survives a
   record taken while its writer was not running. A record taken below a
   commit to an instance answers for it at no seq: its vouch row keeps the
@@ -2965,8 +3007,9 @@ demandedWritersMax, demandRootEnters, demandRootLeaves, notCurrentRearms,
 demandPasses, demandPassMs, demandKeysReconciled, ownedDefaultSeeds,
 structureRootsPreloaded, pushGrowthWakes, watchWakes, warmWakes}, currency:
 {recordsStored, unvouched, judged, servable, refused, servedFromStore,
-plainRoots, rearmed, indexWakes, expiryWakes, falseClean, carried,
-carriedRefused, heldUpstream, upstreamAbandoned},
+plainRoots, rearmed, indexWakes, expiryWakes, falseClean, falseCleanUndecided,
+pathSpared, pathWhole, pathRowsWhole, pathRowsShortened, pathBytes,
+advancePathMicros, carried, carriedRefused, heldUpstream, upstreamAbandoned},
 settle:
 {series, dropped}, settleAdvances: {count, lastDelta, series, dropped}, events:
 {appended, processed, coalescedPerWaveMax, skippedIdempotent,
@@ -3184,7 +3227,26 @@ would have served a stale value. An instance a slice vouches for at its own
 key counts whichever derivation wrote it, and a slot it decides at another
 key counts where each revision of the slot since is attributed
 (protocol.md §1) to a run at the slice's key and the record being stored
-names the slot as one the slice decides; `indexWakes` and `expiryWakes` the times
+names the slot as one the slice decides. An input changed where a commit
+above its read row is ahead of the row (§3b), and a commit no derivation
+made to an instance the slice vouched for prompted the write where it is
+ahead of the vouch row. `falseCleanUndecided` the pieces that would have
+been counted in `falseClean` but for an input whose revisions above its row
+pass the bound on what is read of them, which the count cannot decide.
+`pathSpared` the rows an advance found a revision above that it was not
+ahead of; `pathWhole` the instances an advance found with revisions above
+the cursor that touched every path, counted where a row behind them names
+paths, by the reason of the newest such revision: `set`, `delete`, `first`,
+`root-field`, `unreadable` or `revisions`; `pathRowsWhole` the read rows
+stored with no paths, `root` for a deep read of the document's root, a row
+whose deep paths the bounds shortened to it among them, and `none` for one
+the record named no paths for; `pathRowsShortened` the read rows
+stored with a path shortened to fit the bound of 8 paths and 256 bytes a
+row; `pathBytes` the bytes of paths stored in read and vouch rows; and
+`advancePathMicros` the time advances spent reading what revisions wrote
+and deciding rows by it. The memory server hands each of these to the
+space's loop with the next answer to its advance, store or judgment, for
+the advances made on any request for the space; `indexWakes` and `expiryWakes` the times
 the loop was woken to judge a root it had left unloaded, or a piece that
 runs and is stale upstream, because the index changed from outside the loop
 or a slice's record expired; `carried` the

@@ -4400,6 +4400,10 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     return getTransactionWriteDetails(this.tx, space);
   }
 
+  storeEnforcesAccessLists(space: MemorySpace): boolean {
+    return this.tx.storeEnforcesAccessLists?.(space) === true;
+  }
+
   getWriteDetailsForTarget(target: {
     space: MemorySpace;
     id: URI;
@@ -5774,6 +5778,10 @@ export class TransactionWrapper implements IExtendedStorageTransaction {
   ): Iterable<TransactionWriteDetail> {
     return this.#wrapped.getWriteDetails?.(space) ??
       getTransactionWriteDetails(this.#wrapped.tx, space);
+  }
+
+  storeEnforcesAccessLists(space: MemorySpace): boolean {
+    return this.#wrapped.storeEnforcesAccessLists?.(space) === true;
   }
 
   getWriteDetailsForTarget(target: {
