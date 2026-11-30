@@ -1181,7 +1181,9 @@ export async function servedFollowPieceSource(
   if (result.status === "incompatible") {
     throw new ServedLifecycleRefusal("incompatible", result.message);
   }
-  const settled = getPieceSourceSnapshot(piece.getCell());
+  const settled = getPieceSourceSnapshot(
+    piece.getCell().asSchema(undefined),
+  );
   if (
     settled === undefined || settled.origin === null ||
     settled.revisionId === null
