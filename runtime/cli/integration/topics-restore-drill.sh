@@ -194,9 +194,9 @@ cf inspect said:
 $(head -1 "$WORK/inspect.err" 2> /dev/null)"
   exit 1
 }
-# The copy keeps the name it was taken from, because `topics-export.ts` reads
-# the space DID out of the snapshot's file name rather than out of the
-# database.
+# The copy keeps the name it was taken from, `<did>.sqlite`: given no
+# `--space`, that name is what tells `topics-export.ts` which space the
+# snapshot is of.
 SNAPSHOT="$WORK/$(basename "$SPACE_DB")"
 sqlite3 "$SPACE_DB" "VACUUM INTO '$SNAPSHOT'" 2> "$WORK/vacuum.err" || {
   bad "could not snapshot $SPACE_DB:

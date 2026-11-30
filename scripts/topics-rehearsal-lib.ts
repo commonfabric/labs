@@ -19,10 +19,14 @@
  * export imports, and the test file holds a check that it stayed there.
  */
 
+import { basename } from "@std/path";
+
+import { isDID } from "@commonfabric/identity/did";
 import {
   isObjectNotArray,
   isObjectOrArray,
 } from "@commonfabric/js-values/types";
+import { backtickQuote } from "@commonfabric/text/markdown";
 
 export const repoRoot = new URL("..", import.meta.url);
 
@@ -279,6 +283,13 @@ export interface TopicsExport {
   version: 1;
   exportedAt: string;
   snapshot: string;
+
+  /**
+   * The space the snapshot is of, as {@link snapshotSpace} decided it. The
+   * export follows a link that names a space only into this one, so an export
+   * where this is `null` followed no redirect whose link names a space, and
+   * {@link exportedRedirects} refuses it.
+   */
   spaceDid: string | null;
   board: {
     fid: string;
@@ -719,9 +730,8 @@ export type RedirectEnd =
  *
  * `isTopic` says whether a document is one of the export's topics. `read`
  * returns a document's value as `annotate` renders it, and `undefined` for a
- * document the snapshot does not hold. `space` is the snapshot's space, or
- * `null` where its file name names none, in which case a link naming a space
- * is not followed.
+ * document the snapshot does not hold. `space` is the snapshot's space, from
+ * {@link snapshotSpace}; a link naming another space is not followed.
  *
  * Returns `topic` with the topic the chain ends at, which is `start` itself
  * when that is a topic; `other` when it ends at a document that is neither a
@@ -732,7 +742,7 @@ export function followRedirects(
   start: string,
   isTopic: (id: string) => boolean,
   read: (id: string) => { value: unknown } | undefined,
-  space: string | null,
+  space: string,
 ): RedirectEnd {
   const followed = new Set<string>();
   let id = start;
@@ -752,6 +762,110 @@ export function followRedirects(
     }
     id = link.id;
   }
+}
+
+/**
+ * The space DID the snapshot file at `path` is named for, or `undefined` where
+ * its name is anything else. The memory server names a space's store
+ * `<did>.sqlite`, with the DID written literally in directory mode and
+ * percent-encoded in single-file mode, and a copy of the store keeps that
+ * name unless someone renames it. A name that only contains a DID, such as
+ * `topics-<did>.sqlite`, names none.
+ */
+export function spaceOfSnapshotName(path: string): string | undefined {
+  const name = basename(path);
+  if (!name.endsWith(".sqlite")) return undefined;
+  let stem: string;
+  try {
+    stem = decodeURIComponent(name.slice(0, -".sqlite".length));
+  } catch {
+    // A malformed percent-escape is a name the server did not write.
+    return undefined;
+  }
+  return isDID(stem) ? stem : undefined;
+}
+
+/** What says which space a snapshot is of; see {@link snapshotSpace}. */
+export interface SnapshotSpaceSources {
+  /** The DID the export's `--space` option names, where it is given. */
+  option?: string;
+
+  /** The snapshot file's path, whose name may be its space's DID. */
+  path: string;
+
+  /**
+   * The spaces whose access-control documents the snapshot holds. A store
+   * holds its own space's, where the space has one, and no other.
+   */
+  recorded: readonly string[];
+}
+
+/** The space a snapshot is of, as {@link snapshotSpace} decided it. */
+export interface SnapshotSpace {
+  /** The space's DID. */
+  did: string;
+
+  /** Where the DID came from. */
+  source: "--space" | "file name";
+
+  /** Whether the snapshot holds that space's access-control document. */
+  confirmed: boolean;
+}
+
+/**
+ * The space a snapshot is of: the one `--space` names, or else the one the
+ * snapshot's file name names ({@link spaceOfSnapshotName}). Where the snapshot
+ * holds a space's access-control document, which is a store's record of its
+ * own space, the space decided must be that one, and is returned as
+ * confirmed. For a snapshot holding none, it is returned unconfirmed.
+ *
+ * The export follows a link that names a space only into the space this
+ * returns, so a wrong or missing space leaves every such link unfollowed, the
+ * redirects among them. Hence the throws: where nothing names a space, where
+ * `--space` is not a DID, where `--space` and the file name name different
+ * spaces (a copy of a store keeps its space's DID, so one of them is wrong),
+ * and where the snapshot holds access-control documents and not the decided
+ * space's.
+ */
+export function snapshotSpace(sources: SnapshotSpaceSources): SnapshotSpace {
+  const { option, path, recorded } = sources;
+  if (option !== undefined && !isDID(option)) {
+    throw new Error(
+      `\`--space\` names ${backtickQuote(option)}, which is not a DID`,
+    );
+  }
+  const named = spaceOfSnapshotName(path);
+  if (option !== undefined && named !== undefined && option !== named) {
+    throw new Error(
+      `\`--space\` names ${backtickQuote(option)} and the snapshot's file ` +
+        `name names ${backtickQuote(named)}; a copy of a store keeps its ` +
+        "space's DID, so one of them is wrong",
+    );
+  }
+  const did = option ?? named;
+  const held = recorded.map(backtickQuote).join(" and ");
+  if (did === undefined) {
+    throw new Error(
+      "the snapshot's file name is not a space DID, so the export cannot " +
+        "tell which space it is of; name it with `--space <did>`" +
+        (recorded.length > 0
+          ? `; the snapshot holds the access-control document of ${held}`
+          : ""),
+    );
+  }
+  if (recorded.length > 0 && !recorded.includes(did)) {
+    throw new Error(
+      `the snapshot holds the access-control document of ${held} and not of ` +
+        `${backtickQuote(did)}, which ` +
+        (option !== undefined ? "`--space`" : "its file name") +
+        " names",
+    );
+  }
+  return {
+    did,
+    source: option !== undefined ? "--space" : "file name",
+    confirmed: recorded.includes(did),
+  };
 }
 
 /** A link in the form the store writes, which a cell write takes as a link. */
@@ -978,6 +1092,32 @@ export function unrecordedCreates(
     }
   }
   return missing;
+}
+
+/**
+ * The export's `redirects`, each redirect document its topics link to the
+ * topic it reaches, as {@link recreateTopics} takes them.
+ *
+ * Throws for an export that records no space. Such an export followed no
+ * redirect whose link names a space, so its `redirects` can be missing every
+ * one of them, and a recreate from it would point the mentions that link them
+ * at documents the new board does not hold, with nothing to say so.
+ */
+export function exportedRedirects(
+  exported: Pick<TopicsExport, "spaceDid" | "redirects">,
+): Map<string, string> {
+  if (!isDID(exported.spaceDid)) {
+    throw new Error(
+      "the export records no space (`spaceDid` is " +
+        `${backtickQuote(JSON.stringify(exported.spaceDid ?? null))}), so ` +
+        "it followed no redirect document whose link names a space, and a " +
+        "recreate from it would leave the mentions that link one pointing " +
+        "at documents the new board does not hold. Export the snapshot " +
+        "again, naming its space with `--space <did>` where its file name " +
+        "is not that DID",
+    );
+  }
+  return new Map(Object.entries(exported.redirects ?? {}));
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   buildRestoreDocument,
   declaredRetirableLinks,
   deepEqual,
+  exportedRedirects,
   findLink,
   followRedirects,
   isAbsentPathError,
@@ -18,6 +19,8 @@ import {
   type RecreateSteps,
   recreateTopics,
   retiredKeys,
+  snapshotSpace,
+  spaceOfSnapshotName,
   storedLink,
   type TopicExportRow,
   WHOLE_VALUE,
@@ -825,10 +828,11 @@ describe("topics-rehearsal-lib", () => {
       }
     });
 
-    it("returns `other` for a link naming a space when the snapshot names none", () => {
+    it("returns the topic a redirect document links by a link naming the space", () => {
       const read = reader({ "of:fid1:alias": linkTo(TOPIC, { space: SPACE }) });
-      expect(followRedirects("of:fid1:alias", isTopic, read, null)).toEqual({
-        reached: "other",
+      expect(followRedirects("of:fid1:alias", isTopic, read, SPACE)).toEqual({
+        reached: "topic",
+        id: TOPIC,
       });
     });
 
@@ -858,6 +862,128 @@ describe("topics-rehearsal-lib", () => {
         reached: "cycle",
         id: "of:fid1:self",
       });
+    });
+  });
+
+  describe("spaceOfSnapshotName", () => {
+    it("returns the DID a store's file is named for", () => {
+      expect(spaceOfSnapshotName("/tmp/did:key:zSpace.sqlite")).toBe(
+        "did:key:zSpace",
+      );
+    });
+
+    it("returns the DID a percent-encoded file name names", () => {
+      expect(spaceOfSnapshotName("/tmp/did%3Akey%3AzSpace.sqlite")).toBe(
+        "did:key:zSpace",
+      );
+    });
+
+    it("returns `undefined` for a file named for anything else", () => {
+      expect(spaceOfSnapshotName("/tmp/topics-new-20261120T2352Z.sqlite"))
+        .toBeUndefined();
+      expect(spaceOfSnapshotName("/tmp/topics-prod-did:key:zSpace.sqlite"))
+        .toBeUndefined();
+      expect(spaceOfSnapshotName("/tmp/did:key:zSpace.db")).toBeUndefined();
+      expect(spaceOfSnapshotName("/tmp/did%3Akey%3%.sqlite")).toBeUndefined();
+    });
+  });
+
+  describe("snapshotSpace", () => {
+    const SPACE = "did:key:zSpace";
+    const OTHER = "did:key:zOther";
+    const NAMED = `/tmp/${SPACE}.sqlite`;
+    const UNNAMED = "/tmp/topics-new-20261120T2352Z.sqlite";
+
+    it("returns the space `--space` names", () => {
+      expect(snapshotSpace({ option: SPACE, path: UNNAMED, recorded: [] }))
+        .toEqual({ did: SPACE, source: "--space", confirmed: false });
+    });
+
+    it("returns the space the file name names, given no `--space`", () => {
+      expect(snapshotSpace({ path: NAMED, recorded: [] })).toEqual({
+        did: SPACE,
+        source: "file name",
+        confirmed: false,
+      });
+    });
+
+    it("returns the space `--space` and the file name both name", () => {
+      expect(snapshotSpace({ option: SPACE, path: NAMED, recorded: [] }))
+        .toEqual({ did: SPACE, source: "--space", confirmed: false });
+    });
+
+    it("returns the space as confirmed where the snapshot holds its access-control document", () => {
+      expect(snapshotSpace({ path: NAMED, recorded: [SPACE] })).toEqual({
+        did: SPACE,
+        source: "file name",
+        confirmed: true,
+      });
+      expect(
+        snapshotSpace({
+          option: SPACE,
+          path: UNNAMED,
+          recorded: [OTHER, SPACE],
+        }),
+      ).toEqual({ did: SPACE, source: "--space", confirmed: true });
+    });
+
+    it("throws naming `--space` where neither it nor the file name names a space", () => {
+      expect(() => snapshotSpace({ path: UNNAMED, recorded: [] })).toThrow(
+        "name it with `--space <did>`",
+      );
+    });
+
+    it("throws naming the space whose access-control document the snapshot holds, where nothing else names one", () => {
+      expect(() => snapshotSpace({ path: UNNAMED, recorded: [SPACE] }))
+        .toThrow(
+          `the snapshot holds the access-control document of \`${SPACE}\``,
+        );
+    });
+
+    it("throws where `--space` and the file name name different spaces", () => {
+      expect(() => snapshotSpace({ option: OTHER, path: NAMED, recorded: [] }))
+        .toThrow(
+          `\`--space\` names \`${OTHER}\` and the snapshot's file name names \`${SPACE}\``,
+        );
+    });
+
+    it("throws where the snapshot holds another space's access-control document and not this one's", () => {
+      expect(() => snapshotSpace({ path: NAMED, recorded: [OTHER] })).toThrow(
+        `the snapshot holds the access-control document of \`${OTHER}\` and ` +
+          `not of \`${SPACE}\``,
+      );
+      expect(() =>
+        snapshotSpace({ option: SPACE, path: UNNAMED, recorded: [OTHER] })
+      ).toThrow(`not of \`${SPACE}\``);
+    });
+
+    it("throws for a `--space` that is not a DID", () => {
+      expect(() =>
+        snapshotSpace({ option: "topics", path: UNNAMED, recorded: [] })
+      ).toThrow("`--space` names `topics`, which is not a DID");
+    });
+  });
+
+  describe("exportedRedirects", () => {
+    it("returns the export's redirects, each document to the topic it reaches", () => {
+      expect(
+        exportedRedirects({
+          spaceDid: "did:key:zSpace",
+          redirects: { "of:fid1:redirect": "of:fid1:topic" },
+        }),
+      ).toEqual(new Map([["of:fid1:redirect", "of:fid1:topic"]]));
+    });
+
+    it("returns no redirects for an export that records its space and none", () => {
+      expect(exportedRedirects({ spaceDid: "did:key:zSpace" })).toEqual(
+        new Map(),
+      );
+    });
+
+    it("throws for an export that records no space", () => {
+      expect(() => exportedRedirects({ spaceDid: null })).toThrow(
+        "the export records no space",
+      );
     });
   });
 

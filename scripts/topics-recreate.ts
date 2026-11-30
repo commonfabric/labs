@@ -14,6 +14,12 @@
  * topics yet; `--agent-name` signs the `addTopic` calls the first pass makes,
  * whose attribution the second pass then replaces with the export's.
  *
+ * An export whose `spaceDid` is `null` is refused before the run connects:
+ * it followed no redirect whose link names a space, so its `redirects` can
+ * lack the ones its topics' mentions link (`exportedRedirects` in
+ * `topics-rehearsal-lib.ts`). Exporting the snapshot again with `--space`
+ * gives one the run takes.
+ *
  * The board's collection takes a write from the board's own verbs and from
  * nothing else, so every topic is created through `addTopic`, which numbers
  * it, creates it, adds it to the collection and wires its `board` and
@@ -92,6 +98,7 @@ import {
 import { parseCellSelectionOptions } from "../runtime/cli/lib/cell-selection.ts";
 import { newSessionId } from "../runtime/cli/lib/session.ts";
 import {
+  exportedRedirects,
   normalizeFid,
   type ProgressLine,
   recreateTopics,
@@ -166,6 +173,14 @@ const exported = JSON.parse(
   await Deno.readTextFile(exportPath),
 ) as TopicsExport;
 const topics = orderByNumber(exported.topics);
+let redirects: Map<string, string>;
+try {
+  redirects = exportedRedirects(exported);
+} catch (error) {
+  if (!(error instanceof Error)) throw error;
+  console.error(`refusing: ${error.message}`);
+  Deno.exit(1);
+}
 
 const spaceConfig: SpaceConfig = { apiUrl, space, identity };
 let pieces = await loadPieces(spaceConfig);
@@ -195,7 +210,7 @@ const counts = await recreateTopics(
     confirmLastNumber,
     write: (id, fields) => writeStep(() => writeFields(id, fields)),
   },
-  new Map(Object.entries(exported.redirects ?? {})),
+  redirects,
 );
 if (counts.reconciled > 0) {
   console.log(

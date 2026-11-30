@@ -201,7 +201,11 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   mentions (`references`), pointed at the recreated topics. A mention that links
   a document which only links onward to a topic is exported with the topic it
   reaches (`redirects` in the export), and recreated as a mention of the topic
-  recreated from that one. The export's numbers run densely from 1, so each
+  recreated from that one. Such a link names its space, and the export follows
+  it only into the space it knows the snapshot is of, so a snapshot whose file
+  name is not that space's DID is exported with `--space <did>`. The export
+  refuses a snapshot nothing names a space for, and the recreate refuses an
+  export that records none. The export's numbers run densely from 1, so each
   topic keeps its number, and the board's counter ends at the highest of them,
   which the recreate confirms, so the next topic filed takes the number after
   it. Each recreated topic is a new piece, wired to the new board by its create,

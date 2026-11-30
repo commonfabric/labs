@@ -141,6 +141,12 @@ CREATE TABLE revision (
   commit_seq INTEGER NOT NULL,
   PRIMARY KEY (branch, id, scope_key, seq, op_index)
 );
+CREATE TABLE head (
+  branch TEXT NOT NULL, id TEXT NOT NULL,
+  scope_key TEXT NOT NULL DEFAULT 'space', seq INTEGER NOT NULL,
+  op_index INTEGER NOT NULL, op TEXT NOT NULL,
+  PRIMARY KEY (branch, id, scope_key)
+);
 CREATE TABLE branch (
   name TEXT NOT NULL PRIMARY KEY DEFAULT '', parent_branch TEXT,
   fork_seq INTEGER, created_seq INTEGER NOT NULL DEFAULT 0,
@@ -316,16 +322,23 @@ function withCollectionBoard(): typeof ENTITIES {
   ];
 }
 
-/**
- * Write the fixture space. `undecodable` adds a payload no reconstruction can
- * read, which a `kind` scan drops because it cannot classify it — the shape
- * that makes a piece listing cover less than the space. `entities` replaces
- * the fixture's entities.
- */
-function seed(
-  path: string,
-  opts: { undecodable?: boolean; entities?: typeof ENTITIES } = {},
-): void {
+/** What {@link seed} writes, beyond the fixture's entities. */
+interface SeedOptions {
+  /** Adds a payload no reconstruction can read, which a `kind` scan drops
+   * because it cannot classify it: the shape that makes a piece listing
+   * cover less than the space. */
+  undecodable?: boolean;
+
+  /** Replaces the fixture's entities. */
+  entities?: typeof ENTITIES;
+
+  /** The space whose access-control document the store holds, as a store of
+   * a space with an access list does; none when absent. */
+  acl?: string;
+}
+
+/** Write the fixture space, each entity with its head. */
+function seed(path: string, opts: SeedOptions = {}): void {
   const db = new Database(path, { create: true });
   db.exec(SCHEMA);
   const commit = db.prepare(
@@ -336,11 +349,23 @@ function seed(
     `INSERT INTO revision (id, seq, op_index, op, data, commit_seq)
      VALUES (?, ?, 0, 'set', ?, ?)`,
   );
+  const head = db.prepare(
+    `INSERT INTO head (branch, id, seq, op_index, op)
+     VALUES ('', ?, ?, 0, 'set')`,
+  );
+  const entities = [
+    ...(opts.entities ?? ENTITIES),
+    ...(opts.acl === undefined ? [] : [{
+      id: `of:${opts.acl}`,
+      document: { value: { [opts.acl]: "OWNER" } },
+    }]),
+  ];
   let seq = 0;
-  for (const entity of opts.entities ?? ENTITIES) {
+  for (const entity of entities) {
     seq++;
     commit.run(seq, SESSION, seq);
     rev.run(entity.id, seq, JSON.stringify(entity.document), seq);
+    head.run(entity.id, seq);
   }
   if (opts.undecodable) {
     seq++;
@@ -361,12 +386,15 @@ interface ExportRun {
  * Seed a space, export it, and return the process result. The seeding opens
  * SQLite in THIS process first, so the dynamic library is already cached by
  * the time the subprocess loads it and no run here depends on the network.
+ *
+ * The snapshot is named `fileName`, `<SEEDED_SPACE>.sqlite` by default, and
+ * `args` follow the export's own on its command line.
  */
 async function runExport(
-  opts: { undecodable?: boolean; entities?: typeof ENTITIES } = {},
+  opts: SeedOptions & { fileName?: string; args?: string[] } = {},
 ): Promise<ExportRun> {
   const dir = await Deno.makeTempDir({ prefix: "topics-export-" });
-  const dbPath = `${dir}/${SEEDED_SPACE}.sqlite`;
+  const dbPath = `${dir}/${opts.fileName ?? `${SEEDED_SPACE}.sqlite`}`;
   const outPath = `${dir}/export.json`;
   seed(dbPath, opts);
   const output = await runDenoCommandWithTemporaryLock({
@@ -381,6 +409,7 @@ async function runExport(
       dbPath,
       "--out",
       outPath,
+      ...(opts.args ?? []),
     ],
   });
   return {
@@ -445,6 +474,14 @@ describe("topics-export", () => {
     it("summarizes the counts an operator cross-checks the manifest against", () => {
       expect(run.stdout).toContain("topics: 1  comments: 1  links: 0");
       expect(run.stdout).toContain("1 membership links");
+    });
+
+    it("records the space its file name names, and says it holds no access-control document to confirm it", () => {
+      expect(exported.spaceDid).toBe(SEEDED_SPACE);
+      expect(run.stdout).toContain(
+        `space: ${SEEDED_SPACE}, from the file name; the snapshot holds no ` +
+          "access-control document to confirm it",
+      );
     });
   });
 
@@ -614,6 +651,14 @@ describe("topics-export", () => {
       expect(exported.unfollowed).toBeUndefined();
       expect(run.stdout).toContain("2 redirect document(s)");
     });
+
+    it("counts the entries by what they link", () => {
+      expect(run.stdout).toContain(
+        "mentioned entries and reference destinations: 3; 1 link a topic, " +
+          "2 follow redirects to one, 0 link another document, 0 link " +
+          "another space or scope, 0 could not be followed, 0 are not links",
+      );
+    });
   });
 
   describe("a mention whose redirects reach no document", () => {
@@ -664,6 +709,137 @@ describe("topics-export", () => {
       );
       expect(run.stdout).toContain(
         `${TOPIC} mentioned[1] -> ${LOOP_A} (cycle)`,
+      );
+    });
+
+    it("counts the entries by what they link", () => {
+      expect(run.stdout).toContain(
+        "mentioned entries and reference destinations: 3; 0 link a topic, " +
+          "0 follow redirects to one, 1 link another document, 0 link " +
+          "another space or scope, 2 could not be followed, 0 are not links",
+      );
+    });
+  });
+
+  describe("a snapshot whose file name is not its space's DID", () => {
+    // A snapshot an operator names, such as `topics-prod-<stamp>.sqlite`. The
+    // redirect's link names the space, as the redirect `addTopic` returns does,
+    // so only an export that knows the space can follow it.
+
+    const FILE_NAME = "topics-new-20261120T2352Z.sqlite";
+    const entities = withSecondTopic(
+      { mentioned: [link(REDIRECT)] },
+      [{
+        id: REDIRECT,
+        document: {
+          value: linkAt(SECOND_TOPIC, [], {
+            space: SEEDED_SPACE,
+            scope: "space",
+          }),
+        },
+      }],
+    );
+
+    describe("given no `--space`", () => {
+      let run: ExportRun;
+
+      beforeAll(async () => {
+        run = await runExport({ entities, fileName: FILE_NAME });
+      });
+
+      it("exits nonzero naming `--space`", () => {
+        expect(run.code).not.toBe(0);
+        expect(run.stderr).toContain("refusing:");
+        expect(run.stderr).toContain("name it with `--space <did>`");
+      });
+
+      it("writes no export beside the refusal", async () => {
+        const wrote = await Deno.stat(run.outPath).then(() => true).catch(
+          () => false,
+        );
+        expect(wrote).toBe(false);
+      });
+    });
+
+    describe("given `--space` naming its space", () => {
+      let run: ExportRun;
+      let exported: TopicsExport;
+
+      beforeAll(async () => {
+        run = await runExport({
+          entities,
+          fileName: FILE_NAME,
+          args: ["--space", SEEDED_SPACE],
+        });
+        if (run.code === 0) {
+          exported = JSON.parse(await Deno.readTextFile(run.outPath));
+        }
+      });
+
+      it("exits zero", () => {
+        expect(run.stderr).toBe("");
+        expect(run.code).toBe(0);
+      });
+
+      it("records the space `--space` names", () => {
+        expect(exported.spaceDid).toBe(SEEDED_SPACE);
+        expect(run.stdout).toContain(
+          `space: ${SEEDED_SPACE}, from \`--space\``,
+        );
+      });
+
+      it("records the topic a redirect whose link names the space reaches", () => {
+        expect(exported.redirects).toEqual({ [REDIRECT]: SECOND_TOPIC });
+        expect(run.stdout).toContain("1 follow redirects to one");
+      });
+    });
+  });
+
+  describe("a snapshot named for one space given `--space` naming another", () => {
+    let run: ExportRun;
+
+    beforeAll(async () => {
+      run = await runExport({ args: ["--space", "did:key:zOtherSpace"] });
+    });
+
+    it("exits nonzero naming both spaces", () => {
+      expect(run.code).not.toBe(0);
+      expect(run.stderr).toContain(
+        "`--space` names `did:key:zOtherSpace` and the snapshot's file name " +
+          `names \`${SEEDED_SPACE}\``,
+      );
+    });
+  });
+
+  describe("a snapshot holding its space's access-control document", () => {
+    let run: ExportRun;
+
+    beforeAll(async () => {
+      run = await runExport({ acl: SEEDED_SPACE });
+    });
+
+    it("exits zero and says the access-control document confirms the space", () => {
+      expect(run.stderr).toBe("");
+      expect(run.code).toBe(0);
+      expect(run.stdout).toContain(
+        `space: ${SEEDED_SPACE}, from the file name; the snapshot holds its ` +
+          "access-control document",
+      );
+    });
+  });
+
+  describe("a snapshot holding another space's access-control document", () => {
+    let run: ExportRun;
+
+    beforeAll(async () => {
+      run = await runExport({ acl: "did:key:zOtherSpace" });
+    });
+
+    it("exits nonzero naming the space whose document it holds", () => {
+      expect(run.code).not.toBe(0);
+      expect(run.stderr).toContain(
+        "the snapshot holds the access-control document of " +
+          `\`did:key:zOtherSpace\` and not of \`${SEEDED_SPACE}\``,
       );
     });
   });
