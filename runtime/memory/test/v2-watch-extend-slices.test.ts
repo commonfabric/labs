@@ -884,6 +884,27 @@ describe("watch extension in slices", () => {
         }
       });
 
+      it("returns `false` when the session's connection closes while the resolution waits", async () => {
+        const { viewingServer, session, handle } = await viewing(
+          "select-closed",
+          true,
+        );
+        server = viewingServer;
+        whileWaiting = (turn) => {
+          if (turn === 3) session.connection.close();
+        };
+
+        const accepted = await selectThree(server, handle);
+
+        expect(accepted).toBe(false);
+        expect(turns).toBe(3);
+        const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
+        expect(held.ownerConnectionId).toBeNull();
+        expect(held.viewSelections.size).toBe(0);
+        expect(held.viewSupportResolved).toBeUndefined();
+        expect(held.viewSupportGrown).toBe(false);
+      });
+
       it("returns `false` when the session is resumed elsewhere while the resolution waits", async () => {
         const { viewingServer, session, handle } = await viewing(
           "select-resumed",
