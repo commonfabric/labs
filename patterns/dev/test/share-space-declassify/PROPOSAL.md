@@ -158,11 +158,10 @@ Code lands behind a dial and one marker.
    flow join, after `deriveFlowJoin` (`:12928-12945`) and before writer-fit and
    the stamps, per target that declares `ifc.reclassify`. `// SPEC-PENDING` sits
    here.
-4. **Dial**: `cfcPatternReclassification`, `"off"` by default, in
-   `RuntimeOptions` beside `cfcPolicyEvaluation`
-   (`runtime/runner/src/runtime.ts:862`) and in
+4. **Dial**: `cfcPatternReclassification`, on by default, in `RuntimeOptions`
+   beside `cfcPolicyEvaluation` (`runtime/runner/src/runtime.ts:862`) and in
    `docs/development/EXPERIMENTAL_OPTIONS.md`. It needs `pieceCreatorRecord` on,
-   which is itself off by default pending specs pull request 87.
+   which is also on by default, ahead of specs pull request 87.
 5. **Creator record, two repairs.**
    - A child names its parent's creator, but the parent's record is read in the
      child's space (`runner.ts:5400-5407`). A share placed with `inSpace()`
