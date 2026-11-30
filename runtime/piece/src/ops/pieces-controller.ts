@@ -1134,8 +1134,23 @@ export class PiecesController<T = unknown> {
     schema?: JSONSchema,
     scope?: CellScope,
   ): Promise<PieceController> {
-    const cell = await (await this.getPieceCell(pieceId, runIt, schema, scope))
-      .sync();
+    const cell = await this.getPieceCell(pieceId, runIt, schema, scope);
+    // The piece's result is not loaded here. The cell carries the stored
+    // result schema, which describes each position by the shape of what it
+    // holds, so a load under it reads every document the result reaches, the
+    // ones behind a reference the pattern declares opaque among them: tens
+    // of thousands on a board of a few thousand rows. The controller's reads
+    // load what they read (`result.get()` pulls the path it is asked for),
+    // and the operations that judge a source or an input against what the
+    // piece holds load the result themselves.
+    //
+    // Two things are loaded with the piece, since a caller reads them where
+    // they sit: the display name, which `PieceController.name()` reads
+    // synchronously, and the argument document, which a caller reads raw
+    // through `input.getCell()`. The argument is the cell `getArgument()`
+    // returns, and the rejecting schema holds its load to the one document.
+    await cell.asSchema(nameSchema).sync();
+    await this.#argumentOf(cell)?.asSchema(false).sync();
     return new PieceController(this, cell);
   }
 
@@ -1267,24 +1282,11 @@ export class PiecesController<T = unknown> {
   getArgument<T = unknown>(
     piece: Cell<unknown | T>,
   ): Cell<T> {
-    // The piece is a result cell; read its argument metadata link directly.
-    // With this approach, we aren't using the argumentSchema from the pattern
-    // but that should have been written into the Result Cell's argument link.
-    // The link is read off the document with no schema: a read through a
-    // cell that has not loaded starts its load, and under the result schema
-    // that load would walk the whole result, its UI included, which a
-    // server then derives for this session.
-    const argumentLink = getMetaLink(piece.asSchema(), "argument", {});
-    if (argumentLink === undefined) {
+    const argument = this.#argumentOf<T>(piece);
+    if (argument === undefined) {
       throw new Error("piece missing argument cell");
     }
-    // A piece read as one principal's instance has its argument read as
-    // that principal's too.
-    return this.runtime.getCellFromLink(
-      argumentLink,
-      undefined,
-      instanceTx(piece),
-    );
+    return argument;
   }
 
   getResult<T = unknown>(
@@ -3283,6 +3285,32 @@ export class PiecesController<T = unknown> {
     const argument = this.getArgument(piece);
     await argument.sync();
     return { argument, links: linksIn(argument.getRaw()) };
+  }
+
+  /**
+   * Helper for `getArgument()` and `get()`, which returns the cell over
+   * `piece`'s argument as the argument link in the piece's metadata names it,
+   * read as the same principal's instance as `piece`, or `undefined` when the
+   * metadata names no argument.
+   */
+  #argumentOf<T>(piece: Cell<unknown>): Cell<T> | undefined {
+    // The piece is a result cell; read its argument metadata link directly.
+    // With this approach, we aren't using the argumentSchema from the pattern
+    // but that should have been written into the Result Cell's argument link.
+    //
+    // Through a view under no schema: a cell starts a load under its own
+    // schema at its first read, a read of metadata included, and `piece`
+    // carries the result schema, so reading the link through it would start
+    // a load of the whole result. Under server execution that load is
+    // demand, which starts every piece the result reaches.
+    const argumentLink = getMetaLink(piece.asSchema(undefined), "argument", {});
+    return argumentLink === undefined
+      ? undefined
+      : this.runtime.getCellFromLink(
+        argumentLink,
+        undefined,
+        instanceTx(piece),
+      );
   }
 }
 
