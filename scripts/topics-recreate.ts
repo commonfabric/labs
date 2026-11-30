@@ -55,8 +55,7 @@
  * returns names a redirect document that links the piece, so each create
  * resolves it once.
  *
- * One connection serves the whole run, and what it loads decides how long a
- * step takes. A session that is sent a document a topic derives has demanded
+ * What a connection loads decides how long a step takes. A session that is sent a document a topic derives has demanded
  * that topic, so the serving runtime starts it and keeps it running, and a
  * topic that runs asks the board's collection which topics mention it again
  * whenever the collection changes. A read of a topic through its own schema
@@ -67,10 +66,13 @@
  * asks the runtime to release the documents nothing reads
  * (`Runtime.releaseUnreadDocuments()`, docs/features/document-release.md),
  * which removes their watches once the cells that loaded them have been
- * collected. What the session watches and demands then stays bounded for
- * the whole run, however many topics it has touched. The lines the run
- * prints every hundred topics carry the average time of a step over that
- * hundred.
+ * collected. The lines the run prints every hundred topics carry the average
+ * time of a step over that hundred.
+ *
+ * The release does not cover a create. The process's runtime runs each topic
+ * it creates and goes on running it, so pass 1 replaces its runtime and
+ * connection every {@link CREATES_PER_RUNTIME} creates; the constant says
+ * what was measured. Pass 2 runs no topic, and one runtime serves all of it.
  *
  * `--limit` bounds both passes to the topics numbered 1 to that count, for a
  * rehearsal on a few. Running again with a larger count goes on from there,
@@ -112,6 +114,17 @@ const HELD_SQL = "SELECT number, member_cf_link FROM topics";
 
 /** How many steps a progress line on stderr covers. */
 const REPORT_EVERY = 100;
+
+/**
+ * How many topics pass 1 creates on one runtime before it replaces it.
+ *
+ * A runtime runs every topic it creates, and nothing the run does stops one:
+ * on a board of 3,774 topics the session gained about 16 watches a create,
+ * each create took longer than the one before, and the process ran out of a
+ * 4 GB heap at about 1,800 creates. A replacement costs one load of the
+ * board, which the next create pays.
+ */
+const CREATES_PER_RUNTIME = 100;
 
 function usage(): never {
   console.error(
@@ -155,11 +168,13 @@ const exported = JSON.parse(
 const topics = orderByNumber(exported.topics);
 
 const spaceConfig: SpaceConfig = { apiUrl, space, identity };
-const pieces = await loadPieces(spaceConfig);
+let pieces = await loadPieces(spaceConfig);
 const deps = { loadPieces: () => Promise.resolve(pieces) };
 const boardConfig: PieceConfig = { ...spaceConfig, piece: board };
 const session = newSessionId();
 
+/** How many creates the runtime in use has run. */
+let createsOnRuntime = 0;
 const createStep = releasingStep("created");
 const writeStep = releasingStep("wrote");
 const recorded = await readProgress(progressPath);
@@ -169,7 +184,10 @@ const counts = await recreateTopics(
   await heldTopics(board, new Set(recorded.values())),
   limit,
   {
-    create: (name, topic) => createStep(() => createTopic(name, topic)),
+    create: async (name, topic) => {
+      await replaceRuntimeWhenDue();
+      return await createStep(() => createTopic(name, topic));
+    },
     record: (line) =>
       Deno.writeTextFile(progressPath, JSON.stringify(line) + "\n", {
         append: true,
@@ -215,6 +233,21 @@ function releasingStep(
     }
     return result;
   };
+}
+
+/**
+ * Counts a create that is about to run, and first replaces the runtime where
+ * the one in use has run {@link CREATES_PER_RUNTIME} of them. The runtime
+ * replaced has stored every write it made before it is disposed.
+ */
+async function replaceRuntimeWhenDue(): Promise<void> {
+  if (createsOnRuntime === CREATES_PER_RUNTIME) {
+    await pieces.synced();
+    await pieces.dispose();
+    pieces = await loadPieces(spaceConfig);
+    createsOnRuntime = 0;
+  }
+  createsOnRuntime++;
 }
 
 /**
