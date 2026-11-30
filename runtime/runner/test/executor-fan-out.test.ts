@@ -948,8 +948,14 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     // over, since Bob's view never renders it, so his instance of it holds
     // nothing. The query reads it as its parameter, as the "more" flag's
     // derivation reads it, and both read the default the cell declares.
+    //
+    // The memory server keeps a database's rows in a file named for the
+    // space and the database, which outlives the server, so the piece's
+    // names are new on every run.
+    const run = crypto.randomUUID();
+    const names = { arg: `fo-n5-arg-${run}`, result: `fo-n5-result-${run}` };
     const setup = await standUp({
-      names: { arg: "fo-n5-arg", result: "fo-n5-result" },
+      names,
       pattern: OWNED_PAGE_QUERY_PATTERN,
       clients: [aliceSigner],
     });
@@ -957,7 +963,7 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     const alice = setup.clients.get(aliceSigner.did())!;
     const handle = alice.getCell<{ db: SqliteDbRef }>(
       space,
-      "fo-n5-result",
+      names.result,
       undefined,
     ).key("db");
     await awaitAdmitted(server, async () => {
@@ -977,7 +983,7 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     const bobSession = resolveScopeKey("session", bob.scopeKeyIdentity);
     const view = bob.getCell<{ cards: string[]; more: boolean }>(
       space,
-      "fo-n5-result",
+      names.result,
       {
         type: "object",
         properties: {
