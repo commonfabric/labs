@@ -2945,8 +2945,9 @@ with three differences that follow from other work running part way through it:
   schedule
 - a session replaced, closed, or left without its authority or its `READ`
   capability while the walk waited is refused, with `SessionError` for the
-  first two, and nothing of the walk is kept. A selection whose view is no
-  longer the one it was made for is not installed
+  first two, and nothing of the walk is kept. A selection is not installed once its
+  session is replaced or closed, or its view is no longer the one it was made
+  for
 - a graph walked across such a commit is not kept for other sessions to share
 
 The remaining ordering contract is

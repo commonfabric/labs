@@ -9657,14 +9657,14 @@ export class Server {
       if (!sameDelivery(installed)) {
         // The selection holds the space's publication lock, so where the
         // server walks in slices its resolution gives up the thread between
-        // them, and is given up once the selection is no longer current.
+        // them, and is given up once its session is gone, as a watch
+        // request's walk is, or the selection is no longer current.
         const sliced = this.#beginSlicedWalk(session!, () => {
           if (!current()) {
             throw new WalkGivenUp(
               toError("SessionError", "View selection is no longer current"),
             );
           }
-          this.#assertRoutedAuthority(session!);
         });
         try {
           resolved = await this.evaluateWatchSet(
@@ -10863,12 +10863,12 @@ export class Server {
    * Begins the walks of a request for `session` that run in slices, where
    * the server walks in slices (`watchWalkYield`), and returns `undefined`
    * where it does not. A walk that is to go on is given up once the session
-   * was replaced or closed or lost its routed authority, or, with
-   * `assertWanted`, once that throws.
+   * was replaced or closed or lost its routed authority, and, with
+   * `alsoWanted`, once that throws.
    */
   #beginSlicedWalk(
     session: SessionState,
-    assertWanted?: () => void,
+    alsoWanted?: () => void,
   ): SlicedWalk | undefined {
     const { watchWalkYield } = this.options;
     if (watchWalkYield === undefined) return undefined;
@@ -10877,7 +10877,7 @@ export class Server {
       sliceStart: performance.now(),
       waitedMs: 0,
       turns: 0,
-      assertWanted: assertWanted ?? (() => {
+      assertWanted: () => {
         if (this.#sessions.get(session.space, session.id) !== session) {
           throw new WalkGivenUp(
             toError("SessionError", "Session was replaced during evaluation"),
@@ -10889,7 +10889,8 @@ export class Server {
           );
         }
         this.#assertRoutedAuthority(session);
-      }),
+        alsoWanted?.();
+      },
     };
   }
 
