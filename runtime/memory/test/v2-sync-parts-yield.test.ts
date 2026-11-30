@@ -1,0 +1,506 @@
+/**
+ * A response's sync sent in parts with the thread given up between them
+ * (`Server`'s `watchWalkYield` option), through a connection whose `turn`
+ * the cases supply: what a case does part way through a send, it does from
+ * `whileWaiting`, which runs each time the send gives up the thread.
+ */
+
+import { expect } from "@std/expect";
+
+import {
+  encodeMemoryBoundary,
+  getMemoryProtocolFlags,
+  type HelloOkMessage,
+  MEMORY_PROTOCOL,
+  type ResponseMessage,
+  type ServerMessage,
+  type SessionOpenResult,
+  type SessionSync,
+  type WatchSetResult,
+} from "../v2.ts";
+import {
+  encodeSyncPartsLazily,
+  type PartLimits,
+  serverMessageSync,
+  SyncPartAssembler,
+} from "../v2/message-parts.ts";
+import { Server } from "../v2/server.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+
+const SPACE = "did:key:z6Mk-sync-parts-yield";
+const PRINCIPAL = "did:key:z6Mk-sync-parts-yield-reader";
+const DOCS = 60;
+const PART_BYTES = 4096;
+const TRANSPORT: PartLimits = { bytes: 1 << 20, values: null };
+
+const docId = (index: number) => `of:doc-${index}`;
+
+/** The ids a message's sync upserts, in order. */
+const upsertsOf = (message: ServerMessage): string[] =>
+  (serverMessageSync(message)?.upserts ?? []).map((entry) => entry.id);
+
+describe("sync parts with the thread given up between them", () => {
+  describe("encodeSyncPartsLazily()", () => {
+    const session = { space: SPACE, sessionId: "session-1" };
+    const sync = (count: number): SessionSync =>
+      ({
+        type: "sync",
+        fromSeq: 0,
+        toSeq: 9,
+        upserts: Array.from({ length: count }, (_, index) => ({
+          branch: "",
+          id: docId(index),
+          seq: index + 1,
+          doc: { value: { index, text: "x".repeat(200 + 10 * index) } },
+        })),
+        removes: [{ branch: "", id: "of:removed" }],
+      }) as SessionSync;
+    const response = (count: number): ServerMessage =>
+      ({
+        type: "response",
+        requestId: "request",
+        ok: { serverSeq: 9, sync: sync(count) },
+      }) as ServerMessage;
+    const limits: PartLimits = { bytes: PART_BYTES, values: null };
+    const identity = (message: ServerMessage) => message;
+
+    it("yields parts that fit the bound and join to the sync", () => {
+      const message = response(DOCS);
+
+      const parts = [
+        ...encodeSyncPartsLazily(message, session, limits, identity),
+      ];
+
+      expect(parts.length).toBeGreaterThan(3);
+      for (const [prepared, payload] of parts) {
+        expect(payload).toBe(encodeMemoryBoundary(prepared));
+        expect(new TextEncoder().encode(payload).length).toBeLessThanOrEqual(
+          PART_BYTES,
+        );
+      }
+      const assembler = new SyncPartAssembler();
+      let whole: ServerMessage | undefined;
+      for (const [prepared] of parts) {
+        expect(whole).toBeUndefined();
+        whole = assembler.accept(prepared, session);
+      }
+      expect(whole).toEqual(message);
+    });
+
+    it("encodes a part when it is asked for and no sooner", () => {
+      let encoded = 0;
+      const parts = encodeSyncPartsLazily(
+        response(DOCS),
+        session,
+        limits,
+        identity,
+        (message) => {
+          encoded += upsertsOf(message).length;
+          return encodeMemoryBoundary(message);
+        },
+      );
+
+      expect(encoded).toBe(0);
+      const first = parts.next();
+
+      expect(first.done).toBe(false);
+      expect(encoded).toBeGreaterThan(0);
+      expect(encoded).toBeLessThan(DOCS);
+    });
+
+    it("prepares each part it yields", () => {
+      const tagged = [
+        ...encodeSyncPartsLazily(
+          response(DOCS),
+          session,
+          limits,
+          (message) => ({ ...message, prepared: true }) as ServerMessage,
+        ),
+      ];
+
+      expect(
+        tagged.every(([prepared]) =>
+          (prepared as { prepared?: boolean }).prepared === true
+        ),
+      ).toBe(true);
+    });
+
+    it("yields an entry larger than the bound alone", () => {
+      const message = response(3);
+      const upserts = serverMessageSync(message)!.upserts;
+      (upserts[1].doc as { value: { text: string } }).value.text = "y".repeat(
+        2 * PART_BYTES,
+      );
+
+      const parts = [
+        ...encodeSyncPartsLazily(message, session, limits, identity),
+      ];
+
+      expect(parts.map(([prepared]) => upsertsOf(prepared))).toContainEqual([
+        docId(1),
+      ]);
+      expect(parts.flatMap(([prepared]) => upsertsOf(prepared))).toEqual([
+        docId(0),
+        docId(1),
+        docId(2),
+      ]);
+    });
+
+    it("yields a sync of one entry whole", () => {
+      const message: ServerMessage = {
+        type: "response",
+        requestId: "request",
+        ok: {
+          serverSeq: 9,
+          sync: { ...sync(1), removes: [] },
+        },
+      } as ServerMessage;
+
+      const parts = [
+        ...encodeSyncPartsLazily(message, session, limits, identity),
+      ];
+
+      expect(parts).toHaveLength(1);
+      expect(parts[0][0]).toEqual(message);
+    });
+
+    it("keeps `more` on the last part of a sync that is itself a part", () => {
+      const message = response(DOCS);
+      (serverMessageSync(message) as { more?: true }).more = true;
+
+      const parts = [
+        ...encodeSyncPartsLazily(message, session, limits, identity),
+      ];
+
+      expect(
+        parts.every(([prepared]) => serverMessageSync(prepared)!.more === true),
+      ).toBe(true);
+    });
+  });
+
+  describe("a watch set's response", () => {
+    let server: Server;
+    let turns: number;
+    let whileWaiting: ((turn: number) => Promise<void> | void) | undefined;
+
+    /** A server that sends in parts of `PART_BYTES` with turns between, or not. */
+    const serverNamed = (name: string, yields: boolean) =>
+      new Server({
+        store: new URL(`memory://sync-parts-yield-${name}`),
+        subscriptionRefreshDelayMs: "manual",
+        authorizeSessionOpen: (message) =>
+          typeof message.invocation?.iss === "string"
+            ? message.invocation.iss
+            : undefined,
+        sessionOpenAuth: { audience: "did:key:z6Mk-sync-parts-audience" },
+        ...(yields
+          ? {
+            watchWalkYield: {
+              // A walk that never gives up the thread, so that every turn
+              // is the send's.
+              sliceMs: Infinity,
+              syncPartBytes: PART_BYTES,
+              turn: async () => {
+                turns++;
+                await whileWaiting?.(turns);
+              },
+            },
+          }
+          : {}),
+      });
+
+    /**
+     * Opens a session over a connection of its own, which records what it
+     * is sent and, once `failAfter` messages have gone, fails to send.
+     */
+    const openSession = async (
+      onServer: Server,
+      options: { failAfter?: number; resume?: SessionOpenResult } = {},
+    ) => {
+      const messages: ServerMessage[] = [];
+      const connection = onServer.connect((message) => {
+        if (
+          options.failAfter !== undefined &&
+          messages.length >= options.failAfter
+        ) {
+          throw new Error("socket gone");
+        }
+        messages.push(message);
+      }, TRANSPORT);
+      await connection.receive(encodeMemoryBoundary({
+        type: "hello",
+        protocol: MEMORY_PROTOCOL,
+        flags: getMemoryProtocolFlags(),
+      }));
+      const hello = messages[0] as HelloOkMessage;
+      await connection.receive(encodeMemoryBoundary({
+        type: "session.open",
+        requestId: "open",
+        space: SPACE,
+        session: options.resume === undefined ? {} : {
+          sessionId: options.resume.sessionId,
+          sessionToken: options.resume.sessionToken,
+        },
+        invocation: {
+          iss: PRINCIPAL,
+          aud: hello.sessionOpen!.audience,
+          challenge: hello.sessionOpen!.challenge.value,
+        },
+      }));
+      const opened = messages.find((message) =>
+        message.type === "response" && message.requestId === "open"
+      ) as ResponseMessage<SessionOpenResult>;
+      expect(opened.error).toBeUndefined();
+      return { connection, messages, opened: opened.ok! };
+    };
+
+    type Session = Awaited<ReturnType<typeof openSession>>;
+
+    /** Writes documents `from` up to `to` as one transaction of `session`. */
+    const write = (
+      session: Session,
+      from: number,
+      to: number,
+      text: string,
+      localSeq: number,
+    ) =>
+      session.connection.receive(encodeMemoryBoundary({
+        type: "transact",
+        requestId: `write-${localSeq}`,
+        space: SPACE,
+        sessionId: session.opened.sessionId,
+        commit: {
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: Array.from({ length: to - from }, (_, index) => ({
+            op: "set",
+            id: docId(from + index),
+            value: { value: { text: `${text} ${from + index}`.repeat(20) } },
+          })),
+        },
+      }));
+
+    /** Has `session` watch the first `count` documents. */
+    const watch = (session: Session, count = DOCS) =>
+      session.connection.receive(encodeMemoryBoundary({
+        type: "session.watch.set",
+        requestId: "watch",
+        space: SPACE,
+        sessionId: session.opened.sessionId,
+        watches: [{
+          id: "all",
+          kind: "graph",
+          query: {
+            roots: Array.from({ length: count }, (_, index) => ({
+              id: docId(index),
+              selector: { path: [], schema: false },
+            })),
+          },
+        }],
+      }));
+
+    /** A server holding the documents, a writer and a watcher on it. */
+    const seeded = async (
+      name: string,
+      yields: boolean,
+      watcherOptions: { failAfter?: number } = {},
+    ) => {
+      const seededServer = serverNamed(name, yields);
+      const writer = await openSession(seededServer);
+      await write(writer, 0, DOCS, "first", 1);
+      const watcher = await openSession(seededServer, watcherOptions);
+      await seededServer.flushSessions([SPACE]);
+      const from = watcher.messages.length;
+      turns = 0;
+      return { seededServer, writer, watcher, from };
+    };
+
+    /** The sync the messages from `from` on carry, assembled from its parts. */
+    const assembled = (session: Session, from: number) => {
+      const assembler = new SyncPartAssembler();
+      const target = { space: SPACE, sessionId: session.opened.sessionId };
+      const wholes: ServerMessage[] = [];
+      for (const message of session.messages.slice(from)) {
+        const whole = assembler.accept(message, target);
+        if (whole !== undefined) wholes.push(whole);
+      }
+      expect(assembler.pending).toBe(false);
+      return wholes;
+    };
+
+    beforeEach(() => {
+      turns = 0;
+      whileWaiting = undefined;
+    });
+
+    afterEach(async () => {
+      await server.close();
+    });
+
+    it("goes in parts that join to the response a server that sends whole gives", async () => {
+      const whole = await seeded("whole", false);
+      await watch(whole.watcher);
+      const expected = whole.watcher.messages.slice(whole.from);
+      await whole.seededServer.close();
+      const { seededServer, watcher, from } = await seeded("parts", true);
+      server = seededServer;
+
+      await watch(watcher);
+
+      const sent = watcher.messages.slice(from);
+      expect(expected).toHaveLength(1);
+      expect(sent.length).toBeGreaterThan(3);
+      expect(turns).toBe(sent.length - 1);
+      for (const message of sent) {
+        expect(
+          new TextEncoder().encode(encodeMemoryBoundary(message)).length,
+        ).toBeLessThanOrEqual(PART_BYTES);
+      }
+      const [joined] = assembled(watcher, from);
+      const ok = (message: ServerMessage) =>
+        (message as ResponseMessage<WatchSetResult>).ok!;
+      expect(ok(joined).serverSeq).toBe(ok(expected[0]).serverSeq);
+      expect(ok(joined).sync.upserts.map((entry) => [entry.id, entry.doc]))
+        .toEqual(
+          ok(expected[0]).sync.upserts.map((entry) => [entry.id, entry.doc]),
+        );
+    });
+
+    it("sends the first part in the step that records the sync as delivered, before the thread is given up", async () => {
+      const { seededServer, watcher, from } = await seeded("first", true);
+      server = seededServer;
+      let sentAtFirstTurn: number | undefined;
+      whileWaiting = (turn) => {
+        if (turn === 1) sentAtFirstTurn = watcher.messages.length - from;
+      };
+
+      await watch(watcher);
+
+      expect(sentAtFirstTurn).toBe(1);
+    });
+
+    it("sends a sync that fits one part whole, without giving up the thread", async () => {
+      const { seededServer, watcher, from } = await seeded("small", true);
+      server = seededServer;
+
+      await watch(watcher, 2);
+
+      expect(turns).toBe(0);
+      const sent = watcher.messages.slice(from);
+      expect(sent).toHaveLength(1);
+      expect(serverMessageSync(sent[0])?.more).toBeUndefined();
+      expect(upsertsOf(sent[0]).toSorted()).toEqual([docId(0), docId(1)]);
+    });
+
+    it("holds an effect built while parts are still to go until the last part has gone", async () => {
+      const { seededServer, writer, watcher, from } = await seeded(
+        "effect",
+        true,
+      );
+      server = seededServer;
+      whileWaiting = async (turn) => {
+        if (turn !== 2) return;
+        await write(writer, 0, 1, "second", 2);
+        await server.flushSessions([SPACE]);
+      };
+
+      await watch(watcher);
+
+      const sent = watcher.messages.slice(from);
+      const last = sent.findLastIndex((message) =>
+        serverMessageSync(message)?.more === undefined
+      );
+      expect(
+        sent.slice(0, -1).every((message) =>
+          serverMessageSync(message)?.more === true
+        ),
+      ).toBe(true);
+      expect(last).toBe(sent.length - 1);
+      expect(upsertsOf(sent[last])).toEqual([docId(0)]);
+      const [response, effect] = assembled(watcher, from);
+      expect(response.type).toBe("response");
+      expect(effect.type).toBe("session/effect");
+      expect(
+        (serverMessageSync(effect)!.upserts[0].doc?.value as { text: string })
+          .text,
+      ).toContain("second 0");
+    });
+
+    it("sends a response that carries no sync while parts are still to go", async () => {
+      const { seededServer, watcher, from } = await seeded("passes", true);
+      server = seededServer;
+      let passedAt: number | undefined;
+      whileWaiting = async (turn) => {
+        if (turn !== 2) return;
+        // A request naming no space is handled outside the space's turn.
+        await watcher.connection.receive(encodeMemoryBoundary({
+          type: "session.close",
+          requestId: "close-unknown",
+          space: "did:key:z6Mk-sync-parts-yield-elsewhere",
+          sessionId: "no-such-session",
+        }));
+        passedAt = watcher.messages.length - from;
+      };
+
+      await watch(watcher);
+
+      const sent = watcher.messages.slice(from);
+      const passed = sent.findIndex((message) =>
+        message.type === "response" && message.requestId === "close-unknown"
+      );
+      expect(passedAt).toBeDefined();
+      expect(passed).toBe(passedAt! - 1);
+      expect(passed).toBeLessThan(sent.length - 1);
+      expect(assembled(watcher, from).map((message) => message.type)).toEqual(
+        ["response", "response"],
+      );
+    });
+
+    it("rejects the request's handling when a later part fails to send, and sends no more", async () => {
+      const failing = await seeded("fails", true, { failAfter: 4 });
+      server = failing.seededServer;
+
+      await expect(watch(failing.watcher)).rejects.toThrow("socket gone");
+
+      expect(failing.watcher.messages).toHaveLength(4);
+      expect(turns).toBe(4 - failing.from);
+    });
+
+    it("sends no more parts once the connection has closed", async () => {
+      const { seededServer, watcher, from } = await seeded("closed", true);
+      server = seededServer;
+      whileWaiting = (turn) => {
+        if (turn === 2) watcher.connection.close();
+      };
+
+      await watch(watcher);
+
+      expect(watcher.messages.length - from).toBe(2);
+      expect(turns).toBe(2);
+    });
+
+    it("sends no more parts once another connection has taken the session over", async () => {
+      const { seededServer, watcher, from } = await seeded("taken", true);
+      server = seededServer;
+      let resumed: Session | undefined;
+      whileWaiting = async (turn) => {
+        if (turn !== 2) return;
+        resumed = await openSession(server, { resume: watcher.opened });
+      };
+
+      await watch(watcher);
+
+      const parts = watcher.messages.slice(from).filter((message) =>
+        serverMessageSync(message) !== undefined
+      );
+      expect(resumed).toBeDefined();
+      expect(parts).toHaveLength(2);
+      expect(turns).toBe(2);
+    });
+  });
+});
