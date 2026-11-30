@@ -132,10 +132,10 @@ export default pattern(() => {
       { action: action(() => shares.get().live?.publish.send()) },
       {
         // The live share's store admits the owner or the share space's
-        // readers. With `pieceCreatorRecord` and `cfcPatternReclassification`
-        // on, their default, the window is reclassified for the share
-        // space's readers and lands whole; with either off it stays the
-        // owner's alone and the store refuses it.
+        // readers. With `EXPERIMENTAL_PIECE_CREATOR_RECORD` and
+        // `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` set, the window is
+        // reclassified for the share space's readers and lands whole;
+        // without them it stays the owner's alone and the store refuses it.
         // A run has one set of flags, and a pattern cannot read them, so the
         // step admits exactly those two outcomes (README, finding 7).
         assertion: assert(() => {
