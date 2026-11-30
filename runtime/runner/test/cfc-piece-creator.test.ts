@@ -457,6 +457,40 @@ export default pattern<
     expect(await storedCreator(result)).toBe(alice.did());
   });
 
+  it("refuses a creator record a source transition of a piece without one writes", async () => {
+    const legacy = connect(alice, { pieceCreatorRecord: false });
+    const result = await createPiece(legacy, alice.did());
+    const link = result.getAsNormalizedFullLink();
+    expect(result.getMetaRaw("creator")).toBeUndefined();
+    const identity = result.getMetaRaw("patternIdentity") as Record<
+      string,
+      unknown
+    >;
+
+    const transition = edit(client);
+    const reloaded = client.getCellFromLink<Piece>(link);
+    await reloaded.sync();
+    reloaded.withTx(transition).setMetaRaw(
+      "patternIdentity",
+      { ...identity, symbol: "next" },
+      rawMetaWriteAuthorization,
+    );
+    reloaded.withTx(transition).setMetaRaw(
+      "creator",
+      alice.did(),
+      rawMetaWriteAuthorization,
+    );
+    transition.markCfcPieceCreator(
+      runtimeWritePolicyAuthorization,
+      { space: link.space, id: link.id },
+      alice.did(),
+    );
+    expect((await transition.commit().settled).error?.message).toContain(
+      "only the transaction that brings the piece into being records one",
+    );
+    expect(await storedCreator(result)).toBeUndefined();
+  });
+
   it("refuses a creator record the runtime did not mark", async () => {
     const tx = edit(client);
     const cell = client.getCell(alice.did(), "unmarked-creator", undefined, tx);

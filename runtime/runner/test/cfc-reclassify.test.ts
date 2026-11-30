@@ -10,7 +10,13 @@ import { expect } from "@std/expect";
 
 import { CFC_ATOM_TYPE, cfcAtom } from "@commonfabric/api/cfc";
 import { Identity } from "@commonfabric/identity";
-import type { MemorySpace } from "@commonfabric/memory/interface";
+import {
+  type ACL,
+  aclDocId,
+  type ACLUser,
+  type DID,
+} from "@commonfabric/memory/acl";
+import type { MemorySpace, URI } from "@commonfabric/memory/interface";
 import {
   afterEach,
   beforeEach,
@@ -19,6 +25,7 @@ import {
 } from "@commonfabric/test-support/test";
 
 import type { JSONSchema } from "../src/builder/types.ts";
+import { ACLManager } from "../src/acl-manager.ts";
 import type { Cell } from "../src/cell.ts";
 import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
 import {
@@ -35,7 +42,10 @@ import { createRuntimeCfcModulePolicySource } from "../src/cfc/policy-resolver.t
 import { ExecutorHost } from "../src/executor/host.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
-import { setCfcImplementationIdentity } from "../src/storage/extended-storage-transaction.ts";
+import {
+  setCfcImplementationIdentity,
+  setCfcTrustSnapshot,
+} from "../src/storage/extended-storage-transaction.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import {
   EmulatedStorageManager,
@@ -46,6 +56,12 @@ const alice = await Identity.fromPassphrase("reclassify alice");
 const bob = await Identity.fromPassphrase("reclassify bob");
 const service = await Identity.fromPassphrase("reclassify service");
 const space = alice.did();
+const roomIdentity = await Identity.fromPassphrase("reclassify room");
+/** A share space of Alice's, which a reader of hers may read. */
+const room = roomIdentity.did();
+const sharedIdentity = await Identity.fromPassphrase("reclassify shared");
+/** A space Alice owns and Bob may also write. */
+const shared = sharedIdentity.did();
 
 /** A pattern with one argument field and nothing about any principal. */
 const PIECE_SOURCE = [
@@ -142,14 +158,14 @@ describe("cfc-reclassify", () => {
   let host: ExecutorHost | undefined;
 
   /** A runtime on the shared server, closed when the test ends. */
-  const connect = (
+  const connect = async (
     as: Identity,
     options: {
       reclassification?: boolean;
       creatorRecord?: boolean;
       servingPosture?: boolean;
     } = {},
-  ): Runtime => {
+  ): Promise<Runtime> => {
     const storageManager = EmulatedStorageManager.connectTo(server, { as });
     managers.push(storageManager);
     const runtime = new Runtime({
@@ -163,7 +179,39 @@ describe("cfc-reclassify", () => {
     });
     runtime.registerCfcPolicyManifests(undefined, [artifact]);
     runtimes.push(runtime);
+    // A release reads the access list of the space it lands in.
+    for (const each of [space, room, shared]) {
+      await runtime.getCellFromLink({
+        space: each,
+        id: aclDocId(each) as URI,
+        path: [],
+      }).sync();
+    }
     return runtime;
+  };
+
+  /**
+   * Stores `acl` as the access list of `at`, writing as `as`: the space's own
+   * identity, the one principal an enforcing store lets initialize the list.
+   */
+  const storeAccessList = async (at: MemorySpace, acl: ACL, as: Identity) => {
+    const storageManager = EmulatedStorageManager.connectTo(server, { as });
+    const runtime = new Runtime({
+      apiUrl: new URL("https://fabric.example/"),
+      storageManager,
+    });
+    const manager = new ACLManager(runtime, at as DID);
+    // The writer keeps OWNER until the list is complete, since a list that
+    // stops granting it ends its session.
+    await manager.set(as.did() as ACLUser, "OWNER");
+    for (const [user, capability] of Object.entries(acl)) {
+      await manager.set(user as ACLUser, capability!);
+    }
+    if (acl[as.did() as ACLUser] === undefined) {
+      await manager.remove(as.did() as ACLUser);
+    }
+    await runtime.dispose();
+    await storageManager.close();
   };
 
   /**
@@ -307,9 +355,10 @@ describe("cfc-reclassify", () => {
       schema?: JSONSchema;
       into?: Cell<unknown>;
       value?: unknown;
+      tx?: IExtendedStorageTransaction;
     } = {},
   ): Promise<{ derived: Cell<unknown>; error?: unknown }> => {
-    const tx = runtime.edit();
+    const tx = options.tx ?? runtime.edit();
     if (options.identity !== undefined) {
       setCfcImplementationIdentity(tx, options.identity);
     }
@@ -381,10 +430,29 @@ describe("cfc-reclassify", () => {
       );
   };
 
-  beforeEach(() => {
-    server = newLoopbackServer({ subscriptionRefreshDelayMs: 0 });
+  /**
+   * Starts the shared server in `aclMode` and stores each space's access list.
+   * The release rests on the store enforcing those lists, so the tests run
+   * against one that does unless they say otherwise.
+   */
+  const startServer = async (aclMode: "enforce" | "observe" | "off") => {
+    server = newLoopbackServer({ subscriptionRefreshDelayMs: 0, aclMode });
+    // Alice alone writes her own space and the share space.
+    await storeAccessList(space, { [alice.did()]: "OWNER" }, alice);
+    await storeAccessList(room, {
+      [alice.did()]: "OWNER",
+      [service.did()]: "READ",
+    }, roomIdentity);
+    await storeAccessList(shared, {
+      [alice.did()]: "OWNER",
+      [bob.did()]: "WRITE",
+    }, sharedIdentity);
+  };
+
+  beforeEach(async () => {
     managers = [];
     runtimes = [];
+    await startServer("enforce");
   });
 
   afterEach(async () => {
@@ -400,7 +468,7 @@ describe("cfc-reclassify", () => {
 
   describe("a pattern's own lift", () => {
     it("stores the creator's `User` clause alone while the flag is off", async () => {
-      const client = connect(alice, { reclassification: false });
+      const client = await connect(alice, { reclassification: false });
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { shared } = await sharePiece(client, source);
@@ -413,7 +481,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("stores nothing released with the flag on and the creator record off", async () => {
-      const client = connect(alice, { creatorRecord: false });
+      const client = await connect(alice, { creatorRecord: false });
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { shared } = await sharePiece(client, source);
@@ -424,8 +492,27 @@ describe("cfc-reclassify", () => {
         .toBe(false);
     });
 
+    for (const aclMode of ["observe", "off"] as const) {
+      it(`stores the creator's \`User\` clause alone where the store's access lists are in ${aclMode} mode`, async () => {
+        // Under this mode the store admits writes the list does not grant, so
+        // a list naming Alice alone does not mean she alone wrote the space.
+        await server.close();
+        await startServer(aclMode);
+        const client = await connect(alice);
+        const source = await storeSecret(client, secretSchema(alice), "fix");
+
+        const { shared } = await sharePiece(client, source);
+
+        expect(shared.get()).toBe("fix!");
+        const stored = storedConfidentiality(client, shared);
+        expect(stored).toContainEqual(cfcAtom.user(alice.did()));
+        expect(stored.some((clause) => releasesTo(clause, alice, space)))
+          .toBe(false);
+      });
+    }
+
     it("stores the creator's clause or its module's policy, keeping its `TransformedBy`", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { piece, shared } = await sharePiece(client, source);
@@ -448,7 +535,7 @@ describe("cfc-reclassify", () => {
 
     it("stores the creator's clause or the policy on items it keeps from its argument", async () => {
       expect(FILTERING_SOURCE).toContain("secret.filter");
-      const client = connect(alice);
+      const client = await connect(alice);
       const source = await storeSecret(client, {
         type: "array",
         items: {
@@ -478,9 +565,32 @@ describe("cfc-reclassify", () => {
       expect(stored).not.toContainEqual(cfcAtom.user(alice.did()));
     });
 
+    it("releases nothing in a space another principal may write", async () => {
+      const client = await connect(alice);
+      const source = await storeSecret(client, secretSchema(alice), "fix");
+
+      // Bob may write `shared`, so he could change the piece's pattern, its
+      // argument or anything it reads, and so choose what is released.
+      const { shared: result } = await sharePiece(client, source, shared);
+
+      expect(result.get()).toBe("fix!");
+      const clauses = storedConfidentiality(client, result);
+      expect(clauses.length).toBeGreaterThan(0);
+      // Stored outside Alice's space, every subject is a commitment, so a
+      // release shows as a clause with a policy alternative, whatever its
+      // subject.
+      expect(
+        clauses.some((clause) =>
+          ((clause as { anyOf?: { type?: string }[] }).anyOf ?? []).some(
+            (alternative) => alternative.type === CFC_ATOM_TYPE.Policy,
+          )
+        ),
+      ).toBe(false);
+    });
+
     it("installs its policy's manifest in the space of a piece placed elsewhere", async () => {
-      const client = connect(alice);
-      const elsewhere = bob.did();
+      const client = await connect(alice);
+      const elsewhere = room;
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { shared } = await sharePiece(client, source, elsewhere);
@@ -527,8 +637,8 @@ describe("cfc-reclassify", () => {
     // point query decides: a reader of that space sees the value, anyone else
     // does not, and nor does a reader when the label was read from elsewhere.
     it("releases a value placed elsewhere to a reader of that space at their display", async () => {
-      const client = connect(alice);
-      const elsewhere = bob.did();
+      const client = await connect(alice);
+      const elsewhere = room;
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { shared } = await sharePiece(client, source, elsewhere);
@@ -606,8 +716,60 @@ describe("cfc-reclassify", () => {
   });
 
   describe("a write through a reclassifying schema", () => {
+    for (const runs of ["creator", "other"] as const) {
+      it(
+        runs === "creator"
+          ? "releases from a run that acts for the piece's creator"
+          : "releases nothing from a run that acts for another principal",
+        async () => {
+          const client = await connect(alice);
+          const piece = await createPiece(client);
+          const source = await storeSecret(client, secretSchema(alice), "fix");
+          const { derived } = await deriveFrom(client, source, {
+            piece,
+            identity: writer(patternModule(piece)),
+          });
+          // The same module writes the document again, in a run that acts for
+          // Alice, or for Bob, as a handler he fires does. An enforcing store
+          // lets only Alice write her space, so both runs are her runtime's.
+          const runtime = client;
+          const again = runtime.getCellFromLink(
+            derived.getAsNormalizedFullLink(),
+          );
+          const tx = runtime.edit();
+          setCfcTrustSnapshot(tx, {
+            id: `trust-${runs}`,
+            actingPrincipal: (runs === "creator" ? alice : bob).did(),
+          });
+
+          const { derived: written, error } = await deriveFrom(
+            runtime,
+            source,
+            {
+              identity: writer(patternModule(piece)),
+              into: again,
+              value: "again!",
+              tx,
+            },
+          );
+
+          expect(error).toBeUndefined();
+          // The value entry, which this write sets. The existence entry
+          // keeps the label the document was created with (SC-4).
+          expect(
+            storedEntries(runtime, written)
+              .filter((entry) =>
+                (entry as { observes?: string }).observes === "value"
+              )
+              .flatMap((entry) => entry.label.confidentiality ?? [])
+              .some((clause) => releasesTo(clause, alice, space)),
+          ).toBe(runs === "creator");
+        },
+      );
+    }
+
     it("stores the clause or the policy for a writer of the piece's pattern", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
@@ -622,7 +784,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("keeps a clause naming another principal, and one either may read", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const either = {
         anyOf: [cfcAtom.user(alice.did()), cfcAtom.user(bob.did())],
@@ -660,7 +822,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("leaves the envelope as it was when the same value is written again", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const identity = writer(patternModule(piece));
@@ -677,13 +839,13 @@ describe("cfc-reclassify", () => {
     });
 
     it("keeps an existence entry first stored with the flag off", async () => {
-      const off = connect(alice, { reclassification: false });
+      const off = await connect(alice, { reclassification: false });
       const piece = await createPiece(off);
       const source = await storeSecret(off, secretSchema(alice), "fix");
       const identity = writer(patternModule(piece));
       const { derived } = await deriveFrom(off, source, { piece, identity });
       await off.idle();
-      const on = connect(alice);
+      const on = await connect(alice);
       const rewritten = on.getCellFromLink(derived.getAsNormalizedFullLink());
       await rewritten.sync();
       await on.getCell(space, source).sync();
@@ -708,7 +870,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing for a writer of another module", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
@@ -723,7 +885,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing for an unattributed writer", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
@@ -735,7 +897,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing for another writer that relies on the stored declaration", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const { derived } = await deriveFrom(client, source, {
@@ -757,7 +919,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("refuses a declaration added to a stored envelope that had none", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const { derived } = await deriveFrom(client, source, {
@@ -778,7 +940,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("refuses a declaration added to an existing document that stored no envelope", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const tx = client.edit();
@@ -805,7 +967,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("refuses a stored declaration's path written under another policy", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const { derived } = await deriveFrom(client, source, {
@@ -830,8 +992,8 @@ describe("cfc-reclassify", () => {
       expect(storedConfidentiality(client, derived)).toEqual(before);
     });
 
-    it("keeps the flag the runtime set when code reaching the transaction tries to turn it on", () => {
-      const client = connect(alice, { reclassification: false });
+    it("keeps the flag the runtime set when code reaching the transaction tries to turn it on", async () => {
+      const client = await connect(alice, { reclassification: false });
       const tx = client.edit();
 
       expect(() => tx.setCfcPatternReclassification(true)).toThrow(
@@ -842,7 +1004,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("refuses a malformed declaration with the flag off", async () => {
-      const client = connect(alice, { reclassification: false });
+      const client = await connect(alice, { reclassification: false });
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { error } = await deriveFrom(client, source, {
@@ -858,7 +1020,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing for a declaration beneath the written path", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
@@ -881,7 +1043,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases what a write beneath a nested declaration derives", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const piece = await createPiece(client);
       const source = await storeSecret(client, secretSchema(alice), "fix");
       const identity = writer(patternModule(piece));
@@ -910,7 +1072,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing for a document of no piece", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const source = await storeSecret(client, secretSchema(alice), "fix");
 
       const { derived } = await deriveFrom(client, source, {
@@ -923,7 +1085,7 @@ describe("cfc-reclassify", () => {
     });
 
     it("releases nothing of a principal who did not create the piece", async () => {
-      const client = connect(alice);
+      const client = await connect(alice);
       const served = await createPieceFor(bob);
       const piece = client.getCellFromLink(served.getAsNormalizedFullLink());
       await piece.sync();

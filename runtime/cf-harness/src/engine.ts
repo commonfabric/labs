@@ -1,3 +1,8 @@
+import type { PreviewService } from "./sandbox/preview-service.ts";
+import type {
+  PatternPreviewInput,
+  PatternPreviewOutput,
+} from "./tools/pattern-preview.ts";
 import type {
   LoomAuthoringToolOutput,
   LoomComposeToolInput,
@@ -231,6 +236,7 @@ import {
 import type { HarnessTaskClassification } from "./task-classification.ts";
 import {
   assertRunscCfcPolicyForMode,
+  canonicalHostPath,
   resolveRunscSandboxConfig,
   type RunscNetworkMode,
   type RunscSandboxConfig,
@@ -258,6 +264,10 @@ import {
   ACQUIRED_SKILL_MOUNT_PATH,
   AcquiredSkillDirectoryReadableError,
 } from "./skills/acquired-skill-mount.ts";
+import {
+  sandboxPathsUnderMounts,
+  sealedSkillScriptRunscConfig,
+} from "./skills/sealed-script-sandbox.ts";
 import type { BashToolInput, BashToolOutput } from "./tools/bash.ts";
 import type {
   AcquireSkillToolInput,
@@ -346,6 +356,7 @@ export interface BuiltinToolInputMap {
   bash: BashToolInput;
   browser: BrowserToolInput;
   read_file: ReadFileToolInput;
+  pattern_preview: PatternPreviewInput;
   view_image: ViewImageToolInput;
   web_fetch: WebFetchToolInput;
   read_skill_resource: ReadSkillResourceToolInput;
@@ -389,6 +400,7 @@ export interface BuiltinToolOutputMap {
   bash: BashToolOutput;
   browser: BrowserToolOutput;
   read_file: ReadFileToolOutput;
+  pattern_preview: PatternPreviewOutput;
   view_image: ViewImageToolOutput;
   web_fetch: WebFetchToolOutput;
   read_skill_resource: ReadSkillResourceToolOutput;
@@ -499,6 +511,19 @@ export interface CreateHarnessEngineOptions
    * sessions too. A runtime the engine builds itself is always its own.
    */
   ownsSandboxRuntime?: boolean;
+
+  /**
+   * Builds the runtime of one sealed skill-script call (see
+   * `skills/sealed-script-sandbox.ts`). Defaults, where the engine built its
+   * own runsc runtime, to one built from that runtime's configuration with
+   * every channel out off; absent otherwise, and a run without one runs no
+   * script sealed.
+   */
+  sealedSandboxRuntime?: () => SandboxRuntime;
+
+  /** Start the worker only for a root job with its own native runtime. */
+  patternPreview?: boolean;
+
   artifactStore?: HarnessArtifactStore;
   processRunner?: ProcessRunner;
 
@@ -712,6 +737,11 @@ type HostSandboxMount = {
 export class CfHarnessEngine {
   readonly config: ResolvedHarnessConfig;
   readonly sandbox: SandboxRuntime;
+  #previewService?: Promise<PreviewService>;
+
+  get previewService(): Promise<PreviewService> | undefined {
+    return this.#previewService;
+  }
   readonly artifactStore?: HarnessArtifactStore;
   readonly hostProcessRunner: ProcessRunner;
   readonly workspaceHostPath?: string;
@@ -756,6 +786,8 @@ export class CfHarnessEngine {
   readonly #hostMounts: readonly HostSandboxMount[];
   /** The runsc configuration this engine built, when it built one. */
   readonly #ownedNativeConfig?: RunscSandboxConfig;
+  /** Builds a sealed skill-script call's runtime, where this run can. */
+  readonly #sealedSandboxRuntime?: () => SandboxRuntime;
   readonly #sandboxRuntimeChoice?: SandboxRuntimeChoice;
   #sandboxClosed = false;
   readonly #ownsSandbox: boolean;
@@ -1053,6 +1085,40 @@ export class CfHarnessEngine {
       this.sandbox = options.sandboxRuntime;
     }
     this.#ownedNativeConfig = runscConfig;
+    this.#sealedSandboxRuntime = options.sealedSandboxRuntime ??
+      (runscConfig === undefined ? undefined : () =>
+        new RunscSandboxRuntime(
+          sealedSkillScriptRunscConfig(
+            runscConfig,
+            crypto.randomUUID(),
+            // Resolved as the mounts are, so a link on either side cannot
+            // make the artifact root look outside them; a root that cannot be
+            // resolved fails the call rather than running it unmasked.
+            this.artifactStore?.artifactRoot === undefined
+              ? []
+              : sandboxPathsUnderMounts(
+                [
+                  {
+                    hostPath: runscConfig.workspaceHostPath,
+                    sandboxPath: runscConfig.workspaceMountPath,
+                  },
+                  ...runscConfig.additionalMounts.flatMap((mount) =>
+                    mount.kind === "host-bind" ? [mount] : []
+                  ),
+                ].map((mount) => ({
+                  hostPath: canonicalHostPath("sandbox mount", mount.hostPath),
+                  sandboxPath: mount.sandboxPath,
+                })),
+                [
+                  canonicalHostPath(
+                    "artifact root",
+                    this.artifactStore.artifactRoot,
+                  ),
+                ],
+              ),
+          ),
+          options.processRunner,
+        ));
     this.#sandboxRuntimeChoice = options.sandboxRuntimeChoice;
     this.#ownsSandbox = options.sandboxRuntime === undefined ||
       options.ownsSandboxRuntime === true;
@@ -1311,6 +1377,23 @@ export class CfHarnessEngine {
         now: this.#now(),
       });
     this.#outputSequence = this.#runState.toolOutputs.length;
+    if (
+      options.patternPreview && options.sandboxRuntime === undefined &&
+      options.lineage?.role !== "subagent" &&
+      options.runState?.lineage?.role !== "subagent" &&
+      this.sandbox instanceof RunscSandboxRuntime
+    ) {
+      this.#previewService = this.sandbox.startPatternPreview().then(
+        async (service) => {
+          if (await service.ready) return service;
+          await service.close();
+          throw new Error("preview unavailable");
+        },
+      );
+      this.#previewService.catch(() => {
+        this.#previewService = undefined;
+      });
+    }
   }
 
   getRunState(): HarnessRunState {
@@ -1913,6 +1996,13 @@ export class CfHarnessEngine {
     );
     await this.recordHandleTable(minted.table);
     return minted.token;
+  }
+
+  /** Release the root job worker even when setup stops before its prompt loop runs. */
+  async closePatternPreview() {
+    if (this.sandbox instanceof RunscSandboxRuntime) {
+      await this.sandbox.closePatternPreview();
+    }
   }
 
   /** Whether this run can return interim milestones. */
@@ -2627,10 +2717,14 @@ export class CfHarnessEngine {
     toolId: BuiltinToolId,
     input: Record<string, unknown>,
     signal?: AbortSignal,
+    sideEffectsAuthorized?: boolean,
   ) {
     const tool = getBuiltinTool(toolId);
     if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
-    return await tool.effectClassOf?.(input, this.#createToolContext(signal)) ??
+    return await tool.effectClassOf?.(
+      input,
+      this.#createToolContext(signal, sideEffectsAuthorized),
+    ) ??
       tool.descriptor.effectClass;
   }
 
@@ -3074,7 +3168,11 @@ export class CfHarnessEngine {
         acquisition: HarnessSkillAcquisition,
       ) => this.mintSkillContextHandle(ref, acquisition),
       ...(this.#taskText !== undefined ? { taskText: this.#taskText } : {}),
+      previewService: this.previewService,
       sandbox: this.sandbox,
+      ...(this.#sealedSandboxRuntime !== undefined
+        ? { sealedSandboxRuntime: this.#sealedSandboxRuntime }
+        : {}),
       hostProcessRunner: this.hostProcessRunner,
       loomAuthoring: this.config.loomAuthoring,
       loomRetrieval: this.config.loomRetrieval,

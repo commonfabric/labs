@@ -31,6 +31,7 @@ export type MemoryEnvironment = Pick<
   | "API_URL"
   | "MEMORY_SYNC_CID_REFERENCES"
   | "MEMORY_RETIRE_BARE_DID_LABELS"
+  | "MEMORY_WATCH_WALK_YIELD"
   | "MEMORY_STORE_READS_DIGEST"
   | "MEMORY_ACL_DELEGATIONS"
   | "MEMORY_DOCUMENT_CACHE_BUDGET_BYTES"
@@ -210,6 +211,14 @@ export async function openMemory(
     // On unless the deployment turns it off; each store is respelled as it
     // opens, once.
     retireBareDidLabels: environment.MEMORY_RETIRE_BARE_DID_LABELS,
+    // Off unless the deployment turns it on.
+    ...(environment.MEMORY_WATCH_WALK_YIELD
+      ? {
+        watchWalkYield: {
+          sliceMs: MemoryServer.DEFAULT_WATCH_WALK_SLICE_MS,
+        },
+      }
+      : {}),
     // The posture this process publishes on `/api/meta`, read when an open
     // asks rather than now: it is published once the Runtime exists, after
     // this server is constructed, and until then it names no instances.

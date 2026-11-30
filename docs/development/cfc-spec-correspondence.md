@@ -375,7 +375,12 @@ the document and every writer there is the module the piece's
 `cfcPatternReclassification` dial, which defaults to off and has effect only
 with `pieceCreatorRecord`, so the strict default is unchanged. Its deciding
 site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
-naming #111.
+naming #111. The same site honors a reclassification only where the creator
+alone may write the piece's space and the written document's space, as
+their access lists say, only where the store serving each reports, when
+the session opens, that it enforces those lists (`accessListsEnforced`), and only in a
+run acting for no one or for the creator, conditions #111 does not state. They
+refuse more than #111 and persist nothing, so they sit under the same marker.
 
 The store's admission of the creator record is a semantic gap pending a
 ruling, [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on
@@ -390,6 +395,19 @@ and stores nothing new, so it runs at the strict default, and its site in
 naming #112, with #87 as the ruling it stacks on. Behind the default-off `pieceCreatorRecord` dial, a runtime on a
 client then records no creator where #87 records another principal, which
 leaves that piece's update-added owner fields to their first writer.
+
+Behind the same dial, a piece created before the creator record gains none:
+the runtime admits a record only in the transaction that brings the piece into
+being, where #87 as filed also records one at a legacy piece's first source
+transition, from evidence a co-writer of the space can arrange. That records
+less than #87 and persists nothing new, so it sits under #87's marker at
+`pieceCreatorRecordReasons` in `runtime/runner/src/cfc/prepare.ts`; the
+narrowing is offered to #87 as a revision of its "Pieces from before the
+record" paragraph. Creation, there, is the transaction that writes the
+piece's pattern pointer where none was stored, so a pointer cleared and
+installed again counts as creation. Only a writer of the piece's result
+document can clear it, and under `cfcPatternReclassification` the record it
+writes releases only that writer's own data.
 
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending
