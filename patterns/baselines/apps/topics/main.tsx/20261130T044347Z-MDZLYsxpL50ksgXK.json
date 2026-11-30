@@ -144,38 +144,6 @@
         ],
         "type": "object"
       },
-      "MentionableRow": {
-        "properties": {
-          "$NAME": {
-            "type": "string"
-          },
-          "piece": {
-            "type": "unknown"
-          },
-          "shortName": {
-            "default": "",
-            "type": "string"
-          },
-          "title": {
-            "default": "",
-            "type": "string"
-          }
-        },
-        "required": [
-          "title",
-          "shortName",
-          "piece",
-          "$NAME"
-        ],
-        "type": "object"
-      },
-      "NamesMap": {
-        "additionalProperties": {
-          "type": "unknown"
-        },
-        "properties": {},
-        "type": "object"
-      },
       "NamingDeclaration": {
         "properties": {
           "compact": {
@@ -230,6 +198,13 @@
           "reuse",
           "allocator"
         ],
+        "type": "object"
+      },
+      "PublishedTopicNames": {
+        "additionalProperties": {
+          "type": "unknown"
+        },
+        "properties": {},
         "type": "object"
       },
       "SqliteDatabase": {
@@ -414,6 +389,80 @@
           "$NAME"
         ],
         "type": "object"
+      },
+      "TopicMentionableRow": {
+        "properties": {
+          "$NAME": {
+            "type": "string"
+          },
+          "piece": {
+            "$ref": "#/$defs/TopicSummary",
+            "description": "The topic, written as a reference and never read through here: the\neditor resolves it when a completion is picked."
+          },
+          "shortName": {
+            "default": "",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "shortName",
+          "piece",
+          "$NAME"
+        ],
+        "type": "object"
+      },
+      "TopicSummary": {
+        "properties": {
+          "commentCount": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "createdAt": {
+            "description": "When the topic was filed (epoch milliseconds), stamped at create.",
+            "type": "number"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TopicAuthor"
+              },
+              {
+                "type": "undefined"
+              }
+            ],
+            "default": {
+              "kind": "person",
+              "name": ""
+            }
+          },
+          "lastActivityAt": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "title": {
+            "default": "",
+            "description": "The topic's title. Defaulted rather than required, like every other\nfield a board card renders: the card list is a mapped sub-pattern, so\nthis type reaches a piece holding topics written before the field\nexisted as the argument schema its update is checked against, and a\nrequired property those topics lack refuses that update outright.\n`deno task pattern-vintage` is what catches it, by replaying a real\ndeployed board.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt"
+        ],
+        "type": "object"
       }
     },
     "description": "Topics — a tracker over #topic pieces: durable units of shared attention\n(CT-1878). Deliberately minimal: no statuses, labels, or assignees; topics\nsort by last activity. Replaces Linear / GitHub issues / loose process docs\nfor the team; PR workflows stay in GitHub and arrive here as links.\n\nHeadless use: survey the whole board with one bounded read of `index` — a\nrow carries its Topic as the reference `topic`, so select `topic@`\nalongside `title` and use that address as the piece for the Topic's reads\nand verbs.\nFile with `addTopic`, title and optional initial body in one call, then work\non the Topic directly: the body is its living document, the thread its\nappend-only deliberation. Sign every authored-content mutation with\n`agentName`; Fabric records the human principal behind the key, and the name\nsays which agent acted under it. Reference-only `mention` and `unmention`\ncalls carry no content signature.",
@@ -448,14 +497,14 @@
       },
       "mentionable": {
         "default": [],
-        "description": "The board's mention universe, under the name the topic pattern's editor\nautocompletes over — what `addTopic` wires into each child. One row per\ntopic, read out of the board's collection: the topic as an unread\nreference, its title, and its number, or the empty string where it has\nnone. A reader of the universe expands no topic, and a `#42` query finds\na member without expanding one; see `MentionableRow` in\n`../../product/collection-naming/mentionable.ts`.",
+        "description": "The board's mention universe, under the name the topic pattern's editor\nautocompletes over — what `addTopic` wires into each child. One row per\ntopic, read out of the board's collection: the topic as an unread\nreference, its title, and its number, or the empty string where it has\nnone. A reader of the universe expands no topic, and a `#42` query finds\na member without expanding one; `TopicMentionableRow` says how its\ndeclaration differs from the shared `MentionableRow`.",
         "items": {
-          "$ref": "#/$defs/MentionableRow"
+          "$ref": "#/$defs/TopicMentionableRow"
         },
         "type": "array"
       },
       "names": {
-        "$ref": "#/$defs/NamesMap",
+        "$ref": "#/$defs/PublishedTopicNames",
         "default": {},
         "description": "Each number to the topic it names: what a slug is bound to so that a\ntopic is addressable as `<collection>/<number>`. Published under the\ndefault its input carries."
       },
