@@ -6,6 +6,13 @@
  */
 
 import { expect } from "@std/expect";
+import { dirname, fromFileUrl, toFileUrl } from "@std/path";
+import { stub } from "@std/testing/mock";
+
+import { yieldToEventLoop } from "@commonfabric/async/sleep";
+import { Identity } from "@commonfabric/identity";
+
+import type { MemorySpace } from "../interface.ts";
 
 import {
   encodeMemoryBoundary,
@@ -20,6 +27,7 @@ import {
   type WatchSetResult,
 } from "../v2.ts";
 import { connect, loopback } from "../v2/client.ts";
+import { applyCommit, close, open } from "../v2/engine.ts";
 import {
   encodeSyncPartsLazily,
   type PartLimits,
@@ -27,6 +35,7 @@ import {
   SyncPartAssembler,
 } from "../v2/message-parts.ts";
 import { Server } from "../v2/server.ts";
+import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import {
   testSessionOpenAuthFactory,
   testSessionOpenServerOptions,
@@ -549,6 +558,59 @@ describe("sync parts with the thread given up between them", () => {
       );
     });
 
+    it("starts the session's next request once the last part has gone", async () => {
+      const { seededServer, watcher, from } = await seeded("next", true);
+      server = seededServer;
+      const watchAdd = server.watchAdd.bind(server);
+      let sentWhenStarted: number | undefined;
+      using _started = stub(server, "watchAdd", (...args) => {
+        sentWhenStarted = watcher.messages.length - from;
+        return watchAdd(...args);
+      });
+      let adding: Promise<void> | undefined;
+      const thirdTurn = Promise.withResolvers<void>();
+      const goOn = Promise.withResolvers<void>();
+      whileWaiting = async (turn) => {
+        if (turn === 2) {
+          // The request waits for the sync, so the send cannot wait for it.
+          adding = watcher.connection.receive(encodeMemoryBoundary({
+            type: "session.watch.add",
+            requestId: "add",
+            space: SPACE,
+            sessionId: watcher.opened.sessionId,
+            watches: [],
+          }));
+        }
+        if (turn === 3) {
+          thirdTurn.resolve();
+          await goOn.promise;
+        }
+      };
+
+      const watching = watch(watcher);
+      await thirdTurn.promise;
+      // The send waits on `goOn`, so one turn of the event loop runs
+      // everything else that can run, the added request's handling among it
+      // if nothing held it back.
+      await yieldToEventLoop();
+      const startedMidSend = sentWhenStarted !== undefined;
+      goOn.resolve();
+      await watching;
+      const parts = watcher.messages.length - from;
+      await adding;
+
+      expect(parts).toBeGreaterThan(3);
+      expect(startedMidSend).toBe(false);
+      expect(sentWhenStarted).toBe(parts);
+      const sent = watcher.messages.slice(from);
+      expect(sent.at(-1)).toMatchObject({ type: "response", requestId: "add" });
+      expect(
+        sent.slice(0, parts - 1).every((message) =>
+          serverMessageSync(message)?.more === true
+        ),
+      ).toBe(true);
+    });
+
     it("rejects the request's handling when a later part fails to send, and sends no more", async () => {
       const failing = await seeded("fails", true, { failAfter: 4 });
       server = failing.seededServer;
@@ -589,6 +651,127 @@ describe("sync parts with the thread given up between them", () => {
       expect(resumed).toBeDefined();
       expect(parts).toHaveLength(2);
       expect(turns).toBe(2);
+    });
+  });
+
+  describe("a routed connection", () => {
+    it("sends a watch set's response in parts with the thread given up between them", async () => {
+      const owner = (await Identity.fromRaw(new Uint8Array(32).fill(51))).did();
+      const audience = (await Identity.fromRaw(new Uint8Array(32).fill(52)))
+        .did();
+      const space = owner;
+      const root = await Deno.makeTempDir({ prefix: "sync-parts-routed-" });
+      const store = toFileUrl(`${root}/`);
+      let turns = 0;
+      const server = new Server({
+        store,
+        subscriptionRefreshDelayMs: "manual",
+        // A routed open is not signed: its principal is one the router
+        // admitted.
+        authorizeSessionOpen: () => undefined,
+        authorizeConnection: () => undefined,
+        sessionOpenAuth: { audience },
+        ownsSpace: () => true,
+        requireExplicitAcl: true,
+        acl: { mode: "enforce" },
+        watchWalkYield: {
+          sliceMs: Infinity,
+          syncPartBytes: PART_BYTES,
+          turn: () => {
+            turns++;
+            return Promise.resolve();
+          },
+        },
+      });
+      try {
+        // The space's access list and documents, written to its store
+        // directly.
+        const url = resolveSpaceStoreUrl(store, space as MemorySpace);
+        await Deno.mkdir(dirname(fromFileUrl(url)), { recursive: true });
+        const engine = await open({ url });
+        applyCommit(engine, {
+          sessionId: "seed",
+          commit: {
+            localSeq: 1,
+            reads: { confirmed: [], pending: [] },
+            operations: [
+              {
+                op: "set",
+                id: `of:${space}`,
+                value: { value: { [owner]: "OWNER" } },
+              },
+              ...Array.from({ length: DOCS }, (_, index) => ({
+                op: "set" as const,
+                id: docId(index),
+                value: { value: { text: `routed ${index}`.repeat(20) } },
+              })),
+            ],
+          },
+        });
+        close(engine);
+        const messages: ServerMessage[] = [];
+        const connection = server.connectRouted(
+          (message) => messages.push(message),
+          () => true,
+          TRANSPORT,
+        );
+        await connection.receive(encodeMemoryBoundary({
+          type: "hello",
+          protocol: MEMORY_PROTOCOL,
+          flags: getMemoryProtocolFlags(),
+        }));
+        connection.admitRoutedPrincipal(
+          owner,
+          Math.floor(Date.now() / 1000) + 600,
+        );
+        await connection.receive(encodeMemoryBoundary({
+          type: "session.open",
+          requestId: "open",
+          space,
+          principal: owner,
+          session: {},
+        }));
+        const opened = messages.find((message) =>
+          message.type === "response" && message.requestId === "open"
+        ) as ResponseMessage<SessionOpenResult>;
+        expect(opened.error).toBeUndefined();
+        const from = messages.length;
+
+        await connection.receive(encodeMemoryBoundary({
+          type: "session.watch.set",
+          requestId: "watch",
+          space,
+          sessionId: opened.ok!.sessionId,
+          watches: [{
+            id: "all",
+            kind: "graph",
+            query: {
+              roots: Array.from({ length: DOCS }, (_, index) => ({
+                id: docId(index),
+                selector: { path: [], schema: false },
+              })),
+            },
+          }],
+        }));
+
+        const sent = messages.slice(from);
+        expect(sent.length).toBeGreaterThan(3);
+        expect(turns).toBe(sent.length - 1);
+        const assembler = new SyncPartAssembler();
+        let whole: ServerMessage | undefined;
+        for (const message of sent) {
+          whole = assembler.accept(message, {
+            space,
+            sessionId: opened.ok!.sessionId,
+          });
+        }
+        expect(upsertsOf(whole!).toSorted()).toEqual(
+          Array.from({ length: DOCS }, (_, index) => docId(index)).toSorted(),
+        );
+      } finally {
+        await server.close();
+        await Deno.remove(root, { recursive: true });
+      }
     });
   });
 
