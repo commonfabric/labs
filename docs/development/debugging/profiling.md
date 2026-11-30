@@ -708,25 +708,34 @@ process:
   the server's `totalBudgetBytes` (beside it the total `bytes`, and
   `totalBudgetEvictions`: entries given up to hold that total rather than a
   space's own bounds): per space, `entries` and `bytes` against `budgetBytes`
-  and `maxEntries`, `held`, and the lifetime `hits`, `misses`, `evictions`,
-  `patchReplays` and `resumes`. `held` counts the decoded revisions the engine
-  knows a reader may still hold, cached or not (`Engine.heldDocuments`): a
-  revision decoded again while one is held is answered with the held copy, so
-  sessions watching the same documents hold one copy of each between them.
+  and `maxEntries`, `held`, and the lifetime `hits`, `heldHits`, `misses`,
+  `evictions`, `patchReplays` and `resumes`. `held` counts the decoded
+  revisions the engine knows a reader may still hold, cached or not
+  (`Engine.heldDocuments`): a read the cache does not serve takes the held
+  copy in place of decoding the revision, so sessions watching the same
+  documents hold one copy of each between them, and a walk over documents a
+  session holds decodes none of them.
   A collected copy leaves `held` shortly after the collection. The occupancy
   figures (`entries`, `bytes`, `held`, and
   which spaces appear at all) are a snapshot of the moment — an exception to
-  the paragraph below, as `commitRates` is; the five counters accumulate. `hits` and `misses`
+  the paragraph below, as `commitRates` is; the six counters accumulate. `hits`,
+  `heldHits` and `misses`
   count reads of a document and nothing else, and each read that resolved to a
-  stored revision lands in one of the two; a read of an entity that has no
-  revision at all moves neither, so the two do not sum to the reads a space
+  stored revision lands in one of the three: `hits` for one the cache served,
+  `heldHits` for one a held copy served, and `misses` for one that decoded or
+  rebuilt the revision. A read of an entity that has no
+  revision at all moves none of them, so they do not sum to the reads a space
   served. A corpus is read again by every load and every refresh, so a space in
-  good shape shows `hits` climbing across loads and `misses` rising only with
+  good shape shows `hits` and `heldHits` climbing across loads and `misses`
+  rising only with
   commits. A commit misses, on the revision it has just written. The lookup of
   the revision before it, where rebuilding that document resumes, is not a read
   of the document and moves `resumes` rather than `hits`. `evictions` climbing
-  while a corpus is being walked means its working set does not fit the budget,
-  and every walk is paying decode and deep-freeze for it again — on the Topics
+  while a corpus is being walked means its working set does not fit the budget.
+  Where sessions hold that working set, the walk still decodes nothing and
+  `heldHits` climbs with the evictions. Where nothing holds it, as on the
+  first walk after a start, `misses` climbs instead and
+  every walk is paying decode and deep-freeze for it again — on the Topics
   board that was most of a second of server time per walk. `patchReplays` counts
   the stored patch rows replayed to rebuild a patched document. A rebuild starts
   at the newest of that document's base, its newest snapshot, and the newest
