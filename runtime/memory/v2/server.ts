@@ -3058,7 +3058,7 @@ class Connection {
     // A response going out in parts across turns ends the request's handling
     // once its last part has gone, so that a part that fails to send is this
     // request's failure, and the session's next request waits for the sync.
-    await laterParts;
+    if (laterParts !== undefined) await laterParts;
   }
 
   async #receiveOrdered(
