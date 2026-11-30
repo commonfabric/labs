@@ -176,6 +176,7 @@ What works today:
     Access lease; see [A browser host](#a-browser-host))
   - `read_file`
   - `view_image`
+  - `pattern_preview` (explicit root-job grant with a native service observation and prepared preview mounts)
   - `web_fetch` (explicit parent allowlist or `web_fetch` subagent profile only)
   - `read_skill_resource`
   - `run_skill_script` (a registry skill's script, or an acquired skill's, named

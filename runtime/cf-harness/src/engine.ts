@@ -723,7 +723,11 @@ type HostSandboxMount = {
 export class CfHarnessEngine {
   readonly config: ResolvedHarnessConfig;
   readonly sandbox: SandboxRuntime;
-  readonly previewService?: Promise<PreviewService>;
+  #previewService?: Promise<PreviewService>;
+
+  get previewService(): Promise<PreviewService> | undefined {
+    return this.#previewService;
+  }
   readonly artifactStore?: HarnessArtifactStore;
   readonly hostProcessRunner: ProcessRunner;
   readonly workspaceHostPath?: string;
@@ -1329,8 +1333,16 @@ export class CfHarnessEngine {
       options.runState?.lineage?.role !== "subagent" &&
       this.sandbox instanceof RunscSandboxRuntime
     ) {
-      this.previewService = this.sandbox.startPatternPreview();
-      this.previewService.catch(() => {});
+      this.#previewService = this.sandbox.startPatternPreview().then(
+        async (service) => {
+          if (await service.ready) return service;
+          await service.close();
+          throw new Error("preview unavailable");
+        },
+      );
+      this.#previewService.catch(() => {
+        this.#previewService = undefined;
+      });
     }
   }
 
@@ -1938,7 +1950,7 @@ export class CfHarnessEngine {
 
   /** Release the root job worker even when setup stops before its prompt loop runs. */
   async closePatternPreview() {
-    if (this.previewService && this.sandbox instanceof RunscSandboxRuntime) {
+    if (this.sandbox instanceof RunscSandboxRuntime) {
       await this.sandbox.closePatternPreview();
     }
   }

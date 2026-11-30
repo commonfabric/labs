@@ -4134,6 +4134,7 @@ export const runCfHarnessCli = async (
           artifacts.runState,
           resolveStructuredResultConfig(parsed.structuredResult),
         );
+      activateEngine(engine);
       const modelClient = await createSelectedModelClient({
         provider: modelProvider,
         credentialOwner,
@@ -4141,7 +4142,6 @@ export const runCfHarnessCli = async (
         harnessHome: parsed.harnessHome,
         deps,
       });
-      activateEngine(engine);
       const loop = createPromptLoop({
         ...sessionOptions,
         engine,
@@ -4385,7 +4385,10 @@ export const runCfHarnessCli = async (
     return 1;
   } finally {
     deps.controlSignal?.removeEventListener("abort", cancelPreview);
-    await activeEngine?.closePatternPreview();
-    signalCleanup?.();
+    try {
+      await activeEngine?.closePatternPreview();
+    } finally {
+      signalCleanup?.();
+    }
   }
 };

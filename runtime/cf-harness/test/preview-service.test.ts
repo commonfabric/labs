@@ -101,3 +101,19 @@ test("closing during preview startup wakes the first caller and releases the wor
   await Promise.all([service.close(), service.close(), denied]);
   assertEquals(stops, 1);
 });
+
+test("a rejected preview handshake leaves the worker unavailable", async () => {
+  const service = new PreviewService(
+    new WritableStream(),
+    ReadableStream.from([new TextEncoder().encode('{"ready":false}\n')]),
+    () => Promise.resolve(true),
+    () => Promise.resolve(),
+  );
+  assertEquals(await service.ready, false);
+  await assertRejects(
+    () => service.run((send) => send("fixture")),
+    Error,
+    "preview unavailable",
+  );
+  await service.close();
+});

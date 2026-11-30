@@ -1,3 +1,4 @@
+import { pathsOverlap } from "@commonfabric/memory/v2/path";
 import { PreviewService, publicServiceObservation } from "./preview-service.ts";
 import {
   isAbsolute as isAbsoluteHostPath,
@@ -1358,8 +1359,10 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       if (
         mounts.some((m) =>
           writable.some((w) =>
-            isWithinRoot(w.hostPath, m.hostPath) ||
-            isWithinRoot(m.hostPath, w.hostPath)
+            pathsOverlap(
+              normalizeSandboxRoot(w.hostPath).split("/").filter(Boolean),
+              normalizeSandboxRoot(m.hostPath).split("/").filter(Boolean),
+            )
           )
         )
       ) throw new Error("preview requires immutable mounts");
@@ -2320,7 +2323,14 @@ export class RunscSandboxRuntime implements SandboxRuntime {
    */
   async close(): Promise<void> {
     this.#closed = true;
-    await this.closePatternPreview();
+    try {
+      await this.closePatternPreview();
+    } finally {
+      await this.#closeCallsAndSessions();
+    }
+  }
+
+  async #closeCallsAndSessions(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
     this.#lostSessions.clear();

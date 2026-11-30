@@ -88,6 +88,10 @@ export class PreviewService {
     return frame.value;
   }
 
+  get ready(): Promise<boolean> {
+    return this.#ready;
+  }
+
   /** Include transfer and publication in the same critical section as the browser actions. */
   run<T>(
     work: (exchange: (input: string) => Promise<string>) => Promise<T>,
@@ -122,8 +126,11 @@ export class PreviewService {
   async #close() {
     this.#failed = true;
     const closed = this.#writer.close().catch(() => {});
-    await this.#stop();
-    await closed;
-    await this.#frames.return(undefined);
+    try {
+      await this.#stop();
+    } finally {
+      await closed;
+      await this.#frames.return(undefined);
+    }
   }
 }

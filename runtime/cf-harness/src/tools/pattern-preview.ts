@@ -65,7 +65,7 @@ export const patternPreviewTool: HarnessToolDefinition<
     toolId: "pattern_preview",
     title: "Pattern preview",
     description:
-      "Drive this job's warm owner and guest browsers. Send one or more preview steps. Use deploy [fixture.json] for a fresh piece, update after a compatible edit to retain data, owner/guest page, tap, fill, sees or screenshot preview/name.png, and verify to write pattern/.previewed. Steps and both browsers persist until this job ends.",
+      "Drive this job's warm owner and guest browsers. Send one or more preview steps. Use deploy [fixture.json] for a fresh piece, update after a compatible edit to retain data, owner/guest page, tap, fill or sees, owner screenshot preview/name.png or guest screenshot preview/name.png, and verify to write pattern/.previewed. Steps and both browsers persist until this job ends.",
     effectClass: "write",
     inputSchema: {
       type: "object",
@@ -84,16 +84,30 @@ export const patternPreviewTool: HarnessToolDefinition<
   },
   async invoke(context, input) {
     const outputId = context.nextOutputId("pattern_preview");
+    context.signal?.throwIfAborted();
+    if (
+      !Array.isArray(input.steps) ||
+      !input.steps.length || input.steps.length > 64 ||
+      !input.steps.every((s) =>
+        typeof s === "string" && s.trim() === s && !!s && s.length <= 8192 &&
+        !/[\r\n]/.test(s)
+      )
+    ) {
+      return {
+        outputId,
+        text:
+          "Send 1–64 single-line preview steps with no surrounding whitespace, each at most 8192 characters.",
+      };
+    }
+    const service = await context.previewService?.catch(() => undefined);
+    context.signal?.throwIfAborted();
+    if (!service) {
+      return {
+        outputId,
+        text: "Preview unavailable. Use /tools/preview.sh for this scenario.",
+      };
+    }
     try {
-      if (
-        !context.previewService || !Array.isArray(input.steps) ||
-        !input.steps.length || input.steps.length > 64 ||
-        !input.steps.every((s) =>
-          typeof s === "string" && s.trim() === s && !!s && s.length <= 8192 &&
-          !/[\r\n]/.test(s)
-        )
-      ) throw new Error("invalid");
-      const service = await context.previewService;
       const abort = () => {
         void service.close().catch(() => {});
       };
@@ -131,17 +145,20 @@ export const patternPreviewTool: HarnessToolDefinition<
           const paths = Object.keys(artifacts);
           return {
             outputId,
-            text: paths.length ? text + "Saved " + paths.join(", ") : text,
+            text: paths.length
+              ? text.trimEnd() + "\nSaved " + paths.join(", ")
+              : text,
           };
         });
       } finally {
         context.signal?.removeEventListener("abort", abort);
       }
     } catch {
-      return {
-        outputId,
-        text: "Preview unavailable. Use /tools/preview.sh for this scenario.",
-      };
+      context.signal?.throwIfAborted();
+      // Errors from the service and the enforcing transfer can contain withheld output.
+      throw new Error(
+        "Preview unavailable. Use /tools/preview.sh for this scenario.",
+      );
     }
   },
 };
