@@ -772,10 +772,23 @@ beside the row's other paths, decided by the match of a shallow read. A
 write at the root, and a root field added or removed, is ahead of it; a
 write inside a root field the document holds is not. Read logs hold one
 wherever a computation tests whether a document is there
-(`requireDocument()` in `runtime/runner/src/document-readiness.ts`): every
-read a wish makes of the viewer's home space is one, beside the paths
-beneath `value`. A deep read of the root covers the whole document, and
-its row holds no paths.
+(`requireDocument()` in `runtime/runner/src/document-readiness.ts`), and
+wherever one tests whether the root holds a field, as the link resolver's
+probe does for a link to a document's whole value
+(`runtime/runner/src/schema.ts`). Every read a wish makes of the viewer's
+home space is one, beside the paths beneath `value`. A deep read of the
+root covers the whole document, and its row holds no paths.
+
+The match of a shallow read sees a root field added only where the write
+says it adds one (`docs/specs/memory-v2/08-conflict-granularity.md` §2). A
+writer whose base still holds a field since removed writes it back as a
+replacement (INV-2 in `docs/specs/memory-v2/09-invariants.md`, Topic 544),
+and an addition beneath a field the document does not hold creates the
+field on its way; neither says so. So a revision that wrote beneath a root
+field the instance did not hold before the revisions is ahead of a shallow
+read of the root as well. The index reads which fields the instance held
+at the seq it reads the revisions above, once for each instance, and only
+where the revisions wrote beneath a field such a row does not read deep.
 
 A row holds at most 8 paths and 256 bytes of them encoded. A slice whose
 reads of one instance exceed either bound has its longest paths shortened
@@ -1150,8 +1163,9 @@ Counters, among the `currency` counters (`serving-loop.md` §7), built with
   `unreadable`, `revisions`. *(RULED 2026-11-29.)* An instance counts once
   an advance, however many rows stand behind it.
 - `pathRowsWhole`: the read rows stored with no paths, by reason: `root`
-  for a deep read of the document's root and `none` for a read the
-  snapshot named no paths for.
+  for a deep read of the document's root, a row whose deep paths the
+  bounds shortened to it among them, and `none` for a read the snapshot
+  named no paths for.
 - `pathRowsShortened`: the read rows stored with a path shortened to fit
   the bound of 8 paths and 256 bytes.
 - `pathBytes`: the bytes of paths stored.
@@ -1329,14 +1343,6 @@ each row.
   or removes a root field, as the first write of a reconciliation record
   to a document does, and so is a registration of such a read. "Marking by
   path" lists what stays per document.
-- **A shallow read of the root shares the commit check's gap.** A writer
-  whose base still holds a root field since removed, and that does not
-  read it, writes it back as a replacement and not as an addition, and the
-  match of a shallow read does not see the field come back (INV-2 in
-  `docs/specs/memory-v2/09-invariants.md`, Topic 544). The reads that a
-  shallow row of the root stands for test whether the document is there,
-  which such a write does not change: the document is there before it and
-  after it.
 - **A slice is marked whole.** A computation that is not live when a record
   is taken contributes no reads and no vouch, so an undemanded part of a
   piece does not keep it marked. Where that leaves a live computation at the

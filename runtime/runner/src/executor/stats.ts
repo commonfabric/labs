@@ -458,8 +458,8 @@ export type ServingLoopStats = {
     /** The bytes of paths stored in read and vouch rows. */
     pathBytes: number;
 
-    /** Microseconds advances of the marks spent reading what revisions
-     * wrote and deciding rows by it. */
+    /** The microseconds advances spent reading what revisions wrote and
+     * deciding rows by it, the marks they set included. */
     advancePathMicros: number;
 
     /** Rows of demand the loops offer to carry into other spaces now: an

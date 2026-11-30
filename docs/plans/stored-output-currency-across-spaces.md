@@ -175,9 +175,11 @@ A change to the source's access list disarms every space armed with it, so
 each pulls again before it rests on, and a grant that was withdrawn ends
 the rest of the slices that depended on it.
 
-Two reads are left out, and a slice with either is not vouched for: one
-that names no one instance of a document, and one whose seq the serving
-replica cannot name.
+A slice is not vouched for where it read an instance in another space whose
+seq the serving replica cannot name, or read a document there without
+naming one instance of it. The first read is registered for the whole
+document ("A read registered with its paths"); the second is not
+registered, since its scope key names no actor whose grant could admit it.
 
 A reading space that no longer holds a row for an instance names it in its
 next request, and the source drops the registration.
@@ -1087,9 +1089,9 @@ change to a shared input of the other space, which reaches both viewers:
 For a read registered with its paths. Tests 24 to 27 exist in
 `v2-currency-index.test.ts`, under "a read registered with its paths", and
 `v2-server-currency-across-spaces.test.ts` registers a slice's paths through
-the memory server. Test 28 does not exist: it is for
-`space-server-currency-wish.test.ts`, and fails as built, for the reason
-"A read registered with its paths" gives:
+the memory server. Test 28 exists in `space-server-currency-wish.test.ts`,
+under "recording a piece whose wish reads a home space its serving loop
+created":
 
 24. A revision of a registered instance that touches no path its reader
     registered moves no position of the source, sends no trigger, and

@@ -7,6 +7,7 @@
  */
 
 import { identityOfScopeKey, resolveScopeKey, scopeOfScopeKey } from "../v2.ts";
+import { encodePointer } from "./path.ts";
 
 /** The slice every recorded piece has, and the scope key of a shared instance. */
 export const SPACE_SLICE = "space";
@@ -21,8 +22,10 @@ export const ANY_INSTANCE = "*";
  * The root fields of a document that hold a record about its piece which no
  * start and no computation reads to decide what the piece computes or
  * writes. A write inside one of them is ahead of a row of the currency index
- * only where the row names a path in it, where a write to any other root
- * field but `value` is ahead of every row (serving-loop.md §3b).
+ * that names paths only where the row names a path in it, or where the row
+ * read the document's root shallow and the write created the field. A row
+ * that names no paths covers the whole document, and a write to any other
+ * root field but `value` is ahead of every row (serving-loop.md §3b).
  */
 export const CURRENCY_RECORD_ONLY_FIELDS = ["pieceReconciliation"] as const;
 
@@ -47,7 +50,7 @@ export const cutCurrencyPaths = (
   const cut = new Map<string, string[]>();
   for (const path of paths) {
     const head = path.slice(0, CURRENCY_PATH_DEPTH);
-    cut.set(JSON.stringify(head), head);
+    cut.set(encodePointer(head), head);
   }
   return [...cut.values()];
 };

@@ -3238,8 +3238,9 @@ ahead of; `pathWhole` the instances an advance found with revisions above
 the cursor that touched every path, counted where a row behind them names
 paths, by the reason of the newest such revision: `set`, `delete`, `first`,
 `root-field`, `unreadable` or `revisions`; `pathRowsWhole` the read rows
-stored with no paths, `root` for a deep read of the document's root and `none`
-for one the record named no paths for; `pathRowsShortened` the read rows
+stored with no paths, `root` for a deep read of the document's root, a row
+whose deep paths the bounds shortened to it among them, and `none` for one
+the record named no paths for; `pathRowsShortened` the read rows
 stored with a path shortened to fit the bound of 8 paths and 256 bytes a
 row; `pathBytes` the bytes of paths stored in read and vouch rows; and
 `advancePathMicros` the time advances spent reading what revisions wrote
