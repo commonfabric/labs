@@ -101,7 +101,7 @@ const ORIGIN_PROGRAM: RuntimeProgram = {
     {
       name: `${ORIGIN_DIR}nested.tsx`,
       contents: [
-        "import { handler, pattern, Writable } from 'commonfabric';",
+        "import { computed, handler, pattern, Writable } from 'commonfabric';",
         "import Child from './child.tsx';",
         "const spawn = handler<unknown, { spawned: Writable<unknown[]> }>(",
         "  (_, { spawned }) => {",
@@ -110,7 +110,8 @@ const ORIGIN_PROGRAM: RuntimeProgram = {
         ");",
         "export default pattern(() => {",
         "  const spawned = new Writable<unknown[]>([]).for('spawned');",
-        "  return { spawned, spawn: spawn({ spawned }) };",
+        "  const count = computed(() => spawned.get().length);",
+        "  return { spawned, count, spawn: spawn({ spawned }) };",
         "});",
       ].join("\n"),
     },
