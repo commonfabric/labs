@@ -64,7 +64,6 @@ import {
   StorageManager,
 } from "../src/storage/v2.ts";
 import type { Signer } from "@commonfabric/memory/interface";
-import { clock } from "@commonfabric/test-support/fake-clock";
 import {
   afterEach,
   beforeEach,
@@ -1525,14 +1524,19 @@ describe("stage D seal-into-wave", () => {
       await server.flushSessions([space]);
       await servingManager.open(space).pullToServerHead?.();
       const retry = waveAt();
-      servingRuntime.installSealDestination(retry, stamped);
+      const retrySealed = Promise.withResolvers<void>();
+      servingRuntime.installSealDestination({
+        seal: async (tx) => {
+          const result = await retry.seal(tx);
+          retrySealed.resolve();
+          return result;
+        },
+      }, stamped);
       const dropped = await first.commitWave(ownSink());
       await first.settled();
       expect(dropped.dispositions).toEqual([{ kind: "dropped" }]);
 
-      for (let i = 0; i < 50 && retry.contributionCount === 0; i++) {
-        await clock.settle();
-      }
+      await retrySealed.promise;
       expect(retry.contributionCount).toBe(1);
       servingRuntime.clearSealDestination();
       const landed = await retry.commitWave(ownSink());
