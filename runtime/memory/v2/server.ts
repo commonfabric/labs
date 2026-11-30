@@ -11780,7 +11780,7 @@ export class Server {
    * roots as `trackGraph()` does, giving up the thread each time a slice is
    * spent (`#runInSlices()`).
    */
-  async #trackGraphInSlices(
+  #trackGraphInSlices(
     space: string,
     engine: Engine.Engine,
     query: GraphQuery,

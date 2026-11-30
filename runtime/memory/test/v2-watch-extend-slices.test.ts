@@ -711,7 +711,7 @@ describe("watch extension in slices", () => {
             true,
           );
           server = viewingServer;
-          let ending: Promise<unknown> | void;
+          let ending: Promise<unknown> | void = undefined;
           whileWaiting = (turn) => {
             // A resume waits for nothing the walk holds, and is not waited
             // for here.
