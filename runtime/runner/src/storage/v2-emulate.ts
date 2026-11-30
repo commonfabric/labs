@@ -48,7 +48,8 @@ export const newLoopbackServer = (options?: {
   /**
    * The server's access-list mode (tests), `"off"` when absent, as for a
    * memory server given no `acl` option. Under `"enforce"` the server refuses
-   * what a space's list does not grant and advertises `accessListsEnforced`.
+   * what a space's list does not grant and reports `accessListsEnforced` when
+   * a session opens.
    */
   aclMode?: MemoryV2Server.MemoryAclMode;
 

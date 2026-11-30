@@ -282,33 +282,36 @@ const deleteElsewhere = async (
 };
 
 describe("v2-server-acl", () => {
-  describe("the `accessListsEnforced` handshake flag", () => {
+  describe("the `accessListsEnforced` session-open field", () => {
     for (
       const [mode, enforced] of [
         ["enforce", true],
-        ["observe", false],
-        ["off", false],
-        [undefined, false],
+        ["observe", undefined],
+        ["off", undefined],
+        [undefined, undefined],
       ] as const
     ) {
       it(
-        `is ${enforced} in \`hello.ok\` from a server ${
+        `is ${
+          enforced ?? "absent"
+        } in a \`session.open\` result from a server ${
           mode === undefined ? "given no access-list policy" : `in ${mode} mode`
         }`,
         async () => {
           const server = createAclServer(
-            `memory://acl-advertised-${mode ?? "none"}`,
+            `memory://acl-reported-${mode ?? "none"}`,
             mode === undefined ? undefined : { mode },
           );
           try {
-            const messages: ServerMessage[] = [];
-            const connection = server.connect((message) =>
-              messages.push(message)
+            const harness = await connect(server);
+            const opened = await openSession(
+              harness,
+              "did:key:z6Mk-acl-reported",
+              ALICE,
             );
-            await connection.receive(encodeMemoryBoundary(HELLO));
-            const hello = shiftMessage(messages) as HelloOkMessage;
+            expectExists(opened.ok);
 
-            expect(hello.flags?.accessListsEnforced).toBe(enforced);
+            expect(opened.ok.accessListsEnforced).toBe(enforced);
           } finally {
             await server.close();
           }

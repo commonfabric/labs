@@ -1189,9 +1189,10 @@ holds the measurements and the conditions for revisiting.
   `patternIdentity` names. It is honored only where the access list of the
   piece's space, and of the written document's space, lets the creator and no
   one else write (readers may hold READ; a missing list fails closed), only
-  where the store serving each of those spaces says at the handshake that it
-  enforces access lists (`accessListsEnforced`, which a server sets when
-  `MEMORY_ACL_MODE` is `enforce`), and only in a run acting for no one or for
+  where the store serving each of those spaces said, when the session opened,
+  that it enforces the space's access list (`accessListsEnforced` in the
+  `session.open` result, which a server sets when `MEMORY_ACL_MODE` is
+  `enforce`), and only in a run acting for no one or for
   the creator. Otherwise, with the flag
   off, with no recorded creator, with no such clause, in a space another
   principal may write, against a store that does not enforce access lists, or
@@ -1225,8 +1226,8 @@ holds the measurements and the conditions for revisiting.
   the store's admission of it
   ([specs pull request 112](https://github.com/commonfabric/specs/pull/112))
   and the reclassification itself (#111). A store that does not enforce
-  access lists admits writes its lists do not grant, so the release reads the
-  store's own handshake rather than any deployment setting, and a runtime
+  access lists admits writes its lists do not grant, so the release reads what the
+  store itself reports for the space rather than any deployment setting, and a runtime
   connected to such a store releases nothing whatever its flags. The
   fixture's `PROPOSAL.md`, Risks,
   lists the risks that remain, and its "CFC debt" section states the policy the sole-writer condition

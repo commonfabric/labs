@@ -163,16 +163,6 @@ not a safe integer at or above the default fails the handshake. A routed
 connection takes its bounds from the router instead (`routerFrameSlots`,
 [routed Mode A](routed-mode-a.md)).
 
-`accessListsEnforced` in `hello.ok` says whether the server refuses every read
-and write a space's access list does not grant, which it does when its
-access-list mode is `enforce`. It describes the server's configuration rather
-than the build, so a server sends it true or false and a client's `hello`
-claims nothing; an absent flag, from an older server, reads as false, and a
-routed host passes on its server's value. A client reads it where a decision
-rests on the access list naming everyone who may write a space: a pattern
-reclassification, whose release requires that the piece's creator alone may
-write, is not honored over a connection that does not advertise it.
-
 `stableExpressionResultIds` declares the expression result identity contract:
 `ifElse`, `when`, and `unless` key their result stores on the owning piece and
 output spot. It is inherent to the build, and an absent marker means false.
@@ -838,6 +828,17 @@ Rules:
 - a successful resume transfers ownership to the new connection, invalidates the
   old owner for that session, and MAY emit `session/revoked` to the previous
   owner with reason `"taken-over"`
+- a successful `session.open` result carries `accessListsEnforced: true` when
+  the server refuses every write to the space that its access list does not
+  grant, which it does when its access-list mode is `enforce`, and omits it
+  otherwise. The deployment's service principals hold OWNER on every space
+  whatever its list says, so the list names every other principal who may
+  write. The answer is per space and describes the server's configuration, so
+  it rides on each open rather than in `hello.ok`, and a routed connection
+  passes it on unchanged. A client keeps the latest open's answer while its
+  connection is down and replaces it on each reopen. A pattern
+  reclassification, whose release requires that the piece's creator alone may
+  write, is honored only in a session whose latest open carried it
 - a successful `session.open` returns a new challenge in `sessionOpen` for
   signed-open clients; a connection-auth client does not replace its audience
   or held challenge from that response

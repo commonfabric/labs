@@ -2280,10 +2280,10 @@ export interface IStorageTransaction {
   getWriteDetails?(space: MemorySpace): Iterable<TransactionWriteDetail>;
 
   /**
-   * Whether the store serving `space` refuses every read and write the
-   * space's access list does not grant, as the replica's connection
-   * advertises (`ISpaceReplica.accessListsEnforced()`). Optional: a
-   * transaction without it reads as `false`.
+   * Whether the store serving `space` refuses every write the space's access
+   * list does not grant, as the replica's session was told when it opened
+   * (`ISpaceReplica.accessListsEnforced()`). Optional: a transaction without
+   * it reads as `false`.
    */
   storeEnforcesAccessLists?(space: MemorySpace): boolean;
 
@@ -3995,12 +3995,12 @@ export interface ISpaceReplica extends ISpace {
   markedSplices?(): boolean;
 
   /**
-   * Whether the server this replica is connected to advertised
-   * `accessListsEnforced` on the connection that is up now, so that the
-   * space's access list, as the replica holds it, names everyone who may
-   * write the space. `false` until a session exists and while its connection
-   * is down or reconnecting, since the server the next connection reaches
-   * may not enforce lists. Optional: a replica without it reads as `false`.
+   * Whether this replica's session, when it last opened, was told that the
+   * server enforces the space's access list
+   * (`SessionOpenResult.accessListsEnforced`), so that the list, as the
+   * replica holds it, names everyone but the deployment's service principals
+   * who may write the space. `false` until a session has opened. Optional: a
+   * replica without it reads as `false`.
    */
   accessListsEnforced?(): boolean;
 

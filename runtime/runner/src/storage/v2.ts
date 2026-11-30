@@ -8005,14 +8005,14 @@ export class SpaceReplica
   }
 
   /**
-   * Whether the server this replica is connected to advertises
-   * `accessListsEnforced` on the connection that is up now. `false` until a
-   * session exists, and while its connection is down or reconnecting, when
-   * the flags it holds are the last connection's.
+   * Whether this replica's session, when it last opened, was told that the
+   * server enforces the space's access list
+   * (`SessionOpenResult.accessListsEnforced`). `false` until a session has
+   * opened. A dropped connection keeps the last answer, since the session
+   * reopens against the same server and a reopen replaces it.
    */
   accessListsEnforced(): boolean {
-    return this.#sessionClient?.connectionState === "connected" &&
-      this.#sessionClient.serverFlags?.accessListsEnforced === true;
+    return this.#sessionSession?.accessListsEnforced === true;
   }
 
   async registerSqliteDiskSource(

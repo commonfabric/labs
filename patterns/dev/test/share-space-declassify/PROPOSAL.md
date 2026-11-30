@@ -246,11 +246,13 @@ release reads, or the event that runs it.
 
 **The cut corner.** "Inputs Alice chose" is approximated by "no one but Alice
 can write where the release happens", read from the space's access list on the
-runtime that releases, together with the run's acting principal. Principled CFC
-would carry the creator's integrity on whatever selects a release (§3.8.4,
-robust declassification), or a store-checked endorsement that the creator chose
-each input link (§3.7.2's `LinkedBy`), so that a release could be honored in a
-space others also write.
+runtime that releases, together with the run's acting principal, and trusted
+only where the store reports that it enforces that list. The list is the store's
+to enforce but the runtime's to read, so the store never checks the release
+itself. Principled CFC would carry the creator's integrity on whatever selects a
+release (§3.8.4, robust declassification), or a store-checked endorsement that
+the creator chose each input link (§3.7.2's `LinkedBy`), so that a release could
+be honored in a space others also write.
 
 **The semantics CFC appears to lack.** §3.8.4 requires that low-integrity values
 not choose which data is released, but no integrity the store holds can tell a
@@ -321,8 +323,10 @@ multi-writer release needs.
   decides from the access list it holds, so a grant it has not yet synced does
   not stop a release, and the store does not check the condition. It rests on
   the store enforcing access lists, so a release is honored only where the store
-  serving the space says at the handshake that it does (`accessListsEnforced`);
-  against any other store it releases nothing.
+  serving the space reported, when the releasing runtime's session last opened,
+  that it does (`accessListsEnforced`); against any other store it releases
+  nothing. That report is the latest open's, so a store restarted under another
+  mode is believed until the session reopens.
 - **No per-value review.** Whatever `fn` returns is released, live. The trust is
   in the installed pattern.
 - **Unsharing does not reach values already derived** from the window. Access to

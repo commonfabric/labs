@@ -486,7 +486,7 @@ dials.
 - With both dials on, a reclassification is honored only where the access list
   of the piece's space, and of the written document's space, lets its creator
   and no one else write, only where the store serving each of those spaces
-  advertises at the handshake that it enforces access lists
+  reports, when the session opens, that it enforces the space's access list
   (`accessListsEnforced`, set under `MEMORY_ACL_MODE=enforce`), and only in a
   run acting for no one or for the creator
   (`reclassifiedFlowConfidentiality` in

@@ -4540,7 +4540,6 @@ export class Server {
       operationCodecs: this.#operationCodecs.ids(),
       connectionAuth: this.options.authorizeConnection !== undefined,
       sessionOpenProofs: this.#admitsDelegations(),
-      accessListsEnforced: this.#aclMode() === "enforce",
       patternLifecycle: this.#patternLifecycle !== undefined,
       servedRequests: this.#servedRequests !== undefined,
       spaceInvites: this.options.inviteHost !== undefined,
@@ -7684,6 +7683,9 @@ export class Server {
             ...(session.resumed === true ? { resumed: true } : {}),
             ...(catchup ? { sync: catchup.effect } : {}),
             ...(spaceKind !== undefined ? { spaceKind } : {}),
+            ...(this.#aclMode() === "enforce"
+              ? { accessListsEnforced: true as const }
+              : {}),
             sessionOpen: nextSessionOpen,
             ...(this.options.serverBuild
               ? { serverBuild: this.options.serverBuild }
