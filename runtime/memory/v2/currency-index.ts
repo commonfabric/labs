@@ -48,6 +48,7 @@ import {
 import {
   ANY_INSTANCE,
   CURRENCY_RECORD_ONLY_FIELDS,
+  cutCurrencyReadPaths,
   sliceChain,
   SPACE_SLICE,
 } from "./currency-keys.ts";
@@ -81,13 +82,6 @@ const SUPERSEDED_SEQ = -1;
 const WRITTEN = 0;
 const OWNED = 1;
 const OWNED_ABSENT_AS_DEFAULT = 2;
-
-/**
- * The most components of a path a row holds. A longer path is cut to its
- * first components and read deep, which covers every write the longer path
- * is sensitive to.
- */
-const PATH_DEPTH = 1;
 
 /**
  * The most paths one row holds. A row past it, or past `ROW_PATH_BYTES`,
@@ -208,8 +202,8 @@ export type CurrencyRead = {
   /**
    * The paths of the instance that were read. Absent for a read of the
    * whole document, which covers a read of any paths of it. The row stores
-   * them cut to `PATH_DEPTH` components and read deep, and a revision is
-   * ahead of it only where it wrote one of them or touched every path.
+   * them cut by `cutCurrencyReadPaths()`, and a revision is ahead of it only
+   * where it wrote one of them or touched every path.
    */
   paths?: CurrencyReadPaths;
 
@@ -507,7 +501,7 @@ export type CurrencyPathCounts = {
   whole: Partial<Record<CurrencyWholeReason, number>>;
 
   /**
-   * Read rows stored with no paths, by reason: `root` for a read of the
+   * Read rows stored with no paths, by reason: `root` for a deep read of the
    * document's root, a row shortened to it among them, and `none` for a read
    * the record named no paths for.
    */
@@ -566,13 +560,14 @@ export const takeCurrencyPathCounts = (
 };
 
 /**
- * What a row is stored with for `paths`: each path cut to `PATH_DEPTH`
- * components, read deep and compacted, and shortened further while the row
- * is past `ROW_PATHS` or `ROW_PATH_BYTES`, encoded; or `null` for a row that
- * covers the whole document, with why. A deep read of a path covers every
- * write a shallow read of it is sensitive to, and a read of a path above
- * covers every write a read beneath it is, so shortening costs precision
- * and never a mark. Paths that name nothing are taken as no paths named.
+ * What a row is stored with for `paths`: the paths cut by
+ * `cutCurrencyReadPaths()`, the deep ones compacted and shortened further
+ * while the row is past `ROW_PATHS` or `ROW_PATH_BYTES`, encoded; or `null`
+ * for a row that covers the whole document, with why. A read of a path
+ * above covers every write a read beneath it is sensitive to, so shortening
+ * costs precision and never a mark. A deep read of the document's root
+ * covers the whole document. Paths that name nothing are taken as no paths
+ * named.
  */
 const storedPathsOf = (
   paths: CurrencyReadPaths | undefined,
@@ -584,21 +579,22 @@ const storedPathsOf = (
   if (paths === undefined) {
     return { encoded: null, whole: "none", shortened: false };
   }
-  let deep = [...paths.deep, ...paths.shallow].map((path) =>
-    path.slice(0, PATH_DEPTH)
-  );
-  if (deep.length === 0) {
+  const cut = cutCurrencyReadPaths(paths);
+  if (cut.deep.length + cut.shallow.length === 0) {
     return { encoded: null, whole: "none", shortened: false };
   }
+  let deep = cut.deep;
   let shortened = false;
   for (;;) {
     deep = compactDeepPaths(deep);
     if (deep.some((path) => path.length === 0)) {
       return { encoded: null, whole: "root", shortened };
     }
-    const encoded = JSON.stringify({ deep });
+    const encoded = JSON.stringify(
+      cut.shallow.length === 0 ? { deep } : { deep, shallow: cut.shallow },
+    );
     if (
-      deep.length <= ROW_PATHS &&
+      deep.length + cut.shallow.length <= ROW_PATHS &&
       textEncoder.encode(encoded).length <= ROW_PATH_BYTES
     ) return { encoded, shortened };
     let longest = 0;
@@ -633,8 +629,8 @@ const compactDeepPaths = (
 /**
  * The paths a row stored as `encoded` holds, or `undefined` for a row that
  * covers the whole document: one stored with none, as a row an earlier build
- * stored is, one whose paths name nothing or name the document's root, or
- * one in a form this build does not read.
+ * stored is, one whose paths name nothing or read the document's root deep,
+ * or one in a form this build does not read.
  */
 const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   if (encoded === null) return undefined;
@@ -649,7 +645,7 @@ const rowPathsOf = (encoded: string | null): CurrencyReadPaths | undefined => {
   const shallow = parsed.shallow ?? [];
   return isPathList(deep) && isPathList(shallow) &&
       deep.length + shallow.length > 0 &&
-      [...deep, ...shallow].every((path) => path.length > 0)
+      deep.every((path) => path.length > 0)
     ? { deep, shallow }
     : undefined;
 };
@@ -676,14 +672,17 @@ const unionPaths = (
  * The part of `document`, a stored document, that a row holding `paths`
  * covers: the root fields its paths begin with, and every root field a write
  * to which touches every path. All of it for a row that covers the whole
- * document, or for a document that is no record. Each of `paths` names a
- * root field, as `rowPathsOf()` returns them.
+ * document and for a document that is no record, and, more than the row
+ * covers, for a row that read the document's root shallow.
  */
 const fieldsAt = (
   document: FabricValue,
   paths: CurrencyReadPaths | undefined,
 ): FabricValue => {
-  if (paths === undefined || !isFabricPlainObject(document)) return document;
+  if (
+    paths === undefined || !isFabricPlainObject(document) ||
+    paths.shallow.some((path) => path.length === 0)
+  ) return document;
   const named = new Set(
     [...paths.deep, ...paths.shallow].map((path) => path[0]),
   );

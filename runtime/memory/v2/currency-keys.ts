@@ -31,6 +31,51 @@ export type CurrencyRecordOnlyField =
   typeof CURRENCY_RECORD_ONLY_FIELDS[number];
 
 /**
+ * The most components of a path the currency index holds: the name of a
+ * root field. A longer path is cut to its first components and read deep,
+ * which covers every write the longer path is sensitive to.
+ */
+export const CURRENCY_PATH_DEPTH = 1;
+
+/**
+ * `paths`, each read deep, cut to `CURRENCY_PATH_DEPTH` components, each
+ * once.
+ */
+export const cutCurrencyPaths = (
+  paths: readonly (readonly string[])[],
+): string[][] => {
+  const cut = new Map<string, string[]>();
+  for (const path of paths) {
+    const head = path.slice(0, CURRENCY_PATH_DEPTH);
+    cut.set(JSON.stringify(head), head);
+  }
+  return [...cut.values()];
+};
+
+/**
+ * The paths of one document instance that were read, deep and shallow
+ * apart, cut as the currency index holds them: every deep path cut by
+ * `cutCurrencyPaths()`, and every shallow path but one of the document's
+ * root with them, since a deep read of a path covers every write a shallow
+ * read of it is sensitive to. A shallow read of the document's root stays
+ * shallow, once: it saw the root's keys, so a write inside a root field the
+ * document holds is not ahead of it, and one that adds or removes a root
+ * field is.
+ */
+export const cutCurrencyReadPaths = (
+  paths: {
+    readonly deep: readonly (readonly string[])[];
+    readonly shallow: readonly (readonly string[])[];
+  },
+): { deep: string[][]; shallow: string[][] } => ({
+  deep: cutCurrencyPaths([
+    ...paths.deep,
+    ...paths.shallow.filter((path) => path.length > 0),
+  ]),
+  shallow: paths.shallow.some((path) => path.length === 0) ? [[]] : [],
+});
+
+/**
  * `key` and each broader scope key an instance at `key` is resolved under,
  * narrowest first: a session's key, its user's, and the space.
  */

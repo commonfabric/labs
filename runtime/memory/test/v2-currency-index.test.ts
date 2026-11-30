@@ -2281,7 +2281,61 @@ SELECT paths FROM currency_read WHERE piece = 'of:piece' AND entity = 'of:x'
         expect(counts?.bytes).toBeGreaterThan(0);
       });
 
-      it("stores with no paths a row past the bound, a read of the document's root, and a read the record names no paths for, and counts each", () => {
+      it("stores a shallow read of the document's root as one, beside the paths cut to their first component, and counts it as no row stored whole", () => {
+        const asOf = write("of:x");
+        takeCurrencyPathCounts(engine);
+
+        store(asOf, [
+          record("of:piece", {
+            reads: [{
+              ...input("of:x"),
+              paths: {
+                deep: [["value", "a"]],
+                shallow: [[], ["value", "b"]],
+              },
+            }],
+          }),
+        ]);
+
+        expect(
+          (engine.prepare(`
+SELECT paths FROM currency_read WHERE piece = 'of:piece' AND entity = 'of:x'
+`).get() as { paths: string }).paths,
+        ).toBe(JSON.stringify({ deep: [["value"]], shallow: [[]] }));
+        expect(takeCurrencyPathCounts(engine)?.rowsWhole).toEqual({});
+      });
+
+      it("marks a slice whose row holds a shallow read of the document's root at a root field added or removed, and none at a write inside a root field the document holds", () => {
+        write("of:x");
+        const asOf = patch("of:x", [reconcile(1)]);
+        /** A record of `of:piece` that read the keys of `of:x`'s root. */
+        const keys = () =>
+          record("of:piece", {
+            reads: [{ ...input("of:x"), paths: { deep: [], shallow: [[]] } }],
+          });
+        store(asOf, [keys()]);
+
+        patch("of:x", [
+          {
+            op: "replace",
+            path: "/pieceReconciliation/confirmed/releasedAt",
+            value: 2,
+          },
+          setN(5),
+          { op: "add", path: "/value/m", value: 1 },
+        ]);
+        expect(advance()).toEqual([]);
+
+        patch("of:x", [{ op: "remove", path: "/pieceReconciliation" }]);
+        expect(advance()).toEqual(["of:piece"]);
+
+        store(serverSeq(engine), [keys()]);
+        expect(markOf("of:piece")).toBe(0);
+        patch("of:x", [reconcile(3)]);
+        expect(advance()).toEqual(["of:piece"]);
+      });
+
+      it("stores with no paths a row past the bound, a deep read of the document's root, and a read the record names no paths for, and counts each", () => {
         const asOf = write("of:many", "of:root", "of:none");
         takeCurrencyPathCounts(engine);
 
@@ -2334,7 +2388,7 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
           ["is not JSON", "not json"],
           ["is no record", "[]"],
           ["names no path", JSON.stringify({ deep: [] })],
-          ["names the document's root", JSON.stringify({ deep: [[]] })],
+          ["reads the document's root deep", JSON.stringify({ deep: [[]] })],
           ["holds a path that is not a list of strings", '{"deep":[[1]]}'],
         ]
       ) {
@@ -4102,6 +4156,32 @@ WHERE piece = 'of:piece' AND entity != 'of:piece' ORDER BY entity
         pull();
 
         expect([markOf("of:pieceA"), markOf("of:pieceB")]).toEqual([0, 0]);
+      });
+
+      it("tells a reader that registered a shallow read of the document's root of a root field added, and of no write inside a root field the document holds", () => {
+        const read = writeSource("of:far");
+        registerAt("of:far", read, { deep: [], shallow: [[]] });
+        const since = position();
+
+        const added = patchSource("of:far", [reconcile(1)]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(toldSince(SPACE, since)).toEqual([
+          { id: "of:far", head: added },
+        ]);
+        const between = position();
+
+        patchSource("of:far", [
+          {
+            op: "replace",
+            path: "/pieceReconciliation/confirmed/releasedAt",
+            value: 2,
+          },
+          setN(5),
+        ]);
+        advanceCurrencyCursor(source, { space: SOURCE });
+
+        expect(toldSince(SPACE, between)).toEqual([]);
       });
 
       it("tells a registration that names a seq below the source's cursor the seq of the newest revision since that wrote a registered path, the seq it named where none did, and the head where the revisions between pass the bound (test 26)", () => {
