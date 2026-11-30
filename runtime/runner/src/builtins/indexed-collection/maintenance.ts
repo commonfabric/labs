@@ -6,7 +6,6 @@
  * with it.
  */
 
-import { sqlAffinity } from "@commonfabric/memory/sqlite/columns";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 
 import type { Cell } from "../../cell.ts";
@@ -37,6 +36,14 @@ import {
 /** A value a mirrored column holds. */
 export type IndexedColumnValue = string | number | null;
 
+/**
+ * An affinity a column shows on a stored row: `numeric` for a column that
+ * stores the text of a number as that number, as a column of integer, real
+ * or numeric affinity does, and `text` for one that stores a number as its
+ * text.
+ */
+export type ColumnAffinity = "numeric" | "text";
+
 /** What a collection's tables hold, or should hold, for one member. */
 export interface MemberRows {
   /** The kind the member is one of. */
@@ -47,6 +54,13 @@ export interface MemberRows {
 
   /** Column values, in the kind's column order. */
   values: IndexedColumnValue[];
+
+  /**
+   * For rows read from the database, the affinity each column shows on them,
+   * in the kind's column order, as `columnAffinitySql()` reads it: `null`
+   * where the stored value does not show one.
+   */
+  affinities?: (ColumnAffinity | null)[];
 
   /** Referenced cells per relation, in the kind's relation order. */
   relations: string[][];
@@ -231,42 +245,125 @@ export function nextMaintenanceRevision(): string {
   return `${REVISION_ORIGIN}:${++revisionCount}`;
 }
 
-/** A whole number written in decimal digits, as SQLite reads one. */
-const WHOLE_NUMBER_RE = /^(?:0|-?[1-9]\d*)$/;
+/**
+ * Returns the SQL expression reading the affinity the column `column` shows
+ * on a row: `numeric` where the row holds a number equal to its own text,
+ * `text` where it holds text equal to the number it reads as, and `NULL`
+ * otherwise. The text and the number are built with no affinity of their
+ * own, and comparing the column with such an operand applies the column's
+ * affinity to it, as storing a value in the column does. So the first holds
+ * in a column of integer, real or numeric affinity and the second in one of
+ * text affinity. Neither holds in a column of blob affinity, which converts
+ * nothing, nor for a number whose text, which SQLite writes with 15
+ * significant digits, reads as another number, nor for text other than the
+ * text SQLite writes for the number it reads as.
+ *
+ * A column keeps the type it was created with when a declaration gives it
+ * another, so its affinity is read off a stored value rather than the
+ * declaration.
+ */
+export function columnAffinitySql(column: string): string {
+  const name = quote(column);
+  return `CASE WHEN ${name} IS NOT (CAST(${name} AS TEXT) || '') ` +
+    `OR ${name} IS NOT (CAST(${name} AS NUMERIC) + 0) THEN NULL ` +
+    `WHEN typeof(${name}) = 'text' THEN 'text' ` +
+    `WHEN typeof(${name}) IN ('integer', 'real') THEN 'numeric' END`;
+}
 
 /**
- * Returns `values` as the columns declared `sqlTypes` hold them once stored,
- * each type at the position of its value. A column's affinity can store
- * another value than the one bound: a whole number written as text becomes
- * that number in a column of integer, real or numeric affinity, and a whole
- * number becomes its digits in a column of text affinity. Rows read back from
- * the database hold the stored form, so a member's rows are compared in it,
- * or a re-read would find a difference where nothing changed and write the
- * row again.
+ * Text SQLite reads as a number, capturing the literal it reads: whitespace,
+ * then an optional sign and decimal digits with an optional fraction and an
+ * optional exponent, then whitespace. Hexadecimal is not read as a number.
+ */
+const NUMBER_TEXT_RE =
+  /^[ \t\n\v\f\r]*([+-]?(?=\.?\d)\d*(?:\.\d*)?(?:[eE][+-]?\d+)?)[ \t\n\v\f\r]*$/;
+
+/** Significant digits SQLite writes the text of a real number with. */
+const REAL_TEXT_DIGITS = 15;
+
+/** The smallest number a JavaScript number holds at full precision. */
+const SMALLEST_NORMAL_NUMBER = 2 ** -1022;
+
+/**
+ * Returns `values` as their columns store them, given the affinity each
+ * column showed on the member's stored row, at the position of its value.
+ * Rows read back from the database hold the stored form, so a member's rows
+ * are compared in it, or a re-read would find a difference where nothing
+ * changed and write the row again.
  *
- * Only those two conversions are made, and only for a number every digit of
- * which a JavaScript number holds. Any other value is returned as it is, as
- * is every value of a column whose type is not known. A conversion SQLite
- * makes that this does not costs a re-read one write of an unchanged row.
+ * A value is converted only where the conversion gives the value read back.
+ * In a column of `numeric` affinity, text of a number with at most 15
+ * significant digits becomes that number, unless it is a whole number past
+ * ±(2^53 - 1), or a number so close to zero that a JavaScript number does
+ * not hold it at full precision. In a column of `text` affinity, a whole
+ * number within ±(2^53 - 1) becomes its digits, and a fraction with at most
+ * 15 significant digits, from 10^-4 up to 10^15, its decimal text. Any other
+ * value is returned as it is, as is every value of a column whose affinity
+ * is not known. Such a value, where its column stores it in another form,
+ * compares as changed, which costs each re-read one write of an unchanged
+ * row and never a wrong value.
  */
 export function storedColumnValues(
   values: readonly IndexedColumnValue[],
-  sqlTypes: readonly (string | undefined)[],
+  affinities: readonly (ColumnAffinity | null | undefined)[],
 ): IndexedColumnValue[] {
   return values.map((value, at) => {
-    const sqlType = sqlTypes[at];
-    if (sqlType === undefined) return value;
-    const affinity = sqlAffinity(sqlType);
-    if (affinity === "text") {
-      return typeof value === "number" && Number.isSafeInteger(value)
-        ? String(value)
-        : value;
+    const affinity = affinities[at];
+    if (affinity === "numeric" && typeof value === "string") {
+      return storedNumberOf(value) ?? value;
     }
-    if (affinity === "blob" || typeof value !== "string") return value;
-    if (!WHOLE_NUMBER_RE.test(value)) return value;
-    const whole = Number(value);
-    return Number.isSafeInteger(whole) ? whole : value;
+    if (affinity === "text" && typeof value === "number") {
+      return storedTextOf(value) ?? value;
+    }
+    return value;
   });
+}
+
+/**
+ * Helper for `storedColumnValues()`, which returns the number a column of
+ * numeric affinity stores `text` as, where that is the number read back, and
+ * `undefined` otherwise.
+ */
+function storedNumberOf(text: string): number | undefined {
+  const literal = NUMBER_TEXT_RE.exec(text)?.[1];
+  if (literal === undefined) return undefined;
+  const digits = significantDigits(literal);
+  // Zero is stored without its sign.
+  if (digits === 0) return 0;
+  if (digits > REAL_TEXT_DIGITS) return undefined;
+  const number = Number(literal);
+  if (!(Math.abs(number) >= SMALLEST_NORMAL_NUMBER)) return undefined;
+  if (!Number.isFinite(number)) return undefined;
+  if (Number.isInteger(number) && !Number.isSafeInteger(number)) {
+    return undefined;
+  }
+  return number;
+}
+
+/**
+ * Helper for `storedColumnValues()`, which returns the text a column of text
+ * affinity stores `number` as, where that is the text read back, and
+ * `undefined` otherwise. SQLite writes a whole number with its digits, and a
+ * fraction rounded to 15 significant digits, in decimal from 10^-4 up to
+ * 10^15. That is the text JavaScript writes for a fraction in that range
+ * that has no more digits.
+ */
+function storedTextOf(number: number): string | undefined {
+  if (Number.isSafeInteger(number)) return String(number);
+  const magnitude = Math.abs(number);
+  if (!(magnitude >= 1e-4 && magnitude < 1e15)) return undefined;
+  const text = String(number);
+  return significantDigits(text) <= REAL_TEXT_DIGITS ? text : undefined;
+}
+
+/**
+ * Helper for the conversions, which counts the significant digits of the
+ * decimal literal `literal`: the digits before its exponent, less leading
+ * and trailing zeros.
+ */
+function significantDigits(literal: string): number {
+  return literal.replace(/[eE].*$/, "").replace(/\D/g, "")
+    .replace(/^0+/, "").replace(/0+$/, "").length;
 }
 
 /**

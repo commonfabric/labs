@@ -570,6 +570,30 @@ describe("indexed-collection", () => {
 
       expect(await rev()).toBe(before);
     });
+
+    it("keeps the value a column stores, when a declaration gives the column another type", async () => {
+      // The column keeps the type it was created with, under which text stays
+      // text, whatever a column of the declared type would store.
+      await declare({ columns: { title: "text", rank: "blob" } });
+      await addTopic("a", { rank: "12" as unknown as number });
+      await redeclare({ columns: { title: "text", rank: "integer" } });
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+    });
+
+    it("leaves the database unwritten for an unchanged member, when a declaration gives a column another type", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addTopic("a", { rank: 12 });
+      await redeclare({ columns: { title: "text", rank: "text" } });
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
   });
 
   describe("projectMember()", () => {
@@ -886,6 +910,35 @@ describe("indexed-collection", () => {
       await addRanked(12);
       expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
         .toEqual([{ rank: "12", type: "text" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when text an integer column reads as a number in another form did not change", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      const ranks = ["+12", " 12", "012", "1e3", "3.0", "1.5", "-0", ".5"];
+      for (const [at, rank] of ranks.entries()) {
+        await addTopic(`t${at}`, { rank: rank as unknown as number });
+      }
+      expect(
+        await rows("SELECT rank FROM topics WHERE typeof(rank) = 'text'"),
+      ).toEqual([]);
+      const before = await rev();
+      await commit((tx) => {
+        for (const at of ranks.keys()) {
+          topic(`t${at}`, tx).key("body").set("unmirrored");
+        }
+      });
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a fraction in a text column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "text" } });
+      await addRanked(1.5);
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: "1.5" }]);
       const before = await rev();
       await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
 

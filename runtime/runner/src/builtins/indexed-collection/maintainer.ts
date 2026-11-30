@@ -18,7 +18,6 @@ import {
   indexedCollectionDeclaration,
   type IndexedCollectionDescriptor,
   indexedCollectionDescriptorOf,
-  type IndexedKindDescriptor,
   MEMBER_COLUMN,
   MEMBER_DEPS_TABLE,
   recordedIndexedCollectionDeclaration,
@@ -26,6 +25,8 @@ import {
   TARGET_COLUMN,
 } from "./definition.ts";
 import {
+  type ColumnAffinity,
+  columnAffinitySql,
   type IndexedColumnValue,
   type MemberRows,
   moveMemberRows,
@@ -750,12 +751,11 @@ export class IndexedCollectionMaintainer {
       );
       return;
     }
-    const declared: unknown = this.#runtime.getCellFromLink(
-      handle,
-      undefined,
-      tx,
-    ).getRaw({ lastNode: "value" });
-    const descriptor = indexedCollectionDescriptorOf(declared);
+    const descriptor = indexedCollectionDescriptorOf(
+      this.#runtime.getCellFromLink(handle, undefined, tx).getRaw({
+        lastNode: "value",
+      }),
+    );
     if (descriptor === undefined) return;
     for (const previous of event.members) {
       // One member that cannot be read leaves the others of its batch to be
@@ -769,11 +769,12 @@ export class IndexedCollectionMaintainer {
           kind,
           this.#memberCell(previous, tx),
         );
-        // `previous` holds what the database stores, so the member is
-        // compared, and written, in that form.
+        // `previous` holds what the database stores, and the affinity each
+        // column showed on it, so the member is compared, and written, in
+        // that form.
         rows.values = storedColumnValues(
           rows.values,
-          columnTypesOf(declared, kind),
+          previous.affinities ?? [],
         );
         if (rows.member !== previous.member) {
           // A member added by the transaction that created it was stored
@@ -796,27 +797,6 @@ export class IndexedCollectionMaintainer {
  */
 function memberId(rows: MemberRows): string {
   return `${rows.kind}\n${rows.member}`;
-}
-
-/**
- * Helper for `#maintain()`, which returns the SQLite type each column of
- * `kind` is declared with on the handle value `handle`, in the kind's column
- * order, and `undefined` for a column whose type the handle does not state.
- */
-function columnTypesOf(
-  handle: unknown,
-  kind: IndexedKindDescriptor,
-): (string | undefined)[] {
-  const tables = isPlainObject(handle) ? handle.tables : undefined;
-  const table = isPlainObject(tables) ? tables[kind.table] : undefined;
-  const columns = isPlainObject(table) ? table.properties : undefined;
-  return kind.columns.map((name) => {
-    const column = isPlainObject(columns) && Object.hasOwn(columns, name)
-      ? columns[name]
-      : undefined;
-    const sqlType = isPlainObject(column) ? column.sqlType : undefined;
-    return typeof sqlType === "string" ? sqlType : undefined;
-  });
 }
 
 /** Helper for `#drain()`, which reads the wire form of a handle value. */
@@ -858,7 +838,8 @@ function allMembersSql(descriptor: IndexedCollectionDescriptor): string {
 /**
  * Returns the query that selects every row the collection holds for the
  * members `selection` returns: part `0` carries a member's column values as a
- * JSON list, part `n` a reference of the relation at position `n - 1`, and
+ * JSON list, and as `affinity` the affinity each column shows on them as
+ * another, part `n` a reference of the relation at position `n - 1`, and
  * part `-1` a document the member was read from.
  */
 function memberRowsSql(
@@ -870,17 +851,21 @@ function memberRowsSql(
     return [
       `SELECT '${kind}' AS kind, 0 AS part, ${
         q(MEMBER_COLUMN)
-      } AS member, json_array(${own.columns.map(q).join(", ")}) AS value FROM ${
-        q(own.table)
-      } WHERE ${q(MEMBER_COLUMN)} IN (${selected})`,
+      } AS member, json_array(${
+        own.columns.map(q).join(", ")
+      }) AS value, json_array(${
+        own.columns.map(columnAffinitySql).join(", ")
+      }) AS affinity FROM ${q(own.table)} WHERE ${
+        q(MEMBER_COLUMN)
+      } IN (${selected})`,
       ...own.relations.map((name, at) =>
         `SELECT '${kind}', ${at + 1}, ${q(SOURCE_COLUMN)}, ${
           q(TARGET_COLUMN)
-        } FROM ${q(own.relationTables[name])} WHERE ${
+        }, NULL FROM ${q(own.relationTables[name])} WHERE ${
           q(SOURCE_COLUMN)
         } IN (${selected})`
       ),
-      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc FROM ${
+      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc, NULL FROM ${
         q(MEMBER_DEPS_TABLE)
       } WHERE kind = '${kind}' AND ${q(MEMBER_COLUMN)} IN (${selected})`,
     ];
@@ -895,11 +880,12 @@ function groupMemberRows(
 ): MemberRows[] {
   const members = new Map<string, MemberRows>();
   for (const row of rows) {
-    const { kind, part, member, value } = row as {
+    const { kind, part, member, value, affinity } = row as {
       kind: string;
       part: number;
       member: string;
       value: string;
+      affinity: string;
     };
     const key = `${kind}\n${member}`;
     let entry = members.get(key);
@@ -915,6 +901,7 @@ function groupMemberRows(
     }
     if (part === 0) {
       entry.values = JSON.parse(value) as IndexedColumnValue[];
+      entry.affinities = JSON.parse(affinity) as (ColumnAffinity | null)[];
     } else if (part === -1) {
       entry.deps.push(value);
     } else {

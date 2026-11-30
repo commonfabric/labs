@@ -274,12 +274,30 @@ A member none of whose rows differ is written nowhere. A write to an unmirrored
 field of a member leaves the database, and every query over it, untouched.
 
 The comparison is made in the form a column stores a value in, since a
-column's affinity can store another value than the member holds: a whole
-number written as text is stored as that number in an `integer` or `real`
-column, and a whole number as its digits in a `text` column. A value SQLite
-converts in any other way, a fraction written as text among them, compares as
-changed on every re-read, which writes its unchanged row again and re-runs the
-collection's queries.
+column's affinity can store another value than the member holds: text SQLite
+reads as a number is stored as that number in a column of `integer`, `real` or
+`numeric` affinity, and a number as its text in a column of `text` affinity.
+A column keeps the type it was created with when a later declaration gives it
+another, so the affinity is read off the member's stored row rather than the
+declaration. Comparing a column with a value that has no affinity applies the
+column's affinity to that value, so a stored number that compares equal to its
+own text shows a numeric affinity, and stored text that compares equal to the
+number it reads as shows `text` affinity. A value whose row shows neither, as
+in a `blob` column, is compared as it is.
+
+A conversion is predicted only where it gives the value read back. In a column
+of numeric affinity that is text of a number with at most 15 significant
+digits, unless the number is whole and past ±(2^53 − 1), or too close to zero
+for a JavaScript number to hold at full precision. In a column of `text`
+affinity it is a whole number within ±(2^53 − 1), and a fraction with at most
+15 significant digits from 10^-4 up to 10^15. The rows are read back as JSON,
+which writes a `real` value with 15 significant digits. A conversion that reads
+back as the value the member holds, a whole number in a `real` column among
+them, compares as unchanged. A value read back as another value without a
+prediction, such as text of a number with more significant digits, or a
+number with more than 15 in a `real` column, compares as changed on every
+re-read, which writes its unchanged row again and re-runs the collection's
+queries.
 
 `member_deps` is what makes this proportional to the change. Reading a
 member's field usually crosses several documents, since a piece's result links
@@ -522,7 +540,8 @@ What it does not:
 
 - **A column or relation removed** stops being written. Its column or table
   stays, holding what it held.
-- **A column's type changed** does not alter the existing column.
+- **A column's type changed** does not alter the existing column, which goes
+  on storing values under the type it was created with.
 - **A column that cannot be added to a table holding rows**, one declared
   `not null` with no default, is refused, and writes to the collection fail
   until the declaration is corrected.
