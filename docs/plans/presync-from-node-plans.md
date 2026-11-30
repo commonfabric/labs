@@ -69,15 +69,20 @@ result cell under the child's result schema, and nothing of its inputs. Each
 plan's write targets are synced under the schema their output binding
 carries. Beside the plans it names the argument document whole under no
 schema, the derived internal cells of the pattern and of every nested
-instance, the result under the pattern's result schema, the result's `[UI]`
-where the pattern returns one and that schema does not declare it, and the
-policy manifests the pattern names. Once those have landed it names what the
+instance, the result under the pattern's result schema with the positions
+its author declared opaque kept opaque (`resultLoadSchemaFor()`), the
+result's `[UI]` where the pattern returns one and that schema does not
+declare it, and the policy manifests the pattern names. A pattern's result
+schema describes an opaque position by the shape of what the position refers
+to, which is what a reader of the result is given, so a load under that
+schema as it stands reads every document such references name. Once those have landed it names what the
 plans' reads reach in other spaces (`#syncCrossSpaceReads`), the list
 coordinators' children and the cells those children own
 (`#syncResumeListChildren`), and what the nested instances' nodes read
 (`#syncResumeInstanceNodes`). Last, it names root-only the documents the
 stored argument links to directly in its own space and scope, and the result
-document owning each (`#syncStoredArgumentLinkTargets`).
+document owning each (`#syncStoredArgumentLinkTargets`), leaving out a link
+at a position the pattern's argument schema declares opaque.
 
 `#syncResumeInstanceNodes` works level by level. Each round plans every
 nested instance whose `argument` meta link has become readable and syncs
@@ -232,7 +237,10 @@ presence and stops, so no depth constant stands in for that.
 
 The server walk crosses `asCell` positions as it crosses any other: the
 query traversal runs with `traverseCells` on, and only an `opaque` cell stops
-it, so a handle's document is delivered with the rest. `presyncInputs`
+it, so a handle's document is delivered with the rest. A write-only handle
+is the exception on the client's side: its link target is asked for as a
+document under no schema (`selectorSchemaForLink()`), since its holder reads
+nothing through it and a write needs only the document it lands in. `presyncInputs`
 therefore collapses to the same call over the inputs with the event folded
 in; its handle collection goes.
 

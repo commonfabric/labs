@@ -671,10 +671,12 @@ function factoryFromPattern<T, R>(
     result,
     nodes: serializedNodes,
   };
-  resultLoadSchemas.set(
-    pattern.resultSchema as object,
-    sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.Unread),
-  );
+  if (isObjectOrArray(pattern.resultSchema)) {
+    resultLoadSchemas.set(
+      pattern.resultSchema,
+      sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.Unread),
+    );
+  }
   freezePartialCauses(pattern);
 
   const makePatternFactory = (
