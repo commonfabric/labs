@@ -4752,10 +4752,13 @@ const scopedResidencyPrincipal = (
 // `derived` ones — see `pureLinkContainerPaths`.
 // A `FabricPrimitive` is a content leaf like any other: its state is private,
 // so enumerating it finds no members and would classify a byte blob as
-// pure structure. A `FabricInstance` is refused rather than classified.
+// pure structure. A `FabricInstance` is content too, an error's message for
+// one, so it takes the covering stamp. That answer needs no descent, so the
+// walk gives it rather than refusing the instance and crashing the commit.
 const isPureLinkStructure = (value: unknown): boolean => {
   if (value === undefined) return true;
   if (isPrimitiveCellLink(value)) return true;
+  if (value instanceof FabricInstance) return false;
   if (Array.isArray(value)) {
     return value.every((member) => isPureLinkStructure(member));
   }
