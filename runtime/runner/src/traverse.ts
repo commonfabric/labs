@@ -5516,8 +5516,9 @@ export class SchemaObjectTraverser<V extends FabricValue>
    *
    * Between slices the traversal holds its place in this instance, in its
    * context, and in its transaction, so nothing else may use any of them
-   * until it has run to its end. A caller that gives the traversal up calls
-   * `return()`, which ends each position still in progress.
+   * until it has run to its end. A traversal given up part way leaves the
+   * positions it had begun open and the schema tracker holding records whose
+   * reach it did not walk, so its caller discards all of them with it.
    */
   *traverseInSlices(
     doc: IMemorySpaceValueAttestation,
@@ -5595,8 +5596,7 @@ export class SchemaObjectTraverser<V extends FabricValue>
   /**
    * Like `#runTraversal()`, except that it yields wherever `pause()` returns
    * `true` as `traversal` hands a position over, adding the time until it is
-   * resumed to `clock.paused`. Given up by `return()` or `throw()` while it
-   * waits, it ends each traversal still waiting, innermost first.
+   * resumed to `clock.paused`.
    */
   *#runTraversalInSlices(
     traversal: Traversal,
@@ -5607,58 +5607,37 @@ export class SchemaObjectTraverser<V extends FabricValue>
     let current = traversal;
     let resumeWith: TraverseResult<FabricValue> | undefined;
     let thrown: { error: unknown } | undefined;
-    let settled = false;
-    try {
-      for (;;) {
-        let step: IteratorResult<Traversal, TraverseResult<FabricValue>>;
-        try {
-          step = thrown !== undefined
-            ? current.throw(thrown.error)
-            : resumeWith === undefined
-            ? current.next()
-            : current.next(resumeWith);
-        } catch (error) {
-          const caller = waiting.pop();
-          if (caller === undefined) {
-            settled = true;
-            throw error;
-          }
-          current = caller;
-          resumeWith = undefined;
-          thrown = { error };
-          continue;
-        }
-        thrown = undefined;
-        if (step.done) {
-          const caller = waiting.pop();
-          if (caller === undefined) {
-            settled = true;
-            return step.value;
-          }
-          current = caller;
-          resumeWith = step.value;
-        } else {
-          waiting.push(current);
-          this.#nativeDepthHandoffs++;
-          current = step.value;
-          resumeWith = undefined;
-          if (pause()) {
-            const pausedAt = performance.now();
-            yield;
-            clock.paused += performance.now() - pausedAt;
-          }
-        }
+    for (;;) {
+      let step: IteratorResult<Traversal, TraverseResult<FabricValue>>;
+      try {
+        step = thrown !== undefined
+          ? current.throw(thrown.error)
+          : resumeWith === undefined
+          ? current.next()
+          : current.next(resumeWith);
+      } catch (error) {
+        const caller = waiting.pop();
+        if (caller === undefined) throw error;
+        current = caller;
+        resumeWith = undefined;
+        thrown = { error };
+        continue;
       }
-    } finally {
-      if (!settled) {
-        // The traversal handed over last has not begun, and ends as it is.
-        for (
-          let ending = waiting.pop();
-          ending !== undefined;
-          ending = waiting.pop()
-        ) {
-          // The value given to `return()` is one nothing reads.
-          ending.return({ ok: null });
+      thrown = undefined;
+      if (step.done) {
+        const caller = waiting.pop();
+        if (caller === undefined) return step.value;
+        current = caller;
+        resumeWith = step.value;
+      } else {
+        waiting.push(current);
+        this.#nativeDepthHandoffs++;
+        current = step.value;
+        resumeWith = undefined;
+        if (pause()) {
+          const pausedAt = performance.now();
+          yield;
+          clock.paused += performance.now() - pausedAt;
         }
       }
     }

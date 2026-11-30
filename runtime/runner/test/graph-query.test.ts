@@ -2066,8 +2066,7 @@ describe("graph-query", () => {
         expect(slices.next().done).toBe(true);
       });
 
-      it("records a later visit as a new walk does after a walk given up part way", () => {
-        const expected = visited(boardDocuments(), "of:elsewhere");
+      it("ends where it stands when given up by `return()`", () => {
         const walked = reportingWalk(boardDocuments());
         const slices = walked.walk.visitInSlices(
           documentFor(walked.manager, "of:board"),
@@ -2077,17 +2076,11 @@ describe("graph-query", () => {
           "root",
         );
         for (let i = 0; i < 25; i++) expect(slices.next().done).toBe(false);
+        const before = walked.reports.length;
 
         expect(slices.return().done).toBe(true);
-        const before = walked.reports.length;
-        walked.walk.visit(
-          documentFor(walked.manager, "of:elsewhere"),
-          { path: ["value"], schema: board },
-          undefined,
-          "root",
-        );
-
-        expect(walked.reports.slice(before)).toEqual(expected.reports);
+        expect(slices.next().done).toBe(true);
+        expect(walked.reports.length).toBe(before);
       });
     });
   });

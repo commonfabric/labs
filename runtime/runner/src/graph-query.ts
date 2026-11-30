@@ -654,7 +654,9 @@ export class GraphQueryWalk {
    *
    * Between slices the walk holds its place in this instance, so nothing
    * else may use the instance, its schema tracker or its memo until the walk
-   * has run to its end. A caller that gives the walk up calls `return()`.
+   * has run to its end. A walk given up part way leaves the tracker holding
+   * records whose reach it did not walk, so its caller discards the
+   * instance, the tracker and the memo with it.
    */
   *visitInSlices(
     document: IAttestation,
