@@ -665,7 +665,7 @@ function factoryFromPattern<T, R>(
     ),
     resultSchema: sanitizeAndFreezeSchemaForLinks(
       resultSchema,
-      KeepAsCell.OnlyStream,
+      KeepAsCell.Unread,
     ),
     ...(derivedInternalCells.length > 0 ? { derivedInternalCells } : {}),
     result,
@@ -858,16 +858,20 @@ function factoryFromPattern<T, R>(
 /**
  * The result schema each pattern's author declared, every handle still
  * marked, by the pattern's `resultSchema`. A pattern's `resultSchema` is
- * what a reader of the result gets, and it describes an opaque position by
- * the shape of what the position refers to, so a load under it reads every
- * document those references name.
+ * what a reader of the result gets, sanitized with `KeepAsCell.Unread`: it
+ * keeps the marker on a stream, a database handle, an opaque position, and a
+ * scoped cell handle that trusted pattern code marks to keep, and drops the
+ * others, so a load under it stops at an opaque position and does not read
+ * the document the reference names.
  */
 const declaredResultSchemas = new WeakMap<object, JSONSchema>();
 
 /**
  * The schema to load a result under, given the `resultSchema` of the pattern
- * that made it: the declared schema with its opaque positions still marked,
- * or `resultSchema` itself for a pattern no builder in this realm made.
+ * that made it: the declared schema sanitized the way `resultSchema` is
+ * (`KeepAsCell.Unread`), or `resultSchema` itself for a pattern no builder in
+ * this realm made. Both keep the marker on a stream, a database handle and an
+ * opaque position, so a load under either stops at the same positions.
  *
  * The strip is made on each call and not kept here. It can re-externalize a
  * schema document it changes, which mints a reference good for one epoch of

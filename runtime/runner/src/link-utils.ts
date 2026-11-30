@@ -501,13 +501,16 @@ const declaredStreamSchemas = new WeakMap<object, JSONSchema>();
 export enum KeepAsCell {
   // Strip all asCell entries (cell, opaque, and stream).
   None = "None",
-  // Keep the asCell entry only when it's a stream or a database handle: the
-  // two kinds a result publishes as a capability rather than as a value.
+  // Keep the asCell entry whole when its outer handle is a stream or a
+  // database handle, the two kinds a result publishes as a capability rather
+  // than as a value, or is a scoped cell handle that trusted pattern code
+  // marks to keep (`__ctPreservePatternResultCell`). Strip every other entry.
   OnlyStream = "OnlyStream",
-  // Keep what `OnlyStream` keeps, and an opaque entry beside it: the form a
-  // load of a result takes, since an opaque position is a reference its
-  // holder does not read through, and a load that follows it reads documents
-  // nobody asked for.
+  // Keep what `OnlyStream` keeps, and of any other entry the handles from its
+  // first opaque one inward, so `["cell", "opaque"]` keeps `["opaque"]`: the
+  // form a pattern's result schema takes, since an opaque position is a
+  // reference its holder does not read through, and a load or a read that
+  // follows it reads documents nobody asked for.
   Unread = "Unread",
   // Keep the entire asCell entry (preserves cell, opaque, and stream).
   All = "All",
