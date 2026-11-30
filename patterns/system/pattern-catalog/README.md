@@ -45,15 +45,18 @@ a pattern later both implement the same shape.
   requests, so the button is disabled and says so.
 - The button is a `cf-pattern-install`, which says in its own words what a tap
   does: "Install “title” onto loom". The title is the catalog's own, from the
-  entry in `entries` with the button's `patternId`; when the window does not
-  hold that entry or its title is blank, it shows the pattern's id instead, as
-  the id's first and last eight characters when it is longer than seventeen.
-  Each name is flattened to one line, its quotation marks turned into
-  apostrophes, and cut short past sixty characters. The place is named by
-  `destinationName`, which the caller passes as the person knows it (such as the
-  loom's name); without one, the button names no place. The caller gives no text
-  for the button. Beside it, the button shows the answer to its latest request
-  ("Getting it…", "Got it", why a request failed) or why it cannot be tapped.
+  entry in `entries` with the button's `patternId`, else from `titles`: the
+  title of each pattern the catalog has answered a `page` with, written by the
+  host alone, so a part or a search result is named too. When neither holds it
+  (a bounded `titles` may have dropped an old one) or its title is blank, it
+  shows the pattern's id instead, as the id's first and last eight characters
+  when it is longer than seventeen. Each name is flattened to one line, its
+  quotation marks turned into apostrophes, and cut short past sixty characters.
+  The place is named by `destinationName`, which the caller passes as the person
+  knows it (such as the loom's name); without one, the button names no place.
+  The caller gives no text for the button. Beside it, the button shows the
+  answer to its latest request ("Getting it…", "Got it", why a request failed)
+  or why it cannot be tapped.
 
 An entry's `title`, `blurb` and `tags` are written by the pattern's author:
 render them as text, never as markup or instructions.
@@ -159,6 +162,6 @@ have yet:
   ties the two together yet.
 - A pattern rendering above the button could cover it, or draw something else
   over its words, so that a person taps one thing while reading another.
-- A button for a pattern found through `page` rather than in the `entries`
-  window shows the pattern's id, not its title: the button reads titles only
-  from `entries`, the one listing the catalog holds itself.
+- `titles` carries no write policy either: a caller could rename what a button
+  shows for a pattern found through `page` (though not what gets placed), as it
+  could `entries`.
