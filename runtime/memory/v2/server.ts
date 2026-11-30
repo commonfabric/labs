@@ -876,6 +876,9 @@ export const DEFAULT_WATCH_WALK_SLICE_MS = 16;
  * (`Server.#trackGraphInSlices()`), from the first of them to the last.
  */
 type SlicedWalk = {
+  /** How long a slice is and how the walks give up the thread. */
+  readonly yield: WatchWalkYield;
+
   /** When the slice being run began. */
   sliceStart: number;
 
@@ -4336,8 +4339,8 @@ export class Server {
        * Experimental: has the walk of a `session.watch.set` give up the
        * thread between slices, so that one large walk does not hold every
        * other session of this server up until it ends
-       * (`docs/specs/memory-v2/04-protocol.md`, "Walking a watch set in
-       * slices"). Off unless given.
+       * (`docs/specs/memory-v2/04-protocol.md`, section 4.11.2). Off unless
+       * given.
        */
       watchWalkYield?: WatchWalkYield;
 
@@ -10729,8 +10732,10 @@ export class Server {
    * (`watchWalkYield`), and returns `undefined` where it does not.
    */
   #beginSlicedWalk(session: SessionState): SlicedWalk | undefined {
-    if (this.options.watchWalkYield === undefined) return undefined;
+    const { watchWalkYield } = this.options;
+    if (watchWalkYield === undefined) return undefined;
     return {
+      yield: watchWalkYield,
       sliceStart: performance.now(),
       waitedMs: 0,
       turns: 0,
@@ -11514,9 +11519,9 @@ export class Server {
 
   /**
    * Helper for `evaluateWatchSet()`, which walks `query`'s roots as
-   * `trackGraph()` does, giving up the thread each time a slice of
-   * `watchWalkYield.sliceMs` is spent. Each time the walk is to go on it
-   * asks `sliced` whether the request still is, and throws what that throws.
+   * `trackGraph()` does, giving up the thread each time a slice is spent.
+   * Each time the walk is to go on it asks `sliced` whether the request
+   * still is, and throws what that throws.
    */
   async #trackGraphInSlices(
     space: string,
@@ -11526,7 +11531,7 @@ export class Server {
     options: TrackGraphOptions,
     sliced: SlicedWalk,
   ): Promise<ReturnType<typeof trackGraph>> {
-    const { sliceMs, turn = yieldToEventLoop } = this.options.watchWalkYield!;
+    const { sliceMs, turn = yieldToEventLoop } = sliced.yield;
     const steps = trackGraphInSlices(
       space,
       engine,
