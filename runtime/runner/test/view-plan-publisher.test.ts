@@ -2,7 +2,10 @@ import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
 
 import { Identity } from "@commonfabric/identity";
-import type { SessionViewInterest } from "@commonfabric/memory/v2";
+import {
+  resolveScopeKey,
+  type SessionViewInterest,
+} from "@commonfabric/memory/v2";
 import {
   afterEach,
   beforeEach,
@@ -12,11 +15,13 @@ import {
 
 import { COMPONENT_READ_CONTRACT_VERSION } from "../src/component-read-contract.ts";
 import { ViewPlanPublisher } from "../src/executor/view-plan-publisher.ts";
+import { isNormalizedFullLink } from "../src/link-types.ts";
 import { toMemorySpaceAddress } from "../src/link-utils.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import type { EventHandler } from "../src/scheduler/types.ts";
 import { rendererVDOMSchema } from "../src/schemas.ts";
 import { Runtime } from "../src/runtime.ts";
+import type { SpaceReplica } from "../src/storage/v2.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { viewInputFingerprint } from "../src/view-input-basis.ts";
 import type { ViewExecutionNode } from "../src/view-replication.ts";
@@ -82,7 +87,8 @@ describe("view plan publisher", () => {
         writes: [toMemorySpaceAddress(output.getAsNormalizedFullLink())],
       },
     }];
-    const interests = stub(server, "viewInterestsForSpace", () => [interest]);
+    const views = [interest];
+    const interests = stub(server, "viewInterestsForSpace", () => [...views]);
     const observations = stub(
       runtime.scheduler,
       "viewExecutionNodes",
@@ -105,6 +111,7 @@ describe("view plan publisher", () => {
       interest,
       nodes,
       interests,
+      views,
       observations,
       publications,
       reads,
@@ -740,6 +747,154 @@ describe("view plan publisher", () => {
     expect(other.producers).toEqual(first.producers);
     expect(fixture.publications.calls[2].args[1].sessionId).toBe("other");
   });
+
+  it("reuses an attached viewer's identity-free render on a later publication", async () => {
+    await publish();
+    const walked = () =>
+      fixture.links.calls.filter(({ args }) => args[1] === rendererVDOMSchema)
+        .length;
+    const first = walked();
+    expect(first).toBeGreaterThan(0);
+    fixture.views.push({
+      ...fixture.interest,
+      handle: {
+        ...fixture.interest.handle,
+        sessionId: "later",
+        sessionEpoch: "later",
+      },
+    });
+    await publish();
+    expect(walked()).toBe(first);
+    expect(fixture.publications.calls).toHaveLength(2);
+    expect(fixture.publications.calls[1].args[2]).toEqual(
+      fixture.publications.calls[0].args[2],
+    );
+
+    fixture.publisher.releaseSession(fixture.interest.handle.sessionId);
+    fixture.views.shift();
+    await fixture.runtime.editWithRetry((tx) =>
+      fixture.root.withTx(tx).set({
+        type: "vnode",
+        name: "div",
+        props: {},
+        children: [fixture.hidden],
+      })
+    );
+    await publish();
+    expect(
+      fixture.publications.calls.at(-1)!.args[2].inputs?.map(({ id }) => id),
+    )
+      .toContain(fixture.hidden.getAsNormalizedFullLink().id);
+  });
+
+  for (const scope of ["user", "session"] as const) {
+    it(`shares a visible cell while resolving a ${scope}-scoped branch for each viewer`, async () => {
+      const { runtime, interest, root, output, hidden } = fixture;
+      const common = runtime.getCell(space, "shared child", undefined);
+      const other = {
+        ...interest,
+        principal: scope === "session"
+          ? interest.principal
+          : (await Identity.fromPassphrase("another viewer")).did(),
+        handle: {
+          ...interest.handle,
+          sessionId: "other",
+          sessionEpoch: "other",
+        },
+      };
+      const branch = runtime.getCell(
+        space,
+        "view branch",
+        undefined,
+        undefined,
+        scope,
+      );
+      await runtime.editWithRetry((tx) => {
+        common.withTx(tx).set("visible to both");
+        root.withTx(tx).set({
+          type: "vnode",
+          name: "div",
+          props: {},
+          children: [common, branch],
+        });
+      });
+      const replica = runtime.storageManager.open(space)
+        .replica as SpaceReplica;
+      replica.accessForTestingOnly.applySessionSync({
+        type: "sync",
+        fromSeq: 0,
+        toSeq: 1,
+        removes: [],
+        upserts: [interest, other].map((viewer, index) => ({
+          branch: "",
+          id: branch.getAsNormalizedFullLink().id,
+          scope,
+          scopeKey: resolveScopeKey(scope, {
+            principal: viewer.principal,
+            sessionId: viewer.handle.sessionId,
+          }),
+          seq: 1,
+          doc: {
+            value: {
+              type: "vnode",
+              name: "span",
+              props: {},
+              children: [(index === 0 ? output : hidden).getAsLink()],
+            },
+          },
+        })),
+      }, "integrate");
+      await publish();
+      const first = fixture.publications.calls.at(-1)!.args[2];
+      expect(first.inputs?.map((item) => item.id)).toContain(
+        output.getAsNormalizedFullLink().id,
+      );
+      expect(first.inputs?.map((item) => item.id)).not.toContain(
+        hidden.getAsNormalizedFullLink().id,
+      );
+      const commonWalks = () =>
+        fixture.links.calls.filter(({ args }) =>
+          args[1] === rendererVDOMSchema && isNormalizedFullLink(args[0]) &&
+          args[0].id === common.getAsNormalizedFullLink().id
+        ).length;
+      expect(commonWalks()).toBe(1);
+      fixture.views.push(other);
+      await publish();
+      const second = fixture.publications.calls.at(-1)!.args[2];
+      expect(commonWalks()).toBe(1);
+      expect(second.inputs?.map((item) => item.id)).toContain(
+        hidden.getAsNormalizedFullLink().id,
+      );
+      expect(second.inputs?.map((item) => item.id)).not.toContain(
+        output.getAsNormalizedFullLink().id,
+      );
+      fixture.views.shift();
+      const fresh = new ViewPlanPublisher();
+      try {
+        await fresh.publish(runtime, fixture.server, space);
+        expect(fixture.publications.calls.at(-1)!.args[2]).toEqual(second);
+      } finally {
+        fresh.dispose();
+      }
+
+      fixture.publisher.releaseSession(interest.handle.sessionId);
+      await runtime.editWithRetry((tx) =>
+        common.withTx(tx).set({
+          type: "vnode",
+          name: "span",
+          props: {},
+          children: [output],
+        })
+      );
+      await publish();
+      expect(
+        fixture.publications.calls.at(-1)!.args[2].inputs?.map((item) =>
+          item.id
+        ),
+      )
+        .toContain(output.getAsNormalizedFullLink().id);
+    });
+  }
 
   it("walks the UI again for a second session once publishing the first one's selection changed what the walk read", async () => {
     // Publishing a selection yields to the runtime, and a walk shared with

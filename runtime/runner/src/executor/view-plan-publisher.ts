@@ -69,7 +69,11 @@ type CachedView = {
   /** The session that holds the view. */
   sessionId: string;
 
-  render: ViewReadCache<ViewRenderReads>;
+  /** Space, mode, and roots identifying walks that may share cells. */
+  rootsKey: string;
+
+  /** The dependencies of a result borrowed in full, with no per-cell index. */
+  borrowed?: ViewReadCache<ViewRenderReads>;
 
   /** What the UI walk found at each visible cell, kept across walks. */
   walk: ViewRenderWalkMemo;
@@ -132,7 +136,7 @@ export class ViewPlanPublisher {
   #subscription: IStorageNotification = {
     next: (notification) => {
       for (const view of this.#views.values()) {
-        view.render.notify(notification);
+        view.borrowed?.notify(notification);
         view.walk.notify(notification);
         view.selection.notify(notification);
       }
@@ -162,10 +166,8 @@ export class ViewPlanPublisher {
    * view costs the serving runtime to hold, and nothing is planned for a
    * session while it is away. The selections published for its views stay,
    * so a session that comes back to an unchanged UI is walked again and has
-   * nothing published. The walk is the whole rendered tree, so a session
-   * whose connection drops and returns costs one walk each time it returns,
-   * unless the walk read nothing scoped to a user or a session, in which
-   * case one walk serves every session planned with it over the same roots.
+   * nothing published. On return it can replay the identity-free cells of
+   * another attached view of the same roots.
    *
    * While a plan is under way the walks are let go as the plan ends, unless
    * the session has come back by then (`retainSession()`): the plan may be
@@ -259,7 +261,6 @@ export class ViewPlanPublisher {
       runtime.storageManager.subscribe(this.#subscription);
     }
     const live = new Set<string>();
-    const attached = new Set<string>();
     let readUnanswered = false;
     const interests = await server.viewInterestsForSpace(space);
     // A read view holds demand and runs nothing, so it consumes no handler
@@ -274,24 +275,17 @@ export class ViewPlanPublisher {
       })),
     );
     const shared: SharedSelection[] = [];
-    // One UI walk serves every session viewing the same roots when it read
-    // no user- or session-scoped document: such a walk resolves nothing by
-    // identity, so it reads the same addresses under any. It serves while
-    // the cache of the view that walked it still holds it, since a document
-    // it read can change while an earlier view's selection is published.
-    const sharedRenders = new Map<string, {
-      render: ViewRenderReads;
-      cache: ViewReadCache<ViewRenderReads>;
-      /** The key of the view whose walk it is. */
-      key: string;
-    }>();
-    const identityFree = (render: ViewRenderReads): boolean =>
-      [...render.reads, ...render.shallowReads, ...render.bindings].every((
-        address,
-      ) => address.scope === undefined || address.scope === "space") &&
-      render.streams.every((stream) =>
-        stream.scope === undefined || stream.scope === "space"
-      );
+    // A publication can yield between views. Read the peer from the current
+    // cache when using it, since a notification can invalidate its walk.
+    const peers = new Map<string, string>();
+    const attached = new Set<string>();
+    for (const interest of interests) {
+      if (!interest.attached) continue;
+      const key = viewLifetimeKey(interest.handle);
+      attached.add(key);
+      const cached = this.#views.get(key);
+      if (cached !== undefined) peers.set(cached.rootsKey, key);
+    }
     const objectIds = new WeakMap<object, number>();
     let nextObjectId = 0;
     const objectId = (value: object): number => {
@@ -307,7 +301,6 @@ export class ViewPlanPublisher {
         logger.debug("detached-view", "Deferring planning for a detached view");
         continue;
       }
-      attached.add(key);
       if (view.mode === "read") {
         if (this.#published.has(key)) continue;
         if (!settled(handle)) {
@@ -337,7 +330,7 @@ export class ViewPlanPublisher {
       if (cache === undefined) {
         cache = {
           sessionId: handle.sessionId,
-          render: new ViewReadCache(identity),
+          rootsKey: JSON.stringify([space, view.mode, view.query.roots]),
           walk: new ViewRenderWalkMemo(identity),
           selection: new ViewReadCache(identity),
         };
@@ -361,24 +354,25 @@ export class ViewPlanPublisher {
               previous.log === node.log && previous.writes === node.writes;
           });
         logger.time(snapshotStart, "snapshot");
+        let render = cache.walk.render ?? cache.borrowed?.value;
         if (
-          cache.render.value !== undefined &&
+          render !== undefined &&
           cache.selection.value !== undefined && sameExecution
         ) continue;
         planStart = performance.now();
-        let render = cache.render.value;
         if (render === undefined) {
-          const rootsKey = `${view.mode}\n${JSON.stringify(view.query.roots)}`;
-          const walked = sharedRenders.get(rootsKey);
-          // The walk serves while the view that made it is still held: a
-          // cache that has been let go hears of no change, and so cannot say
-          // that the walk still stands.
-          if (
-            walked !== undefined && walked.cache.value === walked.render &&
-            this.#views.get(walked.key)?.render === walked.cache
-          ) {
-            render = walked.render;
+          const peerKey = peers.get(cache.rootsKey);
+          const peer = peerKey === undefined || peerKey === key
+            ? undefined
+            : this.#views.get(peerKey);
+          const peerRender = peer?.walk.render ?? peer?.borrowed?.value;
+          if (peerRender?.shareable) {
+            render = peerRender;
+            cache.walk.clear();
+            cache.borrowed ??= new ViewReadCache(identity);
+            cache.borrowed.set(render, render);
           } else {
+            cache.borrowed = undefined;
             const renderStart = performance.now();
             render = collectViewRenderReads(
               runtime,
@@ -386,17 +380,11 @@ export class ViewPlanPublisher {
               view,
               identity,
               cache.walk,
+              peer?.walk,
             );
             logger.time(renderStart, "render");
-            if (identityFree(render)) {
-              sharedRenders.set(rootsKey, {
-                render,
-                cache: cache.render,
-                key,
-              });
-            }
+            peers.set(cache.rootsKey, key);
           }
-          cache.render.set(render, render);
         }
         // A cross-space dependency requires its own authorized view subscription.
         const candidates = observed.filter((node) =>
