@@ -64,6 +64,7 @@ import {
   StorageManager,
 } from "../src/storage/v2.ts";
 import type { Signer } from "@commonfabric/memory/interface";
+import { clock } from "@commonfabric/test-support/fake-clock";
 import {
   afterEach,
   beforeEach,
