@@ -541,6 +541,26 @@ describe("indexed-collection", () => {
       ).toEqual([{ title: "a" }]);
     });
 
+    it("writes nothing for a declaration a second runtime reads with its keys in another order", async () => {
+      // A handle the runtime wrote enumerates its keys as written, and one
+      // loaded from the store enumerates them sorted. The paths below are
+      // written out of that order, so the runtime that declares the
+      // collection and the one that loads it read one declaration two ways.
+      const options: IndexedCollectionOptions = {
+        columns: {
+          title: "text",
+          rank: { type: "integer", path: ["rank"] },
+          body: { type: "text", path: ["body"] },
+        },
+      };
+      await declare(options);
+      await addTopic("a");
+      const before = await rev();
+      await redeclare(options);
+
+      expect(await rev()).toBe(before);
+    });
+
     it("writes nothing once the tables are up to the declaration", async () => {
       await declare({ columns: { title: "text" } });
       await addTopic("a");

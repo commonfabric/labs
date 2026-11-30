@@ -259,7 +259,8 @@ After that the member is followed by the `IndexedCollectionMaintainer` in
 `runtime/runner/src/builtins/indexed-collection/maintainer.ts`:
 
 1. It hears of every committed write: from the runtime's storage
-   notifications, and in a runtime that maintains listed collections also
+   notifications, of which a document's first load is not one, and in a
+   runtime that maintains listed collections also
    from the memory server's admitted commits, which report writes to
    documents that runtime never loaded. A serving runtime hears them from its
    space server's commit feed, and the toolshed's `IndexedCollectionHost`
@@ -498,7 +499,11 @@ declaring it, writing it, or reading it from the registry, it compares that
 record with the collection's declaration, and where they differ it brings the
 tables up to date. A runtime that already maintains the collection does the
 same once the collection's handle, which carries the declaration, is written
-with another declaration than the one it last brought the tables up to:
+with another declaration than the one it last brought the tables up to. Two
+declarations are compared with the keys of their objects in sorted order: a
+handle the runtime wrote enumerates its keys as written, and one loaded from
+the store enumerates them sorted, so the order says nothing about the
+declaration. Where they differ:
 
 1. A first write creates whatever table or index the declaration has gained,
    and adds the columns an existing table has gained.

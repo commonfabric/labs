@@ -15,11 +15,13 @@ import type {
 import { parseCfLinkToSigil } from "../sqlite/cf-link-codec.ts";
 import {
   COLLECTION_META_TABLE,
+  indexedCollectionDeclaration,
   type IndexedCollectionDescriptor,
   indexedCollectionDescriptorOf,
   type IndexedKindDescriptor,
   MEMBER_COLUMN,
   MEMBER_DEPS_TABLE,
+  recordedIndexedCollectionDeclaration,
   SOURCE_COLUMN,
   TARGET_COLUMN,
 } from "./definition.ts";
@@ -362,7 +364,8 @@ export class IndexedCollectionMaintainer {
       const opened = await this.#open(collection);
       if (
         opened === undefined ||
-        JSON.stringify(opened.descriptor) === collection.declaration
+        indexedCollectionDeclaration(opened.descriptor) ===
+          collection.declaration
       ) {
         return;
       }
@@ -604,14 +607,16 @@ export class IndexedCollectionMaintainer {
     // A declaration's record is written through the handle as well.
     const release = this.#hold([opened.handle]);
     try {
-      const declaration = JSON.stringify(opened.descriptor);
-      const recorded = await provider.sqliteQuery(
+      const declaration = indexedCollectionDeclaration(opened.descriptor);
+      const { rows: [row] } = await provider.sqliteQuery(
         opened.db,
         `SELECT value FROM ${COLLECTION_META_TABLE} WHERE key = 'declaration'`,
       );
-      const [row] = recorded.rows as { value?: unknown }[];
-      if (row?.value === declaration) collection.declaration = declaration;
-      if (this.#disposed || row?.value === declaration) return;
+      const recorded = recordedIndexedCollectionDeclaration(
+        (row as { value?: unknown } | undefined)?.value,
+      );
+      if (recorded === declaration) collection.declaration = declaration;
+      if (this.#disposed || recorded === declaration) return;
       await this.#dispatch(collection, { record: "migrating", declaration });
       const { rows } = await provider.sqliteQuery(
         opened.db,
