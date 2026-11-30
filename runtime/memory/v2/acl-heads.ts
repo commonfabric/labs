@@ -10,9 +10,13 @@ import type { Database } from "@db/sqlite";
 
 import { type DeletionTombstone, isDeletionTombstone } from "../acl.ts";
 import { decodeTrustedMemoryBoundary, type EntityDocument } from "../v2.ts";
+import { prefixRange } from "./prefix-range.ts";
 
-/** The id of a space's ACL document: the one `of:did:…` id a store holds. */
-export const ACL_ID_PATTERN = "of:did:%";
+/**
+ * The ids a space's ACL document can have, as a range of the `head` table's
+ * key: the one `of:did:…` id a store holds.
+ */
+const ACL_ID_RANGE = prefixRange("of:did:");
 
 /** The head of an `of:did:…` document, joined to the revision it names. */
 export type AclHead = {
@@ -41,8 +45,8 @@ export const readAclHeads = (db: Database): AclHead[] =>
      JOIN revision r ON r.branch = h.branch AND r.id = h.id
        AND r.scope_key = h.scope_key AND r.seq = h.seq
        AND r.op_index = h.op_index
-     WHERE h.branch = '' AND h.scope_key = 'space' AND h.id LIKE ?`,
-  ).all<AclHead>(ACL_ID_PATTERN);
+     WHERE h.branch = '' AND h.scope_key = 'space' AND h.id >= ? AND h.id < ?`,
+  ).all<AclHead>(ACL_ID_RANGE.lo, ACL_ID_RANGE.hi);
 
 /**
  * The deletion tombstone `head` holds, or `undefined` when it holds none: when

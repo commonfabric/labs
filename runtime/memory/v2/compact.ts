@@ -38,6 +38,7 @@ import {
   fileSize,
   preflightOfflineStore,
 } from "./offline-store.ts";
+import { prefixRange } from "./prefix-range.ts";
 
 /**
  * Which instances a compaction selects. Prefixes match `id` (the namespaces
@@ -231,13 +232,6 @@ export const normalizePrefixes = (prefixes: readonly string[]): string[] => {
     !unique.some((other) => other !== prefix && prefix.startsWith(other))
   );
 };
-
-/** The id range a prefix selects, as the index serves it. */
-const prefixRange = (prefix: string): { lo: string; hi: string } => ({
-  lo: prefix,
-  hi: prefix.slice(0, -1) +
-    String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1),
-});
 
 const scopeKeyPredicate = (scope: CellScope | undefined): string => {
   switch (scope) {

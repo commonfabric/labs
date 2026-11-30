@@ -95,6 +95,7 @@ import {
 import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
+import { prefixRange } from "./prefix-range.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -3449,17 +3450,17 @@ export type PendingStreamEventDoc = {
   eventWatermark: number;
 };
 
+/** The ids of the stream sidecar docs, as a range of the `head` table's key. */
+const STREAM_ENTRIES_DOC_ID_RANGE = prefixRange(STREAM_ENTRIES_DOC_PREFIX);
+
 /**
  * Scan the space's stream sidecar docs for undelivered events (Phase 3;
- * serving-loop.md §6 step 4). Cost, stated honestly (review 2026-08-11,
- * n1): the head query is a branch-wide scan filtered by the
- * `of:stream-events:` prefix — under SQLite's default collation a LIKE
- * prefix does NOT use the (branch, id, scope_key) primary key — so the
- * scan is bounded by the branch's HEAD COUNT, with a per-sidecar state
- * read on top. And it is not activation-only: the SpaceServer calls it
- * at activation, per drain, at park evaluation, and at wave-close. If
- * head counts make this hot, the fix is an indexed sidecar registry (or
- * `GLOB`/range bounds that can use the PK), not a comment. Entries at
+ * serving-loop.md §6 step 4). The head query reads the range of ids the
+ * `of:stream-events:` prefix selects off the `(branch, id, scope_key)`
+ * primary key, so its cost is bounded by the number of sidecar heads, with
+ * a state read per sidecar on top, and not by the branch's head count. That
+ * matters because it is not activation-only: the SpaceServer calls it at
+ * activation, per drain, at park evaluation, and at wave-close. Entries at
  * or below the watermark — and consequenced entries above it, which a
  * budget-exhausted wave left durable but processed — are excluded by
  * the idempotency rule (events.md §4).
@@ -3472,10 +3473,10 @@ export const selectPendingStreamEventDocs = (
   const heads = engine.prepare(`
 SELECT id, scope_key
 FROM head
-WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
+WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
 `).all({
       branch,
-      prefix: `${STREAM_ENTRIES_DOC_PREFIX}%`,
+      ...STREAM_ENTRIES_DOC_ID_RANGE,
     }) as Array<{ id: string; scope_key: string }>;
   const pending: PendingStreamEventDoc[] = [];
   for (const head of heads) {
