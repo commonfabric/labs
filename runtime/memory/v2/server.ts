@@ -232,6 +232,7 @@ import {
   cloneTrackedGraphState,
   createQueryEvaluationCache,
   extendTrackedGraph,
+  extendTrackedGraphInSlices,
   fromDirtyKey,
   fromDocKey,
   partitionGraphQuery,
@@ -9654,26 +9655,57 @@ export class Server {
       const installed = session!.viewSelections.get(handle.viewId);
       let resolved: Awaited<ReturnType<Server["evaluateWatchSet"]>> | undefined;
       if (!sameDelivery(installed)) {
-        resolved = await this.evaluateWatchSet(
-          space,
-          deliveryToResolve(
-            selection.delivery,
-            installed?.revision === handle.revision ? installed : undefined,
-          ).map((query, index) => ({
-            id: `selection:${index}`,
-            kind: "graph" as const,
-            query,
-          })),
-          engine,
-          this.#sessionScopeIdentity(session!),
-          {
-            operation: "view.selection",
-            cause: "selection",
-            part: "selection",
-            views: session!.views.length,
-          },
-        );
+        // The selection holds the space's publication lock, so where the
+        // server walks in slices its resolution gives up the thread between
+        // them, and is given up once its session is gone, as a watch
+        // request's walk is, or the selection is no longer current.
+        const sliced = this.#beginSlicedWalk(session!, () => {
+          if (!current()) {
+            throw new WalkGivenUp(
+              toError("SessionError", "View selection is no longer current"),
+            );
+          }
+        });
+        try {
+          resolved = await this.evaluateWatchSet(
+            space,
+            deliveryToResolve(
+              selection.delivery,
+              installed?.revision === handle.revision ? installed : undefined,
+            ).map((query, index) => ({
+              id: `selection:${index}`,
+              kind: "graph" as const,
+              query,
+            })),
+            engine,
+            this.#sessionScopeIdentity(session!),
+            {
+              operation: "view.selection",
+              cause: "selection",
+              part: "selection",
+              views: session!.views.length,
+            },
+            sliced,
+          );
+        } catch (error) {
+          if (error instanceof WalkGivenUp) return false;
+          throw error;
+        }
         if (!current()) return false;
+        if (sliced?.began !== undefined && sliced.turns > 0) {
+          // The session was admitted before the walk first gave up the
+          // thread, and the selection is installed only while it still is.
+          if (
+            this.#authorizeCurrentSessionWithEngine(
+              engine,
+              space,
+              handle.sessionId,
+              session!,
+              "READ",
+            )
+          ) return false;
+          this.#catchUpSlicedWalk(session!, resolved, sliced.began);
+        }
       }
       this.#assertRoutedAuthority(session!);
       const previous = session!.viewSelections.get(handle.viewId);
@@ -10000,23 +10032,38 @@ export class Server {
    * Extends ordinary demand while retaining the view's rendered and support
    * graphs. A support growth a planner selection owes the session
    * (`SessionState.viewSupportGrown`) is made here too, so that the plans the
-   * answer carries come with the documents they select.
+   * answer carries come with the documents they select. With `sliced`, the
+   * walks of the added roots and of the growth give up the thread between
+   * slices, as `evaluateWatchSet()`'s do.
    */
   async #extendViewWatchSet(
     session: SessionState,
     watches: readonly WatchSpec[],
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
     this.#assertRoutedAuthority(session);
     const existing = new Set(session.watches.map((watch) => watch.id));
-    const { graphs: demandGraphs } = this.#extendWatchGraphs(
-      session,
-      engine,
-      watches.filter((watch) => !existing.has(watch.id)),
-      session.viewDemandGraphs,
-    );
+    const added = watches.filter((watch) => !existing.has(watch.id));
+    if (sliced !== undefined) {
+      sliced.began ??= { engine, seq: Engine.serverSeq(engine) };
+    }
+    const { graphs: demandGraphs } = sliced === undefined
+      ? this.#extendWatchGraphs(
+        session,
+        engine,
+        added,
+        session.viewDemandGraphs,
+      )
+      : await this.#extendWatchGraphsInSlices(
+        session,
+        engine,
+        added,
+        session.viewDemandGraphs,
+        sliced,
+      );
     let graphs = new Map(session.graphs);
     for (const [key, graph] of demandGraphs) {
       graphs.set(`view-demand:${key}`, graph);
@@ -10046,14 +10093,24 @@ export class Server {
       }
     }
     if (session.viewSupportGrown) {
-      graphs = this.#extendWatchGraphs(
-        session,
-        engine,
-        this.#viewSupportWatches(session, session.views),
-        graphs,
-        (groupKey) => `view-support:${groupKey}`,
-        this.#resolvedViewSupport(session, engine),
-      ).graphs;
+      graphs = sliced === undefined
+        ? this.#extendWatchGraphs(
+          session,
+          engine,
+          this.#viewSupportWatches(session, session.views),
+          graphs,
+          (groupKey) => `view-support:${groupKey}`,
+          this.#resolvedViewSupport(session, engine),
+        ).graphs
+        : (await this.#extendWatchGraphsInSlices(
+          session,
+          engine,
+          this.#viewSupportWatches(session, session.views),
+          graphs,
+          sliced,
+          (groupKey) => `view-support:${groupKey}`,
+          this.#resolvedViewSupport(session, engine),
+        )).graphs;
     }
     const identity = this.#sessionScopeIdentity(session);
     return {
@@ -10575,7 +10632,12 @@ export class Server {
           sliced,
         )
         : extended
-        ? await this.#extendViewWatchSet(session, message.watches, aclEngine)
+        ? await this.#extendViewWatchSet(
+          session,
+          message.watches,
+          aclEngine,
+          sliced,
+        )
         : moved
         ? await this.#replaceViewWatchSet(
           session,
@@ -10798,11 +10860,16 @@ export class Server {
   }
 
   /**
-   * Helper for `#watchSet()`, which begins the walks of a request for
-   * `session` that run in slices, where the server walks in slices
-   * (`watchWalkYield`), and returns `undefined` where it does not.
+   * Begins the walks of a request for `session` that run in slices, where
+   * the server walks in slices (`watchWalkYield`), and returns `undefined`
+   * where it does not. A walk that is to go on is given up once the session
+   * was replaced or closed or lost its routed authority, and, with
+   * `alsoWanted`, once that throws.
    */
-  #beginSlicedWalk(session: SessionState): SlicedWalk | undefined {
+  #beginSlicedWalk(
+    session: SessionState,
+    alsoWanted?: () => void,
+  ): SlicedWalk | undefined {
     const { watchWalkYield } = this.options;
     if (watchWalkYield === undefined) return undefined;
     return {
@@ -10822,6 +10889,7 @@ export class Server {
           );
         }
         this.#assertRoutedAuthority(session);
+        alsoWanted?.();
       },
     };
   }
@@ -10928,6 +10996,87 @@ export class Server {
     }
 
     return { graphs, updates, attribution };
+  }
+
+  /**
+   * Like `#extendWatchGraphs()`, except that the walks give up the thread
+   * between slices (`#runInSlices()`), and it returns the graphs alone. The
+   * caller holds the space's publication lock, and brings the graphs up to
+   * date afterward where a commit landed while a walk waited
+   * (`#catchUpSlicedWalk()`).
+   */
+  async #extendWatchGraphsInSlices(
+    session: SessionState,
+    engine: Engine.Engine,
+    watches: readonly WatchSpec[],
+    previous: SessionState["graphs"],
+    sliced: SlicedWalk,
+    keyOf: (groupKey: string) => string = (groupKey) => groupKey,
+    resolved: ReadonlyMap<string, TrackedGraphState> = new Map(),
+  ) {
+    const graphs = new Map(previous);
+    const identity = this.#sessionScopeIdentity(session);
+    const extend = (staged: TrackedGraphState, query: GraphQuery) =>
+      this.#runInSlices(
+        extendTrackedGraphInSlices(
+          session.space,
+          engine,
+          staged,
+          query,
+          this.#sliceSpent(sliced),
+        ),
+        sliced,
+      );
+    for (const group of watchGraphGroups(watches, identity).values()) {
+      const key = keyOf(group.key);
+      const existing = graphs.get(key);
+      const walked = existing === undefined
+        ? resolved.get(group.key)
+        : undefined;
+      if (walked !== undefined) {
+        const referrers = rootReferrersOf(
+          session.space,
+          group.query.roots,
+          identity,
+        );
+        const wanted = new Set(referrers);
+        if ([...walked.roots.keys()].every((root) => wanted.has(root))) {
+          const added = group.query.roots.filter((_, index) =>
+            !walked.roots.has(referrers[index])
+          );
+          // `resolved` keeps its graph until the caller installs this one.
+          const staged = added.length > 0
+            ? cloneTrackedGraphState(engine, walked)
+            : walked;
+          if (added.length > 0) {
+            await extend(staged, { branch: group.branch, roots: added });
+          }
+          graphs.set(key, staged);
+          continue;
+        }
+      }
+      if (existing === undefined) {
+        const tracked = await this.#trackGraphInSlices(
+          session.space,
+          engine,
+          group.query,
+          undefined,
+          {
+            principal: group.identity.principal,
+            sessionId: group.identity.sessionId,
+            ...this.#evaluationCacheOption(session.space, group.instance),
+          },
+          sliced,
+        );
+        this.#enforceEvaluationCacheBudget();
+        graphs.set(key, tracked.state);
+        continue;
+      }
+      const staged = cloneTrackedGraphState(engine, existing);
+      graphs.set(key, staged);
+      await extend(staged, group.query);
+    }
+    return { graphs };
   }
 
   /**
@@ -11628,28 +11777,47 @@ export class Server {
   }
 
   /**
-   * Helper for `evaluateWatchSet()`, which walks `query`'s roots as
-   * `trackGraph()` does, giving up the thread each time a slice is spent.
-   * Each time the walk is to go on it asks `sliced` whether the request
-   * still is, and throws what that throws.
+   * Helper for the evaluations that walk in slices, which walks `query`'s
+   * roots as `trackGraph()` does, giving up the thread each time a slice is
+   * spent (`#runInSlices()`).
    */
-  async #trackGraphInSlices(
+  #trackGraphInSlices(
     space: string,
     engine: Engine.Engine,
     query: GraphQuery,
-    reuse: QueryGraphReuseContext,
+    reuse: QueryGraphReuseContext | undefined,
     options: TrackGraphOptions,
     sliced: SlicedWalk,
   ): Promise<ReturnType<typeof trackGraph>> {
-    const { sliceMs, turn = yieldToEventLoop } = sliced.yield;
-    const steps = trackGraphInSlices(
-      space,
-      engine,
-      query,
-      () => performance.now() - sliced.sliceStart >= sliceMs,
-      reuse,
-      options,
+    return this.#runInSlices(
+      trackGraphInSlices(
+        space,
+        engine,
+        query,
+        this.#sliceSpent(sliced),
+        reuse,
+        options,
+      ),
+      sliced,
     );
+  }
+
+  /** Whether the slice `sliced` is running is spent, as a walk asks it. */
+  #sliceSpent(sliced: SlicedWalk): () => boolean {
+    const { sliceMs } = sliced.yield;
+    return () => performance.now() - sliced.sliceStart >= sliceMs;
+  }
+
+  /**
+   * Runs `steps`, a walk in slices, to its result, giving up the thread
+   * each time it yields. Each time the walk is to go on it asks `sliced`
+   * whether the request still is, and throws what that throws.
+   */
+  async #runInSlices<Result>(
+    steps: Generator<void, Result, void>,
+    sliced: SlicedWalk,
+  ): Promise<Result> {
+    const { turn = yieldToEventLoop } = sliced.yield;
     for (let step = steps.next();; step = steps.next()) {
       if (step.done) return step.value;
       sliced.turns++;
@@ -11694,6 +11862,11 @@ export class Server {
       ...evaluated.graphs.values(),
       ...(evaluated.demandGraphs?.values() ?? []),
     ]);
+    // A graph the session holds already is one the request did not walk,
+    // and is the fan-out's to refresh: refreshed here, what changed in it
+    // would be lost with a request that then failed.
+    for (const held of session.graphs.values()) graphs.delete(held);
+    for (const held of session.viewDemandGraphs.values()) graphs.delete(held);
     for (const graph of graphs) {
       refreshTrackedGraph(session.space, engine, graph, dirtyIds);
     }
