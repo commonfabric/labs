@@ -8,6 +8,7 @@
 
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
+import type { ScopeKeyIdentity } from "@commonfabric/memory/v2";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import {
   afterEach,
@@ -21,11 +22,7 @@ import type { RuntimeProgram } from "../src/harness/types.ts";
 import type { NormalizedFullLink } from "../src/link-types.ts";
 import { PATTERNS_ROUTE_PREFIX } from "../src/pattern-source-scheme.ts";
 import { getPatternSource } from "../src/runner.ts";
-import {
-  Runtime,
-  type ScopeKeyIdentity,
-  type ServerRunInfo,
-} from "../src/runtime.ts";
+import { Runtime, type ServerRunInfo } from "../src/runtime.ts";
 import type {
   IExtendedStorageTransaction,
   MemorySpace,
