@@ -19,15 +19,16 @@ a pattern later both implement the same shape.
   pattern is always the viewer's own act, in their own space.
 - `status` says whether the catalog can answer; when it cannot, `reason` and
   `remedy` say why and what to do. Every caller shows them.
-- `entries` is a bounded window of the catalog's top entries: the default
-  listing. `page` asks for more. Blank text with no `after` (and no
-  `standalone`) answers with that same listing; other text searches; `next` in
-  an answer, passed back as `after`, asks for what follows. `standalone: true`
-  narrows any of these to entries that are standalone, as a person choosing what
-  to place wants (with "Show parts too" to drop it); without it every entry
-  answers. A narrowed answer is that caller's alone: it never replaces
-  `entries`. The answer is written into the `result` cell the caller sends,
-  never into anything shared.
+- `entries` is a bounded window of the catalog's top standalone entries: the
+  default listing, what a person choosing what to place sees first, there before
+  the caller asks anything. `page` asks for more. Blank text with no `after`
+  (and no `parts`) answers with that same listing; other text searches; `next`
+  in an answer, passed back as `after`, asks for what follows. Each answers with
+  standalone entries only, as every picker does, unless the request carries
+  `parts: true` (a person's "Show parts too"), which asks for every entry, parts
+  included. That answer is the caller's alone: it never replaces `entries`. The
+  answer is written into the `result` cell the caller sends, never into anything
+  shared.
 - `GetItButton` is the only way to get a pattern. A person's tap appends
   `{requestId, patternId, destination, requestedAt, host}` to the catalog's
   `getItRequests` as a document of its own. Each request's type (`GetItEntry`)
@@ -61,7 +62,9 @@ An entry says whether it is `standalone`: offered to a person choosing what to
 place, on its own at the top of a loom. Every pattern is also a part others may
 build from, and an entry that is not standalone is only that. A host copies the
 index's answer onto every entry and never fills in its own; a caller reads an
-entry without it as not offered on its own.
+entry without it as not offered on its own. The catalog is for people choosing
+what to place, so standalone is its default; a tool that wants every pattern
+asks for parts, or reads the index itself.
 
 An entry may also say where it ranks (`bucket`), who wrote it as a stable
 pseudonym (`author`), and how many people have used it (`counts`). The buckets
@@ -108,8 +111,9 @@ writer. It answers each request id in `getItRequests` under that id in
 `getItAnswers`: `started` while it works, if it says anything before it is done,
 then one final state (`placed`, `failed` or `cancelled`) that it never changes.
 `FakeCatalog` (`fake-catalog.tsx`) answers from a fixed list of entries, as host
-`fake-host` unless told otherwise, every match in one page with no `next`, and
-`pattern-catalog.test.tsx` pins the behavior through it.
+`fake-host` unless told otherwise, every match in one page with no `next` (its
+`entries` are the list's standalone ones), and `pattern-catalog.test.tsx` pins
+the behavior through it.
 
 ## Not yet settled
 

@@ -3068,6 +3068,14 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/pattern-catalog-get-it-entries-break.md",
   },
   {
+    pattern: "system/pattern-catalog/fake-catalog.tsx",
+    baselines: ["20261128T171420Z-E1qb6NGUIvoGAXRe"],
+    paths: ["result.page.standalone"],
+    reason:
+      "the catalog is standalone by default and a page asks for parts with `parts`, so the request no longer carries `standalone`",
+    record: "docs/history/pattern-catalog-parts-opt-in-break.md",
+  },
+  {
     // The manager's `people` lists the people its rooms hold only for a
     // session that has asked for them, as `askedPeople` does, and is declared
     // per session where it was declared per user. The proof reads that as a
