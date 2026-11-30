@@ -17,10 +17,12 @@ import {
 import type { MemorySpace, Signer } from "@commonfabric/memory/interface";
 import type { EntityDocument } from "@commonfabric/memory/v2";
 import { Server } from "@commonfabric/memory/v2/server";
+import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import { namesInstancesByDefault } from "@commonfabric/runner/instance-naming";
 import type { SessionFactory } from "@commonfabric/runner/storage/v2";
 
 import {
+  testAuthorizeSessionOpen,
   testSessionOpenAuthFactory,
   testSessionOpenServerOptions,
 } from "../../../../runtime/memory/test/v2-auth-test-helpers.ts";
@@ -138,6 +140,13 @@ export async function boardServer(
   const server = new Server({
     store: new URL(`memory://topics-tool-${crypto.randomUUID()}`),
     ...testSessionOpenServerOptions,
+    // A runtime's signed open is admitted as the key that signed it, as a
+    // deployed server admits it, so the store admits the creator record that
+    // runtime writes on a piece it creates. The fixture's own unsigned opens
+    // keep the shared test principal.
+    authorizeSessionOpen: async (message, context) =>
+      await authorizeLoopbackSessionOpen(message, context) ??
+        testAuthorizeSessionOpen(),
     subscriptionRefreshDelayMs: 0,
     namesInstances: () => namesInstances,
   });
