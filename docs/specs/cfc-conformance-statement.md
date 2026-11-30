@@ -444,16 +444,17 @@ dials.
   #49's text. This is a nonconforming semantic gap and does not satisfy the
   correspondence procedure's step 4; it needs #110's ruling and a reconciled
   pin.
-- With the default-off `cfcPatternReclassification` dial and
-  `pieceCreatorRecord` both on, commit preparation stores a value declaring
+- With the `cfcPatternReclassification` dial and `pieceCreatorRecord` both
+  on, as they are by default, commit preparation stores a value declaring
   `ifc.reclassify` with each `User` clause its piece's recorded creator may
   release widened to that clause or the declared policy
   (`reclassifiedFlowConfidentiality` in `runtime/runner/src/cfc/prepare.ts`).
   This implements [specs#111](https://github.com/commonfabric/specs/pull/111)
   (SC-58), open and unruled, which the pinned §3.1.8 and §8.12.7 do not
-  permit. At the strict default the dial is off and nothing changes; with it
-  on this is a nonconforming semantic gap that needs #111's ruling and a
-  reconciled pin.
+  permit. This is a nonconforming semantic gap at the default posture, and
+  needs #111's ruling and a reconciled pin; with either dial off nothing
+  changes. Over a store that does not report enforcing space access lists,
+  nothing is released.
   The new clause is absent on `user` and `session` stores, even when their
   scoped principal is unavailable. No foreign-space clause or unbound
   `User` clause is added. Full derived labels still persist and taint readers;
@@ -465,7 +466,7 @@ dials.
   itself, which carries a serving runtime's writes, is not judged. It runs at every posture and refuses more than
   [specs#87](https://github.com/commonfabric/specs/pull/87) does, so the store
   side is fail-closed.
-- With the default-off `pieceCreatorRecord` on, a runtime on a client records
+- With `pieceCreatorRecord` on, as it is by default, a runtime on a client records
   only its own identity, so a child it instantiates under another principal's
   piece records none, where #87 records the parent's creator. This client
   side under-protects #87's owner binding: such a piece's update-added owner
