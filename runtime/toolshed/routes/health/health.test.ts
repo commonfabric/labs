@@ -148,6 +148,7 @@ test("health routes", async (t) => {
             "entries",
             "evictions",
             "held",
+            "heldHits",
             "hits",
             "maxEntries",
             "misses",

@@ -176,6 +176,8 @@ What works today:
     Access lease; see [A browser host](#a-browser-host))
   - `read_file`
   - `view_image`
+  - `pattern_preview` (explicit root-job grant with a native service observation
+    and prepared preview mounts)
   - `web_fetch` (explicit parent allowlist or `web_fetch` subagent profile only)
   - `read_skill_resource`
   - `run_skill_script` (a registry skill's script, or an acquired skill's, named
@@ -1359,6 +1361,15 @@ executes. With no policy named, it uses the one at
 `$HOME/.local/share/runsc-cfc/cfc-policy.json` where that file exists. That is
 the only default of a named `runsc`; the store's own `policy.json` is a default
 of the runtime macOS defaults to and of no other.
+
+A pattern author granted `pattern_preview` gets an offline Toolshed and two
+browsers for the lifetime of its root job. Its input and artifact transfers run
+in the author's normal enforcing sandbox. The host can release a complete worker
+reply only after a live observation from its dedicated sentry confirms that the
+guest has remained public. Compatible source updates retain the piece's state.
+Deploying again opens a fresh piece in the same space. The model can read saved
+screenshots with `view_image`. The worker requires the prepared pattern-build
+package cache and a native runtime with `state --cfc-service-observation`.
 
 `bash` takes an optional `session`, in a run whose CFC enforcement mode allows
 one and whose network is not `pasta`'s, which Linux's default network is
