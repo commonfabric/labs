@@ -2,8 +2,9 @@
  * Reading a space's access-control document straight from its store: the
  * heads of the `of:did:…` documents on the default branch, and whether one
  * holds a deletion tombstone (INV-15). The engine, compaction, a reap and the
- * state inspector's summary read the document this way; a reap's verifier
- * reads it again on its own, as a second implementation.
+ * state inspector's summary read the document this way; the verifiers of a
+ * compaction and of a reap read it again on their own, as second
+ * implementations, and name its id by the same condition.
  */
 
 import type { Database } from "@db/sqlite";
@@ -17,6 +18,21 @@ import { prefixRange } from "./prefix-range.ts";
  * key: the one `of:did:…` id a store holds.
  */
 const ACL_ID_RANGE = prefixRange("of:did:");
+
+/** `text` as an SQL string literal. */
+const sqlText = (text: string): string => `'${text.replaceAll("'", "''")}'`;
+
+/**
+ * An SQL condition that holds where `column`, an SQL expression for a
+ * document id, is the id of a space's ACL document: an id that begins with
+ * `of:did:` in those letters, where `LIKE 'of:did:%'` would hold for
+ * `OF:DID:…` as well. Its bounds are SQL literals, so it takes no parameter,
+ * and SQLite searches an index on `column` by them.
+ */
+export const aclIdCondition = (column: string): string =>
+  `(${column} >= ${sqlText(ACL_ID_RANGE.lo)} AND ${column} < ${
+    sqlText(ACL_ID_RANGE.hi)
+  })`;
 
 /** The head of an `of:did:…` document, joined to the revision it names. */
 export type AclHead = {
@@ -45,8 +61,10 @@ export const readAclHeads = (db: Database): AclHead[] =>
      JOIN revision r ON r.branch = h.branch AND r.id = h.id
        AND r.scope_key = h.scope_key AND r.seq = h.seq
        AND r.op_index = h.op_index
-     WHERE h.branch = '' AND h.scope_key = 'space' AND h.id >= ? AND h.id < ?`,
-  ).all<AclHead>(ACL_ID_RANGE.lo, ACL_ID_RANGE.hi);
+     WHERE h.branch = '' AND h.scope_key = 'space' AND ${
+      aclIdCondition("h.id")
+    }`,
+  ).all<AclHead>();
 
 /**
  * The deletion tombstone `head` holds, or `undefined` when it holds none: when

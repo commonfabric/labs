@@ -32,7 +32,7 @@ import {
   readRevision,
 } from "./engine.ts";
 import { isACL, isDeletionTombstone } from "../acl.ts";
-import { type AclHead, readAclHeads } from "./acl-heads.ts";
+import { type AclHead, aclIdCondition, readAclHeads } from "./acl-heads.ts";
 import {
   checkRewrittenStore,
   fileSize,
@@ -498,7 +498,8 @@ export const planCompaction = (
       } AS bytes
        FROM revision r
        JOIN head h ON h.branch = r.branch AND h.id = r.id AND h.scope_key = r.scope_key
-       WHERE r.branch = '' AND r.id >= ? AND r.id < ? AND r.id NOT LIKE 'of:did:%'
+       WHERE r.branch = '' AND r.id >= ? AND r.id < ?
+         AND NOT ${aclIdCondition("r.id")}
          AND ${scopePredicate}
        ORDER BY r.id, r.scope_key, r.seq DESC, r.op_index DESC`,
     );
