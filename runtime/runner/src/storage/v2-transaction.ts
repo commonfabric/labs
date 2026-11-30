@@ -1414,6 +1414,13 @@ export class V2StorageTransaction implements IStorageTransaction {
    */
   #wholeDocumentWrites = false;
 
+  /**
+   * The documents marked immutable (see
+   * `IStorageTransaction.markImmutableDocument()`), by `#docKey()` within
+   * each space.
+   */
+  #immutableDocuments = new Map<MemorySpace, Set<string>>();
+
   #commitOrder?: readonly MemorySpace[];
 
   /**
@@ -1506,6 +1513,19 @@ export class V2StorageTransaction implements IStorageTransaction {
   markWholeDocumentWrites(): void {
     this.#assertWritable("markWholeDocumentWrites()");
     this.#wholeDocumentWrites = true;
+  }
+
+  /** @inheritDoc */
+  markImmutableDocument(
+    address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
+  ): void {
+    this.#assertWritable("markImmutableDocument()");
+    let documents = this.#immutableDocuments.get(address.space);
+    if (documents === undefined) {
+      documents = new Set();
+      this.#immutableDocuments.set(address.space, documents);
+    }
+    documents.add(this.#docKey(address));
   }
 
   /** Whether a document's write is emitted as a whole-document set/delete.
@@ -2858,6 +2878,31 @@ export class V2StorageTransaction implements IStorageTransaction {
   }
 
   /**
+   * Whether a value write to `address` is recorded even when it equals the
+   * currently-visible state. Authoritative mode records it, except where the
+   * document is marked immutable and the value the replica shows for it is
+   * one the store held (`ISpaceReplica.holdsStoredValue()`): an immutable
+   * document still holds that value, so the visible state is what the store
+   * holds. An unconfirmed schema document records it for its delivery
+   * guarantee (`#mustDeliverSchemaDoc()`).
+   */
+  #recordsEqualWrite(
+    branch: SpaceBranch,
+    space: MemorySpace,
+    address: IMemoryAddress,
+  ): boolean {
+    if (this.#mustDeliverSchemaDoc(space, address.id)) return true;
+    if (!this.#authoritativeWrites) return false;
+    return this.#immutableDocuments.get(space)?.has(this.#docKey(address)) !==
+        true ||
+      branch.replica.holdsStoredValue?.(
+          address.id,
+          address.scope,
+          this.#scopeKeyIdentity,
+        ) !== true;
+  }
+
+  /**
    * Unified write entry. Handles simple writes, root writes, refusals, and
    * create-missing-intermediates in one path: `planMutablePathWrite()` decides
    * whether the write is refused and reads what it finds, and the plan's
@@ -2921,29 +2966,28 @@ export class V2StorageTransaction implements IStorageTransaction {
     // equal" is not evidence the store holds the value. An unconfirmed
     // schema document (#mustDeliverSchemaDoc) disables it the same way:
     // its visible copy may sit on a speculation layer the wire never
-    // carries. Deletes of absent slots stay no-ops — there is nothing
-    // to assert.
+    // carries. For an immutable document whose shown value the store held,
+    // the visible state is what the store holds, so authoritative mode
+    // leaves the elision on (`#recordsEqualWrite()`). Deletes of absent
+    // slots stay no-ops — there is nothing to assert.
     if (
       isDelete
         ? !planned.present
         : (planned.present && valueEqualByWalk(planned.previousValue, value) &&
-          !this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id))
+          !this.#recordsEqualWrite(branch, space, address))
     ) {
       this.#retainPendingWriteElision(branch, space, address);
       return { ok: current };
     }
 
     const result = this.#writeWorkingRoot(doc, planned);
-    // Authoritative mode records the (value-unchanged) write anyway so it
-    // reaches the commit as a full-cover re-assert, and an unconfirmed
-    // schema document is recorded for the same delivery reason; delete
-    // no-ops still return (see above).
+    // Authoritative mode records the (value-unchanged) write anyway, with
+    // the immutable exception above, so it reaches the commit as a
+    // full-cover re-assert, and an unconfirmed schema document is recorded
+    // for the same delivery reason; delete no-ops still return (see above).
     if (
       !result.changed &&
-      (isDelete ||
-        (!this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id)))
+      (isDelete || !this.#recordsEqualWrite(branch, space, address))
     ) {
       this.#retainPendingWriteElision(branch, space, address);
       return { ok: current };
@@ -3108,14 +3152,14 @@ export class V2StorageTransaction implements IStorageTransaction {
       }
       const planned = plan.ok;
       // Presence-aware no-op detection. Authoritative mode records
-      // equal-VALUE writes anyway, and an unconfirmed schema document is
+      // equal-VALUE writes anyway, except to an immutable document whose
+      // shown value the store held, and an unconfirmed schema document is
       // recorded for its delivery guarantee (see `#writeWithinBranch` for
       // both); delete no-ops still skip.
       if (
         isDelete ? !planned.present : (planned.present &&
           valueEqualByWalk(planned.previousValue, value) &&
-          !this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id))
+          !this.#recordsEqualWrite(branch, space, address))
       ) {
         this.#retainPendingWriteElision(branch, space, address);
         continue;
@@ -3124,9 +3168,7 @@ export class V2StorageTransaction implements IStorageTransaction {
       nextRoot = result.root;
       if (
         !result.changed &&
-        (isDelete ||
-          (!this.#authoritativeWrites &&
-            !this.#mustDeliverSchemaDoc(space, address.id)))
+        (isDelete || !this.#recordsEqualWrite(branch, space, address))
       ) {
         this.#retainPendingWriteElision(branch, space, address);
         continue;
