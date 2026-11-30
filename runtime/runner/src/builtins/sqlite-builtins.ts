@@ -116,6 +116,8 @@ import {
   convertCellsToLinks,
   createCell,
   encodeSqliteParams,
+  markCellDocumentSynced,
+  startCellDocumentLoad,
 } from "../cell.ts";
 import { snapshotQueryResult } from "../query-result-proxy.ts";
 import { runtimeWritePolicyAuthorization } from "../cfc/types.ts";
@@ -274,6 +276,29 @@ function makeResultCell<T>(
   setResultCell(cell, parentCell);
   cell.sync();
   return cell;
+}
+
+/**
+ * Returns `cell` under `schema`, for a write of the cell's own document, where
+ * `cell` carries no schema.
+ *
+ * A write loads the document it writes, so that a retry after a conflict has
+ * it, and a cell loads through its schema. A result's schemas leave columns
+ * open, and a load through an open schema follows every link it reaches: the
+ * load a row's write started would load whatever a link column of the row
+ * names, and whatever that links to in turn, and the load the container's
+ * write started would do so for every row. The write needs the one document.
+ * `cell` carries no schema, so its load selects that document alone, and the
+ * returned cell is marked as covered by that load.
+ */
+function underSchemaForDocumentWrite(
+  cell: Cell<any>,
+  schema: Parameters<Cell<unknown>["asSchema"]>[0],
+): Cell<any> {
+  startCellDocumentLoad(cell);
+  const typed = cell.asSchema(schema);
+  markCellDocumentSynced(typed);
+  return typed;
 }
 
 /**
@@ -2274,13 +2299,14 @@ export function sqliteQuery(
                     },
                     wtx,
                   );
-                  rowCell.asSchema(
+                  underSchemaForDocumentWrite(
+                    rowCell,
                     schema as Parameters<Cell<unknown>["asSchema"]>[0],
                   ).set(row);
                   return rowCell;
                 });
                 const target = writeSchema
-                  ? result.asSchema(writeSchema).withTx(wtx)
+                  ? underSchemaForDocumentWrite(result, writeSchema).withTx(wtx)
                   : result.withTx(wtx);
                 target.set({
                   pending: false,

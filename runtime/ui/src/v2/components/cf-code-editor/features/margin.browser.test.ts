@@ -34,18 +34,19 @@ function block(height: number, anchor?: string): HTMLElement {
 
 /**
  * Mounts an editor `width` wide holding {@link TEXT}, with `children` and
- * the field's `anchors`.
+ * the field's `anchors`, in `parent`.
  */
 async function mount(
   width: string,
   children: HTMLElement[],
   anchors: FieldAnchors,
+  parent: HTMLElement = document.body,
 ): Promise<{ editor: CFCodeEditor; view: EditorView }> {
   const editor = new CFCodeEditor();
   editor.value = TEXT;
   editor.style.width = width;
   editor.append(...children);
-  document.body.append(editor);
+  parent.append(editor);
   await editor.updateComplete;
   const view = editor.editorView;
   if (view === undefined) throw new Error("The editor view is missing.");
@@ -164,6 +165,35 @@ test("the margin returns a child to the column once the child it moved with is r
     expect(follower.style.translate).toBe("");
   } finally {
     editor.remove();
+  }
+});
+
+test("the margin keeps the children before the first naming an anchor at the top of the view while the editor scrolls past it", async () => {
+  const scroller = document.createElement("div");
+  scroller.style.height = "150px";
+  scroller.style.overflowY = "auto";
+  document.body.append(scroller);
+  const header = block(20);
+  const note = block(30, "late");
+  const { editor, view } = await mount(
+    "900px",
+    [header, note],
+    { late: lineStart(12) },
+    scroller,
+  );
+  try {
+    await until(editor, () => levelWith(view, note, lineStart(12)));
+    expect(header.style.translate).toBe("");
+
+    scroller.scrollTop = 100;
+    const top = () =>
+      header.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top;
+    await until(editor, () => Math.abs(top()) < 1);
+
+    expect(levelWith(view, note, lineStart(12))).toBe(true);
+  } finally {
+    scroller.remove();
   }
 });
 

@@ -4453,6 +4453,22 @@ export class PieceController<T = unknown> {
   }
 
   /**
+   * Loads the piece's result under the schema this controller reads it by.
+   * `PiecesController.get()` loads the piece's document, its name and its
+   * argument document, and none of the documents the result links to, and
+   * the operations that judge a source or an input against what the piece
+   * holds read the result, and what it links to, in place: a
+   * compatibility review reads the stored values the candidate would have to
+   * accept. Those operations load it here first.
+   */
+  async #loadResult(): Promise<void> {
+    // Through a view of its own, so that it is a load of the result and no
+    // step of the refresh an operation makes of the controller's cell after
+    // it commits.
+    await this.#cell.asSchema(this.#cell.schema).sync();
+  }
+
+  /**
    * Helper for the meta reads below, which is the piece cell with no schema.
    * A meta read registers a load of the document under the reading cell's
    * schema, and this cell's is the pattern's result schema, so a read
@@ -4501,6 +4517,7 @@ export class PieceController<T = unknown> {
   }
 
   async setInput(input: object): Promise<void> {
+    await this.#loadResult();
     const mutationVersion = ++this.#mutationVersion;
     await this.#runMutation(mutationVersion, async () => {
       while (true) {
@@ -4568,7 +4585,7 @@ export class PieceController<T = unknown> {
             // source update, retry against the durable winner instead of
             // reporting a stale contract failure.
             await this.#cell.sync();
-            const currentRef = getPatternIdentityRef(this.#cell);
+            const currentRef = getPatternIdentityRef(this.#metaView());
             if (
               currentRef !== undefined &&
               (currentRef.identity !== ref.identity ||
@@ -4874,7 +4891,7 @@ export class PieceController<T = unknown> {
     | { status: "current" }
   > {
     const previousRef = previous.ref;
-    const revisions = getPieceSourceRevisions(this.#cell);
+    const revisions = getPieceSourceRevisions(this.#metaView());
     // A piece with no source history and no origin predates both, and its
     // space may hold no source for what it runs. It takes the transition's
     // displaced-identity arm, as it does under `setPattern`. A piece that
@@ -5118,6 +5135,7 @@ export class PieceController<T = unknown> {
       served?: { actingUser: string };
     } = {},
   ): Promise<PieceSourceActionResult> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5491,6 +5509,7 @@ export class PieceController<T = unknown> {
       expectedRevision?: string | null;
     } = {},
   ): Promise<PieceSourcePreparation> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5528,6 +5547,7 @@ export class PieceController<T = unknown> {
   async checkPattern(
     program: RuntimeProgram,
   ): Promise<PatternCompatibilityReport> {
+    await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false });
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
@@ -5636,6 +5656,7 @@ export class PieceController<T = unknown> {
     options?: PatternUpdateOptions,
     knownCandidateIdentity?: string,
   ): Promise<PatternUpdateReceipt> {
+    await this.#loadResult();
     const origin = options?.origin === undefined ? null : acceptEnteredOrigin(
       this.#pieces.runtime,
       this.#pieces.getSpace(),
