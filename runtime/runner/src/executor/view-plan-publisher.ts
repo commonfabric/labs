@@ -66,6 +66,9 @@ const SETTLED_READ: Selection = {
 
 /** Independent invalidation of rendered reads and execution-dependent output. */
 type CachedView = {
+  /** The session that holds the view. */
+  sessionId: string;
+
   render: ViewReadCache<ViewRenderReads>;
 
   /** What the UI walk found at each visible cell, kept across walks. */
@@ -140,6 +143,23 @@ export class ViewPlanPublisher {
       walkedViews: this.#views.size,
       publishedViews: this.#published.size,
     };
+  }
+
+  /**
+   * Lets go of the walks and read dependencies held for the views of the
+   * session `sessionId`, which has detached or been removed: they are what a
+   * view costs the serving runtime to hold, and nothing is planned for a
+   * session while it is away. The selections published for its views stay,
+   * so a session that comes back to an unchanged UI is walked again and has
+   * nothing published. The walk is the whole rendered tree, so a session
+   * whose connection drops and returns costs one walk each time it returns.
+   * A plan under way for one of the views keeps what it is working on, and
+   * the plan after it lets go of that.
+   */
+  releaseSession(sessionId: string): void {
+    for (const [key, view] of this.#views) {
+      if (view.sessionId === sessionId) this.#views.delete(key);
+    }
   }
 
   /** Releases cached read dependencies with the serving runtime's lifetime. */
@@ -253,6 +273,7 @@ export class ViewPlanPublisher {
       let cache = this.#views.get(key);
       if (cache === undefined) {
         cache = {
+          sessionId: handle.sessionId,
           render: new ViewReadCache(identity),
           walk: new ViewRenderWalkMemo(identity),
           selection: new ViewReadCache(identity),

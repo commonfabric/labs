@@ -420,6 +420,14 @@ export class ExecutorHost {
         const existing = this.#spaces.get(space);
         if (existing?.active) existing.noteCurrencyChanged();
       },
+      // A session whose connection has gone, or that was removed, has
+      // nothing planned for it until it comes back.
+      sessionChanged: (event) => {
+        if (event.kind === "opened") return;
+        this.#spaces.get(event.space as MemorySpace)?.noteSessionDetached(
+          event.sessionId,
+        );
+      },
     });
     // Merged as the worker pool merges its workers' counters, so the action
     // costs the health route reads are bounded the same way here.
@@ -428,19 +436,16 @@ export class ExecutorHost {
     );
   }
 
-  /** The failure-park backoff streak of each space that has one, and the
-   * failed events of each space that keeps a map of them. */
+  /** The failure-park backoff streak of each space that has one, the
+   * failed events of each space that keeps a map of them, and the server of
+   * each space this host holds. */
   get accessForTestingOnly(): {
     readonly failureParkStreaks: ReadonlyMap<string, number>;
     readonly failedEvents: ReadonlyMap<string, FailedEvents>;
-    /** What `space`'s view planner holds, where the space is served. */
-    viewPlans(
-      space: string,
-    ): SpaceServer["accessForTestingOnly"]["viewPlans"] | undefined;
+    readonly spaces: ReadonlyMap<string, SpaceServer>;
   } {
     return {
-      viewPlans: (space) =>
-        this.#spaces.get(space as MemorySpace)?.accessForTestingOnly.viewPlans,
+      spaces: this.#spaces,
       failureParkStreaks: this.#failureParkStreaks,
       failedEvents: this.#failedEvents,
     };

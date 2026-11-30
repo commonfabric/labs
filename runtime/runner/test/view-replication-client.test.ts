@@ -583,7 +583,7 @@ describe("view replication client", () => {
       resetServerExecutionConfig();
     }
   });
-  it("lets go of the walk the serving loop's planner holds for a view once its session detaches", async () => {
+  it("lets go of the walk the serving loop's planner holds for a view as its session detaches", async () => {
     const server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
     const author = new Runtime({
       apiUrl: new URL(import.meta.url),
@@ -623,10 +623,6 @@ describe("view replication client", () => {
       await author.idle();
       await author.storageManager.synced();
       author.runner.stopAll();
-      // Each end of a cycle of the serving loop settles the promise a test
-      // holds from `cycleEnded()`.
-      let cycle = Promise.withResolvers<void>();
-      const cycleEnded = () => cycle.promise;
       host = new ExecutorHost({
         server,
         serviceIdentity: service.did(),
@@ -642,10 +638,6 @@ describe("view replication client", () => {
           return Promise.resolve({ runtime, dispose: () => runtime.dispose() });
         },
         policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
-        onWaveCycle: () => {
-          cycle.resolve();
-          cycle = Promise.withResolvers<void>();
-        },
       });
       viewer = new Runtime({
         apiUrl: new URL(import.meta.url),
@@ -670,14 +662,15 @@ describe("view replication client", () => {
       await planned.promise;
       stop();
       await viewer.idle();
-      const kept = () => host!.accessForTestingOnly.viewPlans(space);
+      const kept = () =>
+        host!.accessForTestingOnly.spaces.get(space)?.accessForTestingOnly
+          .viewPlanPublisher.accessForTestingOnly;
       expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
 
       // Closing the viewer's storage detaches its session, which keeps its
-      // views for a session that resumes, and nothing else changes the
-      // space, so no plan follows for the planner to let go at.
+      // views for a session that resumes. The detach commits nothing and
+      // changes no demand, so the walk goes at the detach itself.
       await viewer.storageManager.close();
-      while (kept()?.walkedViews !== 0) await cycleEnded();
       expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
     } finally {
       cancel?.();

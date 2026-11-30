@@ -326,6 +326,77 @@ describe("view plan publisher", () => {
         .flatMap((query) => query.roots.map((root) => root.id));
       expect(delivered).toContain(fixture.hidden.getAsNormalizedFullLink().id);
     });
+
+    describe("releaseSession()", () => {
+      it("drops the walk, and keeps the selection, of the session's view", async () => {
+        await publish();
+        fixture.publisher.releaseSession(fixture.interest.handle.sessionId);
+        expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
+      });
+
+      it("leaves the walk of another session's view", async () => {
+        const other: SessionViewInterest = {
+          ...fixture.interest,
+          handle: {
+            ...fixture.interest.handle,
+            sessionId: "other viewer",
+            sessionEpoch: "other session",
+          },
+        };
+        fixture.interests.restore();
+        fixture.interests = stub(
+          fixture.server,
+          "viewInterestsForSpace",
+          () => [fixture.interest, other],
+        );
+        await publish();
+        expect(kept()).toEqual({ walkedViews: 2, publishedViews: 2 });
+        fixture.publisher.releaseSession("other viewer");
+        expect(kept()).toEqual({ walkedViews: 1, publishedViews: 2 });
+        // The session that stayed is not walked again.
+        fixture.interests.restore();
+        fixture.interests = stub(
+          fixture.server,
+          "viewInterestsForSpace",
+          () => [fixture.interest, { ...other, attached: false }],
+        );
+        const before = fixture.reads.calls.length;
+        await publish();
+        expect(fixture.reads.calls).toHaveLength(before);
+      });
+
+      it("leaves the session's view to be walked again, and nothing published for a plan that did not change", async () => {
+        await publish();
+        fixture.publisher.releaseSession(fixture.interest.handle.sessionId);
+        const before = fixture.reads.calls.length;
+        await publish();
+        expect(fixture.reads.calls.length).toBeGreaterThan(before);
+        expect(fixture.publications.calls).toHaveLength(1);
+        expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
+      });
+
+      it("leaves the session's view to publish what changed in its UI after the release", async () => {
+        await publish();
+        fixture.publisher.releaseSession(fixture.interest.handle.sessionId);
+        await fixture.runtime.editWithRetry((tx) =>
+          fixture.root.withTx(tx).set({
+            $UI: {
+              type: "vnode",
+              name: "div",
+              props: {},
+              children: [fixture.output, fixture.hidden],
+            },
+          })
+        );
+        await publish();
+        expect(fixture.publications.calls).toHaveLength(2);
+        const delivered = fixture.publications.calls.at(-1)!.args[2].delivery
+          .flatMap((query) => query.roots.map((root) => root.id));
+        expect(delivered).toContain(
+          fixture.hidden.getAsNormalizedFullLink().id,
+        );
+      });
+    });
   });
 
   it("does not cache a selection the memory server rejected", async () => {

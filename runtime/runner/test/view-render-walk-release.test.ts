@@ -12,9 +12,9 @@ import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isol
 import { describe, it } from "@commonfabric/test-support/test";
 
 describe("view-render-walk-release", () => {
-  // Collection needs `--expose-gc` and the real clock, which this package's
-  // test task does not give, so the helper runs in a process of its own,
-  // once for every case.
+  // Collection needs `--expose-gc`, which this package's test task does not
+  // give, and one case needs the first walk a process makes, so the helper
+  // runs in a process of its own, once for every case.
   let report: Promise<Record<string, unknown>> | undefined;
   const helperReport = () => {
     report ??= (async () => {

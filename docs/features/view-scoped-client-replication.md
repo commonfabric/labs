@@ -159,12 +159,16 @@ cost follows node count rather than the total number of logged paths.
 
 Disconnected sessions retain their view subscriptions and handler observations
 for reconnection, but plan construction is deferred while no connection owns the
-session. The publisher lets go of a disconnected session's cached walk and of
-the read dependencies of its selection at the next plan, since they are what a
-view costs the serving runtime to hold, and keeps the selection it published.
+session. The publisher lets go of a session's cached walk and of the read
+dependencies of its selection as the session disconnects, since they are what a
+view costs the serving runtime to hold, and keeps the selection it published. A
+plan under way at that moment keeps what it is working on, and the plan after
+it lets go of that.
 Reopening a session wakes the serving loop and resumes planning from
 the current execution snapshot: the publisher walks the view again, and
-publishes only a selection that differs from the one it kept.
+publishes only a selection that differs from the one it kept. That walk covers
+the whole rendered tree, so a session whose connection drops and returns costs
+the serving runtime one walk each time it returns.
 
 Memory retains demand and supporting delivery as separate tracked graphs. Dirty
 documents refresh those graphs incrementally; support updates do not become

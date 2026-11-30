@@ -1,8 +1,8 @@
 /**
  * Helper for `view-render-walk-release.test.ts`. Runs in its own process so
- * that it can force a collection (`--v8-flags=--expose-gc`) and cross a real
- * task boundary, which a `WeakRef` needs before it can report its target
- * collected; the package's fake-clock preload would freeze that boundary.
+ * that it can force a collection (`--v8-flags=--expose-gc`), which the
+ * package's test task does not allow, and so that its first walk is the
+ * process's first.
  *
  * It walks a small rendered tree twice and prints one line of JSON. The first
  * walk is the process's first, and its memo is let go of at once:
