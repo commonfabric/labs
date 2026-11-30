@@ -194,11 +194,14 @@ export type SessionState = {
 
   /**
    * Whether the session is not client demand: its latest open declared so
-   * (`SessionDescriptor.demand`), or it is a session of a branch, which no
-   * serving loop runs. Such a session is not client demand on any server,
-   * whoever signed it, where a serving loop's own session of another kind
-   * is left out only by the server whose loop it belongs to
-   * (`isServingSessionOf()`). Fresh per open, in every access-list mode.
+   * (`SessionDescriptor.demand`), it is a session of a branch, which no
+   * serving loop runs, or its client has closed it since that open
+   * (`session.close`, `SessionRegistry.close()`). Such a session is not
+   * client demand on any server, whoever signed it, where a serving loop's
+   * own session of another kind is left out only by the server whose loop
+   * it belongs to (`isServingSessionOf()`). Fresh per open, in every
+   * access-list mode, so a closed session that resumes is demand again if
+   * the resuming open says so.
    */
   notDemand?: true;
 
@@ -266,8 +269,9 @@ export type SessionState = {
 /**
  * A change to the sessions a {@link SessionRegistry} holds, as its observer
  * sees it. `opened` reports a session opened or resumed, with what the open
- * declared; `detached` reports its connection gone; `removed` reports the
- * session deleted, either explicitly or after its detach expiry lapses.
+ * declared; `detached` reports its connection gone, or its client having
+ * closed it; `removed` reports the session deleted, either explicitly or
+ * after its detach expiry lapses.
  */
 export type SessionLifecycleEvent =
   | {
@@ -286,6 +290,14 @@ export type SessionLifecycleEvent =
     readonly space: string;
     readonly sessionId: string;
     readonly expiresAt: number;
+
+    /**
+     * Set when the session's client closed it (`SessionRegistry.close()`),
+     * which leaves it not client demand from now on
+     * (`SessionState.notDemand`). Absent when its connection went without a
+     * close, which leaves it as it was until it expires.
+     */
+    readonly closed?: true;
   }
   | {
     readonly kind: "removed";
@@ -677,17 +689,45 @@ export class SessionRegistry {
     session.viewSupportResolved = undefined;
   }
 
+  /**
+   * Detaches the session `ownerConnectionId` holds, whose connection is
+   * gone, and keeps it resumable until its detach grace runs out. It stays
+   * what it was meanwhile, client demand included, since its client may
+   * come back. Does nothing when another connection holds the session.
+   */
   detach(space: string, sessionId: string, ownerConnectionId: string): void {
+    this.#detach(space, sessionId, ownerConnectionId, false);
+  }
+
+  /**
+   * Like `detach()`, except that the session's client closed it
+   * (`session.close`), so it is not client demand from now on
+   * (`SessionState.notDemand`): no serving loop derives for it, and it keeps
+   * no space active. It stays resumable for the same grace, as is everything
+   * else it holds, its read ceiling among them.
+   */
+  close(space: string, sessionId: string, ownerConnectionId: string): void {
+    this.#detach(space, sessionId, ownerConnectionId, true);
+  }
+
+  /** Helper for `detach()` and `close()`, which `closed` tells apart. */
+  #detach(
+    space: string,
+    sessionId: string,
+    ownerConnectionId: string,
+    closed: boolean,
+  ): void {
     const session = this.#sessions.get(sessionKey(space, sessionId));
-    if (session?.ownerConnectionId === ownerConnectionId) {
-      session.ownerConnectionId = null;
-      session.expiresAt = Date.now() + this.#ttlMs;
-      this.#observer?.({
-        kind: "detached",
-        space,
-        sessionId,
-        expiresAt: session.expiresAt,
-      });
-    }
+    if (session?.ownerConnectionId !== ownerConnectionId) return;
+    session.ownerConnectionId = null;
+    session.expiresAt = Date.now() + this.#ttlMs;
+    if (closed) session.notDemand = true;
+    this.#observer?.({
+      kind: "detached",
+      space,
+      sessionId,
+      expiresAt: session.expiresAt,
+      ...(closed ? { closed: true as const } : {}),
+    });
   }
 }

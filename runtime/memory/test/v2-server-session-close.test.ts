@@ -1,7 +1,12 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 
 import type { PresenceJoinResult, WatchSetResult } from "../v2.ts";
 import { Server } from "../v2/server.ts";
+import {
+  type SessionLifecycleEvent,
+  SessionRegistry,
+} from "../v2/session-registry.ts";
 import {
   connectPeer,
   openSession,
@@ -16,12 +21,26 @@ const OTHER_SPACE = "did:key:z6Mk-session-close-other";
 const DOC = "of:session-close-doc";
 const ROOM = "room-0123456789abcdefghijklmnop";
 
-const createServer = (name: string): Server =>
+/** The serving identity the demand cases leave out, as a serving loop does. */
+const SERVICE = "did:key:z6Mk-session-close-service";
+
+const createServer = (name: string, sessions?: SessionRegistry): Server =>
   new Server({
     ...testSessionOpenServerOptions,
     store: new URL(`memory://memory-v2-session-close-${name}`),
     subscriptionRefreshDelayMs: "manual",
+    ...(sessions === undefined ? {} : { sessions }),
   });
+
+/** The ids of the sessions in `SPACE`'s demand set, as a serving loop reads it. */
+const demanding = (server: Server): string[] =>
+  server.demandForSpace(SPACE, { excludePrincipal: SERVICE }).map((share) =>
+    share.sessionId
+  );
+
+/** Whether `SPACE` has a live client session, as a serving loop asks it. */
+const hasClientSession = (server: Server): boolean =>
+  server.hasLiveSessionsForSpace(SPACE, { excludePrincipal: SERVICE });
 
 const close = (peer: WirePeer, space: string, sessionId: string) =>
   request<Record<string, never>>(peer, {
@@ -206,5 +225,156 @@ describe("session.close", () => {
     } finally {
       await server.close();
     }
+  });
+
+  describe("demand", () => {
+    // `Date.now()` stands still in each case, so no detach grace runs out
+    // unless the case moves the clock on: a session leaves the demand set for
+    // the reason the case names, and for no other.
+
+    it("leaves the session out of the space's demand and of its live client sessions as it answers", async () => {
+      const now = Date.now();
+      using _now = stub(Date, "now", () => now);
+      const server = createServer("demand-closed");
+      try {
+        const peer = await connectPeer(server);
+        const { sessionId } = await openSession(peer, SPACE);
+        await watchDoc(peer, sessionId);
+        expect(demanding(server)).toEqual([sessionId]);
+        expect(hasClientSession(server)).toBe(true);
+
+        await close(peer, SPACE, sessionId);
+
+        expect(demanding(server)).toEqual([]);
+        expect(hasClientSession(server)).toBe(false);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("leaves the space's other sessions in its demand", async () => {
+      const now = Date.now();
+      using _now = stub(Date, "now", () => now);
+      const server = createServer("demand-other-stays");
+      try {
+        const peer = await connectPeer(server);
+        const closing = await openSession(peer, SPACE);
+        const staying = await openSession(peer, SPACE);
+        await watchDoc(peer, closing.sessionId);
+        await watchDoc(peer, staying.sessionId);
+
+        await close(peer, SPACE, closing.sessionId);
+
+        expect(demanding(server)).toEqual([staying.sessionId]);
+        expect(hasClientSession(server)).toBe(true);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("counts the session as demand again once it resumes", async () => {
+      const now = Date.now();
+      using _now = stub(Date, "now", () => now);
+      const server = createServer("demand-resumed");
+      try {
+        const peer = await connectPeer(server);
+        const opened = await openSession(peer, SPACE);
+        await watchDoc(peer, opened.sessionId);
+        await close(peer, SPACE, opened.sessionId);
+
+        const resumed = await openSession(peer, SPACE, {
+          sessionId: opened.sessionId,
+          sessionToken: opened.sessionToken,
+        });
+
+        expect(resumed.resumed).toBe(true);
+        expect(demanding(server)).toEqual([opened.sessionId]);
+        expect(hasClientSession(server)).toBe(true);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("tells the serving host that the session detached because its client closed it", async () => {
+      const now = Date.now();
+      using _now = stub(Date, "now", () => now);
+      const server = createServer("demand-told");
+      try {
+        const peer = await connectPeer(server);
+        const { sessionId } = await openSession(peer, SPACE);
+        const told: SessionLifecycleEvent[] = [];
+        server.setServerExecutionObserver({
+          sessionChanged: (event) => {
+            if (event.kind !== "opened") told.push(event);
+          },
+        });
+
+        await close(peer, SPACE, sessionId);
+
+        expect(told).toEqual([{
+          kind: "detached",
+          space: SPACE,
+          sessionId,
+          expiresAt: now + 30_000,
+          closed: true,
+        }]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    describe("of a session whose connection closed with no `session.close`", () => {
+      // A connection that drops reads the same as one whose client, of a
+      // build that sends no `session.close`, closed it: the session may come
+      // back, so the server keeps it as it was for the detach grace.
+
+      it("keeps the session in the space's demand and its live client sessions until the detach grace runs out", async () => {
+        let now = Date.now();
+        using _now = stub(Date, "now", () => now);
+        const server = createServer(
+          "demand-dropped",
+          new SessionRegistry({ ttlMs: 1_000 }),
+        );
+        try {
+          const peer = await connectPeer(server);
+          const { sessionId } = await openSession(peer, SPACE);
+          await watchDoc(peer, sessionId);
+
+          peer.connection.close();
+
+          expect(demanding(server)).toEqual([sessionId]);
+          expect(hasClientSession(server)).toBe(true);
+          now += 999;
+          expect(demanding(server)).toEqual([sessionId]);
+          now += 1;
+          expect(demanding(server)).toEqual([]);
+          expect(hasClientSession(server)).toBe(false);
+        } finally {
+          await server.close();
+        }
+      });
+
+      it("lets the session resume on another connection under its token, with its demand", async () => {
+        const now = Date.now();
+        using _now = stub(Date, "now", () => now);
+        const server = createServer("demand-dropped-resumed");
+        try {
+          const peer = await connectPeer(server);
+          const opened = await openSession(peer, SPACE);
+          await watchDoc(peer, opened.sessionId);
+          peer.connection.close();
+
+          const resumed = await openSession(await connectPeer(server), SPACE, {
+            sessionId: opened.sessionId,
+            sessionToken: opened.sessionToken,
+          });
+
+          expect(resumed.resumed).toBe(true);
+          expect(demanding(server)).toEqual([opened.sessionId]);
+        } finally {
+          await server.close();
+        }
+      });
+    });
   });
 });

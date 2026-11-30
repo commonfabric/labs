@@ -3617,6 +3617,13 @@ export class SpaceSession {
   #closed = false;
   #terminated = false;
   #closeError: Error | null = null;
+
+  /**
+   * The answer to the `session.close` this session sent, settled whether the
+   * server answered or the request failed; absent until one is sent.
+   */
+  #ended: Promise<void> | undefined;
+
   #readyOnConnection = true;
   #restoring = false;
   /** Counts `restore()` calls, so only the latest one ends the restoring state. */
@@ -5093,6 +5100,39 @@ export class SpaceSession {
     this.#client.noteHoldEnded();
   }
 
+  /**
+   * Asks the server to end this session with `session.close`, where the
+   * server advertises `sessionClose` and the session is open on the
+   * connection that is up, and resolves once the server has answered or the
+   * request has failed. The server then counts the session as client demand
+   * no longer, ends its presence memberships, and keeps it resumable for its
+   * detach grace; a session whose connection only closes stays demand for
+   * that grace, since its client may come back. Asks once: a later call
+   * resolves with the first, and `close()` sends nothing more.
+   *
+   * The session serves no request once the server has ended it, so its
+   * holder closes it next. A holder that closes the session's connection
+   * too calls this first and waits for it, since `close()` does not wait for
+   * the answer, and a connection closed meanwhile can drop the request
+   * unsent.
+   */
+  endOnServer(): Promise<void> {
+    if (this.#ended !== undefined) return this.#ended;
+    if (
+      this.#client.serverFlags?.sessionClose !== true ||
+      !this.#client.isConnected() || !this.#readyOnConnection
+    ) {
+      return Promise.resolve();
+    }
+    this.#ended = this.#client.request({
+      type: "session.close",
+      requestId: crypto.randomUUID(),
+      space: this.space,
+      sessionId: this.#sessionId,
+    }, { whileConnected: true }).then(() => undefined, () => undefined);
+    return this.#ended;
+  }
+
   async close(): Promise<void> {
     if (this.#closed) {
       return;
@@ -5100,22 +5140,14 @@ export class SpaceSession {
     this.#closed = true;
     this.#closeError = new Error("memory session closed");
     this.#endHold();
-    if (
-      this.#client.serverFlags?.sessionClose === true &&
-      this.#client.isConnected() && this.#readyOnConnection
-    ) {
-      // The server ends the session, and with it the session's presence
-      // memberships. The response is not waited for.
-      void this.#client.request({
-        type: "session.close",
-        requestId: crypto.randomUUID(),
-        space: this.space,
-        sessionId: this.#sessionId,
-      }).catch(() => undefined);
-    } else {
-      // The relay keeps a membership until it hears otherwise, and a closed
-      // session sends nothing further on its own, so each room is left now;
-      // the leave is not waited for.
+    // The server ends the session, and with it the session's presence
+    // memberships. The answer is not waited for here; a caller that closes
+    // the connection next waits for it through `endOnServer()` first.
+    void this.endOnServer();
+    if (this.#ended === undefined) {
+      // No `session.close` was sent. The relay keeps a membership until it
+      // hears otherwise, and a closed session sends nothing further on its
+      // own, so each room is left now; the leave is not waited for.
       for (const state of this.#presenceRooms.values()) {
         void this.#client.request({
           type: "presence.leave",

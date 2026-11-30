@@ -33,11 +33,12 @@ export const newLoopbackServer = (options?: {
   store?: URL;
 
   /** A registry the caller owns (tests): the registry's own detached-session
-   * TTL decides how long a closed connection's sessions — and their watches,
-   * i.e. their DEMAND — linger, and pruning against it is lazy, so a test
-   * that has to observe a session GONE removes it rather than waiting the
-   * window out. Absent, the server's default registry and resume window
-   * apply. */
+   * TTL decides how long the sessions of a connection that closed without
+   * ending them — and their watches, i.e. their DEMAND — linger, and pruning
+   * against it is lazy, so a test that has to observe a session GONE removes
+   * it rather than waiting the window out. A manager's `close()` ends its
+   * sessions first, which leaves them no demand at once. Absent, the
+   * server's default registry and resume window apply. */
   sessions?: MemoryV2Server.SessionRegistry;
 
   /** The server's delegating class (tests): the service identity a serving

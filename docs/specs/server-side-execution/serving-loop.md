@@ -231,6 +231,15 @@ The connection and the session's declaration decide, not the key: a local
 toolshed that runs under the identity its operator's client also signs
 with still counts that client's sessions as client sessions, for
 activation, parking and demand alike.
+A session stops being a client session when its client closes it with
+`session.close` (memory-v2 04-protocol.md §4.3.7), which a client does for
+each session it ends on purpose: a runtime's `dispose()`, a command-line
+process that exits, a space the runtime released. The memory server keeps
+such a session resumable for its detach grace, read ceiling included, and an
+open that resumes it decides again whether it is demand. A session whose
+connection closes with no `session.close`, as when the network drops or a
+process ends without disposing its runtime, stays a client session for that
+grace, since its client may come back to it.
 Activation on: session open, event append, or explicit warm request.
 *(AMENDED 2026-09-09: a fourth trigger — a pattern-lifecycle verb
 request, which the host queues on the space's serving loop; the loop
