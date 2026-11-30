@@ -378,9 +378,14 @@ bound touched every path. A row's paths are matched as a recursive or a
 shallow read is.
 
 The index stores each path cut to its first component, the name of a root
-field of the document, which is an object. So no row it stores names a
-path beneath an array, and the blind spot of the leaf-only matcher
-described above does not reach it.
+field of the document, which is an object, and a shallow read of the
+document's root as one. So no row it stores names a path beneath an array,
+and the blind spot of the leaf-only matcher described above does not reach
+it. The under-approximation of §2 would reach a shallow read of the root,
+which does not see a root field that a writer with an older base re-created
+(`09-invariants.md`, INV-2) or that an addition beneath it created. The
+index closes it there: a revision that wrote beneath a root field the
+instance did not hold before the revisions is ahead of such a row too.
 
 ## Related history
 

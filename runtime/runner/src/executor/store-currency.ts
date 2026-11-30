@@ -12,7 +12,11 @@ import type {
   CurrencyRecord,
   CurrencyUpstreamRead,
 } from "@commonfabric/memory/v2/currency-index";
-import { ANY_INSTANCE } from "@commonfabric/memory/v2/currency-keys";
+import {
+  ANY_INSTANCE,
+  cutCurrencyPaths,
+  cutCurrencyReadPaths,
+} from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
@@ -551,13 +555,23 @@ export class StoreCurrency {
         // rests on the piece unstarted (serving-loop.md §3e).
         ...(facts?.followsOrigin === true && taken.rootScope === "space" &&
           { followsOrigin: true }),
+        // The index holds paths of `CURRENCY_PATH_DEPTH` components, so
+        // nothing deeper is sent to it.
         slices: taken.slices.map((slice) => ({
           key: slice.key,
           vouched: slice.unvouched.length === 0,
-          reads: slice.reads,
+          reads: slice.reads.map((read) => ({
+            ...read,
+            paths: cutCurrencyReadPaths(read.paths),
+          })),
           vouches: slice.vouches,
-          ...(Object.keys(slice.vouchPaths).length > 0 &&
-            { vouchPaths: slice.vouchPaths }),
+          ...(Object.keys(slice.vouchPaths).length > 0 && {
+            vouchPaths: Object.fromEntries(
+              Object.entries(slice.vouchPaths).map((
+                [id, paths],
+              ) => [id, cutCurrencyPaths(paths)]),
+            ),
+          }),
           ...(slice.decides.length > 0 && { decides: slice.decides }),
           ...(slice.superseded.length > 0 &&
             { superseded: slice.superseded }),

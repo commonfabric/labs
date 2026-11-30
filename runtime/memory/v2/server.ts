@@ -172,7 +172,9 @@ import {
   type CurrencyInstance,
   type CurrencyMarked,
   type CurrencyPathCounts,
+  type CurrencyRead,
   type CurrencyRefusal,
+  currencyRegistrationsOf,
   type CurrencyStored,
   type CurrencyUpstreamRead,
   dropUnreadCurrencyImports,
@@ -9650,8 +9652,9 @@ export class Server {
           isSubset(previousKeys, deliveryKeys);
       };
       const installed = session!.viewSelections.get(handle.viewId);
+      let resolved: Awaited<ReturnType<Server["evaluateWatchSet"]>> | undefined;
       if (!sameDelivery(installed)) {
-        await this.evaluateWatchSet(
+        resolved = await this.evaluateWatchSet(
           space,
           deliveryToResolve(
             selection.delivery,
@@ -9662,7 +9665,7 @@ export class Server {
             query,
           })),
           engine,
-          { principal: session!.principal, sessionId: session!.id },
+          this.#sessionScopeIdentity(session!),
           {
             operation: "view.selection",
             cause: "selection",
@@ -9688,15 +9691,21 @@ export class Server {
         revision: handle.revision,
       });
       // A delivery that only grew extends the view's support graph on the
-      // next pass; one that dropped a root rebuilds the support graphs over
-      // the demand graphs the session holds, and diffs the departed
-      // documents out. A view's first selection evaluates everything.
+      // next pass, and a view's first selection grows it from nothing, by
+      // the graphs its resolution above walked while the space stands
+      // where it stood then. A delivery that dropped a root rebuilds the
+      // support graphs over the demand graphs the session holds, and diffs
+      // the departed documents out, as does one that replaces a selection
+      // of another revision, whose roots the support graphs may still hold.
+      session!.viewSupportResolved = undefined;
       if (sameDelivery(previous)) {
         session!.viewPlansPending = true;
-      } else if (
-        previous !== undefined && previous.revision === handle.revision
-      ) {
-        if (
+      } else {
+        if (previous === undefined) {
+          session!.viewSupportGrown = true;
+          session!.viewSupportResolved = resolved;
+        } else if (
+          previous.revision === handle.revision &&
           isSubset(deliveryRootKeys(previous.delivery), deliveryKeys)
         ) {
           session!.viewSupportGrown = true;
@@ -9704,8 +9713,6 @@ export class Server {
           session!.viewSupportReplaced = true;
         }
         session!.viewPlansPending = true;
-      } else {
-        session!.forceFullResync = "first-selection";
       }
       this.markSpaceDirty(space, []);
       return true;
@@ -9868,6 +9875,23 @@ export class Server {
   }
 
   /**
+   * The graphs the resolution of a view's first selection left on `session`
+   * (`SessionState.viewSupportResolved`), by graph key, or none once
+   * anything has been committed to the space since they were walked. A
+   * graph returned is the caller's to install or to move.
+   */
+  #resolvedViewSupport(
+    session: SessionState,
+    engine: Engine.Engine,
+  ): ReadonlyMap<string, TrackedGraphState> {
+    const resolved = session.viewSupportResolved;
+    return resolved !== undefined &&
+        resolved.serverSeq === Engine.serverSeq(engine)
+      ? resolved.graphs
+      : new Map();
+  }
+
+  /**
    * Replaces the watches and views of a session that already holds view
    * graphs, by moving its demand graphs to the replacement's ordinary and
    * rendered roots and its support graphs to the planner's selections for
@@ -9907,6 +9931,11 @@ export class Server {
       if (key.startsWith("view-support:")) {
         previousSupport.set(key.slice("view-support:".length), graph);
       }
+    }
+    // A first selection's support the session has yet to install moves
+    // like a graph it holds: to the roots the request's views keep.
+    for (const [key, graph] of this.#resolvedViewSupport(session, engine)) {
+      if (!previousSupport.has(key)) previousSupport.set(key, graph);
     }
     const identity = { principal: session.principal, sessionId: session.id };
     const demandAttribution = createRootAttribution();
@@ -9967,7 +9996,12 @@ export class Server {
     };
   }
 
-  /** Extends ordinary demand while retaining the view's rendered and support graphs. */
+  /**
+   * Extends ordinary demand while retaining the view's rendered and support
+   * graphs. A support growth a planner selection owes the session
+   * (`SessionState.viewSupportGrown`) is made here too, so that the plans the
+   * answer carries come with the documents they select.
+   */
   async #extendViewWatchSet(
     session: SessionState,
     watches: readonly WatchSpec[],
@@ -9983,9 +10017,43 @@ export class Server {
       watches.filter((watch) => !existing.has(watch.id)),
       session.viewDemandGraphs,
     );
-    const graphs = new Map(session.graphs);
+    let graphs = new Map(session.graphs);
     for (const [key, graph] of demandGraphs) {
       graphs.set(`view-demand:${key}`, graph);
+    }
+    // The plans describe the selections as they stand, so an answer that
+    // carries a growth first brings the session's graphs to the documents
+    // awaiting the next pass, as a replacement does: what a changed document
+    // now reaches comes with the plans. The batch stays for the pass and
+    // for the other sessions. A batch that names no documents cannot be
+    // applied here, and the pass that evaluates the session whole delivers
+    // what it changed.
+    const dirtyIds = this.#dirtyDocsBySpace.get(session.space);
+    if (
+      session.viewSupportGrown && dirtyIds !== undefined && dirtyIds.size > 0
+    ) {
+      for (const [key, graph] of demandGraphs) {
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        demandGraphs.set(key, refreshed);
+        graphs.set(`view-demand:${key}`, refreshed);
+      }
+      for (const [key, graph] of graphs) {
+        if (!key.startsWith("view-support:")) continue;
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        graphs.set(key, refreshed);
+      }
+    }
+    if (session.viewSupportGrown) {
+      graphs = this.#extendWatchGraphs(
+        session,
+        engine,
+        this.#viewSupportWatches(session, session.views),
+        graphs,
+        (groupKey) => `view-support:${groupKey}`,
+        this.#resolvedViewSupport(session, engine),
+      ).graphs;
     }
     const identity = this.#sessionScopeIdentity(session);
     return {
@@ -10641,11 +10709,11 @@ export class Server {
       session.forceFullResync = false;
       // A full evaluation installed every view's whole support graph, so a
       // growth or a rebuild an earlier selection owed is already in it; an
-      // extension leaves both owed to the next pass.
-      if (!extended) {
-        session.viewSupportGrown = false;
-        session.viewSupportReplaced = false;
-      }
+      // extension made the growth and leaves a rebuild owed to the next
+      // pass.
+      session.viewSupportGrown = false;
+      session.viewSupportResolved = undefined;
+      if (!extended) session.viewSupportReplaced = false;
       session.viewDemandGraphs = demandGraphs;
       session.viewDemandEntities = demandEntities;
       session.watches = [...message.watches];
@@ -10758,13 +10826,20 @@ export class Server {
     };
   }
 
-  /** Stages additions without re-evaluating roots already covered by a graph. */
+  /**
+   * Stages additions without re-evaluating roots already covered by a graph.
+   * `resolved` holds graphs already walked for some of the roots `watches`
+   * name, by graph key: a graph `previous` lacks starts from the one
+   * `resolved` holds for it, where every root of that one is among the
+   * graph's, and walks only the roots it adds.
+   */
   #extendWatchGraphs(
     session: SessionState,
     engine: Engine.Engine,
     watches: readonly WatchSpec[],
     previous: SessionState["graphs"],
     keyOf: (groupKey: string) => string = (groupKey) => groupKey,
+    resolved: ReadonlyMap<string, TrackedGraphState> = new Map(),
   ) {
     const graphs = new Map(previous);
     const identity = this.#sessionScopeIdentity(session);
@@ -10782,6 +10857,38 @@ export class Server {
     for (const group of watchGraphGroups(watches, identity).values()) {
       const key = keyOf(group.key);
       const existing = graphs.get(key);
+      const walked = existing === undefined
+        ? resolved.get(group.key)
+        : undefined;
+      if (walked !== undefined) {
+        const referrers = rootReferrersOf(
+          session.space,
+          group.query.roots,
+          identity,
+        );
+        const wanted = new Set(referrers);
+        if ([...walked.roots.keys()].every((root) => wanted.has(root))) {
+          const added = group.query.roots.filter((_, index) =>
+            !walked.roots.has(referrers[index])
+          );
+          // `resolved` keeps its graph until the caller installs this one.
+          const staged = added.length > 0
+            ? cloneTrackedGraphState(engine, walked)
+            : walked;
+          if (added.length > 0) {
+            const extended = extendTrackedGraph(session.space, engine, staged, {
+              branch: group.branch,
+              roots: added,
+            });
+            foldRootAttribution(attribution, extended.stats);
+          }
+          graphs.set(key, staged);
+          for (const [docKey, entity] of staged.entities) {
+            recordUpdate(docKey, entity);
+          }
+          continue;
+        }
+      }
       if (existing === undefined) {
         const tracked = trackGraph(
           session.space,
@@ -12323,6 +12430,7 @@ export class Server {
                   this.#viewSupportWatches(session, session.views),
                   session.graphs,
                   (groupKey) => `view-support:${groupKey}`,
+                  this.#resolvedViewSupport(session, engine),
                 );
                 grownGraphs = grown.graphs;
                 for (const [key, entry] of grown.updates) {
@@ -12430,6 +12538,7 @@ export class Server {
                       grownGraphs.values(),
                     );
                     session.viewSupportGrown = false;
+                    session.viewSupportResolved = undefined;
                   }
                   // A new delivered entity adds a key to the session's
                   // demand, and a changed snapshot of a held one changes it
@@ -12726,6 +12835,7 @@ export class Server {
             // The full evaluation built the whole support graph, so a growth
             // an earlier selection owed is already in it.
             session.viewSupportGrown = false;
+            session.viewSupportResolved = undefined;
             session.entities = entities;
             this.#markCrossingsDelivered(session, newCrossings.keys);
             session.trackedIds = evaluatedTrackedIds;
@@ -13762,17 +13872,17 @@ export class Server {
     batch: Omit<CurrencyBatch, "space">,
   ): Promise<CurrencyStored & { paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
-    const reads = new Map<string, Map<string, CurrencyInstance>>();
+    const reads = new Map<string, CurrencyRead[]>();
     for (const record of batch.records) {
       for (const slice of record.slices) {
-        for (const { space: source, id, scopeKey } of slice.reads) {
-          if (source === space) continue;
-          let instances = reads.get(source);
+        for (const read of slice.reads) {
+          if (read.space === space) continue;
+          let instances = reads.get(read.space);
           if (instances === undefined) {
-            instances = new Map();
-            reads.set(source, instances);
+            instances = [];
+            reads.set(read.space, instances);
           }
-          instances.set(`${scopeKey}\0${id}`, { id, scopeKey });
+          instances.push(read);
         }
       }
     }
@@ -13789,7 +13899,11 @@ export class Server {
       // of it is forgotten, which leaves its slice marked too.
       this.#forgetUngrantedCurrencyReads(engine, space, source, sourceEngine);
       const mayBeTold = this.#currencyGrantCheck(sourceEngine, source);
-      const admitted = [...instances.values()].filter(mayBeTold);
+      const admitted = currencyRegistrationsOf(engine, {
+        space,
+        source,
+        reads: instances,
+      }).filter(mayBeTold);
       const registered = registerCurrencyReads(sourceEngine, {
         space: source,
         reader: space,

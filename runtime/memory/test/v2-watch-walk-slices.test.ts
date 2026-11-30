@@ -624,6 +624,76 @@ describe("watch walk in slices", () => {
       expect(demanded).toContain(cardId(1));
     });
 
+    it("accepts a view's first selection issued while the walk waits after the walk, and delivers its support at the next fan-out", async () => {
+      setServerExecutionConfig(true);
+      const views: ViewInterest[] = [{
+        id: "screen",
+        revision: 0,
+        query: boardQuery,
+        mode: "speculate",
+        componentContractVersion: "1",
+      }];
+      const { seededServer, session } = await seeded("selection", true);
+      server = seededServer;
+      expect((await watchBoard(server, session, views)).error).toBeUndefined();
+      // A commit after the first walk, so that the next is not served from
+      // the evaluation cache.
+      const seededExtra = await transact(server, session, {
+        "of:extra": { title: "Extra" },
+      });
+      expect(seededExtra.error).toBeUndefined();
+      await server.flushSessions([SPACE]);
+      session.messages.length = 0;
+      const [{ handle }] = server.viewInterestsForSpace(SPACE);
+      // A space dirtied without a batch has a replacement of the session's
+      // views evaluated whole, which is the evaluation that walks in slices.
+      server.markSpaceDirty(SPACE);
+      turns = 0;
+      const answered: string[] = [];
+      let selecting: Promise<boolean> | undefined;
+      whileWaiting = (turn) => {
+        if (turn !== 3) return;
+        // The selection waits for the walk, so the walk cannot wait for it.
+        selecting = server.setViewSelection(SPACE, handle, {
+          generation: 1,
+          delivery: [{
+            roots: [{
+              id: "of:extra",
+              selector: { path: [], schema: false as const },
+            }],
+          }],
+        }).then((accepted) => {
+          answered.push("selection");
+          return accepted;
+        });
+      };
+
+      const result = await watchBoard(server, session, views).then(
+        (result) => {
+          answered.push("walk");
+          return result;
+        },
+      );
+      const accepted = await selecting;
+
+      expect(turns).toBeGreaterThan(CARD_COUNT);
+      expect(result.error).toBeUndefined();
+      expect(titlesIn(result.ok?.sync)["of:extra"]).toBeUndefined();
+      expect(accepted).toBe(true);
+      expect(answered).toEqual(["walk", "selection"]);
+      const [held] = server.accessForTestingOnly.sessionsForSpace(SPACE);
+      expect(held.viewSupportGrown).toBe(true);
+      expect(held.viewSupportResolved?.graphs.size).toBe(1);
+      await server.flushSessions([SPACE]);
+      const effects = session.messages.filter((message) =>
+        message.type === "session/effect"
+      );
+      expect(effects.map((message) => titlesIn(message.effect))).toEqual([
+        { "of:extra": "Extra" },
+      ]);
+      expect(held.viewSupportGrown).toBe(false);
+    });
+
     it("refuses the request when the session loses `READ` while the walk waits", async () => {
       // The access list is written through a second connection to the
       // store, since a transaction that wrote it would wait for the walk.

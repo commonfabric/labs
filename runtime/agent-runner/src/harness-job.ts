@@ -646,6 +646,7 @@ export const runHarnessJob = async (
   const deps: RunCfHarnessCliDependencies = {
     ...options.harnessDeps,
     ...SANDBOX_SELECTION,
+    controlSignal: options.signal,
     reportProgress: spec.progress === true ? options.onProgress : undefined,
     env,
     ...(options.browserHost !== undefined
