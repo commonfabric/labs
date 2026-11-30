@@ -1455,6 +1455,15 @@ export function markCellDocumentSynced(cell: Cell<any>): void {
   markSynced(requireCellImpl(cell));
 }
 
+/**
+ * Starts loading the document of `cell` through the schema the cell carries,
+ * unless the cell holds it loaded, and does not wait for the load. A load
+ * that fails is logged.
+ */
+export function startCellDocumentLoad(cell: Cell<any>): void {
+  startLoadOf(requireCellImpl(cell));
+}
+
 /** Loads a document for a captured resolution identity without retaining a transaction. */
 export function syncCellForIdentity<T>(
   cell: Cell<T>,
@@ -1529,6 +1538,7 @@ let setOf: (
 ) => void;
 let labelViewOf: (cell: CellImpl<FabricValue>) => CfcLabelView | undefined;
 let markSynced: (cell: CellImpl<FabricValue>) => void;
+let startLoadOf: (cell: CellImpl<FabricValue>) => void;
 let isStreamCell: (cell: CellImpl<FabricValue>) => boolean;
 let pullProjectedOf: <R>(
   cell: CellImpl<FabricValue>,
@@ -5449,6 +5459,9 @@ export class CellImpl<T extends FabricValue>
     labelViewOf = (cell) => cloneCfcLabelView(cell.#cfcLabelView);
     markSynced = (cell) => {
       cell.#synced = true;
+    };
+    startLoadOf = (cell) => {
+      if (!cell.#synced) cell.#startLoad(); // No await, just kicking this off
     };
     isStreamCell = (cell) => cell.isStream();
     pullProjectedOf = (cell, project, options) =>
