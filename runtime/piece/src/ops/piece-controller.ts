@@ -4469,7 +4469,10 @@ export class PieceController<T = unknown> {
    * accept. Those operations load it here first.
    */
   async #loadResult(): Promise<void> {
-    await this.#cell.sync();
+    // Through a view of its own, so that it is a load of the result and no
+    // step of the refresh an operation makes of the controller's cell after
+    // it commits.
+    await this.#cell.asSchema(this.#cell.schema).sync();
   }
 
   #metaView(): Cell<T> {
