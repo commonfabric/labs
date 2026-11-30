@@ -4460,6 +4460,18 @@ export class PieceController<T = unknown> {
    * board's whole index — to answer one meta field. The schema-less view
    * loads the document alone.
    */
+  /**
+   * Loads the piece's result under the schema this controller reads it by.
+   * `PiecesController.get()` loads the piece's document and its name and no
+   * more, and the operations that judge a source or an input against what
+   * the piece holds read the result, and what it links to, in place: a
+   * compatibility review reads the stored values the candidate would have to
+   * accept. Those operations load it here first.
+   */
+  async #loadResult(): Promise<void> {
+    await this.#cell.sync();
+  }
+
   #metaView(): Cell<T> {
     return this.#cell.asSchema(undefined);
   }
@@ -4501,6 +4513,7 @@ export class PieceController<T = unknown> {
   }
 
   async setInput(input: object): Promise<void> {
+    await this.#loadResult();
     const mutationVersion = ++this.#mutationVersion;
     await this.#runMutation(mutationVersion, async () => {
       while (true) {
@@ -5118,6 +5131,7 @@ export class PieceController<T = unknown> {
       served?: { actingUser: string };
     } = {},
   ): Promise<PieceSourceActionResult> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5491,6 +5505,7 @@ export class PieceController<T = unknown> {
       expectedRevision?: string | null;
     } = {},
   ): Promise<PieceSourcePreparation> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5528,6 +5543,7 @@ export class PieceController<T = unknown> {
   async checkPattern(
     program: RuntimeProgram,
   ): Promise<PatternCompatibilityReport> {
+    await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false });
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
@@ -5636,6 +5652,7 @@ export class PieceController<T = unknown> {
     options?: PatternUpdateOptions,
     knownCandidateIdentity?: string,
   ): Promise<PatternUpdateReceipt> {
+    await this.#loadResult();
     const origin = options?.origin === undefined ? null : acceptEnteredOrigin(
       this.#pieces.runtime,
       this.#pieces.getSpace(),

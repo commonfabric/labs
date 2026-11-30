@@ -4685,7 +4685,8 @@ export async function linkPieces(
         ),
     );
     const sourceHasPattern =
-      getPatternIdentityRef(sourcePiece.getCell()) !== undefined;
+      getPatternIdentityRef(sourcePiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!sourceHasPattern) {
       errors.push(
         `Source piece ${resolvedSourcePieceId} does not have pattern`,
@@ -4729,7 +4730,8 @@ export async function linkPieces(
         ),
     );
     const targetHasPattern =
-      getPatternIdentityRef(targetPiece.getCell()) !== undefined;
+      getPatternIdentityRef(targetPiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!targetHasPattern) {
       errors.push(
         `Target piece ${resolvedTargetPieceId} does not have pattern`,

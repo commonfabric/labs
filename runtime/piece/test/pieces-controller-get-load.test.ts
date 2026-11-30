@@ -22,8 +22,15 @@ const signer = await Identity.fromPassphrase("pieces controller get load");
 
 const itemSchema = {
   type: "object",
-  properties: { label: { type: "string" } },
-  required: ["label"],
+  properties: {
+    label: { type: "string" },
+    detail: {
+      type: "object",
+      properties: { body: { type: "string" } },
+      required: ["body"],
+    },
+  },
+  required: ["label", "detail"],
 } as const satisfies JSONSchema;
 
 const argumentSchema = {
@@ -42,15 +49,15 @@ const resultSchema = {
 } as const satisfies JSONSchema;
 
 describe("pieces-controller-get-load", () => {
-  // A board a writer stored, whose result lists items that each sit in a
-  // document of their own, opened by a reader that holds none of it.
+  // A board a writer stored, whose result lists items that each link on to a
+  // detail document, opened by a reader that holds none of it.
 
   let server: MemoryV2Server.Server;
   let writer: Runtime;
   let reader: Runtime;
   let readerPieces: PiecesController;
   let boardId: string;
-  let itemIds: string[];
+  let detailIds: string[];
 
   /** The ids of the documents the reader has received. */
   const arrived = new Set<string>();
@@ -71,14 +78,22 @@ describe("pieces-controller-get-load", () => {
     );
     await writerPieces.synced();
 
+    // Each item sits in a document of its own and links on to a detail
+    // document, so the details are two links from the piece: a load of the
+    // whole result reaches them, and nothing short of one does.
     const tx = writer.edit();
-    const items = ["a", "b", "c"].map((label) => {
-      const item = writer.getCell(spaceDid, `item ${label}`, itemSchema, tx);
-      item.set({ label });
+    const details = ["a", "b", "c"].map((label) => {
+      const detail = writer.getCell(spaceDid, `detail ${label}`, undefined, tx);
+      detail.setRaw({ body: `about ${label}` });
+      return detail;
+    });
+    const items = ["a", "b", "c"].map((label, index) => {
+      const item = writer.getCell(spaceDid, `item ${label}`, undefined, tx);
+      item.setRaw({ label, detail: details[index].getAsLink() });
       return item;
     });
     expect((await tx.commit().settled).error).toBeUndefined();
-    itemIds = items.map((item) => item.getAsNormalizedFullLink().id);
+    detailIds = details.map((detail) => detail.getAsNormalizedFullLink().id);
 
     const { commonfabric } = createBuilder();
     const board = commonfabric.pattern(
@@ -121,11 +136,11 @@ describe("pieces-controller-get-load", () => {
   });
 
   describe("get()", () => {
-    it("loads none of the documents the piece's result lists", async () => {
+    it("loads none of the documents the piece's result reaches through its items", async () => {
       await readerPieces.get(boardId, false);
       await reader.storageManager.synced();
 
-      for (const id of itemIds) expect(arrived.has(id)).toBe(false);
+      for (const id of detailIds) expect(arrived.has(id)).toBe(false);
     });
 
     it("returns a controller that reads the piece's name", async () => {
@@ -138,9 +153,9 @@ describe("pieces-controller-get-load", () => {
       const controller = await readerPieces.get(boardId, false);
 
       expect(await controller.result.get(["items"])).toEqual([
-        { label: "a" },
-        { label: "b" },
-        { label: "c" },
+        { label: "a", detail: { body: "about a" } },
+        { label: "b", detail: { body: "about b" } },
+        { label: "c", detail: { body: "about c" } },
       ]);
     });
   });

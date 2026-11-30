@@ -1141,12 +1141,25 @@ export class PiecesController<T = unknown> {
     // ones behind a reference the pattern declares opaque among them: tens
     // of thousands on a board of a few thousand rows. The controller's reads
     // load what they read (`result.get()` pulls the path it is asked for),
-    // and its other operations read the piece's own document, which
-    // `getPieceCell()` has loaded.
+    // and the operations that judge a source or an input against what the
+    // piece holds load the result themselves.
     //
-    // The display name is the exception: `PieceController.name()` reads it
-    // synchronously, so it is loaded with the piece.
+    // Two things are loaded with the piece, since a caller reads them where
+    // they sit: the display name, which `PieceController.name()` reads
+    // synchronously, and the argument document, which a caller reads raw
+    // through `input.getCell()`. The rejecting schema holds that load to the
+    // one document. The argument's link is read through a view under no
+    // schema: a cell starts a load under its own schema at its first read, a
+    // read of the document's metadata included, so reading the link through
+    // `cell` would start the load this method leaves out.
     await cell.asSchema(nameSchema).sync();
+    const argumentLink = getMetaLink(cell.asSchema(undefined), "argument", {});
+    if (argumentLink !== undefined) {
+      await this.runtime.getCellFromLink({
+        ...argumentLink,
+        schema: false,
+      }).sync();
+    }
     return new PieceController(this, cell);
   }
 
