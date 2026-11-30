@@ -131,6 +131,17 @@ export class ViewPlanPublisher {
     },
   };
 
+  /** How many views it holds a walk for, and how many a selection. */
+  get accessForTestingOnly(): {
+    readonly walkedViews: number;
+    readonly publishedViews: number;
+  } {
+    return {
+      walkedViews: this.#views.size,
+      publishedViews: this.#published.size,
+    };
+  }
+
   /** Releases cached read dependencies with the serving runtime's lifetime. */
   dispose(): void {
     this.#runtime?.storageManager.unsubscribe?.(this.#subscription);
@@ -167,6 +178,7 @@ export class ViewPlanPublisher {
       runtime.storageManager.subscribe(this.#subscription);
     }
     const live = new Set<string>();
+    const attached = new Set<string>();
     let readUnanswered = false;
     const interests = await server.viewInterestsForSpace(space);
     // A read view holds demand and runs nothing, so it consumes no handler
@@ -212,6 +224,7 @@ export class ViewPlanPublisher {
         logger.debug("detached-view", "Deferring planning for a detached view");
         continue;
       }
+      attached.add(key);
       if (view.mode === "read") {
         if (this.#published.has(key)) continue;
         if (!settled(handle)) {
@@ -547,7 +560,7 @@ export class ViewPlanPublisher {
       if (!live.has(key)) this.#published.delete(key);
     }
     for (const key of this.#views.keys()) {
-      if (!live.has(key)) this.#views.delete(key);
+      if (!attached.has(key)) this.#views.delete(key);
     }
     return readUnanswered;
   }

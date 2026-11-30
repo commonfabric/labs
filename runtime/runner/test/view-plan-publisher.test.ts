@@ -276,6 +276,58 @@ describe("view plan publisher", () => {
       .toEqual(previous);
   });
 
+  describe("what it keeps of a view", () => {
+    const kept = () => fixture.publisher.accessForTestingOnly;
+
+    it("keeps a walk and a selection for a view whose session is attached", async () => {
+      await publish();
+      expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
+    });
+
+    it("keeps no walk, and the selection, for a view whose session detached before a publish", async () => {
+      await publish();
+      fixture.interest.attached = false;
+      const before = fixture.reads.calls.length;
+      await publish();
+      expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
+      expect(fixture.reads.calls).toHaveLength(before);
+    });
+
+    it("walks a reattached view again and publishes nothing for a plan that did not change", async () => {
+      await publish();
+      fixture.interest.attached = false;
+      await publish();
+      fixture.interest.attached = true;
+      const before = fixture.reads.calls.length;
+      await publish();
+      expect(fixture.reads.calls.length).toBeGreaterThan(before);
+      expect(fixture.publications.calls).toHaveLength(1);
+      expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
+    });
+
+    it("publishes a reattached view's plan for what changed in its UI while it was detached", async () => {
+      await publish();
+      fixture.interest.attached = false;
+      await publish();
+      await fixture.runtime.editWithRetry((tx) =>
+        fixture.root.withTx(tx).set({
+          $UI: {
+            type: "vnode",
+            name: "div",
+            props: {},
+            children: [fixture.output, fixture.hidden],
+          },
+        })
+      );
+      fixture.interest.attached = true;
+      await publish();
+      expect(fixture.publications.calls).toHaveLength(2);
+      const delivered = fixture.publications.calls.at(-1)!.args[2].delivery
+        .flatMap((query) => query.roots.map((root) => root.id));
+      expect(delivered).toContain(fixture.hidden.getAsNormalizedFullLink().id);
+    });
+  });
+
   it("does not cache a selection the memory server rejected", async () => {
     fixture.publications.restore();
     let accepted = false;

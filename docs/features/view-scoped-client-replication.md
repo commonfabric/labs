@@ -134,13 +134,15 @@ takes the rest from the last walk, and a cell the walk no longer reaches is
 forgotten with it. Visible stream links
 are retained independently of handler observations, so new handler read sets can
 change eligibility without walking the UI again. Replica resets and replacement
-view lifetimes discard the cached walk.
+view lifetimes discard the cached walk. The cached walk keeps the addresses each
+cell read and none of the transactions it read them through.
 
 Selection and producer certificates have separate dependencies on registration
 metadata and the values they fingerprint. A changed execution snapshot also
 refreshes selection, including producer currency and errors. Quiet cycles reuse
-both results. Invalidation remains active while a view is disconnected and while
-its plan publication is awaiting completion.
+both results. Invalidation remains active while a view's plan publication is
+awaiting completion. A disconnected view holds nothing to invalidate: what
+changed while its session was away is found by the walk made when it returns.
 
 Each plan builds an entity index over its identity-specific execution snapshot.
 Producer traversal checks exact path and shallow-read overlap within matching
@@ -157,8 +159,12 @@ cost follows node count rather than the total number of logged paths.
 
 Disconnected sessions retain their view subscriptions and handler observations
 for reconnection, but plan construction is deferred while no connection owns the
-session. Reopening a session wakes the serving loop and resumes planning from
-the current execution snapshot.
+session. The publisher lets go of a disconnected session's cached walk and of
+the read dependencies of its selection at the next plan, since they are what a
+view costs the serving runtime to hold, and keeps the selection it published.
+Reopening a session wakes the serving loop and resumes planning from
+the current execution snapshot: the publisher walks the view again, and
+publishes only a selection that differs from the one it kept.
 
 Memory retains demand and supporting delivery as separate tracked graphs. Dirty
 documents refresh those graphs incrementally; support updates do not become

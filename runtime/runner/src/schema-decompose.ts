@@ -98,9 +98,33 @@ export type DecomposedSchema = {
 
 /** Thrown by {@link decomposeSchema} for input it cannot represent. */
 export class SchemaNotDecomposableError extends Error {
+  #reason: string;
+
   constructor(reason: string) {
     super(`Schema cannot be decomposed: ${reason}`);
     this.name = "SchemaNotDecomposableError";
+    this.#reason = reason;
+  }
+
+  /** What about the schema cannot be represented. */
+  get reason(): string {
+    return this.#reason;
+  }
+
+  /**
+   * Returns an error that says what this one says and records no stack. An
+   * error keeps the frames it was made in, and through them whatever their
+   * functions close over, for as long as the error lives, so one that is
+   * kept to be thrown again is made of this.
+   */
+  withoutStack(): SchemaNotDecomposableError {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 0;
+    try {
+      return new SchemaNotDecomposableError(this.reason);
+    } finally {
+      Error.stackTraceLimit = limit;
+    }
   }
 }
 
@@ -396,7 +420,7 @@ export function decomposeSchema(
     }
   } catch (error) {
     if (error instanceof SchemaNotDecomposableError) {
-      structuralRefusalCache.set(interned, error);
+      structuralRefusalCache.set(interned, error.withoutStack());
     }
     throw error;
   }

@@ -1898,8 +1898,10 @@ export class SpaceServer implements TransactionSealDestination {
     readonly ownDerivedSeqs: Set<number>;
     recordOwnDerivedCommit(seq: number, hasContent: boolean): void;
     readonly demandedRootIds: ReadonlySet<string>;
+    readonly viewPlans: ViewPlanPublisher["accessForTestingOnly"];
   } {
     return {
+      viewPlans: this.#viewPlanPublisher.accessForTestingOnly,
       ownDerivedSeqs: this.#ownDerivedSeqs,
       recordOwnDerivedCommit: (seq, hasContent) =>
         this.#recordOwnDerivedCommit(seq, hasContent),

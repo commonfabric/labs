@@ -433,8 +433,14 @@ export class ExecutorHost {
   get accessForTestingOnly(): {
     readonly failureParkStreaks: ReadonlyMap<string, number>;
     readonly failedEvents: ReadonlyMap<string, FailedEvents>;
+    /** What `space`'s view planner holds, where the space is served. */
+    viewPlans(
+      space: string,
+    ): SpaceServer["accessForTestingOnly"]["viewPlans"] | undefined;
   } {
     return {
+      viewPlans: (space) =>
+        this.#spaces.get(space as MemorySpace)?.accessForTestingOnly.viewPlans,
       failureParkStreaks: this.#failureParkStreaks,
       failedEvents: this.#failedEvents,
     };

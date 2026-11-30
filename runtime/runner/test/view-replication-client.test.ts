@@ -583,4 +583,109 @@ describe("view replication client", () => {
       resetServerExecutionConfig();
     }
   });
+  it("lets go of the walk the serving loop's planner holds for a view once its session detaches", async () => {
+    const server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
+    const author = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: EmulatedStorageManager.connectTo(server, { as: signer }),
+    });
+    const service = await Identity.fromPassphrase(
+      "view replication release fixture",
+    );
+    let host: ExecutorHost | undefined;
+    let viewer: Runtime | undefined;
+    let cancel: (() => void) | undefined;
+    try {
+      const compiled = await author.patternManager.compilePattern({
+        main: "/main.tsx",
+        files: [{
+          name: "/main.tsx",
+          contents: `
+        import { computed, NAME, pattern, UI, Writable } from "commonfabric";
+        export default pattern<{ input: Writable<number> }>(({ input }) => {
+          const doubled = computed(() => input.get() * 2);
+          return { [NAME]: "Release test", [UI]: <cf-input $value={input}>{doubled}</cf-input> };
+        });
+      `,
+        }],
+      }, { space });
+      const input = author.getCell<number>(space, "release-input", undefined);
+      const result = author.getCell(
+        space,
+        "release-view",
+        compiled.resultSchema,
+      );
+      await author.editWithRetry((tx) => {
+        input.withTx(tx).set(3);
+        author.run(tx, compiled, { input }, result);
+      });
+      await result.pull();
+      await author.idle();
+      await author.storageManager.synced();
+      author.runner.stopAll();
+      // Each end of a cycle of the serving loop settles the promise a test
+      // holds from `cycleEnded()`.
+      let cycle = Promise.withResolvers<void>();
+      const cycleEnded = () => cycle.promise;
+      host = new ExecutorHost({
+        server,
+        serviceIdentity: service.did(),
+        createRuntime: () => {
+          const runtime = new Runtime({
+            apiUrl: new URL(import.meta.url),
+            storageManager: EmulatedStorageManager.connectTo(server, {
+              as: service,
+            }),
+            servingPosture: true,
+            experimental: { serverExecution: true },
+          });
+          return Promise.resolve({ runtime, dispose: () => runtime.dispose() });
+        },
+        policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+        onWaveCycle: () => {
+          cycle.resolve();
+          cycle = Promise.withResolvers<void>();
+        },
+      });
+      viewer = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: EmulatedStorageManager.connectTo(server, {
+          as: signer,
+        }),
+        clientClass: "web",
+        experimental: { serverExecution: true, viewScopedReplication: true },
+      });
+      const root = viewer.getCellFromLink(result.getAsNormalizedFullLink());
+      await viewer.viewReplication.enable(space);
+      const planned = Promise.withResolvers<void>();
+      const stop = viewer.storageManager.open(space).replica
+        .subscribeViewPlans!((plans) => {
+          if (
+            plans.some((plan) =>
+              plan.id === "held-screen" && plan.generation > 0
+            )
+          ) planned.resolve();
+        });
+      cancel = await viewer.viewReplication.mount(root, "held-screen");
+      await planned.promise;
+      stop();
+      await viewer.idle();
+      const kept = () => host!.accessForTestingOnly.viewPlans(space);
+      expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
+
+      // Closing the viewer's storage detaches its session, which keeps its
+      // views for a session that resumes, and nothing else changes the
+      // space, so no plan follows for the planner to let go at.
+      await viewer.storageManager.close();
+      while (kept()?.walkedViews !== 0) await cycleEnded();
+      expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
+    } finally {
+      cancel?.();
+      await host?.close();
+      await viewer?.dispose();
+      await author.dispose();
+      await server.close();
+      resetServerExecutionConfig();
+    }
+  });
 });
