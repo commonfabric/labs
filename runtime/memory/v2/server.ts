@@ -7757,6 +7757,9 @@ export class Server {
             ...(session.resumed === true ? { resumed: true } : {}),
             ...(catchup ? { sync: catchup.effect } : {}),
             ...(spaceKind !== undefined ? { spaceKind } : {}),
+            ...(this.#aclMode() === "enforce"
+              ? { accessListsEnforced: true as const }
+              : {}),
             sessionOpen: nextSessionOpen,
             ...(this.options.serverBuild
               ? { serverBuild: this.options.serverBuild }

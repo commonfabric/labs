@@ -105,8 +105,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   for, and binds a placeholder-owner field that a source update installs to
   that record instead of to its first writer. It carries the ruling text for
   the specs pull request, scopes the attribution mark to the new piece's own
-  documents as the rapids fix, and says how pieces created before the record
-  gain one.
+  documents as the rapids fix, and says why pieces created before the record
+  gain none.
 
 - [Shuffled test order: what is left to build](test-order-shuffle.md) carries
   the piece the shuffle does not yet have: a shuffle inside the test module

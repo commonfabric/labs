@@ -13,7 +13,7 @@ import {
   refuseFabricInstance,
   valueEqualByWalk,
 } from "@commonfabric/data-model";
-import { type ACL, aclDocId, aclOwner, isACL } from "@commonfabric/memory/acl";
+import { type ACL, aclDocId } from "@commonfabric/memory/acl";
 import { pathsOverlap } from "@commonfabric/memory/v2/path";
 import { BoundedKeyMap } from "@commonfabric/collections/cache";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
@@ -124,7 +124,6 @@ import {
   recordReferencedArgumentFields,
   recordReplayedArgumentSlots,
 } from "./cfc/reference-initialization.ts";
-import { legacyPieceCreatorEvidence } from "./cfc/piece-creator-evidence.ts";
 import { STATIC_READ_TARGET_READ } from "./cfc/static-read-target-read.ts";
 import {
   flowJoinObservationsOf,
@@ -5563,52 +5562,6 @@ export class Runner {
     return snapshot.actingPrincipal;
   }
 
-  /**
-   * The creator a piece created before the runtime recorded one gives
-   * evidence of; the caller has found no record on the piece. A space
-   * root belongs to the space's owner, whom its access list names
-   * (`aclOwner`); a list this replica does not hold names no one. Any other
-   * piece names the one principal the stored labels of its owner-protected
-   * fields represent (`legacyPieceCreatorEvidence`), read from its argument
-   * document and the internal documents its manifest names, and none where
-   * they name no single principal.
-   */
-  #legacyPieceCreator(
-    tx: IExtendedStorageTransaction,
-    resultCell: Cell<unknown>,
-  ): string | undefined {
-    const result = resultCell.withTx(tx);
-    const link = result.getAsNormalizedFullLink();
-    const root = this.#runtime.getSpaceCell(link.space, undefined, tx)
-      .key("defaultPattern").get();
-    if (root !== undefined && root.getAsNormalizedFullLink().id === link.id) {
-      const acl = this.#runtime.getCellFromLink<ACL>(
-        {
-          space: link.space,
-          id: aclDocId(link.space) as URI,
-          path: [],
-        },
-        undefined,
-        tx,
-      ).get();
-      return isACL(acl) ? aclOwner(acl, link.space) : undefined;
-    }
-    const documents: NormalizedFullLink[] = [];
-    const argument = getMetaLink(result, "argument");
-    if (argument !== undefined) documents.push({ ...argument, path: [] });
-    const manifest = result.getMetaRaw("internal", {
-      meta: ignoreReadForScheduling,
-    });
-    if (Array.isArray(manifest)) {
-      for (const entry of manifest) {
-        if (!isObjectNotArray(entry)) continue;
-        const link = parseLink(entry.link, result);
-        if (link !== undefined) documents.push({ ...link, path: [] });
-      }
-    }
-    return legacyPieceCreatorEvidence(tx, documents);
-  }
-
   /** Internal setup that returns whether scheduling is required. */
   #setupInternal<T, R = any>(
     providedTx: IExtendedStorageTransaction | undefined,
@@ -5827,15 +5780,14 @@ export class Runner {
     // the record where `#applySetupState` installs the piece's first durable
     // pattern pointer and the runtime vouches for it, and refuses every later
     // write to it. A keyless pattern gets no durable pointer, so no record.
-    // A source transition of a piece created before the runtime recorded
-    // creators records the one its owner-protected fields give evidence of,
-    // so the field the transition installs can bind them. A piece that
-    // records a creator keeps it, a pointer installed again over the record
-    // included. A client records only its own identity: the store admits a
-    // session's record only when it names the principal the session
-    // authenticated (`cfc-creator-record.ts` in the memory package), so a
-    // child of another principal's piece, or a legacy piece whose evidence
-    // names another principal, records none there. So does a piece a
+    // A piece created before the runtime recorded creators gains none: what a
+    // later transition could read as evidence of one is arrangeable by
+    // whoever else may write the space. A piece that records a creator keeps
+    // it, a pointer installed again over the record included. A client
+    // records only its own identity: the store admits a session's record only
+    // when it names the principal the session authenticated
+    // (`cfc-creator-record.ts` in the memory package), so a child of another
+    // principal's piece records none there. So does a piece a
     // client of a service identity, such as a toolshed's own non-serving
     // runtime, creates for a user, and one a key acting under another
     // principal's proof chain creates for that principal. Each fails closed
@@ -5845,14 +5797,12 @@ export class Runner {
     if (
       !PatternManager.isKeylessPatternIdentity(entryRef.identity) &&
       this.#runtime.experimental.pieceCreatorRecord === true &&
-      (previousIdentityRef === undefined || !samePattern) &&
+      previousIdentityRef === undefined &&
       resultCell.withTx(tx).getMetaRaw("creator", {
           meta: ignoreReadForScheduling,
         }) === undefined
     ) {
-      const creator = previousIdentityRef === undefined
-        ? this.#pieceCreatorFor(tx, resultCell, validationOptions)
-        : this.#legacyPieceCreator(tx, resultCell);
+      const creator = this.#pieceCreatorFor(tx, resultCell, validationOptions);
       const clientIdentity = tx.getCfcState().clientIdentity;
       if (
         creator !== undefined && clientIdentity !== undefined &&
