@@ -26,14 +26,13 @@ Two things do not travel with it.
 pattern's result schema, beside the `$ref` naming the event type, and never
 rides the event schema at all.
 
-**Capability markers**, all but `stream`, a database handle and `opaque`.
-Link sanitization strips the others (`sanitizeSchemaForLinks`,
-`KeepAsCell.Unread`), so a position an author declared `Writable<T>` arrives
-shape-intact and marker-less, while one declared `OpaqueCell<T>` keeps its
-marker: a reader is handed a reference there and reads nothing through it.
-That is why the dispatch gate reads the compiled pattern to decide which
-positions declare a reference, rather than trusting the schema in front of
-it.
+**Capability markers**, all but `stream` and a database handle. The schema a
+link records is sanitized (`sanitizeSchemaForLinks`, `KeepAsCell.OnlyStream`),
+which strips the others, so a position an author declared `Writable<T>` or
+`OpaqueCell<T>` arrives shape-intact and marker-less. The handler node in the
+compiled pattern still carries those markers. That is why the dispatch gate
+reads the compiled pattern to decide which positions declare a reference,
+rather than trusting the schema in front of it.
 
 ## Where each level compiles to
 
