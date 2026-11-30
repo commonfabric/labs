@@ -66,6 +66,9 @@ const SETTLED_READ: Selection = {
 
 /** Independent invalidation of rendered reads and execution-dependent output. */
 type CachedView = {
+  /** The session that holds the view. */
+  sessionId: string;
+
   render: ViewReadCache<ViewRenderReads>;
 
   /** What the UI walk found at each visible cell, kept across walks. */
@@ -95,6 +98,12 @@ export class ViewPlanPublisher {
   #published = new Map<string, Selection>();
   #views = new Map<string, CachedView>();
   #runtime: Runtime | undefined;
+
+  /** How many plans are under way. */
+  #planning = 0;
+
+  /** The sessions released while a plan was under way. */
+  #releasedWhilePlanning = new Set<string>();
 
   /**
    * Fingerprints by the document version they were taken over, so that a
@@ -131,12 +140,61 @@ export class ViewPlanPublisher {
     },
   };
 
+  /**
+   * How many views it holds a walk for, how many a selection, and whether a
+   * plan is under way.
+   */
+  get accessForTestingOnly(): {
+    readonly walkedViews: number;
+    readonly publishedViews: number;
+    readonly planning: boolean;
+  } {
+    return {
+      walkedViews: this.#views.size,
+      publishedViews: this.#published.size,
+      planning: this.#planning > 0,
+    };
+  }
+
+  /**
+   * Lets go of the walks and read dependencies held for the views of the
+   * session `sessionId`, which has detached or been removed: they are what a
+   * view costs the serving runtime to hold, and nothing is planned for a
+   * session while it is away. The selections published for its views stay,
+   * so a session that comes back to an unchanged UI is walked again and has
+   * nothing published. The walk is the whole rendered tree, so a session
+   * whose connection drops and returns costs one walk each time it returns,
+   * unless the walk read nothing scoped to a user or a session, in which
+   * case one walk serves every session planned with it over the same roots.
+   *
+   * While a plan is under way the walks are let go as the plan ends, unless
+   * the session has come back by then (`retainSession()`): the plan may be
+   * sharing one of them with another session's view, and a walk that is let
+   * go hears of no change that would have the plan walk again.
+   */
+  releaseSession(sessionId: string): void {
+    if (this.#planning > 0) {
+      this.#releasedWhilePlanning.add(sessionId);
+      return;
+    }
+    this.#release(sessionId);
+  }
+
+  /**
+   * Keeps what is held for the views of the session `sessionId`, which has
+   * come back, where a plan under way was to let go of it as it ended.
+   */
+  retainSession(sessionId: string): void {
+    this.#releasedWhilePlanning.delete(sessionId);
+  }
+
   /** Releases cached read dependencies with the serving runtime's lifetime. */
   dispose(): void {
     this.#runtime?.storageManager.unsubscribe?.(this.#subscription);
     this.#runtime = undefined;
     this.#views.clear();
     this.#published.clear();
+    this.#releasedWhilePlanning.clear();
   }
 
   /**
@@ -156,10 +214,44 @@ export class ViewPlanPublisher {
     runtime: Runtime,
     server: HostMemoryServer,
     space: MemorySpace,
-    { quiescent = true, settled = () => false }: {
+    options: {
       quiescent?: boolean;
       settled?: (handle: SessionViewHandle) => boolean;
     } = {},
+  ): Promise<boolean> {
+    this.#planning += 1;
+    try {
+      return await this.#plan(runtime, server, space, options);
+    } finally {
+      this.#planning -= 1;
+      if (this.#planning === 0) {
+        // A session released while the plan ran kept its walks until now,
+        // and may have been walked by the plan as well, from a list of
+        // interests read before the session went.
+        for (const sessionId of this.#releasedWhilePlanning) {
+          this.#release(sessionId);
+        }
+        this.#releasedWhilePlanning.clear();
+      }
+    }
+  }
+
+  /** Lets go of the walks and read dependencies of `sessionId`'s views. */
+  #release(sessionId: string): void {
+    for (const [key, view] of this.#views) {
+      if (view.sessionId === sessionId) this.#views.delete(key);
+    }
+  }
+
+  /** Helper for `publish()`, which makes the plan. */
+  async #plan(
+    runtime: Runtime,
+    server: HostMemoryServer,
+    space: MemorySpace,
+    { quiescent = true, settled = () => false }: {
+      quiescent?: boolean;
+      settled?: (handle: SessionViewHandle) => boolean;
+    },
   ): Promise<boolean> {
     if (this.#runtime !== runtime) {
       this.dispose();
@@ -167,6 +259,7 @@ export class ViewPlanPublisher {
       runtime.storageManager.subscribe(this.#subscription);
     }
     const live = new Set<string>();
+    const attached = new Set<string>();
     let readUnanswered = false;
     const interests = await server.viewInterestsForSpace(space);
     // A read view holds demand and runs nothing, so it consumes no handler
@@ -189,6 +282,8 @@ export class ViewPlanPublisher {
     const sharedRenders = new Map<string, {
       render: ViewRenderReads;
       cache: ViewReadCache<ViewRenderReads>;
+      /** The key of the view whose walk it is. */
+      key: string;
     }>();
     const identityFree = (render: ViewRenderReads): boolean =>
       [...render.reads, ...render.shallowReads, ...render.bindings].every((
@@ -212,6 +307,7 @@ export class ViewPlanPublisher {
         logger.debug("detached-view", "Deferring planning for a detached view");
         continue;
       }
+      attached.add(key);
       if (view.mode === "read") {
         if (this.#published.has(key)) continue;
         if (!settled(handle)) {
@@ -240,6 +336,7 @@ export class ViewPlanPublisher {
       let cache = this.#views.get(key);
       if (cache === undefined) {
         cache = {
+          sessionId: handle.sessionId,
           render: new ViewReadCache(identity),
           walk: new ViewRenderWalkMemo(identity),
           selection: new ViewReadCache(identity),
@@ -273,7 +370,13 @@ export class ViewPlanPublisher {
         if (render === undefined) {
           const rootsKey = `${view.mode}\n${JSON.stringify(view.query.roots)}`;
           const walked = sharedRenders.get(rootsKey);
-          if (walked !== undefined && walked.cache.value === walked.render) {
+          // The walk serves while the view that made it is still held: a
+          // cache that has been let go hears of no change, and so cannot say
+          // that the walk still stands.
+          if (
+            walked !== undefined && walked.cache.value === walked.render &&
+            this.#views.get(walked.key)?.render === walked.cache
+          ) {
             render = walked.render;
           } else {
             const renderStart = performance.now();
@@ -286,7 +389,11 @@ export class ViewPlanPublisher {
             );
             logger.time(renderStart, "render");
             if (identityFree(render)) {
-              sharedRenders.set(rootsKey, { render, cache: cache.render });
+              sharedRenders.set(rootsKey, {
+                render,
+                cache: cache.render,
+                key,
+              });
             }
           }
           cache.render.set(render, render);
@@ -547,7 +654,7 @@ export class ViewPlanPublisher {
       if (!live.has(key)) this.#published.delete(key);
     }
     for (const key of this.#views.keys()) {
-      if (!live.has(key)) this.#views.delete(key);
+      if (!attached.has(key)) this.#views.delete(key);
     }
     return readUnanswered;
   }
