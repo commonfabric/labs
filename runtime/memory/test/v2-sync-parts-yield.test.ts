@@ -9,6 +9,7 @@ import { expect } from "@std/expect";
 
 import {
   encodeMemoryBoundary,
+  type EntitySnapshot,
   getMemoryProtocolFlags,
   type HelloOkMessage,
   MEMORY_PROTOCOL,
@@ -18,6 +19,7 @@ import {
   type SessionSync,
   type WatchSetResult,
 } from "../v2.ts";
+import { connect, loopback } from "../v2/client.ts";
 import {
   encodeSyncPartsLazily,
   type PartLimits,
@@ -25,6 +27,10 @@ import {
   SyncPartAssembler,
 } from "../v2/message-parts.ts";
 import { Server } from "../v2/server.ts";
+import {
+  testSessionOpenAuthFactory,
+  testSessionOpenServerOptions,
+} from "./v2-auth-test-helpers.ts";
 import {
   afterEach,
   beforeEach,
@@ -115,21 +121,23 @@ describe("sync parts with the thread given up between them", () => {
       expect(encoded).toBeGreaterThan(afterFirst);
     });
 
-    it("prepares each part it yields", () => {
-      const tagged = [
+    it("yields each part as `prepare` returned it", () => {
+      const prepared = new Set<ServerMessage>();
+      const parts = [
         ...encodeSyncPartsLazily(
           response(DOCS),
           session,
           limits,
-          (message) => ({ ...message, prepared: true }) as ServerMessage,
+          (message) => {
+            const copy = { ...message };
+            prepared.add(copy);
+            return copy;
+          },
         ),
       ];
 
-      expect(
-        tagged.every(([prepared]) =>
-          (prepared as { prepared?: boolean }).prepared === true
-        ),
-      ).toBe(true);
+      expect(parts.length).toBeGreaterThan(3);
+      expect(parts.every(([part]) => prepared.has(part))).toBe(true);
     });
 
     it("yields an entry larger than the bound alone", () => {
@@ -581,6 +589,86 @@ describe("sync parts with the thread given up between them", () => {
       expect(resumed).toBeDefined();
       expect(parts).toHaveLength(2);
       expect(turns).toBe(2);
+    });
+  });
+
+  describe("a client", () => {
+    it("takes a watch set's sync sent in parts across turns as the one sync, and the effect that follows it", async () => {
+      let turns = 0;
+      const server = new Server({
+        ...testSessionOpenServerOptions,
+        store: new URL("memory://sync-parts-yield-client"),
+        subscriptionRefreshDelayMs: 0,
+        watchWalkYield: {
+          sliceMs: Infinity,
+          syncPartBytes: PART_BYTES,
+          turn: () => {
+            turns++;
+            return Promise.resolve();
+          },
+        },
+      });
+      const writerClient = await connect({ transport: loopback(server) });
+      const watcherClient = await connect({
+        transport: loopback(server, { syncParts: TRANSPORT }),
+      });
+      const operations = (text: string, count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          op: "set" as const,
+          id: docId(index),
+          value: { value: { text: `${text} ${index}`.repeat(20) } },
+        }));
+      try {
+        const writer = await writerClient.mount(
+          SPACE,
+          {},
+          testSessionOpenAuthFactory,
+        );
+        await writer.transact({
+          localSeq: 1,
+          reads: { confirmed: [], pending: [] },
+          operations: operations("first", DOCS),
+        });
+        const watcher = await watcherClient.mount(
+          SPACE,
+          {},
+          testSessionOpenAuthFactory,
+        );
+
+        const view = await watcher.watchSet([{
+          id: "all",
+          kind: "graph",
+          query: {
+            roots: Array.from({ length: DOCS }, (_, index) => ({
+              id: docId(index),
+              selector: { path: [], schema: false },
+            })),
+          },
+        }]);
+
+        expect(turns).toBeGreaterThan(3);
+        expect(view.entities.map((entity) => entity.id).toSorted()).toEqual(
+          Array.from({ length: DOCS }, (_, index) => docId(index)).toSorted(),
+        );
+        const updates = view.subscribe();
+        await writer.transact({
+          localSeq: 2,
+          reads: { confirmed: [], pending: [] },
+          operations: operations("second", 1),
+        });
+        const next = await updates.next();
+        const changed = next.value?.entities.find((entity: EntitySnapshot) =>
+          entity.id === docId(0)
+        );
+        expect(
+          (changed?.document as { value: { text: string } } | null)?.value
+            .text,
+        ).toContain("second 0");
+      } finally {
+        await writerClient.close();
+        await watcherClient.close();
+        await server.close();
+      }
     });
   });
 });
