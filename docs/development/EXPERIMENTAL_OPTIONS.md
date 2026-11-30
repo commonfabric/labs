@@ -62,6 +62,7 @@ was last checked against the code.
 | [`syncSchemaTableV2`](#syncschematablev2)                                   | `setSyncSchemaTableConfig()` (negotiated per connection)                                                                                        | on                                                                                   | Ben Follington (#4292)                                | retire the negotiation once every peer speaks v2                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`messageCompressionV1`](#messagecompressionv1)                             | `setMessageCompressionConfig()` (negotiated per connection)                                                                                     | on                                                                                   | PR #6474                                             | retire the rollback switch after the binary WebSocket envelope has field-soaked                                                                                                                                                   | implemented, on by default                                                      |
 | [`MEMORY_RETIRE_BARE_DID_LABELS`](#memory_retire_bare_did_labels) | `MEMORY_RETIRE_BARE_DID_LABELS` env on toolshed (the memory `Server`'s `retireBareDidLabels` option) | on | alex-claude (top/3324) | once deployed stores hold the `store_migration` row, delete the flag and the respelling | implemented, on by default |
+| [`MEMORY_WATCH_WALK_YIELD`](#memory_watch_walk_yield) | `MEMORY_WATCH_WALK_YIELD` env on toolshed (the memory `Server`'s `watchWalkYield` option) | off | Bernhard Seefeld (2026-11-29) | measure a large board's load on a shared server with it on, turn it on, then delete the flag and the walk in one piece | implemented, off by default |
 | [`syncCidReferencesV1`](#synccidreferencesv1) | server: `MEMORY_SYNC_CID_REFERENCES` env on toolshed (the memory `Server`'s `syncCidReferences` option); client: `EXPERIMENTAL_SYNC_CID_REFERENCES` env, or `RuntimeOptions.experimental` (negotiated per connection) | server on, client off | Dan Bornstein (#9719) | measure the bandwidth saved against the extra round trip, then graduate or remove | implemented; servers on, clients off by default |
 | [`ownWriteEcho`](#ownwriteecho)                                             | `setOwnWriteEchoConfig()` (server-side only, not negotiated)                                                                                    | on                                                                                   | Robin McCollum (CT-1965)                              | remove the switch once the echo has field-soaked                                                                                                                                                                                  | implemented, on by default                                                      |
 | [`experimentalConcurrentWatchRefresh`](#experimentalconcurrentwatchrefresh) | `IRemoteStorageProviderSettings`; in the shell, the `commonfabric.concurrentWatchRefresh()` console command (localStorage, per browser profile) | off                                                                                  | Ben Follington (#4937; shell toggle #4974)            | graduate to always-on after live measurement, or remove if superseded                                                                                                                                                             | off by default; acquisition/removal ordering tested; real-latency measurement pending |
@@ -2896,6 +2897,48 @@ the per-epic implementation notes).
   `standsForActor` arm. A store that has not opened under the flag by then
   keeps its bare-DID labels, which a `User` ceiling refuses. Review by
   2027-02-01.
+
+### `MEMORY_WATCH_WALK_YIELD`
+
+- **Toggle via.** The `MEMORY_WATCH_WALK_YIELD` environment variable on
+  toolshed, read into the memory `Server`'s `watchWalkYield` option: `true`
+  or `1` turns it on with slices of `DEFAULT_WATCH_WALK_SLICE_MS` (16 ms),
+  `false`, `0` or no setting leaves it off, and any other spelling refuses
+  startup. A test passes the option itself, with the slice length and the
+  function a walk gives up the thread through.
+- **Added by.** Bernhard Seefeld, 2026-11-29.
+- **Purpose.** A `session.watch.set` walks everything its roots reach before
+  it responds, on the thread that serves every session of the process. One
+  root can reach tens of thousands of documents, and that walk then holds
+  every other session up for as long as it takes. With the flag on, the walk
+  gives up the thread each time a slice is spent, and takes it up again once
+  the tasks queued behind it have run. The request holds its space's
+  publication lock throughout, so a session's transaction on that space lands
+  after it, and what else differs from a walk in one piece is in
+  [the memory protocol chapter](../specs/memory-v2/04-protocol.md), section
+  4.11.2. The traversal takes a path of its own for this
+  (`SchemaObjectTraverser.traverseInSlices()`), which hands every position
+  to a runner that can stop between two of them; `traverse()` and what it
+  runs are the same code with the flag on or off.
+- **What it does not reach.** A watch set a session with views extends or
+  moves, a `session.watch.add` of a session without views, the evaluation a
+  planner's selection runs (`setViewSelection()`), and the whole evaluation a
+  fan-out pass runs for a session it owes one, each walk in one piece. So
+  does the encoding of the sync, which for a large walk is a block of its
+  own.
+- **Current default and planned end state.** Off. The end state is on, with
+  the flag and the walk in one piece of a watch set deleted.
+- **Status on 2026-11-29.** Implemented and off by default. Covered in
+  `runtime/memory/test/v2-watch-walk-slices.test.ts` and, for the traversal,
+  under `visitInSlices()` in `runtime/runner/test/graph-query.test.ts`. Not
+  yet measured against a large board on a running toolshed.
+- **Path to removal.** Load a large board on a toolshed with the flag on
+  while other sessions use the process, and compare the longest stretch the
+  thread is held, and the load's own time, against the flag off. If the walk
+  no longer holds the thread and the load is not materially slower, turn the
+  default on; after a release with it on, delete the flag, the
+  `watchWalkYield` option, and the branch of `evaluateWatchSet()` that walks
+  in one piece.
 
 ## Flag-gated tripwires
 

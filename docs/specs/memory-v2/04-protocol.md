@@ -2921,7 +2921,29 @@ orders transactions and fan-out: the server sends the verdict while holding the
 lock, completes the transaction's post-commit scheduler bookkeeping, and then
 releases the lock for fan-out. Locks for other spaces remain independent. The
 lock covers each complete turn, so a transaction arriving during fan-out for
-its space waits for that fan-out to finish. The remaining ordering contract is
+its space waits for that fan-out to finish.
+
+A server may walk a `session.watch.set` in slices (the experimental
+[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)).
+The request then holds its space's publication lock from before its walk to its
+response, whether or not its session holds views, and gives up the thread
+between slices: frames for other spaces are handled while it waits, and
+transactions and fan-out for its own space wait for it as they wait for any
+other turn. The request's response is the one it gets walked in one piece,
+with three differences that follow from other work running part way through it:
+
+- a commit that takes no turn for the space, as a serving loop's does, can land
+  while the walk waits. The walk reads each document as it stands when the walk
+  reaches it, so before the request builds its sync it refreshes what it walked
+  by the documents marked dirty since, and the sync it sends is of the store
+  after that commit. A commit whose marks arrive later is delivered by the
+  fan-out those marks schedule
+- a session replaced, closed, or left without its authority or its `READ`
+  capability while the walk waited is refused, with `SessionError` for the
+  first two, and nothing of the walk is kept
+- a graph walked across such a commit is not kept for other sessions to share
+
+The remaining ordering contract is
 enforced through the catch-up marker and CLIENT-side verdict parking (CT-1927):
 
 - the server MAY coalesce multiple successful commits into one `SessionSync`

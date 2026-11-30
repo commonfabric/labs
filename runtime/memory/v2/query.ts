@@ -32,6 +32,7 @@ import {
   schemaTrackerCoversSelector,
   schemaTrackerKey,
   trackedRecordKey,
+  type TraversalPause,
 } from "@commonfabric/runner/graph-query";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
@@ -223,8 +224,11 @@ export type SlowestQueryRoot = {
   /** The walk this root ran, as counters: how many documents it crossed
    * (`dagTraversals`), what kind of structure it crossed them through, how
    * much the schema memo saved, and how many positions it ran from the
-   * traversal's own stack because the data was deep enough
-   * (`nativeDepthHandoffs`). `elapsedMs` says a root was expensive; this
+   * traversal's own stack (`nativeDepthHandoffs`). A walk in one piece runs
+   * a position from there only where the data is deep enough, so the count
+   * says the root was deep; a walk in slices (`trackGraphInSlices()`) runs
+   * every position from there, so the count rises with the root's size and
+   * says nothing of its depth. `elapsedMs` says a root was expensive; this
    * says what it did to get that way — a wide root crossing thousands of
    * documents and one deep root re-walking a schema are the same duration
    * and different bugs. */
@@ -319,28 +323,86 @@ const chargeRootVisit = (
   } finally {
     // Charged from `finally`, so a root that throws is attributed too: a
     // slow failing root is at least as interesting as a slow passing one.
-    const elapsedMs = performance.now() - startedAt;
-    stats.rootsVisited++;
-    stats.rootsElapsedMs += elapsedMs;
-    if (
-      stats.slowestRoot === undefined ||
-      elapsedMs > stats.slowestRoot.elapsedMs
-    ) {
-      stats.slowestRoot = {
-        id: root.id,
-        scope: root.scope ?? DEFAULT_SCOPE,
-        ...(root.entityScopeKey === undefined
-          ? {}
-          : { entityScopeKey: root.entityScopeKey }),
-        path: root.selector.path.join("/"),
-        ...(root.selector.schema === undefined ? {} : {
-          schema: internSchemaAsTaggedHashString(root.selector.schema),
-        }),
-        elapsedMs,
-        reads: manager.readCount - readsBefore,
-        walk: walkStatsDelta(stats, walkBefore),
-      };
+    chargeRoot(
+      root,
+      manager,
+      stats,
+      performance.now() - startedAt,
+      readsBefore,
+      walkBefore,
+    );
+  }
+};
+
+/**
+ * Like `chargeRootVisit()`, except that the evaluation is the walk `visit()`
+ * returns, run in slices: it yields wherever the walk does, and charges the
+ * root the time the walk ran, without the time it waited to be resumed. A
+ * root for which `visit()` returns `undefined` has nothing to walk.
+ */
+function* chargeRootVisitInSlices(
+  root: GraphQueryRoot,
+  manager: EngineObjectManager,
+  stats: QueryTraversalStats,
+  visit: () => Generator<void, void, void> | undefined,
+): Generator<void, void, void> {
+  const startedAt = performance.now();
+  const readsBefore = manager.readCount;
+  const walkBefore = { ...stats };
+  let waited = 0;
+  try {
+    const slices = visit();
+    while (slices !== undefined && !slices.next().done) {
+      const yieldedAt = performance.now();
+      yield;
+      waited += performance.now() - yieldedAt;
     }
+  } finally {
+    chargeRoot(
+      root,
+      manager,
+      stats,
+      performance.now() - startedAt - waited,
+      readsBefore,
+      walkBefore,
+    );
+  }
+}
+
+/**
+ * Helper for `chargeRootVisit()` and `chargeRootVisitInSlices()`, which
+ * charges `stats` the `elapsedMs` one root's evaluation took, and keeps the
+ * root if it is the costliest so far. `readsBefore` and `walkBefore` are the
+ * manager's read count and the stats as the evaluation began.
+ */
+const chargeRoot = (
+  root: GraphQueryRoot,
+  manager: EngineObjectManager,
+  stats: QueryTraversalStats,
+  elapsedMs: number,
+  readsBefore: number,
+  walkBefore: QueryTraversalStats,
+): void => {
+  stats.rootsVisited++;
+  stats.rootsElapsedMs += elapsedMs;
+  if (
+    stats.slowestRoot === undefined ||
+    elapsedMs > stats.slowestRoot.elapsedMs
+  ) {
+    stats.slowestRoot = {
+      id: root.id,
+      scope: root.scope ?? DEFAULT_SCOPE,
+      ...(root.entityScopeKey === undefined
+        ? {}
+        : { entityScopeKey: root.entityScopeKey }),
+      path: root.selector.path.join("/"),
+      ...(root.selector.schema === undefined ? {} : {
+        schema: internSchemaAsTaggedHashString(root.selector.schema),
+      }),
+      elapsedMs,
+      reads: manager.readCount - readsBefore,
+      walk: walkStatsDelta(stats, walkBefore),
+    };
   }
 };
 
@@ -2698,24 +2760,35 @@ export const partitionGraphQuery = (
     : [...partitions.values()];
 };
 
-/**
- * Walks `query`'s roots under the identity `options` names, and returns the
- * graph tracking what they reach. Every link a walk follows resolves under
- * that identity, so a caller holding roots that name another identity's
- * scope instance splits the query first (`partitionGraphQuery()`); a root
- * naming one is refused.
- */
-export const trackGraph = (
-  space: string,
-  engine: Engine.Engine,
-  query: GraphQuery,
-  reuse?: QueryGraphReuseContext,
-  options: TrackGraphOptions = {},
-): {
+/** What `trackGraph()` returns. */
+type TrackedGraph = {
   serverSeq: number;
   state: TrackedGraphState;
   stats: QueryTraversalStats;
-} => {
+};
+
+/**
+ * An evaluation of a graph that `beginTrackGraph()` began: what the walks of
+ * its roots record into, and what `finishTrackGraph()` assembles the graph
+ * from.
+ */
+type TrackGraphEvaluation = ReturnType<typeof beginTrackGraph> & {
+  served?: undefined;
+};
+
+/**
+ * Helper for `trackGraph()` and `trackGraphInSlices()`, which begins the
+ * evaluation of `query`: it returns the graph as `served` where the
+ * evaluation cache holds it, and otherwise what the walks of the roots
+ * record into.
+ */
+const beginTrackGraph = (
+  space: string,
+  engine: Engine.Engine,
+  query: GraphQuery,
+  reuse: QueryGraphReuseContext | undefined,
+  options: TrackGraphOptions,
+) => {
   assertRootsWalkedUnder(query.roots, {
     principal: options.principal,
     sessionId: options.sessionId,
@@ -2731,8 +2804,8 @@ export const trackGraph = (
     : undefined;
   let cacheKey: string | undefined;
   let refusalProbeReads = 0;
+  const currentSeq = Engine.serverSeq(engine);
   if (cache !== undefined) {
-    const currentSeq = Engine.serverSeq(engine);
     if (cache.engine !== engine || cache.seq !== currentSeq) {
       cache.engine = engine;
       cache.seq = currentSeq;
@@ -2775,9 +2848,11 @@ export const trackGraph = (
       // A hit ran no traversal, and its stats say so — but the residue
       // absence probes ARE engine reads, and they report as such.
       return {
-        serverSeq: currentSeq,
-        state: served,
-        stats: { ...createQueryTraversalStats(), managerReads: probeReads },
+        served: {
+          serverSeq: currentSeq,
+          state: served,
+          stats: { ...createQueryTraversalStats(), managerReads: probeReads },
+        },
       };
     }
     // A refused share's probes were still reads this call performed; the
@@ -2832,44 +2907,90 @@ export const trackGraph = (
 
   validateSelectorSchemaRefs(space, manager, branch, query.roots);
 
-  for (const root of query.roots) {
-    chargeRootVisit(root, manager, stats, () => {
-      const selector = toDocumentSelector(root.selector);
-      const rootScope = root.scope ?? DEFAULT_SCOPE;
-      // A root naming an explicit instance (protocol.md §2's read row —
-      // lease-holder only, admission enforced at the server layer) reads
-      // and tracks THAT instance. A link the walk follows from it resolves
-      // under the manager's identity.
-      const loaded = manager.load({
-        id: root.id,
-        scope: rootScope,
-        ...(root.entityScopeKey === undefined
-          ? {}
-          : { scopeKey: root.entityScopeKey }),
-        type: "application/json",
-      });
-      const rootKey = rootDocKey(space, root, identityOf(manager));
-      const referrer = rootReferrerKey(rootKey, selector);
-      missState.roots.set(referrer, {
-        docKey: rootKey,
-        address: {
-          id: root.id,
-          scope: rootScope,
-          ...(root.entityScopeKey === undefined
-            ? {}
-            : { scopeKey: root.entityScopeKey }),
-        },
-        selector,
-      });
-      if (loaded !== null) {
-        walk.visit(loaded, selector, rootKey, referrer);
-      } else {
-        schemaTracker.add(rootKey, selector);
-        tracked(rootKey, selector, referrer, "walked");
-      }
-    });
-  }
+  return {
+    branch,
+    seq: currentSeq,
+    cache,
+    cacheKey,
+    refusalProbeReads,
+    readCountBefore,
+    manager,
+    schemaTracker,
+    missState,
+    stats,
+    tracked,
+    walk,
+  };
+};
 
+/**
+ * Helper for `trackGraph()` and `trackGraphInSlices()`, which records `root`
+ * as a root of `evaluation`'s graph, and returns what a walk of it visits. A
+ * root whose document is absent is recorded as tracked, and has nothing to
+ * visit.
+ */
+const enterTrackedRoot = (
+  space: string,
+  { manager, missState, schemaTracker, tracked }: TrackGraphEvaluation,
+  root: GraphQueryRoot,
+) => {
+  const selector = toDocumentSelector(root.selector);
+  const rootScope = root.scope ?? DEFAULT_SCOPE;
+  // A root naming an explicit instance (protocol.md §2's read row —
+  // lease-holder only, admission enforced at the server layer) reads
+  // and tracks THAT instance. A link the walk follows from it resolves
+  // under the manager's identity.
+  const loaded = manager.load({
+    id: root.id,
+    scope: rootScope,
+    ...(root.entityScopeKey === undefined
+      ? {}
+      : { scopeKey: root.entityScopeKey }),
+    type: "application/json",
+  });
+  const rootKey = rootDocKey(space, root, identityOf(manager));
+  const referrer = rootReferrerKey(rootKey, selector);
+  missState.roots.set(referrer, {
+    docKey: rootKey,
+    address: {
+      id: root.id,
+      scope: rootScope,
+      ...(root.entityScopeKey === undefined
+        ? {}
+        : { scopeKey: root.entityScopeKey }),
+    },
+    selector,
+  });
+  if (loaded === null) {
+    schemaTracker.add(rootKey, selector);
+    tracked(rootKey, selector, referrer, "walked");
+    return undefined;
+  }
+  return { loaded, selector, rootKey, referrer };
+};
+
+/**
+ * Helper for `trackGraph()` and `trackGraphInSlices()`, which assembles the
+ * graph of `evaluation` once every root is walked, and keeps it in the
+ * evaluation cache where it may be shared.
+ */
+const finishTrackGraph = (
+  space: string,
+  engine: Engine.Engine,
+  {
+    branch,
+    seq,
+    cache,
+    cacheKey,
+    refusalProbeReads,
+    readCountBefore,
+    manager,
+    schemaTracker,
+    missState,
+    stats,
+    tracked,
+  }: TrackGraphEvaluation,
+): TrackedGraph => {
   const entities = entitiesFromTracker(space, schemaTracker, manager, branch);
   const schemaRefs: SchemaRefScans = new Map();
   const staged = assembleSchemaDocClosures(
@@ -2910,6 +3031,11 @@ export const trackGraph = (
   };
   if (
     cache !== undefined && cacheKey !== undefined &&
+    // An entry is of the sequence its walk began at. A walk run in slices
+    // can end after a commit, and has then read documents on both sides of
+    // it.
+    cache.engine === engine && cache.seq === seq &&
+    Engine.serverSeq(engine) === seq &&
     cache.entries.size < EVALUATION_CACHE_MAX_ENTRIES &&
     state.entities.size <= cache.maxEntryWeight
   ) {
@@ -2937,6 +3063,76 @@ export const trackGraph = (
     stats,
   };
 };
+
+/**
+ * Walks `query`'s roots under the identity `options` names, and returns the
+ * graph tracking what they reach. Every link a walk follows resolves under
+ * that identity, so a caller holding roots that name another identity's
+ * scope instance splits the query first (`partitionGraphQuery()`); a root
+ * naming one is refused.
+ */
+export const trackGraph = (
+  space: string,
+  engine: Engine.Engine,
+  query: GraphQuery,
+  reuse?: QueryGraphReuseContext,
+  options: TrackGraphOptions = {},
+): TrackedGraph => {
+  const evaluation = beginTrackGraph(space, engine, query, reuse, options);
+  if (evaluation.served !== undefined) return evaluation.served;
+  const { manager, stats, walk } = evaluation;
+  for (const root of query.roots) {
+    chargeRootVisit(root, manager, stats, () => {
+      const visit = enterTrackedRoot(space, evaluation, root);
+      if (visit !== undefined) {
+        walk.visit(visit.loaded, visit.selector, visit.rootKey, visit.referrer);
+      }
+    });
+  }
+  return finishTrackGraph(space, engine, evaluation);
+};
+
+/**
+ * Like `trackGraph()`, except that it runs the walks of the roots in slices:
+ * it yields wherever `pause()` returns `true` as a walk hands a position
+ * over (`GraphQueryWalk.visitInSlices()`), and continues from there when
+ * resumed.
+ *
+ * The walk reads each document as it stands when the walk reaches it. A
+ * commit that lands while the walk waits to be resumed therefore leaves the
+ * graph holding documents read on both sides of it: `serverSeq` is then
+ * later than the engine's sequence was when the walk began, and the caller
+ * brings the graph up to date with `refreshTrackedGraph()` over what the
+ * commit wrote. Such a graph is not kept in the evaluation cache.
+ *
+ * A caller that gives the evaluation up part way discards it; nothing of it
+ * has reached `reuse` but the documents its manager read.
+ */
+export function* trackGraphInSlices(
+  space: string,
+  engine: Engine.Engine,
+  query: GraphQuery,
+  pause: TraversalPause,
+  reuse?: QueryGraphReuseContext,
+  options: TrackGraphOptions = {},
+): Generator<void, TrackedGraph, void> {
+  const evaluation = beginTrackGraph(space, engine, query, reuse, options);
+  if (evaluation.served !== undefined) return evaluation.served;
+  const { manager, stats, walk } = evaluation;
+  for (const root of query.roots) {
+    yield* chargeRootVisitInSlices(root, manager, stats, () => {
+      const visit = enterTrackedRoot(space, evaluation, root);
+      return visit === undefined ? undefined : walk.visitInSlices(
+        visit.loaded,
+        visit.selector,
+        pause,
+        visit.rootKey,
+        visit.referrer,
+      );
+    });
+  }
+  return finishTrackGraph(space, engine, evaluation);
+}
 
 export const extendTrackedGraph = (
   space: string,
