@@ -10727,7 +10727,10 @@ export class Runner {
     );
 
     // Whether or not the setup asks for a start: a piece that already runs
-    // the pattern is beneath the piece this run names from here on.
+    // the pattern is beneath the piece this run names from here on. This is
+    // ahead of `tx`'s commit, as a start's own recording of the chain is, and
+    // a chain only grows, so a run whose transaction does not land leaves the
+    // piece beneath the parent it named for the rest of the runtime's life.
     this.#demandRootChainFor(
       resultCell.getAsNormalizedFullLink().id,
       options.parentPieceRootId,
@@ -11396,6 +11399,10 @@ export class Runner {
    * Each array is handed out as the chain itself and grows in place
    * (`#demandRootChainFor()`), so that whatever holds one reads the chain as
    * it stands.
+   *
+   * Nothing removes an entry, a stopped piece's included, so the map holds
+   * one short array for each piece the runtime has started, for as long as
+   * the runtime lives.
    */
   #demandRootChains = new Map<string, string[]>();
 
@@ -11409,8 +11416,15 @@ export class Runner {
    * demand root of every one of them, registered already or not. Every piece
    * whose chain names `id` is beneath the same new roots, and its chain gains
    * them too. Where the chain of a piece that may already run grew, the
-   * scheduler files its nodes under the new roots and re-arms them
-   * (`Scheduler.noteDemandRootsExtended()`).
+   * scheduler files its nodes under the new roots, and re-arms them where a
+   * new root has a demander (`Scheduler.noteDemandRootsExtended()`). A piece
+   * named as its own parent, or as a parent of a piece above it, gains
+   * nothing: a chain holds each root once.
+   *
+   * Adding to a chain that existed walks every chain the runner holds, so it
+   * costs the number of pieces the runtime has started, once for each time a
+   * piece that was started without an enclosing piece gains one. A start that
+   * names roots the chain already holds returns before the walk.
    */
   #demandRootChainFor(
     id: string,
@@ -11438,16 +11452,14 @@ export class Runner {
       }
       return chain;
     }
-    let extended = false;
+    const gained = parentChain.filter((root) => !chain.includes(root));
     for (const roots of this.#demandRootChains.values()) {
       if (!roots.includes(id)) continue;
-      for (const root of parentChain) {
-        if (roots.includes(root)) continue;
-        roots.splice(roots.length - 1, 0, root);
-        extended = true;
+      for (const root of gained) {
+        if (!roots.includes(root)) roots.splice(roots.length - 1, 0, root);
       }
     }
-    if (extended) this.#runtime.scheduler.noteDemandRootsExtended([id]);
+    this.#runtime.scheduler.noteDemandRootsExtended(id, gained);
     return chain;
   }
 
@@ -18416,7 +18428,12 @@ export class Runner {
       }
       // Ahead of every way the child is started or resumed below, and where
       // it is found running: from here on it is beneath this parent, and its
-      // nodes run for the demanders of the parent's roots.
+      // nodes run for the demanders of the parent's roots. This is ahead of
+      // `instanceTx`'s commit, as a start's own recording of the chain is,
+      // and a chain only grows, so an instantiation that does not land
+      // leaves the child beneath this parent for the rest of the runtime's
+      // life. Its nodes then run for demanders of a root they need not have
+      // run for, and its currency record names this parent as enclosing it.
       this.#demandRootChainFor(
         childResultCell.getAsNormalizedFullLink().id,
         options.parentPieceRootId,

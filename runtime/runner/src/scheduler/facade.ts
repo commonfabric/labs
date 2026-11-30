@@ -1429,22 +1429,23 @@ export class Scheduler {
   }
 
   /**
-   * Takes up demand roots that the actions of the active nodes beneath
-   * `rootIds` gained after those nodes joined, and files each node under the
-   * roots its action names now. On a serving runtime it also re-arms each
-   * node as a demand arriving at one of those roots does
-   * (`invalidateActionsForDemandRoots()`), since the roots gained may have
-   * demanders the node has not run for; no other runtime resolves demanders,
-   * so there a node's runs do not depend on its roots. The runner calls this
-   * when a piece that may already run is started beneath another piece.
-   * Returns the number of nodes re-armed.
+   * Takes up `gained`, demand roots that the actions of the active nodes
+   * beneath `rootId` gained after those nodes joined. Files each node under
+   * the roots its action names now, so that a demand arriving at one of them
+   * later re-arms it (`invalidateActionsForDemandRoots()`). Where one of
+   * `gained` has a demander already, re-arms each node as that arrival does,
+   * since the node has not run for that demander. A runtime that resolves no
+   * demanders re-arms none. The runner calls this when a piece that may
+   * already run is started beneath another piece. Returns the number of
+   * nodes re-armed.
    */
-  noteDemandRootsExtended(rootIds: readonly string[]): number {
+  noteDemandRootsExtended(rootId: string, gained: readonly string[]): number {
+    const demanded =
+      (this.runtime.serverRunDemandersFor(gained) ?? []).length > 0;
     let rearmed = 0;
-    for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
+    for (const record of this.#nodes.nodesUnderDemandRoots([rootId])) {
       this.#nodes.noteDemandRootsExtended(record.action);
-      if (!this.runtime.servingPosture) continue;
-      if (this.#rearmForNewDemanders(record)) rearmed += 1;
+      if (demanded && this.#rearmForNewDemanders(record)) rearmed += 1;
     }
     if (rearmed > 0) this.queueExecution();
     return rearmed;
@@ -1453,8 +1454,10 @@ export class Scheduler {
   /**
    * Helper for `invalidateActionsForDemandRoots()` and
    * `noteDemandRootsExtended()`, which re-arms `record` where a demander it
-   * has not run for can change what it runs, and returns whether it did. The
-   * first of those documents which nodes that is.
+   * has not run for can change what it runs, and returns whether it did. That
+   * is a node that ran with no demander to run for, or that narrowed. A node
+   * that never ran, or one that fanned out and read nothing scoped, is left
+   * as it is.
    */
   #rearmForNewDemanders(record: SchedulerNode): boolean {
     if (record.fanOut === undefined) {

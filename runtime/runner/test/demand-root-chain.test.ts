@@ -23,6 +23,7 @@ import type { NormalizedFullLink } from "../src/link-types.ts";
 import { PATTERNS_ROUTE_PREFIX } from "../src/pattern-source-scheme.ts";
 import { getPatternSource } from "../src/runner.ts";
 import { Runtime, type ServerRunInfo } from "../src/runtime.ts";
+import type { RuntimeTelemetryEvent } from "../src/telemetry.ts";
 import type {
   IExtendedStorageTransaction,
   MemorySpace,
@@ -158,6 +159,9 @@ describe("demand-root-chain", () => {
   /** Every run the serving runtime stamped, in order. */
   let stamped: ServerRunInfo[];
 
+  /** The roots of each question the run supply put to the registry. */
+  let asked: string[][];
+
   /** A runtime over the shared store, serving or not. */
   const openRuntime = (serving: boolean): Runtime => {
     const manager = EmulatedStorageManager.connectTo(server, { as: signer });
@@ -184,6 +188,7 @@ describe("demand-root-chain", () => {
     server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
     demanders = new Map();
     stamped = [];
+    asked = [];
   });
 
   afterEach(async () => {
@@ -249,9 +254,10 @@ describe("demand-root-chain", () => {
             : {}),
         });
       },
-      runDemanderResolver: (rootIds) => [
-        ...new Set(rootIds.flatMap((id) => demanders.get(id) ?? [])),
-      ],
+      runDemanderResolver: (rootIds) => {
+        asked.push([...rootIds]);
+        return [...new Set(rootIds.flatMap((id) => demanders.get(id) ?? []))];
+      },
     });
     return runtime;
   };
@@ -383,6 +389,52 @@ describe("demand-root-chain", () => {
       ]);
     });
 
+    it("are none, with no further run, when an enclosing root with no demander starts after the piece was started alone, until a demand arrives there", async () => {
+      const links = await setUpNested();
+      const runtime = openServing();
+      await start(runtime, links.inner);
+      expect(await derivedFor(runtime, links)).toEqual([undefined]);
+
+      await start(runtime, links.outer);
+      expect(await derivedFor(runtime, links)).toEqual([]);
+
+      demanders.set(links.outer.id, [alice]);
+      runtime.scheduler.invalidateActionsForDemandRoots([links.outer.id]);
+      expect(await derivedFor(runtime, links)).toEqual([alice.principal]);
+    });
+
+    it("are resolved through each enclosing root once where a piece is named as beneath itself and beneath a piece it encloses", async () => {
+      const links = await setUpNested();
+      demanders.set(links.outer.id, [alice]);
+      const runtime = openServing();
+      const compiled = await runtime.patternManager.compilePattern(
+        NESTED_PROGRAM,
+        { space },
+      );
+      await start(runtime, links.outer);
+      await derivedFor(runtime, links);
+      const outer = runtime.getCellFromLink(links.outer);
+      for (const parentPieceRootId of [links.outer.id, links.inner.id]) {
+        const tx = runtime.edit();
+        runtime.runner.run(tx, compiled, {}, outer.withTx(tx), {
+          parentPieceRootId,
+        });
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await runtime.idle();
+      }
+      asked.length = 0;
+      await setN(runtime, links, 5);
+
+      expect(await derivedFor(runtime, links)).toEqual([alice.principal]);
+      const chains = asked.filter((roots) => roots.includes(links.inner.id));
+      expect(chains.length).toBeGreaterThan(0);
+      for (const roots of chains) {
+        expect(roots.toSorted()).toEqual(
+          [links.outer.id, links.middle.id, links.inner.id].toSorted(),
+        );
+      }
+    });
+
     it("are those of its own root and of the enclosing root after an enclosing piece that started later stops", async () => {
       // A chain only grows, so the stopped piece's root stays one of the
       // inner piece's demand roots for the rest of the runtime's life.
@@ -406,6 +458,38 @@ describe("demand-root-chain", () => {
         alice.principal,
         carol.principal,
       ]);
+    });
+  });
+
+  describe("a nested piece's derivation on a runtime that serves nothing", () => {
+    it("does not run again when an enclosing piece starts after the piece was started alone", async () => {
+      const links = await setUpNested();
+      const runtime = openRuntime(false);
+      let runs = 0;
+      runtime.telemetry.addEventListener("telemetry", (event) => {
+        const marker = (event as RuntimeTelemetryEvent).marker;
+        if (
+          marker.type === "scheduler.run" &&
+          marker.actionId.includes("__cfLift")
+        ) runs += 1;
+      });
+      const doubled = runtime.getCellFromLink(links.doubled);
+      await start(runtime, links.inner);
+      await doubled.pull();
+      await runtime.idle();
+      const alone = runs;
+      expect(alone).toBeGreaterThan(0);
+
+      await start(runtime, links.outer);
+      await doubled.pull();
+      await runtime.idle();
+      expect(runs).toBe(alone);
+
+      // The count follows a run that a changed input causes.
+      await setN(runtime, links, 5);
+      await doubled.pull();
+      await runtime.idle();
+      expect(runs).toBeGreaterThan(alone);
     });
   });
 
