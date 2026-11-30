@@ -60,8 +60,9 @@ The refusal reason does not matter. A root refused `no-record`, `marked` or
 `skip` loop loads as `stale-upstream`, each qualifies when both conditions
 hold, whichever slice or piece the reason came from.
 
-The grant carries the ids of the slice's vouch rows (`currency_vouch`), and
-nothing else. No read row leaves the memory server.
+The grant carries the slice's vouch rows (`currency_vouch`): each id with
+the paths the row stores for it, and nothing else. No read row leaves the
+memory server.
 
 A grant is for the whole slice or for nothing. One mark of the slice ends
 the grant and invalidates every computation adopted under it.
@@ -81,7 +82,10 @@ registration when:
   is what instantiates the pieces beneath, and it runs as now;
 - its declared write surface (`resolveRegistrationSurface()`) is not empty,
   and every address in it is in the piece's space, declared at the `space`
-  scope, with an id the grant names.
+  scope, with an id the grant names and a path that one of the paths the
+  grant holds for that id covers: the same path or one above it. A row
+  stores the root field of each declared path, so this compares root fields
+  until rows hold deeper paths.
 
 Any other computation of the piece is registered never run, as now.
 
@@ -93,11 +97,11 @@ that viewer's slice. A computation that would read anything narrower for the
 new session read nothing narrower in the run the slice recorded, and none of
 that run's reads has changed, so it would read the same again.
 
-A vouch row names a document and not a computation. Where two computations
-of a piece declare writes to one document and only one was live when the
-record was taken, both are adopted. An unloaded root's judgment serves that
-document on the same row, so this adds no case the index does not already
-accept.
+A vouch row names a document and paths in it, and not a computation. Where
+two computations of a piece declare writes under one root field of one
+document and only one was live when the record was taken, both are adopted.
+An unloaded root's judgment serves that document on the same row, without
+comparing paths, so this adds no case the index does not already accept.
 
 An adopted computation takes the branch `subscribePullSchedulerAction()`
 takes for a view a client adopts: status `clean`, a committed result, not
@@ -359,8 +363,9 @@ that reads the lift's output, recorded by a first tenure for one session:
 7. A second new session that arrives in test 1's tenure leaves the lift at
    zero runs.
 8. A lift whose declared writes include a document the slice does not vouch
-   for runs, and so does a `map` of the piece, while a vouched lift beside
-   them stays at zero runs.
+   for runs, as does one that writes a root field of a vouched document that
+   the row's paths do not cover, and a `map` of the piece, while a vouched
+   lift beside them stays at zero runs.
 9. With no commit in the piece's space: a change in another space to an
    instance the lift read, the tick after the one a clock's document held
    when the lift read it, and each of the two for a recorded piece of the
@@ -373,7 +378,8 @@ that reads the lift's output, recorded by a first tenure for one session:
 For the judgment, in `runtime/memory/test/v2-server-currency.test.ts`:
 
 11. A refused root whose piece's `space` slice is clean and of the epoch is
-    returned with a grant that names the ids the slice vouches for. A root
+    returned with a grant that names the ids the slice vouches for, each
+    with its row's paths. A root
     whose slice is marked `1` or `2`, or is of another epoch, is returned
     with none. An advance on an unmoved head returns the slices another
     space's report or an expiry marked, and the next expiry time.
