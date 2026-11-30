@@ -1127,6 +1127,34 @@ function withMemberKeys(params: WireParams): WireParams {
   ) as WireParams;
 }
 
+/**
+ * Returns a copy of `params`, read through the view, with each parameter that
+ * reads as absent replaced by a read of the cell its links under `paramsCell`
+ * lead to. That cell carries the nearest schema a crossed link stores, default
+ * included (`Cell.resolveAsCell()`), so a parameter bound to a cell declared
+ * with a default binds that default until something writes the cell, which is
+ * what a lift reading the cell under its argument schema sees. The view takes
+ * no schema, and reads the parameter as absent. A parameter whose links
+ * declare no default stays absent, and `encodeSqliteParams()` refuses it.
+ */
+function withDeclaredDefaults(
+  params: WireParams,
+  paramsCell: Cell<any>,
+): WireParams {
+  if (params === undefined) return params;
+  const declared = (key: PropertyKey, value: FabricValue): FabricValue =>
+    value !== undefined ? value : paramsCell.key(key).resolveAsCell().get();
+  if (Array.isArray(params)) {
+    return params.map((value, index) => declared(index, value));
+  }
+  return Object.fromEntries(
+    Object.entries(params).map(([name, value]) => [
+      name,
+      declared(name, value),
+    ]),
+  );
+}
+
 /** sqliteQuery: reactive server-side read. */
 export function sqliteQuery(
   inputsCell: Cell<any>,
@@ -1411,9 +1439,13 @@ export function sqliteQuery(
     }) !== undefined;
     let params: WireParams;
     try {
+      const bound = withDeclaredDefaults(
+        inputs.params,
+        inputsCell.withTx(tx).key("params"),
+      );
       params = encodeSqliteParams(
         inputs.sql,
-        overCollection ? withMemberKeys(inputs.params) : inputs.params,
+        overCollection ? withMemberKeys(bound) : bound,
       );
     } catch (error) {
       result.withTx(tx).set({

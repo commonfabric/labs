@@ -43,6 +43,7 @@ import * as Engine from "@commonfabric/memory/v2/engine";
 import {
   decodeMemoryBoundary,
   resolveScopeKey,
+  type SqliteDbRef,
   streamEntriesDocId,
   type StreamEventsDocValue,
 } from "@commonfabric/memory/v2";
@@ -53,6 +54,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { useRealClock } from "@commonfabric/test-support/fake-clock";
+import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
 import { scopedArgumentInitializationTargets } from "../src/data-updating.ts";
@@ -108,6 +110,35 @@ const OWNED_DRAFT_PATTERN = [
   ">(() => {",
   "  const draft = new Writable.perSession<Draft>(EMPTY_DRAFT);",
   "  return { draft, echo: computed(() => 'echo:' + draft.get().title) };",
+  "});",
+].join("\n");
+
+/** A piece shaped as the Topics board's card list: a per-session page size
+ * with a default, which a session-scoped SQLite query's `LIMIT` reads, the
+ * cards a lift makes of the query's rows, and whether there are more, which a
+ * derivation reads off the page size. A view renders the cards and the "more"
+ * flag, never the page size itself. The database handle is in the result so
+ * a test can write the notes. */
+const OWNED_PAGE_QUERY_PATTERN = [
+  "import { computed, lift, pattern, sqliteDatabase, table, Writable } from 'commonfabric';",
+  "const PAGE = 2;",
+  "const cardsOf = lift(({ rows }: { rows?: { body: string }[] }) =>",
+  "  (rows ?? []).map((row) => 'card:' + row.body));",
+  "export default pattern<",
+  "  { n?: number },",
+  "  { db: unknown; cards: string[]; more: boolean }",
+  ">(() => {",
+  "  const shown = new Writable.perSession<number>(PAGE);",
+  "  const db = sqliteDatabase({ tables: { notes: table({ body: 'text' }) } });",
+  "  const listed = db.query<{ body: string }>(",
+  "    'SELECT body FROM notes ORDER BY body LIMIT :shown',",
+  "    { params: { shown }, scope: 'session' },",
+  "  );",
+  "  return {",
+  "    db,",
+  "    cards: cardsOf({ rows: listed.result }),",
+  "    more: computed(() => shown.get() < 3),",
+  "  };",
   "});",
 ].join("\n");
 
@@ -909,6 +940,77 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     )?.result;
     expect(JSON.stringify(ownerLink ?? null)).toContain(pieceId);
     cancelDraft();
+    setup.cancel();
+  });
+
+  it("(n5) a session whose view renders a session query's rows, and not the per-session page size the query's parameter reads, gets the page the page size's default asks for, with nothing written to the page size", async () => {
+    // The Topics board's card list: the arrival seed passes the page size
+    // over, since Bob's view never renders it, so his instance of it holds
+    // nothing. The query reads it as its parameter, as the "more" flag's
+    // derivation reads it, and both read the default the cell declares.
+    const setup = await standUp({
+      names: { arg: "fo-n5-arg", result: "fo-n5-result" },
+      pattern: OWNED_PAGE_QUERY_PATTERN,
+      clients: [aliceSigner],
+    });
+    const { engine } = setup;
+    const alice = setup.clients.get(aliceSigner.did())!;
+    const handle = alice.getCell<{ db: SqliteDbRef }>(
+      space,
+      "fo-n5-result",
+      undefined,
+    ).key("db");
+    await awaitAdmitted(server, async () => {
+      await handle.resolveAsCell().sync();
+      return handle.resolveAsCell().getRaw()?.id !== undefined;
+    });
+    const notes = alice.edit();
+    notes.recordSqliteWrite!(space, {
+      op: "sqlite",
+      db: handle.resolveAsCell().getRaw()!,
+      sql: "INSERT INTO notes (body) VALUES (?), (?), (?)",
+      params: ["c", "a", "b"],
+    });
+    expect((await notes.commit().settled).error).toBeUndefined();
+
+    const bob = openClient(bobSigner);
+    const bobSession = resolveScopeKey("session", bob.scopeKeyIdentity);
+    const view = bob.getCell<{ cards: string[]; more: boolean }>(
+      space,
+      "fo-n5-result",
+      {
+        type: "object",
+        properties: {
+          cards: { type: "array", items: { type: "string" } },
+          more: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    );
+    await view.sync();
+    const cancelView = view.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, bobSession, '"pending":false'),
+    );
+    // The cards and the flag derive from the query's rows and the page size
+    // in later waves than the one the query's result lands in.
+    await settleACycle(engine);
+
+    const values = [...rowsUnder(engine, bobSession).values()];
+    expect(values.filter((value) => Array.isArray(value))).toEqual([
+      ["card:a", "card:b"],
+    ]);
+    expect(values).toContain(true);
+    expect(values).not.toContain(2);
+    expect(commitsBy(engine, bobSigner)).toBe(0);
+    const seen = await waitForCellValue<{ cards: string[]; more: boolean }>(
+      bob,
+      view,
+      (value) => value?.cards?.length === 2,
+    );
+    expect(seen).toEqual({ cards: ["card:a", "card:b"], more: true });
+    cancelView();
     setup.cancel();
   });
 
