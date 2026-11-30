@@ -685,6 +685,55 @@ describe("cf cell get transforms", () => {
     ]);
   });
 
+  it("runs no pattern instance per element for an unfiltered array projection", async () => {
+    // The map builtin starts one instance for each element it maps, which a
+    // listing of a few thousand rows pays for one read. A projection with no
+    // filter is one lift over the array; the filter keeps the per-element
+    // graph, and is what shows the spy sees an instance when there is one.
+
+    const tx = runtime.edit();
+    const source = runtime.getCell(
+      space,
+      "whole-array-projection-source",
+      {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "number" },
+            title: { type: "string" },
+            body: { type: "string" },
+          },
+        },
+      },
+      tx,
+    );
+    source.set([
+      { id: 1, title: "First", body: "a" },
+      { id: 2, title: "Second", body: "b" },
+      { id: 3, title: "Third", body: "c" },
+    ]);
+    expect((await tx.commit().settled).ok).toBeDefined();
+
+    using instances = spy(runtime.runner, "runInTransaction");
+    expect(
+      await deriveSelectedValue(runtime, space, source, {
+        projection: parseSelectProjection("id,title"),
+      }),
+    ).toEqual([
+      { id: 1, title: "First" },
+      { id: 2, title: "Second" },
+      { id: 3, title: "Third" },
+    ]);
+    expect(instances.calls).toHaveLength(0);
+
+    await deriveSelectedValue(runtime, space, source, {
+      filter: parseSelectionFilter(".id > 1"),
+      projection: parseSelectProjection("id"),
+    });
+    expect(instances.calls.length).toBeGreaterThan(0);
+  });
+
   it("projects through a union arm whose own `$defs` conflicts with the root's", async () => {
     const tx = runtime.edit();
     const source = runtime.getCell(
