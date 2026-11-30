@@ -302,6 +302,13 @@ tree. A failing run's `url` opens its workflow
 run attempt on GitHub, and the failure is in the log of the job its `job` names.
 A run on a workstation has no `url`.
 
+A test whose `fix` has the status `tentative` has been marked as fixed and has
+not failed with the fix since, so it needs no fixing. Once your own fix of a test
+has merged, mark the test in the same way, so that the dashboard stops asking for
+it to be fixed: send a `PUT` naming the merged commit and the tests it fixes to
+`/test-selection/flaky/fixes`, as ["Marking a flaky test as
+fixed"](../../dashboard/README.md#marking-a-flaky-test-as-fixed) describes.
+
 #### Tomorrow's seed, run a day ahead
 
 The order changes with the first commit of each Pacific day, so a test that

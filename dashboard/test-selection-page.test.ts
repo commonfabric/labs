@@ -177,7 +177,7 @@ describe("test-selection-page", () => {
       it("heads the table with what each column measures", () => {
         expect(pageHtml(heldBack(), NOW)).toContain(
           "<th>flake share</th><th>last failed</th><th>last ran</th>" +
-            "<th>newest flake</th><th>kind</th>",
+            "<th>newest flake</th><th>fix</th><th>kind</th>",
         );
       });
 
@@ -195,7 +195,7 @@ describe("test-selection-page", () => {
       it("shows a dash rather than a day where the manifest carries none", () => {
         // A manifest written before the publisher counted failures says
         // nothing about when the test last failed, which is not "never".
-        expect(cells(row({})).slice(1)).toEqual(["—", "—", "—"]);
+        expect(cells(row({})).slice(1)).toEqual(["—", "—", "—", "—"]);
       });
 
       it("links the newest flake's failing run to its attempt on GitHub", () => {
@@ -499,11 +499,11 @@ describe("test-selection-page", () => {
       );
       expect(page).toContain(
         `<tr><td class="measure">50.0%</td>${
-          `<td class="measure">—</td>`.repeat(3)
+          `<td class="measure">—</td>`.repeat(4)
         }<td>unit</td>`,
       );
       expect(page).toContain(
-        `<tr>${`<td class="measure">—</td>`.repeat(4)}<td>browser</td>`,
+        `<tr>${`<td class="measure">—</td>`.repeat(5)}<td>browser</td>`,
       );
     });
 

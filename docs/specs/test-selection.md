@@ -1086,8 +1086,9 @@ was built with, the fitted calibration numbers, every identity with its
 score and its flake share and the inputs and counts behind both and the
 last day anything ran it, for an identity it withholds the last day it
 failed on the default branch or disagreed with itself and the newest of
-the disagreements behind that share with the runs on either side of each,
-the
+the disagreements behind that share with the runs on either side of each, and
+its newest failures on the default branch outside the runs that failed a crowd
+of tests, the
 withheld set with its reason, the
 tests a configuration deliberately does not run, a reference packing into
 lanes, the unschedulable list, a count and digest of known identities, and
@@ -1100,7 +1101,7 @@ what the publisher found broken in those figures.
 
 A manifest is **untrusted input**. It is validated whole, and one bad field
 rejects the object rather than leaving a consumer obeying half of it. The
-health, the last failures, and the disagreements are the exceptions, because
+health, the failures, and the disagreements are the exceptions, because
 nothing obeys them: one a reader cannot read is dropped, and the rest of the
 manifest is read. A manifest declaring a shape from
 further ahead than the reader is treated as absent, because a reader that does

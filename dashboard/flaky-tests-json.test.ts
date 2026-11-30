@@ -206,7 +206,9 @@ describe("flaky-tests-json", () => {
         runs: null,
         lastFailure: null,
         lastRun: null,
+        fix: null,
         disagreements: [],
+        mainFailures: [],
       }]);
     });
 

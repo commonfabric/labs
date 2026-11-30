@@ -2528,6 +2528,11 @@ describe("build", () => {
         failed: { place: "main", ci: { ...job, runAttempt: 1 } },
         passed: { place: "main", ci: { ...job, runAttempt: 2 } },
       }]);
+      expect(manifest.entries[0]!.mainFailures).toEqual([{
+        day: "2026-08-20",
+        commit: "c1",
+        failed: { place: "main", ci: { ...job, runAttempt: 1 } },
+      }]);
       expect(parseManifest(serializeManifest(manifest))).toEqual(manifest);
     });
 
@@ -2728,6 +2733,11 @@ describe("what buildManifest() does with the states it is given", () => {
       commit: "c1",
       failed: { place: "local" },
     }];
+    state.mainFailures = [{
+      day: "2026-08-20",
+      commit: "c1",
+      failed: { place: "main" },
+    }];
     const manifest = built(new Map([[KEY, state]]));
     expect(manifest.withheld).toEqual([]);
     // Selectable, and still run twice: it has disagreed with itself, and
@@ -2736,6 +2746,7 @@ describe("what buildManifest() does with the states it is given", () => {
     // Nobody is asked to fix a test that is not held back, so every lane
     // is spared the runs it disagreed across.
     expect(manifest.entries[0]!.disagreements).toBeUndefined();
+    expect(manifest.entries[0]!.mainFailures).toBeUndefined();
   });
 
   it("records a share as measured, however small it is", () => {
