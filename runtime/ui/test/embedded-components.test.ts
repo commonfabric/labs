@@ -4,8 +4,9 @@ import { registry } from "./registration-dom.ts";
 import "../src/embedded-components.ts";
 import { test } from "@commonfabric/test-support/test";
 
-// Embedded hosts have no Toolshed routes on their origin. These components
-// depend on those routes, or carry an intentionally excluded heavy dependency.
+// Embedded hosts have no Toolshed routes on their origin, and the routes that
+// take a request proof refuse a page on another origin. These components depend
+// on those routes, or carry an intentionally excluded heavy dependency.
 const excluded = new Map([
   ["cf-chart", "heavy"],
   ["cf-updater", "/api/integrations/bg"],

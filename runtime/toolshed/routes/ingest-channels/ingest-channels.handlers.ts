@@ -152,12 +152,11 @@ export function createIngestChannelsRouter(deps: IngestChannelHandlerDeps) {
   }
 
   // Deliberately NO cors(): a credentialed control plane must not opt into the
-  // data plane's wildcard origin. Note this does NOT yield an absent
-  // `access-control-allow-origin` — routes/static and routes/shell register
-  // `cors({ origin: "*" })` on `"*"`, which applies app-wide. What blocks CSRF
-  // is that those policies allow only GET/OPTIONS, so a cross-origin POST
-  // carrying the mandatory CF-Request-* headers always preflights and the
-  // preflight refuses the method. Pinned by .routes.test.ts.
+  // data plane's wildcard origin. What blocks CSRF is that a cross-origin POST
+  // carrying the mandatory CF-Request-* headers always preflights, and the
+  // preflight, which carries no proof, gets a 401 with no CORS headers. The
+  // app mounts this router ahead of routes/shell, whose `cors()` covers every
+  // path. Pinned by .routes.test.ts.
   for (const path of everyVerb) {
     router.use(path, requireFirstPartyHttpAuth());
   }

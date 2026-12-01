@@ -12,7 +12,7 @@ const router = createRouter();
 const cache = StaticCache.fromFileSystem();
 
 router.use(
-  "*",
+  "/static/*",
   // These assets are the same for every caller and carry nothing about the
   // user, so the route serves them to any origin.
   cors({

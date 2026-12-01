@@ -6,6 +6,9 @@ import env from "@/env.ts";
 import { createTestApp } from "@/lib/create-app.ts";
 import webReadRouter from "@/routes/agent-tools/web-read/web-read.index.ts";
 import webSearchRouter from "@/routes/agent-tools/web-search/web-search.index.ts";
+import imgRouter from "@/routes/ai/img/img.index.ts";
+import voiceRouter from "@/routes/ai/voice/voice.index.ts";
+import linkPreviewRouter from "@/routes/link-preview/link-preview.index.ts";
 import sandboxExecRouter from "@/routes/sandbox/exec/exec.index.ts";
 
 if (env.ENV !== "test") {
@@ -18,6 +21,9 @@ const originalFetch = globalThis.fetch;
 const webReadApp = createTestApp(webReadRouter);
 const webSearchApp = createTestApp(webSearchRouter);
 const sandboxExecApp = createTestApp(sandboxExecRouter);
+const imgApp = createTestApp(imgRouter);
+const voiceApp = createTestApp(voiceRouter);
+const linkPreviewApp = createTestApp(linkPreviewRouter);
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
@@ -34,7 +40,13 @@ async function signedHeaders(path: string, body: string): Promise<Headers> {
 }
 
 describe("privileged local route authentication", () => {
-  const missingProofCases = [
+  const missingProofCases: {
+    name: string;
+    app: ReturnType<typeof createTestApp>;
+    path: string;
+    method?: string;
+    body?: string;
+  }[] = [
     {
       name: "web-read",
       app: webReadApp,
@@ -56,7 +68,49 @@ describe("privileged local route authentication", () => {
         command: "echo hello",
       }),
     },
-  ] as const;
+    {
+      name: "image generation GET",
+      app: imgApp,
+      path: "/api/ai/img?prompt=cat",
+      method: "GET",
+    },
+    {
+      name: "image generation HEAD",
+      app: imgApp,
+      path: "/api/ai/img?prompt=cat",
+      method: "HEAD",
+    },
+    {
+      name: "image generation GET with a trailing slash",
+      app: imgApp,
+      path: "/api/ai/img/?prompt=cat",
+      method: "GET",
+    },
+    {
+      name: "image generation GET with an escaped path",
+      app: imgApp,
+      path: "/api/ai/%69mg?prompt=cat",
+      method: "GET",
+    },
+    {
+      name: "image generation POST",
+      app: imgApp,
+      path: "/api/ai/img",
+      body: JSON.stringify({ prompt: "cat" }),
+    },
+    {
+      name: "voice transcription",
+      app: voiceApp,
+      path: "/api/ai/voice/transcribe",
+      body: "audio",
+    },
+    {
+      name: "link preview",
+      app: linkPreviewApp,
+      path: "/api/link-preview/https%3A%2F%2Fexample.com",
+      method: "GET",
+    },
+  ];
 
   for (const routeCase of missingProofCases) {
     it(`rejects ${routeCase.name} calls without a proof before privileged work`, async () => {
@@ -67,7 +121,7 @@ describe("privileged local route authentication", () => {
       };
 
       const response = await routeCase.app.request(routeCase.path, {
-        method: "POST",
+        method: routeCase.method ?? "POST",
         headers: { "Content-Type": "application/json" },
         body: routeCase.body,
       });

@@ -14,7 +14,7 @@ const COMPONENTS_DIR = new URL("../../ui/src/v2/components/", import.meta.url);
 
 /** Signs in a component's source that it can load a remote resource. */
 const LOADS =
-  /<img|fetch\(|cf-markdown|cf-chat-message|<cf-render|<cf-chat\b|<cf-fab\b|unsafeHTML|innerHTML|\.src\s*=|background-image|srcset/;
+  /<img|fetch\(|fetchToolshed\(|cf-markdown|cf-chat-message|<cf-render|<cf-chat\b|<cf-fab\b|unsafeHTML|innerHTML|\.src\s*=|background-image|srcset/;
 
 /** Components that show a sign of loading but load nothing a value chooses. */
 const LOADS_NOTHING_A_VALUE_CHOOSES: Readonly<Record<string, string>> = {

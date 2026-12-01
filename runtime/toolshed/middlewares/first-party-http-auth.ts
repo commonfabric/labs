@@ -2,6 +2,7 @@ import type { MiddlewareHandler } from "@hono/hono";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { verifyFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
 import { trace } from "@opentelemetry/api";
+import env from "@/env.ts";
 import type { AppBindings } from "@/lib/types.ts";
 
 /**
@@ -17,6 +18,7 @@ export function requireFirstPartyHttpAuth(
     try {
       const { userDid } = await verifyFirstPartyHttpRequest({
         request: c.req.raw,
+        publicOrigin: new URL(env.API_URL),
       });
       c.set("verifiedUserDid", userDid);
       // Enrich the active request span (started by the otel middleware, which
@@ -28,7 +30,7 @@ export function requireFirstPartyHttpAuth(
       // it depends on the resource: see lib/space-authority.ts, where the
       // ingest control plane resolves the verified DID against the target
       // space's ACL. Routes that spend server-held authority (agent-tools,
-      // sandbox) still have no such check.
+      // sandbox, image, voice, link-preview) still have no such check.
     } catch (error) {
       const logger = c.get("logger");
       logger.warn(
