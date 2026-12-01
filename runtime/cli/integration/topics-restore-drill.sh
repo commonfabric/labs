@@ -313,13 +313,21 @@ step "recreate the export on a fresh board"
 "${CF[@]}" piece new -q "$REPO_ROOT/patterns/apps/topics/main.tsx" \
   --root "$REPO_ROOT" --space "$SPACE" --api-url "$API_URL" \
   > "$WORK/deploy2.out" 2> "$WORK/deploy2.err"
+# The recreate runs a runtime the way `cf piece call` does, so it takes the
+# permissions that runtime uses: the network for the server and for the
+# SQLite library's first download, FFI for that library, and the files and
+# environment variables the runtime and the run's progress file need.
+RECREATE_PERMISSIONS=(
+  --allow-net --allow-ffi --allow-read --allow-write --allow-env
+)
 FRESH="$(grep -xE 'fid1:[A-Za-z0-9_-]+' "$WORK/deploy2.out" | head -1)"
 [ -n "$FRESH" ] && ok "fresh board deployed: $FRESH" || {
   bad "fresh board deploy produced no bare fid line on stdout"
   cat "$WORK/deploy2.err" >&2
   exit 1
 }
-deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
+deno run "${RECREATE_PERMISSIONS[@]}" \
+  "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
   --board "$FRESH" --space "$SPACE" --api-url "$API_URL" \
   --agent-name drill --progress "$WORK/recreate.jsonl" \
   > "$WORK/recreate.log" 2>&1 &&
@@ -348,7 +356,8 @@ jq -e --slurpfile live "$WORK/recreated-author.json" \
   '.topics[0].content.createdBy == $live[0]' "$WORK/export.json" > /dev/null &&
   ok "recreated topic keeps its author, not the run's" ||
   bad "recreated author differs from export: $(cat "$WORK/recreated-author.json")"
-deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
+deno run "${RECREATE_PERMISSIONS[@]}" \
+  "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
   --board "$FRESH" --space "$SPACE" --api-url "$API_URL" \
   --agent-name drill --progress "$WORK/recreate.jsonl" 2> /dev/null |
   grep -q "pass 1: created 0" &&
@@ -359,7 +368,8 @@ deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
 # file stands for here. The rerun asks the fresh board's collection which
 # topics it holds and records the one it finds rather than creating it again.
 : > "$WORK/recreate.jsonl"
-deno run -A "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
+deno run "${RECREATE_PERMISSIONS[@]}" \
+  "$REPO_ROOT/scripts/topics-recreate.ts" "$WORK/export.json" \
   --board "$FRESH" --space "$SPACE" --api-url "$API_URL" \
   --agent-name drill --progress "$WORK/recreate.jsonl" \
   > "$WORK/recreate-resume.log" 2>&1
