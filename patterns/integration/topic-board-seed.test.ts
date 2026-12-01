@@ -14,7 +14,7 @@ import {
   seedIdentity,
   seedTopicBoardOutOfProcess,
   topicAt,
-  topicIndexTitles,
+  topicIndexActivity,
   topicTitle,
 } from "./topic-board-fixture.ts";
 
@@ -53,7 +53,7 @@ describe("topic board seed", () => {
         const board = await reader.get(fixture.boardId, false);
         // The index follows the collection, which follows each topic after
         // the write that changed it.
-        await topicIndexTitles(
+        await topicIndexActivity(
           board,
           fixture.topics.map((topic) => topic.title),
         );
