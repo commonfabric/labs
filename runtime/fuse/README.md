@@ -13,9 +13,9 @@ Install [FUSE-T](https://www.fuse-t.org/) (preferred) or
 On Linux, install FUSE and its runtime library:
 
 ```bash
-sudo apt-get install fuse3   # Debian/Ubuntu
-sudo dnf install fuse3       # Fedora/RHEL
-sudo pacman -S fuse3         # Arch
+sudo apt-get update && sudo apt-get install fuse3   # Debian/Ubuntu
+sudo dnf install fuse3                             # Fedora/RHEL
+sudo pacman -S fuse3                               # Arch
 ```
 
 The bindings work with each release of libfuse 3 whose library is
@@ -494,8 +494,7 @@ the library's binary interface, so a libfuse with a later version is not used.
 
 Ubuntu 25.04 and later let an unprivileged user mount a FUSE filesystem only
 under the home directory, `/tmp`, `/mnt`, `/media`, and `/run/user/<uid>`.
-Choose a mount point in one of them, or allow another in
-`/etc/apparmor.d/local/fusermount3`.
+Choose a mount point in one of them.
 
 ### Mount point is not empty / stale mount
 
