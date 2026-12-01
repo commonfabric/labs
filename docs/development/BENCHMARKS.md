@@ -416,14 +416,15 @@ rendered — across board sizes of 100, 1000, and 10000, in a `topic board scale
 group whose series are named for the sizes. A session shows the board's 50 most
 recently active topics until it asks for more, so every size renders 50 cards
 and what grows is the board behind them. The boards carry no crossrefs, so the
-numbers describe the cost of the list rather than of the join over it.
+numbers describe the cost of the topics rather than of the mentions between
+them.
 `CF_TOPIC_BOARD_DEMAND=full` selects full-result seeding. The navigation
 fixture's citations and the scale fixture's lack of citations are distinct
 workloads, so their timings do not form a size-only comparison.
 
 A second series per size, named `reopen <size>`, measures a reopen: a topic
-this page has already opened once, opened again, so that what it measures is reaching the topic rather than
-computing it for the first time. It asks whether that cost grows with the board
+this page has already opened once, opened again, so that what it measures is
+reaching the topic rather than computing it for the first time. It asks whether that cost grows with the board
 behind the topic, which is the question this file exists for and which the
 navigation benchmark's single board cannot answer. Reopening writes nothing, so
 both series of a size share its one seeded board, and a size skipped for one is
@@ -480,44 +481,28 @@ computed, so the worker having nothing to do is the substance of the
 measurement. Each sample records the declaration beside its run count, so a
 reopen that starts doing work again is visible rather than hidden.
 
-What `reopen` does not measure is worth stating. The page, its shell, its worker and its runtime client stay up throughout, so this is not
-a runtime restart and not a reconnect. Neither is measured here. A page reload
+What `reopen` does not measure is worth stating. The page, its shell, its
+worker and its runtime client stay up throughout, so this is not a runtime
+restart and not a reconnect. Neither is measured here. A page reload
 is out of the helper's reach outright, discarding the realm that holds the
 sample; a transport reconnect is not induced at all, since that needs a storage
 relay the Benchmarks workflow does not run. Cold initialization is
 measured separately, by the navigation benchmark's `load`, `sign in`, `board`
 and `open topic` segments, and a warm update by its `comment` segment.
 
-Only the 100-topic board runs today. The other two are declared and skipped,
-because a board of that size cannot be built:
-
-- Seeding cost grows faster than the topic count, because the board recomputes
-  its whole crossref join and index on every write and every topic holds the
-  board's own list. Measured on an Apple M3 Max seeding against a local
-  toolshed: thirty topics take 33 seconds and 0.95GB of peak resident memory,
-  sixty take 143 seconds and 1.6GB, and a hundred take 274 seconds — four and a
-  half minutes — and 2.6GB. Three and a third times the topics costs eight
-  times the time.
-- Time and memory do not grow the same way, and only one of them is what
-  actually stops a larger board. Peak memory is close to linear at roughly
-  26MB per topic, so a thousand needs on the order of 26GB — more than a runner
-  has, which is the binding constraint. Time extrapolates to several hours
-  rather than to anything a scheduled job could absorb, and ten thousand is out
-  of reach on both counts.
-- Crossrefs are not the cause, and neither is the benchmark. Creating the same
-  topic pieces standalone is linear and flat in memory — a hundred in
-  twenty-five seconds, holding at about a gigabyte — but attaching them to a
-  board in a single write is refused by the board's element schema, so there is
-  no route that avoids the per-write cost.
+Only the 100-topic board runs today. The other two are declared and skipped.
+The ceiling was set from seeding measurements of the Topics board that kept its
+topics as a list, which recomputed a join over every topic on each write. Those
+measurements do not describe the board that holds its topics in an indexed
+collection, and that board's seeding cost at a thousand and at ten thousand
+topics has not been measured. Measuring it, with the ceiling raised, decides
+whether the two larger sizes can run in the scheduled workflow.
 
 Declaring the skipped sizes rather than leaving them out keeps the curve they
 belong to written down, and turning them on is one edit:
 `CF_TOPIC_BOARD_SCALE_LIMIT` raises the ceiling. A skipped benchmark is absent
 from the report entirely, so the dashboard simply has no series for it and the
 run stays green.
-
-Because that ceiling is the board's cost and not a property of the benchmark,
-the two skipped sizes should be enabled as part of whatever lowers it.
 
 ## Topics browser measurement
 

@@ -24,6 +24,21 @@ This block is LIVE: the change that moves a stage updates it here.
 | S6c — a Topic publishes the number it stores | on main (#8214); deployed 2026-10-06 |
 | S5 — deferred, not scheduled | — |
 
+### The Topics board in an indexed collection
+
+The Topics board in source holds its topics in an indexed collection
+(`patterns/apps/topics/README.md`), and that changes three things this plan
+describes. It numbers each topic from a counter cell, `lastNumber`, in the
+transaction that creates the topic, rather than through `createNamed` over the
+names map. It publishes neither `namesTable` nor `backfillNames`: every topic
+is numbered at its create, and a number is found with a query over the
+collection's `number` column. It keeps the `names` map, written one key per
+create and read by nothing on the board, because a `top` slug bound to it is
+what resolves `top/42`. An existing board moves to it by being recreated, so
+where the entries below speak of `namesTable`, `backfillNames` or allocation
+over the map, they describe the board that keeps its topics as a list, which
+the team's board on Estuary runs until it is recreated.
+
 ### Built 2026-09-17: a Topic stores its own number
 
 A topic takes the number its board calls it by as an ordinary input and
@@ -60,8 +75,8 @@ universe row. A topic not yet rewired to the board's derived universe completes
 over the topics themselves, so what each topic publishes is what that editor
 offers for `#42`.
 
-The board's `backfillNames` is now the whole of the operator procedure for the
-topics filed before the namespace. It numbers every topic the namespace does
+On the board that keeps a list, `backfillNames` is the whole of the operator
+procedure for the topics filed before the namespace. It numbers every topic the namespace does
 not hold and asks every topic reporting no number to store the one the
 namespace holds for it, by sending that number to the topic's own
 `recordName` — the one thing a member must provide for `recordNames` in
@@ -76,10 +91,10 @@ for, is recorded at
 the library's general procedure is in
 `patterns/product/collection-naming/README.md`.
 
-Two things it leaves as they were, and one it leaves behind. The namespace is
-still what a number is allocated over, and `namesTable` is still the reverse
-lookup a caller uses to find the board's number for a topic by identity,
-including one that stores none. The exemplar's `item.tsx` declares no
+Two things it leaves as they were, and one it leaves behind. On that board
+the namespace is still what a number is allocated over, and `namesTable` is
+still the reverse lookup a caller uses to find the board's number for a topic
+by identity, including one that stores none. The exemplar's `item.tsx` declares no
 `recordName`, so its board goes on calling `backfillNames` and a member a
 backfill numbers there still stores nothing. And `ownName` in `naming.ts` now
 has no pattern reading it: it is the lift a member would use to read its name
@@ -147,8 +162,9 @@ the only thing such an editor has to offer for `#42`.
 A topic that stores no number publishes none, renders without failing, and
 shows no badge on its own header or on its board card. Addressing is unchanged
 by any of this: the board allocates a number on every create, records it in
-`names`, lists it beside its topic in `namesTable`, `addTopic` returns the name
-it allocated, and `top/<n>` resolves. Decision 5 governs how a number renders.
+`names`, `addTopic` returns the name it allocated, and `top/<n>` resolves. The
+board that keeps a list also lists the number beside its topic in
+`namesTable`. Decision 5 governs how a number renders.
 
 The deployed board and every topic on it run this source as of 2026-10-06, and
 [the rollout record](../history/topics-number-rollout-2026-10-06.md) says how they got there.
