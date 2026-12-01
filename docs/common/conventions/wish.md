@@ -137,8 +137,7 @@ The `scope` parameter controls where wish searches for matching pieces:
 
 With several scopes, a hashtag search orders its matches: favorites first, then
 the current space's mentionables, then profile elements, then each DID's
-mentionables in the order the DIDs are given. The order in which the scopes are
-written makes no other difference.
+mentionables in the order the DIDs are given.
 
 By default (no scope), wish searches **favorites only** for backward
 compatibility.
