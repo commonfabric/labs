@@ -772,6 +772,11 @@ export async function queryMembers(
  * Helper for {@link queryMembers}: the document the member reference
  * `stored` names, read as the runtime reads a `_cf_link` column, or
  * `undefined` when it names no whole document of `space`.
+ *
+ * A reference's identity is its id, space, scope and path. A document the
+ * copy fetches is one of the space's own, named by its id, so a reference at
+ * a narrower scope, which names the document kept for that id at that scope,
+ * names none of them.
  */
 function memberOf(stored: unknown, space: string): string | undefined {
   if (typeof stored !== "string") return undefined;
@@ -782,9 +787,10 @@ function memberOf(stored: unknown, space: string): string | undefined {
     return undefined;
   }
   if (!isLinkRef(decoded)) return undefined;
-  const { id, space: linked, path } = linkRefPayload(decoded);
+  const { id, space: linked, scope, path } = linkRefPayload(decoded);
   return typeof id === "string" && Array.isArray(path) && path.length === 0 &&
-      (linked === undefined || linked === space)
+      (linked === undefined || linked === space) &&
+      (scope === undefined || scope === "space")
     ? id
     : undefined;
 }

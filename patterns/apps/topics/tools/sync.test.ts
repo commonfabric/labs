@@ -329,6 +329,52 @@ describe("sync", () => {
       expect(asked).toEqual(["SELECT number, member_cf_link FROM topics"]);
     });
 
+    it("returns no row for a member reference at a scope narrower than the space", async () => {
+      const { session } = await board.mount();
+      const reference = (payload: Record<string, unknown>) =>
+        JSON.stringify({ "/": { "link@1": payload } });
+      const members = [
+        reference({ id: "of:fid1:same", path: [], space: SPACE }),
+        reference({
+          id: "of:fid1:same",
+          path: [],
+          space: SPACE,
+          scope: "user",
+        }),
+        reference({
+          id: "of:fid1:session",
+          path: [],
+          space: SPACE,
+          scope: "session",
+        }),
+        reference({
+          id: "of:fid1:space",
+          path: [],
+          space: SPACE,
+          scope: "space",
+        }),
+      ];
+
+      expect(
+        await queryMembers(
+          {
+            space: SPACE,
+            sqliteQuery: () =>
+              Promise.resolve({
+                rows: members.map((member_cf_link, index) => ({
+                  member_cf_link,
+                  number: index,
+                })),
+              }),
+          } as unknown as typeof session,
+          board.collection.handle.slice("of:".length),
+        ),
+      ).toEqual([
+        { member: "of:fid1:same", number: "0" },
+        { member: "of:fid1:space", number: "3" },
+      ]);
+    });
+
     it("returns no row for a database holding no table `topics`", async () => {
       const { session } = await board.mount();
 
