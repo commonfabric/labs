@@ -968,15 +968,19 @@ comment line changes the file only where the comment ends a scalar before lines
 that would otherwise belong to it, or gives the last line of a block scalar a
 line break that it lacked. A line that starts with `#` inside a YAML block
 scalar, such as a shell comment in a workflow's `run: |` script, is part of the
-scalar's text. A line that follows code ending with a backslash continues that
-code, and a first line that starts with `#!` names the program that runs the
-file, so both are read exactly as written. Adding or removing a docstring that
-is all that the body of a class or function holds changes the code. Adding or
-removing a comment on a line that holds anything else changes the code, and so
-does a change to blank lines or other whitespace outside comments. Each side is
-read on its own, so a comment marker that turns unchanged lines into a comment
-changes the code. `C` never selects a renamed or new file, a file whose mode
-changes, or a file whose byte order mark is added or removed.
+scalar's text. A `#cloud-config` or `## template:` header at the start of a YAML
+file, and the rest of a comment's line from a Helm or Jinja tag such as
+`{{ x }}`, are colored as keywords and are not comments, because cloud-init and
+template processors can act on them. A line that follows code ending with a
+backslash continues that code, and a first line that starts with `#!` names the
+program that runs the file, so both are read exactly as written. Adding or
+removing a docstring that is all that the body of a class or function holds
+changes the code. Adding or removing a comment on a line that holds anything
+else changes the code, and so does a change to blank lines or other whitespace
+outside comments. Each side is read on its own, so a comment marker that turns
+unchanged lines into a comment changes the code. `C` never selects a renamed or
+new file, a file whose mode changes, or a file whose byte order mark is added or
+removed.
 
 Markdown files can switch between the source and a rendered terminal view with
 `V`. The rendered view formats headings, emphasis, links, quotes, lists, task

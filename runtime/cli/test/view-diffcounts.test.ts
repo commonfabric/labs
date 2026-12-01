@@ -1779,6 +1779,52 @@ describe("diffcounts", () => {
       expect(files.filter((_, index) => decided[index])).toEqual([]);
     });
 
+    it("returns false for a change to a YAML comment that cloud-init or Helm acts on, and true for one beside it", async () => {
+      const acting: Side[] = [
+        {
+          path: "removed.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["k: 1"],
+        },
+        {
+          path: "displaced.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["# a", "#cloud-config", "k: 1"],
+        },
+        {
+          path: "kind.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["#cloud-config-archive", "k: 1"],
+        },
+        {
+          path: "added.yaml",
+          before: ["k: 1"],
+          after: ["# {{ fail .x }}", "k: 1"],
+        },
+        {
+          path: "edited.yaml",
+          before: ["k: 1 # {{ .x }}"],
+          after: ["k: 1 # {{ .y }}"],
+        },
+      ];
+      const inert: Side[] = [
+        {
+          path: "beside.yaml",
+          before: ["#cloud-config", "# a {{ .x }}", "k: 1"],
+          after: ["#cloud-config", "# b {{ .x }}", "# c", "k: 1"],
+        },
+        {
+          path: "workflow.yml",
+          before: ["k: 1"],
+          after: ["# ${{ github.ref }}", "k: 1"],
+        },
+      ];
+
+      expect(await commentOnly(...acting, ...inert)).toEqual(
+        [...acting.map(() => false), ...inert.map(() => true)],
+      );
+    });
+
     it("returns false for a comment that gives a YAML block scalar's last line its line break", () => {
       const decide = (before: string, after: string) =>
         commentOnlyFiles(

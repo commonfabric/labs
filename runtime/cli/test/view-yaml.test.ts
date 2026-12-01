@@ -109,6 +109,75 @@ test("yaml: a block scalar's lines are those its header or first line indents", 
   assertEquals(classesOf(empty, "c"), new Set(["propertyName"]));
 });
 
+test("yaml: a template tag in a comment is a keyword to the end of its line", () => {
+  for (
+    const tag of [
+      '{{ fail "}}" }} why',
+      "{{- end -}}",
+      "{% if x %}",
+      "{# a",
+      "{{ a\r",
+    ]
+  ) {
+    for (const before of ["", "k: v ", "k: v\n  w "]) {
+      const source = `${before}# 🦊 ${tag}`;
+      const lines = yamlHighlightLines(source);
+      const last = lines.at(-1)!;
+
+      assertEquals(verbatim(lines), source);
+      assertEquals(classesOf(lines, "# 🦊 "), new Set(["comment"]), source);
+      assertEquals(classesOf(lines, tag), new Set(["keyword"]), source);
+      assertEquals(
+        last.spans.map((span) => span.col),
+        last.spans.map((_, index) =>
+          [...last.spans.slice(0, index).map((span) => span.text).join("")]
+            .length
+        ),
+      );
+    }
+  }
+  const quoted = yamlHighlightLines('k: "{{ x }}"\n');
+  assertEquals(classesOf(quoted, '"{{ x }}"'), new Set(["string"]));
+
+  const workflow = yamlHighlightLines("# on ${{ github.ref }}\n");
+  assertEquals(
+    classesOf(workflow, "# on ${{ github.ref }}"),
+    new Set(["comment"]),
+  );
+});
+
+test("yaml: a cloud-init header is a keyword only where a file starts", () => {
+  const headers = (source: string) =>
+    yamlHighlightLines(source).map((line) => line.spans[0]?.cls);
+
+  assertEquals(headers("#cloud-config\r\n# a"), ["keyword", "comment"]);
+  assertEquals(headers("#Cloud-Config-archive x"), ["keyword"]);
+  assertEquals(headers("\n#cloud-config"), [undefined, "keyword"]);
+  assertEquals(
+    headers("## template: jinja\n#cloud-config\n#cloud-config"),
+    ["keyword", "keyword", "comment"],
+  );
+  assertEquals(headers("##template:jinja"), ["keyword"]);
+  assertEquals(headers("# a\n#cloud-config"), ["comment", "comment"]);
+  assertEquals(headers("# cloud-config\n# template: x"), [
+    "comment",
+    "comment",
+  ]);
+  assertEquals(headers("k: 1\n## template: x"), ["propertyName", "comment"]);
+  assertEquals(headers("## Template: x"), ["keyword"]);
+  assertEquals(
+    yamlHighlightLines("\uFEFF## template: x\n  #cloud-config\n# a").map((
+      line,
+    ) => line.spans.at(-1)?.cls),
+    ["keyword", "keyword", "comment"],
+  );
+  assertEquals(headers("k: 1\n\n#cloud-config"), [
+    "propertyName",
+    undefined,
+    "comment",
+  ]);
+});
+
 test("yaml: a tab at the start of a block scalar's line is text", () => {
   const lines = yamlHighlightLines("k: |\n  \techo\n  # text\n# note\n");
 
