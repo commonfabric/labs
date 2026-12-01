@@ -710,6 +710,15 @@ export type ServingLoopStats = {
     staleReadRequeues: number;
 
     /**
+     * Events a wave requeued because an entry ahead of theirs in the stream
+     * had its consequence neither in the store nor in a contribution the
+     * wave sealed before theirs (events.md §2). Each counted event is
+     * delivered again; the later entries a requeue takes with it are not
+     * counted.
+     */
+    streamOrderRequeues: number;
+
+    /**
      * Drain deferrals that spent none of the deferral budget because an entry
      * that arrived earlier in the same space was still pending (events.md
      * §5): the deferred event may address a piece that the earlier one's
@@ -1132,6 +1141,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     handlerNotRunDeferrals: 0,
     handlerNotRunWaits: 0,
     staleReadRequeues: 0,
+    streamOrderRequeues: 0,
     arrivalHeldDeferrals: 0,
     originPendingDeferrals: 0,
     programWaitDeferrals: 0,

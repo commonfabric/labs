@@ -3485,32 +3485,39 @@ WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
       branch,
       scopeKey: head.scope_key,
     });
-    const value = state?.document?.value as StreamEventsDocValue | undefined;
-    // A sidecar holding no log object (an authored creation may store
-    // `null`) holds no pending events.
-    if (!isObjectOrArray(value)) continue;
-    const eventWatermark = typeof value.eventWatermark === "number"
-      ? value.eventWatermark
-      : 0;
-    // Defensive (M1/m4, review 2026-08-11): admission refuses authored
-    // non-array logs, but a derived writer is trusted — a malformed log
-    // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
-    const storedEntries = Array.isArray(value.entries) ? value.entries : [];
-    const entries = storedEntries.filter((entry) =>
-      isObjectOrArray(entry) &&
-      typeof entry.eventId === "string" &&
-      entry.consequenced !== true &&
-      (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
-    );
-    if (entries.length === 0) continue;
-    pending.push({
-      id: head.id,
-      scopeKey: head.scope_key,
-      entries,
-      eventWatermark,
-    });
+    const undelivered = undeliveredStreamEntries(state?.document?.value);
+    if (undelivered.entries.length === 0) continue;
+    pending.push({ id: head.id, scopeKey: head.scope_key, ...undelivered });
   }
   return pending;
+};
+
+/**
+ * The undelivered entries of the stream sidecar doc value `value`, in the
+ * order the log holds them, with the stream's `eventWatermark`: entries
+ * above the watermark, or seq-less, and not yet consequenced (events.md §4).
+ * A value that holds no log object, as an authored creation storing `null`
+ * does, holds none.
+ */
+export const undeliveredStreamEntries = (
+  value: unknown,
+): { entries: StreamEventEntry[]; eventWatermark: number } => {
+  if (!isObjectOrArray(value)) return { entries: [], eventWatermark: 0 };
+  const log = value as StreamEventsDocValue;
+  const eventWatermark = typeof log.eventWatermark === "number"
+    ? log.eventWatermark
+    : 0;
+  // Defensive (M1/m4, review 2026-08-11): admission refuses authored
+  // non-array logs, but a derived writer is trusted — a malformed log
+  // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
+  const storedEntries = Array.isArray(log.entries) ? log.entries : [];
+  const entries = storedEntries.filter((entry) =>
+    isObjectOrArray(entry) &&
+    typeof entry.eventId === "string" &&
+    entry.consequenced !== true &&
+    (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
+  );
+  return { entries, eventWatermark };
 };
 
 /** One retirable effects instance (server-execution v2 Phase 4;

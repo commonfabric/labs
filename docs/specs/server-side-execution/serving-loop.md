@@ -3088,8 +3088,8 @@ drainInFlightSkips, failedWithWorker, visibilityBarriers, visibilityRecoveries,
 visibilityDeferrals, deferredRescansArmed, deferredRescansFired,
 lt1LeftoversPurged, lt1LateSealsRefused, orphanDeliveriesRefused,
 handlerNotRunDeferrals, handlerNotRunWaits, staleReadRequeues,
-arrivalHeldDeferrals, originPendingDeferrals, programWaitDeferrals,
-loadParkDeferrals,
+streamOrderRequeues, arrivalHeldDeferrals, originPendingDeferrals,
+programWaitDeferrals, loadParkDeferrals,
 loadParkFailures, deliveryDeferralsActive, deliveryFailuresActive,
 maxAccumulatedDeliveryFailureMs, deliveryFailureWakesArmed,
 deliveryFailureWakesFired, needsAttention: {total, byPhase},
@@ -3208,7 +3208,12 @@ the wave commit for a stale recorded read (§3d), once per requeue, the
 later entries of the stream folded in behind one included — a count that
 climbs on one stream names a document written faster than the loop
 replays the handler reading it, which the catch-up gate bounds per lap
-and nothing bounds in total; `storeReads` counts the engine reads that the store
+and nothing bounds in total; `events.streamOrderRequeues` counts events
+requeued at the wave commit because an earlier entry of their stream has
+its consequence neither in the store nor in a contribution the wave sealed
+before theirs (events.md §2, "Ordering"), each of which is delivered
+again, the later entries such a requeue takes with it not included;
+`storeReads` counts the engine reads that the store
 read-through posture (§1 plane (a)) performs for serving replicas, and
 `storeRefreshes` counts the held documents it re-reads off the feed, both
 zero while the posture is off; `unstampedSealRefusals` counts write-carrying

@@ -1115,6 +1115,15 @@ export interface WaveCommitOutcome {
    * §7's `events.staleReadRequeues` feeds from this. */
   staleReadRequeues: number;
 
+  /**
+   * Events this commit step requeued because an entry ahead of theirs in the
+   * stream had its consequence neither in the store nor in a contribution
+   * this wave sealed before theirs (events.md §2). The later entries such a
+   * requeue takes with it are not counted. §7's `events.streamOrderRequeues`
+   * feeds from this.
+   */
+  streamOrderRequeues: number;
+
   /** Per event requeued for a stale read: the doc instances whose commits
    * the replica must have taken before the event re-drains, each with the
    * seq of the newest commit that staled a read of it, and the identity
@@ -1330,6 +1339,9 @@ export class WaveAccumulator
   readonly #spaceAccessAuthority:
     | ((change: ServedAclChange) => Promise<ServedAclChangeVerdict>)
     | undefined;
+  readonly #undeliveredStreamEventIds:
+    | ((sidecarId: string) => readonly string[])
+    | undefined;
   #contributions: WaveContribution[] = [];
 
   /**
@@ -1491,6 +1503,15 @@ export class WaveAccumulator
     spaceAccessAuthority?: (
       change: ServedAclChange,
     ) => Promise<ServedAclChangeVerdict>;
+
+    /**
+     * The event ids of the entries of the stream whose sidecar is
+     * `sidecarId` that the store holds undelivered, in delivery order, asked
+     * when the wave commits. Without it the wave holds a stream's entries
+     * to their order only among the contributions it carries (events.md
+     * §2).
+     */
+    undeliveredStreamEventIds?: (sidecarId: string) => readonly string[];
   }) {
     this.#space = options.space;
     this.#basisSeq = options.basisSeq;
@@ -1518,6 +1539,7 @@ export class WaveAccumulator
     }
     this.#onForeignWriteRefusal = options.onForeignWriteRefusal;
     this.#spaceAccessAuthority = options.spaceAccessAuthority;
+    this.#undeliveredStreamEventIds = options.undeliveredStreamEventIds;
   }
 
   get space(): MemorySpace {
@@ -2462,6 +2484,7 @@ export class WaveAccumulator
       dispositions: this.#contributions.map(() => ({ kind: "committed" })),
       foreignCommits: [],
       staleReadRequeues: 0,
+      streamOrderRequeues: 0,
       requeueCatchUp: [],
     };
 
@@ -3110,6 +3133,64 @@ export class WaveAccumulator
         }
       }
     }
+
+    // events.md §2: an entry commits only behind every earlier entry of its
+    // stream. The serving loop commits a wave only once the wave before it
+    // has its outcome, so the store is final about every earlier wave: an
+    // earlier entry it holds without a consequence would be overtaken unless
+    // a contribution this wave sealed before this one carries it, since a run
+    // that sealed first ran without that entry's writes. An earlier entry
+    // this wave carries and requeues takes the later ones with it in
+    // `resolveConflicts()`.
+    const outOfStreamOrder = new Set<string>();
+    if (this.#undeliveredStreamEventIds !== undefined) {
+      /**
+       * Per stream sidecar: where each undelivered event stands in delivery
+       * order, the events sealed so far, and how many of the undelivered
+       * entries, counted from the first, those carry.
+       */
+      const streams = new Map<string, {
+        position: Map<string, number>;
+        carried: Set<string>;
+        frontier: number;
+        pending: readonly string[];
+      }>();
+      for (const contribution of this.#contributions) {
+        const { kind, eventId, streamEntry } = contribution.context;
+        if (
+          kind !== "event-handler" || eventId === undefined ||
+          streamEntry === undefined
+        ) {
+          continue;
+        }
+        let stream = streams.get(streamEntry.sidecarId);
+        if (stream === undefined) {
+          const pending = this.#undeliveredStreamEventIds(
+            streamEntry.sidecarId,
+          );
+          stream = {
+            position: new Map(pending.map((id, at) => [id, at])),
+            carried: new Set(),
+            frontier: 0,
+            pending,
+          };
+          streams.set(streamEntry.sidecarId, stream);
+        }
+        const at = stream.position.get(eventId);
+        if (
+          at !== undefined && at > stream.frontier &&
+          !requeued.has(contribution.index)
+        ) {
+          requeued.add(contribution.index);
+          outOfStreamOrder.add(eventId);
+        }
+        stream.carried.add(eventId);
+        while (stream.carried.has(stream.pending[stream.frontier])) {
+          stream.frontier += 1;
+        }
+      }
+    }
+    outcome.streamOrderRequeues = outOfStreamOrder.size;
 
     // Seed withdrawals for contributions that sealed into a foreign
     // space whose co-hosted engine failed to resolve (failForeignSpace
