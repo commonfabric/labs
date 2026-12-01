@@ -51,10 +51,12 @@ does not take a number as a field, so the entry is named in the path and not as
 `--select 42@`. The board also keeps `topicCount`, which each create adds one to
 in its own transaction, so it is current whether or not anything is running the
 board. Its `index`, `topics`, and `mentionable` are the rows of one listing
-query, in number order. A row is not the Topic: it holds the Topic's reference
-as `topic`, and beside it `title`, `shortName`, `createdAt`, `commentCount`,
-`lastActivityAt`, `authorKind`, and `authorName`. Select the reference with an
-address marker to get an address a later command takes:
+query, in filing order: numbered Topics by number, then any Topic the collection
+holds no number for, in the order it joined the collection. A row is not the
+Topic: it holds the Topic's reference as `topic`, and beside it `title`,
+`shortName`, `createdAt`, `commentCount`, `lastActivityAt`, `authorKind`, and
+`authorName`. Select the reference with an address marker to get an address a
+later command takes:
 
 ```bash
 deno task cf cell get --cell "$TOPICS_BOARD" index --step \

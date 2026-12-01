@@ -319,12 +319,10 @@ citations first. Only the newest seeded topics carry the citations navigation
 follows.
 
 Two further series in that group measure the Topics derivations rather than the
-navigation over them, for the browser tier of [the Topics computation
-plan](../plans/topics-computation-cost.md). Each charts a timed interval and
-writes one read-accounted sample of the same operation to stderr; the reads and
-the graph sizes are there rather than on a chart because a sample taken with
-accounting on carries its overhead in the elapsed time and is not a latency
-measurement.
+navigation over them. Each charts a timed interval and writes one
+read-accounted sample of the same operation to stderr; the reads and the graph
+sizes are there rather than on a chart because a sample taken with accounting
+on carries its overhead in the elapsed time and is not a latency measurement.
 
 - `comment` is a warm update: sending a comment on an open topic, which moves
   that topic's comment count and its last activity. It runs against a board of
@@ -418,16 +416,15 @@ rendered — across board sizes of 100, 1000, and 10000, in a `topic board scale
 group whose series are named for the sizes. A session shows the board's 50 most
 recently active topics until it asks for more, so every size renders 50 cards
 and what grows is the board behind them. The boards carry no crossrefs, so the
-numbers describe the cost of the list rather than of the join over it.
+numbers describe the cost of the topics rather than of the mentions between
+them.
 `CF_TOPIC_BOARD_DEMAND=full` selects full-result seeding. The navigation
 fixture's citations and the scale fixture's lack of citations are distinct
 workloads, so their timings do not form a size-only comparison.
 
-A second series per size, named `reopen <size>`, measures a reopen for the
-browser tier of [the Topics computation
-plan](../plans/topics-computation-cost.md): a topic this page has already opened
-once, opened again, so that what it measures is reaching the topic rather than
-computing it for the first time. It asks whether that cost grows with the board
+A second series per size, named `reopen <size>`, measures a reopen: a topic
+this page has already opened once, opened again, so that what it measures is
+reaching the topic rather than computing it for the first time. It asks whether that cost grows with the board
 behind the topic, which is the question this file exists for and which the
 navigation benchmark's single board cannot answer. Reopening writes nothing, so
 both series of a size share its one seeded board, and a size skipped for one is
@@ -473,8 +470,7 @@ next to such runs does not print identically to one taken next to no runs at
 all.
 
 What does not apply to this workload is separating producer from consumer work,
-there being no lift work to separate; [the
-plan](../plans/topics-computation-cost.md) records that.
+there being no lift work to separate.
 
 A reopen may run nothing in the worker at all, and the series declares
 `mayRunNothing` because that was observed rather than to quiet the check in
@@ -485,37 +481,22 @@ computed, so the worker having nothing to do is the substance of the
 measurement. Each sample records the declaration beside its run count, so a
 reopen that starts doing work again is visible rather than hidden.
 
-What `reopen` does not measure is worth stating, because the plan's phrase is
-"reopen or reconnect" and only the first half of it is measured here. The page,
-its shell, its worker and its runtime client stay up throughout, so this is not
-a runtime restart and not a reconnect. Neither is measured here. A page reload
+What `reopen` does not measure is worth stating. The page, its shell, its
+worker and its runtime client stay up throughout, so this is not a runtime
+restart and not a reconnect. Neither is measured here. A page reload
 is out of the helper's reach outright, discarding the realm that holds the
 sample; a transport reconnect is not induced at all, since that needs a storage
 relay the Benchmarks workflow does not run. Cold initialization is
 measured separately, by the navigation benchmark's `load`, `sign in`, `board`
 and `open topic` segments, and a warm update by its `comment` segment.
 
-Only the 100-topic board runs today. The other two are declared and skipped,
-because a board of that size cannot be built:
-
-- Seeding cost grows faster than the topic count, because the board recomputes
-  its whole crossref join and index on every write and every topic holds the
-  board's own list. Measured on an Apple M3 Max seeding against a local
-  toolshed: thirty topics take 33 seconds and 0.95GB of peak resident memory,
-  sixty take 143 seconds and 1.6GB, and a hundred take 274 seconds — four and a
-  half minutes — and 2.6GB. Three and a third times the topics costs eight
-  times the time.
-- Time and memory do not grow the same way, and only one of them is what
-  actually stops a larger board. Peak memory is close to linear at roughly
-  26MB per topic, so a thousand needs on the order of 26GB — more than a runner
-  has, which is the binding constraint. Time extrapolates to several hours
-  rather than to anything a scheduled job could absorb, and ten thousand is out
-  of reach on both counts.
-- Crossrefs are not the cause, and neither is the benchmark. Creating the same
-  topic pieces standalone is linear and flat in memory — a hundred in
-  twenty-five seconds, holding at about a gigabyte — but attaching them to a
-  board in a single write is refused by the board's element schema, so there is
-  no route that avoids the per-write cost.
+Only the 100-topic board runs today. The other two are declared and skipped.
+The ceiling was set from seeding measurements of the Topics board that kept its
+topics as a list, which recomputed a join over every topic on each write. Those
+measurements do not describe the board that holds its topics in an indexed
+collection, and that board's seeding cost at a thousand and at ten thousand
+topics has not been measured. Measuring it, with the ceiling raised, decides
+whether the two larger sizes can run in the scheduled workflow.
 
 Declaring the skipped sizes rather than leaving them out keeps the curve they
 belong to written down, and turning them on is one edit:
@@ -523,16 +504,11 @@ belong to written down, and turning them on is one edit:
 from the report entirely, so the dashboard simply has no series for it and the
 run stays green.
 
-Because that ceiling is the board's cost and not a property of the benchmark,
-the two skipped sizes should be enabled as part of whatever lowers it.
-
 ## Topics browser measurement
 
 `patterns/integration/topics-browser-measurement.ts` is a helper that
-measures one operation a caller drives in a Topics board's browser page, for the
-browser tier of [the Topics computation
-plan](../plans/topics-computation-cost.md). A caller invokes it around the
-operation. Five benchmark series use it: `comment` and `backlink` in the
+measures one operation a caller drives in a Topics board's browser page. A
+caller invokes it around the operation. Five benchmark series use it: `comment` and `backlink` in the
 navigation benchmark, and one `reopen <size>` per declared board size in the
 scale benchmark. Three of the five run by default: the two navigation series,
 and `reopen 100`. The scale limit defaults to the hundred-topic board, so the
@@ -613,9 +589,9 @@ shell's runtime client, runs the operation, waits until the view has settled and
 the runtime is idle, and turns both off again. From the `scheduler.run.complete`
 markers it sums runs, `durationMs`, proxy accesses, the largest single run's
 accesses, link resolutions, distinct documents, and registered dependencies, in
-one row each for the board's pivot (`crossrefTable`) and its index by topic
-number (`crossrefIndexOf`), the producers, one for the per-topic consumer
-(`backlinksOf`), and one for every other run. It also records the scheduler
+one row each for the lifts `TOPICS_LIFTS` names — the board's card derivation
+(`cardRowsByActivity`), the producer, and each topic's derivation of who filed
+it (`createdByOf`), the consumer — and one for every other run. It also records the scheduler
 graph's node and edge counts before and after, the operation's elapsed time, and
 the timing statistics the main thread and the worker accumulated over it, less
 the helper's own requests. A timing row sums spans that can overlap, so its
@@ -674,7 +650,7 @@ differently from one taken next to no runs at all.
 
 It also fails when its runs cannot be attributed by position: when the runs that
 did carry a source location all carry one the helper cannot parse, or when the
-board's pivot module is not running, since a measurement is taken on a page
+board's module is not running, since a measurement is taken on a page
 showing the board. Neither of those is waived — a location that cannot be read
 is a measurement that cannot be placed rather than an absence of work, and
 `mayRunNothing` does not reach it. `topics-browser-measurement.test.ts` holds
@@ -692,7 +668,7 @@ its diagnostic vote with its timed vote; the timed sample's notes say so.
 The helper does not record:
 
 - Transaction-attempt reads. The runtime client's read-stats request enables
-  body accounting only, so attempt reads come from the headless tier.
+  body accounting only.
 - Rendering apart from the spans the shell already times. The sample's
   `vdomApply` row is the main thread's `vdom-applicator/apply-batch`, applying
   worker VDOM batches' operations to the DOM. The main thread also records
@@ -750,11 +726,10 @@ all the cases reading that preview ask of it.
 
 ## The Topics board demo
 
-`patterns/integration/topic-board-demo.test.ts` is not a benchmark. It
-is the browser demonstration the [Topics computation
-plan](../plans/topics-computation-cost.md) asks T0 for and T5 records before and
-after a change, so it sits beside that plan's browser tier rather than in the
-testing guide.
+`patterns/integration/topic-board-demo.test.ts` is not a benchmark. It is a
+browser demonstration of a Topics board, recorded before and after a change to
+the Topics patterns, so it sits beside the Topics browser measurement rather
+than in the testing guide.
 
 It shows four actions on one board, as a single journey: the board listing its
 topics, a topic opened from its own card, the backlink on that topic followed to

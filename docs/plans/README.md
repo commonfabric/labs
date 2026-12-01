@@ -143,9 +143,6 @@ a record: archive it to `docs/history/plans/` following the procedure in
   render and not the transaction. It carries what was disproved with what
   landed, and the one item still open — a session that settles at ~800 ms after
   roughly twenty clicks, which is waiting rather than compute.
-- [Topics computation cost and live upgrade](topics-computation-cost.md)
-  sequences shared backlink lookup, incremental mention maintenance, topic
-  summaries, measurement gates, and rehearsed upgrades of populated boards.
 - [One way to render Markdown](markdown-rendering.md) brings the three modules
   that render `marked` tokens — the `<cf-markdown>` component, the harness
   console, and the `cf` pager — onto one character reference decoder and one URL
