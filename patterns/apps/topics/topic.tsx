@@ -871,8 +871,14 @@ export interface TopicOutput extends TopicPiece {
   /** Why the board's collection did not say which topics mention this one, or
    * the empty string when it did, or when no board is wired in. While it
    * holds a message, `referencedBy` lists none because the question failed,
-   * not because nothing mentions the topic. */
-  referencedByError: string;
+   * not because nothing mentions the topic.
+   *
+   * The default is what a reader reads before the topic has derived this,
+   * and what a topic deployed before this path existed materializes against.
+   * Without one the property is required and unset in both cases, and a read
+   * of the topic through its result schema returns nothing at all: a verb
+   * given the topic as its event, as `mention` is, then refuses it. */
+  referencedByError: string | Default<"">;
 
   /** Rename the topic. Requires `agentName` and returns the persisted title
    * with its attribution. This direct-address verb stays outside the board's
