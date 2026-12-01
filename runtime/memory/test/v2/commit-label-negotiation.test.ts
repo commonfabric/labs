@@ -14,6 +14,7 @@ import {
   type MemoryProtocolFlags,
   type ServerMessage,
   type SetOperation,
+  toDocumentPath,
 } from "../../v2.ts";
 import { connect, type Transport } from "../../v2/client.ts";
 import {
@@ -36,6 +37,7 @@ class CapabilityServer extends Server {
     return {
       ...super.memoryProtocolFlags(),
       commitLabelTableV1: this.advertised === true,
+      groupedCommitReadsV1: this.advertised === true,
       syncLabelTableV1: false,
     };
   }
@@ -434,7 +436,14 @@ describe("commit-label-negotiation", () => {
         );
         const commit: ClientCommit = deepFreeze({
           localSeq: 1,
-          reads: { confirmed: [], pending: [] },
+          reads: {
+            confirmed: ["first", "second", "third"].map((field) => ({
+              id: "of:donuts",
+              seq: 0,
+              path: toDocumentPath(["value", field]),
+            })),
+            pending: [],
+          },
           operations: [
             { op: "set", id: "of:donuts", value: document(1) },
             schemaOperation(),
@@ -467,6 +476,8 @@ describe("commit-label-negotiation", () => {
           );
           expect(client.serverFlags?.commitLabelTableV1).toBe(false);
           expect(wire.commits).toHaveLength(2);
+          expect(wire.commits[0].groupedReads).toBe(true);
+          expect(Object.hasOwn(wire.commits[1], "groupedReads")).toBe(false);
           const frames = acknowledgments(wire.messages);
           expect(frames).toHaveLength(2);
           expect(Object.hasOwn(frames[0], "labelTable")).toBe(true);

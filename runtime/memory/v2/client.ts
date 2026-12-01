@@ -93,6 +93,7 @@ import {
   type WatchSpec,
 } from "../v2.ts";
 import type { RedeemReceipt } from "../space-invites.ts";
+import { groupCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressClientMessageLabels,
   expandServerMessageCommitLabels,
@@ -1586,9 +1587,17 @@ export class Client {
    * negotiation; only the value handed to the transport encoder is compacted.
    */
   #encodeRequest(message: FabricPlainObject): string {
-    return encodeMemoryBoundary(
-      this.#commitLabelTable ? compressClientMessageLabels(message) : message,
-    );
+    const inline = this.#commitLabelTable
+      ? compressClientMessageLabels(message)
+      : message;
+    if (this.#serverFlags?.groupedCommitReadsV1 === true) {
+      const packed = groupCommitReads(inline);
+      if (packed !== inline) {
+        const encoded = encodeMemoryBoundary(packed);
+        if (this.fitsOneRequest(encoded)) return encoded;
+      }
+    }
+    return encodeMemoryBoundary(inline);
   }
 
   /**

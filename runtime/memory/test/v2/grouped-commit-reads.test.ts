@@ -1,0 +1,107 @@
+import { expect } from "@std/expect";
+
+import type { FabricPlainObject } from "@commonfabric/data-model";
+import {
+  JsonCodecEngine,
+  membersWritten,
+} from "@commonfabric/data-model/codec-json";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { encodeMemoryBoundary } from "../../v2.ts";
+import { groupCommitReads } from "../../v2/grouped-commit-reads.ts";
+import { parseClientMessage } from "../../v2/server.ts";
+
+describe("grouped commit reads", () => {
+  const reads = Array.from({ length: 12 }, (_, index) => ({
+    id: "of:grouped-document",
+    seq: 11,
+    scope: "user",
+    branch: "branch",
+    path: ["value", "", "~/", String(index)],
+    ...(index % 3 === 0 ? {} : { nonRecursive: index % 3 === 1 }),
+  }));
+  const request: FabricPlainObject = {
+    type: "transact",
+    requestId: "submit",
+    space: "space",
+    sessionId: "session",
+    commit: {
+      localSeq: 20,
+      operations: [],
+      reads: {
+        confirmed: [...reads, { ...reads[0], seq: 3 }, ...reads],
+        pending: reads.map(({ seq, branch: _branch, ...rest }, index) => ({
+          ...rest,
+          basisSeq: seq,
+          localSeq: index < 6 ? [1, 3] : [2, 3],
+        })),
+      },
+    },
+  };
+  it("restores the ordered canonical commit including mode presence, branch, bases and pending layers", () => {
+    const wire = encodeMemoryBoundary(groupCommitReads(request));
+    expect(wire.length).toBeLessThan(encodeMemoryBoundary(request).length);
+    expect(
+      encodeMemoryBoundary(
+        parseClientMessage(wire, { groupedCommitReadsV1: true }),
+      ),
+    ).toBe(encodeMemoryBoundary(request));
+    expect(parseClientMessage(wire)).toEqual({
+      type: "invalid",
+      requestId: "submit",
+    });
+  });
+  it("enforces the slot limit on the expanded request", () => {
+    const wire = encodeMemoryBoundary(groupCommitReads(request));
+    const inline = encodeMemoryBoundary(request);
+    const limit = membersWritten(
+      JsonCodecEngine.unwrapEncodedValueForTesting(wire),
+    );
+    expect(parseClientMessage(inline, { slotLimit: limit })?.type).toBe(
+      "oversized",
+    );
+    expect(
+      parseClientMessage(wire, { slotLimit: limit, groupedCommitReadsV1: true })
+        ?.type,
+    ).toBe("oversized");
+  });
+  it("admits the original slot boundary once headers, modes and prefixes have expanded", () => {
+    const inline = encodeMemoryBoundary(request);
+    const grouped = encodeMemoryBoundary(groupCommitReads(request));
+    const limit = membersWritten(
+      JsonCodecEngine.unwrapEncodedValueForTesting(inline),
+    );
+    for (const payload of [inline, grouped]) {
+      expect(
+        parseClientMessage(payload, {
+          groupedCommitReadsV1: true,
+          slotLimit: limit,
+        })?.type,
+      ).toBe("transact");
+      expect(
+        parseClientMessage(payload, {
+          groupedCommitReadsV1: true,
+          slotLimit: limit - 1,
+        })?.type,
+      ).toBe("oversized");
+    }
+  });
+
+  it("refuses a group carrying a malformed suffix", () => {
+    const packet = {
+      ...request,
+      groupedReads: true,
+      commit: {
+        reads: {
+          confirmed: [[{ id: "doc", seq: 1 }, [], [0], ["unknown"]]],
+          pending: [],
+        },
+      },
+    };
+    expect(
+      parseClientMessage(encodeMemoryBoundary(packet), {
+        groupedCommitReadsV1: true,
+      }),
+    ).toEqual({ type: "invalid", requestId: "submit" });
+  });
+});

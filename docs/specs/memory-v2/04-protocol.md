@@ -81,6 +81,7 @@ The client MUST declare its protocol version in the first WebSocket message:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -109,6 +110,7 @@ If the server accepts the protocol, it returns:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -322,6 +324,9 @@ advertises `true`; omission means `false`. Both peers must advertise it before
 either endpoint compacts transaction metadata.
 `syncLabelTableV1` authorizes only server sync encoding and does not authorize
 compact commits. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
+
+`groupedCommitReadsV1` independently advertises shared read headers and path
+prefixes for client transact requests. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
 
 `syncCrossingsV1` is a server capability: its session sync payloads carry
 `crossings`, the links its schema traversals followed out of the space, as
@@ -920,6 +925,7 @@ interface HelloMessage {
     syncSchemaTableV2?: boolean;
     syncLabelTableV1?: boolean;
     commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
     syncCrossingsV1?: boolean;
     watchRemoveV1?: boolean;
     entityIdListing?: boolean;
@@ -1558,6 +1564,17 @@ Path conventions on the wire:
   traversal layer.
 
 #### Negotiated commit metadata encoding
+
+When both peers advertise `groupedCommitReadsV1`, a transact request can
+carry `groupedReads: true`. In each of its confirmed and pending read lists,
+a run of 2–16 consecutive reads with identical basis metadata can be sent
+as `[header, prefix, ...suffixes]`. The header holds the shared read fields
+other than `path` and `nonRecursive`. Each suffix is `[mode, ...segments]`:
+0 omits `nonRecursive`, 1 sets it true, and 2 sets it false. All path
+components are literal strings. Other reads stay inline and in order.
+The receiver reconstructs the original commit before admission and replay.
+The expanded request must fit its slot limit, and repeated encoded headers
+and prefixes together may account for at most 16 MiB per request.
 
 When both peers advertise `commitLabelTableV1`, a `transact` may carry dense
 `commit.labelTable` and `commit.labelPathTable` arrays. Each table is local to

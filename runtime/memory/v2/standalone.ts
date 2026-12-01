@@ -332,6 +332,7 @@ function traceCommitOperations(
     // here so compact and inline requests produce the same diagnostic.
     const parsed = MemoryServer.parseClientMessage(payload, {
       commitLabelTableV1: true,
+      groupedCommitReadsV1: true,
     });
     if (parsed?.type !== "transact") return;
     for (const op of parsed.commit.operations) {
