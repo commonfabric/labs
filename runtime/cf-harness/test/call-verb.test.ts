@@ -50,6 +50,7 @@ import {
   replacedAt,
 } from "../src/tools/call-verb.ts";
 import { describeHandleTool } from "../src/tools/describe-handle.ts";
+import { readPieceSourceTool } from "../src/tools/piece-source.ts";
 import {
   runPatternTool,
   type RunPatternToolSuccessOutput,
@@ -1137,6 +1138,32 @@ describe("call-verb", () => {
       expect(described.hasSchema).toBe(false);
       expect(called.status).toBe("error");
       expect((called as { message: string }).message).toContain("lacks READ");
+    });
+
+    it("reads the source of a piece in another space only once that space is admitted", async () => {
+      // A job asked to change a pattern on a loom is handed a piece in the
+      // loom's space, and has to read its source to change it.
+      const timer = await foreignTimer();
+      const inputs = [{ name: "timer", ...timer }];
+
+      const refused = await readPieceSourceTool.invoke(
+        contextWith(session, held, inputs),
+        { token: timer.ref },
+      );
+      const read = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      );
+
+      expect(refused).toMatchObject({ status: "error" });
+      expect((refused as { message: string }).message).toContain(
+        "this run's own space",
+      );
+      expect(read).toMatchObject({ status: "ok" });
+      const files = (read as { files: { contents: string }[] }).files;
+      expect(files.map((file) => file.contents).join("\n")).toContain(
+        "How long the timer runs, in whole minutes.",
+      );
     });
 
     it("calls a verb of a piece the run reached in another space without being handed it", async () => {
