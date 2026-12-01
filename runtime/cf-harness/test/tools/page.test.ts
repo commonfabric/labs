@@ -153,7 +153,7 @@ describe("page", () => {
   });
 
   describe("ceiling", () => {
-    it("says a scroll reached the session when its ceiling does not admit what the page then shows, and refuses the next call before it reaches the session", async () => {
+    it("withholds the outcome of a scroll when its ceiling does not admit what the page then shows, and refuses the next call before it reaches the session", async () => {
       host.touch(shop, [IDP]);
       const before = await page({ action: "snapshot" });
       host.setFrames(shop, [IDP]);
@@ -166,7 +166,7 @@ describe("page", () => {
         status: "error",
         code: "above_ceiling",
         message:
-          "the operation reached the session, but your ceiling does not admit what the session now shows, so whether it succeeded is withheld",
+          "your ceiling does not admit what the session now shows, so the operation's outcome is withheld",
       });
       expect(next).toMatchObject({
         status: "error",
@@ -201,7 +201,7 @@ describe("page", () => {
         status: "error",
         code: "above_ceiling",
         message:
-          "the operation reached the session, but your ceiling does not admit what the session now shows, so whether it succeeded is withheld",
+          "your ceiling does not admit what the session now shows, so the operation's outcome is withheld",
       });
       expect(JSON.stringify(refused)).not.toContain("moved on");
     });

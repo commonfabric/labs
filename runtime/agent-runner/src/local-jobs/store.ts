@@ -757,8 +757,9 @@ export class LocalJobStore {
         if (existing !== undefined) {
           return existing.target === target && existing.message === message &&
               existing.instructions === (instructions ?? null) &&
-              // A retry vouches for the words as the first did; a message a
-              // runner that predates sessions accepted vouched for nothing.
+              // A retry must vouch as the first did. A message accepted
+              // without reading consent vouched for nothing, so a retry of
+              // it passes.
               (existing.reads_consent === 0 ||
                 (existing.authorized_by === null
                   ? directCommand === undefined

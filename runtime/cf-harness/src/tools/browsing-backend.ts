@@ -308,7 +308,7 @@ const READS: ReadonlySet<BrowserHostPageOperation["action"]> = new Set([
  * observation, labeled by the session, or the host's refusal. A session
  * whose content the agent's ceiling does not admit is refused before any
  * operation. A result the ceiling does not admit, a refusal by the host
- * included, is reported only as an operation that reached the session, with
+ * included, is reported only as an operation whose outcome is withheld, with
  * nothing of the page, not even whether the operation succeeded.
  * `options.ceiling` is the calling agent's, and `options.slot`, the answer a
  * subagent owes, records what the result reported, which is what that answer
@@ -348,7 +348,7 @@ export const performOnSession = async (
     errorOutput(
       "above_ceiling",
       reached
-        ? "the operation reached the session, but your ceiling does not admit what the session now shows, so whether it succeeded is withheld"
+        ? "your ceiling does not admit what the session now shows, so the operation's outcome is withheld"
         : "your ceiling does not admit what the session shows",
       {
         confidentiality: sessions.confidentialityOf(
