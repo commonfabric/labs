@@ -32,6 +32,7 @@ import {
 import { BallRenderer } from "./runner-gl.ts";
 import { JobTracker, outcomeOf } from "./runner-jobs.ts";
 import { BOARD_INSET, boxCount, CIRCLE_SIZES, counted, layoutBoard } from "./runner-layout.ts";
+import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   GRAVITY,
@@ -68,6 +69,7 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   MOST_PLACES,
   OUTCOME_COLORS,
   RUN_COLORS,
+  RUNNER_MAXIMUMS,
   SOCKET_CHECK_MS,
 };
 
