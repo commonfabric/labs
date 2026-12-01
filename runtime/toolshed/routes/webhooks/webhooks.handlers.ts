@@ -2,7 +2,7 @@
  * Design spec: docs/specs/webhook-ingress/README.md
  *
  * The endpoints that create, list, and delete webhooks are unauthenticated, as
- * are the Plaid and OAuth integration endpoints other than the OAuth callbacks.
+ * are the OAuth integration endpoints other than the OAuth callbacks.
  * That is an open security problem. The "Deferred Routes" section of
  * docs/specs/toolshed-access-control.md covers the webhook endpoints and says
  * what they should adopt; the ingest-channel, agent-tool, and sandbox endpoints

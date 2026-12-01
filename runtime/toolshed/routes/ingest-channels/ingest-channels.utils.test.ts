@@ -604,9 +604,8 @@ describe("ingest-channels control plane", () => {
   });
 
   it("rejects an installId that could impersonate an integration audience", async () => {
-    // `did:web:commonfabric.org#oauth2` and `#plaid` are the token-less
-    // integration audiences; the segment charset is what keeps a minted
-    // audience out of that namespace.
+    // `did:web:commonfabric.org#oauth2` is the token-less integration audience;
+    // the segment charset is what keeps a minted audience out of its namespace.
 
     const res = await mint(alice, "req-c", {
       installId: "did:web:commonfabric.org#oauth2",

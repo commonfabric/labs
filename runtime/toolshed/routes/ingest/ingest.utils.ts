@@ -65,10 +65,10 @@ export const MAX_BATCH = 1000;
 // For `installId` it IS a security boundary, and deliberately so. Under
 // self-serve minting the caller chooses `installId`, and it becomes the
 // `audience` recorded on every ExternalIngest mark. The token-less integration
-// channels use audiences of the form `did:web:commonfabric.org#oauth2` /
-// `#plaid` (oauth2-common.utils.ts, plaid-oauth.utils.ts). Excluding `:` and `#`
-// is what keeps a user-minted audience out of that namespace, so a minted
-// channel cannot produce marks that read as an OAuth or Plaid ingest. Do not
+// channels use the audience `did:web:commonfabric.org#oauth2`
+// (oauth2-common.utils.ts). Excluding `:` and `#` is what keeps a user-minted
+// audience out of that namespace, so a minted channel cannot produce marks
+// that read as an OAuth ingest. Do not
 // widen this charset without namespacing minted audiences first.
 const SEGMENT_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const isValidSegment = (s: string): boolean =>
@@ -731,10 +731,10 @@ export const isValidRequestId = isValidSegment;
  * spelling) puts no entry in the transaction's read set, so `durableSet`'s
  * blind write has nothing to conflict on: two concurrent replays would both
  * observe `undefined`, both mint, and both receive a live-looking token while
- * the loser's is silently dead. `durableUpdate` calls `bound.get()` inside the
- * transaction, so the read joins the read set and `editWithRetry` sees the
- * conflict — which is the whole basis of the claim that a replay can never
- * reach `generateIngestSecret`.
+ * the loser's is silently dead. A `get()` on the cell bound to the transaction
+ * joins the read set, and `editWithRetry` sees the conflict — which is the
+ * whole basis of the claim that a replay can never reach
+ * `generateIngestSecret`.
  */
 
 /** The claim a lifecycle write records, atomically with the write itself. */
