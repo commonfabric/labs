@@ -16,6 +16,7 @@ import {
 import type { CurrencyReadPaths } from "@commonfabric/memory/v2/currency-index";
 import {
   ANY_INSTANCE,
+  CURRENCY_PATH_DEPTH,
   sliceChain,
 } from "@commonfabric/memory/v2/currency-keys";
 import { encodePointer } from "@commonfabric/memory/v2/path";
@@ -82,7 +83,7 @@ export type PieceCurrencySlice = {
    * replica of it holds the instance at. `paths` are the paths of the
    * instance those computations read, as the scheduler holds them for each
    * (`setSchedulerDependencies()`), deep and shallow apart, each from the
-   * document's root.
+   * document's root, bounded to the index depth in a store snapshot.
    */
   reads: Array<
     {
@@ -275,6 +276,22 @@ type ReadEntry = Pick<IMemorySpaceAddress, "space" | "id"> & {
 };
 
 /**
+ * Records a path once. A snapshot for the store only needs the part its
+ * currency index can distinguish; other snapshots retain the whole path.
+ */
+const notePath = (
+  paths: Map<string, string[]>,
+  path: readonly string[],
+  forStore: boolean,
+): void => {
+  const kept = forStore && path.length > CURRENCY_PATH_DEPTH
+    ? path.slice(0, CURRENCY_PATH_DEPTH)
+    : path;
+  const key = encodePointer(kept);
+  if (!paths.has(key)) paths.set(key, [...kept]);
+};
+
+/**
  * Notes, among `reads`, the read `address` of the instance `scopeKey`,
  * made `shallow` or deep.
  */
@@ -283,6 +300,7 @@ const noteRead = (
   address: IMemorySpaceAddress,
   scopeKey: string,
   shallow: boolean,
+  forStore: boolean,
 ): void => {
   const key = `${address.space}\0${scopeKey}\0${address.id}`;
   let entry = reads.get(key);
@@ -296,10 +314,7 @@ const noteRead = (
     };
     reads.set(key, entry);
   }
-  (shallow ? entry.shallow : entry.deep).set(
-    encodePointer(address.path),
-    [...address.path],
-  );
+  notePath(shallow ? entry.shallow : entry.deep, address.path, forStore);
 };
 
 /** One run of a node: the scope key it ran at, and what that run left. */
@@ -354,6 +369,7 @@ export function snapshotPieceCurrency(
   state: PieceCurrencyState,
   space: MemorySpace,
   piece: string,
+  paths: "full" | "store" = "full",
 ): PieceCurrencySnapshot | undefined {
   const nodes = state.nodes.nodesUnderDemandRoots([piece]).filter((node) =>
     identityOf(node.action)?.pieceRootId === piece
@@ -420,10 +436,22 @@ export function snapshotPieceCurrency(
     for (const run of runsOf(state, node)) {
       const slice = sliceAt(run.key);
       for (const read of run.log?.reads ?? []) {
-        noteRead(slice.reads, read, instanceRead(read, run.identity), false);
+        noteRead(
+          slice.reads,
+          read,
+          instanceRead(read, run.identity),
+          false,
+          paths === "store",
+        );
       }
       for (const read of run.log?.shallowReads ?? []) {
-        noteRead(slice.reads, read, instanceRead(read, run.identity), true);
+        noteRead(
+          slice.reads,
+          read,
+          instanceRead(read, run.identity),
+          true,
+          paths === "store",
+        );
       }
       if (!run.clean) {
         slice.unvouched.add("not-clean");
@@ -440,12 +468,12 @@ export function snapshotPieceCurrency(
         for (const key of keys) {
           if (key === run.key) {
             slice.vouches.add(write.id);
-            let paths = slice.vouchPaths.get(write.id);
-            if (paths === undefined) {
-              paths = new Map();
-              slice.vouchPaths.set(write.id, paths);
+            let written = slice.vouchPaths.get(write.id);
+            if (written === undefined) {
+              written = new Map();
+              slice.vouchPaths.set(write.id, written);
             }
-            paths.set(encodePointer(write.path), [...write.path]);
+            notePath(written, write.path, paths === "store");
             continue;
           }
           const slots = run.holds?.(key, write.id) !== false
@@ -573,6 +601,7 @@ export function snapshotPieceCurrency(
               address,
               instanceRead(address, undefined),
               false,
+              paths === "store",
             );
           }
           for (const address of inherited?.shallowReads ?? []) {
@@ -581,6 +610,7 @@ export function snapshotPieceCurrency(
               address,
               instanceRead(address, undefined),
               true,
+              paths === "store",
             );
           }
         }
