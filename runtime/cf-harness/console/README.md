@@ -71,7 +71,7 @@ shared host, a tailnet with an access policy — and not behind a public address
   its identity can write to: the DID of one `cf space create` makes, or the
   legacy name of one that already exists. `assign_slug` composes the URL a
   person opens from the API URL, the space's DID, and the slug.
-- **A connected model provider.** The provider preference lives in
+- **A model provider.** The provider preference lives in
   `$CF_HARNESS_HOME/config.json` and its credentials in
   `$CF_HARNESS_HOME/auth.json`, both written by `cf-harness config set` and
   `cf-harness auth`. `CF_HARNESS_HOME` defaults to `$HOME/.cf-harness`. For
