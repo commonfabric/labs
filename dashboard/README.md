@@ -67,6 +67,7 @@ dashboard/
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
   runner-board.ts  the pools, boxes, and slots the runners page shows, and run colors
+  runner-maximums.ts how many jobs some kinds of runner can run at once
   runner-layout.ts where everything on the runners page's board goes
   runner-physics.ts the heaps and flights of the runners page's balls
   runner-gl.ts     the WebGL drawing of the runners page's balls
@@ -854,15 +855,28 @@ its queue is on the left and its runners are on the right, in boxes:
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels,
   as `runs-on: group: labs` does, is pooled by that group, queued or running.
-- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own, with
-  a place for each job it can run at once when that is 64 or fewer; one that can
-  run more has places as many as it has needed, as a box of autoscaled runners
-  does.
+- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own.
 - GitHub's own runners are one pool, with a box for each set of labels jobs ask
   for, such as `ubuntu-latest`.
 
+A pool whose runners can run a known number of jobs at once says so in its
+heading, as `12 of 300 running`. GitHub's API says how many a larger runner can
+run. `RUNNER_MAXIMUMS`, in `runner-maximums.ts`, says it for pools whose number
+no API the dashboard reads gives, by the pool's heading: `cf-spot`, and
+`GitHub-hosted`, whose boxes share one limit. A name there ending in `*`, as
+`macos-*`, is a smaller limit shared by those of GitHub's own runners with a
+label that starts that way, which the heading gives as well while the pool has a
+box for such labels: `45 of 500 running, including 5 of 50 on macos-*`, where
+the 45 jobs count the 5. A pool with no known number says only how many jobs it
+is running.
+
 A box of runners that are not a machine's has numbered places. A job takes the
-first empty place and keeps it while it runs, so a running job never moves.
+first empty place and keeps it while it runs, so a running job never moves. A
+larger runner's box, or that of autoscaled runners, has a place for each job its
+pool can run at once, when that is known and so many are left of the 512 the
+board gives out to its pools in turn. Any other box, such as one of GitHub's own
+runners, has as many places as it has needed.
+
 Pools and boxes stay where they are, empty if their jobs have gone, until
 keeping them would make the balls smaller or leave a pool off the board. The
 balls are as big as lets every pool fit, from 16 pixels down to 6; pools that do

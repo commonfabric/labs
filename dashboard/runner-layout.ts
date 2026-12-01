@@ -79,7 +79,7 @@ export function counted(count: number, noun: string): string {
 export function boxCount(box: Box): string {
   const running = boxRunning(box);
   const slots = box.slots;
-  if (slots === null || (box.capacity === null && slots.every((slot) => slot.place))) {
+  if (slots === null || slots.every((slot) => slot.place)) {
     return `${running}`;
   }
   const offline = boxOffline(box);
@@ -192,10 +192,15 @@ export function layoutBoard(
       // The heading: the pool's name, what its runners are, and how busy
       // they are.
       const headingY = y + POOL_PADDING;
-      const capacity = pool.boxes.length === 1 ? pool.boxes[0].capacity : null;
-      const poolRunning = pool.boxes.reduce((sum, box) => sum + boxRunning(box), 0);
-      const busy = `${pool.queue.length} queued · ` +
-        (capacity === null ? `${poolRunning} running` : `${poolRunning} of ${capacity} running`);
+      const runningIn = (boxes: readonly Box[]) => boxes.reduce((sum, box) => sum + boxRunning(box), 0);
+      const outOf = (capacity: number | null) => capacity === null ? "" : ` of ${capacity}`;
+      const busy = `${pool.queue.length} queued · ` + [
+        `${runningIn(pool.boxes)}${outOf(pool.capacity)} running`,
+        ...pool.shared.flatMap(({ prefix, capacity }) => {
+          const boxes = pool.boxes.filter((box) => box.id.split(", ").some((label) => label.startsWith(prefix)));
+          return boxes.length === 0 ? [] : [`including ${runningIn(boxes)}${outOf(capacity)} on ${prefix}*`];
+        }),
+      ].join(", ");
       const busyWidth = measured(busy, "count");
       const titleWidth = Math.max(
         0,
@@ -222,7 +227,7 @@ export function layoutBoard(
       const areaWidth = boxRight - boxX;
       const inner = BOX_PADDING * 2;
       const columnar = pool.boxes.length > 1 &&
-        pool.boxes.every((box) => (box.slots?.every((slot) => slot.place) ?? true) && box.capacity === null);
+        pool.boxes.every((box) => box.slots?.every((slot) => slot.place) ?? true);
       let widest = 0;
       for (const box of pool.boxes) {
         if (box.title === "") continue;
@@ -262,7 +267,7 @@ export function layoutBoard(
           items = box.slots.length + box.jobs.length;
           // A box of places is as wide as its pool or its column, and grows
           // only by lines, so that nothing beside it moves.
-          const places = box.slots.every((slot) => slot.place) && box.capacity === null;
+          const places = box.slots.every((slot) => slot.place);
           boxWidth = columnar
             ? columnWidth
             : places

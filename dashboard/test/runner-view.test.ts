@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { type Board, buildBoard, type Runner, type RunnersMessage, RunPalette } from "../runner-board.ts";
 import type { ActiveJob, JobNews, Outcome } from "../runner-jobs.ts";
 import { BOARD_INSET } from "../runner-layout.ts";
+import { RUNNER_MAXIMUMS } from "../runner-maximums.ts";
 import {
   BOARD_WIDTH,
   followRunners,
@@ -163,7 +164,7 @@ function boardOf(
     problems?: readonly string[];
   } = {},
 ): Board {
-  return buildBoard(jobs, runners, [], (runId) => pulls.get(runId), problems);
+  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), problems);
 }
 
 const noOutcome = (): Outcome | undefined => undefined;
@@ -1195,6 +1196,26 @@ describe("runner-view", () => {
         ["gamma · CI on main @ ccccccc", "1 job"],
       ]);
       expect(view.counts.shown).toBe(3);
+    });
+
+    it("says how many jobs the runners `RUNNER_MAXIMUMS` names can run, and only how many others do", async () => {
+      const elements = mount();
+      const { opened } = await follow(elements);
+      const hosted = (id: number, label: string) =>
+        job(id, 3, { labels: [label], runner: `GitHub Actions ${id}`, runnerGroup: "GitHub Actions" });
+      opened[0][1].deliver(snapshot([
+        hosted(1, "ubuntu-latest"),
+        hosted(2, "macos-26"),
+        job(3, 3, { labels: ["self-hosted", "cf-spot"], runner: "ci-runner-9f3a" }),
+        job(4, 3, { labels: ["self-hosted", "unheard-of"], runner: "new-1" }),
+      ], { runners: [] }));
+
+      const { "cf-spot": spot, "GitHub-hosted": standard, "macos-*": macos } = RUNNER_MAXIMUMS;
+      const said = texts(elements.chrome).map(({ text }) => text);
+      expect(said).toContain(`0 queued · 1 of ${spot} running`);
+      expect(said).toContain(`0 queued · 2 of ${standard} running, including 1 of ${macos} on macos-*`);
+      expect(said).toContain("0 queued · 1 running");
+      expect(said).toContain("unheard-of");
     });
 
     it("shows a change of runners with the next frame", async () => {

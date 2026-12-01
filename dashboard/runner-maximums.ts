@@ -1,0 +1,18 @@
+/**
+ * How many jobs some kinds of runner can run at once, for the kinds whose
+ * number GitHub's API does not say. The runners page shows every kind of
+ * runner it finds, whether it is named here or not, and prefers a number
+ * that GitHub's API gives.
+ *
+ * Each name is the heading of a pool on the runners page, or, ending in `*`,
+ * the start of a label that some of GitHub's own runners have, which share
+ * the number between them as well as the one their pool has.
+ */
+export const RUNNER_MAXIMUMS: Readonly<Record<string, number>> = {
+  // `max_runners` in `tofu/ci-runners/prod.tfvars` in the infra repository.
+  "cf-spot": 300,
+  // The limits of GitHub's Enterprise plan, which GitHub Support can raise:
+  // https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
+  "GitHub-hosted": 500,
+  "macos-*": 50,
+};

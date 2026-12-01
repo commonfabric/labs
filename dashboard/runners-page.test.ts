@@ -227,7 +227,14 @@ function exercise(use: ScriptCopies) {
   const tracker = new use.JobTracker();
   for (const news of NEWS) tracker.take(news);
   const board = () =>
-    use.buildBoard(tracker.jobs.values(), RUNNERS, LARGER, (runId) => tracker.pullRequest(runId), ["a problem"]);
+    use.buildBoard(
+      tracker.jobs.values(),
+      RUNNERS,
+      LARGER,
+      { "spare": 3, "GitHub-hosted": 500, "ubuntu-*": 9 },
+      (runId) => tracker.pullRequest(runId),
+      ["a problem"],
+    );
   const memory = use.newSteadiness();
   const first = board();
   const steadied = use.steadyBoard(first, memory);
