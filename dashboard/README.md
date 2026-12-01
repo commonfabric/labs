@@ -1419,7 +1419,10 @@ Under `tests`, each test held back as flaky has, worst share first:
   was seen disagreeing with itself anywhere, which says how lately it failed
   while its share is still falling. A failure on a pull request or a
   workstation counts only as part of a disagreement, since on its own it may
-  be the change being worked on breaking the test. It is `null` where the
+  be the change being worked on breaking the test. A failure in a run with
+  uncommitted changes is never part of a disagreement, so it does not count
+  here, though it can still count toward the test's score as a failure the
+  test found. It is `null` where the
   manifest does not carry it, which never means the test has not failed: a
   test is held back only for disagreeing with itself;
 - `lastRun`, the last day anything ran it, which is long ago for a test the
@@ -1433,8 +1436,9 @@ Under `tests`, each test held back as flaky has, worst share first:
   test has not failed with the fix, so it needs no fixing. `unchecked` means
   that the dashboard could not place some failure before or after the fix;
 - `disagreements`, the newest ten times it both passed and failed at one
-  commit in one order, newest first. A run with uncommitted changes is left
-  out, since it did not run the code at its commit. Each gives the `day` of
+  commit in one order, newest first. A run with uncommitted changes is never
+  one of the two runs compared, since it did not run the code at its commit.
+  Each gives the `day` of
   the failing run, the `commit`, the `seed` the runs shuffled their tests by
   (`null` for declared order), the `failed` run, and the first run that
   `passed` there.
