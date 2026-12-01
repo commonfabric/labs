@@ -1014,6 +1014,14 @@ type RunningLifecycleVerb = {
   directCommitSeqs: number[];
 };
 
+/**
+ * Compares the seqs of two stream entries in the order the drain delivers
+ * them: by seq, seq-less legacy entries last.
+ */
+function deliveryOrder(a: number | undefined, b: number | undefined): number {
+  return (a ?? Number.MAX_SAFE_INTEGER) - (b ?? Number.MAX_SAFE_INTEGER);
+}
+
 /** Where a durable stream entry sits, by the identity no compaction moves. */
 type StreamEntryAddress = {
   /** The stream's sidecar document. */
@@ -3169,6 +3177,8 @@ export class SpaceServer implements TransactionSealDestination {
         // the run seals, as its commit would against the store then.
         spaceAccessAuthority: (change) =>
           this.#options.server.checkServedAclChange(change),
+        undeliveredStreamEventIds: (sidecarId) =>
+          this.#undeliveredStreamEventIds(sidecarId),
       });
       this.#currentWave = wave;
       this.#uncommittedWaves.add(wave);
@@ -4562,6 +4572,20 @@ export class SpaceServer implements TransactionSealDestination {
   }
 
   /**
+   * The event ids of the entries of the stream whose sidecar is `sidecarId`
+   * that the store holds undelivered, in the order the drain delivers them:
+   * by seq, seq-less entries last (events.md §2).
+   */
+  #undeliveredStreamEventIds(sidecarId: string): string[] {
+    const value = Engine.read(this.#options.engine, {
+      id: sidecarId as never,
+    })?.value;
+    return Engine.undeliveredStreamEntries(value).entries
+      .toSorted((a, b) => deliveryOrder(a.seq, b.seq))
+      .map((entry) => entry.eventId);
+  }
+
+  /**
    * Whether the store holds any of the first `count` of `addresses`' entries
    * without its consequence.
    */
@@ -5163,8 +5187,7 @@ export class SpaceServer implements TransactionSealDestination {
     const ordered = pendingDocs
       .flatMap((doc) => doc.entries.map((entry) => ({ doc, entry })))
       .sort((a, b) =>
-        ((a.entry.seq ?? Number.MAX_SAFE_INTEGER) -
-          (b.entry.seq ?? Number.MAX_SAFE_INTEGER)) ||
+        deliveryOrder(a.entry.seq, b.entry.seq) ||
         a.doc.id.localeCompare(b.doc.id)
       );
     // Sidecars materialize into the SERVING replica on first touch, once
@@ -5582,6 +5605,9 @@ export class SpaceServer implements TransactionSealDestination {
             this.#deliveryFailureBudgetMs(),
           );
           if (attention !== undefined) {
+            // The notice completes the event at its arrival position (§2),
+            // as the error of a failed worker's event does above.
+            if (this.#anyStreamEntryPending(ahead, ahead.length)) break;
             if (this.#drainInFlight.has(entry.eventId)) {
               this.#options.stats.events.drainInFlightSkips += 1;
               this.#options.onDrainInFlightSkip?.(entry.eventId);
@@ -9692,6 +9718,7 @@ export class SpaceServer implements TransactionSealDestination {
     stats.supersededWrites += outcome.supersededWrites;
     stats.events.orphanDeliveriesRefused += outcome.orphanDeliveriesRefused;
     stats.events.staleReadRequeues += outcome.staleReadRequeues;
+    stats.events.streamOrderRequeues += outcome.streamOrderRequeues;
     // Phase 3: a REQUEUED event's consequence contribution was rolled
     // back whole — its entry stays unconsequenced and durable, so the
     // next wave's scan re-finds and re-runs it (serving-loop.md §3d's

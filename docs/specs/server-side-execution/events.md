@@ -218,6 +218,21 @@ handler fires
   later entry of another stream the wave consequenced keeps its commit,
   and across streams the arrival order holds between requeues
   (PROPOSED 2026-10-23, awaiting ruling; serving-loop.md §3d).
+  A wave commits the consequence of an entry the drain delivered only
+  when every earlier entry of the stream has its consequence in the
+  store, or in a contribution the same wave sealed before it: a run that
+  sealed first ran without the earlier entry's writes. A same-wave
+  in-process copy (§4) carries no stored entry and is not held to this.
+  The serving loop commits a wave only once the wave before it has its
+  outcome, so the store is final about every earlier wave by then. The
+  wave requeues a consequence that would overtake an earlier entry the
+  store holds undelivered (`events.streamOrderRequeues`), and the drain
+  delivers that entry again behind the earlier one. This covers an
+  earlier entry whose own seal failed, which never reached a wave, and
+  one an earlier wave requeued. The drain queues a pass's entries
+  together and the scheduler runs them before their seals settle, so the
+  order is held where consequences commit rather than where entries are
+  queued.
 - **Terminal positions.** An error consequence, a T3 dropped notice,
   and a `needs-attention` notice each complete processing at the event's
   arrival position even when the handler produces no domain writes. A
