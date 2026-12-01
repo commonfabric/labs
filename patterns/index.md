@@ -340,7 +340,8 @@ interface TopicsInput {
 
 ```ts
 interface TopicsOutput {
-  // One row per topic, in number order, read out of the collection:
+  // One row per topic, in filing order (numbered topics by number, then
+  // unnumbered ones in the order they joined), read out of the collection:
   // { topic, piece, [NAME], title, shortName, createdAt, commentCount,
   //   lastActivityAt, authorKind, authorName }, the topic as a reference
   topics?: TopicListing[];

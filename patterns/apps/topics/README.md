@@ -143,8 +143,11 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   its title, body, number, creation and activity instants, comment count, and
   who filed it. Every listing is a query over that table, so none of them reads
   a topic: the cards, most recently active first, fifty at first and fifty more
-  each time a session presses "Show more…"; the topic count; and the `topics`,
-  `index` and `mentionable` outputs.
+  each time a session presses "Show more…"; and the `topics`, `index` and
+  `mentionable` outputs. A `count(*)` query over the table decides whether the
+  board shows its empty state and whether there are more cards to show. The
+  count the board publishes, and shows in its name, is not that query: it is the
+  `topicCount` cell the creates keep, described above.
 
   Those three outputs are the rows of one query, as the query returns them: the
   statement selects each column under the name its readers use, with the
@@ -176,7 +179,9 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   and the topic itself as a reference (`TopicMentionableRow`, which is
   `MentionableRow` of `../../product/collection-naming/mentionable.ts` with the
   reference declared an opaque cell of a topic). A row carries the empty number
-  for a topic that has none.
+  for a topic that has none. A query's result rows are stored as one document
+  each, so loading a topic reads one row document for every topic on the board
+  through this input: the cost of a topic's load grows with the board.
 
   The reference is what a picked completion stores, and it is deliberately
   outside the demand a topic declares over the universe: a property that demand

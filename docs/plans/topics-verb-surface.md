@@ -40,34 +40,35 @@ directory, and details come from navigating to the topic.
 
 ## The demand
 
-`TopicDemand` in `patterns/apps/topics/main.tsx` is what the board requires
-of a stored topic. Nine members, no verbs:
+The board holds its topics in an indexed collection, and what it reads of a
+stored topic is what that collection mirrors: the columns its listings select
+and what the topic points at, both declared in `patterns/apps/topics/main.tsx`.
+Every listing the board shows or publishes is a query over those columns, so
+the board reads no topic to list it, and the collection mirrors no verb.
 
-| member | why it is demanded |
+`TopicDemand` in the same file is the shape a listing row's `topic` reference
+declares: what a reader following that reference receives of the topic. Nine
+members, no verbs:
+
+| member | what the board's collection mirrors of it |
 | --- | --- |
-| `title` | the card, and the index row |
-| `body` | the card's snippet |
-| `commentCount` | the card, and the index row |
-| `createdBy` | the card's attribution, and the index row |
-| `lastActivityAt` | the card, the index row, and the activity sort |
-| `createdAt` | the index row |
-| `mentions` | the crossref pivot's join |
-| `[NAME]` | the display name of each topic's mention-universe row, which the autocomplete matches on, with the title behind it |
-| `shortName` | the card's badge, and the mention-universe row that `#42` matches |
-
-Neither the card nor the index row carries `[NAME]`. `mentionableIndex` reads
-it off each topic and copies it into that topic's row of the board's mention
-universe as the display name the editor's autocomplete lists and matches on,
-with the topic's title standing in where `[NAME]` is absent or blank.
+| `title` | the `title` column |
+| `body` | the `body` column |
+| `commentCount` | the `commentCount` column |
+| `createdBy` | nothing: the `authorKind` and `authorName` columns come from `filedBy`, the author as the create stored it |
+| `lastActivityAt` | the `lastActivityAt` column |
+| `createdAt` | the `createdAt` column |
+| `mentions` | the relation table `topics_mentions` |
+| `[NAME]` | nothing: a listing row's display name is the mirrored title, or `(untitled topic)` where the title is blank |
+| `shortName` | the integer column `number`, which a listing row carries as its `shortName` and a lookup by number queries |
 
 Seven of the nine carry a default, and the two that do not are safe for
 different reasons rather than by oversight. `createdAt` is required: the topic
 pattern defaults its own `createdAt` input to `0` and publishes it
 unconditionally, so every topic produces the path whether or not it was ever
 stamped. `shortName` is optional rather than defaulted, because a default
-there would sit below an array constraint the compatibility proof cannot show
-stable under default insertion, while an optional property carries no default
-to move and tolerates a topic that publishes no name.
+there cannot be applied over a topic filed before the board numbered anything,
+while an optional property tolerates a topic that publishes no number.
 
 That is the property the demand rests on, and defaults are how it is usually
 bought. A demanded path a stored topic cannot produce makes the whole array
@@ -215,30 +216,23 @@ usage:
 
 Several properties of the topics a board creates are guarded in
 `patterns/integration/topic-board-child-contract.test.ts`, which does
-what a caller does: file through the board, resolve the row to the topic's own
-address, then read and call the topic there. That covers `addTopic` wiring its
-child to the pivot, a body given at create not being recorded as a body update,
-an index row tracking a thread that grew after the row was built, and the
-pivot's own rules.
+what a caller does: file through the board, follow the row's `topic` reference
+to the topic's own address, then read and call the topic there. That covers
+`addTopic` wiring its child to the board's collection, a body given at create
+not being recorded as a body update, an index row tracking a thread that grew
+after the row was built, and the rules a topic's backlinks follow.
 
 Two facts shape what can be tested where, and both are worth knowing before
 writing a case:
 
-- A board built in a pattern test with topics in its argument lists them, one
-  topic twice included, and runs its pivot over them. Those topics get no
-  `referencedBy` of their own, because the board wires `boardCrossrefs` and
-  `boardCrossrefIndex` only into the topics `addTopic` and the composer
-  create. An action that pushes a
-  Topic built in a pattern body does not run: its argument reads as undefined,
-  which the runner logs as a potential schema mismatch.
-- The pivot excludes a topic from its own inbound edges by identity rather than
-  array position. Only a list holding the same topic twice separates those. A
-  board can hold one: writing the live handle of a topic the board already
-  lists into its `topics` through the piece controller's `input`, or linking
-  that topic there with `PiecesController.link`, adds a second entry for it.
-  The pivot hands its join the list `distinctByIdentity` returns, which names
-  that topic once, so `mentionedBy` is exported for a test to hand a duplicated
-  list directly.
+- A topic has backlinks of its own only when it holds the board's collection,
+  which `addTopic` and the composer wire into the topics they create. A topic
+  composed without it publishes an empty `referencedBy`.
+- A topic's backlinks are a query over the collection's relation tables
+  (`MENTIONED_BY_SQL` in `topic.tsx`). The query leaves the topic itself out by
+  comparing references, not positions, and lists a topic that mentions it more
+  than once a single time, so neither rule needs a board holding one topic
+  twice to test.
 
 ## Deploying to the team board
 

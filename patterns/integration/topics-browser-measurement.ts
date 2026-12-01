@@ -1,6 +1,7 @@
 /**
- * Browser-tier measurement of one operation on a Topics board, for
- * `docs/plans/topics-computation-cost.md`: reactive-body reads for the lifts
+ * Browser-tier measurement of one operation on a Topics board, whose listings
+ * are rows of queries over its collection (`patterns/apps/topics/README.md`
+ * says what those rows cost a reader): reactive-body reads for the lifts
  * {@link TOPICS_LIFTS} names, the board's card derivation
  * (`cardRowsByActivity`) and each topic's derivation of who filed it
  * (`createdByOf`), scheduler graph size, and timing split between the main

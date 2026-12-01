@@ -1,3 +1,10 @@
+---
+status: historical
+created: 2026-09-14
+archived: 2026-11-30
+reason: "Superseded plan for the list-based Topics board's mention pivot, per-topic backlink lookup and their headless measurement. The collection board (#10305) replaced the pivot and the lookup with a query over its collection's relation tables and removed the headless tier. T0 and T4 had closed; T2, T3 and the rollout T5 to T7 sequenced for them were superseded; T1, sharing a topic's active-comment and active-link derivations, was not started and is not carried forward."
+---
+
 # Topics computation cost and live upgrade
 
 ## Objective
@@ -13,13 +20,13 @@ This plan authorizes no live writes by itself. Implementation, synthetic demos,
 and isolated copy rehearsals can proceed before a deployment window is chosen.
 
 The implementation surfaces are
-[the board](../../patterns/apps/topics/main.tsx) and
-[the topic](../../patterns/apps/topics/topic.tsx). Contracts are documented
-in [collection indexes](../features/collection-indexes.md),
-[aggregates](../features/collection-aggregates.md), and
-[read accounting](../features/read-accounting.md). Authoring examples and
+[the board](../../../patterns/apps/topics/main.tsx) and
+[the topic](../../../patterns/apps/topics/topic.tsx). Contracts are documented
+in [collection indexes](../../features/collection-indexes.md),
+[aggregates](../../features/collection-aggregates.md), and
+[read accounting](../../features/read-accounting.md). Authoring examples and
 operation-selection guidance live in
-[reactive collections](../common/concepts/reactive-collections.md).
+[reactive collections](../../common/concepts/reactive-collections.md).
 
 ## Expected improvements and limits
 
@@ -75,7 +82,7 @@ backward. Preserve optional-field defaults and compatibility with stored topic
 generations. Preserve linked record identity for editing handlers.
 
 No stored hoist name on any deployed board or topic generation may resolve to a
-different body. The [pattern update gates](../specs/pattern-update-testing.md)
+different body. The [pattern update gates](../../specs/pattern-update-testing.md)
 do not establish this; T5 establishes how to check it, with evidence from their
 stored data. The transformer hoists a file's `lift`, `handler`, and `pattern`
 calls to module scope, numbering each kind from a counter of its own in the
@@ -94,7 +101,7 @@ in the calling file and renumbers there, as any other callback operator does.
 
 Check off a stage only with linked implementation, tests, and measurement
 evidence. Record a rejected prototype's results as a report in `docs/history/`,
-with the metadata header and index entry [its README](../history/README.md)
+with the metadata header and index entry [its README](../README.md)
 requires; update this live plan with the resulting pending scope. A conditional
 stage may close with an evidence-backed decision not to adopt it. A dependency
 on T0 gates a stage's acceptance, as
@@ -110,13 +117,13 @@ implementation and prototypes can begin earlier.
         derives its limits runs.
   - [x] Browser instrumentation.
   - [x] Browser workloads, extending the
-        [scale](../../patterns/integration/topic-board-scale.bench.ts)
+        [scale](../../../patterns/integration/topic-board-scale.bench.ts)
         and
-        [navigation](../../patterns/integration/topic-board-navigation.bench.ts)
+        [navigation](../../../patterns/integration/topic-board-navigation.bench.ts)
         benchmarks.
   - [x] A browser demo with board, topic, backlink, and comment actions —
         landed by #7673 as
-        [`topic-board-demo.test.ts`](../../patterns/integration/topic-board-demo.test.ts),
+        [`topic-board-demo.test.ts`](../../../patterns/integration/topic-board-demo.test.ts),
         which states which of its properties a candidate may change
         without invalidating T5's comparison.
   - [x] The baseline report in `docs/history/`, separating pivot production,
@@ -223,11 +230,11 @@ implementation and prototypes can begin earlier.
       would have measured one are gone from the headless tier. The stored
       values are reliable once every writer runs the current topic module and
       legacy writers are retired
-      ([rollout](../../patterns/apps/topics/state-upgrades.md#rollout-and-rollback)).
+      ([rollout](../../../patterns/apps/topics/state-upgrades.md#rollout-and-rollback)).
 - [ ] **T5 — Harden accepted changes and prepare release artifacts.** Add
       regression read budgets, run all relevant authored/package/integration
       tests, preserve compatibility baselines, pass the
-      [pattern update gates](../specs/pattern-update-testing.md), and update
+      [pattern update gates](../../specs/pattern-update-testing.md), and update
       maintained docs. Those gates do not establish that an inserted `.map`
       preserves behavior, for two reasons their spec gives. The comparison
       excludes renderings, and a mapped row's sub-pattern is a recorded
@@ -252,7 +259,7 @@ implementation and prototypes can begin earlier.
       That check depends on acquiring the snapshot
       [stored-state step 3](#stored-state-and-deployment-procedure) describes,
       which can begin before T6. Each implementation PR needs a review through
-      the [`cf-review` skill](../../skills/cf-review/SKILL.md) and a clean Cubic
+      the [`cf-review` skill](../../../skills/cf-review/SKILL.md) and a clean Cubic
       review on its final head before merge. Exit: all accepted T1–T4 changes
       are merged, remaining proposals are explicitly deferred, and exact
       deployable source packages are recorded.
@@ -273,18 +280,18 @@ implementation and prototypes can begin earlier.
 - [ ] **T8 — Publish outcomes and archive the plan.** Publish measured benefits
       with workload limits, the authoring guidance, and the final deployment
       status. Transfer genuine fast-follows to separate plans and archive this
-      plan following [the documentation lifecycle](../README.md).
+      plan following [the documentation lifecycle](../../README.md).
 
 ## Measurement and acceptance
 
 Measure in two tiers. The headless tier exercises the pivot, lookup, and
 aggregate candidates directly over synthetic Cell arrays rather than seeded
 boards, as the
-[index maintenance count probe](../development/BENCHMARKS.md#index-maintenance-count-probe)
+[index maintenance count probe](../../development/BENCHMARKS.md#index-maintenance-count-probe)
 does for indexes. It measures the Topics sources unmodified, the baseline's and
 each candidate's alike, and reaches their non-exported derivations without
 adding exports for measurement; a compiled module
-[registers by name](../specs/ts-transformer/ts_transformers_current_behavior_spec.md#114-__cfreg-content-addressed-registration)
+[registers by name](../../specs/ts-transformer/ts_transformers_current_behavior_spec.md#114-__cfreg-content-addressed-registration)
 its non-exported top-level builder artifacts under its content identity. A
 derivation inside a pattern body registers under a name that can differ between
 the baseline and a candidate, so the tier measures it through the pattern that
@@ -301,13 +308,13 @@ measured limit and the tier runs at the largest size it builds.
 The browser tier measures the whole system, rendering included, through the
 scale and navigation benchmarks at the board sizes their seed builds. Its new
 cases run in the scheduled
-[Benchmarks workflow](../development/BENCHMARKS.md#the-pipeline). Seeding a
+[Benchmarks workflow](../../development/BENCHMARKS.md#the-pipeline). Seeding a
 whole board bounds the sizes of any tier that seeds one: the
-[benchmark guide](../development/BENCHMARKS.md#the-board-scaling-benchmark)
+[benchmark guide](../../development/BENCHMARKS.md#the-board-scaling-benchmark)
 records its time, memory, and cause. Citations raise the cost further, and
 seeding cost keeps the browser tier to a few citing topics (see
 `DEFAULT_CITING_TOPICS` in
-[the fixture](../../patterns/integration/topic-board-fixture.ts)), so
+[the fixture](../../../patterns/integration/topic-board-fixture.ts)), so
 only the headless tier varies E independently of N. Each tier includes a small
 case to expose startup and maintenance overhead that scaling tests can hide.
 
@@ -318,21 +325,21 @@ measurement with client execution and stored card values, a board loaded before
 any topic was opened ran neither the pivot nor the backlinks lift. Opening a
 topic ran the pivot and that topic's backlinks. The measurement is one small
 sample, taken with
-[lazy materialization](../development/EXPERIMENTAL_OPTIONS.md#lazymaterialization)
+[lazy materialization](../../development/EXPERIMENTAL_OPTIONS.md#lazymaterialization)
 on and with client execution.
 
 Which tier measures a mode is settled by which tier can run it, and every run
 is labeled by mode. The headless tier measures lazy materialization on and off,
 under a `--mode` the probe stamps onto each sample from the flags the runtime
 reports back. It cannot measure
-[server execution](../development/EXPERIMENTAL_OPTIONS.md#serverexecution): the
+[server execution](../../development/EXPERIMENTAL_OPTIONS.md#serverexecution): the
 ON posture's serving loop is an `ExecutorHost` built over a co-hosted memory
 server, and the headless fixture runs over an emulated storage manager in one
 process with no memory server, so the flag has nothing there to engage. Server
 execution can be measured only in the browser tier, which is the tier that runs
 against a toolshed. A toolshed given the ON flag was measured to construct the
 loop and to serve a deployed Topics board's work, recorded in
-[the engagement probe](../history/development/performance/2026-09-18-topics-lazy-materialization.md),
+[the engagement probe](../development/performance/2026-09-18-topics-lazy-materialization.md),
 which is the engagement the headless tier has no way to produce. The browser
 benchmark environment of a built binary, a baked shell and Chrome runs a
 coherent arm: a toolshed built at either posture serves a deployment that
@@ -341,7 +348,7 @@ arm holds its two halves to one posture: the toolshed serves at it, and the
 shell it serves is built at it. A run whose halves disagree is refused rather
 than labeled. Server execution on and off must both be measured before the
 baseline report, and
-[the browser arm](../history/development/performance/2026-09-19-topics-server-execution-browser-arm.md)
+[the browser arm](../development/performance/2026-09-19-topics-server-execution-browser-arm.md)
 measures both: the computation counters this tier records are measured under
 each posture, and the headless tier can measure neither, for the reason above.
 That arm's timings are not usable, and the reason is a property of the tier
@@ -389,7 +396,7 @@ rendering cost is unmeasured rather than measured at zero, and T1, whose target
 is exactly these derivations, has no rendering baseline to improve on.
 
 The headless tier records completed body and transaction-attempt reads with
-their distinct [boundaries](../features/read-accounting.md#execution-boundary),
+their distinct [boundaries](../../features/read-accounting.md#execution-boundary),
 executions, graph size in nodes and edges, elapsed time, and available storage
 or memory measurements. The browser tier records body reads, graph size, and
 timings; attempt reads come from the headless tier, because the runtime client's
@@ -419,7 +426,7 @@ documented decision and rationale.
 Four limits, derived by the same rule the gated counts use — the largest
 observed value plus 10%, rounded up — from the browser tier's rounds recorded
 in
-[the baseline report](../history/development/performance/2026-09-20-topics-computation-cost-baseline.md),
+[the baseline report](../development/performance/2026-09-20-topics-computation-cost-baseline.md),
 whose `startupAndLatencyDerivation` block holds each one's observations and
 arithmetic. No continuous-integration job checks them; a candidate is held to
 them by whoever measures it.
@@ -456,7 +463,7 @@ weak evidence; re-derive on a quieter machine before tightening any of them.
 The headless tier has nothing for that posture to engage, and the browser tier
 co-hosts the toolshed it measures against, so under the ON posture that
 toolshed's derivation competes with the browser it serves.
-[The browser arm](../history/development/performance/2026-09-19-topics-server-execution-browser-arm.md)
+[The browser arm](../development/performance/2026-09-19-topics-server-execution-browser-arm.md)
 records the measurement and why its timings support no posture conclusion. A
 rig with the server off the browser's hardware is what would change this; the
 scheduled Benchmarks workflow runs client execution, which is where candidate
@@ -483,7 +490,7 @@ board's package does not upgrade those existing children.
 2. Confirm the target runtime/compiler supports the operators. A change to
    derived computation alone needs no upgrade step. A change the topic pattern
    makes to its own persisted state is a new step under
-   [Topic state upgrades](../../patterns/apps/topics/state-upgrades.md),
+   [Topic state upgrades](../../../patterns/apps/topics/state-upgrades.md),
    which defines the step contract, the mutations allowed while a step is
    pending, the required tests, and the rollout and rollback limits. That
    document also describes when a topic's pending steps run and what stops them;
@@ -492,18 +499,18 @@ board's package does not upgrade those existing children.
    inputs must change, specify version handling, idempotency, legacy writers,
    and rollback limits explicitly rather than forcing a schema override.
 3. Acquire a consistent snapshot through the owner/operator and follow the
-   [space-clone rehearsal procedure](../development/space-clone-rehearsal.md).
+   [space-clone rehearsal procedure](../../development/space-clone-rehearsal.md).
    Identify absent cross-space inputs and obtain appropriate rehearsal coverage;
    do not treat their missing values as representative production data. A local
    copy validates stored data and runtime behavior; use the
-   [staging procedure](../development/staging-space-copy.md) when deployment
+   [staging procedure](../../development/staging-space-copy.md) when deployment
    topology or shell behavior needs qualification.
 4. Run every authored test and retain the exact complete source package. Run
    `setsrc --check` against the clone, then apply with every test root and data
    attachment included. Along with the check and apply, rehearse on the clone
    every link-bind the change requires (T2 decides them, and the step 7 manifest
    records them), using
-   [`cf piece link`](../../runtime/cli/README.md#linking-piece-inputs). Tests
+   [`cf piece link`](../../../runtime/cli/README.md#linking-piece-inputs). Tests
    attached to deployment are packaged/type-checked, not executed there.
    Classify refusals, including missing linked data; a clean compatibility check
    is not an apply or semantic acceptance result.
