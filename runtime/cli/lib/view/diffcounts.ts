@@ -281,7 +281,8 @@ function sideCode(
       ),
     );
     if (
-      language.commentLinesAreInert && comments.size > 0 &&
+      language.commentLinesAreInert && !line.commentIsCode &&
+      comments.size > 0 &&
       line.spans.every((span) =>
         comments.has(span) || span.cls === "whitespace"
       )
