@@ -1801,6 +1801,8 @@ describe("diffcounts", () => {
 
       expect(decide("k: |\n  a", "k: |\n  a\n# c")).toEqual([false]);
       expect(decide("k: |\n  a\n", "k: |\n  a\n# c\n")).toEqual([true]);
+      expect(decide("k: |+\n  a", "k: |+\n  a\n# c")).toEqual([false]);
+      expect(decide("k: |-\n  a", "k: |-\n  a\n# c")).toEqual([true]);
       expect(decide("k: a", "k: a\n# c")).toEqual([true]);
     });
 

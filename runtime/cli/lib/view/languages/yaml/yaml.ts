@@ -9,6 +9,10 @@ import type { Document, Line, Span, TokenClass } from "../../model.ts";
 import { cpLen } from "../../ansi.ts";
 import type { Highlighter } from "../language.ts";
 
+/** What a block scalar does with the line breaks that end it: keep them all,
+ * strip them all, or, when its header does not say, keep one. */
+type Chomping = "+" | "-" | "";
+
 interface QuoteState {
   readonly quote: "'" | '"';
   readonly cls: TokenClass;
@@ -24,9 +28,8 @@ interface ScalarState {
   readonly flowDepth?: number;
   readonly key?: boolean;
 
-  /** Whether a block scalar holds the blank lines that end it. Absent for a
-   * plain scalar. */
-  readonly keep?: boolean;
+  /** How a block scalar ends. Absent for a plain scalar. */
+  readonly chomping?: Chomping;
 }
 
 interface BlockScalarState extends ScalarState {
@@ -321,7 +324,7 @@ function highlightLine(
         sequenceIndent ?? pendingNodeIndent ?? (firstNode ? -1 : firstIndent);
       state.block = {
         parentIndent,
-        keep: block.keep,
+        chomping: block.chomping,
         key: blockKey || undefined,
         contentIndent: block.indent === undefined
           ? undefined
@@ -536,8 +539,9 @@ function commentCutsScalar(
       // The empty string after the last line break is not a line.
       if (line.length === 0 && index === rawLines.length - 1) return false;
       if (
-        scalar.keep ||
-        (scalar.keep === false && leadingIndent(line) > scalar.parentIndent)
+        scalar.chomping === "+" ||
+        (scalar.chomping !== undefined &&
+          leadingIndent(line) > scalar.parentIndent)
       ) {
         return true;
       }
@@ -551,7 +555,7 @@ function commentCutsScalar(
       : leadingIndent(line) > scalar.parentIndent;
   }
   // The comment gives a block scalar's last line the line break it lacks.
-  return scalar.keep !== undefined;
+  return scalar.chomping === "+" || scalar.chomping === "";
 }
 
 function highlightPlainScalarContinuationLine(
@@ -729,9 +733,7 @@ function scanQuoted(
 interface BlockHeader {
   readonly end: number;
   readonly indent?: number;
-
-  /** Whether the scalar holds the blank lines that end it. */
-  readonly keep: boolean;
+  readonly chomping: Chomping;
 }
 
 function scanBlockScalarHeader(
@@ -741,7 +743,7 @@ function scanBlockScalarHeader(
   if (line[start] !== "|" && line[start] !== ">") return null;
   let i = start + 1;
   let indent: number | undefined;
-  let chomping = "";
+  let chomping: Chomping = "";
   for (let count = 0; count < 2 && i < line.length; count++) {
     const c = line[i];
     if (!chomping && (c === "+" || c === "-")) {
@@ -762,7 +764,7 @@ function scanBlockScalarHeader(
   ) {
     return null;
   }
-  return { end: i, indent, keep: chomping === "+" };
+  return { end: i, indent, chomping };
 }
 
 function scanPlainScalar(
