@@ -479,6 +479,29 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/topics-collection-board-rework-break.md",
   },
   {
+    // Another entry for this pattern, since no baseline here appears in any
+    // entry above.
+    //
+    // A pattern's result schema began to keep the opaque markers its author
+    // declared (#10321) after this baseline was recorded. The board declares
+    // each listing row's `topic` and `piece` an opaque cell of a topic, so
+    // its result schema now marks those positions, which this baseline
+    // recorded without the marker. The value stored at each is a link under
+    // both contracts.
+    pattern: "apps/topics/main.tsx",
+    baselines: ["20261130T045659Z-XJ4wlEAAlEMMKfxq"],
+    paths: [
+      "result.index[].piece",
+      "result.index[].topic",
+      "result.mentionable[].piece",
+      "result.topics[].piece",
+      "result.topics[].topic",
+    ],
+    reason:
+      "a pattern's stored result schema keeps its opaque positions, so a reader is handed a reference where the board declares one: each listing row's `topic` and `piece`",
+    record: "docs/history/stored-result-schema-keeps-opaque-break.md",
+  },
+  {
     // One entry per (pattern, BASELINE) pair, and that is a requirement
     // rather than tidiness: the gate keys accepted pairs into a Map, so a
     // second entry naming a baseline this one also names REPLACES its path
