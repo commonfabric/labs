@@ -3320,6 +3320,10 @@ alone. A view writes only a cell it renders, and rendering one watches the
 viewer's instance of it, absent or not, so the instance is in the pair's
 demand before the first write. A piece the pair reaches only for its values,
 as a list card's link reaches the piece it shows, is seeded nothing for it.
+A node run for the pair that reads an instance the seed passed over reads the
+default the cell declares: a derivation through its argument schema, and a
+SQLite query through the schema its parameter's link carries
+(sqlite-builtin/01-api.md).
 A pair whose demand later reaches a cell an earlier seeding passed over has
 the root seeded again, which counts as another seeding. The pass awaits the
 seeds ahead of the arrival re-arm, so a node re-run for the arriving demander
