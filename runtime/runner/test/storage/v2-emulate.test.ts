@@ -3,7 +3,10 @@ import { expect } from "@std/expect";
 import { type DIDKey, Identity, issueDelegation } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { EmulatedStorageManager } from "../../src/storage/v2-emulate.ts";
+import {
+  EmulatedStorageManager,
+  newLoopbackServer,
+} from "../../src/storage/v2-emulate.ts";
 
 const owner = await Identity.fromPassphrase("v2-emulate owner");
 const guest = await Identity.fromPassphrase("v2-emulate guest");
@@ -12,6 +15,37 @@ const space = spaceKey.did();
 
 describe("EmulatedStorageManager", () => {
   describe("instance members", () => {
+    describe("close()", () => {
+      it("ends its sessions on a server it shares, which counts none of them as a client session from then on", async () => {
+        // A session whose connection only closed would stay a client session
+        // for its detach grace; the guest stands for the serving loop that
+        // asks.
+
+        const server = newLoopbackServer();
+        const storage = EmulatedStorageManager.connectTo(server, { as: owner });
+        try {
+          expect((await storage.open(space).sync("of:closing")).error)
+            .toBeUndefined();
+          expect(
+            server.hasLiveSessionsForSpace(space, {
+              excludePrincipal: guest.did(),
+            }),
+          ).toBe(true);
+
+          await storage.close();
+
+          expect(
+            server.hasLiveSessionsForSpace(space, {
+              excludePrincipal: guest.did(),
+            }),
+          ).toBe(false);
+        } finally {
+          await storage.close();
+          await server.close();
+        }
+      });
+    });
+
     describe("delegationChainFor()", () => {
       it("returns a copy of the chain added over a space, and nothing for another space", async () => {
         const toOwner = await issueDelegation(spaceKey, {
