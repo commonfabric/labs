@@ -23,11 +23,21 @@ cf_test_now_ms() {
   deno eval --quiet 'console.log(Date.now())' 2>/dev/null || echo 0
 }
 
+# Prints its argument as the inside of a JSON string. The two characters
+# that would tear the line are escaped, and a control character — a newline
+# above all — is replaced rather than escaped, because a raw one splits the
+# record into two lines and the reader drops both.
+cf_test_json_text() {
+  local text="$1"
+  text="${text//\\/\\\\}"
+  text="${text//\"/\\\"}"
+  printf '%s' "$text" | tr '\000-\037' ' '
+}
+
 cf_test_record_line() {
   # Arguments: name, outcome, duration in ms. A step's name is a sentence
-  # somebody wrote beside the phase it describes, so the two characters
-  # that would tear the JSON line are escaped rather than assumed absent;
-  # a torn line is one the reader drops without saying why.
+  # somebody wrote beside the phase it describes, and the variant is whatever
+  # the environment holds, so both are escaped rather than assumed safe.
   if [ -z "${CF_TEST_RECORDS_DIR:-}" ]; then
     return 0
   fi
@@ -35,20 +45,10 @@ cf_test_record_line() {
     mkdir -p "$CF_TEST_RECORDS_DIR" 2>/dev/null || return 0
     CF_TEST_RECORD_FRAGMENT="$CF_TEST_RECORDS_DIR/fragment-sh-$$-${RANDOM}${RANDOM}.ndjson"
   fi
-  # A step name is a sentence somebody wrote beside the phase it
-  # describes. The two characters that would tear the line are escaped
-  # here, and a control character — a newline above all — is replaced
-  # rather than escaped, because a raw one splits the record into two
-  # lines and the reader drops both.
-  local name="$1"
-  name="${name//\\/\\\\}"
-  name="${name//\"/\\\"}"
-  name=$(printf '%s' "$name" | tr '\000-\037' ' ')
-  # The variant, where the run's environment names one, is a fixed word that
-  # needs no escaping.
-  local variant=""
+  local name variant=""
+  name=$(cf_test_json_text "$1")
   if [ -n "${CF_TEST_RECORDS_VARIANT:-}" ]; then
-    variant=",\"v\":\"$CF_TEST_RECORDS_VARIANT\""
+    variant=",\"v\":\"$(cf_test_json_text "$CF_TEST_RECORDS_VARIANT")\""
   fi
   printf '{"line":"record","test":{"k":"integration","s":"cli","n":"%s"%s},"outcome":"%s","durationMs":%d}\n' \
     "$name" "$variant" "$2" "$3" >> "$CF_TEST_RECORD_FRAGMENT" 2>/dev/null || true

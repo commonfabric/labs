@@ -164,6 +164,9 @@ describe("test-records-shell", () => {
     expect(await variants("server-execution-off")).toEqual([
       "server-execution-off",
     ]);
+    expect(await variants('a "quoted" \\ variant')).toEqual([
+      String.raw`a "quoted" \ variant`,
+    ]);
     expect(await variants()).toEqual([undefined]);
   });
 

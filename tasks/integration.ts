@@ -663,16 +663,26 @@ export interface PackageOutcome {
  * A command that runs an integration test of `pkg` again: the run of the
  * test file holding it, or of the whole package where the file is not
  * known or the package takes no name. A pattern test is its file, named by
- * its whole path.
+ * its whole path. A test recorded under the variant of the server-execution
+ * posture that is not the default is run again in that posture.
  */
-export function integrationRerun(pkg: string, file?: string): string {
+export function integrationRerun(
+  pkg: string,
+  file?: string,
+  variant?: string,
+): string {
+  const opposite = serverExecutionCiLane("opposite");
+  const command = variant === opposite.recordVariant
+    ? `EXPERIMENTAL_SERVER_EXECUTION=${opposite.experimentalValue} ` +
+      "deno task integration"
+    : "deno task integration";
   if (file === undefined || UNFILTERED_PACKAGES.includes(pkg)) {
-    return `deno task integration ${pkg}`;
+    return `${command} ${pkg}`;
   }
   const name = pkg === "pattern-tests"
     ? file
     : path.basename(file).replace(/\.test\.ts$/, "");
-  return `deno task integration ${pkg} ${shellQuote(name)}`;
+  return `${command} ${pkg} ${shellQuote(name)}`;
 }
 
 /** What a package's integration tests run against, and how they are chosen. */
@@ -808,7 +818,7 @@ export async function runPackageIntegration(
   const tests = testResults(
     report.records,
     report.failures,
-    (record) => integrationRerun(pkg, record.file),
+    (record) => integrationRerun(pkg, record.file, record.test.v),
   );
   return { success: result.success, code: result.code, tests };
 }

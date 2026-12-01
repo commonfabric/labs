@@ -963,6 +963,20 @@ test("integrationRerun names the test file where it is known", () => {
   );
 });
 
+test("integrationRerun runs a test recorded in the posture that is not the default in that posture", () => {
+  const opposite = serverExecutionCiLane("opposite");
+  const file = "patterns/integration/cf-render.test.ts";
+  assertEquals(
+    integrationRerun("patterns", file, opposite.recordVariant),
+    `EXPERIMENTAL_SERVER_EXECUTION=${opposite.experimentalValue} ` +
+      "deno task integration patterns cf-render",
+  );
+  assertEquals(
+    integrationRerun("patterns", file, "some-other-variant"),
+    "deno task integration patterns cf-render",
+  );
+});
+
 test("startServers returns when the startup script completes", async () => {
   using time = new FakeTime();
   let ran = false;
