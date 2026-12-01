@@ -400,7 +400,13 @@ presence as unavailable to whatever asked for it.
 `session.close` request (section 4.3.7) and leaves the connection and its other
 sessions open. It is build-inherent and defaults to `false` when absent: a
 client connected to an older server closes a session locally, and the server
-keeps the session attached until the connection closes.
+keeps the session attached until the connection closes, and as client demand
+for its detach grace after that. A client closing a session sends
+`session.close` where the server advertises `sessionClose`. One that closes
+the session's connection too waits for the answer first: a request still
+unsent when the connection closes is lost, and the server then holds the
+session as one whose connection dropped, which stays client demand for its
+detach grace.
 
 `connectionAuth` advertises that the server verifies `connection.auth`, and
 that a `session.open` may name an authenticated principal of its connection
@@ -1932,9 +1938,19 @@ Semantics:
   `SessionError`, and the server sends it no further `session/effect`
 - the session's presence memberships end, and the rooms' other members are
   told (section 4.13.1)
+- the session is no longer client demand: under server execution no serving
+  loop derives values for it, and it no longer counts as a live client
+  session of its space (`docs/specs/server-side-execution/serving-loop.md`
+  §1). A session whose connection closes with no `session.close` stays client
+  demand for its detach grace, since its client may come back. A server that
+  advertises `sessionClose` but predates this rule keeps a closed session as
+  client demand for the grace as well; the handshake does not tell the two
+  apart, and a client sends the same request to either
 - the session stays resumable for the detach grace a session keeps after its
   connection closes, so a client that opens it again soon after, presenting
-  its latest `sessionToken`, resumes it
+  its latest `sessionToken`, resumes it. Its read ceiling stays recorded
+  meanwhile, and the open that resumes it decides again, from what that open
+  declares, whether it is demand
 - the connection's other sessions are unaffected
 - a `session.close` naming a session the connection does not hold gets a
   `SessionError`

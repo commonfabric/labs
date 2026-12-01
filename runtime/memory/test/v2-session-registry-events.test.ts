@@ -48,6 +48,56 @@ describe("session-registry", () => {
       expect(events[2]).toEqual({ kind: "removed", space, sessionId: "one" });
     });
 
+    it("reports a session its client closed as detached and closed, and holds it as not demand", () => {
+      const registry = new SessionRegistry({ ttlMs: 60_000 });
+      const events: SessionLifecycleEvent[] = [];
+      openSession(registry, "closing");
+      registry.setObserver((event) => events.push(event));
+
+      registry.close(space, "closing", "connection-closing");
+
+      expect(events).toEqual([{
+        kind: "detached",
+        space,
+        sessionId: "closing",
+        expiresAt: registry.get(space, "closing")?.expiresAt,
+        closed: true,
+      }]);
+      expect(registry.get(space, "closing")?.notDemand).toBe(true);
+      // A mirror built from the snapshot learns from the open that the
+      // session is not demand, which is all the close changed.
+      expect(registry.snapshot()).toEqual([
+        {
+          kind: "opened",
+          space,
+          sessionId: "closing",
+          principal: "did:key:z6Mkclosing",
+          notDemand: true,
+        },
+        {
+          kind: "detached",
+          space,
+          sessionId: "closing",
+          expiresAt: registry.get(space, "closing")?.expiresAt,
+        },
+      ]);
+    });
+
+    it("closes nothing for a connection that does not hold the session", () => {
+      const registry = new SessionRegistry({ ttlMs: 60_000 });
+      const events: SessionLifecycleEvent[] = [];
+      openSession(registry, "held");
+      registry.setObserver((event) => events.push(event));
+
+      registry.close(space, "held", "connection-other");
+
+      expect(events).toEqual([]);
+      expect(registry.get(space, "held")?.ownerConnectionId).toBe(
+        "connection-held",
+      );
+      expect(registry.get(space, "held")?.notDemand).toBeUndefined();
+    });
+
     it("reports nothing once the observer is withdrawn", () => {
       const registry = new SessionRegistry();
       const events: SessionLifecycleEvent[] = [];

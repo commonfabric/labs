@@ -264,9 +264,13 @@ would keep every opened space open. Releasing the space ends both.
 A pass releases no space while a commit spanning several spaces is still
 applying.
 
-Releasing a space closes its session: `session.close` on a shared connection,
-which leaves the connection to its other sessions, and the connection itself
-when the session has one of its own. The provider is dropped with what the
+Releasing a space closes its session, and then the session's connection
+when the session has one of its own; a shared connection stays open for its
+other sessions. The close is a `session.close` where the server advertises
+`sessionClose`, which ends the session's client demand there at once. A
+server that does not advertise it is sent no close, and a server that
+predates that rule takes the close as a detach; either keeps the session as
+client demand for its detach grace. The provider is dropped with what the
 storage manager kept for the space alone: its replica, its record of the
 space's kind, the loads it kicked there, and its routing state. Observers of
 `IStorageManager.subscribeSpacesReleased()` hear of each space released; the

@@ -568,6 +568,61 @@ describe("client", () => {
     });
   });
 
+  describe("endOnServer()", () => {
+    // A connection that only closes reads to the server as one that
+    // dropped, after which it keeps each session as client demand for the
+    // detach grace. `SERVICE` stands for the serving loop that asks.
+
+    const SERVICE = "did:key:z6Mk-client-peer-faults-service";
+
+    it("ends the session with one `session.close` and resolves once the server has answered, which leaves the server no client session", async () => {
+      const server = serverFor("end-on-server");
+      const transport = new ScriptedTransport(server);
+      const client = await connected(transport);
+      const space = spaceFor("end-on-server");
+      const session = await client.mount(
+        space,
+        {},
+        testSessionOpenAuthFactory,
+      );
+
+      await session.endOnServer();
+
+      expect(
+        server.hasLiveSessionsForSpace(space, { excludePrincipal: SERVICE }),
+      ).toBe(false);
+      await session.endOnServer();
+      await session.close();
+      expect(
+        transport.sent.filter((frame) => frame.type === "session.close"),
+      ).toHaveLength(1);
+    });
+
+    it("sends no `session.close` to a server that does not advertise `sessionClose`, which holds the session as before", async () => {
+      const server = serverFor("end-on-older-server");
+      const transport = new ScriptedTransport(server);
+      transport.incoming = (frame) =>
+        withHelloFlags(frame, { sessionClose: false });
+      const client = await connected(transport);
+      const space = spaceFor("end-on-older-server");
+      const session = await client.mount(
+        space,
+        {},
+        testSessionOpenAuthFactory,
+      );
+
+      await session.endOnServer();
+      await client.close();
+
+      expect(transport.sent.map((frame) => frame.type)).not.toContain(
+        "session.close",
+      );
+      expect(
+        server.hasLiveSessionsForSpace(space, { excludePrincipal: SERVICE }),
+      ).toBe(true);
+    });
+  });
+
   describe("a restore after a frame the client could not read", () => {
     it("ends a session whose view holds a scope instance, and restores one whose view holds none", async () => {
       const transport = new ScriptedTransport(serverFor("scoped-instance"));
