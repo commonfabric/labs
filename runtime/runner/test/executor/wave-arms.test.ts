@@ -637,9 +637,13 @@ describe("WaveAccumulator", () => {
             value: { value: { entries: [{ eventId: "child" }] } },
           }],
         }]);
-        await sealRun(wave, { ...delivering("child"), lt1: true }, [{
-          operations: [sql("second"), setOf("of:child")],
-        }]);
+        const child = await sealRun(
+          wave,
+          { ...delivering("child"), lt1: true },
+          [{
+            operations: [sql("second"), setOf("of:child")],
+          }],
+        );
         const { sink, batches } = recordingSink();
         const outcome = await wave.commitWave(sink);
         expect(outcome.dispositions.map((entry) => entry.kind))
@@ -649,6 +653,8 @@ describe("WaveAccumulator", () => {
         expect((await waveSettlementOf(tx))?.error?.rerunOwed).toBe(
           true,
         );
+        expect((await waveSettlementOf(child.tx))?.error?.rerunOwed)
+          .toBeUndefined();
         expect(batches[0].operations).toEqual([sql("first")]);
       });
 

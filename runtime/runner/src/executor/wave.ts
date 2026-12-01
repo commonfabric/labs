@@ -3107,6 +3107,7 @@ export class WaveAccumulator
           if (contribution.context.kind === "event-handler") {
             if (orphaned) {
               requeued.delete(idx);
+              rerunOwed.delete(idx);
               droppedWhole.add(idx);
               orphanRefused.add(idx);
               // Counted once per EVENT: the copy and its folded siblings
@@ -3245,6 +3246,9 @@ export class WaveAccumulator
       }
     }
     closeWithdrawals();
+    // The selected database gives up its turn even when the closure withdrew
+    // its writers, so that a deferred run they read from goes next rather
+    // than being deferred behind them again.
     if (database !== undefined) this.#waitingDatabases.delete(database);
 
     // access-list changes FIRST of all (space-access-changes.md): ahead of
