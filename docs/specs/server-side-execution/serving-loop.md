@@ -288,7 +288,10 @@ own. Demand is value-granular client pull: a subscription to a value
 recomputes that value and its upstream FOR THE SUBSCRIBER'S INSTANCES,
 nothing else — a principal's subscription at a broad address is demand
 for that principal's instance of every node that narrows beneath it
-(scopes.md §2, RULED 2026-08-16; fan-out stage B), so the demand
+(scopes.md §2, RULED 2026-08-16; fan-out stage B), at space and user
+depth, and at session depth only for a session that tracks a document
+at its own scope or one the node writes (scopes.md §2, RULED
+2026-11-30), so the demand
 registry keeps the demanding (user, session) pair on every INSTANCE a
 client session TRACKS — memory v2's schema-narrowed closure of that
 session's watches (the roots, every doc the selectors' schemas reach —
@@ -305,7 +308,9 @@ exactly where a watch's schema crosses to them — a result read under the
 pattern's result schema reaches the computed behind each result
 property — so a client that wants a derived value names it by reading
 under a schema that reaches it, and a schema-less root watch demands the
-root document alone. The one-push-late structural-growth path is what
+root document alone, which includes none of the piece's per-session
+instances (scopes.md §2, RULED 2026-11-30). The one-push-late
+structural-growth path is what
 carries a piece's computeds into demand once the result document holds
 the link a schema crosses (protocol.md §4's later demand).)*
 The serving loop runs the STALE writers of demanded instances — a
@@ -1399,12 +1404,19 @@ executing:
   a user-scoped read); the demand registry supplies the DEMANDERS,
   and `instances(ratchet, demanders)` is one probe run (the smallest
   pair) while unnarrowed, one run per demanding principal at user
-  depth, one per demanding session for a session-deep principal. The
+  depth, one per demanding session for a session-deep principal,
+  counting only a session whose demand reaches a document at its own
+  scope or one the node writes (scopes.md §2, RULED 2026-11-30); the
+  probe and a principal's
+  representative are taken from those sessions where there are any. The
   ratchet has three sources and no fourth: no schema or code
   inspection decides instance sets (D11). Discovery RE-ARM: a run
   that moves the ratchet has its new siblings run in the same pass,
   before the wave settles. Arrival RE-ARM: a new demanding pair on a
-  root re-arms every NARROWED node beneath it for that pair only.
+  root re-arms every NARROWED node beneath it on which the pair has an
+  instance that is not current, for that pair only; a pair whose demand
+  comes to reach its own session's scope arrives again on every root it
+  holds.
   Precise per-instance dirtiness (B7): the node is singular (C11b) but
   its record keeps, per instance, the last committed reactivity log
   and a clean bit — a change dirties exactly the instances whose reads
@@ -3320,6 +3332,10 @@ alone. A view writes only a cell it renders, and rendering one watches the
 viewer's instance of it, absent or not, so the instance is in the pair's
 demand before the first write. A piece the pair reaches only for its values,
 as a list card's link reaches the piece it shows, is seeded nothing for it.
+A node run for the pair that reads an instance the seed passed over reads the
+default the cell declares: a derivation through its argument schema, and a
+SQLite query through the schema its parameter's link carries
+(sqlite-builtin/01-api.md).
 A pair whose demand later reaches a cell an earlier seeding passed over has
 the root seeded again, which counts as another seeding. The pass awaits the
 seeds ahead of the arrival re-arm, so a node re-run for the arriving demander

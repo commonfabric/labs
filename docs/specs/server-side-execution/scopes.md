@@ -6,7 +6,8 @@ only §8 item 2). Drafted from the owner rulings of 2026-08-02, batch 3
 (S1–S5 below), with the batch-4 closures folded in (§2 fan-out
 composition; §7 M3 and floor); the demand semantics of §2 ruled
 2026-08-16 and built by fan-out stages A and B
-(verification-coverage.md OW17). Read [README.md](README.md) §3.8
+(verification-coverage.md OW17), and amended at session depth
+2026-11-30. Read [README.md](README.md) §3.8
 first; assumes [serving-loop.md](serving-loop.md) vocabulary.
 MUST/NEVER language is binding on implementers.
 
@@ -167,12 +168,14 @@ faced them:
   scheduler. Do NOT port client-era cardinality assumptions into
   the fan-out path.
 - **Whose demand a broad subscription is (RULED 2026-08-16, the
-  fan-out run-supply design §A/§I.1; landed by fan-out stage B): a
+  fan-out run-supply design §A/§I.1; landed by fan-out stage B;
+  AMENDED at session depth — RULED 2026-11-30, the next bullet): a
   principal's demand expressed at a BROAD (space-scoped) address is
   demand for THAT principal's instance of every node that narrows
   beneath it.** The demand registry therefore records the demanding
   (user, session) pair on space-scoped roots too — every watch a
-  client holds is identity-bearing demand — and a node's instance
+  client holds is identity-bearing demand at space and user depth —
+  and a node's instance
   set is derived from its DISCOVERED scope × its demand roots'
   demanders: while a node has read nothing scoped it runs ONCE, as a
   PROBE (the smallest demanding pair, resolution scaffolding only —
@@ -180,13 +183,15 @@ faced them:
   demander count, never as the service identity); once a run
   discovers `user` it runs once per demanding principal, and once a
   run discovers `session` for a principal it runs once per demanding
-  session of THAT principal (ragged, per the amendment below). The
+  session of THAT principal whose demand reaches a document at that
+  session's scope (ragged, per the amendment below). The
   discovering run writes the redirect and its own instance and, in the
   SAME wave, its demanded siblings run too (the discovery re-arm) — W
   waits on them like on any demanded work. A demander who ARRIVES
   after a node narrowed finds no instance of their own; the registry's
   new pair re-arms the narrowed nodes beneath the root for THAT
-  demander only (the arrival re-arm — later demand, protocol.md §4),
+  demander only, where it has an instance on them that is not current
+  (the arrival re-arm — later demand, protocol.md §4),
   and seeds the instances that demander's demand reaches of the
   piece's owned cells declaring a default narrower than their owner
   (the arrival seed,
@@ -224,6 +229,57 @@ faced them:
   ratchet for her — is what re-arms it (fix round 2026-08-17, review
   F2; `Scheduler.rearmNotCurrentFanOutForActor`). Without it the
   handler read her missing instance and lost its event silently.
+- **Which sessions a per-session node runs for (RULED 2026-11-30,
+  amending the bullet above at session depth): a session's pair
+  counts for a piece's per-session nodes only when that session's
+  demand reaches a document at that session's scope; and a pair that
+  demands a document a per-session node writes counts for that
+  node.** Demand is
+  value-granular (serving-loop.md §1): a session demands the instances
+  its tracked set holds, and a schema-less watch of a piece's result
+  document demands that document alone. So at space and user depth
+  every watch still makes its pair a demander — the probe, and the
+  principal's user instance — while at session depth the pair counts
+  only while its session's tracked set holds that session's own
+  instance of a document that can lead to a piece, and, for one node,
+  while it holds an instance of a document that node writes. The
+  second is demand for the pair's own instance of that node's value,
+  which is at the session's scope whether or not a run has yet written
+  the broad slot's link into it, as when a shared first run is refused
+  under a session's read ceiling (serving-loop.md §3c). The classes
+  that lead to no piece (the effects document, which every client of a
+  serving space watches at its session's scope, the watermark
+  document, and `cid:` documents) do not count. The first test is per
+  session, not per piece: a session that tracks such a document of one
+  piece counts for the per-session nodes of every piece it demands. A
+  session that renders a piece's per-session values tracks their
+  instances, since its walk follows the broad slot's redirect into its
+  own instance, absent or not, and counts. A CLI verb's session that
+  syncs the result document alone, reads an input whose schema reaches
+  nothing per session, or holds only the stream, the receipt and its
+  effects instance reaches no document at its own scope and none a
+  per-session node writes, and no per-session instance runs for it.
+  The run supply and the arrival re-arm apply the test; the per-key
+  currency check re-arms the writers of a document the pair demands,
+  for which the pair counts by the rule above. The probe and a
+  principal's representative run as a pair that counts where there is
+  one, so a discovering run writes the instance of a session that
+  demands it. A pair whose demand comes to reach its own scope later
+  is treated as arriving again on every root it holds, each of which
+  takes the arrival re-arm. The event actor stays a transient demander
+  at every depth for the event's target piece, so a handler reading
+  the actor's own per-session instance still finds it materialized. A
+  run of a per-user node that discovers `session` for a principal
+  whose only pairs do not count still writes its own instance, once,
+  as any discovering run does. The pinned case of a session-ceiling
+  refusal is `runtime/runner/test/executor-derivation-read-ceiling.test.ts`.
+  Impl: `isOwnSessionKey()` and
+  `SpaceServer.#sessionDemandTestFor()` in
+  `runtime/runner/src/executor/space-server.ts`, and
+  `fanOutInstances()` and `instanceKeyFor()` in
+  `runtime/runner/src/scheduler/fan-out.ts`; pinned in
+  `runtime/runner/test/executor-fan-out.test.ts` (q) and
+  `runtime/cli/test/served-per-session-nodes.test.ts`.
 
 **Monotonicity (owner-ruled; AMENDED — RULED 2026-08-16, the fan-out
 design panel's Lens 1): narrowing is for everyone or no one AT THE

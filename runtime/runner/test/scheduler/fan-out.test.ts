@@ -4,11 +4,15 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   dirtyFanOutForCause,
   fanOutInstances,
+  instanceKeyFor,
   newFanOutNodeState,
 } from "../../src/scheduler/fan-out.ts";
 
 const alice = { principal: "did:key:alice", sessionId: "alice-1" };
 const bob = { principal: "did:key:bob", sessionId: "bob-1" };
+
+/** A second session of Alice's, which sorts ahead of her first. */
+const aliceCli = { principal: "did:key:alice", sessionId: "alice-0" };
 
 describe("fan-out", () => {
   describe("fanOutInstances()", () => {
@@ -20,6 +24,75 @@ describe("fan-out", () => {
       expect(fanOutInstances(state, [alice, { ...alice }])).toEqual([
         { identity: alice, key: resolveScopeKey("session", alice) },
       ]);
+    });
+
+    describe("with a session-demand test", () => {
+      // The test accepts every pair but `aliceCli`, as the serving loop's
+      // accepts only a pair whose session demands a document at its own
+      // scope.
+
+      const countsAtSession = (identity: { sessionId?: string }) =>
+        identity.sessionId !== aliceCli.sessionId;
+
+      it("returns no session instance for a pair the test refuses, and one for each pair it accepts", () => {
+        const state = newFanOutNodeState();
+        state.narrowed = true;
+        state.sessionPrincipals.add(alice.principal);
+
+        expect(
+          fanOutInstances(state, [aliceCli, alice, bob], countsAtSession),
+        ).toEqual([
+          { identity: alice, key: resolveScopeKey("session", alice) },
+          { identity: bob, key: resolveScopeKey("user", bob) },
+        ]);
+      });
+
+      it("returns the user instance of a principal named only by a pair the test refuses", () => {
+        const state = newFanOutNodeState();
+        state.narrowed = true;
+
+        expect(fanOutInstances(state, [aliceCli], countsAtSession)).toEqual([
+          { identity: aliceCli, key: resolveScopeKey("user", aliceCli) },
+        ]);
+      });
+
+      it("returns a probe and a user instance that run as a pair the test accepts", () => {
+        const probe = newFanOutNodeState();
+        const narrowed = newFanOutNodeState();
+        narrowed.narrowed = true;
+
+        expect(fanOutInstances(probe, [aliceCli, alice], countsAtSession))
+          .toEqual([{ identity: alice, key: "space" }]);
+        expect(fanOutInstances(narrowed, [aliceCli, alice], countsAtSession))
+          .toEqual([{ identity: alice, key: resolveScopeKey("user", alice) }]);
+        expect(fanOutInstances(probe, [aliceCli, alice])).toEqual([
+          { identity: aliceCli, key: "space" },
+        ]);
+      });
+    });
+  });
+
+  describe("instanceKeyFor()", () => {
+    it("returns `undefined` at session depth for an identity that does not count there", () => {
+      const state = newFanOutNodeState();
+      state.narrowed = true;
+      state.sessionPrincipals.add(alice.principal);
+
+      expect(instanceKeyFor(state, alice, false)).toBeUndefined();
+      expect(instanceKeyFor(state, alice, true)).toBe(
+        resolveScopeKey("session", alice),
+      );
+    });
+
+    it("returns the user and space keys whether or not the identity counts at session depth", () => {
+      const probe = newFanOutNodeState();
+      const narrowed = newFanOutNodeState();
+      narrowed.narrowed = true;
+
+      expect(instanceKeyFor(probe, alice, false)).toBe("space");
+      expect(instanceKeyFor(narrowed, alice, false)).toBe(
+        resolveScopeKey("user", alice),
+      );
     });
   });
 
