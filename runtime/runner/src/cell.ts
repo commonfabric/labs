@@ -3300,6 +3300,7 @@ export class CellImpl<T extends FabricValue>
             run.tx,
             resolvedToValueLink,
             `a write into another space reached \`${resolvedToValueLink.id}\` while its document was still loading`,
+            { write: true },
           );
           if (run.tx.dispatchedHandlerNotRun !== undefined) {
             return this as unknown as Cell<T>;
