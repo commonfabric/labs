@@ -14,8 +14,8 @@ On Linux, install FUSE and its runtime library:
 
 ```bash
 sudo apt-get update && sudo apt-get install fuse3   # Debian/Ubuntu
-sudo dnf install fuse3                             # Fedora/RHEL
-sudo pacman -S fuse3                               # Arch
+sudo dnf install fuse3                              # Fedora/RHEL
+sudo pacman -S fuse3                                # Arch
 ```
 
 The bindings work with each release of libfuse 3 whose library is
