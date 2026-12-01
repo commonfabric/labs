@@ -74,8 +74,16 @@ record covers what those changes remove from the board's published contract.
   rehearsal board, with the runtime change merged, a load of the board's
   result read 11,558 documents in 7.8 s with both as they were, 7,761 in
   7.4 s with the map's entries opaque, and 3,964 in 0.53 s with the mention
-  rows' `piece` opaque as well. The compatibility proof blames no path for
-  this change. The editor reaches a row's topic by the address of `piece`
+  rows' `piece` opaque as well. A pattern's stored result schema keeps its
+  opaque positions ([that change's record](stored-result-schema-keeps-opaque-break.md)),
+  so the board's contract marks each row's `piece`, and each listing row's
+  `topic`, opaque. Over the one baseline recorded while the stored result
+  schema dropped those markers, the compatibility proof reports
+  `asCell changed` at those five paths, which
+  `tasks/pattern-compat-accepted-breaks.ts` accepts under that change's
+  record; over every earlier baseline it blames the listings whole, which the
+  entries for this break forgive. It blames no path for the published
+  `names`. The editor reaches a row's topic by the address of `piece`
   and never through its value, so a picked completion stores the same topic.
   The shared types are unchanged.
 
