@@ -41,14 +41,20 @@ export const watermarkCell = (
  * tests MUST use this instead of text-polling for "server done". Rides
  * the ordinary subscription path: the helper subscribes to the watermark
  * doc and resolves on the first value with `W ≥ seq`.
+ *
+ * @throws The reason of `signal` once it aborts, as a served read's does
+ * when no serving loop serves the space and so nothing will advance its
+ * watermark; the subscription is cancelled then.
  */
 export const waitForSettled = (
   runtime: Runtime,
   space: MemorySpace,
   seq: number,
+  signal?: AbortSignal,
 ): Promise<number> => {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   const cell = watermarkCell(runtime, space);
-  return new Promise<number>((resolve) => {
+  return new Promise<number>((resolve, reject) => {
     // `cell.sink` invokes the callback with the current value before
     // returning, so a W that already satisfies `seq` settles before the
     // sink's cancel exists. The callback reads the cancel through this
@@ -56,15 +62,23 @@ export const waitForSettled = (
     // the subscription would stay live (and keep triggering scheduler work)
     // after every already-settled wait.
     const subscription: { cancel?: () => void; settled?: true } = {};
+    const aborted = () => {
+      subscription.settled = true;
+      subscription.cancel?.();
+      reject(signal!.reason);
+    };
     const cancel = cell.sink((value) => {
+      if (subscription.settled) return;
       const current = typeof value?.seq === "number" ? value.seq : 0;
       if (current < seq) return;
       subscription.settled = true;
       subscription.cancel?.();
+      signal?.removeEventListener("abort", aborted);
       resolve(current);
     });
     subscription.cancel = cancel;
     if (subscription.settled) cancel();
+    else signal?.addEventListener("abort", aborted, { once: true });
   });
 };
 
@@ -74,14 +88,18 @@ export const waitForSettled = (
  * in that interval; a watermark document's own revision is not a coverage
  * proof. Bookkeeping tails therefore require no successor watermark write.
  * Servers that do not advertise server execution need no serving wait.
+ *
+ * @throws The reason of `signal` once it aborts, as {@link waitForSettled}
+ * does.
  */
 export const waitForSettledThroughHead = async (
   runtime: Runtime,
   space: MemorySpace,
   head: number,
+  signal?: AbortSignal,
 ): Promise<void> => {
   const authoredSeq = await runtime.storageManager.open(space)
     .serverAuthoredSeq?.(head);
   if (authoredSeq === undefined) return;
-  await waitForSettled(runtime, space, authoredSeq);
+  await waitForSettled(runtime, space, authoredSeq, signal);
 };

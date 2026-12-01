@@ -469,7 +469,10 @@ type WaitingSpace = {
  *   can change what its program does: a commit admitted afterwards that would
  *   start a tenure, or a lifecycle verb. Each such placement waits out a
  *   backoff that widens with every worker the space has had ended, which
- *   waves committed in between do not reset.
+ *   waves committed in between do not reset. Until a placement is owed, the
+ *   memory server tells every view on the space that no serving loop serves
+ *   it (`Server.setSpaceUnserved()`), so that a read of it ends with what the
+ *   store holds instead of waiting for a settle no loop will make.
  * - Spaces that shared the worker are each placed on a worker of their own,
  *   beyond `maxWorkers` if need be, and no other space joins those workers.
  *   The space that grew then ends a worker with nothing else on it, and the
@@ -511,7 +514,10 @@ export class ServingWorkerPool {
   /**
    * The spaces left unplaced since a worker they were alone on reached its
    * heap limit. Only a commit admitted since, or a lifecycle verb, places
-   * one; its next placement clears it.
+   * one; its next placement clears it. Until a placement is owed, the
+   * memory server records that no serving loop serves it
+   * (`Server.setSpaceUnserved()`) and tells the views on the space so, and a
+   * read of it ends instead of waiting for a loop that will not start.
    */
   readonly #heapStopped = new Set<string>();
 
@@ -887,8 +893,12 @@ export class ServingWorkerPool {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    // Nothing the server reports from here on reaches the pool.
+    // Nothing the server reports from here on reaches the pool, and nothing
+    // the pool decided about a space stands for the server any more.
     this.#options.server.setServerExecutionObserver(undefined);
+    for (const space of this.#heapStopped) {
+      this.#options.server.setSpaceUnserved(space, undefined);
+    }
     // A pending backoff ends now, so that the teardown waiting behind it
     // settles.
     for (const [timer, wake] of [...this.#backoffs]) {
@@ -1020,8 +1030,14 @@ export class ServingWorkerPool {
     }
     if (!activates()) return;
     const waiting = this.#waiting.get(notice.space);
-    if (waiting !== undefined) waiting.notices.push(notice);
-    else if (!this.#leasedElsewhere(notice.space)) {
+    if (waiting !== undefined) {
+      waiting.notices.push(notice);
+      // The wait now ends in a placement, which a space left unplaced at a
+      // heap limit was waiting for.
+      if (this.#heapStopped.has(notice.space)) {
+        this.#options.server.setSpaceUnserved(notice.space, undefined);
+      }
+    } else if (!this.#leasedElsewhere(notice.space)) {
       this.#place(notice.space, [notice]);
     }
   }
@@ -1055,7 +1071,9 @@ export class ServingWorkerPool {
    */
   #place(space: string, notices: readonly AdmittedCommitNotice[]): PoolWorker {
     const worker = this.#workerToPlaceOn(space);
-    this.#heapStopped.delete(space);
+    if (this.#heapStopped.delete(space)) {
+      this.#options.server.setSpaceUnserved(space, undefined);
+    }
     worker.spaces.add(space);
     this.#placements.set(space, worker);
     if (worker.serving) this.#introduce(worker, [space], notices);
@@ -1790,6 +1808,9 @@ export class ServingWorkerPool {
       streak = (this.#heapKills.get(stopped) ?? 0) + 1;
       this.#heapKills.set(stopped, streak);
       this.#heapStopped.add(stopped);
+      if (!this.#closed) {
+        this.#options.server.setSpaceUnserved(stopped, "heap-limit");
+      }
     } else if (atHeapLimit) {
       // Which of them grew the heap is not known yet, so none is charged
       // with a failure; each is watched on a worker of its own.

@@ -170,6 +170,56 @@ describe("waitForSettledThroughHead()", () => {
     await waitForSettledThroughHead(client, space, 50);
   });
 
+  it("rejects with the reason of the signal it is given, and cancels its subscription, once that signal aborts", async () => {
+    const subscribed = Promise.withResolvers<void>();
+    let cancels = 0;
+    const client = {
+      storageManager: {
+        open: () => ({ serverAuthoredSeq: () => Promise.resolve(42) }),
+      },
+      getCellFromLink: () => ({
+        sink: (callback: (value: { seq: number }) => void) => {
+          callback({ seq: 41 });
+          subscribed.resolve();
+          return () => {
+            cancels++;
+          };
+        },
+      }),
+    } as unknown as Runtime;
+    const unserved = new AbortController();
+    const waiting = waitForSettledThroughHead(
+      client,
+      space,
+      43,
+      unserved.signal,
+    );
+    await subscribed.promise;
+    expect(cancels).toBe(0);
+
+    const reason = new Error("no serving loop serves the space");
+    unserved.abort(reason);
+
+    await expect(waiting).rejects.toBe(reason);
+    expect(cancels).toBe(1);
+  });
+
+  it("rejects with the reason of a signal aborted before it is called, and subscribes to nothing", async () => {
+    const client = {
+      storageManager: {
+        open: () => ({ serverAuthoredSeq: () => Promise.resolve(42) }),
+      },
+      getCellFromLink: () => {
+        throw new Error("must not subscribe");
+      },
+    } as unknown as Runtime;
+    const reason = new Error("no serving loop serves the space");
+
+    await expect(
+      waitForSettledThroughHead(client, space, 43, AbortSignal.abort(reason)),
+    ).rejects.toBe(reason);
+  });
+
   it("does not subscribe when the server does not advertise serving", async () => {
     const client = {
       storageManager: {
