@@ -22,7 +22,6 @@ const LOADS_NOTHING_A_VALUE_CHOOSES: Readonly<Record<string, string>> = {
   "cf-file-input": "previews files the user chose, from its own state",
   "cf-image-input": "previews files the user chose, from its own state",
   "cf-piece-menu": "its stylesheet's background-images are gradients",
-  "cf-plaid-link": "loads a fixed script and posts to fixed endpoints",
   "cf-progress": "its stylesheet's background-image is a gradient",
   "cf-prompt-input": "fetches a pasted image, on the user's paste",
   "cf-select": "its stylesheet's background-image is an inline `data:` SVG",

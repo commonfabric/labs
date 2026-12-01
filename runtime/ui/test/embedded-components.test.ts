@@ -13,7 +13,6 @@ const excluded = new Map([
   ["cf-voice-input", "/api/ai/voice/transcribe"],
   ["cf-oauth", "/api/integrations"],
   ["cf-google-oauth", "/api/integrations/google-oauth"],
-  ["cf-plaid-link", "/api/plaid"],
   ["cf-link-preview", "/api/link-preview"],
 ]);
 

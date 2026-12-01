@@ -469,8 +469,8 @@ two case-variant DIDs open the same engine while deriving different channel ids.
 `installId` stays constrained by `isValidSegment` (`ingest.utils.ts:38-41`).
 Under self-serve it becomes caller-supplied and lands in the mark's `audience`,
 where the charset is the *only* thing preventing impersonation of the token-less
-integration audiences `did:web:commonfabric.org#oauth2`
-(`oauth2-common.utils.ts:165`) and `#plaid`. The regex is unchanged — it already
+integration audience `did:web:commonfabric.org#oauth2`
+(`oauth2-common.utils.ts:165`). The regex is unchanged — it already
 excludes `:` and `#` — but its comment is upgraded from "NOT a security
 boundary" to name this as a deliberate one. The value format is **not** changed:
 `installId` is loom's cross-repo join key.
