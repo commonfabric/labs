@@ -361,6 +361,9 @@ describe("declassifiers", () => {
         "mail it to me",
         "Don't ship it to me, I'll collect it",
         "never ship it to me",
+        "I cannot have it ship to my home",
+        "Avoid shipping it to my house",
+        "Refuse to ship it to me",
         "mail it to my address",
         "post it to me on the forum",
         "Don’t ship it to me",
@@ -430,6 +433,13 @@ describe("declassifiers", () => {
   });
 
   describe("releasedHits()", () => {
+    it("releases no hit that carries no facts, and the same hit with them", async () => {
+      const { facts: _facts, ...bare } = GOOD_MAIL;
+
+      expect(await release([bare])).toEqual([]);
+      expect(await release([GOOD_MAIL])).toHaveLength(1);
+    });
+
     it("returns only what the site may have, each label releasing the person's clause to the site, with the evidence", async () => {
       const [released, code] = await release([
         { ...GOOD_MAIL, snippet: "Tap the link" },

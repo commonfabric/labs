@@ -138,6 +138,11 @@ export const askAgentTool: HarnessToolDefinition<
       return refuse(`answer: ${parsed.error}`);
     }
     const { schema } = parsed;
+    if (session !== undefined) {
+      // The person's answer to a request to act in the session changes its
+      // page, and the page decides what its agent may be asked.
+      await sessions.answered(session);
+    }
     const record = session === undefined
       ? undefined
       : sessions.session(session);

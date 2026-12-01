@@ -7,7 +7,11 @@
  * and may be nothing.
  */
 
-import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
+import {
+  cfcCanonicalClauseDigest,
+  type CfcConfClause,
+  normalizeClause,
+} from "@commonfabric/runner/cfc";
 
 /** A locked-down session of a browsing scope, and the site it is bound to. */
 export interface BrowsingScopeSession {
@@ -61,8 +65,7 @@ export class MemoryScopeRecord implements BrowsingScopeRecord {
     const label = this.#labels.get(session) ?? new Map();
     this.#labels.set(session, label);
     for (const clause of clauses) {
-      const normal = normalizeClause(clause);
-      label.set(JSON.stringify(normal), normal);
+      label.set(cfcCanonicalClauseDigest(clause), normalizeClause(clause));
     }
   }
 }

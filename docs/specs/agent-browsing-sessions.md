@@ -1084,8 +1084,11 @@ site, so its ceiling admits `released-to-site(S)`.
 The release also returns `missing`, one entry for every source that a
 declassifier needs and search does not have, which the harness reads from
 search's per-source status. A missing source is reported as missing, never
-as zero hits. The release says nothing about the hits withheld or the
-person's other sources: it has no count of withheld hits, because by CFC
+as zero hits. It returns `truncated` too, true exactly when search said
+it stopped short, so that a partial search does not read as complete.
+`missing` and `truncated` are in the structure that `AnswerReleased`
+digests, beside the hits. The release says nothing about the hits withheld
+or the person's other sources: it has no count of withheld hits, because by CFC
 invariant 14 such a count would carry the withheld hits' labels, and no
 per-source status. The tests run every declassifier against fixture hits, so
 that each releases on the day its source exists.

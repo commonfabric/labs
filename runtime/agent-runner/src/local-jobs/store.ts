@@ -757,9 +757,13 @@ export class LocalJobStore {
         if (existing !== undefined) {
           return existing.target === target && existing.message === message &&
               existing.instructions === (instructions ?? null) &&
-              (!reads || existing.authorized_by === null ||
-                this.intent(existing.authorized_by)?.person ===
-                  directCommand?.person) &&
+              // A retry vouches for the words as the first did; a message a
+              // runner that predates sessions accepted vouched for nothing.
+              (existing.reads_consent === 0 ||
+                (existing.authorized_by === null
+                  ? directCommand === undefined
+                  : this.intent(existing.authorized_by)?.person ===
+                    directCommand?.person)) &&
               hashStringOf(JSON.parse(existing.attachments_json)) ===
                 hashStringOf(JSON.parse(attachments))
             ? { created: false }

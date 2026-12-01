@@ -113,6 +113,7 @@ describe("browsing-task", () => {
         "write to sam@example.com about the website",
         // About something said before.
         "buy it online",
+        "search the web and buy it",
         "buy the second one",
         "summarize the reviews on this web page",
         // The fabric, alone or with the web.

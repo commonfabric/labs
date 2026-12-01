@@ -47,7 +47,7 @@ const KEPT_BY_SITE = new RegExp(
 /** What a person says of themself as they ask for something to be done. */
 const ASIDE = new RegExp(
   String
-    .raw`${LEAD_IN}(?:(?:bring|book|buy|find|get|give|help|let|order|read|reserve|show|sign|tell) (?:me|us)\b)?|\b(?:ship|deliver|send)(?: it| them)? to (?:me|us|my (?:home|house|flat|apartment|address))\b|\buse my (?:shipping|delivery) address\b|\b(?:and|then) (?:buy|order|book|make|reserve) (?:it|them)\b|\b(?:and|please|then)\s+(?:bring|buy|find|get|give|help|let|order|read|show|tell) (?:me|us)\b`,
+    .raw`${LEAD_IN}(?:(?:bring|book|buy|find|get|give|help|let|order|read|reserve|show|sign|tell) (?:me|us)\b)?|\b(?:ship|deliver|send)(?: it| them)? to (?:me|us|my (?:home|house|flat|apartment|address))\b|\buse my (?:shipping|delivery) address\b|(?<=\b(?:find|get|look up|pick|choose)\s+\S.*)\b(?:and|then) (?:buy|order|book|make|reserve) (?:it|them)\b|\b(?:and|please|then)\s+(?:bring|buy|find|get|give|help|let|order|read|show|tell) (?:me|us)\b`,
   "g",
 );
 

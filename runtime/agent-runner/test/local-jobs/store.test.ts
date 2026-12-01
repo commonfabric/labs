@@ -720,6 +720,47 @@ describe("local-jobs/store", () => {
       }
     });
 
+    it("refuses a retry that vouches for a message the first did not, and takes one that vouches as the first did or for a message a runner that predates sessions accepted", () => {
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path);
+        const { job } = added(
+          store.enqueue("cfs:weaver", "ask", "initial", {
+            ...request(),
+            ...SESSIONS,
+            context: { person: PERSON },
+          }),
+        );
+        store.claimNext();
+        const vouched = { ...body("A"), directCommand: { person: PERSON } };
+        store.acceptMessage(job.id, body("A"));
+        store.acceptMessage(job.id, body("B"));
+
+        expect(store.acceptMessage(job.id, vouched)).toMatchObject({
+          code: "idempotency_conflict",
+        });
+        expect(store.acceptMessage(job.id, body("A"))).toMatchObject({
+          created: false,
+        });
+        store.close();
+        const database = new Database(path);
+        database.exec(
+          "UPDATE messages SET reads_consent = 0 WHERE idempotency_key = 'B'",
+        );
+        database.close();
+        const after = LocalJobStore.open(path);
+        expect(
+          after.acceptMessage(job.id, {
+            ...body("B"),
+            directCommand: { person: PERSON },
+          }),
+        ).toMatchObject({ created: false });
+        after.close();
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
     it("hands a running job each message with the intent minted over it, takes the key again with the same command, and refuses it with another", () => {
       const store = openStore();
       try {

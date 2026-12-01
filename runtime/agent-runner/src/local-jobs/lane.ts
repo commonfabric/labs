@@ -462,8 +462,9 @@ const withHanded = (
  * own instructions, under what it keeps of its profile. It is given none of
  * the request's framing, context, pieces, attachments or result schema, nor
  * what the caller says of the task, which nothing labels. Its read ceiling
- * goes with its fabric session, since it can observe nothing of the person's
- * but account data and released values, which the harness admits by site. A
+ * is none, since it has no fabric session: it can observe nothing of the
+ * person's but account data and released values, which the harness admits by
+ * site. A
  * follow-up goes on from the run recorded at `options.continueFrom`, or else
  * starts with `options.earlierPrompts`.
  */
@@ -993,8 +994,10 @@ export class LocalJobLane {
   ): Promise<HarnessJobSpec> {
     const { store } = this.#options;
     let earlier = predecessor;
+    let root = predecessor;
     const handed: LocalJobAttachments[] = [];
     while (earlier?.browses === true) {
+      root = earlier;
       if (earlier.openedBy !== undefined) handed.unshift(earlier.openedBy);
       earlier = earlier.continues === undefined
         ? undefined
@@ -1004,11 +1007,21 @@ export class LocalJobLane {
     // The first task's tags and domains describe no later one.
     const { tags: _tags, domains: _domains, ...request } = first.request;
     const runRef = earlier?.report?.runRef;
+    // Starting afresh, it has every image the conversation was handed.
+    const images = [
+      root?.request ?? {},
+      ...handed,
+      ...(job.openedBy !== undefined ? [job.openedBy] : []),
+    ].flatMap(({ imageAttachments = [] }) => imageAttachments);
     return localJobSpecOf(
-      predecessor === undefined
-        ? first
-        : earlier === undefined
-        ? { ...first, request }
+      predecessor === undefined ? first : earlier === undefined
+        ? {
+          ...first,
+          request: {
+            ...request,
+            ...(images.length > 0 ? { imageAttachments: images } : {}),
+          },
+        }
         : { ...first, ...withHanded(job, handed), continues },
       profile,
       {

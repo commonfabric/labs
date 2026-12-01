@@ -3795,7 +3795,7 @@ code (`src/browsing/`, and the tools named below):
   it only beside a site: one a typed answer names, or behind a URL reference, or
   where a session is.
 - A **research agent** reads the web with `browse`, which has every operation
-  but `handoff`, `evaluate` (a script in the page) included, on the one
+  except `handoff`, including `evaluate` (a script in the page), on the one
   read-only session the main agent handed it. It opens no session and closes
   none.
 - A **logged-in agent** reads one locked-down session with `page`, which can

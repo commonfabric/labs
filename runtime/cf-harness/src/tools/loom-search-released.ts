@@ -96,6 +96,12 @@ export type LoomSearchReleasedToolOutput =
     status: "ok";
     hits: LoomReleasedHit[];
     missing: LoomMissingSource[];
+
+    /**
+     * Whether the search said it stopped short, so that hits beyond those it
+     * gave may exist and may release.
+     */
+    truncated: boolean;
     cfc: { observedLabel: IFCLabel };
   }
   | {
@@ -291,6 +297,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
     );
     // Everything the answer says is from a set the harness fixes, and the
     // values stay behind references.
+    const truncated = outputs.truncated === true;
     const reported: LoomReleasedHit[] = released.map((hit) => {
       const { ifc, release: { by }, ...value } = hit;
       return {
@@ -315,6 +322,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
       status: "ok",
       hits: reported,
       missing,
+      truncated,
       cfc: {
         observedLabel: {
           ...observed,
@@ -324,6 +332,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
               ...answerReleased(release, person, {
                 hits: reported.map(({ valueRef: _, ...rest }) => rest),
                 missing,
+                truncated,
               }),
             },
             ...released.flatMap(({ ifc }) =>

@@ -254,6 +254,35 @@ describe("actions", () => {
       });
     });
 
+    it("checks the element the checkers judged, and presses no key the host does not know", async () => {
+      const checked = await performBlindAction(deps(), {
+        action: "check",
+        session: shop,
+        node: nodeOn(shop, "@e4"),
+        goal: "accept the terms",
+      });
+      const sent = host.requests.length;
+      const unknown = await performBlindAction(deps(), {
+        action: "press",
+        session: shop,
+        node: nodeOn(shop, "@e4"),
+        key: "Hyper",
+        goal: "submit the search",
+      });
+
+      expect(checked).toMatchObject({ outcome: "performed" });
+      expect(host.operationsOn(shop).at(-1)).toEqual({
+        action: "check",
+        ref: "@e4",
+      });
+      expect(unknown).toMatchObject({
+        outcome: "refused",
+        step: "code-checks",
+        reason: expect.stringContaining("press takes one of the keys"),
+      });
+      expect(host.requests.length).toBe(sent);
+    });
+
     it("presses a key on the element the checkers judged", async () => {
       const outcome = await performBlindAction(deps(), {
         action: "press",
@@ -1219,6 +1248,24 @@ describe("actions", () => {
         expect(elsewhere.confidentiality).not.toContainEqual(sent);
       });
 
+      it(`is made only once the page has loaded over verified TLS, for a ${kind}`, async () => {
+        host.setTls(shop, false);
+        await sessions.perform(shop, { action: "snapshot", interactive: true });
+        const before = asksOf().length;
+        const unverified = await ask(shop);
+        host.setTls(shop, true);
+        await sessions.perform(shop, { action: "snapshot", interactive: true });
+        const verified = await ask(shop);
+
+        expect(unverified).toMatchObject({
+          outcome: "refused",
+          step: "code-checks",
+          reason: expect.stringContaining("verified TLS"),
+        });
+        expect(verified).toMatchObject({ outcome: "performed" });
+        expect(asksOf()).toHaveLength(before + 1);
+      });
+
       it(`is made again after a ${kind} they finished, and after a failure`, async () => {
         host.refuseNext(kind === "hand-off" ? "handoff" : "sign-in", {
           status: "failed",
@@ -1944,6 +1991,40 @@ describe("actions", () => {
   });
 
   describe("performSessionOpen()", () => {
+    it("opens no session on a URL reference this run does not hold, or for a context that may not go to the site", async () => {
+      const before = host.requests.length;
+      const unknown = await performSessionOpen(deps(), {
+        kind: "locked-down",
+        url: { token: "url-999" },
+        purpose: "look",
+      });
+      const someoneElses = await performSessionOpen(
+        deps({
+          pcConfidentiality: [
+            { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" },
+          ],
+        }),
+        {
+          kind: "locked-down",
+          url: { address: "https://bank.example/" },
+          purpose: "look",
+        },
+      );
+      const opened = await performSessionOpen(deps(), {
+        kind: "locked-down",
+        url: { address: "https://bank.example/" },
+        purpose: "look",
+      });
+
+      expect(unknown).toMatchObject({
+        step: "code-checks",
+        reason: expect.stringContaining("names nothing this run holds"),
+      });
+      expect(someoneElses).toMatchObject({ step: "code-checks" });
+      expect(opened).toMatchObject({ outcome: "performed" });
+      expect(host.requests.length).toBe(before + 1);
+    });
+
     it("opens a read-only session while the main agent holds nothing of the person's, asking nobody", async () => {
       const outcome = await performSessionOpen(deps(), {
         kind: "read-only",

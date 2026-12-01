@@ -683,6 +683,42 @@ describe("browsing tools", () => {
   });
 
   describe("answer", () => {
+    it("accepts a site the agent's results reported, and no other", async () => {
+      const handed = await open("read-only", "https://news.example/today");
+      const engine = engineFor(research(handed, { type: "site" }));
+      await engine.invokeBuiltinTool("browse", {
+        action: "get",
+        kind: "title",
+      });
+
+      const unseen = (await engine.invokeBuiltinTool("answer", {
+        value: SHOP,
+      })).output;
+      const seen = (await engine.invokeBuiltinTool("answer", {
+        value: "https://news.example",
+      })).output;
+
+      expect(unseen).toMatchObject({ status: "error" });
+      expect(seen).toMatchObject({ status: "ok" });
+    });
+
+    it("accepts no node reference on a session that has closed", async () => {
+      const name = await open("locked-down", `${SHOP}/`);
+      host.setElement(name, "@e3", PLAIN_LINK);
+      const answering = () =>
+        engineFor(loggedIn(name, { type: "node-ref" })).invokeBuiltinTool(
+          "answer",
+          { value: "@e3" },
+        );
+
+      const open_ = (await answering()).output;
+      await sessions.perform(name, { action: "session-close" });
+      const closed = (await answering()).output;
+
+      expect(open_).toMatchObject({ status: "ok" });
+      expect(closed).toMatchObject({ status: "error" });
+    });
+
     it("labels an answer by what checking its node reference told of the page, accepted or not", async () => {
       const name = await open("locked-down", `${SHOP}/`);
       host.setElement(name, "@e3", PLAIN_LINK);
@@ -2201,6 +2237,17 @@ describe("browsing tools", () => {
 
       expect(byIntent?.sessions.consent).toEqual({
         intents: [{ authorizedBy: "intent-1", prompt: "buy socks" }],
+        // The grant is of a want whose words are not the run's.
+        standingGrants: [],
+      });
+      expect(
+        mainBrowsingAccess(host, {
+          authorizedBy: "intent-1",
+          standingGrants: [grant],
+          person: PERSON,
+        }, "reorder socks")?.sessions.consent,
+      ).toEqual({
+        intents: [{ authorizedBy: "intent-1", prompt: "reorder socks" }],
         standingGrants: [grant],
       });
       expect(byIntent?.sessions.promptConfidentiality).toEqual({
@@ -2240,6 +2287,34 @@ describe("browsing tools", () => {
     it("cannot be made without the person's consent", () => {
       expect(() => scope({ consent: { intents: [], standingGrants: [] } }))
         .toThrow("without the person's consent");
+    });
+
+    it("refuses to name a new session as one the scope already has", async () => {
+      sessions = scope({ mintNameSuffix: () => "same" });
+      const first = await open("read-only", "https://news.example/");
+
+      expect(first).toBe("web-same");
+      expect(sessions.newSessionName("locked-down")).toBe("site-same");
+      expect(() => sessions.newSessionName("read-only")).toThrow(
+        "cannot be used",
+      );
+    });
+  });
+
+  describe("MemoryScopeRecord", () => {
+    it("joins a clause once however its atom's fields are ordered, and keeps a different one beside it", () => {
+      const record = new MemoryScopeRecord();
+      const atom = { type: CFC_ATOM_TYPE.User, subject: PERSON };
+      const reordered = { subject: PERSON, type: CFC_ATOM_TYPE.User };
+
+      record.join("site-1", [atom]);
+      record.join("site-1", [reordered]);
+      expect(record.labelOf("site-1")).toEqual([atom]);
+      record.join("site-1", [
+        webAccountDataAtom(PERSON, "https://bank.example"),
+      ]);
+      expect(record.labelOf("site-1")).toHaveLength(2);
+      expect(record.labelOf(undefined)).toEqual([]);
     });
   });
 });

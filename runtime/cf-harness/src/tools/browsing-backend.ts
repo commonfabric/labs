@@ -305,9 +305,11 @@ const READS: ReadonlySet<BrowserHostPageOperation["action"]> = new Set([
 
 /**
  * Performs `operation` on `session` and returns the tool's output: the
- * observation, labeled by the session, or the host's refusal. A result the
- * agent's ceiling does not admit is reported as having run, with nothing
- * of the page, and so is a refusal whose message the ceiling does not admit.
+ * observation, labeled by the session, or the host's refusal. A session
+ * whose content the agent's ceiling does not admit is refused before any
+ * operation. A result the ceiling does not admit, a refusal by the host
+ * included, is reported only as an operation that reached the session, with
+ * nothing of the page, not even whether the operation succeeded.
  * `options.ceiling` is the calling agent's, and `options.slot`, the answer a
  * subagent owes, records what the result reported, which is what that answer
  * may name.
@@ -339,12 +341,15 @@ export const performOnSession = async (
     ...(observedLabel !== undefined ? { cfc: { observedLabel } } : {}),
   });
   // An agent that may not observe the session's page learns nothing of it, not
-  // even how the host would answer. That it may not is a fixed fact, which
-  // carries the session's label.
-  const withheld = (page: BrowserHostPage | undefined) =>
+  // even how the host answered, only that an operation it sent reached the
+  // session, which may have changed what the page shows. That it may not is
+  // a fixed fact, which carries the session's label.
+  const withheld = (page: BrowserHostPage | undefined, reached: boolean) =>
     errorOutput(
       "above_ceiling",
-      "your ceiling does not admit what the session shows",
+      reached
+        ? "the operation reached the session, but your ceiling does not admit what the session now shows, so whether it succeeded is withheld"
+        : "your ceiling does not admit what the session shows",
       {
         confidentiality: sessions.confidentialityOf(
           sessions.session(session.name) ?? session,
@@ -353,7 +358,7 @@ export const performOnSession = async (
       },
     );
   if (!fits(sessions.contentConfidentialityOf(session, undefined))) {
-    return withheld(undefined);
+    return withheld(undefined, false);
   }
   if (!READS.has(operation.action)) {
     sessions.noteSent(
@@ -387,7 +392,7 @@ export const performOnSession = async (
           : truncate(result.message, "message"),
         { confidentiality },
       )
-      : withheld(page);
+      : withheld(page, true);
   }
   const confidentiality = sessions.contentConfidentialityOf(
     current,
@@ -395,7 +400,7 @@ export const performOnSession = async (
   );
   const observedLabel: IFCLabel = { confidentiality };
   if (!fits(confidentiality)) {
-    return withheld(result.page);
+    return withheld(result.page, true);
   }
   slot.notePage(result.page);
   let urlRef: string | undefined;

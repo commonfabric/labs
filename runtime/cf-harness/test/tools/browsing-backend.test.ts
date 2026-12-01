@@ -22,7 +22,10 @@ import { BrowsingSessions } from "../../src/browsing/sessions.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import type { BrowseToolInput } from "../../src/tools/browse.ts";
-import type { BrowsingToolOutput } from "../../src/tools/browsing-backend.ts";
+import {
+  type BrowsingToolOutput,
+  planSessionOperation,
+} from "../../src/tools/browsing-backend.ts";
 
 const PAGE = {
   url: "https://shop.example/cart",
@@ -204,6 +207,76 @@ describe("browsing-backend", () => {
         });
       }
       expect(host.operations).toEqual([]);
+    });
+
+    it("sends an evaluate of a script alone, and refuses one with another field or no script, and a script beside another action", async () => {
+      const host = new ScriptedBrowserHost();
+      const browse = await researchOn(host);
+
+      const refused = [
+        await browse({ action: "evaluate", script: "1", ref: "@e1" }),
+        await browse({ action: "evaluate", script: "" }),
+        await browse({ action: "evaluate" }),
+        await browse({ action: "snapshot", script: "1" }),
+      ];
+      const evaluated = await browse({
+        action: "evaluate",
+        script: "document.title",
+      });
+
+      expect(
+        refused.map((output) => output.status === "error" && output.message),
+      )
+        .toEqual([
+          "evaluate takes a script and nothing else",
+          "evaluate requires a script",
+          "evaluate requires a script",
+          "script does not apply to the snapshot action",
+        ]);
+      expect(evaluated).toMatchObject({ status: "ok" });
+      expect(host.operations).toEqual([
+        { action: "evaluate", script: "document.title" },
+      ]);
+    });
+
+    it("sends a press of a key the browser host knows, and refuses any other key", async () => {
+      const host = new ScriptedBrowserHost();
+      const browse = await researchOn(host);
+
+      const unknown = await browse({ action: "press", key: "F13" });
+      const known = await browse({ action: "press", key: "Tab" });
+
+      expect(unknown).toMatchObject({
+        status: "error",
+        code: "invalid_input",
+        message: expect.stringContaining("press requires one of the keys"),
+      });
+      expect(known).toMatchObject({ status: "ok" });
+      expect(host.operations).toEqual([{ action: "press", key: "Tab" }]);
+    });
+  });
+
+  describe("planSessionOperation()", () => {
+    it("returns an open of an address written as text, and an error for an open of a handle", () => {
+      expect(
+        planSessionOperation({
+          action: "open",
+          url: { text: "https://shop.example/" },
+        }),
+      ).toEqual({
+        operation: { action: "open", url: "https://shop.example/" },
+      });
+      expect(
+        planSessionOperation({ action: "open", url: { handle: "cfh:u:x" } }),
+      ).toEqual({ error: "open takes a url; this tool takes no handle" });
+    });
+
+    it("returns an error for a hand-off, and the call itself for a read", () => {
+      expect(planSessionOperation({ action: "handoff", reason: "sign-in" }))
+        .toMatchObject({ error: expect.stringContaining("never handed") });
+      expect(planSessionOperation({ action: "back" })).toEqual({
+        operation: { action: "back" },
+      });
     });
   });
 

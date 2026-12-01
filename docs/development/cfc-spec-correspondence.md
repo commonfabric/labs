@@ -642,8 +642,11 @@ person's words adds clauses, and what a site may receive is refused unless a
 rule names it, so each is fail-closed at the strict default. The agents'
 observing the person's account data and released values, and the main agent's
 acting, admit more at the strict default, with no default-off dial, so they do
-not satisfy step 4 above. They run wherever a job's browser host declares that
-it keeps sessions and the command host names the person. That condition keeps a
+not satisfy step 4 above. They run only for a job whose browser host declares that it keeps sessions,
+whose command host names the person, and which the runner added reading that
+consent, and only when the person consented to its words, by an intent the
+runner minted over them or a standing grant with exactly those words, and those
+words plainly ask for the web and for nothing of the person's own. That condition keeps a
 browser host or command host that predates sessions working as before, and is
 not a dial. Ian Hickson directed landing it this way, recorded here as a
 nonconforming semantic gap pending specs#113, on 2026-12-01, in these words as

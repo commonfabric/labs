@@ -137,11 +137,12 @@ export const mainBrowsingAccess = (
 ): Extract<BrowsingAccess, { role: "main" }> | undefined => {
   const { authorizedBy, person } = inputs;
   const grants = inputs.standingGrants ?? [];
-  const standingGrants = grants.length === 1 ? grants : [];
+  const standingGrants = grants.length === 1 && grants[0].text === prompt
+    ? grants
+    : [];
   if (
     person === undefined || prompt === undefined ||
-    (authorizedBy === undefined &&
-      !standingGrants.some((grant) => grant.text === prompt))
+    (authorizedBy === undefined && standingGrants.length === 0)
   ) {
     return undefined;
   }

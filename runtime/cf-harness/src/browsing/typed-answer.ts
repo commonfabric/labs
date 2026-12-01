@@ -141,7 +141,7 @@ export interface TypedAnswerResolvers {
   /** A site the agent saw reported by the browser host. */
   site(site: string): boolean;
 
-  /** A URL the agent saw, or a URL reference it was given. */
+  /** A URL reference (`urlRef`) a `get url` result gave the agent. */
   urlRef(written: string): string | undefined;
 
   /** A ref of an element of the agent's own session. */
@@ -275,7 +275,7 @@ const readRecord = (
   }
   const fields: [string, ReadLeaf][] = [];
   for (const name of names) {
-    if (!(name in value)) {
+    if (!Object.hasOwn(value, name)) {
       return `${where} needs its field ${name}`;
     }
     const read = readLeaf(
@@ -349,7 +349,7 @@ const resolveLeaf = async (
       const token = resolve.urlRef(text);
       return token !== undefined ? { value: token } : {
         error:
-          `${where} names no address a page of yours committed and no URL reference you were given`,
+          `${where} is no URL reference (urlRef) a get url result gave you`,
       };
     }
     case "node-ref": {
@@ -490,7 +490,7 @@ const leafJsonSchema = (leaf: TypedLeafSchema): JSONSchema => {
       return {
         type: "string",
         description:
-          "An address a page in your session committed, as its result reported it, or a URL reference a result gave you.",
+          "A URL reference (urlRef) exactly as a get url result gave it to you.",
       };
     case "node-ref":
       return {

@@ -11,11 +11,10 @@ import {
   typedAnswerSchemaHas,
 } from "../../src/browsing/typed-answer.ts";
 
-/** Resolvers that know one site, one address, and one element. */
+/** Resolvers that know one site, one URL reference, and one element. */
 const resolvers: TypedAnswerResolvers = {
   site: (site) => site === "https://shop.example",
-  urlRef: (written) =>
-    written === "https://shop.example/item/7" ? "url-1" : undefined,
+  urlRef: (written) => written === "url-1" ? written : undefined,
   nodeRef: (written) =>
     Promise.resolve(written === "@e3" ? "node-1" : undefined),
 };
@@ -68,6 +67,62 @@ describe("typed-answer", () => {
       expect(parseTypedAnswerSchema({ type: "enum", values: [] }).error)
         .toContain("enum");
     });
+
+    it("returns an error for a schema or a list's items that is not an object", () => {
+      expect(parseTypedAnswerSchema("boolean").error).toBe(
+        "an answer schema is an object with a type",
+      );
+      expect(
+        parseTypedAnswerSchema({ type: "list", items: "number" }).error,
+      ).toBe("a list's items: a value's schema is an object with a type");
+      expect(
+        schemaOf({ type: "list", items: { type: "number" }, maxItems: 3 }),
+      ).toEqual({ type: "list", items: { type: "number" }, maxItems: 3 });
+    });
+
+    it("returns an error for a record with no fields, more than 32, or another property", () => {
+      const fields = (count: number) =>
+        Object.fromEntries(
+          Array.from({ length: count }, (_, index) => [
+            `f${index}`,
+            { type: "boolean" },
+          ]),
+        );
+
+      expect(parseTypedAnswerSchema({ type: "record", fields: {} }).error)
+        .toBe("a record names 1 to 32 fields");
+      expect(
+        parseTypedAnswerSchema({ type: "record", fields: fields(33) }).error,
+      ).toBe("a record names 1 to 32 fields");
+      expect(
+        parseTypedAnswerSchema({
+          type: "record",
+          fields: fields(1),
+          note: "extra",
+        }).error,
+      ).toBe("a record takes only its fields, an object of values");
+      expect(parseTypedAnswerSchema({ type: "record", fields: [] }).error)
+        .toBe("a record takes only its fields, an object of values");
+      expect(schemaOf({ type: "record", fields: fields(32) })).toEqual({
+        type: "record",
+        fields: fields(32),
+      });
+    });
+
+    it("returns an error for a field name that starts with no letter or is longer than 64", () => {
+      const parse = (name: string) =>
+        parseTypedAnswerSchema({
+          type: "record",
+          fields: { [name]: { type: "number" } },
+        });
+
+      expect(parse("1st").error).toContain("a field name is a letter");
+      expect(parse("a".repeat(65)).error).toContain(
+        "a field name is a letter",
+      );
+      expect(parse("a".repeat(64)).error).toBeUndefined();
+      expect(parse("first_2").error).toBeUndefined();
+    });
   });
 
   describe("checkTypedAnswer()", () => {
@@ -91,7 +146,7 @@ describe("typed-answer", () => {
         shipped: "2026-11-19",
         size: "M",
         site: "https://shop.example",
-        page: "https://shop.example/item/7",
+        page: "url-1",
         buy: "@e3",
       }, resolvers);
 
@@ -125,7 +180,76 @@ describe("typed-answer", () => {
       ).toContain("finite number");
     });
 
-    it("returns an error for a site, an address, or an element the agent did not see", async () => {
+    it("returns an error for a list answer that is not a list or holds more than maxItems entries", async () => {
+      const schema = schemaOf({
+        type: "list",
+        items: { type: "number" },
+        maxItems: 2,
+      });
+
+      expect((await checkTypedAnswer(schema, 3, resolvers)).error).toBe(
+        "the answer is a list",
+      );
+      expect((await checkTypedAnswer(schema, [1, 2, 3], resolvers)).error)
+        .toBe("the answer holds at most 2 entries");
+      expect(await checkTypedAnswer(schema, [1, 2], resolvers)).toEqual({
+        value: [1, 2],
+      });
+    });
+
+    it("returns an error for a record answer that is not a record or lacks a field", async () => {
+      const schema = schemaOf({
+        type: "record",
+        fields: { ok: { type: "boolean" } },
+      });
+
+      expect((await checkTypedAnswer(schema, [true], resolvers)).error).toBe(
+        "the answer is a record",
+      );
+      expect((await checkTypedAnswer(schema, {}, resolvers)).error).toBe(
+        "the answer needs its field ok",
+      );
+      expect(await checkTypedAnswer(schema, { ok: true }, resolvers)).toEqual({
+        value: { ok: true },
+      });
+    });
+
+    it("returns an error for a record lacking a field named constructor, which every object inherits", async () => {
+      const schema = schemaOf({
+        type: "record",
+        fields: { constructor: { type: "boolean" } },
+      });
+
+      expect((await checkTypedAnswer(schema, {}, resolvers)).error).toBe(
+        "the answer needs its field constructor",
+      );
+      expect(
+        await checkTypedAnswer(schema, { constructor: true }, resolvers),
+      ).toEqual({ value: { constructor: true } });
+    });
+
+    it("returns the error of the first reference in a record or a list that names nothing the agent was given", async () => {
+      const record = schemaOf({
+        type: "record",
+        fields: { page: { type: "url-ref" }, n: { type: "number" } },
+      });
+      const list = schemaOf({ type: "list", items: { type: "url-ref" } });
+
+      expect(
+        (await checkTypedAnswer(record, { page: "url-2", n: 1 }, resolvers))
+          .error,
+      ).toContain("the answer's field page is no URL reference");
+      expect(
+        await checkTypedAnswer(record, { page: "url-1", n: 1 }, resolvers),
+      ).toEqual({ value: { page: "url-1", n: 1 } });
+      expect(
+        (await checkTypedAnswer(list, ["url-1", "url-2"], resolvers)).error,
+      ).toContain("the answer's entry 1 is no URL reference");
+      expect(await checkTypedAnswer(list, ["url-1", "url-1"], resolvers))
+        .toEqual({ value: ["url-1", "url-1"] });
+    });
+
+    it("returns an error for a site, a URL reference, or an element the agent was not given", async () => {
       expect(
         (await checkTypedAnswer(
           { type: "site" },
@@ -136,10 +260,10 @@ describe("typed-answer", () => {
       expect(
         (await checkTypedAnswer(
           { type: "url-ref" },
-          "https://evil.example/",
+          "https://shop.example/item/7",
           resolvers,
         )).error,
-      ).toContain("no address");
+      ).toContain("no URL reference (urlRef) a get url result gave you");
       expect(
         (await checkTypedAnswer({ type: "node-ref" }, "@e9", resolvers)).error,
       ).toContain("no element");
@@ -198,7 +322,7 @@ describe("typed-answer", () => {
       const entries = (count: number) =>
         Array.from({ length: count }, () => ({
           site: "https://shop.example",
-          page: "https://shop.example/item/7",
+          page: "url-1",
         }));
 
       expect((await checkTypedAnswer(schema, entries(25), resolvers)).error)
@@ -220,6 +344,62 @@ describe("typed-answer", () => {
         required: ["ok"],
         additionalProperties: false,
       });
+    });
+
+    it("returns an array of at most maxItems for a list, of records or of leaves", () => {
+      expect(
+        typedAnswerJsonSchema({
+          type: "list",
+          items: { type: "record", fields: { n: { type: "number" } } },
+          maxItems: 3,
+        }),
+      ).toEqual({
+        type: "array",
+        maxItems: 3,
+        items: {
+          type: "object",
+          properties: { n: { type: "number" } },
+          required: ["n"],
+          additionalProperties: false,
+        },
+      });
+      expect(
+        typedAnswerJsonSchema({
+          type: "list",
+          items: { type: "number" },
+          maxItems: 50,
+        }),
+      ).toEqual({ type: "array", maxItems: 50, items: { type: "number" } });
+    });
+
+    it("returns a string for a date, an enumeration, a site, and an element ref", () => {
+      expect(typedAnswerJsonSchema({ type: "date" })).toEqual({
+        type: "string",
+        description: "A calendar date as YYYY-MM-DD.",
+      });
+      expect(typedAnswerJsonSchema({ type: "enum", values: ["S", "M"] }))
+        .toEqual({ type: "string", enum: ["S", "M"] });
+      expect(typedAnswerJsonSchema({ type: "site" })).toEqual({
+        type: "string",
+        description:
+          "A site exactly as a result's page reported it, such as https://example.com.",
+      });
+      expect(typedAnswerJsonSchema({ type: "node-ref" })).toEqual({
+        type: "string",
+        description:
+          "A ref of an element of your session's current page, from your latest snapshot, such as @e12.",
+      });
+    });
+
+    it("returns a string described as a URL reference from get url, not an address, for a url-ref", () => {
+      const described = typedAnswerJsonSchema({ type: "url-ref" });
+
+      expect(described).toEqual({
+        type: "string",
+        description:
+          "A URL reference (urlRef) exactly as a get url result gave it to you.",
+      });
+      expect(JSON.stringify(described)).not.toContain("address");
     });
   });
 

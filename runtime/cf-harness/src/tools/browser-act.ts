@@ -24,16 +24,20 @@ import { isTypedDate } from "../browsing/typed-answer.ts";
 import { browsingCeilingOf, browsingInertLabel } from "../cfc-browsing.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
-/** What a `browser_act` call carries. */
+/**
+ * What a `browser_act` call carries. The harness checks only that a call's
+ * input is an object, so a field the tool reads as a reference or an address
+ * is whatever the model sent until the tool checks it.
+ */
 export interface BrowserActToolInput {
   session?: string;
   action?: string;
   node?: string;
   value?: unknown;
-  valueRef?: string;
+  valueRef?: unknown;
   key?: string;
-  url?: string;
-  urlRef?: string;
+  url?: unknown;
+  urlRef?: unknown;
   goal?: string;
 }
 
@@ -294,17 +298,21 @@ const parseRequest = (
     return { error: `${extra[0]} does not apply to ${action}` };
   }
   if (action === "open") {
-    if (input.url !== undefined && input.urlRef === undefined) {
-      return {
-        request: { action, session, goal, url: { address: input.url } },
-      };
+    const { url, urlRef } = input;
+    if (url === undefined && urlRef === undefined) {
+      return { error: "open takes a url or a urlRef" };
     }
-    if (input.urlRef !== undefined && input.url === undefined) {
-      return {
-        request: { action, session, goal, url: { token: input.urlRef } },
-      };
+    if (url !== undefined && urlRef !== undefined) {
+      return { error: "open takes a url or a urlRef, not both" };
     }
-    return { error: "open takes a url or a urlRef, not both" };
+    if (url !== undefined) {
+      return typeof url === "string"
+        ? { request: { action, session, goal, url: { address: url } } }
+        : { error: "url must be a string" };
+    }
+    return typeof urlRef === "string"
+      ? { request: { action, session, goal, url: { token: urlRef } } }
+      : { error: "urlRef must be a string" };
   }
   const { node } = input;
   if (typeof node !== "string" || node === "") {
@@ -342,9 +350,12 @@ const parseValue = (
   | { value?: undefined; error: string } => {
   const { value, valueRef } = input;
   if (valueRef !== undefined) {
-    return value === undefined
+    if (value !== undefined) {
+      return { error: "valueRef stands alone: give it, or a value, not both" };
+    }
+    return typeof valueRef === "string"
       ? { value: { kind: "ref", token: valueRef } }
-      : { error: "valueRef stands alone: give it, or a value, not both" };
+      : { error: "valueRef must be a string" };
   }
   if (typeof value === "number") {
     return Number.isFinite(value)

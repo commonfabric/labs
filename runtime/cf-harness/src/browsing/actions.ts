@@ -592,11 +592,13 @@ const performElevated = (
     if (before !== undefined) {
       return before;
     }
-    const release = releaseProblem(
-      deps.sessions,
-      deps.pcConfidentiality,
-      locked.session,
-    );
+    // What it sends the site: the main agent's context, and the person's state,
+    // which goes only to a page that loaded over verified TLS.
+    const sent = [
+      ...deps.pcConfidentiality,
+      webAccountDataAtom(deps.sessions.person, locked.site),
+    ];
+    const release = releaseProblem(deps.sessions, sent, locked.session);
     if (release !== undefined) {
       return release;
     }
@@ -632,7 +634,7 @@ const performElevated = (
       deps.sessions.session(request.session) ?? locked.session;
     // The page may have changed while the checkers ran.
     const refusal = checked.refusal ??
-      releaseProblem(deps.sessions, deps.pcConfidentiality, current()) ??
+      releaseProblem(deps.sessions, sent, current()) ??
       declinedBefore();
     if (refusal !== undefined) {
       return {

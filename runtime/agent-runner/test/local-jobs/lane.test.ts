@@ -2130,6 +2130,47 @@ describe("local-jobs/lane", () => {
         ]);
       });
 
+      it("hands an ordinary job that starts afresh, after jobs that all browsed, every image the conversation was handed", async () => {
+        const image = (byte: string) => ({
+          mediaType: "image/png" as const,
+          base64: byte,
+        });
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        let id = enqueue("a", {
+          ...DECLARED,
+          imageAttachments: [image("ROOT")],
+        });
+        for (
+          const [index, message, images] of [
+            [0, "Now buy red ones online.", [image("AAAA")]],
+            [1, "What's on my calendar?", [image("BBBB")]],
+          ] as const
+        ) {
+          (await nextRun(index)).settle(done);
+          await reached(store, id, "completed");
+          store.acceptMessage(id, {
+            caller: "cfs:weaver",
+            idempotencyKey: message,
+            message,
+            imageAttachments: [...images],
+            directCommand: { person: "did:key:zPerson" },
+          });
+          lane.kick();
+          id = store.get(id)!.continuedBy!;
+        }
+        const run = await nextRun(2);
+
+        expect(run.spec.continueFrom).toBeUndefined();
+        expect(run.spec.imageAttachments).toEqual([
+          image("ROOT"),
+          image("AAAA"),
+          image("BBBB"),
+        ]);
+      });
+
       it("fails a job whose conversation cannot be read, and goes on", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,
