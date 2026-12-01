@@ -1082,9 +1082,10 @@ running the case by itself is what produces the green.
 `patterns/integration/cfc-browser-helpers.ts` is the browser
 instance. It returns when the expected text is already present, which is what
 an idempotent re-entry wants and what a case whose expected text is also an
-initial state must not have: that case passes having clicked nothing. Such a
-case wants an expectation only its own click can produce, or wants to be one
-case with whichever case produces it.
+initial state, or part of one, must not have: that case clicks nothing. Text is
+present when the element contains it, so an initial "not shared" satisfies a
+wait for "shared". A case of either kind wants an expectation only its own click
+can produce, or wants to be one case with whichever case produces it.
 
 The setup wait in
 `patterns/integration/sqlite-read-clearance-multi-runtime.test.ts` is

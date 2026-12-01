@@ -52,6 +52,7 @@ import {
   PiecesController,
 } from "./pieces-controller.ts";
 import {
+  clickCfButton,
   clickCfButtonAndWaitForText,
   readTextProbe,
   settleView,
@@ -184,12 +185,12 @@ describe(
         identity: owner,
       });
       await waitForRuntimeIdle(ownerPage);
-      await clickCfButtonAndWaitForText(
-        ownerPage,
-        "#owner-share-button",
-        "#owner-share-status",
-        "shared",
-      );
+      // The status starts as "not shared", which contains "shared", so the
+      // click is unconditional and the wait is for the whole text.
+      await clickCfButton(ownerPage, "#owner-share-button");
+      await waitForSettledText(ownerPage, "#owner-share-status", "shared", {
+        exact: true,
+      });
       await clickCfButtonAndWaitForText(
         ownerPage,
         "#owner-record-button",
