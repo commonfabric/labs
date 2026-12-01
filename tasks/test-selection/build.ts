@@ -664,6 +664,7 @@ export function readReport(
         ...(committedOn === undefined ? {} : { committedOn }),
         source: where.source,
         place: where.place,
+        dirty: group.context.dirty,
         ...(job === undefined ? {} : { ci: job }),
         // A cost predicts what a lane will spend running this test again,
         // and only a passing execution measures that. A failure ended

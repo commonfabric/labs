@@ -384,6 +384,18 @@ describe("build", () => {
       expect(read.observations[0]!.durationMs).toBeUndefined();
     });
 
+    it("says which of its observations ran with uncommitted changes", () => {
+      for (const dirty of [true, false]) {
+        const local = context({ env: "local", branch: "fix-writes", dirty });
+        delete local.ci;
+        const read = readReport(
+          stored(LOCAL_NAME, local, [record()]),
+          NO_ALIASES,
+        );
+        expect(read.observations.map((seen) => seen.dirty)).toEqual([dirty]);
+      }
+    });
+
     it("keeps a failed execution as an observation all the same", () => {
       // Its duration is left out of the cost; the execution itself is
       // what the churn and flake terms are counted from.
