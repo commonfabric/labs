@@ -10,7 +10,8 @@ that keeps a list the index is computed from the Topics, so that run reads every
 Topic and leaves one commit per Topic behind, on every read. On a board that
 keeps a collection the index is the rows of the board's listing query, and a row
 holds a `topic` reference beside the listing's scalars, so the Topic's address
-is read with `--select topic@,title` (`references/naming.md`).
+is read with `--step --select topic@,title` (`references/naming.md`): the rows
+are a query's result, which `--step` waits for.
 
 Take a Topic's address from `deno task -q topics show` unchanged as `TOPIC`;
 canonical references compose directly into later commands. The space prefix

@@ -10,9 +10,7 @@
  * as end to end, and a regression lands on the segment that caused it.
  *
  * Two further segments measure the Topics derivations rather than the
- * navigation over them, for the browser tier of
- * `docs/plans/topics-computation-cost.md`. `comment` is a warm update: sending
- * a comment on an open topic, which moves that topic's comment count and last
+ * navigation over them. `comment` is a warm update: sending a comment on an open topic, which moves that topic's comment count and last
  * activity. `backlink` opens the topic the most siblings cite and waits for the
  * rows its backlink derivation produces, which the `crossref` segment above
  * cannot measure — that one follows a citation outward from the newest seeded

@@ -119,8 +119,10 @@ Items 1 and 2, and decisions 13 and 14, are not yet reconciled with this
 decision. Read as an elaboration of it they would give the wrong input contract
 for decision 14 and #7439. Reconciling them is its own stage, and is not done
 here. The 2026-09-17 entry above settles the `boardNames` third of it for
-Topics and nothing more: `mentionable` and `boardCrossrefs` are untouched, and
-the exemplar's member still takes the tables it always took.
+Topics. The Topics board's move to an indexed collection removes
+`boardCrossrefs` as well: a Topic takes the board's collection as one input,
+`board`, and asks it for the Topics that mention it. `mentionable` is
+untouched, and the exemplar's member still takes the tables it always took.
 
 [The lenient-naming experiment record](../history/plans/collection-naming-lenient-naming-experiment-2026-09-14.md)
 holds the evidence behind the decision: a member reading its name through the
@@ -171,8 +173,8 @@ The deployed board and every topic on it run this source as of 2026-10-06, and
    and comments in `naming.ts` and `topic.tsx` say otherwise. The fix is a
    row-shape change: the `comparable` marker was measured to leave the document
    and byte counts unchanged. It touches the same inputs decision 14 touches,
-   so the two belong in one pass. `boardNames` is no longer among them on a
-   Topic; `boardCrossrefs` and `mentionable` are.
+   so the two belong in one pass. On a Topic, `boardNames` and
+   `boardCrossrefs` are gone and `mentionable` remains.
 
 3. **The `naming` declaration has no reader** (#6986, #6994). Every collection
    publishes `NamingPolicy`; nothing consumes it. Member resolution applies no
@@ -267,10 +269,12 @@ ruled. A later reversal is a decision recorded here, not a discovery.
     reason not to.** Ruled 2026-09-06. A member reaches its board's derived
     tables as an argument the board wires at creation, and a board writes a
     member's result but never a member's argument — so each new such input
-    needs one `cf piece link` per existing member. Three inputs now do:
-    `mentionable`, `boardCrossrefs`, `boardNames`. Decision 13 accepted that
-    cost for the third on the grounds that the first had already paid it,
-    which is a coincidence used as a precedent.
+    needs one `cf piece link` per existing member. Three inputs did when this
+    was ruled: `mentionable`, `boardCrossrefs`, `boardNames`. Decision 13
+    accepted that cost for the third on the grounds that the first had
+    already paid it, which is a coincidence used as a precedent. A Topic now
+    takes two inputs its board wires at creation, `mentionable` and the
+    board's collection, `board`.
 
     The ruling is that a member taking one input naming its board, and
     deriving the tables from it, is the design to pursue, and that the
@@ -329,7 +333,7 @@ Scope: `patterns/product/collection-naming/` (new): `naming.ts`, `board.tsx`,
    `shortName` with a default, so a board holding older members still reads
    whole.
 7. The exemplar item renders its own name from the board's names table,
-   wired at creation the way Topics wires `boardCrossrefs`; an item without
+   wired at creation the way Topics wires `mentionable`; an item without
    the wiring shows no name and does not fail.
 8. The board publishes `naming`: `{ name?, policy: { unique, permanent,
    reuse, allocator }, compact }`. `compact` is reserved: it declares that the

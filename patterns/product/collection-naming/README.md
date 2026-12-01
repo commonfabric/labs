@@ -106,11 +106,14 @@ empty.
 
 ## The mention universe: `mentionable.ts`
 
-The one derivation both this exemplar and the Topics board build their mention
-universe with. `mentionableIndex` reads three display strings off each member —
-its display name, its title, and its own `shortName` — and returns one document
-of `MentionableRow` copies, each carrying the member itself as an unread
-reference under the `piece` key;
+The derivation this exemplar builds its mention universe with, and the row shape
+the Topics board's universe takes. The Topics board does not run the derivation:
+its universe is the rows of a query over its collection, which selects the same
+three strings beside the member's reference ([Topics](#topics) below).
+`mentionableIndex` reads three display strings off each member — its display
+name, its title, and its own `shortName` — and returns one document of
+`MentionableRow` copies, each carrying the member itself as an unread reference
+under the `piece` key;
 [the mentionable convention](../../../docs/common/conventions/mentionable.md) is
 what the editors consume it through. `mentionableRowsOf` is the per-member
 projection on its own, over any list of cells.
