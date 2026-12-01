@@ -665,8 +665,9 @@ with them.
 - **Outcome:** recorded in `addRequests`: `done`, or `refused` with a `reason`
   for a person to read. A direct room's refusal also carries the `code`
   `direct-room`, which stays the same whatever the `reason` says; the others
-  carry none. An add the stream doesn't admit, as one without the gesture,
-  records nothing.
+  carry none. An add sent without the gesture admits no one: granting access
+  requires a trusted gesture, so it records `refused`, with a `reason` that
+  says so.
 - **Delivery:** a `done` add carries `delivery`, how the person was told of
   the room: `offered`, handed to the manager's event that sends it to the
   share inboxes their profiles point at, which says nothing of whether any
