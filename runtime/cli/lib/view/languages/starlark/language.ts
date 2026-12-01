@@ -25,6 +25,8 @@ export const starlarkLanguage: Language = {
 
   commentLinesAreInert: true,
 
+  docCommentsAreStatements: true,
+
   input: { kind: "text", decoder: utf8Decoder },
 
   metadata: {

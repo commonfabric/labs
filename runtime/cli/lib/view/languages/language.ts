@@ -355,6 +355,10 @@ export interface Language {
    * attributes that macros and documentation tests read. */
   readonly docCommentsAreCode?: boolean;
 
+  /** Whether a doc comment is a statement, as a Python docstring is, so that a
+   * block may hold nothing else. */
+  readonly docCommentsAreStatements?: boolean;
+
   /**
    * Whether every value is a literal, such as a number or a quoted string, so
    * that a bare word cannot stand where a value does, as in TOML and JSON. A

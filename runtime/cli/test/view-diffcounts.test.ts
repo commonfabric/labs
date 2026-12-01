@@ -1361,6 +1361,53 @@ describe("diffcounts", () => {
       ).toEqual(Array(6).fill(false));
     });
 
+    it("returns true when a Python docstring that is the whole of a body is edited, and false when it is removed or replaced", async () => {
+      const exception = ["class Gone(Exception):", '    """Gone."""'];
+      const nested = [
+        "class Store:",
+        "    def get(self):  # note",
+        '        """Get.',
+        "",
+        '        Again."""',
+        "",
+        "    def put(self):",
+        '        """Put."""',
+        "        go()",
+      ];
+      const without = (lines: readonly string[], ...dropped: number[]) =>
+        lines.filter((_, index) => !dropped.includes(index));
+      expect(
+        await commentOnly(
+          {
+            path: "edited.py",
+            before: exception,
+            after: [exception[0], '    """Gone', "", '    now."""'],
+          },
+          {
+            path: "nested.py",
+            before: nested,
+            after: nested.with(2, "        '''Get one.").with(
+              4,
+              "        Twice.'''",
+            ),
+          },
+          { path: "other.py", before: nested, after: without(nested, 7) },
+          { path: "gone.py", before: exception, after: without(exception, 1) },
+          { path: "inner.py", before: nested, after: without(nested, 2, 3, 4) },
+          {
+            path: "replaced.py",
+            before: [...exception, "x = 1"],
+            after: [exception[0], "    # Gone.", "x = 1"],
+          },
+          {
+            path: "rules.bzl",
+            before: ["def rule():  # note", '    """Makes."""'],
+            after: ["def rule():  # note"],
+          },
+        ),
+      ).toEqual([true, true, true, false, false, false, false]);
+    });
+
     it("returns true for an empty line added inside a block comment, and false for one added between comments", async () => {
       expect(
         await commentOnly(
