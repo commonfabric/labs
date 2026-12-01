@@ -278,6 +278,44 @@ test("verifyCompaction passes when the space has no ACL document", async () => {
   }, { withAcl: false });
 });
 
+test("verifyCompaction passes on a run that compacted a document whose id is the ACL document's in other letter case", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "compaction-verify-" });
+  try {
+    const store = `${dir}/work.sqlite`;
+    const backup = `${dir}/backup.sqlite`;
+    const result = `${dir}/result.sqlite`;
+    await buildStore(store);
+    const variant = `of:${SPACE.toUpperCase()}`;
+    const engine = await open({ url: toFileUrl(store) });
+    for (let n = 0; n < 3; n++) {
+      applyCommit(engine, {
+        sessionId: "s:b",
+        commit: commit(n + 1, [{
+          op: "set",
+          id: variant,
+          value: { value: n },
+        }]),
+      });
+    }
+    close(engine);
+    await Deno.copyFile(store, backup);
+
+    const run = await compactStore({
+      store,
+      out: result,
+      selection: { prefixes: ["of:"] },
+      keepPayloadsMs: 0,
+      runId: "first",
+    });
+
+    assert(run.report.largest.some((plan) => plan.id === variant));
+    const verification = verifyCompaction({ result, against: backup });
+    assertEquals(failing(verification), []);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 test("verifyCompaction passes when the ACL document is a tombstone the run left alone, and catches it moved", async () => {
   await withCompacted(async ({ backup, result, dir }) => {
     const verification = verifyCompaction({ result, against: backup });
