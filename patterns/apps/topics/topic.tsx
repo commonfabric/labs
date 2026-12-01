@@ -413,13 +413,16 @@ export interface TopicInput {
 
   /** How many comments there are to read, retracted ones excluded. The verb
    * that adds or retracts a comment keeps it in the same write, so the
-   * board's index reads it without running the topic. */
+   * board's index reads it without running the topic. A writer on an older
+   * topic module does not keep it, so the stored count is current once every
+   * writer runs this one. */
   commentCount?: Writable<number | Default<0>>;
 
   /** The newest of creation, the last body save, the last rename, and every
    * comment's and link's stamps, edits and retractions included. The verb that
    * makes a stamp keeps it in the same write, so the board's index reads it
-   * without running the topic. */
+   * without running the topic. A writer on an older topic module does not
+   * keep it, so the stored time is current once every writer runs this one. */
   lastActivityAt?: Writable<number | Default<0>>;
 
   /** The board's mention universe — what the body editor autocompletes
@@ -585,6 +588,18 @@ export interface MentionedByRow {
   topic: OpaqueCell<TopicSummary>;
   title: string | null;
 }
+
+/**
+ * What a query reports about its failure, or the empty string when it has
+ * not failed. The query writes its failure as a message; anything else is
+ * rendered as `String()` renders it.
+ */
+const queryErrorText = (error: unknown): string =>
+  error === undefined || error === null
+    ? ""
+    : error instanceof Error
+    ? error.message
+    : String(error);
 
 /**
  * What the body editor's `@`-mention autocomplete needs of a mention
@@ -822,12 +837,11 @@ export interface TopicOutput extends TopicPiece {
    * silently absent.
    *
    * Nothing needs that today. A board names a member by writing the piece into
-   * its namespace, and every path that does so builds the piece inside the
-   * verb (`addTopic`, the browser composer) or resolves it out of the board's
-   * collection (`backfillNames`); none of them takes a Topic as an argument, so
-   * none reads one through a state schema. Cell-wrapping these two would buy
-   * the capability at the cost of a `scope changed` break on every deployed
-   * Topic, so it waits for a verb that needs it.
+   * its names map, and every path that does so builds the piece inside the
+   * verb (`addTopic`, the browser composer); none of them takes a Topic as an
+   * argument, so none reads one through a state schema. Cell-wrapping these
+   * two would buy the capability at the cost of a `scope changed` break on
+   * every deployed Topic, so it waits for a verb that needs it.
    */
   editingBody: PerSession<boolean>;
   titleDraft: PerSession<Writable<string>>;
@@ -853,6 +867,12 @@ export interface TopicOutput extends TopicPiece {
    * this gives them one.
    */
   referencesDraft: PerSession<Writable<TopicMentionRefMap>>;
+
+  /** Why the board's collection did not say which topics mention this one, or
+   * the empty string when it did, or when no board is wired in. While it
+   * holds a message, `referencedBy` lists none because the question failed,
+   * not because nothing mentions the topic. */
+  referencedByError: string;
 
   /** Rename the topic. Requires `agentName` and returns the persisted title
    * with its attribution. This direct-address verb stays outside the board's
@@ -2600,8 +2620,11 @@ export default pattern<TopicInput, TopicOutput>(
     //
     // HACK, as elsewhere in this pattern: the rows hold references, and the
     // assertion states what a consumer following one receives.
-    // A topic wired to no board has no database to ask, and its query settles
-    // with an error and no rows.
+    //
+    // A topic wired to no board has no database to ask, so its query is not
+    // run and holds neither rows nor an error: the topic shows no inbound
+    // references. A query that is run and fails holds an error and no rows,
+    // which the topic reports as a failure rather than as no references.
     const mentionedBy = (board as TopicBoard).query<MentionedByRow>(
       MENTIONED_BY_SQL,
       {
@@ -2625,6 +2648,8 @@ export default pattern<TopicInput, TopicOutput>(
       }))
     );
     const hasReferences = backlinks.length > 0;
+    const backlinksError = computed(() => queryErrorText(mentionedBy.error));
+    const backlinksFailed = backlinksError !== "";
     // Only what THIS pattern owns is offered for removal. The union `mentions`
     // also carries the editor's map and the link resolutions, and a control
     // here could not honestly retract either: a mention in the prose is removed
@@ -2980,6 +3005,19 @@ export default pattern<TopicInput, TopicOutput>(
                 </cf-card>
               )
               : null}
+            {backlinksFailed
+              ? (
+                <cf-card>
+                  <cf-vstack gap="2">
+                    <cf-heading level={5}>Referenced by</cf-heading>
+                    <cf-alert status="error">
+                      The board did not say which topics mention this one:{" "}
+                      {backlinksError}
+                    </cf-alert>
+                  </cf-vstack>
+                </cf-card>
+              )
+              : null}
 
             {/* ── References made outside the prose (the `mention` verb) ── */}
             {hasMentioned
@@ -3072,6 +3110,7 @@ export default pattern<TopicInput, TopicOutput>(
       linkLabelDraft,
       linkKindDraft,
       referencesDraft,
+      referencedByError: backlinksError,
       startEditTitle,
       saveTitle,
       cancelEditTitle,

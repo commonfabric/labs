@@ -374,9 +374,16 @@ export interface TopicListing {
    * collection holds no number for. */
   shortName: string;
   createdAt: number;
+
+  /** How many of the topic's comments are not retracted, as the topic stores
+   * the count, or 0 where it stores none. The topic's own verbs keep the
+   * count and a writer on an older topic module does not, so it is current
+   * once every writer runs the current one. */
   commentCount: number;
 
-  /** When the topic was last active, or 0 where it stores no such time. */
+  /** When the topic was last active, or 0 where it stores no such time. Kept
+   * the way `commentCount` is, so it is current once every writer runs the
+   * current topic module. */
   lastActivityAt: number;
 
   /** Who filed the topic, as the create stored it: `person`, `agent` or

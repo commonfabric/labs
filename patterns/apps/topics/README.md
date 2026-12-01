@@ -250,7 +250,10 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   (`MENTIONED_BY_SQL` in `topic.tsx`), and publishes the answer as
   `referencedBy`: every topic that mentions it, once, never itself, in filing
   order, up to two hundred. A reader that wants more of the graph asks the same
-  tables through the board's `board` handle.
+  tables through the board's `board` handle. When the collection fails the
+  question, the topic publishes the failure as `referencedByError` beside an
+  empty `referencedBy`, and its page shows it under "Referenced by"; a topic
+  wired to no board asks nothing and reports no failure.
 
   `topics_mentioned` follows a `mention` or `unmention` as soon as it commits.
   `topics_mentions` follows the topic's derivation, which runs when something
