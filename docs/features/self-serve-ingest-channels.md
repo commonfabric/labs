@@ -758,9 +758,8 @@ straight around the bound built to stop it.
 
   Binding data-plane acceptance to the current ACL on every POST would close
   the window instead of bounding it. A lazy re-check on the per-POST last-seen
-  bump would do it at no hot-path cost; it is not taken here because it also
-  means a user narrowing their own ACL stops their own beacon, which deserves a
-  deliberate decision rather than arriving as a side effect.
+  bump would do it at no hot-path cost. A user narrowing their own ACL would
+  then also stop their own beacon.
 - **Marks cannot name the channel that produced them.** `custodyIngest` is
   passed `{ channel: registration.space, audience: registration.installId }`
   (`ingest.utils.ts:286-289`), while `VouchedChannel.channel` is documented as
@@ -769,8 +768,7 @@ straight around the bound built to stop it.
   by `audience`, so this is not fatal — but "which records arrived under the
   token I just revoked?" is unanswerable for a revoked-then-recreated channel
   reusing an `installId`. Recording the channel id on the mark is the fix; it
-  changes a cross-repo provenance field and so is **not** taken unilaterally
-  here.
+  changes a cross-repo provenance field.
 - **Vouching authority is downgraded.** "Vouched" today means an operator ran a
   script on the deployed host. After this it means some DID that held OWNER on
   some space asked for one. The mark does not change; what it attests does.

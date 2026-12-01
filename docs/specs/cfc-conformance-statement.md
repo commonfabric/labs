@@ -526,7 +526,7 @@ dials.
   `computed:` cells, stream entry documents and compilation-cache documents
   from the writer-fit refusal at every rung; the meta seam's residual, a
   runtime write of label-derived data arriving unlabeled, is `SC-55`'s
-  accepted residual, and for the others a declaration that reaches such a
+  open residual, and for the others a declaration that reaches such a
   document stays a read floor and stops being a write ceiling, as the same
   section states.
 - A served run is measured as any run is: its whole join fits a target by

@@ -1764,14 +1764,14 @@ That reduction is what makes the fabric-side read safe to allow. The schema a
 piece declares was authored by someone other than this run — quite possibly a
 person — and prose, values, and definition names do not cross the line at all.
 
-**Property names are the residual channel, accepted deliberately.** They are
-author-chosen text, and after the reduction above they are the only such text in
-the output. They cross because they have to: an agent handed a reference cannot
-write a line of code over the data without the names of its fields, which is the
-entire purpose of this tool. So the honest statement is not that no authored
-text crosses, but that exactly one kind does — the kind that carries structure —
-and that a reader of a reported schema should treat property names as coming
-from whoever wrote the schema.
+**Property names are the residual channel.** They are author-chosen text, and
+after the reduction above they are the only such text in the output. They cross
+because they have to: an agent handed a reference cannot write a line of code
+over the data without the names of its fields, which is the entire purpose of
+this tool. So the honest statement is not that no authored text crosses, but
+that exactly one kind does — the kind that carries structure — and that a reader
+of a reported schema should treat property names as coming from whoever wrote
+the schema.
 
 Being the one channel that crosses, they are also the one channel that is
 bounded. At most 200 properties of a single object are named, a property name

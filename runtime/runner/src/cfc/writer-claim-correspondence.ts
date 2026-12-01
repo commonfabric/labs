@@ -24,10 +24,10 @@
  * schema emitted by the same compile as the writer, so exact holds wherever
  * stamping is genuine), so the tolerance never widens who can create
  * authority — only how an already-minted stamp meets an aged spelling.
- * Residual: at the reconcile-adoption edge, a hostile verified module whose
- * forged path differs from a stored unstamped claim's by one leading segment
- * is accepted where before it needed the exact spelling — a marginal widening
- * of the pre-existing path-forgeability that #4871's mint-time identity
+ * Open problem: at the reconcile-adoption edge, a hostile verified module
+ * whose forged path differs from a stored unstamped claim's by one leading
+ * segment is accepted where before it needed the exact spelling. This widens
+ * the pre-existing path-forgeability that #4871's mint-time identity
  * binding closes at the source for newly engine-minted claims (aged unstamped
  * claims remain compatibility state), with authenticated `piece setsrc`
  * delegation carrying authority across legitimate updates.

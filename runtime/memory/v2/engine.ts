@@ -4523,7 +4523,7 @@ const isUnstampedEffectIntent = (
  *   by the WELL-KNOWN doc id (the id is the declaration — a producer
  *   cannot forget it); derived-class only — an authored write carrying
  *   the sentinel (a client authoring into its own instance,
- *   protocol.md §1's accepted intrusion class) is stored as-is.
+ *   protocol.md §1's intrusion class) is stored as-is.
  *
  * - **nonce dedupe on APPEND-shaped patches** — an appended intent whose
  *   nonce already exists in the STORED instance value is dropped from
@@ -9115,10 +9115,9 @@ const applyCommitTransaction = (
   // rides the consequenced flag alone. The STORED value is the floor,
   // exactly as in the model (`commitWave`'s `let wm =
   // st.eventWatermark`): the recompute never lowers it, so a derived
-  // producer that wrote a too-high watermark is trusted — the accepted
-  // single-deriver threat posture (only the lease holder commits
-  // derived; watermark forgery is protocol.md §1's accepted authored
-  // intrusion, and this is its derived twin).
+  // producer that wrote a too-high watermark is trusted. This is the derived
+  // twin of the watermark forgery that protocol.md §1's threat model records
+  // as an open problem.
   if (commitClass === "derived") {
     maintainStreamEventWatermarks(engine, branch, seq, sessionId, revisions);
   }

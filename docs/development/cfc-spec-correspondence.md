@@ -141,8 +141,8 @@ The vocabulary:
    `FORMALIZATION.md`, `THEOREM-MAP.md`, `COVERAGE.md`, `MODULE-INDEX.md`
    when the module map changes, `PROOF-ROADMAP.md` when the frontier does, and
    the chapter's own formal-correspondence note, which is where a reader of
-   the prose meets the proof. A residual the ruling accepts is a theorem under
-   an explicit hypothesis; a cryptographic assumption is prose beside an
+   the prose meets the proof. A residual the ruling leaves open is a theorem
+   under an explicit hypothesis; a cryptographic assumption is prose beside an
    abstracted definition, never a theorem; a variant the ruling rejects is a
    `decide`-checked counterexample in the examples module. Deferring a
    proof is the exception, taken when the model the rule needs does not exist

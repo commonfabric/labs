@@ -5108,7 +5108,7 @@ describe("stage D seal-into-wave", () => {
     await wave2.settled();
     expect(outcome2.dispositions[0]).toEqual({ kind: "dropped" });
     expect(outcome2.requeuedEventIds).toEqual([]);
-    // The forged/raced authored value stands (accepted threat model).
+    // The forged/raced authored value stands (protocol.md §1's open problem).
     const stored = Engine.readState(engine, { id: wmLink.id });
     expect(stored?.document).toEqual({ value: { seq: 999 } });
   });

@@ -110,7 +110,7 @@ These routes are privileged but are not changed in this pass:
 
 ## Remaining Gaps
 
-- There is no replay cache. The request proof is not trying to prevent replay
+- There is no replay cache, so the request proof does not prevent replay
   of captured HTTP messages. Toolshed expects TLS to keep an attacker from
   observing and replaying a request on the wire. If a complete valid request is
   obtained some other way, it can be replayed until the proof expires. Short

@@ -24,7 +24,7 @@ does:
   gap, dashed gray intended.
 - **Threats** are red-ringed hexagons, numbered, in three kinds: amber for a
   vector a named piece of planned work closes, green for one CFC holds today,
-  gray with a person glyph for one CFC cannot close and people and process hold.
+  gray with a person glyph for one that is open and CFC alone cannot close.
 
 Line kinds distinguish opaque handles (dashed light blue, the "route what you
 never hold" idea), model-visible bytes, labeled values inside the base,

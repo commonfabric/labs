@@ -69,6 +69,11 @@ to `docs/history/`. The rules that bite most often:
 
 ## Engineering principles and coding style
 
+Every security problem is in scope, whether you are writing or reviewing. Fix
+it, or file it as an open problem if the change at hand cannot fix it. A
+document, comment, or historical record that says a weakness is accepted,
+deliberate, or out of scope is not a reason to leave it.
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read

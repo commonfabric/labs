@@ -348,8 +348,8 @@ into (the watermark doc too).
 - T12.Q4 — The authored write into the derived-output doc: admitted
   or rejected? What happens next wave? What does this mean the
   single-deriver invariant does and does NOT protect against?
-- T12.Q5 — The forged watermark write: possible? Accepted? Under
-  what ruling, and what would tightening require?
+- T12.Q5 — The forged watermark write: possible? What would
+  tightening require?
 - T12.Q6 — Speculative divergence (clock/randomness in the
   handler): what class of problem is this, and how does it
   resolve?
@@ -443,18 +443,16 @@ derives authoritatively and pushes.
 **Run 2026-08-03** — six Sonnet trace runners (two traces each),
 Fable adjudication. Verdicts: T1, T6, T7, T10 COMPLETE; T2 F(1);
 T3 G(3); T4 G(5); T5 G(1); T8 G(1); T9 F(1); T11 F(1) C(2);
-T12 G(1)→adjudicated COMPLETE. Adjudication deltas: T12.Q5's GAP
-downgraded — "tightening is future work" is an explicit deferral,
-which per §1 rule 5 IS the answer (the question's wording invited
-the over-report); T9.Q1's counter mismatch and T11.Q1's missing
-`actingSession` were CONTRADICTIONS with a determined direction and
-are FIXED in the docs alongside this fold; T11.Q7 reconciled
-(hook notifies, ACTIVE criteria decide — serving-loop §1). The
-run's findings became ledger items **LT1–LT9** (§6) — **all RULED
-2026-08-03, same day**, folded into the governing docs in one
-batch; the affected cells below carry the ruled answers. Answers
-are compressed to essence + citations; a re-run diffs against
-these.
+T12 G(1). Adjudication deltas: T12.Q5's GAP stays open — what
+tightening requires is unanswered; T9.Q1's counter mismatch and
+T11.Q1's missing `actingSession` were CONTRADICTIONS with a
+determined direction and are FIXED in the docs alongside this
+fold; T11.Q7 reconciled (hook notifies, ACTIVE criteria decide —
+serving-loop §1). The run's findings became ledger items
+**LT1–LT9** (§6) — **all RULED 2026-08-03, same day**, folded into
+the governing docs in one batch; the affected cells below carry
+the ruled answers. Answers are compressed to essence + citations;
+a re-run diffs against these.
 
 ### T1 (COMPLETE)
 - Q1: `authored`; envelope = S1's session (U1+S1). [protocol §1, §2]
@@ -718,7 +716,7 @@ these.
   cells only) makes replay a CAS no-op. [protocol §2b; events §3]
 - Q4: breaks provisioning determinism; enforcement today = none
   (transformer lint trails, non-blocking). [events §3; protocol §2b]
-  **FLAG (standing risk, accepted posture)**: replay convergence is
+  **FLAG (standing risk)**: replay convergence is
   load-bearing on a property whose only guard is deferred.
 - Q5: foreign-landed/home-lost = the orphan window; requeue +
   deterministic re-derivation converge it (CAS no-op at C, home
@@ -738,7 +736,7 @@ these.
   this cell rules. serving-loop.md §1's warm-request paragraph
   carries the mechanism and the RULED marker.)*
 
-### T12 (adjudicated COMPLETE) (re-verified after the 2026-08-05 Q1 ruling; Q4 cell updated)
+### T12 (GAPS(1)) (re-verified after the 2026-08-05 Q1 ruling; Q4 cell updated)
 - Q1: speculate pure structural + handlers + optimistic navigate +
   overlay-local children; own instances ONLY; never effectful nodes
   (read through to last committed result, pending on key change) or
@@ -759,9 +757,8 @@ these.
   committers by construction; it is NOT an ACL on derived-output
   docs — this scenario is exactly that gap. [protocol §1, §2;
   serving-loop §3d RULED 2026-08-05; README §1]
-- Q5: watermark forgery possible and ACCEPTED (owner 2026-08-02,
-  no-new-guarantees); "what tightening requires" is an explicit
-  deferral — future work. [protocol §1; README §1]
+- Q5: watermark forgery is possible and an open problem; "what
+  tightening requires" is unanswered. [protocol §1; README §1]
 - Q6: ordinary speculation divergence; silent value replacement on
   reconciliation. [README §3.6; speculation §3, §4]
 

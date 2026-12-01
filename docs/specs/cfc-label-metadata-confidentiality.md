@@ -181,7 +181,7 @@ authoritative sources (stored source metadata / the worker-side label-view
 state), never from the round-tripped copy. Once persistence no longer
 consumes inbound views, redacting the outbound copies is safe.
 
-## 4. What this deliberately does not do
+## 4. What this does not do
 
 - **No label-of-label recursion.** First-layer only, per §4.6.4.1; the
   population profile's labels are runtime-enforced metadata, not
@@ -197,8 +197,8 @@ consumes inbound views, redacting the outbound copies is safe.
   revealing than the source identities inside it"). SC-4's existence channel
   is a payload-label concern, tracked separately.
 - **Schema replication stays.** Content-addressed schema docs continue to
-  cross spaces; `ifc` annotations reveal policy *structure*, accepted (they
-  are code, not data). Noted so the boundary is explicit.
+  cross spaces; `ifc` annotations reveal policy *structure*. That exposure is
+  open.
 
 ## 5. Staging
 
@@ -284,13 +284,12 @@ consumes inbound views, redacting the outbound copies is safe.
   (never an unlabeled copy of protected label metadata, and the degraded
   arm stays indistinguishable from the hidden ones)._
 - **Stage 3 (strong form):** `reference`-form carried labels + per-reader
-  materialization; entry criteria: a concrete deployment whose threat model
-  includes targeted DID probing, and cross-space resolution latency measured
-  acceptable on the shared-profile / group-chat flows. **Federation
-  constraint (owner decision 2026-07-10):** the federation design rule is
-  *evidence replicates with the data; evaluation is local* (attested
-  runtimes enforce locally — reads must never phone the origin to be
-  authorized). The `reference` form is origin-coupled by construction —
+  materialization, which closes targeted DID probing; entry criterion:
+  cross-space resolution latency measured acceptable on the shared-profile /
+  group-chat flows. **Federation constraint (owner decision 2026-07-10):** the
+  federation design rule is *evidence replicates with the data; evaluation is
+  local* (attested runtimes enforce locally — reads must never phone the origin
+  to be authorized). The `reference` form is origin-coupled by construction —
   label readability rides the source's read authority — so in a federated
   deployment the default stays `commitment`; `reference` is admissible only
   with per-reader materialization proven on realistic flows, and only for

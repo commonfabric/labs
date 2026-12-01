@@ -48,7 +48,7 @@ Every real-time-correlated signal a pattern can reach, and how it is closed.
 | 1 | Ambient `Date.now()` / no-argument `new Date()` / `Math.random()` — the clock/entropy intrinsics | reachable from lifts and handlers | W1 frame-gate, enforced at the intrinsic by W6 |
 | 2 | A lift emitting an event to signal "I re-ran" | ungated | W1: frame-gate |
 | 3 | Input-event cadence/count, and the post-block backlog | always-on: cadence shaped (W3), backlog capped (W4) | W3 delivery shaping (DONE) + W4 queue cap (DONE) |
-| 4 | `#now` cell-flip arrival/ordering | value coarsened + tick grid-aligned (≥1 s); deliberately left unshaped (low value; ≥1 s + grid-aligned + W1) | — |
+| 4 | `#now` cell-flip arrival/ordering | value coarsened + tick grid-aligned (≥1 s); not shaped (≥1 s + grid-aligned + W1) | — |
 | 5 | Server-pushed cell changes (cross-tab/cross-machine), the `$value` write bypass, and own commit-completion latency | `$value` keystroke writes to a pattern reader are shaped through the cell-notification shaper (plan B, DONE); server pushes are NOT shaped — the adoption-era reason is deleted (server-execution v2 stage C; archived at [incremental observation adoption](../../history/specs/scheduler-v2/incremental-observation-adoption.md)), the shaping re-check is owed (runtime-mapping.md N10), and they are network-bounded (see below) | cell-notification shaper on the storage-notification hook |
 | 6 | Builtin progress cells — `fetchData` `pending`, large-language-model `partial` (~15 Hz) | LLM `partial` coarsened to ≤1 Hz always-on (DONE); `fetchData` `pending` left to W1 (terminal, not a cadence) | coarsen at source |
 | 7 | Raw `fetch()` exposed directly to patterns | CLOSED: a compartment endows no `fetch`, and the name is withheld from the authored surface, so calling one fails to compile | `SANDBOX_WITHHELD_GLOBALS` in `base/pattern-contract/src/sandbox-contract.ts`, pinned by `runner/test/sandbox-global-contract.test.ts` (DONE) |
@@ -353,7 +353,7 @@ Landing order, smallest and safest first. Each is its own commit/PR.
   - **Status of channels 4–6** is detailed in item 3 under "Outstanding work":
     server-pushed cell changes and `$value` writes are shaped (DONE),
     large-language-model `partial` is coarsened (DONE), and `#now` and
-    `fetchData` `pending` are deliberately left unshaped (each with its
+    `fetchData` `pending` are not shaped (each with its
     rationale there). The event-path input-cadence channel (the
     held-key/tap-to-audio attack) is the one the capability gate could not
     cover and is closed unconditionally.
@@ -557,7 +557,7 @@ real users, has now landed. The items are ordered by what unblocks what.
        and correct for the security cap: all readers of one commit observe the
        same instant, which is one timing sample, so charging it once matches
        what the cap is counting.
-     - **Server pushes — deliberately NOT shaped (`|input` only).** Only
+     - **Server pushes — NOT shaped (`|input` only).** Only
        renderer keystroke writes are routed through the cell shaper. Pushes
        (`pull`/`integrate`) were briefly shaped under a separate `|push`
        bucket; that was reverted while incremental observation adoption
@@ -568,7 +568,7 @@ real users, has now landed. The items are ordered by what unblocks what.
        so that reason is gone and whether pushes should now be shaped is an
        owed re-check (runtime-mapping.md N10); until it is decided, pushes
        stay unshaped.
-       The security cost is small, and it is the assumption the `|push` bucket
+       What bounds this channel is the assumption the `|push` bucket
        already rested on: a pattern cannot drive server pushes at sub-second
        cadence — it has no way to make the server push to it faster than real
        network traffic arrives — so the push cadence is network-bounded rather
@@ -579,12 +579,11 @@ real users, has now landed. The items are ordered by what unblocks what.
        worst case the `|push` bucket had — a sustained once-per-second
        background source keeping it drained, forcing other cross-tab updates
        onto the trailing flush — is gone.
-     - **`#now` — deliberately not wired.** It is the low-value source (already
-       ≥1 s and grid-aligned at the writer in `wish.ts`, and W1 denies the fine
-       clock to read its phase), and shaping it would add up to one second of
-       latency to every clock-reading pattern. Wiring it would need a per-runtime
-       registry of its cell link-keys checked at the notification hook; the cost
-       outweighs the marginal defense-in-depth, so it is left unshaped.
+     - **`#now` — not wired.** Its value is already ≥1 s and grid-aligned at the
+       writer in `wish.ts`, and W1 denies the fine clock to read its phase.
+       Shaping it would add up to one second of latency to every clock-reading
+       pattern. Wiring it would need a per-runtime registry of its cell
+       link-keys checked at the notification hook.
      - **Plan C** (unify the two shapers) is DONE — see item 6 below.
 
 4. **W3 per-pattern coalescing. DONE.** Coalescing was per-stream, so a pattern

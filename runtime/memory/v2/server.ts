@@ -6542,9 +6542,10 @@ export class Server {
    * internal cell-db file — otherwise a caller could point a handle at another
    * space's (or a cell-derived) `.sqlite` file and read it cross-tenant.
    * (Confining injected sources to an operator allowlist, and gating the verb to
-   * an operator capability rather than any session, awaits CFC labels —
-   * 08-open-questions Q18. Mode A already admits only service DIDs, since any
-   * client there can create and own a space; see `sqliteRegisterDiskSource`.)
+   * an operator capability, awaits CFC labels — 08-open-questions Q18. It needs
+   * OWNER on the space where ACLs are on, and any session where they are off.
+   * Mode A also admits only service DIDs, since any client there can create and
+   * own a space; see `sqliteRegisterDiskSource`.)
    */
   async registerDiskSource(
     space: string,

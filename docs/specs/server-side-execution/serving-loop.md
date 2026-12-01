@@ -2103,8 +2103,8 @@ are advances that commute, so they REBASE like other
 non-re-derivable writes; a rebase that conflicts semantically DROPS
 the contribution whole — there is no event to requeue, and the loop
 re-derives its bookkeeping next wave (a raced watermark advance is
-re-advanced; watermark forgery is an accepted authored intrusion —
-protocol.md §1's threat model). Bookkeeping writes conflict when their
+re-advanced; watermark forgery is the open problem protocol.md §1's
+threat model records). Bookkeeping writes conflict when their
 document moves past the wave's basis. A scoped-default seed also conflicts
 with another tenure's or a client's write that its replica had yet to see
 at seal. It can find a

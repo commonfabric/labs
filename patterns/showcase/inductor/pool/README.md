@@ -233,7 +233,7 @@ since an array of objects is refused there whatever it holds.
 When top/3205 is fixed, a stored release can come back if something needs one (a
 release that outlives a change to the inputs, say). Until then nothing does.
 
-**Cuts** (both approved by Alex, 2026-11-16, and the only ones taken):
+**Cuts:**
 
 1. _Distinct people._ `releaseConsensus` counts distinct principals, as the
    pool's one writer stamped them, but nothing attests that two principals are

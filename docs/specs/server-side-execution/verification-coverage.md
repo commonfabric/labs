@@ -214,13 +214,13 @@ Delta 2026-08-05 — stage F lands (the serving loop; this PR):
   rebase arm — the loop's steady-state watermark advance is a
   key-path patch), and a semantic conflict (whole-doc authored
   intrusion) DROPS the contribution whole with nothing requeued.
-  The drop arm's recorded acceptance, stated truthfully
+  The drop arm, stated truthfully
   (2026-08-05): the wave's commit metadata (`derivedThrough`) and
   the loop's in-memory W still advance when the DOC write drops —
   the doc lags until the next INPUT-driven advance (a quiet space
   stays lagged), which is conservative for clients because
-  `waitForSettled` reads the doc. Accepted under protocol §1's
-  authored-intrusion threat model; the code comments at the
+  `waitForSettled` reads the doc. The authored intrusion is protocol
+  §1's open problem; the code comments at the
   bookkeeping write and the WaveRunKind doc state the same.
 - §2's read row (LD5): the admission half is now impl-covered —
   `runtime/memory/test/v2-explicit-read.test.ts` pins
@@ -2173,8 +2173,7 @@ Delta 2026-08-11 — Phase 4 (the client-effect channel; the phase PR):
   Phase-2 gate's formula gains its subtrahend. (Counting note: the
   recognizer is any AUTHORED commit touching the effects doc — a
   client authoring garbage into its own instance inflates it; the
-  notice carries no paths to discriminate by, and the inflation is
-  the same self-poisoning class as the instance itself.)
+  notice carries no paths to discriminate by.)
 - The Phase-4 SELF-review's fix batch (2026-08-11; every finding
   addressed in the same PR): (1) requeue is now ATOMIC PER
   EVENT at the wave — an event can contribute SEVERAL transactions
@@ -10019,10 +10018,8 @@ supply; OW29/OW32/OW34 closed):
     client-instantiation work.
 
     The write-topology explorer's two findings extend this row (explorer
-    map 2026-08-21, verified against main), ruled FOLLOW-UP not
-    flip-gating — owner: *"we're not in prod yet, so we can fix this as
-    follow-up."* — owner (Berni), 2026-08-21; both close with OW56, or
-    before it at the owner's discretion:
+    map 2026-08-21, verified against main); both close with OW56, or
+    before it:
 
     - **Finding 1 — cached transpiled code is client-writable,
       server-executed-unverified.** The compiled-cache key
@@ -10046,11 +10043,8 @@ supply; OW29/OW32/OW34 closed):
       identity); the COMPILED
       set is not — that asymmetry is the finding. Consequence: a client
       can write an entry whose key claims source X with arbitrary bytes,
-      and the SpaceServer executes those bytes IN-PROCESS. This is the
-      DOCUMENTED accepted posture (`module-loading.md` § Threat Model,
-      "self-poisoning within a space, acceptable") — but that argument
-      was written for CLIENT-ONLY execution; under ON the poisoned bytes
-      run in the shared SpaceServer. Fail-open-to-recompile softens it:
+      and under ON the shared SpaceServer executes those bytes IN-PROCESS
+      (`module-loading.md` § Threat Model). Fail-open-to-recompile softens it:
       a MISSING/invalid entry recompiles from verified source
       (`tryColdLoadByIdentity` checks entryIdentity match + SES-verifies),
       so DELETING a poisoned entry heals — OVERWRITING one does not.

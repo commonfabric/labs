@@ -326,7 +326,7 @@ store of its own first can publish them later, since what a handler writes from
 its event does not carry the event's label. The test asserts both as they stand,
 to flip when top/3175 is fixed.
 
-**Cuts** (both approved by Alex, 2026-11-16):
+**Cuts:**
 
 1. _Distinct people._ The trusted function counts distinct contributor
    principals, as the pool's one writer stamped them from the runtime, not

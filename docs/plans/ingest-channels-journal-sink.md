@@ -100,7 +100,7 @@ Provenance at rest is the runtime-minted `ExternalIngest` mark — stronger and 
 - **Blast radius is the registered target.** A channel's bearer token can only write within its registered base cell + space (plus a validated leaf under it) — the same blast radius as a webhook today.
 - **The mark cannot be forged.** The payload is written under the ordinary member identity and gated (`gateRuntimeMintedIntegrity` strips any smuggled `ExternalIngest`); the trusted mark comes only from the runtime's builtin mint step. Sandboxed pattern code cannot mint it.
 - **~~Open gap~~ — confused-deputy on create. CLOSED.** Creation was unauthed with a self-asserted `createdBy`, inherited from webhooks. Harmless-ish for a `stream` webhook; **not** acceptable for a `journal` sink, which writes *provenance-marked* data into a caller-named user space — anyone reaching create could register a channel targeting *another* user's space and get legitimately-minted marks written there. `journal`-sink creation now requires a verified caller principal plus an explicit `OWNER` grant for that DID on the target space's ACL; see decision 2 below and [self-serve-ingest-channels.md](../features/self-serve-ingest-channels.md). The `stream` sink still creates through the webhook route and inherits the old behavior.
-- **Honest limit.** The toolshed runtime is `as: identity` and sees plaintext; the split-mint protects the *mark*, not the *bytes*. Estuary now holds and appends over plaintext record data as an operator-trusted process; a signer-key compromise is a cross-user breach + the ability to write marked fabricated records. Document in the custody/data-flow docs; treat the signer key as high-value.
+- **Open problem.** The toolshed runtime is `as: identity` and sees plaintext; the split-mint protects the *mark*, not the *bytes*. Estuary now holds and appends over plaintext record data as an operator-trusted process; a signer-key compromise is a cross-user breach + the ability to write marked fabricated records. Document in the custody/data-flow docs; treat the signer key as high-value.
 
 ## The cross-space commit gate (blocker A) — resolved: buildable now, latent dependency later
 
@@ -151,7 +151,6 @@ The seam requires these changes on loom's side (Workstream A/D-read):
 ## Out of scope
 
 - Per-service identities / owner-granted, revocable access (the deferred grant/delegation work).
-- Ingest where the runtime never sees the raw bytes (Estuary is operator-trusted v1).
 - Per-record (vs per-POST) provenance attestation — would need `custodyIngest.append` (N marks); a future fork.
 - Retention/GC of old journal partitions (a future generic trail-management concern).
 - **Intra-partition size cap.** `appendToJournal` appends with no per-partition ceiling, so the list of records one partition holds grows unbounded within per-POST limits. Confined to the token holder's own space and bounded in practice by per-day partitioning (one UTC day of genuine traffic); a cheap element-count backstop is a tracked follow-up, not v1.

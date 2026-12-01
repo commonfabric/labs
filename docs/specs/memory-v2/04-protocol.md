@@ -727,9 +727,9 @@ Rules:
 - a connection may hold sessions for several spaces, and several sessions for
   one space, each opened as the principal its own `session.open` was
   authorized as
-- `sessionId` is caller-supplied in the current pass when the client wants to
-  resume an existing logical session; server-issued, principal-bound ids remain
-  deferred
+- the client supplies `sessionId` to resume an existing logical session; the
+  server issues one to an open that names none. A resume by a principal other
+  than the one the session is bound to is refused
 - `sessionToken` is a server-issued opaque resume capability; clients MUST
   present the latest token when resuming an existing session
 - `seenSeq` is the highest canonical seq the client has fully integrated into
