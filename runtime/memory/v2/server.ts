@@ -2242,13 +2242,19 @@ class Connection {
   /**
    * Ends a session this connection holds: its handle and presence memberships
    * leave the connection, and the registry detaches it for its resume grace
-   * period. Routed sessions release their retained interests immediately.
+   * period. `closed` says its client asked for the end with `session.close`,
+   * which also ends its client demand at once (`SessionRegistry.close()`).
+   * Routed sessions release their retained interests immediately.
    */
-  closeSession(space: string, sessionId: string): void {
+  closeSession(
+    space: string,
+    sessionId: string,
+    { closed = false }: { closed?: boolean } = {},
+  ): void {
     this.#sessions.delete(sessionKey(space, sessionId));
     this.#endStagedWatchSet(sessionKey(space, sessionId));
     this.#server.endPresenceForSession(space, sessionId, this.id);
-    this.#server.detachSession(space, sessionId, this.id);
+    this.#server.detachSession(space, sessionId, this.id, { closed });
   }
 
   #shouldSuppressSessionSend(
@@ -3088,6 +3094,14 @@ class Connection {
       : this.#server.withSessionBranch(received);
     const characters = payload.length;
     if (this.#closed) {
+      // A connection closes with its server too, and a client over an
+      // in-process transport does not hear of that, so a `session.close`
+      // reaching a closed connection is answered rather than dropped, which
+      // would leave that client waiting for the answer for good. Closing the
+      // connection detached the session already, and nothing is left to end.
+      if (parsed?.type === "session.close") {
+        this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
+      }
       return;
     }
 
@@ -3596,7 +3610,7 @@ class Connection {
         ) {
           return;
         }
-        this.closeSession(parsed.space, parsed.sessionId);
+        this.closeSession(parsed.space, parsed.sessionId, { closed: true });
         this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
         return;
       case "event.attention.resolve":
@@ -4656,7 +4670,12 @@ export class Server {
     this.#sessions = options.sessions ?? new SessionRegistry();
     this.#sessions.setObserver((event) => {
       this.#notifySessionChanged(event);
-      if (event.kind === "removed") {
+      // A session its client closed is no longer demand, and neither is
+      // what it carried into other spaces.
+      if (
+        event.kind === "removed" ||
+        (event.kind === "detached" && event.closed === true)
+      ) {
         this.#dropCarriedDemandOf(event.space, event.sessionId);
       }
     });
@@ -5996,10 +6015,18 @@ export class Server {
     }
   }
 
+  /**
+   * Detaches the session `ownerConnectionId` holds for its resume grace, or
+   * removes a routed one at once. `closed` says the session's client closed
+   * it, which ends its client demand now as well
+   * (`SessionRegistry.close()`); without it the session stays demand for the
+   * grace, as one whose connection dropped and may come back.
+   */
   detachSession(
     space: string,
     sessionId: string,
     ownerConnectionId: string,
+    { closed = false }: { closed?: boolean } = {},
   ): void {
     const session = this.#sessions.get(space, sessionId);
     if (
@@ -6009,6 +6036,8 @@ export class Server {
       // Mode A context loss revokes its sessions and frees retained resource
       // interests immediately. A fresh proof can reopen with a full restore.
       this.#sessions.remove(space, sessionId);
+    } else if (closed) {
+      this.#sessions.close(space, sessionId, ownerConnectionId);
     } else this.#sessions.detach(space, sessionId, ownerConnectionId);
     this.reapAdmissionWaits();
   }

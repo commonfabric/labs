@@ -181,6 +181,7 @@ import {
   renderPieceCallHelp,
 } from "./exec-schema.ts";
 import { pinProgramFabricImports, renderPinRewrite } from "./fabric-deps.ts";
+import { holdRuntime } from "./held-runtimes.ts";
 import { loadIdentity } from "./identity.ts";
 import { stderrConsoleHandler } from "./json-output.ts";
 import { validateEmbeddedSpaces } from "./llm-friendly-ref.ts";
@@ -861,6 +862,9 @@ export async function loadPieces(
   (runtime as Runtime & { [CF_RUNTIME_ERROR_LOG]?: CliRuntimeErrorRecord[] })[
     CF_RUNTIME_ERROR_LOG
   ] = runtimeErrors;
+  // Disposed as the process exits unless its command disposes it first, which
+  // ends its memory sessions on the server; most commands leave it open.
+  holdRuntime(runtime);
 
   return await withRuntimeCleanupOnFailure(runtime, async () => {
     // The server's commit rides the health response the check below already

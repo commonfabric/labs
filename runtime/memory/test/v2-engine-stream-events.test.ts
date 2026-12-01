@@ -208,6 +208,22 @@ describe("engine stream sidecar documents", () => {
   });
 
   describe("selectPendingStreamEventDocs()", () => {
+    /** Appends an entry for `eventId` to the sidecar `id`, declared. */
+    const appendTo = (id: string, eventId: string) =>
+      authored(
+        [{
+          op: "patch",
+          id,
+          patches: [{
+            op: "append",
+            path: "/value/entries",
+            values: [entryOf(eventId)] as never[],
+          }],
+        }],
+        [eventId],
+        id,
+      );
+
     it("returns the pending entries of every sidecar whose value is an object, skipping one whose value is not", () => {
       authored(
         [{
@@ -231,6 +247,53 @@ describe("engine stream sidecar documents", () => {
           doc.entries.map((entry) => entry.eventId),
         ]),
       ).toEqual([[OTHER_SIDECAR, ["evt-3"]]]);
+    });
+
+    it("returns no document whose id is a sidecar's in other letter case", () => {
+      // Every other reader of a sidecar id compares its prefix
+      // case-sensitively, so this document holds no events to deliver
+      // whatever its value looks like.
+
+      authored([{
+        op: "set",
+        id: SIDECAR.toUpperCase(),
+        value: { value: { entries: [entryOf("evt-4")] } } as never,
+      }]);
+      appendTo(SIDECAR, "evt-5");
+
+      expect(
+        selectPendingStreamEventDocs(engine).map((doc) => [
+          doc.id,
+          doc.entries.map((entry) => entry.eventId),
+        ]),
+      ).toEqual([[SIDECAR, ["evt-5"]]]);
+    });
+
+    it("bounds the search for sidecar heads in its plan by the document id", () => {
+      // A plan line names the columns its search is bounded by. A search
+      // bounded by the branch alone visits every head on the branch.
+
+      appendTo(SIDECAR, "evt-6");
+      const prepared: string[] = [];
+      const prepare = engine.prepare;
+      engine.prepare = (sql) => {
+        prepared.push(sql);
+        return prepare(sql);
+      };
+
+      expect(selectPendingStreamEventDocs(engine)).toHaveLength(1);
+
+      const headQueries = prepared.filter((sql) => /\bFROM head\b/.test(sql));
+      expect(headQueries).toHaveLength(1);
+      const plan = engine.database
+        .prepare(`EXPLAIN QUERY PLAN ${headQueries[0]}`)
+        .all<{ detail: string }>();
+      expect(plan.length).toBeGreaterThan(0);
+      expect(
+        plan.map(({ detail }) => detail).filter((detail) =>
+          !/^SEARCH .*\bid[=>]\?/.test(detail)
+        ),
+      ).toEqual([]);
     });
   });
 });
