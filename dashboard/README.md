@@ -853,9 +853,9 @@ its queue is on the left and its runners are on the right, in boxes:
   a slot for each of its runners. An offline runner's slot is red and crossed
   out. Machines that share a label other than their names form one pool.
 - Other self-hosted runners, such as virtual machines made for each job, are
-  pooled by their labels. A job that asks for a runner group rather than labels,
-  as `runs-on: group: labs` does, is pooled by that group, queued or running.
-- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own.
+  pooled by their labels. A job that asks for a runner group rather than labels
+  is pooled by that group, queued or running.
+- Each larger runner, such as `ubuntu-32-core`, is a pool of its own.
 - GitHub's own runners are one pool, with a box for each set of labels jobs ask
   for, such as `ubuntu-latest`.
 
@@ -2130,8 +2130,8 @@ Notes:
   whole index step stays unchanged, including machine calibration. Both tiles
   use the same workflow runs and artifacts when collecting concurrently.
   A CPU change starts another line instead of connecting measurements from
-  unlike machines. A CPU model is not a machine, though. The runner group has
-  served six processor models over a forty-five day stretch, and two runs on
+  unlike machines. A CPU model is not a machine, though. A 32-core hosted runner
+  has served six processor models over a forty-five day stretch, and two runs on
   one model have measured a fifth apart on work that touches no repository code
   at all, because a run gets whatever share of a shared host the other tenants
   leave it. So the workflow also runs

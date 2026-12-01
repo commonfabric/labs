@@ -57,7 +57,7 @@ step, and we'll ratchet targets down as we improve.
 **What exists today:**
 - Dozens of micro-benchmark files across runner, memory, collections, and other
   packages
-- CI benchmarks every four hours on main (dedicated runner group), JSON
+- CI benchmarks every four hours on main (32-core hosted runner), JSON
   artifacts with 90-day retention, charted on the team ops dashboard's /bench
   page (see [BENCHMARKS.md](BENCHMARKS.md))
 - Recent wins: compilation cache (~100-500ms saved), schema freeze caching,
