@@ -749,6 +749,17 @@ describe("view plan publisher", () => {
   });
 
   it("reuses an attached viewer's identity-free render on a later publication", async () => {
+    const { runtime, root, output, hidden } = fixture;
+    const alias = runtime.getCell(space, "visible reference", undefined);
+    await runtime.editWithRetry((tx) => {
+      alias.withTx(tx).setRaw(output.getAsLink());
+      root.withTx(tx).set({
+        type: "vnode",
+        name: "div",
+        props: {},
+        children: [alias],
+      });
+    });
     await publish();
     const walked = () =>
       fixture.links.calls.filter(({ args }) => args[1] === rendererVDOMSchema)
@@ -772,19 +783,21 @@ describe("view plan publisher", () => {
 
     fixture.publisher.releaseSession(fixture.interest.handle.sessionId);
     fixture.views.shift();
-    await fixture.runtime.editWithRetry((tx) =>
-      fixture.root.withTx(tx).set({
-        type: "vnode",
-        name: "div",
-        props: {},
-        children: [fixture.hidden],
-      })
+    await runtime.editWithRetry((tx) =>
+      alias.withTx(tx).setRaw(hidden.getAsLink())
     );
     await publish();
-    expect(
-      fixture.publications.calls.at(-1)!.args[2].inputs?.map(({ id }) => id),
-    )
-      .toContain(fixture.hidden.getAsNormalizedFullLink().id);
+    const changed = fixture.publications.calls.at(-1)!.args[2];
+    expect(changed.inputs?.map(({ id }) => id)).toContain(
+      hidden.getAsNormalizedFullLink().id,
+    );
+    const fresh = new ViewPlanPublisher();
+    try {
+      await fresh.publish(runtime, fixture.server, space);
+      expect(fixture.publications.calls.at(-1)!.args[2]).toEqual(changed);
+    } finally {
+      fresh.dispose();
+    }
   });
 
   for (const scope of ["user", "session"] as const) {

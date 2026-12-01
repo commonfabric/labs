@@ -341,8 +341,9 @@ function walkCell(
       runtime.getCellFromLink(link, rendererVDOMSchema, tx).get(),
     );
     const log = txToReactivityLog(tx);
-    // Link resolution can read a target the scheduler omits from its log.
-    // Even a missing scoped target can select a different branch for a peer.
+    // Identity checks include raw reads that scheduling omits, such as CFC
+    // verifier reads. The resolver records dependencies on the slots it
+    // follows and on missing targets in the scheduler log.
     const inSpace = (
       address: { space: string; scope?: string; scopeKey?: string },
     ) =>
