@@ -262,7 +262,6 @@ interface ManagedRoomOutput {
   addMember: ChatRoomOutput["addMember"];
   addRequests: ChatRoomOutput["addRequests"];
   members: ChatRoomOutput["members"];
-  participantPrincipals: ChatRoomOutput["participantPrincipals"];
   roster: ChatRoomOutput["roster"];
 }
 
@@ -288,7 +287,6 @@ const ManagedRoom = pattern<ManagedRoomInput, ManagedRoomOutput>(
       addMember: room.addMember,
       addRequests: room.addRequests,
       members: room.members,
-      participantPrincipals: room.participantPrincipals,
       roster: room.roster,
     };
   },
@@ -596,7 +594,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
             outcome.delivery === "offered" &&
             (memberOf(room.members, setup.aliceDid.get())?.profiles.length ??
                 0) > 0 &&
-            room.participantPrincipals.includes(setup.aliceDid.get()) &&
             pickerOf(room[UI]) === "none:0" &&
             shownOf(room[UI]) ===
               `Added ${setup.aliceDid.get()}, and offered them this chat.` &&
@@ -618,7 +615,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           const outcome = room.addRequests["add-carol"];
           return outcome?.status === "done" &&
             outcome.delivery === "offered" &&
-            room.participantPrincipals.includes(setup.carolDid.get()) &&
+            memberOf(room.members, setup.carolDid.get()) !== undefined &&
             !notices.get().some((notice) =>
               notice.recipient === setup.carolDid.get()
             );

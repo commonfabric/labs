@@ -28,14 +28,6 @@ interface ChatRoomOutput {
     profiles: Cell<ChatProfile>[];
   }[]>;
 
-  /** Deprecated: each of `members`' profiles, with its member's principal. */
-  participantEntries: PerUser<
-    { profile: Cell<ChatProfile>; principal?: string }[]
-  >;
-
-  /** Deprecated: the principals `members` holds. */
-  participantPrincipals: PerUser<string[]>;
-
   /** Adds a profile to those who joined the room, once. */
   addParticipant: Stream<{ profile: Cell<ChatProfile> }>;
 
@@ -249,15 +241,6 @@ space.
   room that is its space's root, `members` is the member set the space offers;
   a room in an existing social space derives the same set from that space's
   access list and the participants it lists.
-- **`participantEntries`** and **`participantPrincipals`** are deprecated, and
-  will be retired once clients read `members` instead: a room's membership is
-  its space's, and a client asks the space, through the member set its root
-  offers, which for a room in a space of its own is the room's `members`. They
-  hold the same members in the shapes clients read before `members`.
-  `participantEntries` holds one entry for each profile `members` holds, in
-  the order `members` holds them, each with its member's `principal`, and
-  `participantPrincipals` each member's principal, in the order of `members`.
-  A member who has never joined has a principal and no entry.
 - **`messages`** is a [`ChatMessageList`](ChatMessageList.md): how many messages
   the room holds, the span of their times, `latest`, the newest messages of
   the main conversation, and `threads`, each thread's reply count and latest
@@ -331,13 +314,11 @@ and the difference matters to a client:
   and passing the link around, to another component or another person, passes
   the room.
 - **`PerUser`**: one instance per user, which follows them across sessions.
-  That is `members`, and the deprecated `participantEntries` and
-  `participantPrincipals` derived from it, which each user derives under their
-  own access, and `addRequests`, `titleRequests` and `threadTitleRequests`,
-  the outcomes of the reader's own adds and retitles. Read access is a
-  property of the principal, so every session of one user derives the same
-  members. Passing the room's link to someone else passes none of these: they
-  read their own.
+  That is `members`, which each user derives under their own access, and
+  `addRequests`, `titleRequests` and `threadTitleRequests`, the outcomes of the
+  reader's own adds and retitles. Read access is a property of the principal,
+  so every session of one user derives the same members. Passing the room's
+  link to someone else passes none of these: they read their own.
 - **`PerSession`**: one instance per session. That is `canSend`, `canAdd`,
   `viewer`, and `messageRights`, which each session derives from the reader's
   own access and profile, and the room's `#profile` wish, which finds that
