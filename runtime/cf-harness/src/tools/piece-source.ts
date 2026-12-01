@@ -482,13 +482,14 @@ const revisedProgram = (
  * the session has no authority in, and a position inside a piece rather than
  * a piece are three different mistakes and each is said by name. A piece in
  * another space is reached only where `admitsSpace` says the caller may act
- * there; by default nothing outside the run's own space is.
+ * there; without it nothing outside the run's own space is, and the refusal
+ * says which of the two boundaries the caller has.
  */
 export const resolvePiece = async (
   toolId: string,
   pieces: PiecesController,
   ref: string,
-  admitsSpace: (space: MemorySpace) => boolean = () => false,
+  admitsSpace?: (space: MemorySpace) => boolean,
 ): Promise<
   { ok: true; cell: Cell<unknown>; id: string } | { ok: false; message: string }
 > => {
@@ -502,10 +503,12 @@ export const resolvePiece = async (
       message: `${toolId} token does not name a reference this run holds`,
     };
   }
-  if (link.space !== space && !admitsSpace(link.space)) {
+  if (link.space !== space && !admitsSpace?.(link.space)) {
     return {
       ok: false,
-      message: `${toolId} can only reach a piece in this run's own space`,
+      message: admitsSpace === undefined
+        ? `${toolId} can only reach a piece in this run's own space`
+        : `${toolId} can only reach a piece in this run's own space or a space admitted to it`,
     };
   }
   if (link.path.length > 0) {
