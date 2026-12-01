@@ -4,6 +4,7 @@ import { toFileUrl } from "@std/path";
 import {
   applyCommit,
   close,
+  createHandlerReadCheck,
   type Engine,
   findHandlerStaleReadSeq,
   open,
@@ -117,6 +118,48 @@ describe("findHandlerStaleReadSeq()", () => {
     resetServerExecutionConfig();
     close(engine);
     await Deno.remove(path);
+  });
+
+  it("shares revisions across reads with different bases and stream entry exemptions", () => {
+    const first = append("e1");
+    const second = append("e2");
+    const third = append("e3");
+    const check = createHandlerReadCheck(engine, holder);
+    const read = (seq: number, entry: number) =>
+      check({
+        id: sidecar,
+        scopeKey: "space",
+        seq,
+        path: ["value", "entries", String(entry)],
+      });
+    expect(read(second, 1)).toBeNull();
+    expect(read(second, 2)).toBe(third);
+    expect(read(first, 1)).toBe(third);
+    expect(read(first, 0)).toBeNull();
+    expect(read(third, 3)).toBeNull();
+  });
+
+  it("leaves older revisions undecoded once a newer one decides a read", () => {
+    const first = append("e1");
+    const older = append("e2");
+    const newest = append("e3");
+    engine.database.exec(
+      "UPDATE revision SET data = NULL WHERE id = ? AND seq = ?",
+      sidecar,
+      older,
+    );
+    const check = createHandlerReadCheck(engine, holder);
+    expect(
+      check({
+        id: sidecar,
+        scopeKey: "space",
+        seq: first,
+        path: ["value", "entries"],
+      }),
+    ).toBe(newest);
+    expect(() =>
+      check({ id: sidecar, scopeKey: "space", seq: first, path: ["unrelated"] })
+    ).toThrow();
   });
 
   it("returns `null` for a tail append after a read of an entry the sidecar held", () => {
