@@ -39,6 +39,7 @@ import {
   type RunRecording,
   startRunRecording,
 } from "./test-records.ts";
+import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import {
   type FailedCommand,
   passed,
@@ -755,6 +756,18 @@ export async function runPackageIntegration(
     env.API_URL = apiUrl;
   }
 
+  // A package that runs against servers takes the server-execution posture
+  // from this environment, and its records in the posture that is not the
+  // default carry that posture's variant. What the package's own producers
+  // record is marked from the variable, which is empty where there is none.
+  const opposite = serverExecutionCiLane("opposite");
+  const variant = ALL_PACKAGES_WITH_SERVER.includes(pkg) &&
+      host.env.get("EXPERIMENTAL_SERVER_EXECUTION") ===
+        opposite.experimentalValue
+    ? opposite.recordVariant
+    : undefined;
+  env.CF_TEST_RECORDS_VARIANT = variant ?? "";
+
   // For browser test packages, pass through HEADLESS and PIPE_CONSOLE
   if (HEADLESS_PACKAGES.includes(pkg)) {
     // Default HEADLESS to "1" unless explicitly set in environment
@@ -783,6 +796,9 @@ export async function runPackageIntegration(
   });
   for (const warning of report.warnings) {
     console.warn(`test records: ${warning}`);
+  }
+  if (variant !== undefined) {
+    for (const record of report.records) record.test.v = variant;
   }
   if (run.records === true) {
     const fragment = FragmentWriter.openForRun(hostEnvironment(host));

@@ -32,6 +32,7 @@ import {
   startServers,
 } from "./integration.ts";
 import { PATTERN_TREES } from "./pattern-files.ts";
+import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import type { RunRecording } from "./test-records.ts";
 
 test("selectPatternTestFiles returns the files slash-separated and sorted", () => {
@@ -692,6 +693,7 @@ test("runPackageIntegration runs the CLI suite's script against the server", asy
     expect(fake.ran[0].options.env).toEqual({
       LOG_LEVEL: "warn",
       CF_TEST_RECORDS_DIR: spoolOf(fake.ran[0]!),
+      CF_TEST_RECORDS_VARIANT: "",
       API_URL: "http://localhost:8000",
       CF_CLI_INTEGRATION_USE_LOCAL: "1",
     });
@@ -1573,6 +1575,49 @@ test("runIntegration leaves the spool of an enclosing run in place", async () =>
     await Deno.remove(rootDir, { recursive: true });
     await Deno.remove(spool, { recursive: true });
   }
+});
+
+test("runPackageIntegration records a server-execution posture other than the default as a variant", async () => {
+  // A run in the posture CI's opposite lane takes has a history of its own, so
+  // its records carry that lane's variant, and a producer that writes its own
+  // records is told the variant. A run naming the default posture, or none,
+  // and a package that has no server to run in a posture, carry no variant.
+
+  const opposite = serverExecutionCiLane("opposite");
+  const defaultValue = opposite.experimentalValue === "true" ? "false" : "true";
+  const variantsOf = async (pkg: string, posture?: string) => {
+    const rootDir = await makeRoot([pkg]);
+    const spool = await Deno.makeTempDir();
+    try {
+      const fake = reportingHost(COUNTER_RESULTS, {
+        CF_TEST_RECORDS_DIR: spool,
+        CF_TEST_RECORDS_VARIANT: "inherited",
+        ...(posture === undefined
+          ? {}
+          : { EXPERIMENTAL_SERVER_EXECUTION: posture }),
+      });
+      await capturing(() => runPackage(pkg, rootDir, fake, { records: true }));
+      const records = (await readSpool(spool)).records;
+      expect(records.length).toBe(2);
+      return {
+        records: [...new Set(records.map((record) => record.test.v))],
+        producer: fake.ran[0].options.env?.CF_TEST_RECORDS_VARIANT,
+      };
+    } finally {
+      await Deno.remove(rootDir, { recursive: true });
+      await Deno.remove(spool, { recursive: true });
+    }
+  };
+
+  const unmarked = { records: [undefined], producer: "" };
+  expect(await variantsOf("runner", opposite.experimentalValue)).toEqual({
+    records: [opposite.recordVariant],
+    producer: opposite.recordVariant,
+  });
+  expect(await variantsOf("runner", defaultValue)).toEqual(unmarked);
+  expect(await variantsOf("runner")).toEqual(unmarked);
+  expect(await variantsOf("generated-patterns", opposite.experimentalValue))
+    .toEqual(unmarked);
 });
 
 test("runPackageIntegration records what the package's tests wrote where the run owns its spool", async () => {

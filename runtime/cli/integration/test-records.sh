@@ -44,8 +44,14 @@ cf_test_record_line() {
   name="${name//\\/\\\\}"
   name="${name//\"/\\\"}"
   name=$(printf '%s' "$name" | tr '\000-\037' ' ')
-  printf '{"line":"record","test":{"k":"integration","s":"cli","n":"%s"},"outcome":"%s","durationMs":%d}\n' \
-    "$name" "$2" "$3" >> "$CF_TEST_RECORD_FRAGMENT" 2>/dev/null || true
+  # The variant, where the run's environment names one, is a fixed word that
+  # needs no escaping.
+  local variant=""
+  if [ -n "${CF_TEST_RECORDS_VARIANT:-}" ]; then
+    variant=",\"v\":\"$CF_TEST_RECORDS_VARIANT\""
+  fi
+  printf '{"line":"record","test":{"k":"integration","s":"cli","n":"%s"%s},"outcome":"%s","durationMs":%d}\n' \
+    "$name" "$variant" "$2" "$3" >> "$CF_TEST_RECORD_FRAGMENT" 2>/dev/null || true
 }
 
 # Records the script's one test with the given exit status. For a script
