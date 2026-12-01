@@ -8,7 +8,7 @@ import { darwinLibfusePaths } from "./library-paths.ts";
 import {
   COMMON_SYMBOLS,
   createFuseArgs,
-  type FileInfo,
+  fileInfoAccessors,
   type FusePlatform,
   type LoadedFuse,
   loadFirstLibrary,
@@ -100,25 +100,7 @@ const writeEntryParam = makeWriteEntryParam(writeStat, STAT_SIZE);
 //   uint64_t fh          @ 24  (u64)
 //   uint64_t lock_owner  @ 32  (u64)
 
-const FUSE_FILE_INFO_SIZE = 40;
 const FH_OFFSET = 24;
-
-function readFileInfo(ptr: Deno.PointerValue): FileInfo {
-  if (!ptr) return { flags: 0, fh: 0n };
-  const view = new Deno.UnsafePointerView(ptr);
-  return {
-    flags: view.getInt32(0),
-    fh: view.getBigUint64(FH_OFFSET),
-  };
-}
-
-function writeFileInfo(ptr: Deno.PointerValue, fh: bigint): void {
-  if (!ptr) return;
-  const fiArr = new BigUint64Array(
-    Deno.UnsafePointerView.getArrayBuffer(ptr, FUSE_FILE_INFO_SIZE),
-  );
-  fiArr[FH_OFFSET / 8] = fh; // offset 24 = index 3
-}
 
 //
 // O_* flags (macOS)
@@ -247,7 +229,6 @@ const darwinPlatform: FusePlatform = {
 
   STAT_SIZE,
   ENTRY_PARAM_SIZE,
-  FUSE_FILE_INFO_SIZE,
   OPS_SIZE,
   OPS_OFFSETS,
   FUSE_ARGS_STRUCT_SIZE,
@@ -256,8 +237,7 @@ const darwinPlatform: FusePlatform = {
 
   writeStat,
   writeEntryParam,
-  readFileInfo,
-  writeFileInfo,
+  ...fileInfoAccessors(FH_OFFSET),
   createFuseArgs(args: string[]) {
     return createFuseArgs(args, FUSE_ARGS_STRUCT_SIZE);
   },

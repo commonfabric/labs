@@ -1,0 +1,54 @@
+name: FUSE on Linux
+
+# Runs the FUSE tests that depend on the installed libfuse on each Linux
+# distribution listed in `runtime/fuse/test/linux-distributions.sh`, some of
+# which are the development branches of others. A lane of the CI workflow runs
+# the same tests on the libfuse of its own image alone.
+#
+# A weekly run finds a libfuse that the bindings do not work with while it is
+# in a development branch, before the image the CI workflow runs on has it. A
+# pull request that changes the FUSE package runs the tests on the released
+# distributions alone, since the others change from day to day.
+#
+# The job takes no part in test records. Its tests are units of
+# `workspace-unit`, which records them when CI runs them.
+on:
+  schedule:
+    - cron: "37 12 * * 1" # Mondays, 12:37 UTC
+  workflow_dispatch: {} # Allow manual trigger
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/fuse-linux.yml"
+      - "mise.toml"
+      - "runtime/fuse/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  distributions:
+    name: "FUSE on each Linux distribution"
+    runs-on: ubuntu-latest
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 🦕 Setup Deno
+        uses: ./.github/actions/deno-setup
+
+      - name: 🔍 Verify lock file & install dependencies
+        uses: ./.github/actions/deno-install
+
+      - name: 🧪 Run the FUSE tests on each distribution
+        timeout-minutes: 45
+        env:
+          IMAGES: ${{ github.event_name == 'pull_request' && '--released' || '' }}
+        run: runtime/fuse/test/linux-distributions.sh $IMAGES

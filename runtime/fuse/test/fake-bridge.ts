@@ -6,11 +6,14 @@
 import type { PieceController } from "@commonfabric/piece/ops";
 
 import type {
+  CellBridgeOptions,
   HandlerTarget,
   SourceWritePath,
   WritePath,
 } from "../cell-bridge.ts";
+import type { MountBridge } from "../mod.ts";
 import type { FuseBridge } from "../operations.ts";
+import type { FsTree } from "../tree.ts";
 
 /** Cells holding empty objects. */
 export const EMPTY: PieceCells = { input: {}, result: {} };
@@ -236,5 +239,32 @@ export class FakeBridge implements FuseBridge {
       BridgeCall,
       { method: M }
     > => call.method === method);
+  }
+}
+
+/** A bridge as the daemon makes one, recording how it was set up. */
+export class FakeMountBridge extends FakeBridge implements MountBridge {
+  onInvalidate: ((parentIno: bigint, names: string[]) => void) | null = null;
+  onInvalidateInode: ((ino: bigint) => void) | null = null;
+  readonly setup: unknown[] = [];
+
+  constructor(
+    readonly tree: FsTree,
+    readonly execCli: string,
+    readonly options: CellBridgeOptions,
+  ) {
+    super();
+  }
+
+  init(config: { apiUrl: string; identity: string }): void {
+    this.setup.push(config);
+  }
+
+  setDebug(debug: boolean): void {
+    this.setup.push({ debug });
+  }
+
+  initStatus(): void {
+    this.setup.push(this.options.statusProvider?.());
   }
 }

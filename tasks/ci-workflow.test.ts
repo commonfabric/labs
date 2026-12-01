@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { expandGlob } from "@std/fs";
 import { dirname, fromFileUrl, relative } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
@@ -1451,6 +1452,33 @@ test("the CFC Property Suite workflow records no tests", async () => {
       "test/cfc-properties/\n",
   );
   assertStringIncludes(job, "deno task cfc-audit ");
+});
+
+test("the FUSE on Linux workflow runs its tests and records none of them", async () => {
+  // Its tests are units of `workspace-unit`, which records them when CI runs
+  // them.
+  const fuse = withoutComments(await workflow("fuse-linux.yml"));
+  const relay = withoutComments(await workflow("test-records-relay.yml"));
+  for (const recording of ["CF_TEST_RECORDS_DIR", "run-recorded"]) {
+    assert(!fuse.includes(recording), `the workflow uses ${recording}`);
+  }
+  assert(!relay.includes("FUSE on Linux"), "the relay follows the workflow");
+
+  const script = fuse.match(/^ +run: (\S+)/m)?.[1];
+  assert(script, "the workflow runs no script");
+  const root = new URL("../", import.meta.url);
+  const { mode } = await Deno.stat(new URL(script, root));
+  assert(mode !== null && (mode & 0o111) !== 0, `${script} is not executable`);
+
+  // A path the filter names that is gone filters nothing.
+  const paths = [...fuse.matchAll(/^ +- "(runtime\/.+)"$/gm)];
+  assert(paths.length > 0, "the workflow filters on no path of the bindings");
+  for (const [, path] of paths) {
+    const matches = await Array.fromAsync(expandGlob(path, {
+      root: fromFileUrl(root),
+    }));
+    assert(matches.length > 0, `nothing matches ${path}`);
+  }
 });
 
 test("One commit publishes one set of release artifacts", async () => {

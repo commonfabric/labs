@@ -123,6 +123,7 @@ The FFI layer needs to bind a relatively small subset of libfuse:
 // Core session lifecycle
 fuse_session_new(args, ops, ops_size, userdata): FuseSession
 fuse_session_mount(session, mountpoint): number
+fuse_session_exit(session): void
 fuse_session_unmount(session): void
 fuse_session_destroy(session): void
 fuse_session_fd(session): number
@@ -151,7 +152,7 @@ support.
 | | macOS | Linux |
 |---|-------|-------|
 | Provider | macFUSE or FUSE-T | Native kernel FUSE |
-| Library | `libfuse.dylib` (v2.9) | `libfuse3.so` (v3) |
+| Library | `libfuse.dylib` (v2.9) | `libfuse3.so.3` or `libfuse3.so.4` (v3) |
 | API | FUSE v2 low-level | FUSE v3 low-level |
 | xattr errors | `ENOATTR` | `ENODATA` |
 | Install | User installs macFUSE/FUSE-T | Usually pre-installed |
