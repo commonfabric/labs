@@ -19,10 +19,12 @@ import { login, ShellIntegration } from "@commonfabric/integration/shell-utils";
 import { beforeAll, describe, it } from "@commonfabric/test-support/test";
 
 import { clickCfButton } from "./cfc-browser-helpers.ts";
+import { initializePiecesController } from "./pieces-controller.ts";
 import {
   seedIdentity,
   seedTopicBoard,
   type TopicBoardFixture,
+  topicIndexTitles,
 } from "./topic-board-fixture.ts";
 import { CARD_PAGE, waitForBoardCards } from "./topic-board-session.ts";
 import { waitForPieceView } from "./topics-navigation-helpers.ts";
@@ -67,6 +69,24 @@ describe("Topics board paging", () => {
       citingTopics: 0,
       bodyWords: 8,
     });
+    // The board's collection follows a topic after the write that filed it,
+    // so for a moment after the seed returns the newest topics can be listed
+    // without their fields, and a page computed then sorts them last. The
+    // pages below are compared with each other, so the browsers open only
+    // once the index lists every topic by its title.
+    const reader = await initializePiecesController({
+      apiUrl: new URL(API_URL),
+      space: fixture.spaceDid,
+      identity,
+    });
+    try {
+      await topicIndexTitles(
+        await reader.get(fixture.boardId, false),
+        fixture.topics.map(({ title }) => title),
+      );
+    } finally {
+      await reader.dispose();
+    }
   });
 
   it("shows the next cards in every session of the user who presses Show more, and to no other user, until that user presses Show fewer", async () => {
