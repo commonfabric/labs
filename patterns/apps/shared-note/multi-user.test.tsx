@@ -1,8 +1,10 @@
 /**
  * Tests that a comment is its author's to delete: two people on one note,
  * each with a profile of their own, and the one who did not write a comment
- * is refused deleting it, leaving it and its anchors as they were. And that
- * each activity row is labeled with the person whose action wrote it.
+ * is refused deleting it, leaving it and its anchors as they were. That each
+ * activity row is labeled with the person whose action wrote it. And that the
+ * comments drawer narrows to the threads a picked person wrote in, lets that
+ * pick go once they wrote in none, and opens a thread from its row.
  */
 
 import {
@@ -12,8 +14,15 @@ import {
   pattern,
   principalOf,
   TESTS,
+  UI,
   Writable,
 } from "commonfabric";
+import {
+  findNodeById,
+  findNodeByProp,
+  fireClick,
+  styleOf,
+} from "../../tools/test-support/vnode-helpers.ts";
 import {
   type ActivityRow,
   SharedNoteCore,
@@ -58,6 +67,24 @@ const posted = (
 const rowAuthor = (setup: Setup, index: number): string | undefined =>
   principalOf(setup.activity.key(index), "authored-by");
 
+/** The posted comment among `comments` whose body is `body`. */
+const postedWith = (
+  comments: readonly (StoredComment | undefined)[],
+  body: string,
+): StoredComment | undefined =>
+  posted(comments).find((comment) => comment.body === body);
+
+/** The ids of the threads the drawer under `root` lists. */
+const drawerRowIds = (
+  root: unknown,
+  comments: readonly (StoredComment | undefined)[],
+): string[] =>
+  posted(comments)
+    .map((comment) => comment.id)
+    .filter((id) =>
+      findNodeByProp(root, "data-drawer-comment-id", id) !== undefined
+    );
+
 /** The principal the first comment is labeled as written by: Ada. */
 const commentAuthor = (setup: Setup): string | undefined =>
   principalOf(setup.comments.key(0), "authored-by");
@@ -74,6 +101,29 @@ export const ada = pattern<{ setup: Setup }>(({ setup }) => {
   });
   const action_comment = action(() =>
     note.addComment.send({ quote: "Ship it", body: "Friday" })
+  );
+  const action_open_drawer = action(() =>
+    fireClick(findNodeById(note.commentsToggle, "shared-note-comments-toggle"))
+  );
+  const action_pick_grace = action(() =>
+    fireClick(
+      findNodeByProp(note[UI], "aria-label", "Show threads Grace wrote in"),
+      "Grace's face",
+    )
+  );
+  const action_open_from_row = action(() =>
+    fireClick(
+      findNodeByProp(
+        findNodeByProp(
+          note[UI],
+          "data-drawer-comment-id",
+          postedWith(setup.comments.get(), "Friday")?.id,
+        ),
+        "aria-label",
+        "Open this comment beside its text",
+      ),
+      "the row's Open button",
+    )
   );
   return {
     [TESTS]: [
@@ -100,6 +150,42 @@ export const ada = pattern<{ setup: Setup }>(({ setup }) => {
         ),
       },
       { label: "ada-commented" },
+      { await: "grace-commented" },
+      { action: action_open_drawer },
+      {
+        assertion: assert(() =>
+          drawerRowIds(note[UI], setup.comments.get()).length === 2
+        ),
+      },
+      { action: action_pick_grace },
+      {
+        // Only the thread Grace wrote in is listed.
+        assertion: assert(() => {
+          const rows = drawerRowIds(note[UI], setup.comments.get());
+          return rows.length === 1 &&
+            rows[0] === postedWith(setup.comments.get(), "Title?")?.id;
+        }),
+      },
+      { label: "ada-picked-grace" },
+      { await: "grace-deleted" },
+      {
+        // Grace wrote in no thread now, so her pick narrows nothing.
+        assertion: assert(() => {
+          const rows = drawerRowIds(note[UI], setup.comments.get());
+          return rows.length === 1 &&
+            rows[0] === postedWith(setup.comments.get(), "Friday")?.id;
+        }),
+      },
+      { action: action_open_from_row },
+      {
+        // The row's Open button selects its comment, whose actions show.
+        assertion: assert(() =>
+          styleOf(
+            findNodeById(note[UI], "shared-note-comment-actions"),
+            "display",
+          ) === "flex"
+        ),
+      },
     ],
   };
 });
@@ -119,6 +205,15 @@ export const grace = pattern<{ setup: Setup }>(({ setup }) => {
   );
   const action_append = action(() =>
     note.appendLine.send({ text: "- [ ] Tell Ada" })
+  );
+  const action_comment = action(() =>
+    note.addComment.send({ quote: "# Plan", body: "Title?" })
+  );
+  const action_delete_own_comment = action(() =>
+    note.deleteComment.send({
+      id: posted(setup.comments.get()).find((c) => c.body === "Title?")?.id ??
+        "",
+    })
   );
   return {
     // The refused verb throws inside its handler, which the runner reports
@@ -164,6 +259,17 @@ export const grace = pattern<{ setup: Setup }>(({ setup }) => {
         ),
       },
       { label: "grace-edited" },
+      { action: action_comment },
+      {
+        assertion: assert(() => posted(setup.comments.get()).length === 2),
+      },
+      { label: "grace-commented" },
+      { await: "ada-picked-grace" },
+      { action: action_delete_own_comment },
+      {
+        assertion: assert(() => posted(setup.comments.get()).length === 1),
+      },
+      { label: "grace-deleted" },
     ],
   };
 });

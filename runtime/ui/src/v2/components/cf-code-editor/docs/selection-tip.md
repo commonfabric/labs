@@ -27,10 +27,15 @@ appears where the person is looking at the moment they select.
   text is still down. A selection dragged out with the pointer therefore shows
   the tip once the button is released, and one made with the keyboard shows it
   at once. Otherwise the tip is hidden.
-- A press on the tip does not move the focus out of the editor, so the selection
-  is still there when the child's own handler runs. The tip keeps showing while
-  focus is on one of its children, so a keyboard user can tab to it from the
-  editor.
+- A press on the tip takes the focus out of the editor, as a press on any button
+  does, so what is typed next does not replace the selected text. The selection
+  stays where it is in the editor, which reports no change to it, so a handler
+  acting on the selection reads the one the tip was shown for. The tip stays
+  shown while the press lasts, wherever the focus goes, so the click that ends
+  the press lands on it.
+- The tip keeps showing while focus is on one of its children, so a keyboard
+  user can tab to it from the editor. That holds where the editor sits in a
+  shadow tree, and for a child whose focus is inside its own shadow tree.
 - What the tip does is the host's. The editor reports the selection through
   `cf-selection-change` as it always does ([highlights.md](highlights.md)), and
   a handler anchoring the selected text reads it from there. A host that wants
@@ -41,13 +46,15 @@ appears where the person is looking at the moment they select.
 
 The tip's top sits 6 pixels below the bottom of the selection's last character,
 and its left edge where that character ends. Where that would carry the tip past
-the right side of the editor, it moves left until it is 8 pixels inside it, and
-never further left than 8 pixels from the editor's left side. It is hidden while
-the end of the selection is scrolled out of the text's visible part.
+the right side of the text's visible part, it moves left until it is 8 pixels
+inside it, and never further left than 8 pixels from that part's left side, so
+it covers neither the margin nor anything past the text. It is hidden while the
+end of the selection is scrolled out of the text's visible part, in any
+direction.
 
 The tip is placed in CodeMirror's measure cycle, whenever the selection, the
-text, its layout, the focus, or the scroll position changes, and when a child is
-added to the slot or removed from it. `placeSelectionTip()` in
+text, its layout, the focus, the tip's size, or the scroll position changes, and
+when a child is added to the slot or removed from it. `placeSelectionTip()` in
 `features/selection-tip.ts` is the placement on its own, and reads nothing from
 the page.
 

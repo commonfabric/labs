@@ -188,6 +188,7 @@ export class CFCFCAuthorship extends BaseElement {
       }
 
       .mark {
+        box-sizing: border-box;
         display: inline-grid;
         place-items: center;
         width: 0.95rem;

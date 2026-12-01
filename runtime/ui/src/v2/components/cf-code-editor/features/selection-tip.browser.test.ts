@@ -16,9 +16,11 @@ const TEXT = "first line\nsecond line\nthird line";
 
 /**
  * Mounts an editor holding {@link TEXT} with a button in its `selection`
- * slot, and gives the editor focus.
+ * slot, in `parent`, and gives the editor focus.
  */
-async function mount(): Promise<{
+async function mount(
+  parent: Element | ShadowRoot = document.body,
+): Promise<{
   editor: CFCodeEditor;
   view: EditorView;
   button: HTMLButtonElement;
@@ -31,7 +33,7 @@ async function mount(): Promise<{
   button.slot = "selection";
   button.textContent = "Comment";
   editor.append(button);
-  document.body.append(editor);
+  parent.append(editor);
   await editor.updateComplete;
   const view = editor.editorView;
   if (view === undefined) throw new Error("The editor view is missing.");
@@ -124,20 +126,49 @@ test("the selection tip keeps showing while one of its children has focus", asyn
   }
 });
 
-test("a press on the selection tip leaves the focus in the editor", async () => {
-  const { editor, view, button } = await mount();
+test("the selection tip keeps showing while its focused child sits in an editor inside another shadow tree", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const { view, button, tip } = await mount(
+    host.attachShadow({ mode: "open" }),
+  );
   try {
     await select(view, 0, 5);
-    const press = new PointerEvent("pointerdown", {
+    button.focus();
+    await afterNextMeasure(view);
+
+    expect(tip.hasAttribute("data-shown")).toBe(true);
+  } finally {
+    host.remove();
+  }
+});
+
+test("a press on the selection tip lets the focus leave the editor, and keeps the tip shown until the press ends", async () => {
+  const { editor, view, button, tip } = await mount();
+  const elsewhere = document.createElement("input");
+  document.body.append(elsewhere);
+  const pointer = (type: string) =>
+    new PointerEvent(type, {
       bubbles: true,
       cancelable: true,
       composed: true,
+      button: 0,
     });
+  try {
+    await select(view, 0, 5);
+    const press = pointer("pointerdown");
     button.dispatchEvent(press);
+    elsewhere.focus();
+    await afterNextMeasure(view);
 
-    expect(press.defaultPrevented).toBe(true);
+    expect(press.defaultPrevented).toBe(false);
+    expect(tip.hasAttribute("data-shown")).toBe(true);
+
+    button.dispatchEvent(pointer("pointerup"));
+    await until(tip, false);
   } finally {
     editor.remove();
+    elsewhere.remove();
   }
 });
 

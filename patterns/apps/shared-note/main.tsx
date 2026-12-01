@@ -870,18 +870,36 @@ export interface PostCommentState extends ActivityState {
 }
 
 /**
- * Posts the draft being written, with the composer's text as its body. A
- * draft discarded or posted elsewhere meanwhile, from another tab, is no
- * longer this composer's to post: the composer says so and stays open with
- * the text, which Cancel then closes.
+ * What starts a post: a click, whose `detail` is a count, or a `cf-submit`
+ * from the composer, whose `detail` carries the text it holds.
  */
-const postComment = handler<unknown, PostCommentState>((_, state) => {
+export interface PostEvent {
+  detail?: number | { value?: string };
+}
+
+/**
+ * The text a `cf-submit` event carries, as `detail.value`, or `undefined` for
+ * an event that carries none, such as a click.
+ */
+const submittedText = ({ detail }: PostEvent): string | undefined => {
+  return typeof detail === "object" ? detail.value : undefined;
+};
+
+/**
+ * Posts the draft being written, with the composer's text as its body: the
+ * text a `cf-submit` from the composer carries, which is what the person sees
+ * when they press it, and otherwise the draft. A draft discarded or posted
+ * elsewhere meanwhile, from another tab, is no longer this composer's to
+ * post: the composer says so and stays open with the text, which Cancel then
+ * closes.
+ */
+const postComment = handler<PostEvent, PostCommentState>((event, state) => {
   if (ownProfile(state.myProfile) === undefined) {
     state.notice.set(NO_PROFILE);
     return;
   }
   const id = state.composing.get();
-  const body = state.draft.get().trim();
+  const body = (submittedText(event) ?? state.draft.get()).trim();
   if (id === "" || body === "") {
     state.notice.set("Write a comment to post it.");
     return;
@@ -1136,6 +1154,9 @@ interface PersonPick {
   id: string;
   profile: ProfileCell;
 
+  /** The accessible name of the button that picks them. */
+  label: string;
+
   /** Whether the drawer is narrowed to them. */
   pressed: boolean;
 
@@ -1207,8 +1228,8 @@ interface DrawerRowInput {
 
 /**
  * One thread in the comments drawer: what is said about it, the text it is
- * on, the comment, and who wrote in it. Clicking the row selects the comment
- * beside its text.
+ * on, the comment, and who wrote in it. Clicking the row, or its Open button
+ * from the keyboard, selects the comment beside its text.
  */
 const DrawerRow = pattern<DrawerRowInput, { [UI]: VNode }>(
   ({ comment, facts, ranges, selectedId, replyDraft }) => {
@@ -1287,6 +1308,15 @@ const DrawerRow = pattern<DrawerRowInput, { [UI]: VNode }>(
               ))}
             </cf-hstack>
             <cf-text variant="caption" tone="muted">{row.foot}</cf-text>
+            <cf-button
+              size="sm"
+              variant="ghost"
+              aria-label="Open this comment beside its text"
+              style={{ marginLeft: "auto" }}
+              onClick={selectComment({ id: row.id, selectedId, replyDraft })}
+            >
+              Open
+            </cf-button>
           </cf-hstack>
         </cf-vstack>
       ),
@@ -1457,8 +1487,11 @@ export const SharedNoteCore = pattern<
   // shown or hidden through a per-session `display` prop. Each element shown
   // this way also carries a static `hidden`, which keeps it out of view until
   // its display has a value.
-  const composerDisplay = computed((): PerSession<NoteDisplay> =>
-    composing.get() === "" ? "none" : "flex"
+  // The composer is built when it opens, so its text field, which takes the
+  // focus as it first draws, takes it from the editor: what is typed next
+  // goes to the comment and not over the selected text.
+  const composerOpen = computed((): PerSession<boolean> =>
+    composing.get() !== ""
   );
   // The editor shows the Comment button at the selection; while a comment is
   // being written there is no second one to start.
@@ -1561,6 +1594,24 @@ export const SharedNoteCore = pattern<
   // session that never opens it builds none.
   const drawerOpen = new Writable.perSession(false);
   const picked = new Writable.perSession<string[]>([]);
+  // Everyone who wrote in a posted thread, each once, in the order the
+  // threads are listed.
+  const writers = computed(() => {
+    const people: string[] = [];
+    for (const comment of comments.get()) {
+      if (comment === undefined || comment.status !== "posted") continue;
+      for (const person of threadFacts[comment.id]?.people ?? []) {
+        if (!people.includes(person)) people.push(person);
+      }
+    }
+    return people;
+  });
+  // The people the drawer is narrowed to. A pick of someone who no longer
+  // wrote in any posted thread has no face to take it back with, so it
+  // narrows nothing.
+  const wanted = computed((): PerSession<string[]> =>
+    picked.get().filter((person) => writers.includes(person))
+  );
   const drawerDisplay = computed((): PerSession<NoteDisplay> =>
     drawerOpen.get() ? "flex" : "none"
   );
@@ -1571,7 +1622,6 @@ export const SharedNoteCore = pattern<
   const drawerRows = computed((): PerSession<Cell<CommentRecord>[]> => {
     if (!drawerOpen.get()) return [];
     const resolvedToo = showResolved.get();
-    const wanted = picked.get();
     return comments.get()
       .filter((comment) =>
         comment !== undefined && comment.status === "posted" &&
@@ -1589,7 +1639,7 @@ export const SharedNoteCore = pattern<
     drawerRows.length === 0 ? "block" : "none"
   );
   const drawerEmptyText = computed((): PerSession<string> =>
-    picked.get().length > 0
+    wanted.length > 0
       ? "No thread has all of these people in it."
       : "No comments yet. Select text in the note to start one."
   );
@@ -1597,7 +1647,6 @@ export const SharedNoteCore = pattern<
   // there are two people to tell apart.
   const drawerPeople = computed((): PerSession<PersonPick[]> => {
     if (!drawerOpen.get()) return [];
-    const wanted = picked.get();
     const seen: string[] = [];
     const people: PersonPick[] = [];
     for (const comment of comments.get()) {
@@ -1607,9 +1656,14 @@ export const SharedNoteCore = pattern<
       facts.people.forEach((id, at) => {
         if (seen.includes(id)) return;
         seen.push(id);
+        const profile = facts.faces[at];
+        const name = profile.get()?.name?.trim() ?? "";
         people.push({
           id,
-          profile: facts.faces[at],
+          profile,
+          label: name === ""
+            ? "Show threads this person wrote in"
+            : `Show threads ${name} wrote in`,
           pressed: wanted.includes(id),
           dimmed: wanted.length > 0 && !wanted.includes(id),
         });
@@ -1725,77 +1779,81 @@ export const SharedNoteCore = pattern<
           >
             {notice}
           </cf-text>
-          <cf-vstack
-            gap="2"
-            id="shared-note-composer"
-            hidden
-            data-anchor={composerAnchor}
-            style={{
-              ...CARD_STYLE,
-              display: composerDisplay,
-              zIndex: "2",
-              cursor: "auto",
-              border: "1px solid var(--cf-theme-color-accent)",
-              boxShadow: ACTIVE_CARD_SHADOW,
-            }}
-          >
-            <cf-textarea
-              id="shared-note-comment-draft"
-              aria-label="Comment"
-              placeholder={composerPlaceholder}
-              $value={draft}
-              rows={2}
-              oncf-submit={postComment({
-                comments,
-                myProfile,
-                title,
-                activity,
-                composing,
-                draft,
-                selectedId,
-                replyDraft,
-                notice,
-              })}
-              oncf-keydown={closeComposerOnEscape({
-                discardVerb,
-                composing,
-                draft,
-                notice,
-              })}
-            />
-            <cf-hstack gap="2" justify="end">
-              <cf-button
-                size="sm"
-                variant="ghost"
-                onClick={closeComposer({
-                  discardVerb,
-                  composing,
-                  draft,
-                  notice,
-                })}
+          {composerOpen
+            ? (
+              <cf-vstack
+                gap="2"
+                id="shared-note-composer"
+                data-anchor={composerAnchor}
+                style={{
+                  ...CARD_STYLE,
+                  zIndex: "2",
+                  cursor: "auto",
+                  border: "1px solid var(--cf-theme-color-accent)",
+                  boxShadow: ACTIVE_CARD_SHADOW,
+                }}
               >
-                Cancel
-              </cf-button>
-              <cf-button
-                id="shared-note-post-button"
-                size="sm"
-                color="primary"
-                onClick={postComment({
-                  comments,
-                  myProfile,
-                  title,
-                  activity,
-                  composing,
-                  draft,
-                  selectedId,
-                  replyDraft,
-                  notice,
-                })}
-              >
-                Comment
-              </cf-button>
-            </cf-hstack>
-          </cf-vstack>
+                <cf-textarea
+                  id="shared-note-comment-draft"
+                  aria-label="Comment"
+                  placeholder={composerPlaceholder}
+                  $value={draft}
+                  rows={2}
+                  autofocus
+                  timingStrategy="immediate"
+                  oncf-submit={postComment({
+                    comments,
+                    myProfile,
+                    title,
+                    activity,
+                    composing,
+                    draft,
+                    selectedId,
+                    replyDraft,
+                    notice,
+                  })}
+                  oncf-keydown={closeComposerOnEscape({
+                    discardVerb,
+                    composing,
+                    draft,
+                    notice,
+                  })}
+                />
+                <cf-hstack gap="2" justify="end">
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    onClick={closeComposer({
+                      discardVerb,
+                      composing,
+                      draft,
+                      notice,
+                    })}
+                  >
+                    Cancel
+                  </cf-button>
+                  <cf-button
+                    id="shared-note-post-button"
+                    size="sm"
+                    color="primary"
+                    onClick={postComment({
+                      comments,
+                      myProfile,
+                      title,
+                      activity,
+                      composing,
+                      draft,
+                      selectedId,
+                      replyDraft,
+                      notice,
+                    })}
+                  >
+                    Comment
+                  </cf-button>
+                </cf-hstack>
+              </cf-vstack>
+            )
+            : null}
           {comments.map((comment) => {
             const id = comment.id;
             // A card's derived values are two reactive nodes, one for what
@@ -2143,6 +2201,8 @@ export const SharedNoteCore = pattern<
                 size="sm"
                 variant="ghost"
                 aria-pressed={person.pressed}
+                aria-label={person.label}
+                title={person.label}
                 onClick={togglePerson({ id: person.id, picked })}
                 style={{
                   padding: "0",
@@ -2157,6 +2217,7 @@ export const SharedNoteCore = pattern<
                 <cf-profile-badge
                   variant="circle"
                   size="sm"
+                  noNavigate
                   $profile={person.profile}
                 />
               </cf-button>

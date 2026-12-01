@@ -30,11 +30,14 @@ export interface TipPlacement {
 }
 
 /**
- * Places a tip `tipWidth` wide in `frame`, just below `end`, the box of the
- * selection's last character: its left edge where the selection ends, moved
- * left as far as it needs to keep {@link TIP_INSET} inside the frame, and no
- * further left than that inset. Returns `undefined` where the end of the
- * selection lies outside `visible`, the part of the text the view shows.
+ * Places a tip `tipWidth` wide just below `end`, the box of the selection's
+ * last character, as an offset from `frame`, the tip's containing block. Its
+ * left edge is where the selection ends, moved left as far as it needs to
+ * keep {@link TIP_INSET} inside `visible`, the part of the text the view
+ * shows, and no further left than that inset from `visible`'s left side, so
+ * the tip covers neither the margin beside the text nor anything past it.
+ * Returns `undefined` where the end of the selection lies outside `visible`,
+ * scrolled away in either direction.
  */
 export function placeSelectionTip(
   end: TipBox,
@@ -42,13 +45,17 @@ export function placeSelectionTip(
   visible: TipBox,
   tipWidth: number,
 ): TipPlacement | undefined {
-  if (end.bottom <= visible.top || end.top >= visible.bottom) {
+  if (
+    end.bottom <= visible.top || end.top >= visible.bottom ||
+    end.right < visible.left || end.left > visible.right
+  ) {
     return undefined;
   }
-  const widest = frame.right - frame.left - tipWidth - TIP_INSET;
+  const leftmost = visible.left - frame.left + TIP_INSET;
+  const widest = visible.right - frame.left - tipWidth - TIP_INSET;
   return {
     top: end.bottom - frame.top + TIP_GAP,
-    left: Math.max(TIP_INSET, Math.min(end.right - frame.left, widest)),
+    left: Math.max(leftmost, Math.min(end.right - frame.left, widest)),
   };
 }
 
@@ -69,14 +76,16 @@ export interface SelectionTipElements {
 
 /**
  * Shows the tip while the main selection holds text, the editor or the tip
- * has focus, and no pointer pressed in the text is still down, and places it
- * whenever the selection, the text, its layout, or the scroll position
- * changes.
+ * has focus or a press on the tip is under way, and no pointer pressed in the
+ * text is still down, and places it whenever the selection, the text, its
+ * layout, the tip's size, or the scroll position changes.
  */
 class SelectionTip implements PluginValue {
   #view: EditorView;
   #elements: SelectionTipElements;
   #pressed = false;
+  #tipPressed = false;
+  #sizes = new ResizeObserver(() => this.#schedule());
   #schedule = () => {
     this.#view.requestMeasure({
       key: this,
@@ -90,14 +99,19 @@ class SelectionTip implements PluginValue {
     this.#schedule();
   };
   #onRelease = () => {
-    if (!this.#pressed) return;
+    if (!this.#pressed && !this.#tipPressed) return;
     this.#pressed = false;
+    this.#tipPressed = false;
     this.#schedule();
   };
 
-  // A press on the tip leaves the focus, and with it the selection, where it
-  // is, so that what the tip does acts on the selection it was shown for.
-  #keepFocus = (event: Event) => event.preventDefault();
+  // A press on the tip takes the focus out of the editor, as a press on any
+  // button does, so what is typed next does not replace the selected text.
+  // The press ends in the click that acts on the selection, so the tip stays
+  // until then even where the focus leaves both the editor and the tip.
+  #onTipPress = (event: PointerEvent) => {
+    if (event.button === 0) this.#tipPressed = true;
+  };
 
   constructor(view: EditorView, elements: SelectionTipElements) {
     this.#view = view;
@@ -113,11 +127,13 @@ class SelectionTip implements PluginValue {
     view.scrollDOM.addEventListener("scroll", this.#schedule, {
       passive: true,
     });
-    tip.addEventListener("pointerdown", this.#keepFocus);
-    tip.addEventListener("mousedown", this.#keepFocus);
+    tip.addEventListener("pointerdown", this.#onTipPress);
     tip.addEventListener("focusin", this.#schedule);
     tip.addEventListener("focusout", this.#schedule);
     slot.addEventListener("slotchange", this.#schedule);
+    // A child can change its width with no change to the slot, which moves
+    // where the tip has to stop at the text's right side.
+    this.#sizes.observe(tip);
     this.#schedule();
   }
 
@@ -139,11 +155,11 @@ class SelectionTip implements PluginValue {
     document.removeEventListener("pointerup", this.#onRelease);
     document.removeEventListener("pointercancel", this.#onRelease);
     view.scrollDOM.removeEventListener("scroll", this.#schedule);
-    tip.removeEventListener("pointerdown", this.#keepFocus);
-    tip.removeEventListener("mousedown", this.#keepFocus);
+    tip.removeEventListener("pointerdown", this.#onTipPress);
     tip.removeEventListener("focusin", this.#schedule);
     tip.removeEventListener("focusout", this.#schedule);
     slot.removeEventListener("slotchange", this.#schedule);
+    this.#sizes.disconnect();
     this.#write(undefined);
   }
 
@@ -156,8 +172,11 @@ class SelectionTip implements PluginValue {
     const view = this.#view;
     const { frame, tip, slot } = this.#elements;
     const shown = slot.assignedElements();
-    const focused = view.hasFocus ||
-      shown.some((element) => element.contains(document.activeElement));
+    // `:focus-within` sees focus inside a child's own shadow tree, and holds
+    // where the editor sits in a shadow tree of its own, which retargets
+    // `document.activeElement` to that tree's host.
+    const focused = view.hasFocus || this.#tipPressed ||
+      shown.some((element) => element.matches(":focus-within"));
     const { to, empty } = view.state.selection.main;
     if (empty || this.#pressed || !focused || shown.length === 0) {
       return undefined;

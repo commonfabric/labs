@@ -23,7 +23,6 @@ import {
   clickCfButton,
   clickTrustedAction,
   fillCfInput,
-  fillCfTextarea,
   waitForActiveSpaceRoot,
   waitForDisabled,
   waitForRuntimeIdle,
@@ -179,6 +178,18 @@ const anchoredRange = (
 const composerShown = (probe: ProbeApi): boolean =>
   probe.collect("#shared-note-composer").some((composer) =>
     getComputedStyle(composer).display !== "none"
+  );
+
+/** Whether the focus is in the composer's text field. */
+const draftFocused = (probe: ProbeApi): boolean =>
+  probe.collect("#shared-note-comment-draft").some((draft) =>
+    draft.matches(":focus-within")
+  );
+
+/** Whether the composer's text field holds `text`. */
+const draftHolds = (probe: ProbeApi, text: string): boolean =>
+  probe.collect("#shared-note-comment-draft").some((draft) =>
+    draft.shadowRoot?.querySelector("textarea")?.value === text
   );
 
 /** Whether a comment's row in the editor's margin shows `text`. */
@@ -436,14 +447,13 @@ describe("shared-note", () => {
     await editorState(adaPage, { anchor: cafe, head: cafe + "Café".length });
     await waitForDisabled(adaPage, "#shared-note-comment-button", false);
     await clickCfButton(adaPage, "#shared-note-comment-button");
-    // A person types once the composer is shown; typing before then writes
-    // the draft ahead of the handler that opens the composer.
+    // The composer takes the focus as it opens, so what Ada types next goes
+    // to the comment and leaves the selected "Café" in the note.
     await waitForCondition(adaPage, composerShown);
-    await fillCfTextarea(
-      adaPage,
-      "#shared-note-comment-draft",
-      "Which café?",
-    );
+    await waitForCondition(adaPage, draftFocused);
+    await adaPage.keyboard.type("Which café?");
+    await waitForCondition(adaPage, draftHolds, { args: ["Which café?"] });
+    expect(await editorState(adaPage)).toBe(before);
 
     // Grace types ahead of "Café" while Ada's composer is open. The composer
     // anchored the selection when it opened, so Memory moves the anchors

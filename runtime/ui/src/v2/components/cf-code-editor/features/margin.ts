@@ -306,14 +306,15 @@ class MarginLayout implements PluginValue {
     // A host that sets an element's `style` attribute replaces the
     // `translate` this writes there, and can change its `order` or its
     // `display`, which can make a child `display: contents` or stop it
-    // being so and change which elements the margin holds. So each change
-    // takes stock of the elements again and places them.
+    // being so and change which elements the margin holds. A child's `slot`
+    // decides whether it is the margin's at all. So each change takes stock
+    // of the elements again and places them.
     this.#children = new MutationObserver(() => this.#sync());
     this.#children.observe(host, {
       childList: true,
       attributes: true,
       subtree: true,
-      attributeFilter: ["style", MARGIN_ANCHOR_ATTRIBUTE],
+      attributeFilter: ["style", "slot", MARGIN_ANCHOR_ATTRIBUTE],
     });
     this.#sizes = new ResizeObserver(() => this.#schedule());
     this.#sizes.observe(margin);

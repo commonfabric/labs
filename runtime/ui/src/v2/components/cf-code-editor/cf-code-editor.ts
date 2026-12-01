@@ -358,9 +358,10 @@ function readUnlessRefused(
  *   text at that anchor, and a child naming none sits under the child before
  *   it. See `docs/margin.md`.
  * @slot selection - Shown just below the end of the main selection while it
- *   holds text and the editor has focus, such as a button that acts on the
- *   selected text. A press on it leaves the selection and the focus where
- *   they are. See `docs/selection-tip.md`.
+ *   holds text and the editor or the slot's child has focus, such as a button
+ *   that acts on the selected text. A press on it takes the focus out of the
+ *   editor and leaves the selection where it is. See
+ *   `docs/selection-tip.md`.
  *
  * @fires cf-change - Fired when content changes with detail: { value, oldValue, language }
  * @fires cf-edit - Fired when the viewer edits the document, with detail

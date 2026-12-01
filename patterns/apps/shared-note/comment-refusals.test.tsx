@@ -20,7 +20,6 @@ import {
   hasText,
   propValue,
   setBound,
-  styleOf,
 } from "../../tools/test-support/vnode-helpers.ts";
 import {
   type ActivityRow,
@@ -32,6 +31,10 @@ import {
   type TestProfile,
   writeOwnProfile,
 } from "./test-profile.ts";
+
+/** Whether the composer is open under `root`; it is built only while open. */
+const composerShown = (root: unknown): boolean =>
+  findNodeById(root, "shared-note-composer") !== undefined;
 
 /** Clicks the composer's Comment button, which posts the draft. */
 const clickPost = (root: unknown): void =>
@@ -201,13 +204,14 @@ export default pattern(() => {
   const action_fresh_tab_comments = action(() =>
     clickButton(freshTab[UI], "Comment")
   );
-  const action_guest_posts = action(() => clickPost(guest[UI]));
+  // A guest has no composer to post from, which is built only once a
+  // comment starts, so the refusal they meet is the one to start one.
+  const action_guest_comments = action(() => clickButton(guest[UI], "Comment"));
 
   // === Assertions ===
 
   const assert_composing = assert(() =>
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "flex" &&
+    composerShown(note[UI]) &&
     listed(comments.get()).filter((c) => c.status === "draft").length === 1
   );
   const assert_second_comment_refused = assert(() =>
@@ -224,14 +228,12 @@ export default pattern(() => {
     ) &&
     listed(comments.get()).length === 1 &&
     listed(comments.get())[0]?.status === "draft" &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "flex" &&
+    composerShown(note[UI]) &&
     activity.get().length === 0
   );
   const assert_posted = assert(() =>
     named(comments.get(), "Friday")?.status === "posted" &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     activity.get().length === 1 &&
     activity.get()[0]?.body === 'commented on "Plan"'
   );
@@ -257,8 +259,7 @@ export default pattern(() => {
       findNodeById(note[UI], "shared-note-comment-notice"),
       "This draft was posted or discarded in another tab.",
     ) &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none"
+    !composerShown(note[UI])
   );
   const assert_continue_while_composing_refused = assert(() =>
     listed(comments.get()).filter((c) => c.status === "draft").length === 2 &&
@@ -272,10 +273,9 @@ export default pattern(() => {
       findNodeById(freshTab[UI], "shared-note-comment-notice"),
       "Select the text to comment on first.",
     ) &&
-    styleOf(findNodeById(freshTab[UI], "shared-note-composer"), "display") ===
-      "none"
+    !composerShown(freshTab[UI])
   );
-  const assert_guest_post_refused = assert(() =>
+  const assert_guest_comment_refused = assert(() =>
     hasText(
       findNodeById(guest[UI], "shared-note-comment-notice"),
       "Choose a Fabric profile of your own to comment.",
@@ -330,8 +330,8 @@ export default pattern(() => {
 
       { action: action_fresh_tab_comments },
       { assertion: assert_nothing_selected_refused },
-      { action: action_guest_posts },
-      { assertion: assert_guest_post_refused },
+      { action: action_guest_comments },
+      { assertion: assert_guest_comment_refused },
     ],
     note,
   };
