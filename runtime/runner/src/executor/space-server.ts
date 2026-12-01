@@ -9305,8 +9305,8 @@ export class SpaceServer implements TransactionSealDestination {
     // metadata and this loop's `#watermark` still advance while the doc
     // lags, and on a quiet space no re-advance follows (the advance is
     // input-driven; the next one comes with the next input batch).
-    // Accepted, not a gap to fix here: watermark forgery is an authored
-    // intrusion inside protocol.md §1's threat model, and the failure
+    // Watermark forgery is the open problem protocol.md §1's threat
+    // model records. The failure
     // is conservative for clients — waitForSettled reads the DOC, so a
     // dropped doc write leaves them unsettled (never settled early),
     // until the next input-driven advance re-lands it.

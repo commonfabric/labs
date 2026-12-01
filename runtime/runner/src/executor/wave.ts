@@ -136,8 +136,8 @@ const logger = getLogger("wave-accumulator", {
  *   dropped one again: it is written again only when its node runs
  *   again, which the requeue closure's re-arm of a derivation that read
  *   it causes, and so does a commit to the node's own cells that it
- *   reads. Watermark forgery is an accepted authored intrusion —
- *   protocol.md §1's threat model.
+ *   reads. Watermark forgery is the open problem protocol.md §1's threat
+ *   model records.
  *
  * The remaining §3d non-re-derivable members — `eventWatermark` advances
  * and effect intents — are produced by Phase 3 events and the stage-G

@@ -31,8 +31,8 @@ target. In particular:
 - populated spaces that never had an ACL are temporarily authenticated-public
   READ/WRITE (never OWNER); malformed, ownerless, and retracted ACLs fail
   closed
-- session resume still uses caller-provided `sessionId` values; principal
-  binding and server-issued session ids remain deferred
+- the server issues a `sessionId` to an open that names none, and a resume is
+  bound to the session's principal and resume token; see section 4.1.2
 - one-shot `graph.query` now honors `branch` and `atSeq`
 - the public one-shot read surface in this pass is `graph.query`; the older
   simple `query` / wildcard selector shape remains future protocol design
@@ -113,11 +113,11 @@ Reconnect behavior:
 The client should treat `seenSeq` as “highest canonical seq fully integrated
 into confirmed state,” not merely “latest seq observed on the wire.”
 
-Current deferred constraint:
-
-- `sessionId` hardening is out of scope for this pass. Resume remains keyed by
-  the supplied `(space, sessionId)` pair rather than a server-issued,
-  principal-bound identifier.
+A resume names its session by `(space, sessionId)`. The server issues the
+`sessionId` when an open names none, and uses the one a fresh open names
+otherwise. It refuses a resume by a principal other than the one the session is
+bound to, and one that presents neither the latest `sessionToken` nor the
+fallback token section 4.1.2 describes.
 
 The normal growth path for live interests should use `session.watch.add`,
 including the first watch install on a fresh session. Use `session.watch.set`

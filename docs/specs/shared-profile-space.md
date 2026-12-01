@@ -389,7 +389,7 @@ high-authority reconciliation evidence, but do not by themselves force a
 merge: the candidate must remain unambiguous and the profile name should
 corroborate a name-bearing local persona when available.
 
-The initial trust root deliberately trusts Loom acting with the user's Fabric
+The initial trust root trusts Loom acting with the user's Fabric
 principal through this pattern's dedicated writer. It therefore does not yet
 distinguish arbitrary owner-running pattern code from Loom's connector path;
 the integrity atom means "trusted by this Loom/user trust root," not an

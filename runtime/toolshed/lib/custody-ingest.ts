@@ -36,7 +36,7 @@ import type { FabricValue } from "@commonfabric/api";
  * share an authoring identity. See
  * docs/features/vouched-ingest-channel-mint.md.
  *
- * Honest limit: v1 is operator-trusted. This runtime is `as: identity` and sees
+ * Open problem: this runtime is `as: identity` and sees
  * the plaintext; the split-mint protects the *mark*, not the *bytes*.
  */
 export type VouchedChannel = {

@@ -48,14 +48,14 @@ export type SpacesList = Schema<typeof spacesListSchema>;
  * unseeded default-host provider, but it cannot replace a seed or an
  * earlier accepted hint.
  *
- * SECURITY (v0, explicit): the table is ordinary home-space data, so
+ * SECURITY: the table is ordinary home-space data, so
  * ANYTHING with home-space write access — including patterns running
  * there — can steer where an unseeded space is fetched from, including
  * a space already opened provisionally through the default host.
- * That is a deliberate v0 trade (matching "don't even verify in the
- * first month") and the forcing function for audience-binding the
- * session handshake before host hints ever come from less-trusted
- * data.
+ * That is an open problem. A server refuses a signed session open whose
+ * audience is not its own, but the client signs whatever audience the
+ * server supplies and does not check it against the host it meant to
+ * reach, so a steered-to host can relay the open to the real one.
  *
  * Table semantics: an array with no uniqueness constraint. During initial
  * hydration, the last entry for a DID that contains only an HTTP or HTTPS

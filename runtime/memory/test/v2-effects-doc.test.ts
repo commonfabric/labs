@@ -6,7 +6,7 @@
 //   entries' `null` sentinels stamped with the issuing commit's seq —
 //   append patches and whole-value sets both; an AUTHORED write
 //   carrying the sentinel (a client authoring into its own instance —
-//   protocol.md §1's accepted intrusion class) is stored as-is.
+//   protocol.md §1's intrusion class) is stored as-is.
 // - APPEND NONCE DEDUPE: a derived append whose nonce already exists in
 //   the STORED instance is dropped from the append — the deterministic
 //   nonce (one per event × navigateTo instance) makes producer re-runs
