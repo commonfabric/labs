@@ -420,6 +420,9 @@ describe("piece-library", () => {
     };
     let warnings: unknown[][];
     let asked: string[];
+
+    /** Moves the watermark the read subscribed to, once it has. */
+    let advanceWatermark: (seq: number) => void;
     let warn: Stub;
 
     beforeEach(() => {
@@ -440,6 +443,10 @@ describe("piece-library", () => {
       replica: Record<string, unknown>;
       registered: Promise<void>;
       send(plan: Record<string, unknown>): void;
+
+      /** Plays a reconnect that finds the view protocol gone. */
+      dropViews(): void;
+
       released(): boolean;
     };
 
@@ -450,6 +457,7 @@ describe("piece-library", () => {
       let observer: ((plans: unknown[]) => void) | undefined;
       let viewId: string | undefined;
       let released = false;
+      let supported = true;
       const registered = Promise.withResolvers<void>();
       const send = (fields: Record<string, unknown>) =>
         observer?.([{
@@ -466,7 +474,7 @@ describe("piece-library", () => {
             asked.push("views");
             return Promise.resolve(true);
           },
-          viewReplicationSupported: () => true,
+          viewReplicationSupported: () => supported,
           acquireViewInterests: () => ({
             nextRevision: () => 1,
             set: (views: { id: string }[]) => {
@@ -488,6 +496,10 @@ describe("piece-library", () => {
         },
         registered: registered.promise,
         send,
+        dropViews: () => {
+          supported = false;
+          observer?.([]);
+        },
         released: () => released,
       };
     }
@@ -500,7 +512,7 @@ describe("piece-library", () => {
      */
     function pull(
       serverExecution: boolean,
-      head: number | undefined,
+      head: number | undefined | (() => Promise<number>),
       authored: () => Promise<number | undefined>,
       replica: Record<string, unknown> = {
         supportsViewReplication: () => {
@@ -517,7 +529,9 @@ describe("piece-library", () => {
             open: () => ({
               serverHeadSeq: () => {
                 asked.push("head");
-                return Promise.resolve(head);
+                return typeof head === "function"
+                  ? head()
+                  : Promise.resolve(head);
               },
               serverAuthoredSeq: () => {
                 asked.push("authored");
@@ -529,6 +543,7 @@ describe("piece-library", () => {
           getCellFromLink: () => ({
             sink: (callback: (value: { seq: number }) => void) => {
               asked.push("watermark");
+              advanceWatermark = (seq) => callback({ seq });
               callback({ seq: 0 });
               watched?.resolve();
               return () => {
@@ -639,6 +654,57 @@ describe("piece-library", () => {
       ]);
       expect(warnings).toEqual([[HEAP_STOPPED]]);
       expect(views.released()).toBe(true);
+    });
+
+    it("goes on waiting for the serving runtime, as against a server with no views, when a reconnect drops the view protocol during that wait", async () => {
+      const views = viewReplica();
+      const watched = Promise.withResolvers<void>();
+
+      const pulling = pull(
+        true,
+        3,
+        () => Promise.resolve(2),
+        views.replica,
+        watched,
+      );
+      await watched.promise;
+      views.dropViews();
+      expect(asked).not.toContain("watermark cancelled");
+      advanceWatermark(2);
+      await pulling;
+
+      expect(asked).toEqual([
+        "views",
+        "head",
+        "authored",
+        "watermark",
+        "watermark cancelled",
+      ]);
+      expect(warnings).toEqual([[NO_VIEWS]]);
+      expect(views.released()).toBe(true);
+    });
+
+    it("waits for no watermark when a plan says the space is unserved while the server's head is being read", async () => {
+      const views = viewReplica();
+      const headAsked = Promise.withResolvers<void>();
+      const headAnswer = Promise.withResolvers<number>();
+
+      const pulling = pull(
+        true,
+        () => {
+          headAsked.resolve();
+          return headAnswer.promise;
+        },
+        () => Promise.resolve(2),
+        views.replica,
+      );
+      await headAsked.promise;
+      views.send({ unserved: "heap-limit" });
+      headAnswer.resolve(3);
+      await pulling;
+
+      expect(asked).toEqual(["views", "head", "authored"]);
+      expect(warnings).toEqual([[HEAP_STOPPED]]);
     });
 
     it("names the reason it was given for a space unserved for a reason it does not know", async () => {
