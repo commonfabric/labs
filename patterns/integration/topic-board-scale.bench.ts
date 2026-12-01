@@ -14,9 +14,8 @@
  * (see `DEFAULT_CITING_TOPICS` in `topic-board-fixture.ts`), and a scaling
  * measurement wants the cost of the list itself, not of the join over it.
  *
- * A second series per size measures a reopen, for the browser tier of
- * `docs/plans/topics-computation-cost.md`: a topic that this page has already
- * opened once, opened again. It asks whether reaching one topic costs more as
+ * A second series per size measures a reopen: a topic that this page has
+ * already opened once, opened again. It asks whether reaching one topic costs more as
  * the board behind it grows, which is the question this file exists for and
  * which the navigation benchmark's single board cannot answer. Reopening writes
  * nothing, so both series share each size's one seeded board.

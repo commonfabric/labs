@@ -43,6 +43,7 @@ import {
   BOARD_DOCS,
   type BoardServer,
   boardServer,
+  COLLECTION_BOARD,
   INPUT_1,
   link,
   SPACE,
@@ -1131,6 +1132,49 @@ describe("topics command", () => {
         .toBe(2);
     });
 
+    it("prints a Topic created on a board that keeps a collection, whose answer leads to the Topic's piece and whose row holds no number yet", async () => {
+      const cells: string[] = [];
+      const collecting: TopicsDeps = {
+        ...deps,
+        serverExecutes: () => Promise.resolve(true),
+        env: (name) =>
+          name === "TOPICS_BOARD" ? `/${COLLECTION_BOARD}` : deps.env(name),
+        // Files the Topic the way the board's `addTopic` does: the piece and
+        // its row in one commit's worth of writes, the row not yet filled in,
+        // and an answer naming a document that links the piece.
+        async run(_program, args, _env, stdin) {
+          cells.push(args[4]);
+          const { title, body } = JSON.parse(stdin);
+          await board.write({
+            "of:fid1:topic-piece-3": {
+              value: {},
+              argument: link("of:fid1:input-3"),
+            },
+            "of:fid1:input-3": {
+              value: { title, body, shortName: "3", comments: [], links: [] },
+            },
+            "of:fid1:created-3": { value: link("of:fid1:topic-piece-3") },
+          });
+          await board.collection.add("of:fid1:topic-piece-3", null);
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              invocation: args[args.indexOf("--invocation") + 1],
+              status: "settled",
+              result: { topic: { $link: "/of:fid1:created-3" } },
+            }),
+            stderr: "",
+          };
+        },
+      };
+      await newAction({ agentName: "Sol" }, "Sprinkles", "Body.", collecting);
+
+      expect(cells).toEqual([`/${COLLECTION_BOARD}`]);
+      expect(printed()).toBe(
+        "Created top/3 (/of:fid1:created-3).\ntop/3  -           Sprinkles",
+      );
+    });
+
     it("throws when the call names no created Topic", async () => {
       applyWrites = false;
 
@@ -1139,6 +1183,46 @@ describe("topics command", () => {
           /without naming the Topic it created/,
         );
       expect(stepped).toEqual([]);
+    });
+  });
+
+  describe("commentAction() on a board that keeps a collection", () => {
+    it("writes to the Topic's piece, and confirms the comment reads back", async () => {
+      const cells: string[] = [];
+      const collecting: TopicsDeps = {
+        ...deps,
+        serverExecutes: () => Promise.resolve(true),
+        env: (name) =>
+          name === "TOPICS_BOARD" ? `/${COLLECTION_BOARD}` : deps.env(name),
+        async run(_program, args, _env, stdin) {
+          cells.push(args[4]);
+          const { body, agentName } = JSON.parse(stdin);
+          await board.write({
+            "of:fid1:input-2": {
+              value: {
+                ...BOARD_DOCS["of:fid1:input-2"].value as FabricPlainObject,
+                comments: [{
+                  author: { kind: "agent", name: agentName },
+                  body,
+                  sentAt: 9000,
+                }],
+              },
+            },
+          });
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              invocation: args[args.indexOf("--invocation") + 1],
+              status: "settled",
+            }),
+            stderr: "",
+          };
+        },
+      };
+      await commentAction({ agentName: "Sol" }, "top/2", "Glazed.", collecting);
+
+      expect(cells).toEqual(["/of:fid1:topic-piece-2"]);
+      expect(printed()).toContain("Commented on top/2.");
     });
   });
 
