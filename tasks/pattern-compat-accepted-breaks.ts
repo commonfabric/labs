@@ -479,10 +479,15 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/topics-collection-board-rework-break.md",
   },
   {
-    // Another entry for this pattern, since its baseline appears in no entry
-    // above. The board's listing rows declare `topic` and `piece` as opaque
-    // cells, and a pattern's stored result schema keeps those markers; this
-    // baseline holds the rows' contract without them.
+    // Another entry for this pattern, since no baseline here appears in any
+    // entry above.
+    //
+    // A pattern's result schema began to keep the opaque markers its author
+    // declared (#10321) after this baseline was recorded. The board declares
+    // each listing row's `topic` and `piece` an opaque cell of a topic, so
+    // its result schema now marks those positions, which this baseline
+    // recorded without the marker. The value stored at each is a link under
+    // both contracts.
     pattern: "apps/topics/main.tsx",
     baselines: ["20261130T045659Z-XJ4wlEAAlEMMKfxq"],
     paths: [
@@ -493,10 +498,7 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.topics[].topic",
     ],
     reason:
-      "A pattern's stored result schema keeps its opaque positions, so a " +
-      "reader of the board's rows is handed each row's `topic` and `piece` " +
-      "as the reference the row declares rather than reading the topic. " +
-      "The value stored at each is a link under both contracts.",
+      "a pattern's stored result schema keeps its opaque positions, so a reader is handed a reference where the board declares one: each listing row's `topic` and `piece`",
     record: "docs/history/stored-result-schema-keeps-opaque-break.md",
   },
   {
