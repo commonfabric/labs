@@ -766,6 +766,23 @@ running is not in that cycle's demand pass, so it waits for the next one. While 
 cycle rather than wait for input, since no input follows a settlement the flush
 deadline cut.
 
+A space can be left with no serving loop that will start for a view: one whose
+serving worker reached its heap limit alone on it
+([serving-loop.md §1](serving-loop.md#1-components),
+"Workers") is placed again only by a commit that would start a tenure or by a
+pattern-lifecycle verb. For such a space the serving loop has the memory server
+record why (`Server.setSpaceUnserved()`), and while the record stands every
+plan of a view on the space carries the reason as `unserved` (`heap-limit`):
+the plan a view's registration returns, and, whenever the record changes, a
+plan-only frame to each session holding a view on the space. A plan without
+`unserved` after one with it says the record was cleared, which happens once a
+placement is owed. Nothing settles a `read` view meanwhile, so a client that
+receives `unserved` stops waiting, both for the view's settle and for the
+space's watermark, and reads what the store holds, which may be stale. The
+record places, starts and parks nothing. The field needs no capability: a
+client that does not know it ignores it, and a client of a server that does
+not send it waits as it would for any plan.
+
 - Clients subscribe to docs/queries as today
   (`runtime/runner/src/storage/query.ts` path). The SpaceServer
   subscribes to the whole space's accepted-commit feed from a seq.

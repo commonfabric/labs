@@ -43,6 +43,7 @@ import * as Engine from "@commonfabric/memory/v2/engine";
 import {
   decodeMemoryBoundary,
   resolveScopeKey,
+  type SqliteDbRef,
   streamEntriesDocId,
   type StreamEventsDocValue,
 } from "@commonfabric/memory/v2";
@@ -53,6 +54,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { useRealClock } from "@commonfabric/test-support/fake-clock";
+import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { Runtime } from "../src/runtime.ts";
 import { scopedArgumentInitializationTargets } from "../src/data-updating.ts";
@@ -108,6 +110,35 @@ const OWNED_DRAFT_PATTERN = [
   ">(() => {",
   "  const draft = new Writable.perSession<Draft>(EMPTY_DRAFT);",
   "  return { draft, echo: computed(() => 'echo:' + draft.get().title) };",
+  "});",
+].join("\n");
+
+/** A piece shaped as the Topics board's card list: a per-session page size
+ * with a default, which a session-scoped SQLite query's `LIMIT` reads, the
+ * cards a lift makes of the query's rows, and whether there are more, which a
+ * derivation reads off the page size. A view renders the cards and the "more"
+ * flag, never the page size itself. The database handle is in the result so
+ * a test can write the notes. */
+const OWNED_PAGE_QUERY_PATTERN = [
+  "import { computed, lift, pattern, sqliteDatabase, table, Writable } from 'commonfabric';",
+  "const PAGE = 2;",
+  "const cardsOf = lift(({ rows }: { rows?: { body: string }[] }) =>",
+  "  (rows ?? []).map((row) => 'card:' + row.body));",
+  "export default pattern<",
+  "  { n?: number },",
+  "  { db: unknown; cards: string[]; more: boolean }",
+  ">(() => {",
+  "  const shown = new Writable.perSession<number>(PAGE);",
+  "  const db = sqliteDatabase({ tables: { notes: table({ body: 'text' }) } });",
+  "  const listed = db.query<{ body: string }>(",
+  "    'SELECT body FROM notes ORDER BY body LIMIT :shown',",
+  "    { params: { shown }, scope: 'session' },",
+  "  );",
+  "  return {",
+  "    db,",
+  "    cards: cardsOf({ rows: listed.result }),",
+  "    more: computed(() => shown.get() < 3),",
+  "  };",
   "});",
 ].join("\n");
 
@@ -722,6 +753,60 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     setup.cancel();
   });
 
+  it("(q) a session whose demand reaches no document at its own scope runs no instance of a node that runs per session for its principal, until its demand reaches one (RULED 2026-11-30)", async () => {
+    // Alice's first session writes her note through the argument schema, so
+    // her demand reaches her session's instance of the argument and
+    // `noteEcho` runs per session for her. Her second session, a CLI's,
+    // syncs the result document alone, as `cf piece call` does, and reads
+    // nothing through it, so it demands nothing at its own scope (scopes.md
+    // §2). A sink would read the result's links, and through them its own
+    // instance of `noteEcho`.
+
+    const setup = await standUp({
+      names: { arg: "fo-q-arg", result: "fo-q-result" },
+      clients: [aliceSigner],
+    });
+    const { engine, compiled, resultId } = setup;
+    const alice = setup.clients.get(aliceSigner.did())!;
+    const aliceSession = resolveScopeKey("session", alice.scopeKeyIdentity);
+    await setup.writeNote(alice, "A");
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, aliceSession, '"note:A"'),
+    );
+
+    const cli = openClient(aliceSigner);
+    const cliSession = resolveScopeKey("session", cli.scopeKeyIdentity);
+    await cli.getCell(space, "fo-q-result", undefined).sync();
+    await awaitAdmitted(
+      server,
+      () =>
+        host!.spaceServer(space)!.demandedIdentitiesOf(resultId).some((
+          identity,
+        ) => identity.sessionId === cli.scopeKeyIdentity.sessionId),
+    );
+    await settleACycle(engine);
+    await setup.writeNote(alice, "A2");
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, aliceSession, '"note:A2"'),
+    );
+    await settleACycle(engine);
+
+    expect(instanceHolds(engine, cliSession, '"note:')).toBe(false);
+
+    const typed = cli.getCell(space, "fo-q-result", compiled.resultSchema);
+    await typed.sync();
+    const cancelTyped = typed.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, cliSession, '"note:"'),
+    );
+    expect(instanceHolds(engine, cliSession, '"note:A')).toBe(false);
+    cancelTyped();
+    setup.cancel();
+  });
+
   it("(n) a session that arrives watching a piece OWNING a per-session default finds that default seeded in its own instance — the ARRIVAL SEED — so its first blind write of one field lands beside the other defaults", async () => {
     // The piece's start seeded the draft for Alice alone. Bob's runtime
     // runs none of the pattern — his page is a served view — so nothing
@@ -793,6 +878,67 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     setup.cancel();
   });
 
+  it("(n3) a session whose demand reaches a piece but not its per-session default has nothing seeded, and finds the default seeded once its view reaches the cell, so its first blind write still lands beside the other defaults", async () => {
+    // A view can write only a cell it renders, and rendering it watches the
+    // session's instance of it, absent or not. A view showing a piece's
+    // values without the cell, as a list card does, owes the session no
+    // instance of it: seeding one per viewed piece for every page load is
+    // writing what nobody reads.
+    const setup = await standUp({
+      names: { arg: "fo-n3-arg", result: "fo-n3-result" },
+      pattern: OWNED_DRAFT_PATTERN,
+      clients: [aliceSigner],
+    });
+    const { engine, compiled } = setup;
+    await awaitAdmitted(
+      server,
+      () => host!.stats().demand.ownedDefaultSeeds > 0,
+    );
+    const seedsBefore = host!.stats().demand.ownedDefaultSeeds;
+    const bob = openClient(bobSigner);
+    const bobSession = resolveScopeKey("session", bob.scopeKeyIdentity);
+    const values = bob.getCell<{ echo: string }>(space, "fo-n3-result", {
+      type: "object",
+      properties: { echo: { type: "string" } },
+      additionalProperties: false,
+    });
+    await values.sync();
+    const cancelValues = values.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => host!.stats().demand.ownedDefaultSeeds > seedsBefore,
+    );
+    // Bob's instance of `echo` may run meanwhile, reading the default.
+    expect(instanceHolds(engine, bobSession, '"members"')).toBe(false);
+
+    const draft = bob.getCell<{ draft: { title: string; members: string } }>(
+      space,
+      "fo-n3-result",
+      compiled.resultSchema,
+    ).key("draft");
+    await draft.sync();
+    const cancelDraft = draft.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, bobSession, '"members":""'),
+    );
+    const written = await bob.commitUiCellWrite(draft.key("title"), "B", {
+      blind: true,
+    });
+    expect(written.error).toBeUndefined();
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, bobSession, '"title":"B"'),
+    );
+    const drafts = [...rowsUnder(engine, bobSession).values()].filter((
+      value,
+    ) => JSON.stringify(value ?? null).includes('"title":"B"'));
+    expect(drafts).toEqual([{ title: "B", members: "" }]);
+    cancelDraft();
+    cancelValues();
+    setup.cancel();
+  });
+
   it("(n4) a session that opens a piece and types at once keeps its keystroke, and finds the other defaults filled in beside it, whichever of its write and the arrival seed lands first", async () => {
     // Bob's first keystroke is a blind write of `title`, issued as soon as
     // his view watches the draft. The arrival seed races it: it can probe
@@ -848,6 +994,83 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     )?.result;
     expect(JSON.stringify(ownerLink ?? null)).toContain(pieceId);
     cancelDraft();
+    setup.cancel();
+  });
+
+  it("(n5) a session whose view renders a session query's rows, and not the per-session page size the query's parameter reads, gets the page the page size's default asks for, with nothing written to the page size", async () => {
+    // The Topics board's card list: the arrival seed passes the page size
+    // over, since Bob's view never renders it, so his instance of it holds
+    // nothing. The query reads it as its parameter, as the "more" flag's
+    // derivation reads it, and both read the default the cell declares.
+    //
+    // The memory server keeps a database's rows in a file named for the
+    // space and the database, which outlives the server, so the piece's
+    // names are new on every run.
+    const run = crypto.randomUUID();
+    const names = { arg: `fo-n5-arg-${run}`, result: `fo-n5-result-${run}` };
+    const setup = await standUp({
+      names,
+      pattern: OWNED_PAGE_QUERY_PATTERN,
+      clients: [aliceSigner],
+    });
+    const { engine } = setup;
+    const alice = setup.clients.get(aliceSigner.did())!;
+    const handle = alice.getCell<{ db: SqliteDbRef }>(
+      space,
+      names.result,
+      undefined,
+    ).key("db");
+    await awaitAdmitted(server, async () => {
+      await handle.resolveAsCell().sync();
+      return handle.resolveAsCell().getRaw()?.id !== undefined;
+    });
+    const notes = alice.edit();
+    notes.recordSqliteWrite!(space, {
+      op: "sqlite",
+      db: handle.resolveAsCell().getRaw()!,
+      sql: "INSERT INTO notes (body) VALUES (?), (?), (?)",
+      params: ["c", "a", "b"],
+    });
+    expect((await notes.commit().settled).error).toBeUndefined();
+
+    const bob = openClient(bobSigner);
+    const bobSession = resolveScopeKey("session", bob.scopeKeyIdentity);
+    const view = bob.getCell<{ cards: string[]; more: boolean }>(
+      space,
+      names.result,
+      {
+        type: "object",
+        properties: {
+          cards: { type: "array", items: { type: "string" } },
+          more: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+    );
+    await view.sync();
+    const cancelView = view.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, bobSession, '"pending":false'),
+    );
+    // The cards and the flag derive from the query's rows and the page size
+    // in later waves than the one the query's result lands in.
+    await settleACycle(engine);
+
+    const values = [...rowsUnder(engine, bobSession).values()];
+    expect(values.filter((value) => Array.isArray(value))).toEqual([
+      ["card:a", "card:b"],
+    ]);
+    expect(values).toContain(true);
+    expect(values).not.toContain(2);
+    expect(commitsBy(engine, bobSigner)).toBe(0);
+    const seen = await waitForCellValue<{ cards: string[]; more: boolean }>(
+      bob,
+      view,
+      (value) => value?.cards?.length === 2,
+    );
+    expect(seen).toEqual({ cards: ["card:a", "card:b"], more: true });
+    cancelView();
     setup.cancel();
   });
 

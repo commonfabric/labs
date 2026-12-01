@@ -116,6 +116,8 @@ import {
   convertCellsToLinks,
   createCell,
   encodeSqliteParams,
+  markCellDocumentSynced,
+  startCellDocumentLoad,
 } from "../cell.ts";
 import { snapshotQueryResult } from "../query-result-proxy.ts";
 import { runtimeWritePolicyAuthorization } from "../cfc/types.ts";
@@ -274,6 +276,29 @@ function makeResultCell<T>(
   setResultCell(cell, parentCell);
   cell.sync();
   return cell;
+}
+
+/**
+ * Returns `cell` under `schema`, for a write of the cell's own document, where
+ * `cell` carries no schema.
+ *
+ * A write loads the document it writes, so that a retry after a conflict has
+ * it, and a cell loads through its schema. A result's schemas leave columns
+ * open, and a load through an open schema follows every link it reaches: the
+ * load a row's write started would load whatever a link column of the row
+ * names, and whatever that links to in turn, and the load the container's
+ * write started would do so for every row. The write needs the one document.
+ * `cell` carries no schema, so its load selects that document alone, and the
+ * returned cell is marked as covered by that load.
+ */
+function underSchemaForDocumentWrite(
+  cell: Cell<any>,
+  schema: Parameters<Cell<unknown>["asSchema"]>[0],
+): Cell<any> {
+  startCellDocumentLoad(cell);
+  const typed = cell.asSchema(schema);
+  markCellDocumentSynced(typed);
+  return typed;
 }
 
 /**
@@ -1127,6 +1152,34 @@ function withMemberKeys(params: WireParams): WireParams {
   ) as WireParams;
 }
 
+/**
+ * Returns a copy of `params`, read through the view, with each parameter that
+ * reads as absent replaced by a read of the cell its links under `paramsCell`
+ * lead to. That cell carries the nearest schema a crossed link stores, default
+ * included (`Cell.resolveAsCell()`), so a parameter bound to a cell declared
+ * with a default binds that default until something writes the cell, which is
+ * what a lift reading the cell under its argument schema sees. The view takes
+ * no schema, and reads the parameter as absent. A parameter whose links
+ * declare no default stays absent, and `encodeSqliteParams()` refuses it.
+ */
+function withDeclaredDefaults(
+  params: WireParams,
+  paramsCell: Cell<any>,
+): WireParams {
+  if (params === undefined) return params;
+  const declared = (key: PropertyKey, value: FabricValue): FabricValue =>
+    value !== undefined ? value : paramsCell.key(key).resolveAsCell().get();
+  if (Array.isArray(params)) {
+    return params.map((value, index) => declared(index, value));
+  }
+  return Object.fromEntries(
+    Object.entries(params).map(([name, value]) => [
+      name,
+      declared(name, value),
+    ]),
+  );
+}
+
 /** sqliteQuery: reactive server-side read. */
 export function sqliteQuery(
   inputsCell: Cell<any>,
@@ -1411,9 +1464,13 @@ export function sqliteQuery(
     }) !== undefined;
     let params: WireParams;
     try {
+      const bound = withDeclaredDefaults(
+        inputs.params,
+        inputsCell.withTx(tx).key("params"),
+      );
       params = encodeSqliteParams(
         inputs.sql,
-        overCollection ? withMemberKeys(inputs.params) : inputs.params,
+        overCollection ? withMemberKeys(bound) : bound,
       );
     } catch (error) {
       result.withTx(tx).set({
@@ -2242,13 +2299,22 @@ export function sqliteQuery(
                     },
                     wtx,
                   );
-                  rowCell.asSchema(
+                  // The document's id is derived from the row and its label,
+                  // so a stored version of it holds this row. This
+                  // transaction is an effect completion, which on a serving
+                  // runtime records equal writes too; the mark is what lets
+                  // it skip a row whose document the replica knows is stored.
+                  wtx.tx.markImmutableDocument?.(
+                    rowCell.getAsNormalizedFullLink(),
+                  );
+                  underSchemaForDocumentWrite(
+                    rowCell,
                     schema as Parameters<Cell<unknown>["asSchema"]>[0],
                   ).set(row);
                   return rowCell;
                 });
                 const target = writeSchema
-                  ? result.asSchema(writeSchema).withTx(wtx)
+                  ? underSchemaForDocumentWrite(result, writeSchema).withTx(wtx)
                   : result.withTx(wtx);
                 target.set({
                   pending: false,

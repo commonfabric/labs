@@ -4184,7 +4184,15 @@ Delta 2026-11-01 — stage L (the lease in memory,
   another holder left unplaced, spares, the cap on
   workers and on parked workers, the heap budget, and the counters of
   several workers taken together. `executor/serving-worker-recovery.test.ts`
-  holds a failed worker's spaces alone to the per-space backoff.
+  holds a failed worker's spaces alone to the per-space backoff, and pins
+  when the pool has the memory server record that no serving loop serves a
+  space left unplaced at a heap limit and when it clears the record; the
+  memory server's half, the `unserved` plan a view on such a space gets, is
+  `runtime/memory/test/v2-view-interest.test.ts` ("a space no serving loop
+  serves"). `serving-worker.test.ts` ("answers a read of the space a worker
+  ended at its heap limit …") reads such a space through a real worker: the
+  read ends with the stored value and the mark, and a read once a commit
+  places the space again settles.
   `serving-worker.test.ts` serves two spaces from a real worker each, under a
   holder each, closes a parked space's worker and serves its next visit from
   a fresh one, and serves both spaces from one worker under `maxWorkers: 1`.

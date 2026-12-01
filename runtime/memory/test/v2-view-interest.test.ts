@@ -2032,4 +2032,80 @@ describe("view interests", () => {
       ).toEqual([["screen", 1], ["panel", 1]]);
     });
   });
+
+  describe("a space no serving loop serves", () => {
+    const effects = () =>
+      messages.flatMap((message) =>
+        message.type === "session/effect" ? [message.effect] : []
+      );
+
+    // Settles the seeded documents, so that a later frame carries only what
+    // the case changes.
+    beforeEach(async () => {
+      await server.flushSessions();
+    });
+
+    it("carries the reason in the plan the registration of a view on it returns", async () => {
+      server.setSpaceUnserved(space, "heap-limit");
+
+      const sync = await set([], [view()]);
+
+      expect(sync.viewPlans?.map((plan) => plan.unserved)).toEqual([
+        "heap-limit",
+      ]);
+    });
+
+    it("sends a view on the space its plan with the reason once marked, and without it once the mark is cleared", async () => {
+      await set([], [view()]);
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].upserts).toEqual([]);
+      expect(effects()[0].viewPlans?.map((plan) => plan.unserved)).toEqual([
+        "heap-limit",
+      ]);
+
+      messages.length = 0;
+      server.setSpaceUnserved(space, undefined);
+      await server.flushSessions();
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].viewPlans).toHaveLength(1);
+      expect(effects()[0].viewPlans?.[0]).not.toHaveProperty("unserved");
+    });
+
+    it("sends nothing for a mark that does not change", async () => {
+      await set([], [view()]);
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+
+      expect(effects()).toEqual([]);
+    });
+
+    it("sends nothing to a session that holds no view", async () => {
+      await set([watch("of:ordinary")]);
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+
+      expect(effects()).toEqual([]);
+    });
+
+    it("leaves the plans of a view on another space without the reason", async () => {
+      server.setSpaceUnserved("did:key:z6Mk-view-other-space", "heap-limit");
+
+      const sync = await set([], [view()]);
+
+      expect(sync.viewPlans).toHaveLength(1);
+      expect(sync.viewPlans?.[0]).not.toHaveProperty("unserved");
+    });
+  });
 });

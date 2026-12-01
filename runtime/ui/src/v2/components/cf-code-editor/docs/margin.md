@@ -32,8 +32,12 @@ the field's text that Memory moves through every edit.
   the text at that anchor: its top is level with the top of the text there. An
   empty `data-anchor` names none.
 - A child that names no anchor sits under the child before it in the column, and
-  moves with it. The children before the first that names an anchor stay at the
-  top of the margin, so a header goes first.
+  moves with it. The children before the first that names an anchor lead the
+  margin, so a header goes first. They sit at its top, and while the page, or an
+  element around the editor, is scrolled past that top they move down to stay in
+  view, as far as the margin's bottom. The other children keep their places
+  beside the text and pass behind them, so a host gives its header a background
+  and a `z-index` above the children it covers.
 - Children are kept `--cf-code-editor-margin-gap` apart, `0.5rem` unless the
   host sets it. Where two would come closer, the lower one moves down. The first
   child in the column whose anchor is the start of a highlight whose `kind` is
@@ -65,11 +69,11 @@ margin writes it again, from the next measurement, before the browser paints.
 
 The margin measures in CodeMirror's measure cycle, where the editor's own layout
 is read. It measures again whenever the text or its layout changes, the view
-scrolls, the anchors or the highlights change, a child is added, removed, or
-resized, or a child's `style` or `data-anchor` changes. Where the text at an
-anchor lies outside the part of the document CodeMirror has drawn, the margin
-places it at the top of its line, by the heights CodeMirror estimates for the
-lines above it.
+scrolls or the page around it does, the anchors or the highlights change, a
+child is added, removed, or resized, or a child's `style` or `data-anchor`
+changes. Where the text at an anchor lies outside the part of the document
+CodeMirror has drawn, the margin places it at the top of its line, by the
+heights CodeMirror estimates for the lines above it.
 
 `features/margin.ts` holds the arrangement. `arrangeMargin()` there turns where
 the column puts each child into how far each run moves, and

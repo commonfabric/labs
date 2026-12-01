@@ -19,6 +19,7 @@ import {
 } from "@commonfabric/test-support/test";
 import { clock } from "@commonfabric/test-support/fake-clock";
 
+import type { JSONSchema } from "../../src/builder/types.ts";
 import { sqliteDatabase } from "../../src/builtins/sqlite-builtins.ts";
 import { SQLITE_ROW_SALT } from "../../src/builtins/sqlite/row-identity.ts";
 import { type Cell, hostValueOf } from "../../src/cell.ts";
@@ -668,6 +669,98 @@ describe({
 
       held.resolve();
       await runtime.settled();
+    });
+
+    describe("given a parameter linked to a value that is absent", () => {
+      // A cell declared with a default reads as that default before anything
+      // writes it, which is what a session's own instance of a per-session
+      // cell holds until it is seeded or written.
+
+      /**
+       * Runs `sql` over three notes with one parameter, the pattern input
+       * `shown`, bound by name or by position. The input links to a cell of
+       * `schema` that holds nothing: the link is stored as it stands, so
+       * nothing writes a value behind it.
+       */
+      const queryAbsent = async (
+        sql: string,
+        schema: JSONSchema,
+        positional = false,
+      ): Promise<{ state: QueryState; shown: Cell<number> }> => {
+        const db = newDb();
+        await seed(
+          db,
+          "INSERT INTO notes (body) VALUES (?), (?), (?)",
+          ["a", "b", "c"],
+        );
+        const { commonfabric: cf } = createTrustedBuilder(runtime);
+        const p = cf.pattern<{ shown: number }>(({ shown }) =>
+          cf.sqliteQuery.asScope("session")(
+            // deno-lint-ignore no-explicit-any
+            { db, sql, params: positional ? [shown] : { shown } } as any,
+          )
+        );
+        const tx = runtime.edit();
+        const shown = runtime.getCell<number>(
+          space,
+          `absent-${crypto.randomUUID()}`,
+          schema,
+          tx,
+        );
+        const argument = runtime.getCell<Record<string, unknown>>(
+          space,
+          `argument-${crypto.randomUUID()}`,
+          undefined,
+          tx,
+        );
+        argument.setRaw({ shown: shown.getAsLink({ includeSchema: true }) });
+        const resultCell = runtime.getCell(
+          space,
+          `query-${crypto.randomUUID()}`,
+          p.resultSchema,
+          tx,
+        );
+        const result = runtime.run(tx, p, argument, resultCell);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        const state = await waitForCellValue<QueryState>(
+          runtime,
+          result,
+          (v) => v?.pending === false,
+        );
+        return { state, shown };
+      };
+
+      it("binds the default the link declares, and writes no value behind the link", async () => {
+        start();
+        const { state, shown } = await queryAbsent(
+          "SELECT body FROM notes ORDER BY body LIMIT :shown",
+          { type: "number", default: 2 },
+        );
+        expect(state.error).toBeUndefined();
+        expect(state.result).toEqual([{ body: "a" }, { body: "b" }]);
+        expect(shown.getRaw()).toBeUndefined();
+      });
+
+      it("binds the default the link declares for a positional parameter", async () => {
+        start();
+        const { state } = await queryAbsent(
+          "SELECT body FROM notes ORDER BY body LIMIT ?",
+          { type: "number", default: 2 },
+          true,
+        );
+        expect(state.error).toBeUndefined();
+        expect(state.result).toEqual([{ body: "a" }, { body: "b" }]);
+      });
+
+      it("returns an error where the link declares no default", async () => {
+        start();
+        const { state } = await queryAbsent(
+          "SELECT body FROM notes ORDER BY body LIMIT :shown",
+          { type: "number" },
+        );
+        expect(state.error).toMatch(/param is undefined/);
+        expect(state.result).toBeUndefined();
+      });
     });
 
     it("leaves a link column raw where its value is no link and absent where the query leaves it out", async () => {

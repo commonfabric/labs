@@ -136,6 +136,7 @@ import {
   type StreamLinkRef,
   type SyncCrossing,
   type TransactRequest,
+  type UnservedReason,
   type V2Error,
   type ViewInterest,
   type ViewPlan,
@@ -2241,13 +2242,19 @@ class Connection {
   /**
    * Ends a session this connection holds: its handle and presence memberships
    * leave the connection, and the registry detaches it for its resume grace
-   * period. Routed sessions release their retained interests immediately.
+   * period. `closed` says its client asked for the end with `session.close`,
+   * which also ends its client demand at once (`SessionRegistry.close()`).
+   * Routed sessions release their retained interests immediately.
    */
-  closeSession(space: string, sessionId: string): void {
+  closeSession(
+    space: string,
+    sessionId: string,
+    { closed = false }: { closed?: boolean } = {},
+  ): void {
     this.#sessions.delete(sessionKey(space, sessionId));
     this.#endStagedWatchSet(sessionKey(space, sessionId));
     this.#server.endPresenceForSession(space, sessionId, this.id);
-    this.#server.detachSession(space, sessionId, this.id);
+    this.#server.detachSession(space, sessionId, this.id, { closed });
   }
 
   #shouldSuppressSessionSend(
@@ -3087,6 +3094,14 @@ class Connection {
       : this.#server.withSessionBranch(received);
     const characters = payload.length;
     if (this.#closed) {
+      // A connection closes with its server too, and a client over an
+      // in-process transport does not hear of that, so a `session.close`
+      // reaching a closed connection is answered rather than dropped, which
+      // would leave that client waiting for the answer for good. Closing the
+      // connection detached the session already, and nothing is left to end.
+      if (parsed?.type === "session.close") {
+        this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
+      }
       return;
     }
 
@@ -3595,7 +3610,7 @@ class Connection {
         ) {
           return;
         }
-        this.closeSession(parsed.space, parsed.sessionId);
+        this.closeSession(parsed.space, parsed.sessionId, { closed: true });
         this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
         return;
       case "event.attention.resolve":
@@ -4215,6 +4230,12 @@ export class Server {
   #serverExecutionObserver: ServerExecutionObserver | undefined;
 
   /**
+   * The spaces no serving loop serves, each with why, as the process's
+   * serving loop last said (`setSpaceUnserved()`).
+   */
+  readonly #unservedSpaces = new Map<string, UnservedReason>();
+
+  /**
    * The spaces each space has told nothing since they last pulled from it
    * (serving-loop.md §3b): the readers it tells of the next change to an
    * instance they registered. Each is held with the position its pull
@@ -4649,7 +4670,12 @@ export class Server {
     this.#sessions = options.sessions ?? new SessionRegistry();
     this.#sessions.setObserver((event) => {
       this.#notifySessionChanged(event);
-      if (event.kind === "removed") {
+      // A session its client closed is no longer demand, and neither is
+      // what it carried into other spaces.
+      if (
+        event.kind === "removed" ||
+        (event.kind === "detached" && event.closed === true)
+      ) {
         this.#dropCarriedDemandOf(event.space, event.sessionId);
       }
     });
@@ -5989,10 +6015,18 @@ export class Server {
     }
   }
 
+  /**
+   * Detaches the session `ownerConnectionId` holds for its resume grace, or
+   * removes a routed one at once. `closed` says the session's client closed
+   * it, which ends its client demand now as well
+   * (`SessionRegistry.close()`); without it the session stays demand for the
+   * grace, as one whose connection dropped and may come back.
+   */
   detachSession(
     space: string,
     sessionId: string,
     ownerConnectionId: string,
+    { closed = false }: { closed?: boolean } = {},
   ): void {
     const session = this.#sessions.get(space, sessionId);
     if (
@@ -6002,6 +6036,8 @@ export class Server {
       // Mode A context loss revokes its sessions and frees retained resource
       // interests immediately. A fresh proof can reopen with a full restore.
       this.#sessions.remove(space, sessionId);
+    } else if (closed) {
+      this.#sessions.close(space, sessionId, ownerConnectionId);
     } else this.#sessions.detach(space, sessionId, ownerConnectionId);
     this.reapAdmissionWaits();
   }
@@ -9929,10 +9965,12 @@ export class Server {
 
   /**
    * Publishes eligibility only with the document frame that supplies its
-   * inputs; the frame carries the plans a changed selection owed.
+   * inputs; the frame carries the plans a changed selection, or a change of
+   * whether a serving loop serves the space (`setSpaceUnserved()`), owed.
    */
   #attachViewPlans(session: SessionState, sync: SessionSync): void {
     session.viewPlansPending = false;
+    const unserved = this.#unservedSpaces.get(session.space);
     sync.viewPlans = session.views.map((view) => {
       const selection = session.viewSelections.get(view.id);
       return {
@@ -9940,6 +9978,7 @@ export class Server {
         revision: view.revision,
         generation: selection?.generation ?? 0,
         ...(selection?.settled === true ? { settled: true as const } : {}),
+        ...(unserved === undefined ? {} : { unserved }),
         eligibleActions: [...(selection?.eligibleActions ?? [])],
         pieces: [...(selection?.pieces ?? [])],
         inputs: [...(selection?.inputs ?? [])],
@@ -14569,6 +14608,30 @@ export class Server {
         }
       }
     }
+  }
+
+  /**
+   * Records that no serving loop serves `space`, and why, or with `undefined`
+   * that one may again. Every view on the space carries the reason in its
+   * plan while the record stands (`ViewPlan.unserved`), a view registered
+   * meanwhile in the plan its registration returns, and each session holding
+   * a view on the space is sent its plans again when the record changes. It
+   * places, starts and parks nothing: what serves the space is the serving
+   * loop's to decide, and this only reports what it decided.
+   */
+  setSpaceUnserved(space: string, reason: UnservedReason | undefined): void {
+    if (this.#unservedSpaces.get(space) === reason) return;
+    if (reason === undefined) this.#unservedSpaces.delete(space);
+    else this.#unservedSpaces.set(space, reason);
+    let viewing = false;
+    for (const session of this.#sessions.sessionsForSpace(space)) {
+      if (session.views.length === 0) continue;
+      session.viewPlansPending = true;
+      viewing = true;
+    }
+    // A pass in which the space's documents count as untouched sends each
+    // viewing session a frame of its plans alone.
+    if (viewing) this.markSpaceDirty(space, []);
   }
 
   /**

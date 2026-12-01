@@ -271,7 +271,10 @@ is when its program or its input may have changed. The toolshed logs
 `worker-failed` with the spaces the worker held, and `/api/health/stats`
 counts such workers in
 `servingLoop.workers.heapLimited` and the spaces left unserved in
-`servingLoop.workers.heapStopped`.
+`servingLoop.workers.heapStopped`. Meanwhile a read of such a space, such as
+`cf cell get`, returns what the store holds and warns on stderr that the space
+is not being served and the value may be stale, instead of waiting for a
+serving loop that will not start.
 Spaces that shared the worker are each moved to a worker of their own, beyond
 `SERVER_EXECUTION_MAX_WORKERS` if need be, so that the one that grows ends a
 worker nothing else is on ([`serving-loop.md`](../specs/server-side-execution/serving-loop.md)

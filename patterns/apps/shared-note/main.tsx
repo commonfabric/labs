@@ -1645,7 +1645,9 @@ export const SharedNoteCore = pattern<
   // The comments are the editor's children, which it shows in a margin
   // beside the text: the notice at the top, and each card and the composer
   // beside the text it comments on, which `data-anchor` names. The selected
-  // comment's actions name no anchor, and sit under its card. The Comment
+  // comment's actions name no anchor, and sit under its card. The margin keeps
+  // the notice in view as the note scrolls, so the cards pass behind it, and
+  // the composer and the selected card in front of the others. The Comment
   // button goes to the editor's `selection` slot, which shows it at the
   // selection.
   const view = (
@@ -1714,6 +1716,9 @@ export const SharedNoteCore = pattern<
             hidden
             style={{
               display: noticeDisplay,
+              zIndex: "1",
+              padding: "0.25rem 0",
+              background: "var(--cf-theme-color-surface)",
               color: "var(--cf-theme-color-error)",
               fontSize: "0.75rem",
             }}
@@ -1728,6 +1733,7 @@ export const SharedNoteCore = pattern<
             style={{
               ...CARD_STYLE,
               display: composerDisplay,
+              zIndex: "2",
               cursor: "auto",
               border: "1px solid var(--cf-theme-color-accent)",
               boxShadow: ACTIVE_CARD_SHADOW,

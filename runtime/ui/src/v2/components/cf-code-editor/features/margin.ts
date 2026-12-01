@@ -130,6 +130,16 @@ export interface MarginBox<E> {
   anchor: string | null;
 }
 
+/**
+ * Where the margin is in the page: how far below its top the part of the page
+ * in view begins, which is negative while its top is in view, and how tall it
+ * is drawn.
+ */
+export interface MarginPosition {
+  viewTop: number;
+  height: number;
+}
+
 /** A run of elements that moves as one, `shift` pixels down. */
 export interface MarginRun<E> {
   elements: E[];
@@ -147,9 +157,13 @@ export interface MarginArrangement<E> {
 /**
  * Moves the elements in `boxes` beside their anchors, as
  * {@link placeMarginGroups} places them. An element naming an anchor starts a
- * run, and the elements the column puts after it that name none join it. The
- * elements before the first run stay where the column puts them, as does a
- * run with no height: each is in a run whose `shift` is `0`.
+ * run, and the elements the column puts after it that name none join it. A
+ * run with no height stays where the column puts it, in a run whose `shift`
+ * is `0`. The elements before the first run lead the margin: they move down
+ * as far as `position.viewTop`, so that they stay in view while the margin's
+ * top is scrolled out of it, but no further than keeps them inside the
+ * margin. The runs are placed below where the column puts the leading
+ * elements, wherever those have moved to, so a run can pass behind them.
  * `anchorTopOf(anchor)` is how far below the margin's top the text at
  * `anchor` is drawn, or `undefined` for an anchor the field does not hold, and
  * `active` holds the anchors where an active highlight starts.
@@ -159,11 +173,13 @@ export function arrangeMargin<E>(
   anchorTopOf: (anchor: string) => number | undefined,
   active: ReadonlySet<string>,
   gap: number,
+  position: MarginPosition = { viewTop: 0, height: 0 },
 ): MarginArrangement<E> {
   // A stable sort, so elements the column stacks at one place keep the
   // document's order.
   const sorted = [...boxes].sort((a, b) => a.top - b.top);
   const leading: E[] = [];
+  let leadingTop = Infinity;
   let leadingBottom = 0;
   const runs: { elements: E[]; top: number; bottom: number }[] = [];
   const groups: MarginGroup[] = [];
@@ -178,6 +194,7 @@ export function arrangeMargin<E>(
       });
     } else if (run === undefined) {
       leading.push(element);
+      leadingTop = Math.min(leadingTop, top);
       leadingBottom = Math.max(leadingBottom, bottom);
     } else {
       run.elements.push(element);
@@ -187,10 +204,14 @@ export function arrangeMargin<E>(
   runs.forEach((run, at) => groups[at].height = run.bottom - run.top);
 
   const { tops, height } = placeMarginGroups(groups, leadingBottom, gap);
+  const room = Math.max(height, position.height) - leadingBottom;
+  const leadingShift = leading.length === 0
+    ? 0
+    : Math.max(0, Math.min(position.viewTop - leadingTop, room));
   return {
     height,
     runs: [
-      { elements: leading, shift: 0 },
+      { elements: leading, shift: leadingShift },
       ...runs.map(({ elements, top }, at) => ({
         elements,
         shift: groups[at].height > 0 ? tops[at] - top : 0,
@@ -233,6 +254,31 @@ function marginElements(host: Element): HTMLElement[] {
   return elements;
 }
 
+/** The element `element` is laid out in, in the flat tree, or `null`. */
+function flatParent(element: Element): Element | null {
+  if (element.assignedSlot) return element.assignedSlot;
+  if (element.parentElement) return element.parentElement;
+  const root = element.getRootNode();
+  return root instanceof ShadowRoot ? root.host : null;
+}
+
+/** The `overflow-y` values with which an element clips what it holds. */
+const CLIPPING_OVERFLOWS = new Set(["auto", "scroll", "hidden", "clip"]);
+
+/**
+ * How far down the screen the part of the page in view begins above
+ * `element`: the lowest of the window's top and the top edges of the
+ * elements around `element` that clip what they hold.
+ */
+function viewTopAbove(element: Element): number {
+  let top = 0;
+  for (let at = flatParent(element); at !== null; at = flatParent(at)) {
+    if (!CLIPPING_OVERFLOWS.has(getComputedStyle(at).overflowY)) continue;
+    top = Math.max(top, at.getBoundingClientRect().top + at.clientTop);
+  }
+  return top;
+}
+
 /** How far `element`'s `translate` moves it down. */
 function shiftOf(element: HTMLElement): number {
   const [, y] = getComputedStyle(element).translate.split(" ");
@@ -241,9 +287,10 @@ function shiftOf(element: HTMLElement): number {
 
 /**
  * Moves the margin's elements beside their anchors whenever the text, its
- * layout, the anchors, or an element changes. The margin is a column, which
- * lays the elements out in their order; each run of them is then moved down
- * or up, by its `translate`, as {@link placeMarginGroups} places it.
+ * layout, the anchors, or an element changes, or the page scrolls. The margin
+ * is a column, which lays the elements out in their order; each run of them
+ * is then moved down or up, by its `translate`, as {@link arrangeMargin}
+ * places it.
  */
 class MarginLayout implements PluginValue {
   #view: EditorView;
@@ -251,7 +298,6 @@ class MarginLayout implements PluginValue {
   #sized = new Set<HTMLElement>();
   #children: MutationObserver;
   #sizes: ResizeObserver;
-  #onScroll = () => this.#schedule();
 
   constructor(view: EditorView, elements: MarginElements) {
     this.#view = view;
@@ -271,9 +317,6 @@ class MarginLayout implements PluginValue {
     });
     this.#sizes = new ResizeObserver(() => this.#schedule());
     this.#sizes.observe(margin);
-    view.scrollDOM.addEventListener("scroll", this.#onScroll, {
-      passive: true,
-    });
     this.#sync();
   }
 
@@ -287,10 +330,17 @@ class MarginLayout implements PluginValue {
     }
   }
 
+  /**
+   * Places the elements again after the editor's scroller, the window, or an
+   * element around the editor scrolls.
+   */
+  scrolled(): void {
+    this.#schedule();
+  }
+
   destroy(): void {
     this.#children.disconnect();
     this.#sizes.disconnect();
-    this.#view.scrollDOM.removeEventListener("scroll", this.#onScroll);
     for (const element of marginElements(this.#elements.host)) {
       element.style.removeProperty("translate");
     }
@@ -369,6 +419,10 @@ class MarginLayout implements PluginValue {
           : undefined,
       activeHighlightAnchors(view.state),
       Number.parseFloat(getComputedStyle(margin).rowGap) || 0,
+      {
+        viewTop: viewTopAbove(margin) - marginBox.top,
+        height: marginBox.height,
+      },
     );
     return { height, runs: [{ elements: hidden, shift: 0 }, ...runs] };
   }
@@ -408,13 +462,22 @@ class MarginLayout implements PluginValue {
 }
 
 /**
- * Shows the editor's children in its margin, as {@link placeMarginGroups}
- * places them: each child whose {@link MARGIN_ANCHOR_ATTRIBUTE} names an
- * anchor of the field beside the text at that anchor, and each child that
- * names none under the child before it. Where the margin wraps below the
- * view, the children stay in the column, in their order. The margin moves a
- * child by its `translate`, which it owns.
+ * Shows the editor's children in its margin, as {@link arrangeMargin} places
+ * them: each child whose {@link MARGIN_ANCHOR_ATTRIBUTE} names an anchor of
+ * the field beside the text at that anchor, each child that names none under
+ * the child before it, and the children before the first that names one at
+ * the top of the margin, kept in view while the page scrolls. Where the
+ * margin wraps below the view, the children stay in the column, in their
+ * order. The margin moves a child by its `translate`, which it owns.
  */
 export function margin(elements: MarginElements): Extension {
-  return ViewPlugin.define((view) => new MarginLayout(view, elements));
+  return ViewPlugin.define((view) => new MarginLayout(view, elements), {
+    // CodeMirror reports a scroll of its own scroller, of each element
+    // around it, and of the window.
+    eventObservers: {
+      scroll() {
+        this.scrolled();
+      },
+    },
+  });
 }

@@ -754,6 +754,9 @@ describe("sub-pattern-update-labels", () => {
       });
       await pieces.ready;
       const cell = (await pieces.get(pieceId, false)).getCell();
+      // The readers of this cell read the piece's result where it sits,
+      // which `get()` does not load.
+      await cell.sync();
       await pullFromServer(runtime, cell.key("$UI"));
       const view = cell.key("$UI").resolveAsCell();
       await runtime.getCellFromLink({
@@ -850,6 +853,9 @@ describe("sub-pattern-update-labels", () => {
             deferSpaceCellSync: true,
           });
           const piece = await pieces.get(created.pieceId, false);
+          // The stamp reads the labels under the piece's `secret`, which
+          // `get()` does not load.
+          await piece.getCell().sync();
           await plantStamp(runtime, piece.getCell(), view);
         },
       });

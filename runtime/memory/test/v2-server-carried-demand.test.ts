@@ -728,6 +728,43 @@ describe("v2-server-carried-demand", () => {
         expect(told).toEqual(["session removed", `demand ${SOURCE}`]);
       });
 
+      it("drops the rows carried for a session when its client closes it, and tells the host", async () => {
+        const alice = await session(ALICE, "alice-one");
+        const again = await session(ALICE, "alice-two");
+        await server.setCarriedDemand(SOURCE, READER, [
+          shared("of:far", alice),
+          shared("of:near", again),
+        ]);
+        observe();
+
+        sessions.close(
+          READER,
+          "alice-one",
+          sessions.get(READER, "alice-one")!.ownerConnectionId!,
+        );
+
+        expect(demand().map(({ id }) => id)).toEqual(["of:near"]);
+        expect(told).toEqual(["session removed", `demand ${SOURCE}`]);
+      });
+
+      it("refuses a row whose origin is a session its client has closed", async () => {
+        const alice = await session(ALICE, "alice-one");
+        sessions.close(
+          READER,
+          "alice-one",
+          sessions.get(READER, "alice-one")!.ownerConnectionId!,
+        );
+
+        expect(
+          await server.setCarriedDemand(
+            SOURCE,
+            READER,
+            [shared("of:far", alice)],
+            { excludePrincipal: OWNER },
+          ),
+        ).toEqual({ refused: 1 });
+      });
+
       describe("with rows the space's own serving loop offers", () => {
         it("holds a row whose origin is a session of the space as that session's pair, though the access list gives its actor nothing", async () => {
           // A session of the space reads it already, so the grant a row
