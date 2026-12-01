@@ -3129,6 +3129,10 @@ export class StorageManager implements IStorageManager {
           : new Error("memory replica route replaced");
       }
     };
+    // An abort of the route while this open is under way closes what it has
+    // dialed. Once a session is handed off the replica owns its connection,
+    // and closes it itself after ending the session on the server, which a
+    // close made here first would cut off; so the listener goes then.
     const activeClients = new Set<SessionConnection>();
     const closeActiveClients = (): void => {
       for (const client of activeClients) {
@@ -3224,8 +3228,10 @@ export class StorageManager implements IStorageManager {
       }
 
       // Do not reuse the bootstrap session for replica work: both it and the
-      // replica allocate localSeq from 1.
+      // replica allocate localSeq from 1. The session is resumed below, and
+      // is ended on the server meanwhile so that it is not client demand.
       activeClients.delete(normal.client);
+      await normal.session.endOnServer();
       await normal.client.close();
       assertCurrentRoute();
       const bootstrap = track(
@@ -3272,6 +3278,7 @@ export class StorageManager implements IStorageManager {
         }
       } finally {
         activeClients.delete(bootstrap.client);
+        await bootstrap.session.endOnServer();
         await bootstrap.client.close();
       }
 
@@ -3286,8 +3293,8 @@ export class StorageManager implements IStorageManager {
       );
       return handOff(resumed);
     } finally {
+      routeSignal.removeEventListener("abort", closeActiveClients);
       if (!completed) {
-        routeSignal.removeEventListener("abort", closeActiveClients);
         await Promise.allSettled(
           [...activeClients].map((client) => client.close()),
         );
@@ -8391,6 +8398,29 @@ export class SpaceReplica
       confirmed.seq <= this.#completeThroughSeq;
   }
 
+  /** ISpaceReplica.holdsStoredValue. */
+  holdsStoredValue(
+    id: URI,
+    scope?: CellScope,
+    identity?: ScopeKeyIdentity,
+  ): boolean {
+    const key = this.#docKeyOf({ id, scope }, identity);
+    const record = this.#docs.get(key);
+    if (
+      record === undefined || record.pending.length > 0 ||
+      record.confirmed.localFold === true
+    ) {
+      return false;
+    }
+    const delivered = this.#delivered.get(key);
+    // An accepted whole write stamps the version it promotes, a wave's
+    // included, and a later accepted patch replaces that version with one
+    // that carries no stamp.
+    return record.confirmed.acceptedWhole === true ||
+      (delivered !== undefined && record.confirmed.seq <= delivered.seq) ||
+      holdsImmutableContent(id, scope, record);
+  }
+
   /** Whether an optimistic local write for this doc is still pending — not
    *  yet promoted into the confirmed mirror (a parked accept keeps it
    *  pending until its marker arrives; CT-1927). */
@@ -8701,6 +8731,11 @@ export class SpaceReplica
         resolved = undefined;
       }
       if (resolved !== undefined) {
+        // Ended on the server first, so a server that ends a closed
+        // session's demand stops counting it as client demand now: a session
+        // whose connection only closes stays demand there for its detach
+        // grace, as one that may come back.
+        await resolved.session.endOnServer();
         // Closing the client rejects every in-flight request (pulls/watch
         // refreshes) with a ConnectionError and closes the session's watch
         // view — the generic drain for any open watch, not just the two views
