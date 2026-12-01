@@ -23,6 +23,7 @@ import {
   streamEntriesDocId,
   type StreamEventsDocValue,
 } from "@commonfabric/memory/v2";
+import { pieceId } from "@commonfabric/piece";
 import { callVerb } from "@commonfabric/piece/verb-call";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
@@ -264,9 +265,18 @@ function topicBody(
  *
  * What is read is the board's index row at `index`, whose schema bounds the
  * read to that row's scalars, and the topic is the piece the row's `topic`
- * reference resolves to. The read waits for the row to be present: under
+ * reference resolves to, opened by its id as a caller that selected the row's
+ * `topic@` address opens it. The read waits for the row to be present: under
  * server execution the verb that files a topic can return before its
  * consequence lands in this replica.
+ *
+ * The board's result schema declares the row's `topic` an opaque cell, and
+ * the cell the reference resolves to keeps that schema, opaque marker
+ * included. A controller over that cell would hand the topic to a verb as a
+ * link whose schema says it is an opaque cell, and `result.set()` refuses to
+ * write such a link where the verb's event holds the topic as a value, as
+ * `mention`'s does. Opened by id, the topic's cell carries none of the row's
+ * schema.
  */
 export async function topicAt(
   board: PieceController,
@@ -279,10 +289,8 @@ export async function topicAt(
     (value: { title?: string } | undefined) => value?.title !== undefined,
     { stuckLabel: `the board's index row for topic ${index}` },
   );
-  return new PieceController(
-    board.pieces(),
-    await resolveLoaded(row.key("topic")),
-  );
+  const topic = await resolveLoaded(row.key("topic"));
+  return await board.pieces().get(pieceId(topic));
 }
 
 /**
