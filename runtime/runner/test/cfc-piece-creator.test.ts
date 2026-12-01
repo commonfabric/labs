@@ -220,6 +220,35 @@ describe("cfc-piece-creator", () => {
     expect(await storedCreator(result)).toBe(alice.did());
   });
 
+  it("records the acting principal on a piece set up where a clear left an empty pointer", async () => {
+    // `compileAndRun` clears its result document while a compile is
+    // pending, which leaves the pointer slot present and holding nothing.
+    const compiled = await client.patternManager.compilePattern({
+      main: "/main.tsx",
+      files: [{ name: "/main.tsx", contents: PIECE_SOURCE }],
+    }, { space: alice.did() });
+    const argument = client.getCell<{ count: number }>(
+      alice.did(),
+      "cleared-argument",
+      undefined,
+    );
+    const result = client.getCell<Piece>(
+      alice.did(),
+      "cleared-result",
+      compiled.resultSchema,
+    );
+    const clear = edit(client);
+    client.runner.clearInTransaction(clear, result);
+    expect((await clear.commit().settled).error).toBeUndefined();
+
+    const tx = edit(client);
+    argument.withTx(tx).set({ count: 0 });
+    client.run(tx, compiled, argument, result);
+    expect((await tx.commit().settled).error).toBeUndefined();
+
+    expect(await storedCreator(result)).toBe(alice.did());
+  });
+
   it("records nothing on a piece whose run declines attribution", async () => {
     const result = await createPiece(client, alice.did(), {
       run: { attributeInitialization: false },

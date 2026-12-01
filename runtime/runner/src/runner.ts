@@ -5795,7 +5795,14 @@ export class Runner {
     // principal's proof chain creates for that principal. Each fails closed
     // for reclassification, and is logged, since nothing else shows it: only
     // a serving runtime, whose writes reach the store as the wave's `derived`
-    // commit, records a creator other than its own identity.
+    // commit, records a creator other than its own identity. The child is
+    // logged at `info`, since on a client every participant but the parent's
+    // creator instantiates such children; the other two lose the record of a
+    // piece's own creator, and are logged at `warn`. It records none
+    // naming the serving runtime's own identity, which commit preparation
+    // refuses: a parent can carry that record when a runtime keyed as the
+    // service, but not serving, created it, and the refusal would otherwise
+    // fail every commit that instantiates one of its children.
     if (
       !PatternManager.isKeylessPatternIdentity(entryRef.identity) &&
       this.#runtime.experimental.pieceCreatorRecord === true &&
@@ -5804,17 +5811,23 @@ export class Runner {
           meta: ignoreReadForScheduling,
         }) === undefined
     ) {
-      const creator = this.#pieceCreatorFor(tx, resultCell, validationOptions);
-      const clientIdentity = tx.getCfcState().clientIdentity;
+      const { clientIdentity, servingIdentity } = tx.getCfcState();
+      const proposed = this.#pieceCreatorFor(tx, resultCell, validationOptions);
+      const creator = proposed === servingIdentity ? undefined : proposed;
       if (
         creator !== undefined && clientIdentity !== undefined &&
         creator !== clientIdentity
       ) {
-        logger.warn("piece-creator-record-skipped", () => [
+        const message = () => [
           `piece ${resultCell.getAsNormalizedFullLink().id} records no ` +
           `creator: it would name ${creator}, and this client's commit ` +
           `may record only its own identity, ${clientIdentity}`,
-        ]);
+        ];
+        if (validationOptions.parentPieceRootId !== undefined) {
+          logger.info("piece-creator-record-skipped", message);
+        } else {
+          logger.warn("piece-creator-record-skipped", message);
+        }
       } else if (creator !== undefined) {
         resultCell.withTx(tx).setMetaRaw(
           "creator",

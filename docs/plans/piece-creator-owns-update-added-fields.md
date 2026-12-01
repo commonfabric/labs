@@ -196,7 +196,9 @@ decided by how the piece came to be:
 - A serving run that acts for no one and has no parent to inherit from
   creates nothing today, since a piece without a stored pointer is never
   demanded. The record is not written, and the admission below refuses a
-  record that names the service.
+  record that names the service. So a serving runtime records none for a
+  child whose parent's record names the service, which a runtime keyed as
+  the service but not serving can have written.
 
 These are the principals a serving runtime records, since its writes reach
 the store as the serving loop's own `derived` commit, which the store does not
@@ -206,13 +208,18 @@ when that is its own identity, and none otherwise (logging
 it names a principal the session authenticated as, its key or the root issuer
 of the proof chain it presented (`runtime/memory/v2/cfc-creator-record.ts`).
 So a client records its own creations, and a child of its own piece, but not
-a child of another principal's piece.
+a child of another principal's piece. Every participant but the parent's
+creator instantiates such children, so that case is logged at `info`, and a
+piece the client creates for another principal at `warn`.
 
 ### Admission at commit preparation
 
 A write to `creator` is admitted only when the transaction creates the result
 document, meaning the document holds no stored value and no stored envelope,
-and the write carries the runtime's write-policy authorization. The value
+and the write carries the runtime's write-policy authorization. A pointer
+slot a clear left holding nothing counts as no pointer, as the meta seam
+reads it, so a setup over a document `compileAndRun` cleared while its
+compile was pending records its creator. The value
 must be a well-formed DID and must not be the serving runtime's identity.
 Every other write to the field is refused. That binds only a writer going
 through the runtime: a modified client with a space grant can skip commit

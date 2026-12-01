@@ -4752,10 +4752,13 @@ const scopedResidencyPrincipal = (
 // `derived` ones — see `pureLinkContainerPaths`.
 // A `FabricPrimitive` is a content leaf like any other: its state is private,
 // so enumerating it finds no members and would classify a byte blob as
-// pure structure. A `FabricInstance` is refused rather than classified.
+// pure structure. A `FabricInstance` is content too, an error's message for
+// one, so it takes the covering stamp. That answer needs no descent, so the
+// walk gives it rather than refusing the instance and crashing the commit.
 const isPureLinkStructure = (value: unknown): boolean => {
   if (value === undefined) return true;
   if (isPrimitiveCellLink(value)) return true;
+  if (value instanceof FabricInstance) return false;
   if (Array.isArray(value)) {
     return value.every((member) => isPureLinkStructure(member));
   }
@@ -4768,9 +4771,14 @@ const isPureLinkStructure = (value: unknown): boolean => {
 /**
  * Whether `value` holds a reference anywhere, as a result root whose data
  * sits beside its wiring's references does (`withRestatedResultWirings`).
+ * A `FabricInstance` is a content leaf, as it is to `isPureLinkStructure`:
+ * this walk cannot reach a reference inside one, and answers `false` rather
+ * than refusing the instance and crashing the commit, which leaves such a
+ * root as stored, as one holding data alone is left.
  */
 const holdsReference = (value: unknown): boolean => {
   if (isPrimitiveCellLink(value)) return true;
+  if (value instanceof FabricInstance) return false;
   if (isWalkableObjectOrArray(value)) {
     return Object.values(value).some((member) => holdsReference(member));
   }
@@ -7536,16 +7544,28 @@ const pieceCreatorRecordReasons = (
       }
       const target = { space, id, scope: normalizeCellScope(scope) };
       const key = cfcDocumentKey(target);
-      const installsPointer = details.some((other) =>
-        other.address.id === id &&
-        normalizeCellScope(other.address.scope) === target.scope &&
-        other.previousPresent === false &&
-        (other.address.path.length === 0
-          ? (other.value as { patternIdentity?: unknown } | undefined)
-            ?.patternIdentity !== undefined
-          : other.address.path.length === 1 &&
-            other.address.path[0] === "patternIdentity")
-      );
+      // A pointer slot holding `undefined` holds no pointer, as the meta
+      // seam reads it: `clearInTransaction` leaves the slot so, and the
+      // setup that installs a pointer there brings the piece into being as
+      // one over an absent slot does. A write whose prior presence is unknown
+      // proves nothing.
+      const pointerOf = (value: unknown, root: boolean) =>
+        root
+          ? (value as { patternIdentity?: unknown } | undefined)
+            ?.patternIdentity
+          : value;
+      const installsPointer = details.some((other) => {
+        const root = other.address.path.length === 0;
+        return other.address.id === id &&
+          normalizeCellScope(other.address.scope) === target.scope &&
+          (root ||
+            (other.address.path.length === 1 &&
+              other.address.path[0] === "patternIdentity")) &&
+          pointerOf(other.value, root) !== undefined &&
+          (other.previousPresent === false ||
+            (other.previousPresent === true &&
+              pointerOf(other.previousValue, root) === undefined));
+      });
       if (detail.previousPresent !== false) {
         refuse("a piece records its creator once");
         continue;

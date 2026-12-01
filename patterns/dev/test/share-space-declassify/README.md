@@ -120,16 +120,15 @@ the server-execution serving loop, which is the `cf test` default.
    that names a policy is silently inert, with no error. The test asserts
    today's behavior.
 
-7. **Reclassification lands the share.** With
-   `EXPERIMENTAL_PIECE_CREATOR_RECORD=true` and
-   `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION=true`, commit preparation stores a
+7. **Reclassification lands the share.** With `pieceCreatorRecord` and
+   `cfcPatternReclassification` on, their default, commit preparation stores a
    `Reclassified` value's creator-releasable `User` clauses as
    `anyOf(User(creator), PolicyOf<rules>)`
    (`runtime/runner/test/cfc-reclassify.test.ts`), and `share-live.tsx` over the
-   connector's label lands whole in its share-space store. Without the flags it
-   is refused there. A `cf test` run has one set of flags and a pattern cannot
-   read them, so `main.test.tsx`'s live-share step admits exactly those two
-   outcomes; run it both ways to see each.
+   connector's label lands whole in its share-space store. With either set to
+   `false` it is refused there. A `cf test` run has one set of flags and a
+   pattern cannot read them, so `main.test.tsx`'s live-share step admits exactly
+   those two outcomes; run it both ways to see each.
 
    Two things had to hold for the share to land. The share's creator: placed
    with `inSpace()` from an action, its parent is the action's receipt, which
