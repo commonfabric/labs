@@ -142,6 +142,33 @@ const OWNED_PAGE_QUERY_PATTERN = [
   "});",
 ].join("\n");
 
+/** The same card list paged per user, as the Topics board pages its cards:
+ * the page size is per user, and the query that reads it is asked for at the
+ * user's scope, so its result, its rows, the cards and the "more" flag are
+ * the user's. */
+const OWNED_USER_PAGE_QUERY_PATTERN = [
+  "import { computed, lift, pattern, sqliteDatabase, table, Writable } from 'commonfabric';",
+  "const PAGE = 2;",
+  "const cardsOf = lift(({ rows }: { rows?: { body: string }[] }) =>",
+  "  (rows ?? []).map((row) => 'card:' + row.body));",
+  "export default pattern<",
+  "  { n?: number },",
+  "  { db: unknown; cards: string[]; more: boolean }",
+  ">(() => {",
+  "  const shown = new Writable.perUser<number>(PAGE);",
+  "  const db = sqliteDatabase({ tables: { notes: table({ body: 'text' }) } });",
+  "  const listed = db.query<{ body: string }>(",
+  "    'SELECT body FROM notes ORDER BY body LIMIT :shown',",
+  "    { params: { shown }, scope: 'user' },",
+  "  );",
+  "  return {",
+  "    db,",
+  "    cards: cardsOf({ rows: listed.result }),",
+  "    more: computed(() => shown.get() < 3),",
+  "  };",
+  "});",
+].join("\n");
+
 /** A piece owning a derivation declared per user, which has no default. */
 const OWNED_PER_USER_PATTERN = [
   "import { computed, pattern, PerUser } from 'commonfabric';",
@@ -1071,6 +1098,120 @@ describe("fan-out stage B: the per-demander run supply (E2E)", () => {
     );
     expect(seen).toEqual({ cards: ["card:a", "card:b"], more: true });
     cancelView();
+    setup.cancel();
+  });
+
+  it("(n6) a user whose view renders a user query's rows gets the page the per-user page size's default asks for, all of it at the user's scope, and a later session of theirs is served it without a write", async () => {
+    // The Topics board's card list as it pages per user. Bob's instance of
+    // the page size holds nothing, as a session's instance did in (n5), and
+    // the query binds the default the cell declares. The query's result, its
+    // rows, the cards and the flag are Bob's, and none of them is his
+    // session's, so a second session of his finds them stored.
+    const run = crypto.randomUUID();
+    const names = { arg: `fo-n6-arg-${run}`, result: `fo-n6-result-${run}` };
+    const setup = await standUp({
+      names,
+      pattern: OWNED_USER_PAGE_QUERY_PATTERN,
+      clients: [aliceSigner],
+    });
+    const { engine } = setup;
+    const alice = setup.clients.get(aliceSigner.did())!;
+    const handle = alice.getCell<{ db: SqliteDbRef }>(
+      space,
+      names.result,
+      undefined,
+    ).key("db");
+    await awaitAdmitted(server, async () => {
+      await handle.resolveAsCell().sync();
+      return handle.resolveAsCell().getRaw()?.id !== undefined;
+    });
+    const notes = alice.edit();
+    notes.recordSqliteWrite!(space, {
+      op: "sqlite",
+      db: handle.resolveAsCell().getRaw()!,
+      sql: "INSERT INTO notes (body) VALUES (?), (?), (?)",
+      params: ["c", "a", "b"],
+    });
+    expect((await notes.commit().settled).error).toBeUndefined();
+
+    const viewSchema = {
+      type: "object",
+      properties: {
+        cards: { type: "array", items: { type: "string" } },
+        more: { type: "boolean" },
+      },
+      additionalProperties: false,
+    } as const;
+    /** How many revisions the store holds under `scopeKey`. */
+    const revisionsUnder = (scopeKey: string): number =>
+      (engine.database.prepare(
+        `SELECT COUNT(*) AS n FROM revision WHERE scope_key = :scope_key`,
+      ).get({ scope_key: scopeKey }) as { n: number }).n;
+
+    const bob = openClient(bobSigner);
+    const bobUser = setup.userKey(bobSigner);
+    const bobSession = resolveScopeKey("session", bob.scopeKeyIdentity);
+    const view = bob.getCell<{ cards: string[]; more: boolean }>(
+      space,
+      names.result,
+      viewSchema,
+    );
+    await view.sync();
+    const cancelView = view.sink(() => {});
+    await awaitAdmitted(
+      server,
+      () => instanceHolds(engine, bobUser, '"pending":false'),
+    );
+    // The cards and the flag derive from the query's rows and the page size
+    // in later waves than the one the query's result lands in.
+    await settleACycle(engine);
+
+    const values = [...rowsUnder(engine, bobUser).values()];
+    expect(values.filter((value) => Array.isArray(value))).toEqual([
+      ["card:a", "card:b"],
+    ]);
+    expect(values).toContain(true);
+    expect(values).not.toContain(2);
+    // The query's rows are documents of the result's scope, so each row of
+    // the page is Bob's.
+    expect(values.filter((value) => JSON.stringify(value) === '{"body":"a"}'))
+      .toHaveLength(1);
+    expect(rowsUnder(engine, bobSession).size).toBe(0);
+    expect(commitsBy(engine, bobSigner)).toBe(0);
+    const seen = await waitForCellValue<{ cards: string[]; more: boolean }>(
+      bob,
+      view,
+      (value) => value?.cards?.length === 2,
+    );
+    expect(seen).toEqual({ cards: ["card:a", "card:b"], more: true });
+    cancelView();
+
+    // A later session of Bob's reads what the first one was served, and
+    // nothing is written for it, at his scope or at its own.
+    const userRevisions = revisionsUnder(bobUser);
+    const later = openClient(bobSigner);
+    const laterSession = resolveScopeKey("session", later.scopeKeyIdentity);
+    expect(laterSession).not.toBe(bobSession);
+    const laterView = later.getCell<{ cards: string[]; more: boolean }>(
+      space,
+      names.result,
+      viewSchema,
+    );
+    await laterView.sync();
+    const cancelLaterView = laterView.sink(() => {});
+    const seenLater = await waitForCellValue<
+      { cards: string[]; more: boolean }
+    >(
+      later,
+      laterView,
+      (value) => value?.cards?.length === 2,
+    );
+    expect(seenLater).toEqual({ cards: ["card:a", "card:b"], more: true });
+    await settleACycle(engine);
+    expect(revisionsUnder(bobUser)).toBe(userRevisions);
+    expect(revisionsUnder(laterSession)).toBe(0);
+    expect(commitsBy(engine, bobSigner)).toBe(0);
+    cancelLaterView();
     setup.cancel();
   });
 
