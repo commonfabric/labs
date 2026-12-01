@@ -729,13 +729,14 @@ loop's duty).
   iteration stops the pass before it queues later arrivals behind the
   barrier's back — else a later arrival's consequence lands ahead of
   the withdrawn entry's re-drain, the b01 inversion. A requeue decided
-  at the wave commit — a stale recorded read or a semantic rebase
-  conflict (serving-loop.md §3d) — is the barrier's third arm: the
-  later entries of the same stream that sealed into that wave are
-  withdrawn with the requeued head, and the drain holds them, and every
-  later same-space arrival, behind it until its replay commits; a head
-  waiting on §3d's catch-up gate is a deferred head like any other
-  (PROPOSED 2026-10-23, awaiting ruling). The piece-start
+  at the wave commit — a stale recorded read, a semantic rebase
+  conflict, or a write to a database the commit does not attach
+  (serving-loop.md §3d) — is the barrier's third arm: the later entries
+  of the same stream that sealed into that wave, those the wave appends
+  included, are withdrawn with the requeued head, and the drain holds
+  them, and every later same-space arrival, behind it until its replay
+  commits; a head waiting on §3d's catch-up gate is a deferred head like
+  any other (PROPOSED 2026-10-23, awaiting ruling). The piece-start
   deferral (a served entry whose piece could not be started, or whose
   piece stands registered between pattern graphs — T3) carries
   the same in-queue sweep; cross-space neighbours and LT1 in-process

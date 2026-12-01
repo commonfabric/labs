@@ -1262,6 +1262,9 @@ export class SpaceServer implements TransactionSealDestination {
    */
   readonly #uncommittedWaves = new Set<WaveAccumulator>();
 
+  /** Databases whose writes a wave deferred, handed to each wave in turn. */
+  readonly #waitingDatabases = new Set<string>();
+
   /**
    * The `sealsCommitted` barriers not yet resolved, each with the waves it
    * still waits on (`Runtime.sealsCommitted`).
@@ -3107,6 +3110,7 @@ export class SpaceServer implements TransactionSealDestination {
         scopeKeyIdentity: runtime.scopeKeyIdentity,
         replicaFor: (s) => runtime.storageManager.open(s).replica,
         lease: this.#lease,
+        waitingDatabases: this.#waitingDatabases,
         // §3d refusals are COUNTED (§7): a non-zero count names an
         // undeclared commit path — the class that wedged the resumed
         // list builtins' recovery seeds until they stamped bookkeeping.

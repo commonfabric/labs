@@ -508,8 +508,8 @@ export class IndexedCollectionMaintainer {
    * Queues `event` for `collection` and waits for its transaction to end.
    *
    * A serving runtime commits in waves. A wave carries the transactions that
-   * ended together, a commit may write one database only, and a wave that is
-   * refused takes every transaction in it along. So the events of a space go
+   * ended together, and a commit may write one database only, so a wave
+   * defers the transactions that write any other. The events of a space go
    * one at a time, each after the wave of the one before has settled, and an
    * event whose transaction a wave withdrew is owed again. Once the
    * maintainer is disposed, its handlers are cancelled, so an event whose
@@ -537,7 +537,7 @@ export class IndexedCollectionMaintainer {
         void settlement.then((verdict) => {
           settle();
           if (verdict.error) {
-            this.#owe(collection, event);
+            this.#owe(collection, event, verdict.error.rerunOwed);
           } else {
             collection.withdrawn = 0;
           }
@@ -554,11 +554,17 @@ export class IndexedCollectionMaintainer {
    * the event carried. Past `WITHDRAWALS_OWED_AGAIN` withdrawals with no
    * transaction landing between them, what is owed waits for the drain the
    * next write to the space starts: a refusal that repeats is not one to
-   * answer by asking again.
+   * answer by asking again. A transaction `deferred` behind another
+   * database's write was not refused, and does not count as withdrawn.
    */
-  #owe(collection: CollectionState, event: MaintenanceEvent): void {
+  #owe(
+    collection: CollectionState,
+    event: MaintenanceEvent,
+    deferred = false,
+  ): void {
     if (this.#disposed) return;
-    const again = ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
+    const again = deferred ||
+      ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
     if (!again) {
       logger.warn("maintenance-withdrawn", () => [collection.handle.id]);
     }
