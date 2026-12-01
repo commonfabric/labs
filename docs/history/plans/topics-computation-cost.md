@@ -255,7 +255,8 @@ implementation and prototypes can begin earlier.
       hoist requirement under
       [compatibility requirements](#compatibility-requirements), with evidence
       from the stored data of deployed board and topic generations, among them a
-      read-only copy of the primary Topics instances obtained through Gideon.
+      read-only copy of the primary Topics instances, obtained from whoever runs
+      them.
       That check depends on acquiring the snapshot
       [stored-state step 3](#stored-state-and-deployment-procedure) describes,
       which can begin before T6. Each implementation PR needs a review through
@@ -273,10 +274,10 @@ implementation and prototypes can begin earlier.
       list of test Topics instances to upgrade and a deployment window, confirm
       runtime prerequisites, upgrade in the rehearsed order, and verify each
       stage before proceeding. This plan does not upgrade the primary Topics
-      instances; any change to them is coordinated with Gideon, who runs their
-      live upgrade. Exit: every target has a recorded source revision and
-      acceptance result, or an explicit partial-rollout/rollback disposition.
-      Depends on T6 and live authorization.
+      instances; any change to them needs human confirmation, and is
+      coordinated with whoever runs their live upgrade. Exit: every target has a
+      recorded source revision and acceptance result, or an explicit
+      partial-rollout/rollback disposition. Depends on T6 and live authorization.
 - [ ] **T8 — Publish outcomes and archive the plan.** Publish measured benefits
       with workload limits, the authoring guidance, and the final deployment
       status. Transfer genuine fast-follows to separate plans and archive this
@@ -533,13 +534,13 @@ board's package does not upgrade those existing children.
 7. Before live execution, record target order, link-binds, exact package hashes,
    retained source revisions, expected schema/data changes, acceptance commands,
    snapshot location, and rollback actions. The live targets are test Topics
-   instances; any change to the primary Topics instances is coordinated with
-   Gideon, who runs their live upgrade. Coordinate legacy writers and client
-   refresh if a schema/state transition requires them. Source restoration does
-   not undo stored-data migration. Whole-space snapshot restoration can discard
-   later human edits; specify a recovery window and preservation procedure
-   before relying on it. A local clone reset command is not a live rollback
-   procedure.
+   instances; any change to the primary Topics instances needs human
+   confirmation, and is coordinated with whoever runs their live upgrade.
+   Coordinate legacy writers and client refresh if a schema/state transition
+   requires them. Source restoration does not undo stored-data migration.
+   Whole-space snapshot restoration can discard later human edits; specify a
+   recovery window and preservation procedure before relying on it. A local
+   clone reset command is not a live rollback procedure.
 8. Obtain live authorization for the concrete manifest. Start with the smallest
    rehearsed compatible target set, verify it, then continue serially. Record
    failures and successful targets durably. Stop dependent updates on

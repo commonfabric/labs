@@ -248,8 +248,8 @@ a labs document as a blocking finding. A reviewer of a specs ruling pull
 request checks that the body says whether the entry was already answered at
 specs `main`, states the runtime's conformance under the current and the
 applied text, carries its proof, and, where it defers one, says why and names
-the `FUTURE-SPEC-WORK.md` entry. Ian Hickson reviews the pull requests that
-change this procedure or the machinery behind it; the CFC owner rules.
+the `FUTURE-SPEC-WORK.md` entry. Pull requests that change this procedure or the
+machinery behind it need human review; the CFC owner rules.
 
 ## Without access to the specification
 

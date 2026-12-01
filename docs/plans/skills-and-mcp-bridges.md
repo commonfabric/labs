@@ -192,7 +192,7 @@ adapters into those descriptors.
 | `schemaDigest`               | close to the schema hashes, but it is one digest with reviewed exclusions |
 | `validUntil`, `revoked.json` | snapshot expiry and revocation                                            |
 
-**Fields that stay Loom host policy until Berni rules on cfs#11124's
+**Fields that stay Loom host policy until a human rules on cfs#11124's
 correspondence table:**
 
 - `labels.audienceFrom` and `authorFrom`, which declassify. Provisionally, a
