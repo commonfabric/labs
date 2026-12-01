@@ -64,6 +64,7 @@ import {
 import {
   type Cell,
   getPatternIdentityRef,
+  type MemorySpace,
   PatternManager,
 } from "@commonfabric/runner";
 import { deployedPieceRef } from "@commonfabric/pattern-index/client";
@@ -83,7 +84,10 @@ import {
   type DisclosedCfcLabel,
   disclosedCfcLabels,
 } from "../cfc-label-disclosure.ts";
-import type { HarnessForeignSpaces } from "../foreign-spaces.ts";
+import {
+  admitsFabricReference,
+  type HarnessForeignSpaces,
+} from "../foreign-spaces.ts";
 import { scrubBareFabricIdentifiers } from "../fabric-identifier-scrub.ts";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
@@ -484,7 +488,7 @@ export const resolvePiece = async (
   toolId: string,
   pieces: PiecesController,
   ref: string,
-  admitsSpace: (space: string) => boolean = () => false,
+  admitsSpace: (space: MemorySpace) => boolean = () => false,
 ): Promise<
   { ok: true; cell: Cell<unknown>; id: string } | { ok: false; message: string }
 > => {
@@ -596,7 +600,19 @@ export const readPieceSourceTool: HarnessToolDefinition<
     }
     const session = await sessionPieces("read_piece_source", context);
     if (!session.ok) return fail(session.message);
-    const piece = await resolvePiece("read_piece_source", session.pieces, ref);
+    const piece = await resolvePiece(
+      "read_piece_source",
+      session.pieces,
+      ref,
+      // A read reaches what every read tool reaches: a piece in a space
+      // admitted to the session, as `read_value` and `describe_handle` do.
+      (space) =>
+        admitsFabricReference(
+          space,
+          session.pieces.getSpace(),
+          session.foreignSpaces,
+        ),
+    );
     if (!piece.ok) return fail(piece.message);
     let state: PieceSourceState;
     let inputRef: string;
