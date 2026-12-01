@@ -206,29 +206,28 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   shown, a "Show more…" button adds another page, and while they are shown more
   than one page a "Show fewer" button returns them to the first.
 
-  The count, the card query's result and each row it returns, the cards
-  derived from those rows, and both buttons' checks are the user's: the query
-  is asked with `scope: "user"`, and the rest reads the count or the rows. So a
-  press grows the list in every session of that user's, open or opened later,
-  and grows no other user's list or starts cards for them. The count persists
-  until the user presses "Show fewer": until then each later page load of
-  theirs, in every tab, shows every page they asked for, and each page beyond
-  the first adds up to 50 card instances that the server starts and the browser
-  watches on every one of those loads. There is no cap on the count.
+  The count, the card query's result and each row it returns, the cards derived
+  from those rows, and both buttons' checks are the user's: the query is asked
+  with `scope: "user"`, and the rest reads the count or the rows. So a press
+  grows the list in every session of that user's, open or opened later, and
+  grows no other user's list or starts cards for them. The count persists until
+  the user presses "Show fewer": until then each later page load of theirs, in
+  every tab, shows every page they asked for, and each page beyond the first
+  adds up to 50 card instances that the server starts and the browser watches on
+  every one of those loads. There is no cap on the count.
 
   A page load is a new session, so a list stored per session would be queried,
   derived and committed again, cards and all, by every load, and under server
-  execution a new session would find no stored instance of it to be served
-  from, so its first card would wait for the board to start. Stored per user, a
-  new session of a user who has loaded the board before is served what an
-  earlier session stored; a user's first load still waits for the board to
-  start.
+  execution a new session would find no stored instance of it to be served from,
+  so its first card would wait for the board to start. Stored per user, a new
+  session of a user who has loaded the board before is served what an earlier
+  session stored; a user's first load still waits for the board to start.
 
   The user's count, query, cards and button checks are stored under
   `userCardCount`, `userCardQuery`, `userCards`, `userHasMoreCards` and
   `userHasExtraPages`. A board that has run per-session paging also holds that
-  paging's documents in its store, each session's instances under names of
-  their own, and nothing reads them.
+  paging's documents in its store, each session's instances under names of their
+  own, and nothing reads them.
 - **An existing board moves to this pattern by being recreated.** Its space is
   exported from a snapshot with `scripts/topics-export.ts`, a board is deployed
   fresh from `main.tsx`, and `scripts/topics-recreate.ts` files every exported
