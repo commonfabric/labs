@@ -2471,7 +2471,6 @@ describe("v2-server-acl", () => {
         );
         const readStarted = Promise.withResolvers<void>();
         const resumeRead = Promise.withResolvers<void>();
-        let opens = 0;
         // The held read also counts as slow: the clock moves 250 ms while it
         // waits, so its slow-query entry says what the caller was told.
         const realNow = performance.now.bind(performance);
@@ -2480,11 +2479,10 @@ describe("v2-server-acl", () => {
         server.accessForTestingOnly.engineOpener = async (
           requestedSpace,
           open,
+          purpose,
         ) => {
-          // The first open authorizes the request; the second opens the cell
-          // database for I/O. Hold that read so revocation occurs after initial
-          // admission and before the final authorization check.
-          if (++opens === 2) {
+          // Hold the cell read between admission and the final access check.
+          if (purpose === "sqlite-read") {
             nowOffsetMs += 250;
             readStarted.resolve();
             await resumeRead.promise;
@@ -2500,6 +2498,13 @@ describe("v2-server-acl", () => {
           sql: "SELECT 1",
           reader: { principal: BOB },
         });
+        // A publication turn opens the engine while it holds the space's
+        // publication lock. The hook lets that open through, so the
+        // revocation below, which waits for the same lock, can proceed.
+        const publishing = server.accessForTestingOnly.withSpacePublicationLock(
+          space,
+          () => server.engineForSpace(space),
+        );
         await readStarted.promise;
         let revoked;
         try {
@@ -2520,6 +2525,7 @@ describe("v2-server-acl", () => {
         } finally {
           performance.now = realNow;
         }
+        await publishing;
         const slowRead = getSlowQueries().find((slow) =>
           slow.space === space && slow.operation === "sqlite.query"
         );

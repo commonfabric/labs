@@ -4039,11 +4039,14 @@ export type ServedRequestHandler = (
  * The engine opener a test supplies in place of `Server`'s own step, which
  * opens the engine for a space or hands back the one already open. It
  * receives that step as `open`, so it can pause before it or fail in its
- * stead, and returns what that step returns.
+ * stead, and returns what that step returns. `purpose` is `"sqlite-read"` for
+ * the open `sqliteQuery()` makes after its access check to find a cell
+ * database's file, and is absent for every other open.
  */
 export type EngineOpener = (
   space: string,
   open: (space: string) => Promise<Engine.Engine>,
+  purpose?: "sqlite-read",
 ) => Promise<Engine.Engine>;
 
 /** Whether every member of `subset` is in `superset`. */
@@ -6492,7 +6495,7 @@ export class Server {
     // multi-statement) is refused even against a never-written cell-db rather
     // than silently returning [].
     assertReadOnly(sql);
-    const engine = await this.#openEngine(space);
+    const engine = await this.#openEngine(space, "sqlite-read");
     const path = this.#cellDbPath(engine, space, db.id, scopeKey);
     // A never-written cell-db has no file yet (its schema is created on the
     // first write, via the attach path). Treat a missing file as an empty
@@ -16106,10 +16109,13 @@ export class Server {
    * Opens the engine for `space`, or hands back the one already open or
    * opening. An opener a test supplied wraps the whole step.
    */
-  #openEngine(space: string): Promise<Engine.Engine> {
+  #openEngine(
+    space: string,
+    purpose?: "sqlite-read",
+  ): Promise<Engine.Engine> {
     const opener = this.#engineOpener;
     if (opener !== undefined) {
-      return opener(space, (space) => this.#openEngineInner(space));
+      return opener(space, (space) => this.#openEngineInner(space), purpose);
     }
     return this.#openEngineInner(space);
   }
