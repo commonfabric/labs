@@ -220,7 +220,7 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   later, and grows no other user's list or starts cards for them. The count
   persists until the user presses "Show fewer": until then each later page load
   of theirs, in every tab, shows every page they asked for, and each page beyond
-  the first is another 50 card instances, with the topics they link to, that the
+  the first adds up to 50 card instances, with the topics they link to, that the
   server starts and the browser watches on every one of those loads. There is no
   cap on the count. The count reaches no board-wide work: the user's list is the
   first rows of the one `cardRowsByActivity` builds, so it reads the list of

@@ -590,9 +590,9 @@ export interface CardSource {
  *
  * What a user asks for persists until they reset it with "Show fewer", which
  * returns them to one page. Until then every later load of theirs, in every
- * tab, shows each page they asked for, and each page beyond the first is
- * another 50 card instances, with the topics they link to, that the server
- * starts and the browser watches on every one of those loads.
+ * tab, shows each page they asked for, and each page beyond the first adds up
+ * to 50 card instances, with the topics they link to, that the server starts
+ * and the browser watches on every one of those loads.
  */
 export const CARD_PAGE = 50;
 
