@@ -7,6 +7,7 @@
  * what it does with the answers.
  */
 
+import type { UnservedReason } from "@commonfabric/memory/v2";
 import type { Engine } from "@commonfabric/memory/v2/engine";
 import { ExecutionLeases } from "@commonfabric/memory/v2/execution-lease";
 import type {
@@ -366,14 +367,16 @@ type FakeSession = { sessionId: string; principal: string };
 
 /**
  * A memory server stand-in holding what a `ServingWorkerPool` reaches: the
- * execution observer, the sessions the pool gates placements on, and the
- * lease map. A test opens and closes sessions and admits commits through it,
- * each of which calls the observer as the server would.
+ * execution observer, the sessions the pool gates placements on, the lease
+ * map, and the spaces the pool marks as served by no serving loop. A test
+ * opens and closes sessions and admits commits through it, each of which
+ * calls the observer as the server would.
  */
 export class FakeMemoryServer {
   readonly #executionLeases = new ExecutionLeases();
   readonly #sessions = new Map<string, FakeSession[]>();
   readonly #undelivered = new Set<string>();
+  readonly #unserved = new Map<string, UnservedReason>();
   #observer: ServerExecutionObserver | undefined;
   #openEngine: ((space: string) => Promise<Engine>) | undefined;
 
@@ -399,6 +402,11 @@ export class FakeMemoryServer {
   /** Whether a pool's observer is installed. */
   get observed(): boolean {
     return this.#observer !== undefined;
+  }
+
+  /** The spaces marked as served by no serving loop, each with why. */
+  get unserved(): ReadonlyMap<string, UnservedReason> {
+    return this.#unserved;
   }
 
   /** As `Server.setServerExecutionObserver()`, replaying the sessions held. */
@@ -453,6 +461,12 @@ export class FakeMemoryServer {
   /** Has `space`'s store hold events no serving loop has delivered. */
   holdEvents(space: string): void {
     this.#undelivered.add(space);
+  }
+
+  /** As `Server.setSpaceUnserved()`, recording the mark in `unserved`. */
+  setSpaceUnserved(space: string, reason: UnservedReason | undefined): void {
+    if (reason === undefined) this.#unserved.delete(space);
+    else this.#unserved.set(space, reason);
   }
 
   /** Opens a session on `space`, as a client's `session.open` does. */

@@ -185,7 +185,7 @@ for (const field of ["index", "topics"]) {
   const reader = await clientPieces();
   const cell = (await boardOf(reader)).key(field as never)
     .asSchemaFromLinks() as Cell<any>;
-  if (!await pullFromServer(reader.runtime, cell)) {
+  if ((await pullFromServer(reader.runtime, cell)).outcome !== "settled") {
     throw new Error(`The server did not answer the read of ${field}`);
   }
   await cell.sync();

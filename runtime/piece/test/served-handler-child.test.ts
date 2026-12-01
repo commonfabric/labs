@@ -248,7 +248,9 @@ describe("served-handler-child", () => {
     title: string,
   ): Promise<Cell<any>> => {
     const children = await addChildUnread(pieces, title);
-    expect(await pullFromServer(pieces.runtime, children)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, children)).toEqual({
+      outcome: "settled",
+    });
     return (children as Cell<any>).key(0).resolveAsCell().asSchema(
       CHILD_SCHEMA,
     );
@@ -290,7 +292,9 @@ describe("served-handler-child", () => {
     expect(onServer.running).toBe(false);
 
     // What the serving runtime inspected is the child a client reads.
-    expect(await pullFromServer(pieces.runtime, children)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, children)).toEqual({
+      outcome: "settled",
+    });
     const child = (children as Cell<any>).key(0).resolveAsCell();
     expect(onServer.id).toBe(child.getAsNormalizedFullLink().id);
   });
@@ -322,7 +326,9 @@ describe("served-handler-child", () => {
         (schema === undefined
           ? children
           : children.asSchema(schema as never)) as Cell<any>;
-      expect(await pullFromServer(pieces.runtime, list)).toBe(true);
+      expect(await pullFromServer(pieces.runtime, list)).toEqual({
+        outcome: "settled",
+      });
       const read = list.get()?.[0];
       const child = (children as Cell<any>).key(0).resolveAsCell();
       const running = await runningOnServer(child.getAsNormalizedFullLink());
@@ -350,7 +356,9 @@ describe("served-handler-child", () => {
       const pieces = await clientPieces();
       const children = await addChildUnread(pieces, "first");
       const list = children.asSchema(UPPER_LIST_SCHEMA) as Cell<any>;
-      expect(await pullFromServer(pieces.runtime, list)).toBe(true);
+      expect(await pullFromServer(pieces.runtime, list)).toEqual({
+        outcome: "settled",
+      });
 
       expect(list.get()?.[0]).toEqual({ upper: "FIRST" });
       await host.whenQuiescent();
@@ -547,7 +555,9 @@ describe("served-handler-child", () => {
       expect(await runningOnServer(child)).toBe(false);
 
       const list = children.asSchema(UPPER_LIST_SCHEMA) as Cell<any>;
-      expect(await pullFromServer(pieces.runtime, list)).toBe(true);
+      expect(await pullFromServer(pieces.runtime, list)).toEqual({
+        outcome: "settled",
+      });
 
       expect(list.get()?.[0]).toEqual({ upper: "FIRST" });
       expect(await runningOnServer(child)).toBe(false);
@@ -559,7 +569,9 @@ describe("served-handler-child", () => {
     const child = await addChildOnServer(pieces, "first");
     const upper = child.key("upper") as Cell<unknown>;
     const cancel = upper.sink(() => {});
-    expect(await pullFromServer(pieces.runtime, upper)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, upper)).toEqual({
+      outcome: "settled",
+    });
     expect(upper.get()).toBe("FIRST");
 
     expect(await runningOnServer(child.getAsNormalizedFullLink())).toBe(true);
@@ -621,7 +633,9 @@ describe("served-handler-child", () => {
 
     const upper = child.key("upper") as Cell<unknown>;
     const cancel = upper.sink(() => {});
-    expect(await pullFromServer(pieces.runtime, upper)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, upper)).toEqual({
+      outcome: "settled",
+    });
 
     expect(await hasDemandedWriter()).toBe(true);
     cancel();
@@ -695,7 +709,9 @@ describe("served-handler-child", () => {
     const child = await addChildOnServer(pieces, "first");
 
     const upper = child.key("upper") as Cell<unknown>;
-    expect(await pullFromServer(pieces.runtime, upper)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, upper)).toEqual({
+      outcome: "settled",
+    });
     expect(upper.get()).toBe("FIRST");
   });
 
@@ -710,12 +726,16 @@ describe("served-handler-child", () => {
       { type: "array", items: { type: "string" } } as const,
     );
     const cancel = uppers.sink(() => {});
-    expect(await pullFromServer(pieces.runtime, uppers)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, uppers)).toEqual({
+      outcome: "settled",
+    });
     expect(uppers.get()).toEqual([]);
 
     await send(addChildVerb!, { title: "first" });
 
-    expect(await pullFromServer(pieces.runtime, uppers)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, uppers)).toEqual({
+      outcome: "settled",
+    });
     expect(uppers.get()).toEqual(["FIRST"]);
     cancel();
   });
@@ -727,7 +747,9 @@ describe("served-handler-child", () => {
     await send(child.key("rename"), { name: "second" });
 
     const upper = child.key("upper") as Cell<unknown>;
-    expect(await pullFromServer(pieces.runtime, upper)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, upper)).toEqual({
+      outcome: "settled",
+    });
     expect(upper.get()).toBe("SECOND");
   });
 
@@ -735,7 +757,9 @@ describe("served-handler-child", () => {
     const pieces = await clientPieces();
     const child = await addChildOnServer(pieces, "first");
     const reader = child.key("upper") as Cell<unknown>;
-    expect(await pullFromServer(pieces.runtime, reader)).toBe(true);
+    expect(await pullFromServer(pieces.runtime, reader)).toEqual({
+      outcome: "settled",
+    });
     expect(reader.get()).toBe("FIRST");
 
     await send(child.key("rename"), { name: "second" });
@@ -744,7 +768,9 @@ describe("served-handler-child", () => {
     const upper = fresh.runtime.getCellFromLink(
       child.key("upper").getAsNormalizedFullLink(),
     ) as Cell<unknown>;
-    expect(await pullFromServer(fresh.runtime, upper)).toBe(true);
+    expect(await pullFromServer(fresh.runtime, upper)).toEqual({
+      outcome: "settled",
+    });
     expect(upper.get()).toBe("SECOND");
   });
 });

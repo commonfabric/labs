@@ -33,6 +33,7 @@ import {
   type PatternIndexStore,
   patternIndexStoreRoot,
 } from "@commonfabric/pattern-index/store";
+import type { UnservedReason } from "@commonfabric/memory/v2";
 import {
   ownerReleaseByIntentRequest,
   ownerReleaseByIntentSignature,
@@ -95,15 +96,17 @@ import {
   NAME,
   type NormalizedFullLink,
   parseExternalSchemaRef,
-  pullFromServer,
   recomposeSchema,
+  registerServedRead,
   resolveLink,
   resolveLinkTracingDereferences,
   Runtime,
   runtimePresets,
   RuntimeProgram,
+  type ServedRead,
   settingsForDeployedClient,
   SpaceNotFoundError,
+  SpaceUnservedError,
   UI,
   UnreportedAuthoredBoundaryError,
   VNode,
@@ -141,6 +144,7 @@ import {
   isPlainObject,
 } from "@commonfabric/js-values/types";
 import { encodeDataFile } from "@commonfabric/text/data-file";
+import { backtickQuote } from "@commonfabric/text/markdown";
 import { caseFold } from "unicode-case-folding";
 
 import { isHandlerCell } from "../../fuse/callables.ts";
@@ -6053,24 +6057,47 @@ async function loadPieceForRead(
  * the serving runtime has reacted to every authored commit at or below the
  * server's head as of now, so a read that follows a send, from this process or
  * another, reads what the serving runtime stored for it. Resolves at once
- * against a server that advertises no serving loop. Against one that serves
+ * against a server that advertises no serving loop, and once `unserved`
+ * aborts, since no serving runtime will react then. Against one that serves
  * without reporting authored commit boundaries, the read goes ahead without
  * the wait, and says so on stderr.
  */
-async function waitForServedHead(pieces: PiecesController): Promise<void> {
+async function waitForServedHead(
+  pieces: PiecesController,
+  unserved: AbortSignal | undefined,
+): Promise<void> {
   const space = pieces.getSpace();
   const head = await pieces.runtime.storageManager.open(space)
     .serverHeadSeq?.();
   if (head === undefined) return;
   try {
-    await waitForSettledThroughHead(pieces.runtime, space, head);
+    await waitForSettledThroughHead(pieces.runtime, space, head, unserved);
   } catch (error) {
+    if (error instanceof SpaceUnservedError) return;
     if (!(error instanceof UnreportedAuthoredBoundaryError)) throw error;
     console.warn(
       `${error.message}; reading without waiting for the serving runtime, ` +
         "so a run a send just started may not show yet.",
     );
   }
+}
+
+/** What a read says on stderr of a space unserved for each known reason. */
+const UNSERVED_WARNINGS = {
+  "heap-limit": "This space is not being served: its serving worker was " +
+    "stopped after its heap reached its limit, and the space is served " +
+    "again only when a commit or a pattern-lifecycle verb names it.",
+} satisfies Record<UnservedReason, string>;
+
+/**
+ * What a read says on stderr of a space no serving loop serves for `reason`,
+ * which a newer server may name without this client knowing it.
+ */
+function unservedWarning(reason: string): string {
+  const known = Object.hasOwn(UNSERVED_WARNINGS, reason)
+    ? UNSERVED_WARNINGS[reason as UnservedReason]
+    : `This space is not being served (${backtickQuote(reason)}).`;
+  return `${known} Reading what the server has stored, which may be stale.`;
 }
 
 /** Whether the serving runtime runs the pieces `pieces` reaches. */
@@ -6082,24 +6109,40 @@ function servedPieces(pieces: PiecesController): boolean {
  * Under server execution, asks the server for `cell` and waits until it holds
  * what the server derives for it, having covered every send at or below the
  * server's head as of now. Does nothing in the OFF arm, where this runtime runs
- * what it reads. Against a server that cannot be asked, it says so on stderr,
- * and a read that follows gets what the server has stored.
+ * what it reads. Against a server that cannot be asked, or one that says no
+ * serving loop serves the space, it stops waiting and says so on stderr, and a
+ * read that follows gets what the server has stored. The read's view is
+ * registered before the wait for the server's head, so that it hears the
+ * server say the space is unserved during that wait too.
  */
 export async function pullServed(
   pieces: PiecesController,
   cell: Cell<unknown>,
 ): Promise<void> {
   if (!servedPieces(pieces)) return;
-  await timeCliPhase("served.head", () => waitForServedHead(pieces));
-  const pulled = await timeCliPhase(
-    "served.pull",
-    () => pullFromServer(pieces.runtime, cell),
+  const view = await timeCliPhase(
+    "served.register",
+    () => registerServedRead(pieces.runtime, cell),
   );
-  if (!pulled) {
+  let read: ServedRead;
+  try {
+    await timeCliPhase(
+      "served.head",
+      () => waitForServedHead(pieces, view?.unserved),
+    );
+    read = view === undefined
+      ? { outcome: "unasked" }
+      : await timeCliPhase("served.pull", () => view.outcome());
+  } finally {
+    view?.release();
+  }
+  if (read.outcome === "unasked") {
     console.warn(
       "This server accepts no read views, so it was not asked to recompute " +
         "this value; reading what it has stored, which may be stale.",
     );
+  } else if (read.outcome === "unserved") {
+    console.warn(unservedWarning(read.reason));
   }
 }
 
