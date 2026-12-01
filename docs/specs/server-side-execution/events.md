@@ -678,8 +678,12 @@ loop's duty).
   (`spaceAccessError()`) delivers nothing, so the check made after the
   run does not wait on one, and a run that reads such a space reads the
   lost state, whether or not a retry of the space's access is in flight.
-  The checks made as a run reads (`resolveAsCell()`, a send into another
-  space) take that load as they take any other.
+  The checks made as a run reads (`resolveAsCell()` among them) take that
+  load as they take any other, except in a deleted space, where no load
+  lands and the run proceeds. Any other refusal can be lifted, so there the
+  run is withdrawn. So is a run that writes or sends through a link into
+  any lost space, deleted ones included, since the target may be a stream
+  and the write would replace the link.
   Sealing the skip is the
   defect this rule prevents: the mark committed ALONE — a 1-op derived
   commit, the user's event permanently consumed with zero effects and
