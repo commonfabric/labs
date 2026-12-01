@@ -61,8 +61,14 @@ export interface FixState {
 /** The state of each marked test held back as flaky, by identity key. */
 export type FixStates = ReadonlyMap<string, FixState>;
 
-/** Returns whether a commit contains a fix. Throws when GitHub cannot say. */
-export type Contains = (commit: string, fix: string) => Promise<boolean>;
+/**
+ * Returns whether a commit contains a fix, or `undefined` when GitHub does not
+ * hold both. Throws when GitHub cannot say.
+ */
+export type Contains = (
+  commit: string,
+  fix: string,
+) => Promise<boolean | undefined>;
 
 const failureSchema = z.unknown().transform((value, ctx) => {
   const failure = parseTestFailure(value);
@@ -98,15 +104,11 @@ const comparisonSchema = z.object({
   status: z.enum(["ahead", "behind", "diverged", "identical"]),
 });
 
-/**
- * Asks GitHub whether `commit` contains `fix`. A commit GitHub does not hold
- * is taken not to contain it: one that failed lately is still held, whatever
- * became of its branch.
- */
+/** Asks GitHub whether `commit` contains `fix`. */
 export async function containsOnGitHub(
   commit: string,
   fix: string,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   // The second page of a comparison carries its status without its files.
   const path = `/repos/${REPO}/compare/${encodeURIComponent(fix)}...${
     encodeURIComponent(commit)
@@ -118,7 +120,7 @@ export async function containsOnGitHub(
     return status === "ahead" || status === "identical";
   } catch (error) {
     if (error instanceof GitHubStatusError && error.status === 404) {
-      return false;
+      return undefined;
     }
     throw error;
   }
@@ -132,7 +134,7 @@ export class FlakyFixes {
   #now: () => number;
 
   /** Whether a commit contains a fix, which never changes, by the pair. */
-  #answers = new Map<string, Promise<boolean>>();
+  #answers = new Map<string, Promise<boolean | undefined>>();
 
   /** Constructs an instance which keeps the marks in `file`. */
   constructor(
@@ -234,8 +236,8 @@ export class FlakyFixes {
   }
 
   /** Returns whether `commit` is on `main`. Throws when GitHub cannot say. */
-  isOnMain(commit: string): Promise<boolean> {
-    return this.#contains("main", commit);
+  async isOnMain(commit: string): Promise<boolean> {
+    return await this.#contains("main", commit) === true;
   }
 
   /**
@@ -245,8 +247,8 @@ export class FlakyFixes {
    */
   async #ask(
     questions: readonly Question[],
-  ): Promise<ReadonlyMap<string, boolean>> {
-    const answers = new Map<string, boolean>();
+  ): Promise<Answers> {
+    const answers = new Map<string, boolean | undefined>();
     const wanted = new Map(questions.map((asked) => [pairOf(asked), asked]));
     try {
       await inParallel(
@@ -307,6 +309,9 @@ interface Question {
   fix: string;
 }
 
+/** Answers to questions, by what distinguishes each. */
+type Answers = ReadonlyMap<string, boolean | undefined>;
+
 /** What distinguishes a question from the others. */
 const pairOf = ({ commit, fix }: Question): string => `${fix} ${commit}`;
 
@@ -321,7 +326,7 @@ const markId = ({ test, commit, markedAt }: Mark): string =>
 function stateOf(
   mark: Mark,
   failures: readonly Disagreement[],
-  answers: ReadonlyMap<string, boolean>,
+  answers: Answers,
 ): FixState {
   const { commit, markedAt, failure } = mark;
   if (failure !== undefined) {

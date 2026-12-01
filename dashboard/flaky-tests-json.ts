@@ -100,7 +100,7 @@ function namesJson(test: TestIdentity) {
  * the ones that have been fixed.
  */
 const MARKING = "A test whose `fix.status` is `tentative` is already fixed. " +
-  "Once the fix of another has merged, send a PUT to " +
+  "Once your fix of a test has merged, send a PUT to " +
   `${FLAKY_FIXES_PATH} on this host, with the JSON body ` +
   '{"commit": "<full hash of the commit on main>", "tests": [<entries of ' +
   "`tests`>]}, so that the dashboard stops asking for it to be fixed. " +

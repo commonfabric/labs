@@ -1482,8 +1482,7 @@ A marked test is tentatively fixed until one of two things happens:
 - It fails at a commit that contains the fix. The failures considered are its
   `disagreements` and `mainFailures`, and GitHub says which commits contain
   which. A failure at a commit without the fix, such as one on a pull request
-  that has not picked it up, leaves the test tentatively fixed, and so does one
-  at a commit that GitHub no longer holds. A failure on a workstation is not
+  that has not picked it up, leaves the test tentatively fixed. A failure on a workstation is not
   considered, since the workstation may have held edits that its commit does
   not. A disagreement counts however many other tests failed beside it, as it
   does toward the test's flake share. The test counts as flaky again from then
@@ -1494,8 +1493,10 @@ A marked test is tentatively fixed until one of two things happens:
   ordinary flaky test. A manifest with no tests at all forgets nothing.
 
 While GitHub cannot say whether some failure's commit contains the fix, the test
-counts as flaky, and the dashboard asks again each time it reads the marks. It
-remembers each answer for as long as it runs. Asking needs a GitHub credential,
+counts as flaky, and the dashboard asks again each time it reads the marks. A
+commit that GitHub does not hold cannot be placed, and counts in the same way
+without being asked about again. The dashboard remembers each answer for as
+long as it runs. Asking needs a GitHub credential,
 as `GH_TOKEN` or the GitHub App gives.
 
 The marks are kept in `fabric-wall-flaky-fixes.json` under the dashboard cache

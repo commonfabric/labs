@@ -81,11 +81,12 @@ function holdingAt(generatedAt: string, ...held: Held[]): Manifest {
 describe("flaky-fixes", () => {
   // `containing` holds the commits that contain a fix, `main` among them, and
   // `asked` each question put to GitHub. A commit in `unreachable` cannot be
-  // asked about.
+  // asked about, and GitHub does not hold one in `absent`.
 
   let file: string;
   let containing: Set<string>;
   let unreachable: Set<string>;
+  let absent: Set<string>;
   let asked: string[];
   let manifest: Manifest | undefined;
 
@@ -93,7 +94,7 @@ describe("flaky-fixes", () => {
     asked.push(`${fix.slice(0, 1)} in ${commit}`);
     return unreachable.has(commit)
       ? Promise.reject(new Error("HTTP 502"))
-      : Promise.resolve(containing.has(commit));
+      : Promise.resolve(absent.has(commit) ? undefined : containing.has(commit));
   };
   const fixesHere = () => new FlakyFixes({ file, contains, now: () => NOW });
 
@@ -101,6 +102,7 @@ describe("flaky-fixes", () => {
     file = `${await Deno.makeTempDir()}/fixes.json`;
     containing = new Set(["main"]);
     unreachable = new Set();
+    absent = new Set();
     asked = [];
     manifest = holding({ test: FIRST }, { test: SECOND });
   });
@@ -235,6 +237,19 @@ describe("flaky-fixes", () => {
           expect(states.get(testIdentityKey(FIRST))?.failure?.commit).toBe(
             "later",
           );
+        });
+
+        it("cannot say for a commit GitHub does not hold, and asks of it once", async () => {
+          absent.add("gone");
+          const fixes = fixesHere();
+          await fixes.mark([FIRST], FIX, manifest!);
+          const held = holding({
+            test: FIRST,
+            mainFailures: [failureAt("gone")],
+          });
+          expect(await statusIn(fixes, held)).toBe("unchecked");
+          expect(await statusIn(fixes, held)).toBe("unchecked");
+          expect(asked).toEqual(["f in gone"]);
         });
 
         it("leaves out what failed on a workstation, which may hold edits", async () => {
@@ -465,6 +480,8 @@ describe("flaky-fixes", () => {
           expect(await fixesHere().isOnMain(FIX)).toBe(true);
           containing.delete("main");
           expect(await fixesHere().isOnMain(FIX)).toBe(false);
+          absent.add("main");
+          expect(await fixesHere().isOnMain(FIX)).toBe(false);
         });
       });
     });
@@ -504,9 +521,9 @@ describe("flaky-fixes", () => {
       });
     }
 
-    it("returns `false` for a commit GitHub does not hold", async () => {
+    it("returns `undefined` for a commit GitHub does not hold", async () => {
       const { result } = await given(new Response("{}", { status: 404 }));
-      expect(result).toBe(false);
+      expect(result).toBeUndefined();
     });
 
     it("throws for an answer that is not a comparison", async () => {
