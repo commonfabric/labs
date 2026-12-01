@@ -26,12 +26,13 @@ roles. `default` follows the first-party constant and stays unmarked;
 `server-execution-off` when it resolves OFF. Which posture is unmarked
 follows the constant (the registry's summary table states it); each marker
 is the continuous history of its posture whenever that posture is not the
-default, across flips in either direction. The single-process default suites
-(the unit suites, `cf test`, the no-server `pattern-unit` suite) never read that
-default and stay ambient-OFF, so they are unmarked for the older reason: the
-flip does not reach them (`docs/specs/test-records.md`). One record is one JSON
-line; one uploaded object is a run's context line followed by its record lines.
-The schema, the line codecs, and their validators live in
+default, across flips in either direction. `deno task integration` marks the
+records of a package that runs against servers the same way. The single-process
+default suites (the unit suites, `cf test`, the no-server `pattern-unit` suite)
+never read that default and stay ambient-OFF, so they are unmarked for the older
+reason: the flip does not reach them (`docs/specs/test-records.md`). One record
+is one JSON line; one uploaded object is a run's context line followed by its
+record lines. The schema, the line codecs, and their validators live in
 `base/test-support/src/records/`.
 
 Records carry only public-repository material: names, hashes, durations. No
@@ -114,6 +115,10 @@ that is when none is named. The same rename applies to every variant.
   the file does not name runs, so a test added or renamed since the list was
   built runs. A list that cannot be read, or that is not a skip list, stops the
   test file from loading, since running everything is not what was asked.
+- `CF_TEST_RECORDS_VARIANT` — the variant the CLI's shell scripts mark their
+  records with. `deno task integration` sets it for the packages it runs, empty
+  for the default configuration. The `test-records-ship` action reads the same
+  name as its fallback, in a job's environment.
 - `CF_TEST_AGENT` — an opaque label for the operating agent, recorded
   verbatim in the run context. Set it to tell one agent from another, or
   one checkout of a fleet from the next; it is never required. Left
@@ -315,7 +320,7 @@ the relay, or dispatching it with a run id and an attempt number, re-ships that
 attempt idempotently; a dispatch naming no attempt re-ships the run's latest.
 
 The shared `test-records-ship` action accepts an optional `variant` input and
-also reads the CI-only `CF_TEST_RECORDS_VARIANT` fallback. An explicit input
+reads `CF_TEST_RECORDS_VARIANT` from its job as a fallback. An explicit input
 wins. This lets a workflow resolve a stable role to a variant once at job scope
 without duplicating that expression at every shipping step. The action applies
 the resolved value to every spooled record in that job; leave

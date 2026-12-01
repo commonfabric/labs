@@ -39,8 +39,10 @@ A test's identity has three required parts, scoped within a repository:
   `server-execution` for ON or `server-execution-off` for OFF. Which
   posture is unmarked follows the constant (the registry's summary table
   states it); each marker is the continuous history of its posture whenever
-  that posture is not the default, across flips in either direction. The
-  claim is
+  that posture is not the default, across flips in either direction.
+  `deno task integration` applies the marker to the records of a package that
+  runs against servers, where `EXPERIMENTAL_SERVER_EXECUTION` names the posture
+  that is not the default. The claim is
   deliberately narrow: the
   single-process default jobs (the unit suites, `cf test`, the no-server
   pattern-unit lane — the `patternTest` / `unitTest` presets) never read
