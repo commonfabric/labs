@@ -420,6 +420,38 @@ describe("actions", () => {
         expect(verified).toMatchObject({ outcome: "performed" });
       });
 
+      it("refuses a value reference this run does not hold, and selects an option it names in text", async () => {
+        const sent = host.requests.length;
+        const unknown = await performBlindAction(deps(), {
+          action: "fill",
+          session: shop,
+          node: nodeOn(shop, "@e4"),
+          value: { kind: "ref", token: "value-999" },
+          goal: "enter my email",
+        });
+        const afterUnknown = host.requests.length;
+        const selected = await performBlindAction(deps(), {
+          action: "select",
+          session: shop,
+          node: nodeOn(shop, "@e4"),
+          value: { kind: "typed", text: "Medium" },
+          goal: "choose my size",
+        });
+
+        expect(unknown).toMatchObject({
+          outcome: "refused",
+          step: "code-checks",
+          reason: expect.stringContaining("names nothing this run holds"),
+        });
+        expect(selected).toMatchObject({ outcome: "performed" });
+        expect(afterUnknown).toBe(sent);
+        expect(host.operationsOn(shop).at(-1)).toEqual({
+          action: "select",
+          ref: "@e4",
+          value: { kind: "text", text: "Medium" },
+        });
+      });
+
       it("refuses a released value scoped to another site, or with nothing to enter, and enters one released to this site, its connector's caveat and all, under every checker", async () => {
         const elsewhere = await performBlindAction(deps(), {
           action: "fill",
@@ -764,6 +796,31 @@ describe("actions", () => {
         expect(host.actionsOn(shop)).toEqual(["session-open", "open"]);
         expect(asked.map((spec) => spec.role)).toEqual(["consent-checker"]);
         expect(asked[0].question).toContain(`${SHOP}/orders`);
+      });
+
+      it("refuses a URL reference this run does not hold, and opens one it does", async () => {
+        const sent = host.requests.length;
+        const unknown = await performBlindAction(deps(), {
+          action: "open",
+          session: shop,
+          url: { token: "url-999" },
+          goal: "go back",
+        });
+        const held = await performBlindAction(deps(), {
+          action: "open",
+          session: shop,
+          url: { token: await urlRefOn(shop) },
+          goal: "go back",
+        });
+
+        expect(unknown).toMatchObject({
+          outcome: "refused",
+          step: "code-checks",
+          reason: expect.stringContaining("names nothing this run holds"),
+        });
+        expect(held).toMatchObject({ outcome: "performed" });
+        // The get url, and the open.
+        expect(host.requests.length).toBe(sent + 2);
       });
 
       it("opens a URL reference its own session or a read-only session minted", async () => {

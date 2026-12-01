@@ -218,6 +218,7 @@ import {
   BROWSING_MAIN_GUIDANCE,
 } from "./browsing/guidance.ts";
 import { type BrowsingAccess, BrowsingAnswerSlot } from "./browsing/access.ts";
+import type { BrowsingSessions } from "./browsing/sessions.ts";
 import {
   browsingCeilingOf,
   browsingHoldsMaterialRisk,
@@ -4204,9 +4205,11 @@ export class CfHarnessPromptLoop {
     this.engine.setResearchRunner(runResearch);
     // Only the main agent starts browsing agents, and the model it spends on
     // them is this loop's.
-    if (this.engine.browsing?.role === "main") {
+    const parentAccess = this.engine.browsing;
+    if (parentAccess?.role === "main") {
+      const { sessions } = parentAccess;
       this.engine.setBrowsingAgentRunner((spec, signal, parentToolCallId) =>
-        this.#runBrowsingAgent(spec, {
+        this.#runBrowsingAgent(sessions, spec, {
           ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
           model,
           ...(promptSlotBinding !== undefined ? { promptSlotBinding } : {}),
@@ -7237,7 +7240,7 @@ export class CfHarnessPromptLoop {
 
   /**
    * Starts the browsing subagent `spec` describes, in an engine of its own
-   * that shares this run's browsing scope, and settles when it finishes: with
+   * that shares the main agent's `sessions`, and settles when it finishes: with
    * its typed answer, or with none when it ended without one. Either way the
    * outcome carries the label of everything the subagent read, and receipts
    * record the question and the answer.
@@ -7247,6 +7250,7 @@ export class CfHarnessPromptLoop {
    */
   // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
   async #runBrowsingAgent(
+    sessions: BrowsingSessions,
     spec: BrowsingAgentSpec,
     options: {
       /** The main agent's tool call the subagent works for. */
@@ -7260,11 +7264,6 @@ export class CfHarnessPromptLoop {
       ) => void | Promise<void>;
     },
   ): Promise<BrowsingAgentOutcome> {
-    const parentAccess = this.engine.browsing;
-    if (parentAccess?.role !== "main") {
-      throw new Error("only the main agent starts browsing agents");
-    }
-    const { sessions } = parentAccess;
     const schema = "schema" in spec ? spec.schema : VERDICT_SCHEMA;
     const answer = new BrowsingAnswerSlot(schema);
     const access: BrowsingAccess = spec.role === "research"

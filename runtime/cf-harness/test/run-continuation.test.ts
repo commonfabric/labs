@@ -147,6 +147,29 @@ describe("run-continuation", () => {
       );
     });
 
+    it("refuses a run that browsed whose transcript nothing labels, and continues one whose transcript is labeled", async () => {
+      const browsed = () => {
+        const runState = completedRun();
+        runState.browses = { person: "did:key:zPerson", browsingScope: "s" };
+        return runState;
+      };
+      const labeled = browsed();
+      labeled.cfcModelContext = {
+        type: "cf-harness.cfc-model-context",
+        version: 1,
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        label: { confidentiality: [] },
+        observations: [],
+      };
+
+      await expect(continuation(browsed(), {})).rejects.toThrow(
+        "browsed, and nothing labels its transcript",
+      );
+      expect((await continuation(labeled, {})).runState.browses).toEqual(
+        labeled.browses,
+      );
+    });
+
     it("returns no result contract when neither side asks for one", async () => {
       const next = await continuation(completedRun(), {});
       expect(next.structuredResult).toBeUndefined();
