@@ -12,14 +12,28 @@
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import type {
-  CalibrationHealth,
-  Manifest,
-  ManifestEntry,
-  SeenRun,
-  TestIdentity,
+import {
+  type CalibrationHealth,
+  type Manifest,
+  type ManifestEntry,
+  type SeenRun,
+  type TestFailure,
+  type TestIdentity,
+  testIdentityKey,
 } from "@commonfabric/test-support/records";
-import { FLAKY_TESTS_JSON_PATH, runUrl } from "./flaky-tests-json.ts";
+import {
+  type FixState,
+  type FixStates,
+  type FlakyFixes,
+  isTentative,
+  sharedFlakyFixes,
+} from "./flaky-fixes.ts";
+import {
+  commitUrl,
+  FLAKY_FIXES_PATH,
+  FLAKY_TESTS_JSON_PATH,
+  runUrl,
+} from "./flaky-tests-json.ts";
 import { type LivePageContent, livePageResponse } from "./live-page.ts";
 import {
   compactSpan,
@@ -36,6 +50,7 @@ import {
   FLAKE_EXCLUSION_FALLBACK,
   FLAKE_WINDOW_FALLBACK_DAYS,
   flakyCount,
+  type FlakyTest,
   flakyTests,
   laneBudgetOf,
   laneTestCount,
@@ -50,6 +65,9 @@ import { humanDuration } from "./tile-render-values.ts";
 
 /** The fragment the flaky tests tile links to. */
 export const FLAKY_SECTION_ID = "flaky";
+
+/** The fragment the tests tentatively fixed are listed under. */
+export const TENTATIVE_SECTION_ID = "tentatively-fixed";
 
 /** The fragment the tests no lane can hold are listed under. */
 export const UNSCHEDULABLE_SECTION_ID = "unschedulable";
@@ -116,9 +134,9 @@ interface TestRow {
 
   /**
    * The leading columns' cells, as markup, one for each of the table's
-   * measures. Absent where nothing measured the test.
+   * measures.
    */
-  cells?: string[];
+  cells: string[];
 }
 
 /** A section listing tests, or nothing at all when the list is empty. */
@@ -133,12 +151,9 @@ function testSection(section: {
   rows: TestRow[];
 }): string {
   if (section.rows.length === 0) return "";
-  // A row carrying no measurements leaves a gap in the table rather than
-  // shifting it.
-  const gap = section.measures.map(() => "—");
   const body = section.rows.map((row) =>
     `<tr>${
-      (row.cells ?? gap).map((cell) => `<td class="measure">${cell}</td>`)
+      row.cells.map((cell) => `<td class="measure">${cell}</td>`)
         .join("")
     }${identityCells(row.test)}</tr>`
   ).join("");
@@ -190,23 +205,66 @@ function flakeLead(manifest: Manifest): string {
     "it, which falls behind for a test the tree no longer holds. The " +
     "newest flake is the failing run of the last time it was seen " +
     "disagreeing with itself, linked to that run attempt on GitHub where " +
-    "it ran in continuous integration. A dash is a figure this manifest " +
-    "does not carry.";
+    "it ran in continuous integration. The fix is the commit of main the " +
+    "test was marked as fixed by, for one that has failed with it since, or " +
+    "whose failures the dashboard could not place before or after it. A " +
+    "dash is a figure this manifest does not carry, or a test not marked.";
 }
 
-/** The tests held back as flaky, worst-measured first. */
-function flakyRows(manifest: Manifest, now: number): TestRow[] {
-  return flakyTests(manifest).map(({ withheld, entry }) => ({
+/** What marking a test as fixed means, and what ends it. */
+const TENTATIVE_LEAD =
+  "Marked as fixed by a commit of main, and not seen to fail with that " +
+  "commit since. They are held back from pull requests like the rest until " +
+  "their share falls, and the flaky tests tile does not count them. A test " +
+  "that fails at a commit containing the fix goes back among the rest, and " +
+  "one whose share has fallen leaves the page and the mark is forgotten.";
+
+/** Returns whether a flaky test is tentatively fixed. */
+function isTentativelyFixed(
+  { withheld }: FlakyTest,
+  fixes: FixStates,
+): boolean {
+  return isTentative(fixes.get(testIdentityKey(withheld.test)));
+}
+
+/** Rows of flaky tests, beside the fix each is marked with. */
+function flakyRows(
+  tests: readonly FlakyTest[],
+  fixes: FixStates,
+  now: number,
+): TestRow[] {
+  return tests.map(({ withheld, entry }) => ({
     test: withheld.test,
-    ...(entry === undefined ? {} : {
-      cells: [
+    cells: [
+      ...(entry === undefined ? ["—", "—", "—", "—"] : [
         escapeHtml(flakeMeasure(entry)),
         entry.lastFailure === undefined ? "—" : daysAgo(entry.lastFailure, now),
         entry.lastRun === undefined ? "—" : daysAgo(entry.lastRun, now),
         newestFlake(entry, now),
-      ],
-    }),
+      ]),
+      fixCell(fixes.get(testIdentityKey(withheld.test)), now),
+    ],
   }));
+}
+
+/**
+ * The fix a test is marked with, linked to its commit on GitHub, and what has
+ * become of it since.
+ */
+function fixCell(fix: FixState | undefined, now: number): string {
+  if (fix === undefined) return "—";
+  const commit = `<a href="${escapeHtml(commitUrl(fix.commit))}">${
+    escapeHtml(fix.commit.slice(0, 7))
+  }</a>`;
+  const marked = `${commit} · marked ${
+    compactSpan(now - Date.parse(fix.markedAt))
+  } ago`;
+  if (fix.failure !== undefined) {
+    return `${commit} · failed again ${failureLink(fix.failure, now)}`;
+  }
+  return fix.status === "unchecked"
+    ? `${marked} · failures unchecked`
+    : marked;
 }
 
 /** How many whole days before `now` a UTC day was, in words. */
@@ -226,18 +284,22 @@ const PLACE_NAMES: Record<SeenRun["place"], string> = {
 };
 
 /**
- * The newest disagreement a manifest kept for a test, as the day of its
- * failing run and that run's job, linked to the run's log on GitHub. A run
- * with no job, such as one on a workstation, is named by where it was made.
+ * A failure as the day of its run and that run's job, linked to the run's log
+ * on GitHub. A run with no job, such as one on a workstation, is named by
+ * where it was made.
  */
+function failureLink(failure: TestFailure, now: number): string {
+  const ci = failure.failed.ci;
+  const run = ci === undefined
+    ? escapeHtml(PLACE_NAMES[failure.failed.place])
+    : `<a href="${escapeHtml(runUrl(ci))}">${escapeHtml(ci.job)}</a>`;
+  return `${daysAgo(failure.day, now)} · ${run}`;
+}
+
+/** The newest disagreement a manifest kept for a test. */
 function newestFlake(entry: ManifestEntry, now: number): string {
   const newest = entry.disagreements?.at(-1);
-  if (newest === undefined) return "—";
-  const ci = newest.failed.ci;
-  const run = ci === undefined
-    ? escapeHtml(PLACE_NAMES[newest.failed.place])
-    : `<a href="${escapeHtml(runUrl(ci))}">${escapeHtml(ci.job)}</a>`;
-  return `${daysAgo(newest.day, now)} · ${run}`;
+  return newest === undefined ? "—" : failureLink(newest, now);
 }
 
 /**
@@ -361,7 +423,7 @@ function healthLead(health: CalibrationHealth): string {
 }
 
 /** The counts the two tiles headline, spelled out. */
-function summary(manifest: Manifest): string {
+function summary(manifest: Manifest, tentative: number): string {
   const selected = selectedCount(manifest);
   const corpus = manifest.entries.length;
   const seconds = selectedSeconds(manifest);
@@ -380,7 +442,13 @@ function summary(manifest: Manifest): string {
       })`,
     ],
     ["lanes", String(manifest.lanes.length)],
-    ["flaky", groupDigits(flakyCount(manifest))],
+    [
+      "flaky",
+      groupDigits(flakyCount(manifest)) +
+      (tentative === 0
+        ? ""
+        : ` (${groupDigits(tentative)} tentatively fixed)`),
+    ],
   ];
   return `<dl class="summary">${
     facts.map(([term, value]) =>
@@ -400,14 +468,18 @@ function frame(head: string, body: string): LivePageContent {
     styles: STYLES,
     head,
     body: `${body}
-  <p class="note">What a pull request runs, from the newest manifest the selection publisher wrote. The tests held back as flaky are served as JSON, with the runs each disagreed across, at <a href="${FLAKY_TESTS_JSON_PATH}">${FLAKY_TESTS_JSON_PATH}</a>.</p>`,
+  <p class="note">What a pull request runs, from the newest manifest the selection publisher wrote. The tests held back as flaky are served as JSON, with the runs each disagreed across, at <a href="${FLAKY_TESTS_JSON_PATH}">${FLAKY_TESTS_JSON_PATH}</a>. A test is marked as fixed by a request to ${FLAKY_FIXES_PATH}.</p>`,
   };
 }
 
-/** The page for one manifest, or the page saying there is not one. */
+/**
+ * The page for one manifest, or the page saying there is not one. `marks` is
+ * `null` where the marks of the tests that have been fixed cannot be read.
+ */
 export function testSelectionPage(
   manifest: Manifest | undefined,
   now = Date.now(),
+  marks: FixStates | null = new Map(),
 ): LivePageContent {
   if (manifest === undefined) {
     return frame(
@@ -418,18 +490,43 @@ export function testSelectionPage(
   const head = `commit ${escapeHtml(manifest.commit.slice(0, 7))} · generated ${
     escapeHtml(minutePrecision(manifest.generatedAt))
   }, ${compactSpan(now - Date.parse(manifest.generatedAt))} ago`;
+  const fixes: FixStates = marks ?? new Map();
+  const flaky = flakyTests(manifest);
+  const tentative = flaky.filter((test) => isTentativelyFixed(test, fixes));
+  const open = flaky.filter((test) => !isTentativelyFixed(test, fixes));
+  const measures = [
+    "flake share",
+    "last failed",
+    "last ran",
+    "newest flake",
+    "fix",
+  ];
   return frame(
     head,
-    `${summary(manifest)}
+    `${summary(manifest, tentative.length)}
   ${lanesSection(manifest)}
   ${healthSection(manifest)}
+  ${
+      marks === null
+        ? `<p class="alarm">The marks of the tests that have been fixed could not be read, so every test is listed as not marked.</p>`
+        : ""
+    }
   ${
       testSection({
         heading: "Held back as flaky",
         id: FLAKY_SECTION_ID,
         lead: flakeLead(manifest),
-        measures: ["flake share", "last failed", "last ran", "newest flake"],
-        rows: flakyRows(manifest, now),
+        measures,
+        rows: flakyRows(open, fixes, now),
+      })
+    }
+  ${
+      testSection({
+        heading: "Tentatively fixed",
+        id: TENTATIVE_SECTION_ID,
+        lead: TENTATIVE_LEAD,
+        measures,
+        rows: flakyRows(tentative, fixes, now),
       })
     }
   ${
@@ -467,9 +564,20 @@ export function testSelectionUnavailable(reason: string): LivePageContent {
 export async function testSelectionResponse(
   read: ManifestReader = sharedTestSelection.latest,
   clock?: () => number,
+  fixes: FlakyFixes = sharedFlakyFixes,
 ): Promise<Response> {
   try {
-    return livePageResponse(testSelectionPage(await read(), clock?.()));
+    const manifest = await read();
+    return livePageResponse(
+      testSelectionPage(
+        manifest,
+        clock?.(),
+        manifest && await fixes.states(manifest).catch((error) => {
+          console.error("flaky fixes:", describeFailure(error));
+          return null;
+        }),
+      ),
+    );
   } catch (error) {
     const message = describeFailure(error);
     console.error("test selection page:", message);

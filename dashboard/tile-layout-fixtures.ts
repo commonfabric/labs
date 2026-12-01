@@ -104,15 +104,15 @@ const TILE_LAYOUT_FIXTURE_INPUTS: readonly TileLayoutFixture[] = [
   {
     label: "flaky tests",
     view: {
-      status: "warn",
-      value: "25 flaky tests",
-      valueLabel: "25 flaky tests",
-      sub: "60 days of runs · 3h old",
+      status: "good",
+      value: "no unfixed flakes",
+      valueLabel: "no unfixed flakes",
+      sub: "25 tentatively fixed · 23h old",
       extra: history(),
       duration: 18 * DAY,
       aside: `<span class="running"><span class="rdot"></span>running</span>`,
       hint: "flakes ↗ · as JSON at /test-selection/flaky.json",
-      href: "/test-selection#flaky",
+      href: "/test-selection#tentatively-fixed",
     },
   },
   {
