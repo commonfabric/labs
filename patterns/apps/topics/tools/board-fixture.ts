@@ -121,11 +121,16 @@ function collectionDocs(handle: string): Record<string, EntityDocument> {
   };
 }
 
-/** A member's reference as a collection's `member_cf_link` column holds it. */
-function memberReference(member: string): string {
+/**
+ * The reference of the piece `member` of `space` as a collection's
+ * `member_cf_link` column holds it: the absolute link the runtime stores a
+ * member under, which a lookup compares as a string. A test running the
+ * board pattern holds this to the reference the runtime stores.
+ */
+export function memberReference(member: string, space = SPACE): string {
   return JSON.stringify({
     "/": {
-      "link@1": { path: [], id: member, space: SPACE, scope: "space" },
+      "link@1": { path: [], id: member, space, scope: "space" },
     },
   });
 }

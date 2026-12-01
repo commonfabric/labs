@@ -13,7 +13,11 @@ import {
 
 import type { MirrorData } from "./mirror.ts";
 import { copySource, refreshMirror } from "./sync.ts";
-import { type BoardServer, boardServer } from "./board-fixture.ts";
+import {
+  type BoardServer,
+  boardServer,
+  memberReference,
+} from "./board-fixture.ts";
 
 const PATTERNS_ROOT = fromFileUrl(
   new URL("../../..", import.meta.url),
@@ -169,6 +173,33 @@ describe("the Topics pattern's storage, read through the copy", () => {
         "2",
       ]);
       expect(offline.topics).toEqual(second.topics);
+    } finally {
+      await source.close();
+    }
+  });
+
+  it("stores a member's reference as the fixture's collection writes one", async () => {
+    // The fixture's collection rows are written by hand, and a row is looked
+    // up by its reference as a string, so the fixture's reference has to be
+    // the runtime's to the byte.
+    const { space, root, cancel } = await runBoard();
+    await file(root, "Fryer test");
+    cancel();
+    const data: MirrorData = { pieces: {}, docs: {} };
+    const source = await board.open(space);
+    const { session } = await board.mount(space);
+    try {
+      await refreshMirror(data, root.getAsNormalizedFullLink().id, source);
+      const piece = root.key("topics").key(0).key("topic").resolveAsCell()
+        .getAsNormalizedFullLink().id;
+      const db = data.collection?.db;
+      if (db === undefined) throw new Error("The copy holds no collection.");
+      const { rows } = await session.sqliteQuery(
+        { id: db, tables: { topics: {} } },
+        "SELECT member_cf_link FROM topics",
+      );
+
+      expect(rows).toEqual([{ member_cf_link: memberReference(piece, space) }]);
     } finally {
       await source.close();
     }
