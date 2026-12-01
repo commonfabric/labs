@@ -135,7 +135,7 @@ cell means none confirmed — check the component source before assuming.
 | `cf-checkbox` | Binary selection input with indeterminate support | `$checked` |
 | `cf-chevron-button` | Minimal chevron button rotating between up/down | |
 | `cf-chip` | Compact pill/label for status, tags, and filters | |
-| `cf-code-editor` | Code/prose editor with syntax highlighting and `[[`-mention completion. With `mode="prose"`, its `math` attribute draws `$…$` and `$$…$$` TeX in Markdown with KaTeX, showing a formula's TeX where the cursor or a selection touches it. Its `highlights` attribute marks ranges of a collaborative field's text, each from one of the field's anchors to another (see [`anchorsOf`](../concepts/types-and-schemas/writable.md#anchoring-text-anchorsof)); `cf-highlight-click` names the highlight a click lands on, and `cf-selection-change` reports the selection with the editor's whole text, which a handler compares with the field before anchoring the selection. `cf-edit` tells an edit the viewer made, where `cf-change` also tells what another collaborator or the bound cell changed. Its element children are shown in a margin beside the text, each child whose `data-anchor` names one of the field's anchors beside the text at that anchor | `$value`, `$mentionable`, `$mentioned` |
+| `cf-code-editor` | Code/prose editor with syntax highlighting and `[[`-mention completion. With `mode="prose"`, its `math` attribute draws `$…$` and `$$…$$` TeX in Markdown with KaTeX, showing a formula's TeX where the cursor or a selection touches it. Its `highlights` attribute marks ranges of a collaborative field's text, each from one of the field's anchors to another (see [`anchorsOf`](../concepts/types-and-schemas/writable.md#anchoring-text-anchorsof)); `cf-highlight-click` names the highlight a click lands on, and `cf-selection-change` reports the selection with the editor's whole text, which a handler compares with the field before anchoring the selection. `cf-edit` tells an edit the viewer made, where `cf-change` also tells what another collaborator or the bound cell changed. Its element children are shown in a margin beside the text, each child whose `data-anchor` names one of the field's anchors beside the text at that anchor, and a child with `slot="selection"` floats just below the end of the selection while it holds text, such as a Comment button | `$value`, `$mentionable`, `$mentioned` |
 | `cf-collapsible` | Single collapsible section with trigger and content | |
 | `cf-copy-button` | Copy-to-clipboard button with visual feedback | |
 | `cf-custody-seal` | Native confirmation that seals the actor's draft into a custody room, showing the runtime-verified room, readers, seats, policy and sources beside what the terms say (see [custody seal](#cf-custody-seal)) | `$draft`, `$terms`, `$policy`, `$sources`, `$box` |
@@ -1480,6 +1480,13 @@ arrive. The element's `authorshipState` property holds the same word. The
 element reads and decides the labels through `observeAuthorship()` from
 `@commonfabric/runtime-client`, which a host that draws no Lit component can
 call directly.
+
+With `compact` set, the badge is a small mark beside the content instead of a
+pill, for a narrow place such as a comment card: a check once `verified`, `!`
+for `unverified` and `unknown`, and an empty ring while `loading`. The verdict
+and the claimed author's name stay in the mark's tooltip and in text that
+assistive technology reads, and the content is admitted or withheld as it is
+without `compact`.
 
 The component itself checks its value's `authored-by` against the same
 principal, and marks the content verified when they match. Verified means

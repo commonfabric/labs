@@ -33,6 +33,13 @@ import {
   writeOwnProfile,
 } from "./test-profile.ts";
 
+/** Clicks the composer's Comment button, which posts the draft. */
+const clickPost = (root: unknown): void =>
+  fireClick(
+    findNodeById(root, "shared-note-post-button"),
+    "the composer's Comment button",
+  );
+
 const BODY = "# Plan\n\nShip it\n\nTest it\n";
 
 /** A `cf-selection-change` event for the first `quote` in `body`. */
@@ -125,7 +132,7 @@ export default pattern(() => {
     )
   );
   const action_comment = action(() => clickButton(note[UI], "Comment"));
-  const action_post = action(() => clickButton(note[UI], "Post"));
+  const action_post = action(() => clickPost(note[UI]));
   const action_type_ship_friday = action(() =>
     setBound(
       findNodeById(note[UI], "shared-note-comment-draft"),
@@ -194,7 +201,7 @@ export default pattern(() => {
   const action_fresh_tab_comments = action(() =>
     clickButton(freshTab[UI], "Comment")
   );
-  const action_guest_posts = action(() => clickButton(guest[UI], "Post"));
+  const action_guest_posts = action(() => clickPost(guest[UI]));
 
   // === Assertions ===
 

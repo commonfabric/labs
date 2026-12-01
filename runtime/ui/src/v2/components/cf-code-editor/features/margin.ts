@@ -105,7 +105,7 @@ export interface MarginElements {
   /**
    * Holds the editor's view and the margin side by side, wrapping the margin
    * below the view where the two do not fit. It has the class `has-margin`
-   * while the editor has an element child.
+   * while the editor has an element child in its default slot.
    */
   layout: HTMLElement;
 
@@ -207,19 +207,29 @@ interface MarginMeasure {
 }
 
 /**
- * The elements the margin lays out: the editor's children, each child that
- * draws no box of its own, `display: contents`, giving way to its children.
+ * The editor's children that its default slot holds, which are the margin's:
+ * a child given to a named slot, such as the selection tip's, is shown
+ * elsewhere.
+ */
+function marginChildren(host: Element): Element[] {
+  return [...host.children].filter((child) => child.slot === "");
+}
+
+/**
+ * The elements the margin lays out: the editor's children in its margin,
+ * each child that draws no box of its own, `display: contents`, giving way to
+ * its children.
  */
 function marginElements(host: Element): HTMLElement[] {
   const elements: HTMLElement[] = [];
-  const visit = (parent: Element) => {
-    for (const child of parent.children) {
+  const visit = (children: Iterable<Element>) => {
+    for (const child of children) {
       if (!(child instanceof HTMLElement)) continue;
-      if (getComputedStyle(child).display === "contents") visit(child);
+      if (getComputedStyle(child).display === "contents") visit(child.children);
       else elements.push(child);
     }
   };
-  visit(host);
+  visit(marginChildren(host));
   return elements;
 }
 
@@ -305,7 +315,7 @@ class MarginLayout implements PluginValue {
       this.#sizes.observe(element);
       this.#sized.add(element);
     }
-    layout.classList.toggle("has-margin", host.childElementCount > 0);
+    layout.classList.toggle("has-margin", marginChildren(host).length > 0);
     this.#schedule();
   }
 

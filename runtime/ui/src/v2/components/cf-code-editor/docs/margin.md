@@ -22,11 +22,12 @@ the field's text that Memory moves through every edit.
 </cf-code-editor>;
 ```
 
-- The margin is a column of the editor's children, in their order. A child drawn
-  as `display: contents`, such as the element that holds the rows of a mapped
-  list, is looked through: its children are the margin's. A child's `order`
-  style places it in the column as it would in any flex column, and a hidden
-  child takes no place.
+- The margin is a column of the editor's children, in their order. A child given
+  to a named slot, such as the [selection tip](selection-tip.md)'s
+  `slot="selection"`, is not one of them. A child drawn as `display: contents`,
+  such as the element that holds the rows of a mapped list, is looked through:
+  its children are the margin's. A child's `order` style places it in the column
+  as it would in any flex column, and a hidden child takes no place.
 - A child whose `data-anchor` attribute names an anchor of the field sits beside
   the text at that anchor: its top is level with the top of the text there. An
   empty `data-anchor` names none.
@@ -41,8 +42,8 @@ the field's text that Memory moves through every edit.
   is placed as the others are.
 - A child naming an anchor the field does not hold, such as one not yet written
   or one since removed, sits after the children whose anchors it holds.
-- With no element child, the editor draws no margin and its text takes the full
-  width.
+- With no element child in its default slot, the editor draws no margin and its
+  text takes the full width.
 
 ## Width and wrapping
 

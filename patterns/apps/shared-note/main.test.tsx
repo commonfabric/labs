@@ -49,6 +49,13 @@ import {
   writeOwnProfile,
 } from "./test-profile.ts";
 
+/** Clicks the composer's Comment button, which posts the draft. */
+const clickPost = (root: unknown): void =>
+  fireClick(
+    findNodeById(root, "shared-note-post-button"),
+    "the composer's Comment button",
+  );
+
 const MARKDOWN =
   "---\ntitle: Preserve this\n---\n# Team 😀\n\n- [ ] task\n\n```ts\nconst x = `${literal}`;\n```\n";
 
@@ -348,7 +355,7 @@ export default pattern(() => {
       "Needs a date",
     )
   );
-  const action_post_comment = action(() => clickButton(note[UI], "Post"));
+  const action_post_comment = action(() => clickPost(note[UI]));
   const assert_comment_posted = assert(() => {
     const [comment] = listed(comments.get());
     const range = rangeIn(note.commentAnchors, comment?.id);
@@ -632,9 +639,7 @@ export default pattern(() => {
       "Title?",
     )
   );
-  const action_post_heading_comment = action(() =>
-    clickButton(note[UI], "Post")
-  );
+  const action_post_heading_comment = action(() => clickPost(note[UI]));
   const assert_comment_lands_where_the_text_moved = assert(() => {
     const titled = listed(comments.get()).find((c) => c.body === "Title?");
     const range = rangeIn(note.commentAnchors, titled?.id);
@@ -680,9 +685,7 @@ export default pattern(() => {
       "Why pin?",
     )
   );
-  const action_post_pinned_comment = action(() =>
-    clickButton(note[UI], "Post")
-  );
+  const action_post_pinned_comment = action(() => clickPost(note[UI]));
   // A selection kept against the body as it was, then an edit ahead of it
   // that the editor has not reported the selection against yet: the range
   // no longer holds the selected text, and the composer refuses it.
@@ -767,7 +770,7 @@ export default pattern(() => {
       "Again?",
     )
   );
-  const action_post_second_look = action(() => clickButton(note[UI], "Post"));
+  const action_post_second_look = action(() => clickPost(note[UI]));
   const assert_post_lands_on_the_composer_text = assert(() => {
     const again = listed(comments.get()).find((c) => c.body === "Again?");
     const range = rangeIn(note.commentAnchors, again?.id);
@@ -819,9 +822,7 @@ export default pattern(() => {
       "From tab two",
     )
   );
-  const action_post_in_another_tab = action(() =>
-    clickButton(otherTab[UI], "Post")
-  );
+  const action_post_in_another_tab = action(() => clickPost(otherTab[UI]));
   const action_type_in_first_tab = action(() =>
     setBound(
       findNodeById(note[UI], "shared-note-comment-draft"),
@@ -829,7 +830,7 @@ export default pattern(() => {
       "Tab one",
     )
   );
-  const action_post_in_first_tab = action(() => clickButton(note[UI], "Post"));
+  const action_post_in_first_tab = action(() => clickPost(note[UI]));
   const assert_first_tab_post_refused = assert(() => {
     const posted = listed(comments.get()).find((c) =>
       c.body === "From tab two"
