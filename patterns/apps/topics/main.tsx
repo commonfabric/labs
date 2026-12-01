@@ -587,6 +587,12 @@ export interface CardSource {
  * viewer took a serving worker past its 8 GB heap limit. So a user starts at
  * one page and holds more only once they ask for them, and what one user asks
  * for grows no other user's list.
+ *
+ * What a user asks for persists until they reset it with "Show fewer", which
+ * returns them to one page. Until then every later load of theirs, in every
+ * tab, shows each page they asked for, and each page beyond the first is
+ * another 50 card instances, with the topics they link to, that the server
+ * starts and the browser watches on every one of those loads.
  */
 export const CARD_PAGE = 50;
 
@@ -709,6 +715,12 @@ const hasMoreCardsOf = lift(
       shown: number | undefined;
     },
   ): boolean => cardsShown(rows.length, shown) < rows.length,
+);
+
+/** Whether the user has asked for more than the first page. */
+const hasExtraPagesOf = lift(
+  ({ shown }: { shown: number | undefined }): boolean =>
+    (shown ?? CARD_PAGE) > CARD_PAGE,
 );
 
 /**
@@ -890,6 +902,16 @@ const showMoreCards = handler<void, { shown: Writable<number> }>(
   },
 );
 
+/**
+ * Returns the user who asked for it to the first page of cards, in every
+ * session of theirs.
+ */
+const showFewerCards = handler<void, { shown: Writable<number> }>(
+  (_, { shown }) => {
+    shown.set(CARD_PAGE);
+  },
+);
+
 export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
   const newTitle = new Writable.perSession("");
   // How many cards this user is shown. The board is read most recently active
@@ -901,7 +923,7 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
   // the names that paging used, `shown`, `shownCards` and `hasMoreCards`, and a
   // document whose broader instance links to a narrower one goes on being
   // written behind that link: under its old name the button's check still
-  // runs per session. So the user's count, list and check are stored under
+  // runs per session. So the user's count, list and checks are stored under
   // names of their own.
   const userCardCount = new Writable.perUser(CARD_PAGE);
 
@@ -926,6 +948,8 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
     shown: userCardCount,
   });
   const showMore = showMoreCards({ shown: userCardCount });
+  const userHasExtraPages = hasExtraPagesOf({ shown: userCardCount });
+  const showFewer = showFewerCards({ shown: userCardCount });
   // Derived once for the whole board; every topic reads its own row out of it.
   //
   // The binding's name is the name of the document the rows are stored in.
@@ -1090,17 +1114,30 @@ export default pattern<TopicsInput, TopicsOutput>(({ topics, names }) => {
               </cf-card>
             ))}
 
-            {userHasMoreCards
-              ? (
-                <cf-button
-                  id="show-more-cards"
-                  variant="secondary"
-                  onClick={showMore}
-                >
-                  Show more…
-                </cf-button>
-              )
-              : null}
+            <cf-hstack gap="2">
+              {userHasMoreCards
+                ? (
+                  <cf-button
+                    id="show-more-cards"
+                    variant="secondary"
+                    onClick={showMore}
+                  >
+                    Show more…
+                  </cf-button>
+                )
+                : null}
+              {userHasExtraPages
+                ? (
+                  <cf-button
+                    id="show-fewer-cards"
+                    variant="secondary"
+                    onClick={showFewer}
+                  >
+                    Show fewer
+                  </cf-button>
+                )
+                : null}
+            </cf-hstack>
 
             {hasNoTopics
               ? (

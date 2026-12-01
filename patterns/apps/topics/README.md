@@ -208,18 +208,22 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   so the server starts every card, and the topic it links to, for every viewer.
   On a copy of the team's board at 3,441 topics, one viewer of the unbounded
   list took a serving worker past its 8 GB heap limit. While the board holds
-  more topics than the user is shown, a "Show more…" button adds another page.
-  The page bounds what a user is shown and demands, not the board-wide
-  derivation: `cardRowsByActivity` builds the rows of every topic, not only of
-  those a user is shown, once per change to the board, since a user may ask for
-  any number of them.
+  more topics than the user is shown, a "Show more…" button adds another page,
+  and while they are shown more than one page a "Show fewer" button returns them
+  to the first. The page bounds what a user is shown and demands, not the
+  board-wide derivation: `cardRowsByActivity` builds the rows of every topic,
+  not only of those a user is shown, once per change to the board, since a user
+  may ask for any number of them.
 
   How many cards a user is shown is that user's own count, a `Writable.perUser`,
   so a press grows the list in every session of that user's, open or opened
   later, and grows no other user's list or starts cards for them. The count
-  persists: once a user has pressed, each later page load of theirs shows the
-  pages they asked for. The count reaches no board-wide work: the user's list is
-  the first rows of the one `cardRowsByActivity` builds, so it reads the list of
+  persists until the user presses "Show fewer": until then each later page load
+  of theirs, in every tab, shows every page they asked for, and each page beyond
+  the first is another 50 card instances, with the topics they link to, that the
+  server starts and the browser watches on every one of those loads. There is no
+  cap on the count. The count reaches no board-wide work: the user's list is the
+  first rows of the one `cardRowsByActivity` builds, so it reads the list of
   rows and follows each link to its row, reads none of the topics behind them,
   and holds each row it shows as a link to it. That list, and the cards mapped
   from it, are stored per user. A page load is a new session, so a list stored
@@ -229,6 +233,12 @@ lineage: Linear CT-1878, which this pattern exists to absorb).
   Stored per user, a new session of a user who has loaded the board before is
   served what an earlier session stored; a user's first load still waits for the
   board to start.
+
+  The user's count, list and button checks are stored under `userCardCount`,
+  `userCards`, `userHasMoreCards` and `userHasExtraPages`. A board that has run
+  per-session paging also holds that paging's documents in its store, each
+  session's instances under `shown`, `shownCards` and `hasMoreCards`, and
+  nothing reads them.
 
   What each reader of a topic gets is then its own declared schema's business.
   The published `index` declares the six scalars a survey reads, so a survey

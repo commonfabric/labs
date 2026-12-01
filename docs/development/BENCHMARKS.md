@@ -419,6 +419,19 @@ recently active topics until they ask for more, and the benchmark never asks,
 so every size renders 50 cards and what grows is the board behind them. The
 boards carry no crossrefs, so the numbers describe the cost of the list rather
 than of the join over it.
+
+Rendered means every card of the page shows its title and its number badge
+(`waitForBoardCards()` in `patterns/integration/topic-board-session.ts`). The
+badge arrives a wave after the title, so a load ends at the last badge, later
+than the last title, and the series takes a one-off step up where the wait
+begins to require badges. Every iteration signs in as the one fixture
+identity, and the board stores the page a user is shown per user, so only the
+first load of a board by that identity is a first visit: every later one,
+which includes every measured one since `Deno.bench` drops the first
+invocation, is a returning user's load, served the page an earlier load
+stored. The navigation benchmark's `board` series ends at the same wait, under
+one identity of its own, and both points hold for it too.
+
 `CF_TOPIC_BOARD_DEMAND=full` selects full-result seeding. The navigation
 fixture's citations and the scale fixture's lack of citations are distinct
 workloads, so their timings do not form a size-only comparison.

@@ -2,6 +2,8 @@
  * The board's cards, a page at a time: a board holding more topics than one
  * page shows the most recently active page of them and a "Show more…" button,
  * each press adds a page, and once every topic has a card the button is gone.
+ * Once more than one page is shown a "Show fewer" button returns the board to
+ * the first page, and is gone again there.
  *
  * The board is handed its topics as plain values rather than filed through
  * `addTopic`, which is what makes a board of more than two pages cheap enough
@@ -63,6 +65,7 @@ const TOPICS: TopicDemand[] = Array.from(
 );
 
 const SHOW_MORE = "Show more…";
+const SHOW_FEWER = "Show fewer";
 
 /**
  * Whether `view` shows `count` cards: the newest topic's, down to the topic
@@ -77,6 +80,10 @@ const showsNewest = (view: unknown, count: number): boolean =>
 /** Whether `view` offers another page. */
 const offersMore = (view: unknown): boolean =>
   findNode(view, isButton(SHOW_MORE)) !== undefined;
+
+/** Whether `view` offers a return to the first page. */
+const offersFewer = (view: unknown): boolean =>
+  findNode(view, isButton(SHOW_FEWER)) !== undefined;
 
 /** A card row titled `title`, whose topic is beside the point here. */
 const rowTitled = (title: string): CardRow => ({
@@ -114,13 +121,14 @@ export default pattern(() => {
       {
         assertion: assert(() =>
           CARD_PAGE === 50 && showsNewest(board[UI], CARD_PAGE) &&
-          offersMore(board[UI])
+          offersMore(board[UI]) && !offersFewer(board[UI])
         ),
       },
       { press: board[UI], control: SHOW_MORE },
       {
         assertion: assert(() =>
-          showsNewest(board[UI], 2 * CARD_PAGE) && offersMore(board[UI])
+          showsNewest(board[UI], 2 * CARD_PAGE) && offersMore(board[UI]) &&
+          offersFewer(board[UI])
         ),
       },
       // The third page is the last twenty topics, and with every topic shown
@@ -128,7 +136,17 @@ export default pattern(() => {
       { press: board[UI], control: SHOW_MORE },
       {
         assertion: assert(() =>
-          showsNewest(board[UI], TOPIC_COUNT) && !offersMore(board[UI])
+          showsNewest(board[UI], TOPIC_COUNT) && !offersMore(board[UI]) &&
+          offersFewer(board[UI])
+        ),
+      },
+      // Showing fewer returns to the first page, which offers the next page
+      // again and nothing fewer.
+      { press: board[UI], control: SHOW_FEWER },
+      {
+        assertion: assert(() =>
+          showsNewest(board[UI], CARD_PAGE) && offersMore(board[UI]) &&
+          !offersFewer(board[UI])
         ),
       },
       { action: action_list_rows },

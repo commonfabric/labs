@@ -34,7 +34,7 @@ import {
 } from "./topic-board-fixture.ts";
 
 /**
- * How many cards a session shows before it asks for more, and how many each
+ * How many cards a user is shown before they ask for more, and how many each
  * press of "Show more…" adds: the board's `CARD_PAGE`.
  */
 export const CARD_PAGE = 50;
@@ -42,9 +42,9 @@ export const CARD_PAGE = 50;
 /**
  * In-page predicate: once the view has settled, the board shows `count`
  * cards, each carrying the title of one of `topics` and, for a topic with a
- * number, a badge showing that number, and offers another page exactly when
- * `more`. Returns the title each card carries, in the order the cards are
- * shown.
+ * number, a badge showing that number, offers another page exactly when
+ * `more`, and offers a return to the first page exactly when `fewer`. Returns
+ * the title each card carries, in the order the cards are shown.
  *
  * A card's title and its badge arrive in different waves, the badge after the
  * title, so a card is counted only once both are there.
@@ -57,6 +57,7 @@ const settledCards = async (
   probe: ProbeApi,
   count: number,
   more: boolean,
+  fewer: boolean,
   topics: readonly { title: string; name?: string }[],
 ): Promise<false | string[]> => {
   const settle = (globalThis as typeof globalThis & {
@@ -66,7 +67,10 @@ const settledCards = async (
   await settle();
   const cards = probe.collect("cf-card");
   const offersMore = probe.collect("#show-more-cards").length > 0;
-  if (cards.length !== count || offersMore !== more) return false;
+  const offersFewer = probe.collect("#show-fewer-cards").length > 0;
+  if (cards.length !== count || offersMore !== more || offersFewer !== fewer) {
+    return false;
+  }
   // Each badge's text, by the card it sits in. The walk out of a badge
   // crosses each shadow boundary by its host, because `closest` stops at the
   // first one.
@@ -98,20 +102,22 @@ const settledCards = async (
 
 /**
  * Waits for the board on `page` to show `count` cards, each carrying a title
- * `fixture` seeded and the number the board filed that topic under, and to
- * offer another page exactly when `more`. Returns the title on each card, in
- * the order the cards are shown.
+ * `fixture` seeded and the number the board filed that topic under, to offer
+ * another page exactly when `more`, and to offer a return to the first page
+ * exactly when `fewer`. Returns the title on each card, in the order the cards
+ * are shown.
  */
 export async function waitForBoardCards(
   page: Page,
   fixture: TopicBoardFixture,
   count: number,
-  more: boolean,
+  { more, fewer }: { more: boolean; fewer: boolean },
 ): Promise<string[]> {
   const shown = await waitForCondition(page, settledCards, {
     args: [
       count,
       more,
+      fewer,
       fixture.topics.map(({ title, name }) => ({ title, name })),
     ],
   });
@@ -185,7 +191,7 @@ export class BoardSession {
       this.#page,
       fixture,
       Math.min(topicCount, CARD_PAGE),
-      topicCount > CARD_PAGE,
+      { more: topicCount > CARD_PAGE, fewer: false },
     );
     await settleView(this.#page);
   }
