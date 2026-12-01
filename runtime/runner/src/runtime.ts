@@ -189,6 +189,7 @@ import {
   type CommitBackpressurePolicy,
   resolveCommitBackpressure,
 } from "./scheduler/backpressure.ts";
+import type { SessionDemandTest } from "./scheduler/fan-out.ts";
 import { entityKey, entityNameKey } from "./scheduler/keys.ts";
 import { InSpaceTargetUnresolved } from "./scheduler/retry-immediately.ts";
 import { supersedingCommitsTaken } from "./scheduler/superseded-output.ts";
@@ -723,6 +724,21 @@ export type ServerRunInfo = {
 export type ServerRunDemanderResolver = (
   pieceRootIds: readonly string[],
 ) => readonly ScopeKeyIdentity[];
+
+/**
+ * The run supply's test of which demanders count for the per-session
+ * instances of a node (scopes.md §2, RULED 2026-11-30): given an action's
+ * demand roots, as {@link ServerRunDemanderResolver} takes them, and the ids
+ * of the documents the action writes, a test that accepts a demanding pair
+ * whose session's demand reaches a document at that session's scope, that
+ * demands one of those documents, or that acts in a served event queued for
+ * one of the roots. A pair the test refuses runs no instance of the node at
+ * session depth for its principal, and still runs at space and user depth.
+ */
+export type ServerRunSessionDemandResolver = (
+  pieceRootIds: readonly string[],
+  writtenIds: ReadonlySet<string>,
+) => SessionDemandTest;
 
 /**
  * How many other deployments' origins a runtime resolves the memory host of
@@ -1711,6 +1727,15 @@ export class Runtime {
    */
   #serverRunDemanderResolver:
     | ServerRunDemanderResolver
+    | undefined;
+
+  /**
+   * The run supply's test of which demanders count at session depth
+   * (installed _with_ the destination), as `ServerRunSessionDemandResolver`
+   * describes it.
+   */
+  #serverRunSessionDemandResolver:
+    | ServerRunSessionDemandResolver
     | undefined;
 
   /**
@@ -3324,6 +3349,10 @@ export class Runtime {
        * the wave-level fallback — the Phase-1 cardinality-1 posture. */
       runDemanderResolver?: ServerRunDemanderResolver;
 
+      /** Which of those demanders count for the per-session instances of
+       * a node (scopes.md §2). Absent, every demander counts. */
+      runSessionDemandResolver?: ServerRunSessionDemandResolver;
+
       /** Whether the serving loop's outbox holds the identity carriage of
        * an effect whose request has gone out: captured when the run that
        * staged the effect sealed, held until the effect retires
@@ -3347,6 +3376,7 @@ export class Runtime {
     this.#transactionSealDestination = destination;
     this.#serverRunStamper = options.runStamper;
     this.#serverRunDemanderResolver = options.runDemanderResolver;
+    this.#serverRunSessionDemandResolver = options.runSessionDemandResolver;
     this.#dispatchedEffectCarriage = options.dispatchedEffectCarriage;
   }
 
@@ -3370,6 +3400,7 @@ export class Runtime {
     this.#transactionSealDestination = undefined;
     this.#serverRunStamper = undefined;
     this.#serverRunDemanderResolver = undefined;
+    this.#serverRunSessionDemandResolver = undefined;
     this.#dispatchedEffectCarriage = undefined;
   }
 
@@ -3403,6 +3434,19 @@ export class Runtime {
     pieceRootIds: readonly string[],
   ): readonly ScopeKeyIdentity[] | undefined {
     return this.#serverRunDemanderResolver?.(pieceRootIds);
+  }
+
+  /**
+   * The test of which of the demanders `serverRunDemandersFor()` returns for
+   * `pieceRootIds` count for the per-session instances of a node that writes
+   * the documents `writtenIds` (scopes.md §2), or `undefined`, under which
+   * every one does, where the serving loop installed none.
+   */
+  serverRunSessionDemandTestFor(
+    pieceRootIds: readonly string[],
+    writtenIds: ReadonlySet<string> = new Set(),
+  ): SessionDemandTest | undefined {
+    return this.#serverRunSessionDemandResolver?.(pieceRootIds, writtenIds);
   }
 
   /**

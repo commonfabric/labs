@@ -304,6 +304,15 @@ Keep it stable for unchanged search and source inputs; unrelated rendering state
 in the key causes another database request. A source registration generation
 belongs in the key only when a new registration requires a fresh request.
 
+A parameter is read where the query runs, and a value that reads as
+`undefined` reaches the result as its error, with `pending: false`; the query
+runs again when the value arrives. A parameter bound to a cell that holds
+nothing binds the default that cell declares, as a lift reading the same cell
+does. A session's own instance of a per-session cell holds nothing until the
+session writes it or the serving loop seeds it, so a page size declared
+`new Writable.perSession(50)` binds `50` in every session that has not yet
+changed it.
+
 SQLite permits result aliases that Fabric records reserve against prototype
 pollution. A reactive query carries a row containing `constructor` or
 `__proto__` as an ordered array of `[column, value]` entries so the result
