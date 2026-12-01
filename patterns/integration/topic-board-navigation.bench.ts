@@ -378,9 +378,8 @@ function report(message: string): void {
  * Every measured iteration therefore files the FIRST comment on a topic, which
  * is what makes the iterations one shape and their average a number about
  * something. Do not reuse a topic: each iteration would then measure a longer
- * thread than the last. How cost grows with thread length is a real question
- * and it is the headless tier's, whose thread cases run at 10, 100 and 1,000
- * comments.
+ * thread than the last. How cost grows with thread length is a separate
+ * question, which this benchmark does not ask.
  */
 let commented = 0;
 

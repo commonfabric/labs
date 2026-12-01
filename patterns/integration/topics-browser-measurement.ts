@@ -57,9 +57,8 @@ import {
 
 /** Why no sample carries transaction-attempt reads. */
 export const ATTEMPT_READS_NOTE =
-  "Body reads only: transaction-attempt reads come from the headless tier, " +
-  "because the runtime client's read-stats request enables body accounting " +
-  "only.";
+  "Body reads only: the runtime client's read-stats request enables body " +
+  "accounting only, so no sample carries transaction-attempt reads.";
 
 /** What the timing rows measure, and what no row measures. */
 export const TIMING_NOTE =
