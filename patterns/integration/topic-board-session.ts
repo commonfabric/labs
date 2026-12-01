@@ -46,6 +46,13 @@ export const CARD_PAGE = 50;
  * `more`, and offers a return to the first page exactly when `fewer`. Returns
  * the title each card carries, in the order the cards are shown.
  *
+ * `topics` are in the order of their activity, most recent first, as the
+ * board's cards are, so the topic on the card at each place was last active
+ * when the topic at that place in `topics` was. A page shows the cards stored for its user until the
+ * board's query for them has followed every topic filed since, so it can
+ * settle on an earlier page, whose cards do not match. Topics active at one
+ * time may be shown in any order.
+ *
  * A card's title and its badge arrive in different waves, the badge after the
  * title, so a card is counted only once both are there.
  *
@@ -58,7 +65,7 @@ const settledCards = async (
   count: number,
   more: boolean,
   fewer: boolean,
-  topics: readonly { title: string; name?: string }[],
+  topics: readonly { title: string; name?: string; lastActivityAt?: number }[],
 ): Promise<false | string[]> => {
   const settle = (globalThis as typeof globalThis & {
     commonfabric?: { viewSettled?: () => Promise<void> };
@@ -95,6 +102,9 @@ const settledCards = async (
     if (topic.name !== undefined && badges.get(card) !== topic.name) {
       return false;
     }
+    if (topic.lastActivityAt !== topics[shown.length].lastActivityAt) {
+      return false;
+    }
     shown.push(topic.title);
   }
   return shown;
@@ -102,14 +112,15 @@ const settledCards = async (
 
 /**
  * Waits for the board on `page` to show `count` cards, each carrying a title
- * `fixture` seeded and the number the board filed that topic under, to offer
- * another page exactly when `more`, and to offer a return to the first page
- * exactly when `fewer`. Returns the title on each card, in the order the cards
- * are shown.
+ * `fixture` seeded and the number the board filed that topic under, to show
+ * the most recently active topics first wherever `fixture` says when they were
+ * active, to offer another page exactly when `more`, and to offer a return to
+ * the first page exactly when `fewer`. Returns the title on each card, in the
+ * order the cards are shown.
  */
 export async function waitForBoardCards(
   page: Page,
-  fixture: TopicBoardFixture,
+  fixture: Pick<TopicBoardFixture, "topics">,
   count: number,
   { more, fewer }: { more: boolean; fewer: boolean },
 ): Promise<string[]> {
@@ -118,7 +129,13 @@ export async function waitForBoardCards(
       count,
       more,
       fewer,
-      fixture.topics.map(({ title, name }) => ({ title, name })),
+      fixture.topics
+        .map(({ title, name, lastActivityAt }) => ({
+          title,
+          name,
+          lastActivityAt,
+        }))
+        .toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0)),
     ],
   });
   if (shown === undefined) {

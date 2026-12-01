@@ -5,10 +5,10 @@
  * theirs, so another open session of the same user follows it, and so does a
  * page loaded after the press, while another user still sees one page.
  *
- * The cards are compared by which seeded titles they carry rather than by a
- * fixed order. The seed files one topic at a time and a handler's clock is
- * coarse, so several topics share an activity time and the order among them is
- * the board's to decide.
+ * The cards are held to the topics' activity times and compared by which seeded
+ * titles they carry, rather than held to a fixed order. The seed files one
+ * topic at a time and a handler's clock is coarse, so several topics share an
+ * activity time and the order among them is the board's to decide.
  */
 
 import { expect } from "@std/expect";
@@ -24,7 +24,7 @@ import {
   seedIdentity,
   seedTopicBoard,
   type TopicBoardFixture,
-  topicIndexTitles,
+  topicIndexActivity,
 } from "./topic-board-fixture.ts";
 import { CARD_PAGE, waitForBoardCards } from "./topic-board-session.ts";
 import { waitForPieceView } from "./topics-navigation-helpers.ts";
@@ -69,21 +69,23 @@ describe("Topics board paging", () => {
       citingTopics: 0,
       bodyWords: 8,
     });
-    // The board's collection follows a topic after the write that filed it,
-    // so for a moment after the seed returns the newest topics can be listed
-    // without their fields, and a page computed then sorts them last. The
-    // pages below are compared with each other, so the browsers open only
-    // once the index lists every topic by its title.
+    // A user's cards and the board's index are separate queries, so a page of
+    // cards can still be out of date once the index lists every topic. The
+    // waits below tell that a page is from the activity times the index gives.
     const reader = await initializePiecesController({
       apiUrl: new URL(API_URL),
       space: fixture.spaceDid,
       identity,
     });
     try {
-      await topicIndexTitles(
+      const activity = await topicIndexActivity(
         await reader.get(fixture.boardId, false),
         fixture.topics.map(({ title }) => title),
       );
+      fixture.topics = fixture.topics.map((topic, at) => ({
+        ...topic,
+        lastActivityAt: activity[at],
+      }));
     } finally {
       await reader.dispose();
     }
