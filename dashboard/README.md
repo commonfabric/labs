@@ -1433,9 +1433,11 @@ Under `tests`, each test held back as flaky has, worst share first:
   test has not failed with the fix, so it needs no fixing. `unchecked` means
   that the dashboard could not place some failure before or after the fix;
 - `disagreements`, the newest ten times it both passed and failed at one
-  commit in one order, newest first. Each gives the `day` of the failing run,
-  the `commit`, the `seed` the runs shuffled their tests by (`null` for
-  declared order), the `failed` run, and the first run that `passed` there.
+  commit in one order, newest first. A run with uncommitted changes is left
+  out, since it did not run the code at its commit. Each gives the `day` of
+  the failing run, the `commit`, the `seed` the runs shuffled their tests by
+  (`null` for declared order), the `failed` run, and the first run that
+  `passed` there.
   A run gives its `place` (`main`, `pr` or `local`), and for a
   continuous-integration run its `runId`, `runAttempt` and `job`, and the
   `url` of that attempt on GitHub. A run on a workstation gives its place

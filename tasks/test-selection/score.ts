@@ -105,6 +105,12 @@ export interface Observation {
   place: NewRealTestFailurePlace;
 
   /**
+   * Whether the run's tree held uncommitted changes, so that the code it
+   * tested is not the code at `commit`.
+   */
+  dirty: boolean;
+
+  /**
    * The job that recorded it, for a continuous-integration run. One object
    * is shared by every observation its job recorded.
    */
@@ -421,7 +427,7 @@ export interface PendingMainFailure {
  * of them; an aggregate carrying none was written before the stamps
  * began. It is stored under the name `catchRule`.
  */
-export const NEW_REAL_TEST_FAILURE_RULE = 5;
+export const NEW_REAL_TEST_FAILURE_RULE = 6;
 
 /** One day's new real test failures of one identity. */
 export interface NewRealTestFailureDay {
@@ -844,8 +850,8 @@ function pointOf(observation: Pick<Observation, "commit" | "seed">): string {
 /**
  * The run an observation belongs to, as the rule about crowds counts
  * one: what one source saw at one point (see `pointOf`), and for a
- * workstation, at one start. A workstation runs its uncommitted changes
- * on top of the commit it names, so two of its runs at one commit ran
+ * workstation, at one start. A workstation can run uncommitted changes on
+ * top of the commit it names, so two of its runs at one commit can run
  * two different trees. A continuous-integration run is held together by
  * its point and source alone, so its lanes, and a rerun of some of them,
  * count as one run.
@@ -867,12 +873,12 @@ function runOf(observation: Observation): string {
 export interface FoldContext {
   /**
    * The outcomes seen at one commit in one order, by identity, with the
-   * commit's day. Keyed by that point (see `pointOf`) rather than by the
-   * pair of point and identity so that the window below can drop a whole
-   * point at once, and so that a point's name is stored once instead of
-   * against every identity that ran at it. Each outcome maps to the first
-   * run that gave it, which is unknown for one a context stored before
-   * runs were kept.
+   * commit's day. Runs with uncommitted changes are left out. Keyed by
+   * that point (see `pointOf`) rather than by the pair of point and
+   * identity so that the window below can drop a whole point at once, and
+   * so that a point's name is stored once instead of against every
+   * identity that ran at it. Each outcome maps to the first run that gave
+   * it, which is unknown for one a context stored before runs were kept.
    */
   outcomesAtCommit: Map<
     string,
@@ -1163,7 +1169,8 @@ export interface FoldOptions {
  * at what `main` last said and forwards at what it says next.
  * Observations at one commit in one order are considered together: an
  * identity that both passed and failed there disagreed with itself, which
- * is a flake observation and never a new real test failure.
+ * is a flake observation and never a new real test failure. A run with
+ * uncommitted changes takes no part in that.
  *
  * Both of those need the whole batch in view before any one observation is
  * judged, so this walks the batch more than once and the iterable has to
@@ -1336,7 +1343,9 @@ export function foldObservations(
         crowd.identities.add(key);
       }
     }
-    if (!counted) continue;
+    // A run with uncommitted changes did not run the code at its commit, so
+    // what it saw is no outcome there.
+    if (!counted || observation.dirty) continue;
     const point = pointOf(observation);
     let seen = outcomesAtCommit.get(point);
     if (seen === undefined) {
@@ -1362,10 +1371,12 @@ export function foldObservations(
   }
 
   // It passed and failed at one commit in one order, with nothing between
-  // the two runs but chance.
+  // the two runs but chance. A run with uncommitted changes ran other code,
+  // so it is no part of a disagreement at its commit.
   const disagreed = (key: string, observation: Observation): boolean =>
+    !observation.dirty &&
     (outcomesAtCommit.get(pointOf(observation))?.identities.get(key)?.size ??
-      0) > 1;
+        0) > 1;
 
   // A failure the default branch was already failing is that branch's
   // breakage, counted once through the branch's own source rather than

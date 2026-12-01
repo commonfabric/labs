@@ -67,6 +67,7 @@ function saw(
     commit: "c1",
     source: "main",
     place: "main",
+    dirty: false,
     ...fields,
   };
 }
@@ -428,6 +429,91 @@ describe("score", () => {
         expect(state.flakesByDay).toEqual({ "2026-08-20": 1 });
         expect(state.mainFailuresByDay).toEqual({ "2026-08-20": 1 });
       }
+    });
+
+    it("reads a pass and a failure on one workstation with no uncommitted changes as a flake", () => {
+      const local = { place: "local" as const, source: "ianh" };
+      const state = stateFrom([saw("fail", local), saw("pass", local)]);
+      expect(state.localCatches).toBe(0);
+      expect(state.flakesByDay).toEqual({ "2026-08-20": 1 });
+    });
+
+    it("reads a failure ended by uncommitted changes as a new real test failure", () => {
+      // Someone's test fails, they edit the code until it passes, and only
+      // then commit. Nothing but the edits came between the two.
+      const local = { place: "local" as const, source: "ianh" };
+      const edited = { ...local, dirty: true };
+      for (
+        const runs of [
+          [saw("fail", local), saw("fail", edited), saw("pass", edited)],
+          [saw("pass", local), saw("fail", edited), saw("pass", edited)],
+        ]
+      ) {
+        const state = stateFrom(runs);
+        expect(state.flakesByDay).toEqual({});
+        expect(state.disagreements).toBeUndefined();
+        expect(state.localCatches).toBe(1);
+      }
+    });
+
+    it("reads no failure with uncommitted changes as a flake, in any batch", () => {
+      const context = emptyContext();
+      const prior = holding();
+      foldObservations([saw("pass")], { prior, context });
+      foldObservations([
+        saw("fail", { place: "local", source: "ianh", dirty: true }),
+      ], { prior, context });
+      foldObservations([saw("pass")], { prior, context });
+      const state = prior.get(KEY)!;
+      expect(state.flakesByDay).toEqual({});
+      expect(state.failuresByDay).toEqual({ "2026-08-20": 1 });
+      expect(state.localCatches).toBe(1);
+    });
+
+    it("still reads a disagreement beside a run with uncommitted changes as a flake", () => {
+      const state = stateFrom([
+        saw("fail", { place: "pr", source: "branch" }),
+        saw("fail", { place: "local", source: "ianh", dirty: true }),
+        saw("pass", { place: "pr", source: "branch" }),
+      ]);
+      expect(state.flakesByDay).toEqual({ "2026-08-20": 1 });
+      expect(state.prCatches).toBe(0);
+      expect(state.localCatches).toBe(1);
+    });
+
+    it("reads no pass with uncommitted changes as ending a failure on main", () => {
+      const edited = saw("pass", {
+        place: "local",
+        source: "ianh",
+        dirty: true,
+      });
+      const fixed = saw("pass", { commit: "c2" });
+      for (
+        const batches of [[[saw("fail"), edited, fixed]], [[saw("fail")], [
+          edited,
+        ], [fixed]]]
+      ) {
+        const context = emptyContext();
+        const prior = holding();
+        for (const batch of batches) {
+          foldObservations(batch, { prior, context });
+        }
+        expect(prior.get(KEY)!.flakesByDay).toEqual({});
+        expect(prior.get(KEY)!.mainCatches).toBe(1);
+      }
+    });
+
+    it("reads no pass with uncommitted changes as contradicting a later failure", () => {
+      const prior = holding();
+      const context = emptyContext();
+      foldObservations([
+        saw("pass", { place: "local", source: "ianh", dirty: true }),
+      ], { prior, context });
+      foldObservations([
+        saw("fail", { place: "pr", source: "branch" }),
+      ], { prior, context: parseContext(serializeContext(context)) });
+      expect(prior.get(KEY)!.flakesByDay).toEqual({});
+      expect(prior.get(KEY)!.prCatches).toBe(1);
     });
 
     it("reads a pass and a failure at one commit as a flake", () => {

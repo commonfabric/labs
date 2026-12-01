@@ -1959,7 +1959,8 @@ runs the test disagreed across, and the page links the newest of them. The
 publisher keeps those runs as it folds the records: for each test, the newest
 ten disagreements inside `FLAKE_WINDOW_DAYS`, each with its commit and order,
 the job of the failing run, and the job of the first run that passed there.
-A run on a workstation is named only as one. A
+A run on a workstation is named only as one. A run with uncommitted changes is
+no part of a disagreement, since it did not run the code at its commit. A
 disagreement counted before the publisher kept runs has none listed, and the
 first run that passed is unknown where it was folded before then. The
 [dashboard's README](../../dashboard/README.md#flaky-tests-as-json) defines
