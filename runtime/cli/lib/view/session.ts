@@ -502,6 +502,12 @@ export class Session {
     targets: readonly (BlameTarget | null)[];
   };
 
+  /**
+   * Whether the viewport may go past the end of the content. A jump to a header
+   * allows it, until scrolling leaves the viewport within the content.
+   */
+  #mayPassEnd = false;
+
   /** Indices (document order) of the diff files collapsed to a summary line.
    * Cleared when the text cursor is revealed, since hidden lines cannot be
    * edited. `this.top` is a display row while any file is collapsed. */
@@ -2024,7 +2030,7 @@ export class Session {
       );
       return;
     }
-    this.top = clamp(this.top + delta, 0, this.#lastTop());
+    this.#scrollTo(this.top + delta);
   }
 
   #clampScroll(): void {
@@ -2039,21 +2045,30 @@ export class Session {
       : this.#pagerLastTop(this.#displayCount());
   }
 
-  /** Furthest pager position, allowing every commit header to reach the top. */
-  #pagerLastTop(
-    rowCount: number,
-    plan: WrapPlan | null = this.#wrapLines ? this.#wrapPlan() : null,
-  ): number {
+  /** Scrolls to `top`, going no further past the end of the content than now. */
+  #scrollTo(top: number): void {
+    const end = this.#cursorOn
+      ? this.#lastTop()
+      : this.#contentLastTop(this.#displayCount());
+    this.top = clamp(top, 0, Math.max(this.top, end));
+    this.#mayPassEnd &&= this.top > end;
+  }
+
+  /** Furthest pager position, which can be past the end of the content. */
+  #pagerLastTop(rowCount: number): number {
+    return this.#mayPassEnd && this.#source?.isDiff
+      ? rowCount - 1
+      : this.#contentLastTop(rowCount);
+  }
+
+  /** Pager position that shows the end of the content. */
+  #contentLastTop(rowCount: number): number {
     if (!this.#source?.isDiff) return maxTop(rowCount, this.height);
     const hasTrailingEmptyLine =
       this.#foldPlan().displayLines.at(-1)?.text.length === 0;
-    const lastCommit = this.#commitHeaders().at(-1);
-    return Math.max(
-      maxPagerTop(
-        diffContentRowCount(rowCount, hasTrailingEmptyLine),
-        this.height,
-      ),
-      lastCommit ? this.#toDisplayWithPlan(lastCommit.line, 0, plan) : 0,
+    return maxPagerTop(
+      diffContentRowCount(rowCount, hasTrailingEmptyLine),
+      this.height,
     );
   }
 
@@ -2693,7 +2708,6 @@ export class Session {
     }
 
     const rows = this.#contentRows();
-    const lastTop = this.#lastTop();
     switch (key.name) {
       case "q":
       case "Q":
@@ -2729,11 +2743,11 @@ export class Session {
         return;
       case "j":
       case "J":
-        this.top = clamp(this.top + 1, 0, lastTop);
+        this.#scrollTo(this.top + 1);
         return;
       case "k":
       case "K":
-        this.top = clamp(this.top - 1, 0, lastTop);
+        this.#scrollTo(this.top - 1);
         return;
       case "h":
       case "H":
@@ -2749,36 +2763,36 @@ export class Session {
       case "space":
       case "pagedown":
       case "ctrl-f":
-        this.top = clamp(this.top + rows - 1, 0, lastTop);
+        this.#scrollTo(this.top + rows - 1);
         return;
       case "pageup":
       case "ctrl-b":
-        this.top = clamp(this.top - rows + 1, 0, lastTop);
+        this.#scrollTo(this.top - rows + 1);
         return;
       case "b":
       case "B":
         this.#toggleBlame();
         return;
       case "ctrl-d":
-        this.top = clamp(this.top + (rows >> 1), 0, lastTop);
+        this.#scrollTo(this.top + (rows >> 1));
         return;
       case "ctrl-u":
-        this.top = clamp(this.top - (rows >> 1), 0, lastTop);
+        this.#scrollTo(this.top - (rows >> 1));
         return;
       case "g":
       case "home":
-        this.top = 0;
+        this.#scrollTo(0);
         this.left = 0;
         return;
       case "G":
       case "end":
-        this.top = lastTop;
+        this.#scrollTo(Infinity);
         return;
       case "<":
-        this.#stepCommit(false);
-        return;
       case ">":
-        this.#stepCommit(true);
+      case ",":
+      case ".":
+        this.#stepHeader(key.name);
         return;
       case "ctrl-l":
         this.#performExpand();
@@ -3094,9 +3108,8 @@ export class Session {
   //
 
   #scrollOrPan(name: string): void {
-    const lastTop = this.#lastTop();
-    if (name === "up") this.top = clamp(this.top - 1, 0, lastTop);
-    else if (name === "down") this.top = clamp(this.top + 1, 0, lastTop);
+    if (name === "up") this.#scrollTo(this.top - 1);
+    else if (name === "down") this.#scrollTo(this.top + 1);
     else if (name === "left") {
       this.left = this.#wrapLines
         ? 0
@@ -5416,7 +5429,7 @@ export class Session {
       const baseTop = clamp(
         basePin - pinRow,
         0,
-        this.#pagerLastTop(basePlan.rowCount, basePlan),
+        this.#pagerLastTop(basePlan.rowCount),
       );
       this.top = baseTop;
       const next = this.#expandOffer();
@@ -5430,7 +5443,7 @@ export class Session {
       let decoratedTop = clamp(
         this.#toDisplayWithPlan(movedPin, 0, decoratedPlan) - pinRow,
         0,
-        this.#pagerLastTop(decoratedPlan.rowCount, decoratedPlan),
+        this.#pagerLastTop(decoratedPlan.rowCount),
       );
       const visible = this.#metadataWithVisibleTriangle(
         nextAnnotations,
@@ -5447,7 +5460,7 @@ export class Session {
         decoratedTop = clamp(
           this.#toDisplayWithPlan(movedPin, 0, decoratedPlan) - pinRow,
           0,
-          this.#pagerLastTop(decoratedPlan.rowCount, decoratedPlan),
+          this.#pagerLastTop(decoratedPlan.rowCount),
         );
       }
       this.top = decoratedTop;
@@ -5692,7 +5705,7 @@ export class Session {
       Math.max(0, plan.firstRow.length - 1),
     );
     const row = wrappedRowForPosition(plan, line, anchor.displayCol)?.row ?? 0;
-    return clamp(row, 0, this.#pagerLastTop(plan.rowCount, plan));
+    return clamp(row, 0, this.#pagerLastTop(plan.rowCount));
   }
 
   /** Hide a metadata label when its reflow pushes the triangle off-screen. */
@@ -6252,18 +6265,20 @@ export class Session {
         this.#activateJump();
         return;
     }
-    if (this.#jumpSearching && key.char && key.char >= " " && !key.ctrl) {
-      this.#jumpFilter += key.char;
-      this.#jumpSel = 0;
-      this.#refreshJump();
+    if (this.#jumpSearching) {
+      if (key.char && key.char >= " " && !key.ctrl) {
+        this.#jumpFilter += key.char;
+        this.#jumpSel = 0;
+        this.#refreshJump();
+      }
       return;
     }
     switch (key.name) {
       case "<":
-        this.#stepCommit(false);
-        return;
       case ">":
-        this.#stepCommit(true);
+      case ",":
+      case ".":
+        this.#stepHeader(key.name);
         return;
       case "/":
         this.#jumpSearching = true;
@@ -6321,14 +6336,22 @@ export class Session {
     this.#rebuildJumpEntries();
   }
 
-  /** Moves to the preceding or following commit header in the active view. */
-  #stepCommit(forward: boolean): void {
+  /**
+   * Moves to the preceding or following commit header (`<`, `>`) or file header
+   * (`,`, `.`) in the active view.
+   */
+  #stepHeader(key: "<" | ">" | "," | "."): void {
+    const commits = key === "<" || key === ">";
+    const forward = key === ">" || key === ".";
     const inList = this.#mode === "jumpList";
     const positions = inList
       ? this.#jumpEntries.flatMap((entry, index) =>
-        entry.fileIndex === undefined ? [index] : []
+        (entry.fileIndex === undefined) === commits ? [index] : []
       )
-      : this.#commitHeaders().map((header) => this.#toDisplay(header.line));
+      : (commits
+        ? this.#commitHeaders().map((header) => header.line)
+        : this.#foldFiles().map((file) => file.headerLine))
+        .map((line) => this.#toDisplay(line));
     const current = inList ? this.#jumpSel : this.top;
     const target = forward
       ? positions.find((position) => position > current)
@@ -6338,7 +6361,7 @@ export class Session {
       this.#jumpSel = target;
       this.#scrollJumpToSelection(target);
     } else {
-      this.#jumpToLine(this.#toDoc(target));
+      this.#jumpToHeader(this.#toDoc(target));
     }
   }
 
@@ -6410,19 +6433,19 @@ export class Session {
     if (!entry) return;
     this.#mode = "normal";
     this.#overlayScroll = 0;
-    this.#jumpToLine(entry.line);
+    this.#jumpToHeader(entry.line);
     this.#message = `Jumped to ${entry.name}`;
   }
 
-  /** Land document line `docLine` at the top of the viewport, dropping any node
-   * selection so tree navigation resumes from where the jump landed. */
-  #jumpToLine(docLine: number): void {
+  /**
+   * Lands the header on document line `docLine` at the top of the viewport,
+   * dropping any node selection so tree navigation resumes from where the jump
+   * landed.
+   */
+  #jumpToHeader(docLine: number): void {
     this.#selectedIndex = null;
-    this.top = clamp(
-      this.#toDisplay(docLine),
-      0,
-      this.#lastTop(),
-    );
+    this.#mayPassEnd = true;
+    this.top = this.#toDisplay(docLine);
     this.left = 0;
   }
 
@@ -6441,14 +6464,14 @@ export class Session {
       jumpCountModeLine(this.#jumpCountMode, this.#jumpByNetChange),
       jumpCountSummaryLine(counts.totals, shown),
     );
-    const commitHint = this.#commitHeaders().length > 1 ? " · <> commits" : "";
+    const commitHint = this.#commitHeaders().length > 1 ? " <>" : "";
     return {
       title: "Jump to file or commit",
       lines,
       scroll: this.#overlayScroll,
       footer: this.#jumpSearching
         ? "type · ↑↓ select · Space page · Enter jump · Esc list"
-        : `↑↓ g G${commitHint} · / filter · f F E T M · D S · Enter · Esc`,
+        : `↑↓ g G ,.${commitHint} · / filter · f F E T M · D S · Enter · Esc`,
       selectedLine: this.#jumpEntries.length > 0 ? this.#jumpSel : undefined,
     };
   }
@@ -6658,6 +6681,7 @@ export function helpOverlay(hasMultipleCommits: boolean): {
     ["  M", "hide / show Markdown files"],
     ["  C", "hide / show files with only comment changes"],
     ["  i", "list the diff's files and commits, jump to one"],
+    ["  , / .", "previous / next file"],
     ...commitRows,
     ["", ""],
     ["Diff index", ""],

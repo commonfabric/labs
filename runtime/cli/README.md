@@ -919,10 +919,20 @@ reports its total added and removed lines under the selected count policy. The
 list's summary reports added and removed lines for the complete diff and for the
 files that are currently shown.
 
-Use `<` and `>` to move to the preceding or following commit header in the main
-view or the index list. From within a commit, `<` returns to that commit's
-header. These keys follow the order of commits in the input, including separate
-commits piped from `git show` or `git log -p`.
+Use `<` and `>` to move to the preceding or following commit header, and `,` and
+`.` to move to the preceding or following file header, in the main view or the
+index list. From within a commit in the main view, `<` returns to that commit's
+header, and from within a file, `,` returns to that file's header. The file keys
+stop at hidden files too, and pass between the files of one commit and those of
+the next. In the main view, these keys follow the order of the commits and files
+in the input, including separate commits piped from `git show` or `git log -p`.
+In the index list, they follow the order of the list, moving to the preceding or
+following commit or file row.
+
+Moving to a commit or a file with these keys, or from the index list, can bring
+the last one to the top of the screen. Scrolling stops once the end of the diff
+is at the bottom of the top quarter of the screen, and goes no further past that
+point when one of these moves has already passed it.
 
 Press `D` in that list to cycle its line-count policy. Normal counts include
 every added and removed line. The second policy removes pairs within one file
