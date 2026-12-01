@@ -2073,8 +2073,10 @@ export interface IStorageTransaction {
    * Make this transaction's writes AUTHORITATIVE: every value write is
    * recorded and committed even when it equals the currently-visible
    * state, instead of being elided as a no-op (deletes of absent slots
-   * stay no-ops — there is nothing to assert). Implies
-   * {@link markWholeDocumentWrites}, so the writes also commit as
+   * stay no-ops — there is nothing to assert), except an equal write to a
+   * document {@link markImmutableDocument} marks whose shown value the
+   * store held. Implies {@link markWholeDocumentWrites}, so the writes
+   * also commit as
    * whole-document set/delete and the mergeable intents they recorded are
    * abandoned. One-way; there is no un-mark.
    *
@@ -2099,6 +2101,29 @@ export interface IStorageTransaction {
    * (`normalizeAndDiff`), whose equal-leaf elision sits ABOVE the
    * transaction layer and must yield for the same reason. */
   isAuthoritativeWrites?(): boolean;
+
+  /**
+   * Mark the document at `address` as immutable: a document under its id
+   * holds the one value its writer computes for that id, so a stored version
+   * of it is the value any write of it would write. A value write to it equal
+   * to the value this transaction reads there is then elided under
+   * {@link markAuthoritativeWrites} as well, which otherwise records it, when
+   * the replica's value for the document is one the store held
+   * (`ISpaceReplica.holdsStoredValue()`): the store still holds it, so the
+   * write would assert what is there. A write to a document whose value the
+   * store never held, or that a pending write lies over, is recorded as
+   * authoritative mode records it. The mark changes nothing for a
+   * transaction that is not authoritative, whose equal writes are elided
+   * either way.
+   *
+   * A writer that derives a document's id from its content, and so writes
+   * the same document again whenever it computes the same content, marks it
+   * to keep an authoritative transaction from storing every such document
+   * again.
+   */
+  markImmutableDocument?(
+    address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
+  ): void;
 
   /**
    * Emit this transaction's document writes as WHOLE-DOCUMENT set/delete
@@ -4202,6 +4227,25 @@ export interface ISpaceReplica extends ISpace {
    * of later changes.
    */
   isConfirmedDocument?(
+    id: URI,
+    scope?: CellScope,
+    identity?: ScopeKeyIdentity,
+  ): boolean;
+
+  /**
+   * Whether the value the replica shows for the document is one the store
+   * held: with no pending local write over it and no refused write folded
+   * into it, and established by a delivery at or past its seq, by a whole
+   * write of the replica's own that the store accepted, or by verified
+   * content under its content-addressed id in space scope. Unlike
+   * {@link isConfirmedDocument}, a whole write the store accepted as part
+   * of a wave counts once it has promoted locally with no pending write
+   * left on the document, which is the state a serving runtime's own whole
+   * write leaves where no frame follows it. Says nothing of commits since:
+   * a mutable document may have changed in the store after the replica took
+   * its value.
+   */
+  holdsStoredValue?(
     id: URI,
     scope?: CellScope,
     identity?: ScopeKeyIdentity,

@@ -662,6 +662,27 @@ describe("Server", () => {
           .toBe(false);
       });
 
+      it("omits the share of a session once its client has ended it", async () => {
+        // The end resolves once the server has answered its `session.close`,
+        // so the share is gone by then, with no detach grace run out.
+
+        const watcher = await mount(alice, { inProcess: false });
+        await watcher.watchSet([follow("of:root")]);
+        expect(
+          server.demandForSpace(space, { excludePrincipal: bob }).map((
+            share,
+          ) => share.sessionId),
+        ).toContain(watcher.sessionId);
+
+        await watcher.endOnServer();
+
+        expect(
+          server.demandForSpace(space, { excludePrincipal: bob }).map((
+            share,
+          ) => share.sessionId),
+        ).not.toContain(watcher.sessionId);
+      });
+
       it("keeps the share of another principal's session that declares the serving binding", async () => {
         // The serving runtime of another server is this server's client:
         // only a declaration that a session is not demand holds everywhere.

@@ -2267,6 +2267,14 @@ export function sqliteQuery(
                     },
                     wtx,
                   );
+                  // The document's id is derived from the row and its label,
+                  // so a stored version of it holds this row. This
+                  // transaction is an effect completion, which on a serving
+                  // runtime records equal writes too; the mark is what lets
+                  // it skip a row whose document the replica knows is stored.
+                  wtx.tx.markImmutableDocument?.(
+                    rowCell.getAsNormalizedFullLink(),
+                  );
                   underSchemaForDocumentWrite(
                     rowCell,
                     schema as Parameters<Cell<unknown>["asSchema"]>[0],
