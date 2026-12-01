@@ -3230,8 +3230,10 @@ export class Runner {
   #releasingServedResult = false;
 
   /**
-   * Registrations a run installed in a transaction refused for a stale basis,
-   * by result document. The run keeps such a registration, but its graph read
+   * Registrations a run installed in a transaction that did not land, by
+   * result document: one refused for a stale basis, whose registration is
+   * kept, or one refused or withdrawn otherwise whose registration has a
+   * lifetime of its own. The run keeps such a registration, but its graph read
    * setup writes that never landed, and a winner's writes do not stand in for
    * all of them: a nested child whose scope is not `space` has instances only
    * this runtime writes. The next run of the same result retires the
@@ -10791,31 +10793,30 @@ export class Runner {
     // exception: the re-run that follows reuses what is already there. A wave
     // withdrawing the transaction after accepting it releases the registration
     // too, because the runs of its nodes are withdrawn with the transaction and
-    // a later setup of the same result starts nothing while it stands.
+    // a later setup of the same result starts nothing while it stands. The next
+    // run of the result retires a registration left standing.
     if (installedCancel !== undefined) {
       const startedCancel = installedCancel;
-      tx.addCommitCallback((settledTx, result) => {
-        if (!result.error) {
-          const settlement = waveSettlementOf(settledTx) ??
-            waveSettlementOf(tx);
-          void settlement?.then(({ error }) => {
-            if (error) this.releaseChild(resultCell, startedCancel);
-          });
-          return;
-        }
+      const retire = (reuse: boolean) => {
         if (
-          isConflictRejection(result.error) ||
-          isStorageTransactionInconsistent(result.error)
+          (reuse || !this.releaseChild(resultCell, startedCancel)) &&
+          this.#cancels.get(docKey) === startedCancel
         ) {
-          if (this.#cancels.get(docKey) === startedCancel) {
-            this.#registrationsInstalledByRefusedRuns.set(
-              docKey,
-              startedCancel,
-            );
-          }
+          this.#registrationsInstalledByRefusedRuns.set(docKey, startedCancel);
+        }
+      };
+      tx.addCommitCallback((settledTx, { error }) => {
+        if (error) {
+          retire(
+            isConflictRejection(error) ||
+              isStorageTransactionInconsistent(error),
+          );
           return;
         }
-        this.releaseChild(resultCell, startedCancel);
+        const settlement = waveSettlementOf(settledTx) ?? waveSettlementOf(tx);
+        void settlement?.then((verdict) => {
+          if (verdict.error) retire(false);
+        });
       });
     }
 

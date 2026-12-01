@@ -2369,11 +2369,12 @@ first does so for free. The classes:
   Nothing bounds the laps themselves: a document written faster than
   the loop replays conflicts on every lap, and `events.staleReadRequeues`
   (§7) is where that shows. A requeue decided at the commit step, for a
-  stale read or a semantic rebase conflict alike, carries the order
-  events.md §2 promises: every `event-handler` contribution in the wave
-  whose durable entry sits later in the same stream requeues with it,
-  and the drain holds those entries behind the requeued head (events.md
-  §5's arrival-order barrier) until its replay commits. Derivations
+  stale read, a semantic rebase conflict, or a write to another database
+  alike, carries the order events.md §2 promises: every `event-handler`
+  contribution in the wave whose durable entry sits later in the same
+  stream requeues with it, an entry the wave appends sitting behind every
+  stored one, and the drain holds those entries behind the requeued head
+  (events.md §5's arrival-order barrier) until its replay commits. Derivations
   downstream of the withdrawn writes need no fold beyond the read
   closure: the replay's commit dirties the runs whose recorded reads it
   touches, and a replay that writes what the store already holds
@@ -2469,6 +2470,21 @@ takes over a policy manifest it consulted, for any kind of contribution.
 The batch carries no confirmed reads, so a value pin is how a
 contribution brings a document it read and did not write into the wave's
 concurrency check.
+
+A home wave commit writes at most one physical SQLite database. After
+conflict resolution, the databases the surviving contributions write take
+turns: the one that has waited longest goes first, or the first one sealed
+when none has waited. Contributions writing only other databases requeue when
+they are event handlers and drop whole otherwise, and those databases wait for
+a later wave. A derivation deferred this way is rearmed after rollback, whether
+or not its inputs changed. The maintenance of an indexed collection makes a
+deferred transaction again without counting it as a withdrawal. The withdrawal
+closure also removes the readers, same-event siblings, and cascade children of
+a deferred contribution before any foreign or home batch commits. Database
+instances are distinguished by the database id and the run's resolved scope
+key. Multiple writes to the selected instance stay together. A single run or
+event writing multiple instances is invalid. A wave holding it with the
+selected instance remains subject to the store's transaction refusal.
 
 **Recomputation after a drop arrives by DEPENDENCY ONLY (Q1, RULED
 2026-08-05).** A dropped superseded write has no recompute trigger of

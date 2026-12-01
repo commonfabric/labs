@@ -70,6 +70,10 @@ interface SealSpec {
   /** The space sealed into; the home space when absent. */
   space?: MemorySpace;
   operations: Operation[];
+
+  /** Documents read in the space, which then has no commit sealed into it. */
+  readOnly?: `of:${string}`[];
+
   confirmed?: ConfirmedRead[];
   pending?: PendingRead[];
   preconditions?: CommitPrecondition[];
@@ -90,6 +94,14 @@ class SealingTransaction extends ManagedStorageTransaction {
     sink: ITransactionSealSink,
   ): Promise<Result<Unit, CommitError>> {
     for (const seal of this.#seals) {
+      if (seal.readOnly !== undefined) {
+        const target = seal.space ?? space;
+        sink.sealSpaceReads?.(
+          target,
+          seal.readOnly.map((id) => ({ space: target, id, path: [] })),
+        );
+        continue;
+      }
       const native: NativeStorageCommit = { operations: [] };
       sealSpecs.set(native, seal);
       const result = await sink.sealSpaceCommit(
@@ -481,7 +493,7 @@ describe("WaveAccumulator", () => {
 
     const basisSeq = 10;
     const alice = "did:key:z6Mk-wave-arms-alice";
-    const sidecar = "of:stream-events:wave-arms";
+    const sidecar = "of:stream-events:wave-arms" as const;
 
     const handBuiltWave = (
       options: Partial<ConstructorParameters<typeof WaveAccumulator>[0]> = {},
@@ -537,6 +549,329 @@ describe("WaveAccumulator", () => {
       level: "READ" as const,
       actor: alice,
     }]]]);
+
+    describe("database writes", () => {
+      /** A folded write to one physical database instance. */
+      const sql = (
+        id: string,
+        scope: "space" | "user" = "space",
+      ): Operation => ({
+        op: "sqlite",
+        db: { id, scope },
+        sql: "INSERT INTO notes VALUES (1)",
+      });
+
+      it("keeps runs writing the same database together with unrelated cell writes", async () => {
+        const wave = handBuiltWave();
+        for (const event of ["first", "second"]) {
+          await sealRun(wave, delivering(event), [{ operations: [sql("db")] }]);
+        }
+        await sealRun(wave, { actionId: "plain", kind: "derivation" }, [{
+          operations: [setOf("of:plain")],
+        }]);
+        const { sink, batches } = recordingSink();
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.requeuedEventIds).toEqual([]);
+        expect(outcome.dispositions.map((entry) => entry.kind))
+          .toEqual(["committed", "committed", "committed"]);
+        expect(batches[0].operations).toEqual([
+          sql("db"),
+          sql("db"),
+          setOf("of:plain"),
+        ]);
+      });
+
+      it("separates user instances of the same database and withdraws their readers", async () => {
+        const wave = handBuiltWave();
+        await sealRun(wave, {
+          ...delivering("first"),
+          scopeKeyIdentity: { principal: alice, sessionId: "one" },
+        }, [{ operations: [sql("db", "user")] }]);
+        await sealRun(wave, {
+          ...delivering("second"),
+          scopeKeyIdentity: { principal: "did:key:bob", sessionId: "two" },
+        }, [{ operations: [sql("db", "user"), setOf("of:pending")] }]);
+        await sealRun(wave, { actionId: "reader", kind: "derivation" }, [{
+          operations: [setOf("of:reader")],
+          pending: [{ id: "of:pending", path: ROOT, localSeq: 2 }],
+        }]);
+        const { sink, batches } = recordingSink();
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.requeuedEventIds).toEqual(["second"]);
+        expect(outcome.dispositions.map((entry) => entry.kind))
+          .toEqual(["committed", "requeued", "dropped"]);
+        expect(batches[0].operations).toEqual([sql("db", "user")]);
+      });
+
+      it("withdraws a bookkeeping write to another database as a whole", async () => {
+        const wave = handBuiltWave();
+        await sealRun(wave, delivering("first"), [{
+          operations: [sql("first")],
+        }]);
+        const { tx } = await sealRun(wave, {
+          actionId: "setup",
+          kind: "bookkeeping",
+        }, [{
+          operations: [sql("second"), setOf("of:setup")],
+        }]);
+        const { sink, batches } = recordingSink();
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.dispositions.map((entry) => entry.kind))
+          .toEqual(["committed", "dropped"]);
+        expect((await waveSettlementOf(tx))?.error?.name).toBe("StoreError");
+        expect(batches[0].operations).toEqual([sql("first")]);
+      });
+
+      it("withdraws a cascade whose emitting derivation was deferred", async () => {
+        const wave = handBuiltWave();
+        await sealRun(wave, delivering("first"), [{
+          operations: [sql("first")],
+        }]);
+        const { tx } = await sealRun(wave, {
+          actionId: "emitter",
+          kind: "derivation",
+        }, [{
+          operations: [sql("second"), {
+            op: "set",
+            id: sidecar,
+            value: { value: { entries: [{ eventId: "child" }] } },
+          }],
+        }]);
+        const child = await sealRun(
+          wave,
+          { ...delivering("child"), lt1: true },
+          [{
+            operations: [sql("second"), setOf("of:child")],
+          }],
+        );
+        const { sink, batches } = recordingSink();
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.dispositions.map((entry) => entry.kind))
+          .toEqual(["committed", "dropped", "dropped"]);
+        expect(outcome.orphanDeliveriesRefused).toBe(1);
+        expect(outcome.requeuedEventIds).toEqual([]);
+        expect((await waveSettlementOf(tx))?.error?.rerunOwed).toBe(
+          true,
+        );
+        expect((await waveSettlementOf(child.tx))?.error?.rerunOwed)
+          .toBeUndefined();
+        expect(batches[0].operations).toEqual([sql("first")]);
+      });
+
+      it("commits a child's database when its parent belongs to an earlier wave", async () => {
+        const wave = handBuiltWave();
+        await sealRun(wave, {
+          ...delivering("child"),
+          parentEventId: "previous",
+        }, [{
+          operations: [sql("child")],
+        }]);
+        await sealRun(wave, delivering("other"), [{
+          operations: [sql("other")],
+        }]);
+        const { sink, batches } = recordingSink();
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.dispositions.map((entry) => entry.kind))
+          .toEqual(["committed", "requeued"]);
+        expect(batches[0].operations).toEqual([sql("child")]);
+      });
+
+      it("gives the next turn to a deferred run whose withdrawal took the selected one along", async () => {
+        const waitingDatabases = new Set<string>();
+        const commit = async () => {
+          const wave = handBuiltWave({ waitingDatabases });
+          await sealRun(wave, delivering("first"), [
+            { operations: [sql("first")] },
+            { space: foreignSpace, operations: [], readOnly: ["of:shared"] },
+          ]);
+          await sealRun(wave, delivering("second"), [
+            { operations: [sql("second")] },
+            { space: foreignSpace, operations: [setOf("of:shared")] },
+          ]);
+          return (await wave.commitWave(recordingSink().sink))
+            .committedEventIds;
+        };
+        expect(await commit()).toEqual([]);
+        expect(await commit()).toEqual(["second"]);
+      });
+
+      describe("with events emitted into a stream", () => {
+        const emitted = (eventId: string): WaveRunContext => ({
+          ...delivering(eventId),
+          streamEntry: undefined,
+          lt1: true,
+        });
+        const appending = (
+          id: `of:${string}`,
+          ...eventIds: string[]
+        ): Operation => ({
+          op: "set",
+          id,
+          value: {
+            value: { entries: eventIds.map((eventId) => ({ eventId })) },
+          },
+        });
+
+        it("requeues the events emitted behind a deferred one", async () => {
+          const wave = handBuiltWave();
+          await sealRun(wave, delivering("first"), [{
+            operations: [
+              sql("first"),
+              appending(sidecar, "ahead", "deferred", "behind"),
+              appending(`${sidecar}-other`, "elsewhere"),
+            ],
+          }]);
+          for (
+            const [event, operation] of [
+              ["ahead", setOf("of:ahead")],
+              ["deferred", sql("second")],
+              ["behind", setOf("of:behind")],
+              ["elsewhere", setOf("of:elsewhere")],
+            ] as const
+          ) {
+            await sealRun(wave, emitted(event), [{ operations: [operation] }]);
+          }
+          const { sink } = recordingSink();
+          const outcome = await wave.commitWave(sink);
+          expect(outcome.dispositions.map((entry) => entry.kind)).toEqual([
+            "committed",
+            "committed",
+            "requeued",
+            "requeued",
+            "committed",
+          ]);
+          expect(outcome.requeuedEventIds).toEqual(["deferred", "behind"]);
+        });
+
+        it("refuses an event whose emitter was deferred after the stored one ahead of it", async () => {
+          const wave = handBuiltWave();
+          await sealRun(wave, {
+            ...delivering("first"),
+            streamEntry: { sidecarId: `${sidecar}-other`, index: 0, seq: 4 },
+          }, [{ operations: [sql("first")] }]);
+          await sealRun(wave, delivering("stored"), [{
+            operations: [sql("second")],
+          }]);
+          // The sibling transaction of the emitted event's handler run.
+          await sealRun(wave, { ...emitted("child"), lt1: undefined }, [{
+            operations: [setOf("of:sibling")],
+          }]);
+          await sealRun(wave, { actionId: "emitter", kind: "derivation" }, [{
+            operations: [sql("second"), appending(sidecar, "child")],
+          }]);
+          await sealRun(wave, emitted("child"), [{
+            operations: [setOf("of:child")],
+          }]);
+          const { sink } = recordingSink();
+          const outcome = await wave.commitWave(sink);
+          expect(outcome.dispositions.map((entry) => entry.kind)).toEqual([
+            "committed",
+            "requeued",
+            "dropped",
+            "dropped",
+            "dropped",
+          ]);
+          expect(outcome.requeuedEventIds).toEqual(["stored"]);
+          expect(outcome.orphanDeliveriesRefused).toBe(1);
+        });
+
+        it("requeues the events emitted behind a deferred stored one", async () => {
+          const wave = handBuiltWave();
+          await sealRun(wave, {
+            ...delivering("first"),
+            streamEntry: { sidecarId: `${sidecar}-other`, index: 0, seq: 4 },
+          }, [{
+            operations: [sql("first"), appending(sidecar, "behind")],
+          }]);
+          await sealRun(wave, delivering("stored"), [{
+            operations: [sql("second")],
+          }]);
+          await sealRun(wave, emitted("behind"), [{
+            operations: [setOf("of:behind")],
+          }]);
+          const { sink } = recordingSink();
+          const outcome = await wave.commitWave(sink);
+          expect(outcome.dispositions.map((entry) => entry.kind))
+            .toEqual(["committed", "requeued", "requeued"]);
+        });
+      });
+
+      it("gives each database a turn, the longest waiting first", async () => {
+        const waitingDatabases = new Set<string>();
+        for (
+          const [sealed, committed] of [
+            [["a", "b", "c"], "a"],
+            [["c", "a", "b"], "b"],
+            [["a", "b"], "a"],
+            [["b", "c", "a"], "c"],
+            [["a"], "a"],
+          ] as const
+        ) {
+          const wave = handBuiltWave({ waitingDatabases });
+          for (const id of sealed) {
+            await sealRun(wave, delivering(id), [{ operations: [sql(id)] }]);
+          }
+          const { sink } = recordingSink();
+          expect((await wave.commitWave(sink)).committedEventIds)
+            .toEqual([committed]);
+        }
+      });
+
+      it("owes a deferred run again only when its wave commits", async () => {
+        for (const refused of [false, true]) {
+          const wave = handBuiltWave();
+          await sealRun(wave, delivering("first"), [{
+            operations: [sql("first")],
+          }]);
+          const { tx } = await sealRun(wave, delivering("second"), [{
+            operations: [sql("second")],
+          }]);
+          const { sink } = recordingSink(
+            {},
+            refused
+              ? [{ error: { name: "WaveCommitRejected", message: "refused" } }]
+              : [],
+          );
+          await wave.commitWave(sink);
+          expect((await waveSettlementOf(tx))?.error?.rerunOwed)
+            .toBe(refused ? undefined : true);
+        }
+      });
+
+      it("keeps multiple transactions of an invalid event together for the store to refuse", async () => {
+        const wave = handBuiltWave();
+        await sealRun(wave, delivering("invalid"), [{
+          operations: [sql("first")],
+        }]);
+        await sealRun(wave, delivering("invalid"), [{
+          operations: [sql("second")],
+        }]);
+        const { sink, batches } = recordingSink({}, [{
+          error: {
+            name: "WaveCommitRejected",
+            message: "a commit may write to at most one sqlite database",
+          },
+        }]);
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.aborted).toBe("rejected");
+        expect(batches[0].operations).toEqual([sql("first"), sql("second")]);
+      });
+
+      it("keeps an invalid run's multiple database writes together for the store to refuse", async () => {
+        const wave = handBuiltWave();
+        const operations = [sql("first"), sql("second")];
+        await sealRun(wave, delivering("invalid"), [{ operations }]);
+        const { sink, batches } = recordingSink({}, [{
+          error: {
+            name: "WaveCommitRejected",
+            message: "a commit may write to at most one sqlite database",
+          },
+        }]);
+        const outcome = await wave.commitWave(sink);
+        expect(outcome.aborted).toBe("rejected");
+        expect(batches[0].operations).toEqual(operations);
+      });
+    });
 
     describe("seal()", () => {
       it("refuses a transaction sealing into a space whose replica cannot seal", async () => {
