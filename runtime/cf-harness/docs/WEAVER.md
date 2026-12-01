@@ -281,32 +281,38 @@ fronting its toolshed.
 
 ## 4. Pre-demo preflight
 
-Run all four from the operator's Mac, against the loom host's tailnet name, in
-this order. Each one fails in a way the next cannot diagnose.
+The daemon's front gate answers another device only a request signed with the
+owner's identity key, or a short public list. `curl` signs nothing, so run the
+first block on the loom host, over loopback, and the second from the operator's
+Mac.
 
 ```sh
-FRONT=https://<host>.ts.net
-
 # 1. The serve topology carries the daemon's front and the toolshed's own port.
 tailscale serve status
 
-# 2. The URLs a pattern's runtime is handed resolve from this device.
-curl -s "$FRONT/config" | jq '.serverUrls'
-curl -s -o /dev/null -w '%{http_code}\n' "$(
-  curl -s "$FRONT/config" | jq -r '.serverUrls.toolshed'
-)"
+# 2. The console answers behind the daemon's prefix.
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://127.0.0.1:<loom-port>/harness-console/api/health
 
-# 3. The console answers behind the daemon's prefix.
-curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/harness-console/api/health"
-
-# 4. The live pane the pill embeds is served behind that prefix.
-curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/harness-console/live/x"
+# 3. The live pane the pill embeds is served behind that prefix.
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://127.0.0.1:<loom-port>/harness-console/live/x
 ```
 
-Both `/api/health` and `/live/x` answer 200, and the toolshed URL `/config`
-hands out answers rather than refusing to connect. A `serverUrls` entry that
-resolves from the loom host and not from this device is the half-fronted tailnet
-in section 3.
+```sh
+FRONT=https://<host>.ts.net:<loom-port>
+
+# 4. The front reaches the daemon.
+curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/_identity-bootstrap"
+
+# 5. The toolshed a pattern's runtime is handed answers this device.
+curl -s -o /dev/null -w '%{http_code}\n' https://<host>.ts.net:<toolshed-port>/api/meta
+```
+
+All four requests answer 200. A toolshed that answers on the loom host and not
+from this device is the half-fronted tailnet in section 3. Weaver's own Test in
+section 5 signs its request, and shows that the console answers through the
+front.
 
 ## 5. Weaver, built and configured
 
