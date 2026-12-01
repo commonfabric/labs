@@ -273,6 +273,25 @@ describe("refused derived write", () => {
       .toMatchObject({ value: 2, confirmed: true });
   });
 
+  it("reports a kept value as one the store never held, beside the source it was computed from as one it held", async () => {
+    const { readerRuntime, space, derived } = await readerDerives(
+      2,
+      (n: number) => n * 2,
+      { experimental: { localFold: true } },
+    );
+    const source = readerRuntime.getCell<number>(space, "source");
+    await source.sync();
+    const { replica } = readerRuntime.storageManager.open(space);
+
+    expect(derived.get()).toBe(4);
+    expect(
+      replica.holdsStoredValue?.(derived.getAsNormalizedFullLink().id),
+    ).toBe(false);
+    expect(
+      replica.holdsStoredValue?.(source.getAsNormalizedFullLink().id),
+    ).toBe(true);
+  });
+
   it("stores the whole document written over a kept value once the principal may write", async () => {
     // The second write is a change to one field of the kept value, and the
     // store holds no value to apply such a patch to.
