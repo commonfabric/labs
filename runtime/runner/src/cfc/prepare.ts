@@ -4771,9 +4771,14 @@ const isPureLinkStructure = (value: unknown): boolean => {
 /**
  * Whether `value` holds a reference anywhere, as a result root whose data
  * sits beside its wiring's references does (`withRestatedResultWirings`).
+ * A `FabricInstance` is a content leaf, as it is to `isPureLinkStructure`:
+ * this walk cannot reach a reference inside one, and answers `false` rather
+ * than refusing the instance and crashing the commit, which leaves such a
+ * root as stored, as one holding data alone is left.
  */
 const holdsReference = (value: unknown): boolean => {
   if (isPrimitiveCellLink(value)) return true;
+  if (value instanceof FabricInstance) return false;
   if (isWalkableObjectOrArray(value)) {
     return Object.values(value).some((member) => holdsReference(member));
   }
