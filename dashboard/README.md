@@ -1384,7 +1384,8 @@ the tiles already hold, so a request costs no GitHub requests unless a test is
 marked as fixed and the manifest holds failures of it that are new to the
 dashboard. The tile's tooltip names it and the test selection page links to it.
 The response carries `generatedAt`,
-when it was assembled, and `manifest`, which is `null` when the store holds no
+when it was assembled, `marking`, which says in words how to mark a test as
+fixed, and `manifest`, which is `null` when the store holds no
 manifest. Otherwise `manifest` gives the `commit` the manifest was built at, its
 `generatedAt`, the `windowDays` a flake share is measured over, and the
 `exclusionRate` past which a test is held back.

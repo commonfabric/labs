@@ -290,6 +290,8 @@ fixes it. The test records carry the seed each run used, and
 [test selection](test-selection.md) compares outcomes only between runs that
 agree on it, so a run under an override is not read as a flake either.
 
+#### Fixing a flaky test
+
 The tests withheld as flaky, with the runs each one passed and failed in at one
 commit, are served by the dashboard as JSON at `/test-selection/flaky.json`, on
 the dashboard's tailnet host, `https://dashboard.<tailnet>.ts.net`.

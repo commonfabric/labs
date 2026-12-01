@@ -96,6 +96,18 @@ function namesJson(test: TestIdentity) {
 }
 
 /**
+ * What a reader of the tests, who may hold nothing else, is told of marking
+ * the ones that have been fixed.
+ */
+const MARKING = "A test whose `fix.status` is `tentative` is already fixed. " +
+  "Once the fix of another has merged, send a PUT to " +
+  `${FLAKY_FIXES_PATH} on this host, with the JSON body ` +
+  '{"commit": "<full hash of the commit on main>", "tests": [<entries of ' +
+  "`tests`>]}, so that the dashboard stops asking for it to be fixed. " +
+  '"Marking a flaky test as fixed" in dashboard/README.md of ' +
+  `${REPO} has the details.`;
+
+/**
  * The body for one manifest, or for a store holding none, with the fix each
  * test is marked with.
  */
@@ -106,9 +118,13 @@ export function flakyTestsJson(
   fixes: FixStates = new Map(),
 ) {
   const generatedAt = new Date(now).toISOString();
-  if (manifest === undefined) return { generatedAt, manifest: null, tests: [] };
+  const marking = MARKING;
+  if (manifest === undefined) {
+    return { generatedAt, marking, manifest: null, tests: [] };
+  }
   return {
     generatedAt,
+    marking,
     manifest: {
       commit: manifest.commit,
       generatedAt: manifest.generatedAt,

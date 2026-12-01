@@ -721,6 +721,12 @@ describe("flaky-fixes", () => {
     });
 
     describe("flaky.json", () => {
+      it("says how to mark a test as fixed", async () => {
+        const { marking } =
+          await (await served(fixesHere(), FLAKY_TESTS_JSON_PATH)).json();
+        expect(marking).toContain(`PUT to ${FLAKY_FIXES_PATH}`);
+      });
+
       it("gives the fix of a marked test, and `null` for another", async () => {
         const fixes = fixesHere();
         await fixes.mark([FIRST], FIX, manifest!);
