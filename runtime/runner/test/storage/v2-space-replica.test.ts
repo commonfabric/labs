@@ -453,6 +453,63 @@ describe("SpaceReplica", () => {
       });
     });
 
+    describe("holdsStoredValue()", () => {
+      it("returns `false` for a document the replica holds no record of", () => {
+        const replica = replicaOver();
+
+        expect(replica.holdsStoredValue(doc)).toBe(false);
+      });
+
+      it("returns `true` for a delivered document, and `false` while a sealed write lies over it", () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1 }, 1);
+        expect(replica.holdsStoredValue(doc)).toBe(true);
+
+        sealSet(replica, { n: 2 });
+
+        expect(replica.holdsStoredValue(doc)).toBe(false);
+      });
+
+      it("returns `true` for a whole write of a wave the store committed, which no frame followed", async () => {
+        // This is the state a serving runtime's own write leaves under the
+        // store read-through, where its replica takes no frame for its home
+        // space, and one `isConfirmedDocument()` reports unconfirmed until a
+        // frame arrives.
+
+        const replica = replicaOver();
+        const { verdict, settled } = sealSet(replica, { n: 2 });
+        verdict.resolve({ committed: { seq: 2 } });
+        expect(await settled).toEqual({ ok: {} });
+
+        expect(replica.holdsStoredValue(doc)).toBe(true);
+        expect(replica.isConfirmedDocument(doc)).toBe(false);
+      });
+
+      it("returns `false` for a document a committed patch moved past its delivered version", async () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1, m: 1 }, 1);
+        const verdict = Promise.withResolvers<SealedCommitVerdict>();
+        const sealed = replica.sealNative(
+          {
+            operations: [{
+              op: "patch",
+              id: doc,
+              type: "application/json",
+              patches: [{ op: "replace", path: "/value/n", value: 2 }],
+              value: { value: { n: 2, m: 1 } },
+            }],
+          },
+          undefined,
+          verdict.promise,
+        );
+        verdict.resolve({ committed: { seq: 3 } });
+        expect(await sealed.settled).toEqual({ ok: {} });
+
+        expect(replica.getDocument(doc)?.value).toEqual({ n: 2, m: 1 });
+        expect(replica.holdsStoredValue(doc)).toBe(false);
+      });
+    });
+
     describe("getDocument()", () => {
       it("renders a pending patch whose ops no longer apply to the confirmed base without it", () => {
         using logs = captureLogs("storage.v2.pending-patch");

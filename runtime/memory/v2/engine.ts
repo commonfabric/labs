@@ -95,6 +95,7 @@ import {
 import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
+import { prefixRange } from "./prefix-range.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -556,7 +557,11 @@ CREATE INDEX IF NOT EXISTS idx_currency_under_root
 -- at. entity_scope_key = '*' is a read whose instance the recording loop
 -- could not name, which a change to any instance of the document is ahead
 -- of. derived = 1 names a document some computation writes, which a slice is
--- only as current as.
+-- only as current as. paths is the JSON of the paths the slice read in the
+-- instance, cut to their first component, and NULL for a read of the whole
+-- document: a revision is ahead of the row only where it wrote one of them
+-- (currency-index.ts). A store whose table predates the column gains it when
+-- it is opened (migrateCurrencyRowPaths), and its rows read as NULL.
 CREATE TABLE IF NOT EXISTS currency_read (
   branch           TEXT    NOT NULL,
   slice            TEXT    NOT NULL,
@@ -566,6 +571,7 @@ CREATE TABLE IF NOT EXISTS currency_read (
   entity_scope_key TEXT    NOT NULL,
   derived          INTEGER NOT NULL,
   seq              INTEGER NOT NULL,
+  paths            TEXT,
   PRIMARY KEY (branch, slice, piece, entity_space, entity, entity_scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_read_entity
@@ -588,7 +594,9 @@ CREATE INDEX IF NOT EXISTS idx_currency_write_id
 -- wrote it, and seq is where the instance stood then. held = 0 is a row the
 -- slice's latest record no longer vouches for, kept for its seq: the piece
 -- last answered for the instance there, which says whether a later head is
--- an overwrite.
+-- an overwrite. paths is the JSON of the paths the slice's computations
+-- declare they write in the document, as currency_read.paths holds a read's,
+-- and NULL for the whole document.
 CREATE TABLE IF NOT EXISTS currency_vouch (
   branch TEXT    NOT NULL,
   slice  TEXT    NOT NULL,
@@ -596,6 +604,7 @@ CREATE TABLE IF NOT EXISTS currency_vouch (
   id     TEXT    NOT NULL,
   seq    INTEGER NOT NULL,
   held   INTEGER NOT NULL,
+  paths  TEXT,
   PRIMARY KEY (branch, slice, piece, id)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_vouch_id
@@ -628,10 +637,14 @@ CREATE TABLE IF NOT EXISTS currency_origin (
   piece  TEXT NOT NULL,
   PRIMARY KEY (branch, piece)
 );
--- The seq the marks are complete through.
+-- The seq the marks are complete through, and the seq the seqs of the
+-- reader rows that hold paths are complete through (readers_seq), which an
+-- earlier build that serves the same store leaves behind seq. NULL where no
+-- build that keeps it has advanced.
 CREATE TABLE IF NOT EXISTS currency_cursor (
-  branch TEXT    NOT NULL PRIMARY KEY,
-  seq    INTEGER NOT NULL
+  branch      TEXT    NOT NULL PRIMARY KEY,
+  seq         INTEGER NOT NULL,
+  readers_seq INTEGER
 );
 -- The other spaces a slice read, one row for each, so that a judgment finds
 -- the spaces to ask about a slice without reading its read rows.
@@ -665,12 +678,21 @@ CREATE TABLE IF NOT EXISTS currency_source (
   PRIMARY KEY (branch, source)
 );
 -- The other spaces whose slices read an instance of this store, each
--- registered when one of them recorded the read.
+-- registered when one of them recorded the read. paths is the JSON of the
+-- paths the reader's slices read in the instance, taken together, as
+-- currency_read.paths holds them, and NULL for a read of the whole document;
+-- seq is the seq of the newest revision that wrote one of them, which is the
+-- head the reader is told, and position the position at which seq last
+-- moved. A row with no paths has neither, and is told the instance's head
+-- at the position currency_export holds.
 CREATE TABLE IF NOT EXISTS currency_reader (
   branch    TEXT NOT NULL,
   reader    TEXT NOT NULL,
   id        TEXT NOT NULL,
   scope_key TEXT NOT NULL,
+  paths     TEXT,
+  seq       INTEGER,
+  position  INTEGER,
   PRIMARY KEY (branch, reader, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
@@ -679,14 +701,20 @@ CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
 -- head seq, whether it is stale upstream, and the position at which either
 -- last changed, 0 for a row that has not changed since its instance was
 -- first registered. A position is a counter of this store's own, which a
--- reading space pulls from.
+-- reading space pulls from. stale_position is the position at which stale
+-- last changed, which a reader row that holds paths is told at, and
+-- known_position the position the last write that kept stale_position gave
+-- the row: a row whose position differs was moved by a build that does not
+-- keep it, and is told at its position.
 CREATE TABLE IF NOT EXISTS currency_export (
-  branch    TEXT    NOT NULL,
-  id        TEXT    NOT NULL,
-  scope_key TEXT    NOT NULL,
-  head      INTEGER NOT NULL,
-  stale     INTEGER NOT NULL,
-  position  INTEGER NOT NULL,
+  branch         TEXT    NOT NULL,
+  id             TEXT    NOT NULL,
+  scope_key      TEXT    NOT NULL,
+  head           INTEGER NOT NULL,
+  stale          INTEGER NOT NULL,
+  position       INTEGER NOT NULL,
+  stale_position INTEGER,
+  known_position INTEGER,
   PRIMARY KEY (branch, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_export_position
@@ -1356,10 +1384,15 @@ export type DocumentCacheEntry = {
  * replay a rebuild pays where the cache did not shorten it. */
 export type DocumentCacheStats = {
   /** Reads served from the cache. A read that resolved to a stored revision
-   * lands in this or in `misses`. A read of an entity that has no revision
-   * at all moves neither. */
+   * lands in this, in `heldHits` or in `misses`. A read of an entity that
+   * has no revision at all moves none of them. */
   hits: number;
 
+  /** Reads the cache did not serve that took the copy a reader still holds
+   * ({@link Engine.heldDocuments}), decoding and rebuilding nothing. */
+  heldHits: number;
+
+  /** Reads that decoded or rebuilt the revision. */
   misses: number;
   evictions: number;
 
@@ -1460,10 +1493,11 @@ export type Engine = {
 
   /**
    * The decoded copy of each durable revision that a reader still holds,
-   * whether or not {@link Engine.documentCache} still caches it. A read that
-   * decodes a revision again takes the held copy instead of its own, so
-   * readers that hold the same revision, such as the memory server's
-   * sessions watching the same documents, hold one copy between them.
+   * whether or not {@link Engine.documentCache} still caches it. A read the
+   * cache does not serve takes the held copy in place of decoding the
+   * revision, so readers that hold the same revision, such as the memory
+   * server's sessions watching the same documents, hold one copy between
+   * them, and a walk over documents a session holds decodes none of them.
    */
   heldDocuments: HeldDocuments<EntityDocument>;
 
@@ -2664,6 +2698,38 @@ const dropCurrencyRecordsBeforeDecides = (database: Database): void => {
 };
 
 /**
+ * Gives the tables of a currency index laid out before its rows held paths
+ * the columns for them: the paths of a read and of a vouch row, and for a
+ * reading space's registration its paths, its own seq and position, the
+ * position of an instance's staleness and the readers' second cursor. A row
+ * without them covers the whole document, or is told as a registration of
+ * the whole document is, which is what every row of such an index means, so
+ * no record is dropped. One guard per column, as
+ * `migrateCommitWaveCarriage()` keeps one.
+ */
+const migrateCurrencyRowPaths = (database: Database): void => {
+  const columns: Array<[table: string, column: string, type: string]> = [
+    ["currency_read", "paths", "TEXT"],
+    ["currency_vouch", "paths", "TEXT"],
+    ["currency_reader", "paths", "TEXT"],
+    ["currency_reader", "seq", "INTEGER"],
+    ["currency_reader", "position", "INTEGER"],
+    ["currency_export", "stale_position", "INTEGER"],
+    ["currency_export", "known_position", "INTEGER"],
+    ["currency_cursor", "readers_seq", "INTEGER"],
+  ];
+  for (const [table, column, type] of columns) {
+    if (!hasColumn(database, table, column)) {
+      database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type};`);
+    }
+  }
+  database.exec(`
+CREATE INDEX IF NOT EXISTS idx_currency_reader_position
+  ON currency_reader (branch, position);
+`);
+};
+
+/**
  * Brings a store's tables to the current schema: drops the layouts the schema
  * replaces, creates whatever it lacks, and migrates what remains.
  */
@@ -2682,6 +2748,7 @@ const prepareSchema = (database: Database): void => {
   migrateExecutionOutboxPayloadEncoding(database);
   migrateSchedulerObservationTablesToBasis(database);
   migrateIntegratedOperationIds(database);
+  migrateCurrencyRowPaths(database);
 };
 
 /**
@@ -2763,6 +2830,7 @@ export const open = async (
     documentCacheMaxEntries,
     documentCacheStats: {
       hits: 0,
+      heldHits: 0,
       misses: 0,
       evictions: 0,
       patchReplays: 0,
@@ -3314,9 +3382,18 @@ const readStateForScopeKey = (
   );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
+  // A copy is recorded only of a durable revision
+  // (`cacheDocumentForRevision()`), so a row a commit or an external
+  // transaction has yet to make durable finds none here.
+  const held = cached === undefined
+    ? engine.heldDocuments.get(cacheKey)
+    : undefined;
   if (cached !== undefined) {
     engine.documentCacheStats.hits++;
     document = cached.document;
+  } else if (held !== undefined) {
+    engine.documentCacheStats.heldHits++;
+    document = held;
   } else {
     engine.documentCacheStats.misses++;
     let weight = storedByteLength(row.data);
@@ -3373,17 +3450,17 @@ export type PendingStreamEventDoc = {
   eventWatermark: number;
 };
 
+/** The ids of the stream sidecar docs, as a range of the `head` table's key. */
+const STREAM_ENTRIES_DOC_ID_RANGE = prefixRange(STREAM_ENTRIES_DOC_PREFIX);
+
 /**
  * Scan the space's stream sidecar docs for undelivered events (Phase 3;
- * serving-loop.md §6 step 4). Cost, stated honestly (review 2026-08-11,
- * n1): the head query is a branch-wide scan filtered by the
- * `of:stream-events:` prefix — under SQLite's default collation a LIKE
- * prefix does NOT use the (branch, id, scope_key) primary key — so the
- * scan is bounded by the branch's HEAD COUNT, with a per-sidecar state
- * read on top. And it is not activation-only: the SpaceServer calls it
- * at activation, per drain, at park evaluation, and at wave-close. If
- * head counts make this hot, the fix is an indexed sidecar registry (or
- * `GLOB`/range bounds that can use the PK), not a comment. Entries at
+ * serving-loop.md §6 step 4). The head query reads the range of ids the
+ * `of:stream-events:` prefix selects off the `(branch, id, scope_key)`
+ * primary key, so its cost is bounded by the number of sidecar heads, with
+ * a state read per sidecar on top, and not by the branch's head count. That
+ * matters because it is not activation-only: the SpaceServer calls it at
+ * activation, per drain, at park evaluation, and at wave-close. Entries at
  * or below the watermark — and consequenced entries above it, which a
  * budget-exhausted wave left durable but processed — are excluded by
  * the idempotency rule (events.md §4).
@@ -3396,10 +3473,10 @@ export const selectPendingStreamEventDocs = (
   const heads = engine.prepare(`
 SELECT id, scope_key
 FROM head
-WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
+WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
 `).all({
       branch,
-      prefix: `${STREAM_ENTRIES_DOC_PREFIX}%`,
+      ...STREAM_ENTRIES_DOC_ID_RANGE,
     }) as Array<{ id: string; scope_key: string }>;
   const pending: PendingStreamEventDoc[] = [];
   for (const head of heads) {
@@ -10197,6 +10274,200 @@ export const patchOverlapsNonRecursiveRead = (
   );
 };
 
+/** Why the revisions of one instance above a seq touched every path. */
+export type RevisionsTouchedWholeReason =
+  /** One of them is a `set`, which replaced the document. */
+  | "set"
+  /** One of them is a `delete`. */
+  | "delete"
+  /** The instance did not exist at the seq, so one of them made it. */
+  | "first"
+  /** One of them holds an operation whose paths cannot be read. */
+  | "unreadable"
+  /** They pass the bound on the revisions or the bytes of patch data read. */
+  | "revisions";
+
+/** What the revisions of one instance above a seq wrote. */
+export type RevisionsTouched =
+  /** One of them touched every path. `seq` is the newest such revision. */
+  | { whole: true; seq: number; reason: RevisionsTouchedWholeReason }
+  | {
+    whole: false;
+
+    /**
+     * The first component of each path touched, `""` for the document's
+     * root, each with the seq of the newest revision that touched a path
+     * that begins with it.
+     */
+    roots: ReadonlyMap<string, number>;
+
+    /**
+     * Returns the seq of the newest revision that touched a path matching
+     * `path`, read deep or `shallow`, or `undefined` when none did. The
+     * match is the one that decides whether a commit's read of `path`
+     * conflicts with a stored patch (`findConflictSeq()`).
+     */
+    newestMatching(
+      path: readonly string[],
+      shallow: boolean,
+    ): number | undefined;
+  };
+
+/**
+ * The newest seqs of the revisions {@link revisionsTouchedSince} is asked
+ * about, newest first, at most `:revisions`: one more than its bound, so
+ * that a long history is not read to find that it passes the bound.
+ */
+const SELECT_REVISIONS_TOUCHED_SEQS = `
+SELECT DISTINCT seq
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC
+LIMIT :revisions
+`;
+
+/**
+ * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound.
+ */
+const SELECT_REVISIONS_TOUCHED_BYTES = `
+SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+  AND op = 'patch'
+`;
+
+/** The revisions {@link revisionsTouchedSince} reads, newest first. */
+const SELECT_REVISIONS_TOUCHED = `
+SELECT seq, op, CASE WHEN op = 'patch' THEN data END AS data
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC, op_index DESC
+`;
+
+/** The operation of the newest revision of an instance at or below a seq. */
+const SELECT_OP_AT_OR_BELOW = `
+SELECT op
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq <= :seq
+ORDER BY seq DESC, op_index DESC
+LIMIT 1
+`;
+
+/**
+ * Returns what the revisions of the instance `(id, scopeKey)` on the default
+ * branch above `afterSeq`, and at or below `throughSeq` where it is given,
+ * wrote, or `undefined` when there are none. A `set`, a `delete`, a revision
+ * of an instance that did not exist at `afterSeq`, and an operation whose
+ * paths cannot be read each touch every path. `limit` bounds the revisions
+ * and the bytes of patch data read, past which every path is returned as
+ * touched.
+ *
+ * The paths are indexed as `findConflictSeq()` indexes a commit's: a patch's
+ * leaf paths for a deep read, and those with the parent of a key an operation
+ * adds or removes for a shallow one. A stored patch at an array index is
+ * matched as that function matches it (08-conflict-granularity.md).
+ */
+export const revisionsTouchedSince = (
+  engine: Engine,
+  options: {
+    id: string;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    limit: { revisions: number; bytes: number };
+  },
+): RevisionsTouched | undefined => {
+  const params = {
+    branch: DEFAULT_BRANCH,
+    id: options.id,
+    scope_key: options.scopeKey,
+    after_seq: options.afterSeq,
+    through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+  };
+  const seqs = engine.prepare(SELECT_REVISIONS_TOUCHED_SEQS).all({
+    ...params,
+    revisions: options.limit.revisions + 1,
+  }) as Array<{ seq: number }>;
+  if (seqs.length === 0) return undefined;
+  const newest = seqs[0].seq;
+  if (seqs.length > options.limit.revisions) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
+    params,
+  ) as { bytes: number };
+  if (bytes > options.limit.bytes) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
+    { seq: number; op: string; data: string | null }
+  >;
+  const indexes: PatchIndexes = {
+    leaves: new TouchedPathIndex(),
+    shapes: new TouchedPathIndex(),
+  };
+  const roots = new Map<string, number>();
+  for (const { seq, op, data } of rows) {
+    if (op === "set" || op === "delete") {
+      return { whole: true, seq, reason: op };
+    }
+    if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
+    let patches: PatchOp[];
+    let touched: Array<{ leaves: string[][]; shapes: string[][] }>;
+    // A revision whose operations do not decode, or name a kind or a path
+    // this build does not read, says nothing of where it wrote, which is an
+    // answer here: it touched every path.
+    try {
+      patches = decodeStoredPatchList(data);
+      touched = patches.map((patch) => {
+        const leaves = touchedLeafPathsForPatch(patch);
+        return { leaves, shapes: touchedPathsForPatch(patch, leaves) };
+      });
+    } catch {
+      return { whole: true, seq, reason: "unreadable" };
+    }
+    for (const { leaves, shapes } of touched) {
+      for (const path of leaves) {
+        indexes.leaves.add(path, seq);
+        const root = path[0] ?? "";
+        if (!roots.has(root)) roots.set(root, seq);
+      }
+      for (const path of shapes) indexes.shapes.add(path, seq);
+    }
+  }
+  const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
+    branch: params.branch,
+    id: params.id,
+    scope_key: params.scope_key,
+    seq: params.after_seq,
+  }) as { op: string } | undefined;
+  if (before === undefined || before.op === "delete") {
+    return { whole: true, seq: rows[rows.length - 1].seq, reason: "first" };
+  }
+  return {
+    whole: false,
+    roots,
+    newestMatching: (path, shallow) =>
+      newestPatchConflict(indexes, path, shallow) ?? undefined,
+  };
+};
+
 const touchedPathsForPatch = (
   patch: PatchOp,
   leaves: string[][] = touchedPointerPaths(patch),
@@ -11202,8 +11473,12 @@ const toBranchState = (row: BranchRow): BranchState => ({
  * what one decodes to does not change while the process runs. The shape in the
  * key covers the part of that which is cheap to cover — a row replaced by
  * something of a different size — and so keeps the engine's validate-on-decode
- * meaningful against it (`v2-engine-validation.test.ts`). A database that was
- * already wrong when it was opened is caught by the first decode either way.
+ * meaningful against it (`v2-engine-validation.test.ts`). A row replaced in
+ * place by something of the same op and size is not decoded, and so not
+ * validated, while the cache holds its revision or a reader holds the copy
+ * of it (`Engine.heldDocuments`), which the same key names. A database that
+ * was already wrong when it was opened is caught by the first decode either
+ * way.
  */
 const documentCacheKey = (
   branch: BranchName,

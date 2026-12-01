@@ -99,6 +99,23 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/iframe-verb-list-state-items-break.md",
   },
   {
+    // The result schema of every pattern began to keep the opaque markers
+    // its author declared, so that a reader through the stored schema stops
+    // at them. This pattern is the one in the tree that declares such an
+    // output: a listing row's `topic`, and the `topic` a `select` or
+    // `mention` event carries, are `OpaqueCell<TopicFields>`. The value
+    // stored at each is a link under both contracts.
+    pattern: "examples/indexed-topics/main.tsx",
+    baselines: [
+      "20261119T054010Z-A5kPXT8HMOVgEjSu",
+      "20261126T123946Z-B2EbUjMkHE8AKG93",
+    ],
+    paths: ["result.select.topic", "result.selected", "result.titles.result"],
+    reason:
+      "a pattern's stored result schema keeps its opaque positions, so a reader is handed a reference where the pattern declares one",
+    record: "docs/history/stored-result-schema-keeps-opaque-break.md",
+  },
+  {
     // The profile gained its owner-protected share inbox pointer (`inbox`,
     // optional, undefaulted). The picker consumes a stored profile, and the
     // proof compares the new property's `ifc` label against a baseline that
@@ -331,66 +348,21 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20260819T172917Z-ocrU646RD4YKITBc",
     ],
     paths: [
-      "result.mentionable[].mention",
-      "result.crossrefs[].fid",
-      "result.crossrefs[].commentCount",
-      "result.index[].fid",
-      "result.index[].createdBy",
-      "result.mentionable[].addComment",
-      // The unsigned caller retires: `agentName` is required on every verb, and the display-name mirrors that path filled go with it.
-      "result.myName",
-      "result.crossrefs[].topic",
-      "result.mentionable[].crossrefs",
-      "result.mentionable[].links",
-      "result.topics[].addComment",
-      "result.topics[].crossrefs",
-      "result.topics[].links",
-      "result.topics[].createdBy",
-      "result.index[].topic",
-      "result.crossrefs[].title",
-      "result.topics[].mention",
-      // The paths from here on are recorded in
-      // `docs/history/pattern-compat-every-issue-paths.md`, which names the
-      // recorded change each one comes from.
-      "result.setMyName",
       "result.addTopic.agentName",
-      "result.crossrefs[].referencedBy",
-      "result.crossrefs[].refsOut",
-      "result.mentionable[].addLink",
-      "result.mentionable[].body",
-      "result.mentionable[].commentCount",
-      "result.mentionable[].comments",
-      "result.mentionable[].createdAt",
-      "result.mentionable[].createdByName",
-      "result.mentionable[].lastActivityAt",
-      "result.mentionable[].setBody",
-      "result.topics[].addLink",
-      "result.topics[].comments",
-      "result.topics[].createdByName",
-      "result.topics[].setBody",
-      "result.index[].referencedBy",
-      "result.index[].refsOut",
-      "result.index[].commentCount",
-      "result.index[].lastActivityAt",
-      "result.crossrefs[].createdAt",
-      "result.crossrefs[].lastActivityAt",
-      "result.crossrefs[].referencedByLinks",
-      "result.crossrefs[].refsOutLinks",
-      "result.mentionable[].mentioned",
-      "result.mentionable[].mentions",
-      "result.mentionable[].referencedBy",
-      "result.mentionable[].references",
-      "result.mentionable[].unmention",
-      "result.topics[].mentioned",
-      "result.topics[].referencedBy",
-      "result.topics[].references",
-      "result.topics[].unmention",
+      "result.crossrefs",
+      "result.index",
+      "result.mentionable",
+      "result.myName",
+      "result.setMyName",
+      "result.topics",
     ],
     reason:
       "Two accepted breaks on one pattern: the reference-graph rebuild on cell " +
       "identity (docs/history/topics-crossref-identity-break.md), and the " +
       "demand narrowing recorded below." +
-      " The further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md.",
+      " The further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md." +
+      " Over these baselines the entry also forgives the listings read " +
+      "as rows of the collection and the removed outputs (docs/history/topics-collection-board-rework-break.md).",
     record: "docs/history/topics-demand-narrowing-break.md",
   },
   {
@@ -407,18 +379,10 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20260831T174843Z-iQFp3QQPN2zAkRuJ",
     ],
     paths: [
-      // The published mention universe stopped carrying the topics' own
-      // surface: a row is two strings and an unread `piece` reference,
-      // because every field a row carries by value ships to every reader
-      // of the universe.
-      "result.mentionable[].body",
-      "result.mentionable[].mentions",
-      // The paths from here on are recorded in
-      // `docs/history/pattern-compat-every-issue-paths.md`, which names the
-      // recorded change each one comes from.
-      "result.mentionable[].commentCount",
-      "result.mentionable[].createdAt",
-      "result.mentionable[].lastActivityAt",
+      "result.crossrefs",
+      "result.index",
+      "result.mentionable",
+      "result.topics",
     ],
     reason:
       "The board's mention universe became a derived index of two-string " +
@@ -426,34 +390,116 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "`mentionable` stopped carrying a topic's own surface. Wired to the " +
       "raw topics list it multiplied every topic's resume into every " +
       "sibling topic under document-granular delivery." +
-      " The further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md.",
+      " The further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md." +
+      " Over these baselines the entry also forgives the listings read " +
+      "as rows of the collection and the removed outputs (docs/history/topics-collection-board-rework-break.md).",
     record: "docs/history/topics-mentionable-index-break.md",
   },
   {
-    // Another entry for this pattern, since no baseline here appears in any
-    // entry above.
+    // A THIRD entry for this pattern, for the reason the second gives: no
+    // baseline here appears in either entry above.
     //
-    // The collection board (#10025) merged and was reverted the same day,
-    // before any board had been migrated to it: the rollout is to start with
-    // a test migration of the real board. The baselines it recorded stay, as
-    // every baseline does, and the list-based board lacks the two outputs
-    // only the collection board published.
+    // The board's `adoptTopics` verb goes. An existing board moves to the
+    // collection by being recreated on a fresh board rather than by adopting
+    // its list in place, so nothing fills the list the verb read. Only the
+    // baselines recorded while the collection board was in review carry it.
     pattern: "apps/topics/main.tsx",
     baselines: [
       "20261121T012444Z-Q-VeHQzYK_RuIsiV",
       "20261124T004805Z-dOfO6DiHwzroh4ML",
       "20261124T022719Z-cuWchNVcu3UjvKbz",
+    ],
+    paths: [
+      "argument.names.*",
+      "result.adoptTopics",
+      "result.backfillNames",
+      "result.crossrefIndex",
+      "result.crossrefs",
+      "result.index",
+      "result.mentionable",
+      "result.namesTable",
+      "result.topics",
+    ],
+    reason:
+      "The board's `adoptTopics` verb, which added the topics of its legacy " +
+      "`topics` list to its collection a batch at a time, is removed with " +
+      "that list: an existing board moves by export and recreate on a fresh " +
+      "board (scripts/topics-recreate.ts), which files every topic through " +
+      "`addTopic`." +
+      " Over these baselines the entry also forgives the listings read " +
+      "as rows of the collection, the removed outputs, and the names map's " +
+      "entries declared opaque cells (docs/history/topics-collection-board-rework-break.md).",
+    record: "docs/history/topics-adopt-topics-removal-break.md",
+  },
+  {
+    // Another entry for this pattern, since no baseline here appears in
+    // any entry above.
+    pattern: "apps/topics/main.tsx",
+    baselines: [
+      "20260831T204059Z-uEXtaGmcEP_6UKf5",
+      "20260905T021503Z-DBE_bqVhJLAC2xLu",
+      "20260906T062722Z-0jmNYAl_gIAvj6Il",
+      "20260909T185031Z-cUIuvNC9tjDj1hj7",
+      "20260911T180754Z-mcI7bUFztYae79gW",
+      "20260917T201944Z-o5fGzxpJS4nKBlkb",
+      "20260919T225206Z-z3VSL3ZeRKnVyBC6",
+      "20260928T194610Z-uB4Ov1bPSGq1mXsb",
+      "20261016T163241Z-Q8-Taj7gXOlnwRXK",
+      "20261025T215338Z-ol0JAjMdwsk5vRf8",
+      "20261026T170611Z-cF7cp9RQMMNgk5Ot",
+      "20261026T191652Z-3eqQH6Rc3kKScHsH",
+      "20261028T062707Z-a_ANal7eIYhFgjpw",
+      "20261116T101719Z-Zqv9KWRXIFiT6NzA",
+      "20261119T222839Z-2u2jDWMPde3-uaMj",
+      "20261120T005219Z-bkx1Lzxb-FWGVc3X",
       "20261127T211045Z-SHh6SYdUFFjNXDlq",
       "20261127T214607Z-Kt6a6Ck-dT6ognZ2",
     ],
-    paths: ["result.adoptTopics", "result.board"],
+    paths: [
+      "argument.names.*",
+      "result.backfillNames",
+      "result.crossrefIndex",
+      "result.crossrefs",
+      "result.index",
+      "result.mentionable",
+      "result.namesTable",
+      "result.topics",
+    ],
     reason:
-      "The board that holds its topics in an indexed collection (#10025) was " +
-      "reverted to the list-based board the day it merged, to be rolled out " +
-      "after a test migration of the team's board. Its `board` handle and " +
-      "the `adoptTopics` verb it carried while in review exist only on the " +
-      "collection board.",
-    record: "docs/history/topics-indexed-collection-rollback.md",
+      "The board's `topics`, `index` and `mentionable` are the rows of one " +
+      "query over its collection, absent until that query has returned, so " +
+      "none is required. `namesTable` and `backfillNames` go: a counter " +
+      "numbers every topic at its create and the collection's number " +
+      "column finds one. `crossrefs` and `crossrefIndex` go too, since a " +
+      "topic asks the collection for its own backlinks. A board on this " +
+      "pattern is a fresh recreate, so no deployed board holds what these " +
+      "outputs published. The names map's entries are declared opaque " +
+      "cells of a topic where they were `unknown`: an entry is stored as a " +
+      "link under either declaration, so no stored map reads differently.",
+    record: "docs/history/topics-collection-board-rework-break.md",
+  },
+  {
+    // Another entry for this pattern, since no baseline here appears in any
+    // entry above.
+    //
+    // A pattern's result schema began to keep the opaque markers its author
+    // declared (#10321) after this baseline was recorded. The board declares
+    // each listing row's `topic` and `piece` an opaque cell of a topic, so
+    // its result schema now marks those positions, which this baseline
+    // recorded without the marker. The value stored at each is a link under
+    // both contracts.
+    pattern: "apps/topics/main.tsx",
+    baselines: ["20261130T045659Z-XJ4wlEAAlEMMKfxq"],
+    paths: [
+      "result.index[].piece",
+      "result.index[].topic",
+      "result.mentionable[].piece",
+      "result.topics[].piece",
+      "result.topics[].topic",
+    ],
+    reason:
+      "a pattern's stored result schema keeps its opaque positions, so a reader is handed a reference where the board declares one: each listing row's `topic` and `piece`",
+    record: "docs/history/stored-result-schema-keeps-opaque-break.md",
   },
   {
     // One entry per (pattern, BASELINE) pair, and that is a requirement
@@ -489,7 +535,6 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20260819T172917Z-K_8fL8hZtM4xYV7V",
     ],
     paths: [
-      "argument.boardCrossrefs",
       "result.crossrefs",
       "result.addLink.kind",
       // The unsigned caller retires: a comment always carries a structured author now, so the mirror beside it goes.
@@ -771,6 +816,9 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261124T022719Z-cg22DBWo12zs2ZvG",
       "20261124T221007Z-69p6VS7_JPJTgrZg",
       "20261127T211045Z-bY22_7B0dqerK1Os",
+      "20261129T013934Z-ib0rp4klLpMNwIxJ",
+      "20261201T014356Z-fDUcArNLKV5_2TOI",
+      "20261201T031844Z-R_48bRxveTrkuvYF",
     ],
     paths: ["argument.createdByName", "argument.comments[].authorName"],
     reason: "The legacy author-name keys are declared `string` rather than " +

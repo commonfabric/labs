@@ -6,6 +6,7 @@ import {
   COST_RULE,
   costSeconds,
   daysBetween,
+  daysHeld,
   emptyContext,
   emptyState,
   flakeCounts,
@@ -19,7 +20,7 @@ import {
   parseContext,
   percentile90,
   readCostsForward,
-  readDisagreementsForward,
+  readFailuresForward,
   readNewRealTestFailuresForward,
   renameInContext,
   sampledPercentile90,
@@ -44,6 +45,7 @@ import {
 import {
   type CiJob,
   type Disagreement,
+  type TestFailure,
   type TestIdentity,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
@@ -2726,6 +2728,181 @@ describe("renameInContext()", () => {
   });
 });
 
+describe("the failures on main a state keeps", () => {
+  const JOB: CiJob = { runId: "11", runAttempt: 1, job: "Test (1/8)" };
+
+  /** A failure on main on `day` at `commit`. */
+  function failure(day: string, commit = "c1"): TestFailure {
+    return { day, commit, failed: { place: "main" } };
+  }
+
+  it("names the commit, the order and the run of a failure on main", () => {
+    const state = stateFrom([
+      saw("fail", { commit: "c1", seed: 7, ci: JOB }),
+      saw("pass", { commit: "c2", seed: 7, ci: JOB }),
+    ]);
+    expect(state.mainFailures).toEqual([{
+      day: "2026-08-20",
+      commit: "c1",
+      seed: 7,
+      failed: { place: "main", ci: JOB },
+    }]);
+  });
+
+  it("keeps none for a pass, nor for a failure off main", () => {
+    const state = stateFrom([
+      saw("pass", { commit: "c1" }),
+      saw("fail", { commit: "c2", place: "pr", source: "branch" }),
+      saw("fail", { commit: "c3", place: "local", source: "someone" }),
+    ]);
+    expect(state.mainFailures).toBeUndefined();
+  });
+
+  it("keeps a failure that is also part of a disagreement", () => {
+    const state = stateFrom([
+      saw("fail", { commit: "c1", ci: JOB }),
+      saw("pass", { commit: "c1", ci: { ...JOB, runAttempt: 2 } }),
+    ]);
+    expect(state.disagreements?.length).toBe(1);
+    expect(state.mainFailures?.map((held) => held.commit)).toEqual(["c1"]);
+  });
+
+  it("keeps a failure continuing one at an earlier commit", () => {
+    const state = stateFrom([
+      saw("fail", { commit: "c1", day: "2026-08-19" }),
+      saw("fail", { commit: "c2", day: "2026-08-20" }),
+    ]);
+    expect(state.mainFailures).toEqual([
+      failure("2026-08-19", "c1"),
+      failure("2026-08-20", "c2"),
+    ]);
+  });
+
+  it("keeps a failure that many branches share", () => {
+    // A flaky test fails wherever it runs, which is how a broken environment
+    // looks as well.
+    const state = stateFrom([
+      ...["a", "b", "c", "d", "e", "f"].map((source) =>
+        saw("fail", { commit: source, place: "pr", source })
+      ),
+      saw("fail", { commit: "c1" }),
+    ]);
+    expect(state.mainFailures?.map((held) => held.commit)).toEqual(["c1"]);
+  });
+
+  it("keeps none from a run that failed a crowd of tests", () => {
+    const crowd = (commit: string, size: number) =>
+      Array.from(
+        { length: size },
+        (_, at) =>
+          saw("fail", {
+            commit,
+            test: { ...TEST, n: `test ${at}` },
+          }),
+      );
+    const few = MASS_FAILURE_MIN_IDENTITIES - 1;
+    const states = foldObservations([
+      ...crowd("small", few),
+      ...crowd("large", few + 1),
+    ]);
+    for (const state of states.values()) {
+      expect((state.mainFailures ?? []).map((held) => held.commit)).not
+        .toContain("large");
+    }
+    expect(
+      [...states.values()].filter((state) => state.mainFailures !== undefined)
+        .length,
+    ).toBe(few);
+  });
+
+  it("keeps none from a run whose crowd arrives over several batches", () => {
+    // All of them were failing already, so the second run breaks none newly.
+    const size = MASS_FAILURE_MIN_IDENTITIES + 10;
+    const batch = (commit: string, from: number, to: number) =>
+      Array.from(
+        { length: to - from },
+        (_, at) =>
+          saw("fail", { commit, test: { ...TEST, n: `test ${from + at}` } }),
+      );
+    const fold = (...pieces: Observation[][]) => {
+      const context = emptyContext();
+      let states = new Map<string, IdentityState>();
+      for (const piece of pieces) {
+        states = foldObservations(piece, { context, prior: states });
+      }
+      return new Set(
+        [...states.values()].flatMap((state) =>
+          (state.mainFailures ?? []).map((held) => held.commit)
+        ),
+      );
+    };
+    const few = MASS_FAILURE_MIN_IDENTITIES - 1;
+    const earlier = batch("c1", 0, few);
+    expect(fold(
+      earlier,
+      batch("c2", 0, few),
+      batch("c2", few, size - 5),
+      batch("c2", size - 5, size),
+    )).toEqual(new Set(["c1"]));
+    expect(fold(earlier, batch("c2", 0, few))).toEqual(new Set(["c1", "c2"]));
+  });
+
+  it("keeps the newest ten, oldest first", () => {
+    const day = (at: number) => `2026-08-${String(at).padStart(2, "0")}`;
+    const state = stateFrom(
+      Array.from(
+        { length: 12 },
+        (_, at) => saw("fail", { day: day(at + 1), commit: `c${at}` }),
+      ),
+    );
+    expect(state.mainFailures?.map((held) => held.day)).toEqual(
+      Array.from({ length: 10 }, (_, at) => day(at + 3)),
+    );
+  });
+
+  it("ages them over the flake window", () => {
+    const state = emptyState();
+    state.mainFailures = [failure("2026-06-01"), failure("2026-08-01")];
+    trimWindows(state, "2026-08-20");
+    expect(state.mainFailures).toEqual([failure("2026-08-01")]);
+    trimWindows(state, "2026-12-01");
+    expect(state.mainFailures).toBeUndefined();
+  });
+
+  it("moves those of the days that move, and keeps the rest", () => {
+    const from = emptyState();
+    const into = emptyState();
+    from.mainFailures = [
+      failure("2026-08-01", "a"),
+      failure("2026-08-10", "b"),
+    ];
+    into.mainFailures = [failure("2026-08-05", "c")];
+    expect(daysHeld(from)).toEqual(new Set(["2026-08-01", "2026-08-10"]));
+    moveHistory(from, into, (day) => day < "2026-08-05");
+    expect(from.mainFailures).toEqual([failure("2026-08-10", "b")]);
+    expect(into.mainFailures).toEqual([
+      failure("2026-08-01", "a"),
+      failure("2026-08-05", "c"),
+    ]);
+  });
+
+  it("reads forward only those a stored state holds that read as one", () => {
+    const state = emptyState();
+    Object.assign(state, {
+      mainFailures: [
+        failure("2026-08-01"),
+        { ...failure("2026-08-02"), failed: { place: "elsewhere" } },
+        "not one",
+      ],
+    });
+    readFailuresForward(state);
+    expect(state.mainFailures).toEqual([failure("2026-08-01")]);
+    Object.assign(state, { mainFailures: "not a list" });
+    readFailuresForward(state);
+    expect(state.mainFailures).toBeUndefined();
+  });
+});
+
 describe("the disagreements a state keeps", () => {
   /** The job of attempt `attempt` of workflow run `run`. */
   function job(run: string, attempt = 1): CiJob {
@@ -2864,10 +3041,10 @@ describe("the disagreements a state keeps", () => {
         "not one",
       ],
     });
-    readDisagreementsForward(state);
+    readFailuresForward(state);
     expect(state.disagreements).toEqual([local("2026-08-01")]);
     Object.assign(state, { disagreements: "not a list" });
-    readDisagreementsForward(state);
+    readFailuresForward(state);
     expect(state.disagreements).toBeUndefined();
   });
 
@@ -2879,7 +3056,7 @@ describe("the disagreements a state keeps", () => {
       { ...pending, ci: job("51") },
       { ...pending, ci: { ...job("52"), runAttempt: 0 } },
     ];
-    readDisagreementsForward(state);
+    readFailuresForward(state);
     expect(state.pendingMain).toEqual([{ ...pending, ci: job("51") }, pending]);
   });
 

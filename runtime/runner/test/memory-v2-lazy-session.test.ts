@@ -33,6 +33,7 @@ function entityListingStorage(
         session: {
           subscribeTermination: () => () => {},
           subscribeServerSeq: () => () => {},
+          endOnServer: () => Promise.resolve(),
           ...session,
         } as never,
       }),
@@ -90,6 +91,7 @@ describe("Memory v2 lazy session creation", () => {
           session: {
             subscribeTermination: () => () => {},
             subscribeServerSeq: () => () => {},
+            endOnServer: () => Promise.resolve(),
           } as never,
         });
       },
@@ -141,6 +143,7 @@ describe("Memory v2 lazy session creation", () => {
           session: {
             subscribeTermination: () => () => {},
             subscribeServerSeq: () => () => {},
+            endOnServer: () => Promise.resolve(),
           } as never,
         });
       },
@@ -175,6 +178,7 @@ describe("Memory v2 lazy session creation", () => {
           session: {
             subscribeTermination: () => () => {},
             subscribeServerSeq: () => () => {},
+            endOnServer: () => Promise.resolve(),
             transact: (commit: { operations: { id: URI }[] }) => {
               commits += 1;
               return Promise.resolve(
@@ -230,6 +234,7 @@ describe("Memory v2 lazy session creation", () => {
           session: {
             subscribeTermination: () => () => {},
             subscribeServerSeq: () => () => {},
+            endOnServer: () => Promise.resolve(),
             transact: (commit: { operations: { id: URI }[] }) => {
               commits += 1;
               return Promise.resolve(
@@ -284,6 +289,7 @@ describe("Memory v2 lazy session creation", () => {
           session: {
             subscribeTermination: () => () => {},
             subscribeServerSeq: () => () => {},
+            endOnServer: () => Promise.resolve(),
             transact: (commit: { operations: { id: URI }[] }) => {
               commits += 1;
               return Promise.resolve(

@@ -1,15 +1,15 @@
 import {
   action,
   cellFromUrl,
-  type ComparableCell,
   computed,
   Default,
-  equals,
   type FabricBytes,
   handler,
+  type IndexedCollections,
   type JSONSchema,
   lift,
   NAME,
+  type OpaqueCell,
   pattern,
   type PerSession,
   type ReadonlyCell,
@@ -411,13 +411,16 @@ export interface TopicInput {
 
   /** How many comments there are to read, retracted ones excluded. The verb
    * that adds or retracts a comment keeps it in the same write, so the
-   * board's index reads it without running the topic. */
+   * board's index reads it without running the topic. A writer on an older
+   * topic module does not keep it, so the stored count is current once every
+   * writer runs this one. */
   commentCount?: Writable<number | Default<0>>;
 
   /** The newest of creation, the last body save, the last rename, and every
    * comment's and link's stamps, edits and retractions included. The verb that
    * makes a stamp keeps it in the same write, so the board's index reads it
-   * without running the topic. */
+   * without running the topic. A writer on an older topic module does not
+   * keep it, so the stored time is current once every writer runs this one. */
   lastActivityAt?: Writable<number | Default<0>>;
 
   /** The board's mention universe — what the body editor autocompletes
@@ -460,37 +463,21 @@ export interface TopicInput {
    * reference outside a sentence is just a link in a list. */
   mentioned?: Writable<unknown[] | Default<[]>>;
 
-  /** The board's mention pivot, one row per topic. A topic reads its own row
-   * out of it and nothing else; see `backlinksOf`. Absent, a topic simply shows
-   * no inbound references.
-   *
-   * Readable, not writable: the pivot is the board's derivation, and a topic
-   * has no business writing into it. Declaring the narrower cell says so where
-   * a reader can see it, rather than leaving it to convention. */
-  boardCrossrefs?: ReadonlyCell<TopicCrossrefRow[] | Default<[]>>;
-
-  /** The board's index of that pivot by topic number, which lets a topic find
-   * its row without reading the others; see `backlinksOf`. Only a shortcut:
-   * the lookup uses it when it is an index of the very pivot `boardCrossrefs`
-   * names and holds this topic's row, and reads the pivot otherwise, so an
-   * absent, stale, or mismatched index costs reads and never changes the
-   * answer. */
-  boardCrossrefIndex?: ReadonlyCell<
-    // deno-lint-ignore ban-types
-    Default<TopicCrossrefIndex, { byName: {} }>
-  >;
+  /** The board's collection of topics. A topic asks it which topics mention
+   * this one, and reads nothing else of it; see `MENTIONED_BY_SQL`. Absent, a
+   * topic simply shows no inbound references. */
+  board?: TopicBoard;
 
   /**
    * The number the board calls this topic by, stored here and published as
-   * the topic's `shortName`. The board's create allocates it over the board's
-   * namespace and passes it in, in the transaction that creates the topic;
-   * `recordName` writes it onto a topic filed before the board numbered
-   * anything. A number is permanent and never reused, so this copy stays the
-   * number the board's namespace holds for the topic.
+   * the topic's `shortName`. The board's create takes the next number from
+   * the board's counter and passes it in, in the transaction that creates the
+   * topic; `recordName` writes one onto a topic created without. A number is
+   * permanent and never reused. The board's collection mirrors this field as
+   * the topic's number, so this is the only place the number is stored.
    *
-   * Absent on a topic nobody has numbered: one filed before the namespace
-   * existed and not yet recorded, and one composed with no board at all. Such
-   * a topic publishes no number and renders without failing.
+   * Absent on a topic nobody has numbered, such as one composed with no board
+   * at all. Such a topic publishes no number and renders without failing.
    *
    * Plain rather than `Writable`, because every reader of it wants the string
    * — the topic's own report of its number, a board's row demand, a mention
@@ -500,10 +487,10 @@ export interface TopicInput {
   shortName?: string;
 }
 
-/** What `recordName` takes: the number the board allocated for this topic. */
+/** What `recordName` takes: the number to store on this topic. */
 export interface RecordNameEvent {
   /**
-   * The number to store, as the board's namespace holds it. Required, and
+   * The number to store. Required, and
    * checked against the name grammar rather than stored as given: a topic has
    * no way to derive its own number, so a caller that could omit this would be
    * asking the topic to invent one.
@@ -548,96 +535,69 @@ export interface TopicMentionRef {
 export type TopicMentionRefMap = Record<string, TopicMentionRef>;
 
 /**
- * What the board's pivot reads from one topic: what it points at, and nothing
- * else. This is the entire cost of deriving the whole graph.
+ * What the board's collection mirrors of a topic: the scalars a card and a
+ * survey show, who filed it, and what it points at.
  *
- * The mentions are CELLS, and the annotation is what makes the answer settle.
- * Declared `unknown` each entry still arrives as a link — the proxy keeps the
- * back-pointer, and `equals` compares it correctly every time — but nothing
- * tells the runtime that the entry is a reference worth tracking, so whether
- * the document behind it has loaded when this runs is a matter of timing. The
- * pivot then computes a different graph on different passes and never
- * converges: the row for a topic that IS mentioned comes back empty, and the
- * idempotency recheck reports differing writes for `mentionedBy`.
- *
- * `ComparableCell` is that missing annotation. It does not change what an entry
- * is, only what the runtime knows to do about it, which is the whole difference
- * between a graph that settles and one that depends on load order.
+ * Everything but `mentions` is state a verb stores, so the collection follows
+ * it whether or not the topic is running. `mentions` is what the topic
+ * derives from its prose, its links and `mentioned`, and reaches the
+ * collection once the topic has computed it.
  */
-export interface TopicMentionSource {
-  mentions: ComparableCell<unknown>[] | Default<[]>;
+export interface TopicMirrored {
+  /** Pieces the `mention` verb recorded. */
+  mentioned?: unknown;
 
-  /** The topic's number, which the pivot files the topic's row under. */
-  shortName?: string;
+  /** Every piece the topic's prose, links and `mentioned` point at. */
+  mentions?: unknown;
 }
 
 /**
- * One row of the board's mention pivot: a topic, and the topics that mention
- * it.
- *
- * ONE ROW PER DISTINCT TOPIC. That is the contract, not a property of the
- * board that happens to hold: the board's `crossrefTable` builds its rows from
- * `distinctByIdentity` over the board, which compares entries by `equals`, so a
- * board listing one topic at two entries — the same link twice, or a link and
- * an alias of it — gets one row for that topic. Nothing downstream dedupes, and
- * a reader finding its row by identity finds exactly one. The pivot's sources
- * come from the same distinct list, so that topic appears once, at its first
- * entry, in the `mentionedBy` of each topic it mentions, and never in its own.
- *
- * Both sides are declared `ComparableCell`, which is the whole design rather
- * than a shortcut. A row holds cell REFERENCES, and a cell declaration is what
- * stops a reader of the table at the reference. `unknown` does not: a query
- * walks through a link it reaches under `unknown` into the document behind it,
- * and every row's topic is a Topic piece, so a Topic's input read under a pivot
- * declared that way carried every Topic's piece document (130 MB of a 135 MB
- * sync on a board of 3,264 topics). Each consumer declares what it wants to see
- * through the references.
+ * The board's topics as an indexed collection: one kind of member, `topics`,
+ * mirrored into the table `topics`, with what each topic points at in the
+ * tables `topics_mentioned` and `topics_mentions`.
  */
-export interface TopicCrossrefRow {
-  /** The topic this row is about. A cell because it is written as a reference
-   * and only ever compared — `equals` takes the raw link. Anything wider
-   * retrieves the piece instead of pointing at it: declared `object`, this
-   * field reads back as the whole expanded topic, `$UI` tree included. */
-  topic: ComparableCell<unknown>;
-  mentionedBy: ComparableCell<unknown>[];
+export type TopicBoard = IndexedCollections<{ topics: TopicMirrored }>;
+
+/**
+ * The topics that mention the topic bound as `:self_cf_link`, in filing
+ * order, up to two hundred of them. A topic that mentions itself is not among
+ * them, and one that mentions it twice is listed once.
+ *
+ * Filing order is the board's: numbered topics by number, then unnumbered
+ * topics in the order they joined the collection, which is the order of the
+ * table's `rowid`.
+ */
+export const MENTIONED_BY_SQL = `
+  SELECT m.member_cf_link AS topic, m.title AS title FROM topics m
+  WHERE m.member_cf_link <> :self_cf_link AND m.member_cf_link IN (
+    SELECT source_cf_link FROM topics_mentioned
+    WHERE target_cf_link = :self_cf_link
+    UNION
+    SELECT source_cf_link FROM topics_mentions
+    WHERE target_cf_link = :self_cf_link)
+  ORDER BY m.number IS NULL, m.number, m.rowid
+  LIMIT 200`;
+
+/**
+ * A row of `MENTIONED_BY_SQL`: a mentioning topic, as an unread reference,
+ * and its title as the collection mirrors it.
+ */
+export interface MentionedByRow {
+  topic: OpaqueCell<TopicSummary>;
+  title: string | null;
 }
 
 /**
- * A pivot row as the board publishes it: a {@link TopicCrossrefRow} and the
- * number of the topic it describes, which the board's index files the row
- * under.
- *
- * A topic declares its pivot through `TopicCrossrefRow`, which carries no
- * number. It never reads one, and a topic wired to a board that publishes no
- * number would otherwise be demanding a string of an open contract.
+ * What a query reports about its failure, or the empty string when it has
+ * not failed. The query writes its failure as a message; anything else is
+ * rendered as `String()` renders it.
  */
-export interface TopicCrossrefNamedRow extends TopicCrossrefRow {
-  /** The number of the topic this row describes, absent for a topic with
-   * none. A hint for finding the row, which never decides whether a row is a
-   * topic's own: that is `equals` on `topic`. */
-  name?: string;
-}
-
-/**
- * The board's mention pivot grouped by topic number: under each number, the
- * pivot's positions whose rows carry it, in pivot order.
- *
- * An element is a position of the pivot named by `source` rather than a copy
- * of a row, so a reader sees the row the pivot holds there now, or nothing at
- * a position past the pivot's current end. The index decides nothing about
- * membership: a reader checks the row it finds is its own.
- */
-export interface TopicCrossrefIndex {
-  /** The pivot the positions belong to. A cell for the reason
-   * `TopicCrossrefRow.topic` is: it is written as a reference and only ever
-   * compared. */
-  source?: ComparableCell<unknown>;
-
-  /** The pivot's positions, by the number their rows carry. A position past
-   * the pivot's current end holds nothing, so a reader compares an element as
-   * a cell before it reads one. */
-  byName: Record<string, TopicCrossrefRow[]>;
-}
+const queryErrorText = (error: unknown): string =>
+  error === undefined || error === null
+    ? ""
+    : error instanceof Error
+    ? error.message
+    : String(error);
 
 /**
  * What the body editor's `@`-mention autocomplete needs of a mention
@@ -712,10 +672,11 @@ export interface TopicSummary {
  * status, labels, or assignees; what a topic grows next is part of the
  * experiment (CT-1878).
  *
- * This is the board-facing projection: the one stored in the tracker's list,
- * and the one a topic's editor autocompletes over through `mentionable`.
+ * This is the shared projection: what a topic publishes to any reader
+ * following a reference to it, and what a plain list of topics holds, such as
+ * a mention universe made of the topics themselves rather than a board's rows.
  * Session-local UI controls are intentionally excluded: a TopicPiece can be
- * followed from a shared list even when the viewer has no matching
+ * followed from a shared reference even when the viewer has no matching
  * session-local cells.
  */
 export interface TopicPiece extends TopicSummary {
@@ -744,6 +705,12 @@ export interface TopicPiece extends TopicSummary {
    * why. */
   shortName?: string;
 
+  /** Who filed the topic, as the create stored it. `createdBy` is this with
+   * a topic that stores no author read as the inert default; this is the
+   * stored value itself, which the board's collection mirrors, and is absent
+   * on such a topic. */
+  filedBy?: TopicAuthor | undefined;
+
   /** The living document, verbatim Markdown. `setBody` replaces it whole. */
   body: string | Default<"">;
 
@@ -763,18 +730,14 @@ export interface TopicPiece extends TopicSummary {
    * stops resolving into `mentions`. */
   links: TopicLink[];
 
-  /** Every piece this topic's prose and links point at, as references.
+  /** Every piece this topic's prose, links and `mentioned` point at, as
+   * references.
    *
-   * The board's pivot is declared over this and nothing else, so what one topic
-   * costs a full-board scan is exactly this list of identities. Declared
-   * `unknown[]` because these are references, and comparing them never reads
-   * what is behind them.
-   *
-   * The cell annotation that makes them comparable belongs to the READER, not
-   * here: the pivot declares its own view of this list as
-   * `TopicMentionSource.mentions: ComparableCell<unknown>[]`, and that is what
-   * makes its graph settle rather than depend on load order. A published
-   * `unknown[]` is what each reader annotates for itself.
+   * The board's collection mirrors this into its `topics_mentions` table, one
+   * row per reference, indexed on the piece referred to, which is what each
+   * topic's `MENTIONED_BY_SQL` looks itself up in. Declared `unknown[]`
+   * because these are references, and mirroring them never reads what is
+   * behind them.
    *
    * The default stands alone: a declared default and `| undefined` collide,
    * and the default is what a topic deployed before this path existed
@@ -790,7 +753,9 @@ export interface TopicPiece extends TopicSummary {
   /** Pieces referenced outside the prose, recorded by `mention`. */
   mentioned: unknown[] | Default<[]>;
 
-  /** The topics that mention this one, read out of the board's pivot.
+  /** The topics that mention this one, asked of the board's collection by
+   * `MENTIONED_BY_SQL`: each once, never this topic itself, in filing order,
+   * up to two hundred.
    *
    * Declared through `TopicSummary` rather than `TopicPiece`, and that is
    * load-bearing rather than stingy: a topic whose backlinks were topics would
@@ -852,7 +817,7 @@ export interface TopicOutput extends TopicPiece {
 
   /**
    * Session-local composer/edit state. These controls belong to a direct Topic
-   * instance, not the shared TopicPiece projection used by the tracker's list.
+   * instance, not the shared TopicPiece projection a reference resolves to.
    */
   commentDraft: PerSession<Writable<string>>;
   bodyDraft: PerSession<Writable<string>>;
@@ -870,12 +835,11 @@ export interface TopicOutput extends TopicPiece {
    * silently absent.
    *
    * Nothing needs that today. A board names a member by writing the piece into
-   * its namespace, and every path that does so builds the piece inside the
-   * verb (`addTopic`, the browser composer) or resolves it out of the board's
-   * own list (`backfillNames`); none of them takes a Topic as an argument, so
-   * none reads one through a state schema. Cell-wrapping these two would buy
-   * the capability at the cost of a `scope changed` break on every deployed
-   * Topic, so it waits for a verb that needs it.
+   * its names map, and every path that does so builds the piece inside the
+   * verb (`addTopic`, the browser composer); none of them takes a Topic as an
+   * argument, so none reads one through a state schema. Cell-wrapping these
+   * two would buy the capability at the cost of a `scope changed` break on
+   * every deployed Topic, so it waits for a verb that needs it.
    */
   editingBody: PerSession<boolean>;
   titleDraft: PerSession<Writable<string>>;
@@ -901,6 +865,18 @@ export interface TopicOutput extends TopicPiece {
    * this gives them one.
    */
   referencesDraft: PerSession<Writable<TopicMentionRefMap>>;
+
+  /** Why the board's collection did not say which topics mention this one, or
+   * the empty string when it did, or when no board is wired in. While it
+   * holds a message, `referencedBy` lists none because the question failed,
+   * not because nothing mentions the topic.
+   *
+   * The default is what a reader reads before the topic has derived this,
+   * and what a topic deployed before this path existed materializes against.
+   * Without one the property is required and unset in both cases, and a read
+   * of the topic through its result schema returns nothing at all: a verb
+   * given the topic as its event, as `mention` is, then refuses it. */
+  referencedByError: string | Default<"">;
 
   /** Rename the topic. Requires `agentName` and returns the persisted title
    * with its attribution. This direct-address verb stays outside the board's
@@ -940,19 +916,16 @@ export interface TopicOutput extends TopicPiece {
    *
    * Idempotent, and permanent: a call naming the stored number writes nothing
    * and reports `wrote: false`, and a call naming a different one is refused.
-   * The board's `backfillNames` sends this verb one event per topic it holds
-   * that reports no number, and an operator can send it directly.
+   * A board's own creates pass the number in, so nothing on the board sends
+   * this verb; an operator sends it to a topic created without a number.
    *
-   * THE NUMBER MUST BE THE ONE THE BOARD'S NAMESPACE HOLDS FOR THIS TOPIC, and
-   * the verb cannot check that: a topic holds no namespace to look itself up
-   * in, and giving it one is the board-derived table this design exists to
-   * remove — `shortName` above says why. So the check is the caller's, and
-   * `cf cell get --cell <board> names` is where the answer is. A number the
-   * board did not allocate is stored as readily as one it did, and a number is
-   * permanent: the step then allocates a different one, writes it into the
-   * namespace, and is refused here for as long as the disagreement stands, so
-   * `top/<n>` and the topic's own badge name different numbers and nothing in
-   * the board reconciles them. The repair is by hand.
+   * THE NUMBER MUST BE ONE NO OTHER TOPIC OF THE BOARD STORES, and the verb
+   * cannot check that: a topic reads nothing of its board to hold its number.
+   * The check is the caller's, and a query of the board's collection for the
+   * number is where the answer is. The board's collection mirrors whatever a
+   * topic stores, so two topics storing one number are both listed under it,
+   * and the board's counter does not move: a number above it is given out
+   * again by a later create. The repair is by hand.
    *
    * Outside the projection for the reason `removeComment` states: a board
    * stores `TopicPiece`, so a required verb added there would refuse every
@@ -1918,97 +1891,6 @@ export const submitProfileLink = handler<void, SubmitProfileLinkState>(
 // declared parameter is a ceiling that no opaque helper in its body can widen.
 
 /**
- * This topic's INBOUND references: its own row of the board's pivot.
- *
- * The board has already done the join, so this is a lookup, and it is written
- * as one — find the row whose `topic` is this piece, hand back its
- * `mentionedBy`. Nothing else about the table is touched.
- *
- * It finds the row by number when it can. When `index` is an index of the
- * pivot `table` names — the two compare `equals` — and this topic has a
- * number, it reads the positions filed under that number and keeps the rows
- * whose `topic` is this piece, reading no other row. A position past the end of
- * a pivot that has since shrunk reads as nothing, and is passed over. When any
- * of that fails — no index, an index of another pivot or a stale one, no
- * number, or no row of this topic's among those positions — it scans the whole
- * table. The pivot holds at most one row per topic, so either way the answer
- * is that row's `mentionedBy`, or nothing: the index decides how much is read,
- * never what is returned.
- *
- * A scan re-runs whenever any row changes, which at board scale is often. That
- * is fine: the rows are addressed by the topic each describes rather than by
- * position, so a re-run over an unchanged board recomputes the same links and
- * writes nothing. What would make it expensive is reading through the
- * references, which is why the parameter declares both sides cells: `topic` is
- * compared by identity and `mentionedBy` is passed through as links, so
- * surveying the whole table expands no topic at all. Declared `unknown`, the
- * `mentionedBy` entries would not stop the walk that loads the table, which
- * would bring every mentioning topic's piece document with it.
- *
- * HACK, as elsewhere in this pattern: reads cells, publishes `TopicSummary[]`.
- * A reference through a lift is a link and resolves to the whole topic however
- * little the lift declared, so the assertion states what a consumer receives
- * while the narrow parameter bounds what this reads.
- */
-const backlinksOf = lift((
-  { table, index, self, shortName }: {
-    table: ReadonlyCell<
-      {
-        topic: ComparableCell<unknown>;
-        mentionedBy: ComparableCell<unknown>[];
-      }[]
-    >;
-    index: ReadonlyCell<
-      Default<{
-        source?: ComparableCell<unknown>;
-        byName: Record<
-          string,
-          {
-            topic: ComparableCell<unknown>;
-            mentionedBy: ComparableCell<unknown>[];
-          }[]
-        >;
-        // deno-lint-ignore ban-types
-      }, { byName: {} }>
-    >;
-    self: ComparableCell<unknown>;
-    shortName: string | undefined;
-  },
-): TopicSummary[] => {
-  if (
-    typeof shortName === "string" && isMemberName(shortName) &&
-    equals(table, index.key("source"))
-  ) {
-    const bucket = index.key("byName").key(shortName);
-    const count = bucket.get()?.length ?? 0;
-    // A position past the end of a pivot that has since shrunk holds nothing,
-    // and reading its value is refused by the row schema, so each element is
-    // compared as a cell and only the element that is this topic's row is
-    // read.
-    let found = false;
-    const mentioners: unknown[] = [];
-    for (let at = 0; at < count; at++) {
-      if (equals(self, bucket.key(at).key("topic"))) {
-        found = true;
-        for (const mention of bucket.key(at).key("mentionedBy").get() ?? []) {
-          mentioners.push(mention);
-        }
-      }
-    }
-    if (found) return mentioners as TopicSummary[];
-  }
-  // `filter` + `flatMap` rather than `find`, so a topic with no row on the
-  // table — no board wired in — yields an empty array from the shape of the
-  // expression instead of from a `?? []` bolted onto a miss. At most one row
-  // matches: the board's pivot builds one row per distinct topic, compared by
-  // `equals` as this lookup compares.
-  const mentioners: unknown[] = (table.get() ?? [])
-    .filter((row) => equals(self, row.topic))
-    .flatMap((row) => row.mentionedBy);
-  return mentioners as TopicSummary[];
-});
-
-/**
  * Every piece this topic points at, from both places a reference can come from:
  * the body editor's mention map, and a link whose URL names a piece.
  *
@@ -2384,8 +2266,7 @@ export default pattern<TopicInput, TopicOutput>(
       mentionable,
       references,
       mentioned,
-      boardCrossrefs,
-      boardCrossrefIndex,
+      board,
       shortName,
       [SELF]: self,
     },
@@ -2575,25 +2456,42 @@ export default pattern<TopicInput, TopicOutput>(
     );
     const hasBody = body.get().trim().length > 0;
 
-    // Inbound: who points at this topic, looked up in the board's pivot rather
-    // than derived a second time, through the board's index of it by number
-    // when the two are wired to the same pivot.
+    // Inbound: who points at this topic, asked of the board's collection by
+    // this topic's own reference. The rows carry each mentioning topic as a
+    // reference, which is what the list below links to.
     //
-    // The binding's name is the name of the document the lookup is stored in,
-    // and it is published as `referencedBy`. On the deployed board, many
-    // topics' document named `referencedBy` holds at space scope only a link to
-    // each reader's own session instance of it, and a run whose reads stay at
-    // space scope writes behind such a link rather than over it, so a reader in
-    // any session that has not run the topic finds no backlinks. A document
-    // under this name has no such link, and the run stores the lookup in it at
-    // space scope, where every reader finds it.
-    const backlinks = backlinksOf({
-      table: boardCrossrefs,
-      index: boardCrossrefIndex,
-      self,
-      shortName,
+    // HACK, as elsewhere in this pattern: the rows hold references, and the
+    // assertion states what a consumer following one receives.
+    //
+    // A topic wired to no board has no database to ask, so its query is not
+    // run and holds neither rows nor an error: the topic shows no inbound
+    // references. A query that is run and fails holds an error and no rows,
+    // which the topic reports as a failure rather than as no references.
+    const mentionedBy = (board as TopicBoard).query<MentionedByRow>(
+      MENTIONED_BY_SQL,
+      {
+        params: { self_cf_link: self },
+      },
+    );
+    const backlinks = computed(() => {
+      const mentioning: unknown[] = (mentionedBy.result ?? []).map((row) =>
+        row.topic
+      );
+      return mentioning as TopicSummary[];
     });
+    // The list below labels each link with the title the collection mirrors.
+    // A labelled link reads nothing of its target while it is shown, and the
+    // title is there for a topic that has never run, which has stored no name
+    // for a link to show.
+    const backlinkLinks = computed(() =>
+      (mentionedBy.result ?? []).map((row) => ({
+        topic: row.topic,
+        label: row.title?.trim() || "(untitled topic)",
+      }))
+    );
     const hasReferences = backlinks.length > 0;
+    const backlinksError = computed(() => queryErrorText(mentionedBy.error));
+    const backlinksFailed = backlinksError !== "";
     // Only what THIS pattern owns is offered for removal. The union `mentions`
     // also carries the editor's map and the link resolutions, and a control
     // here could not honestly retract either: a mention in the prose is removed
@@ -2934,15 +2832,30 @@ export default pattern<TopicInput, TopicOutput>(
               </cf-vstack>
             </cf-card>
 
-            {/* ── Referenced by (derived from the board's pivot; nothing authored) ── */}
+            {/* ── Referenced by (asked of the board's collection; nothing authored) ── */}
             {hasReferences
               ? (
                 <cf-card>
                   <cf-vstack gap="2">
                     <cf-heading level={5}>Referenced by</cf-heading>
                     <cf-vstack gap="1">
-                      {backlinks.map((topic) => <cf-cell-link $cell={topic} />)}
+                      {backlinkLinks.map((link) => (
+                        <cf-cell-link $cell={link.topic} label={link.label} />
+                      ))}
                     </cf-vstack>
+                  </cf-vstack>
+                </cf-card>
+              )
+              : null}
+            {backlinksFailed
+              ? (
+                <cf-card>
+                  <cf-vstack gap="2">
+                    <cf-heading level={5}>Referenced by</cf-heading>
+                    <cf-alert status="error">
+                      The board did not say which topics mention this one:{" "}
+                      {backlinksError}
+                    </cf-alert>
                   </cf-vstack>
                 </cf-card>
               )
@@ -3008,6 +2921,7 @@ export default pattern<TopicInput, TopicOutput>(
       links,
       createdAt,
       createdBy: createdByView,
+      filedBy: createdBy,
       shortName,
       bodyUpdatedBy,
       bodyUpdatedAt,
@@ -3038,6 +2952,7 @@ export default pattern<TopicInput, TopicOutput>(
       linkLabelDraft,
       linkKindDraft,
       referencesDraft,
+      referencedByError: backlinksError,
       startEditTitle,
       saveTitle,
       cancelEditTitle,

@@ -142,7 +142,17 @@ execution observer and decides which worker serves which space:
     The commits the worker had taken or was owed place nothing. Each such
     placement waits out the failure-park backoff, counted across the workers
     the space has had ended at the limit; a committed wave does not clear
-    that count.
+    that count. Until a placement is owed, the pool has the memory server
+    record that no serving loop serves the space (`Server.setSpaceUnserved()`,
+    reason `heap-limit`), and every view on it is told so in its plan
+    ([protocol.md §3](protocol.md#3-subscription-and-push)): a `read` view
+    registered then gets the mark in the plan its registration returns, and
+    one registered before the worker failed gets it in a plan-only frame. A
+    one-shot read therefore ends with what the store holds, marked as
+    possibly stale, rather than waiting for a settle no loop will make. The
+    mark is cleared when a commit owes the space a placement, when a placement
+    places it, and when the pool closes; no demand, view or session places
+    it.
   - Spaces that shared the worker are each placed again on a worker of
     their own, past `maxWorkers` if need be, and no other space joins those
     workers. The one that grows then ends a worker nothing else is on, and
@@ -231,6 +241,18 @@ The connection and the session's declaration decide, not the key: a local
 toolshed that runs under the identity its operator's client also signs
 with still counts that client's sessions as client sessions, for
 activation, parking and demand alike.
+A session stops being a client session when its client closes it with
+`session.close` (memory-v2 04-protocol.md §4.3.7), which a client does for
+each session it ends on purpose, where the memory server advertises
+`sessionClose`: a runtime's `dispose()`, a command-line process that exits,
+a space the runtime released. A memory server that does not advertise it,
+or that predates this rule, keeps such a session a client session for its
+detach grace, as below. The memory server keeps
+such a session resumable for its detach grace, read ceiling included, and an
+open that resumes it decides again whether it is demand. A session whose
+connection closes with no `session.close`, as when the network drops or a
+process ends without disposing its runtime, stays a client session for that
+grace, since its client may come back to it.
 Activation on: session open, event append, or explicit warm request.
 *(AMENDED 2026-09-09: a fourth trigger — a pattern-lifecycle verb
 request, which the host queues on the space's serving loop; the loop
@@ -276,7 +298,10 @@ own. Demand is value-granular client pull: a subscription to a value
 recomputes that value and its upstream FOR THE SUBSCRIBER'S INSTANCES,
 nothing else — a principal's subscription at a broad address is demand
 for that principal's instance of every node that narrows beneath it
-(scopes.md §2, RULED 2026-08-16; fan-out stage B), so the demand
+(scopes.md §2, RULED 2026-08-16; fan-out stage B), at space and user
+depth, and at session depth only for a session that tracks a document
+at its own scope or one the node writes (scopes.md §2, RULED
+2026-11-30), so the demand
 registry keeps the demanding (user, session) pair on every INSTANCE a
 client session TRACKS — memory v2's schema-narrowed closure of that
 session's watches (the roots, every doc the selectors' schemas reach —
@@ -293,7 +318,9 @@ exactly where a watch's schema crosses to them — a result read under the
 pattern's result schema reaches the computed behind each result
 property — so a client that wants a derived value names it by reading
 under a schema that reaches it, and a schema-less root watch demands the
-root document alone. The one-push-late structural-growth path is what
+root document alone, which includes none of the piece's per-session
+instances (scopes.md §2, RULED 2026-11-30). The one-push-late
+structural-growth path is what
 carries a piece's computeds into demand once the result document holds
 the link a schema crosses (protocol.md §4's later demand).)*
 The serving loop runs the STALE writers of demanded instances — a
@@ -612,6 +639,43 @@ instance's that a demand reaches may all be ones the demand pass starts nothing
 from, such as its argument and a `computed:` document it was sent that holds
 a link to the nested instance. The walk does not reach past a piece a handler made to the
 piece whose handler made it.
+
+**A nested piece started before the piece that encloses it.** A nested piece
+whose root a load starts alone, because the walk finds no piece that encloses
+it, runs with its own root as its only demand root. When a piece that
+encloses it starts later in the same tenure, that start finds the nested
+piece running and leaves its registration as it is, and the nested piece's
+demand roots gain the enclosing piece's: a piece's computations and handlers
+read their demand roots as the chain stands, not as it stood when they were
+instantiated. The same holds for every piece beneath the nested one. From
+then on the nested piece's computations run for the demanders of the
+enclosing roots, a demand arriving at one of those roots re-arms them, a
+served event for one of its handlers counts its actor as a demander of them,
+and the piece's currency record names the enclosing pieces. The scheduler
+re-arms the nested piece's computations when the chain grows, as it does for
+an arriving demand (scopes.md, the arrival re-arm), where one of the roots
+gained has a demander; where none has, the computations stay as they are, and
+the demand that arrives later re-arms them. A chain only grows within
+a tenure, so a piece stays beneath an enclosing piece that has since stopped.
+
+The chain is extended when the enclosing piece's instantiation reaches the
+nested piece, ahead of that instantiation's commit, as the chain of a piece
+the instantiation starts is recorded. An instantiation that is refused or
+withdrawn therefore leaves the nested piece beneath that enclosing piece for
+the tenure. Two things follow, and neither serves a stale value. The nested
+piece's computations run for the demanders of that root, each writing the
+demander's own instance of what the nested piece derives. And the nested
+piece's currency record names that piece as enclosing it, in an index that
+keeps every enclosing piece a record has named
+(`docs/plans/stored-output-currency.md`, "What is recorded"): where the
+instantiation that lands in its place does not reach the nested piece, the
+link is one more than the structure holds, and costs a start of the piece it
+names where the nested piece is stale and demanded.
+Impl: `Runner.#demandRootChainFor()` in `runtime/runner/src/runner.ts` and
+`Scheduler.noteDemandRootsExtended()` in
+`runtime/runner/src/scheduler/facade.ts`; pinned in
+`runtime/runner/test/demand-root-chain.test.ts` and
+`runtime/runner/test/executor/space-server-currency.test.ts`.
 
 **Parking.** A park releases the lease and stops the loop. A park for a
 failed loop, a failed initialization or a closing host disposes the runtime. An IDLE park (§3's "on idle") that abandoned no
@@ -1350,12 +1414,19 @@ executing:
   a user-scoped read); the demand registry supplies the DEMANDERS,
   and `instances(ratchet, demanders)` is one probe run (the smallest
   pair) while unnarrowed, one run per demanding principal at user
-  depth, one per demanding session for a session-deep principal. The
+  depth, one per demanding session for a session-deep principal,
+  counting only a session whose demand reaches a document at its own
+  scope or one the node writes (scopes.md §2, RULED 2026-11-30); the
+  probe and a principal's
+  representative are taken from those sessions where there are any. The
   ratchet has three sources and no fourth: no schema or code
   inspection decides instance sets (D11). Discovery RE-ARM: a run
   that moves the ratchet has its new siblings run in the same pass,
   before the wave settles. Arrival RE-ARM: a new demanding pair on a
-  root re-arms every NARROWED node beneath it for that pair only.
+  root re-arms every NARROWED node beneath it on which the pair has an
+  instance that is not current, for that pair only; a pair whose demand
+  comes to reach its own session's scope arrives again on every root it
+  holds.
   Precise per-instance dirtiness (B7): the node is singular (C11b) but
   its record keeps, per instance, the last committed reactivity log
   and a clean bit — a change dirties exactly the instances whose reads
@@ -1406,13 +1477,14 @@ executing:
   computations ran at: `space` for a run every viewer shares, and a user's
   or a session's key for a run made for that viewer (scopes.md §2's
   instances). Per slice it holds the document instances its live
-  computations read, the instances its clean computations vouch for, and a
-  mark; per piece, the declared write surface of every computation
-  registered under it. It passes the test above, ids + seqs overwritten in
-  place, with the slice as the overwrite unit in place of the (action,
-  instance), and the slice leads every key, so reading one viewer's slices
-  reads no other viewer's rows. Three things set it apart from the basis
-  index:
+  computations read, each with the paths read in it, the instances its
+  clean computations vouch for, each with the paths they declare they
+  write in it, and a mark; per piece, the declared write surface of every
+  computation registered under it. It passes the test above, ids, seqs and
+  paths overwritten in place, a path being an address and no payload, with
+  the slice as the overwrite unit in place of the (action, instance), and
+  the slice leads every key, so reading one viewer's slices reads no other
+  viewer's rows. Three things set it apart from the basis index:
   - It records WRITE links. A piece's write rows are what carry a mark to
     the slices that read what it writes, through documents no session
     demands, and what say which absent document a piece would write.
@@ -1421,11 +1493,39 @@ executing:
     landed, never inside it and never at admission. A record lost between
     the two leaves its slices marked by the wave's own commit.
   - It has a reader. A commit to an instance marks `2` each slice with a
-    read row for that instance that is behind it, and the slice at the
-    instance's own key of each piece that vouches for it. Each clean slice
+    read row for that instance that the commit is ahead of, and the slice
+    at the instance's own key of each piece whose vouch row for it the
+    commit is ahead of. A row holds its paths cut to their first component,
+    the name of a root field of the document, each read with everything
+    beneath it, and holds a shallow read of the document's root, which a
+    test of whether the document is there makes, as a read of the root's
+    keys. The serving loop cuts the paths before it sends a record to the
+    memory server. A row that holds none, as one stored before rows held
+    paths does or one that read the document's root deep, covers the whole
+    document. A commit above a row is ahead
+    of it where it touched every path, where the row holds no paths, or
+    where it wrote a path the row names, matched as a commit's read is
+    matched against a stored patch (memory-v2/08-conflict-granularity.md).
+    A `set`, a `delete`, the first revision of an instance, an operation
+    whose paths are not read, more than 64 revisions or 256 KiB of patch
+    data of one instance above the cursor, and a write to any root field
+    other than `value` and the record-only fields touch every path: the
+    pattern pointer, the argument and result links, the stored schema,
+    `cfc` and a field no build has classified decide how a document is
+    read or what its piece runs. A record-only field holds a record about
+    the piece that no start and no computation reads to decide what it
+    computes or writes; `pieceReconciliation` is the one. A slice's read of
+    its piece's own result document is a deep read of `value`, so a write
+    inside the reconciliation record marks no slice of the piece and no
+    slice that read its result, and a write that can change what a start
+    derives marks them all. A write that adds or removes a root field, the
+    reconciliation record among them, marks a slice that read the
+    document's root shallow. A read row that names no one instance is decided
+    against each instance of its document that changed. A row no commit is
+    ahead of keeps its seq. Each clean slice
     of another piece that reads an instance a marked slice writes, at that
-    slice's key or narrower beneath it, is marked `1`, so a walk stops at a
-    slice already marked. A slice an advance marks is reported at the
+    slice's key or narrower beneath it, is marked `1`, whatever paths
+    either names, so a walk stops at a slice already marked. A slice an advance marks is reported at the
     lowest seq of a commit that reaches it, directly or through a marked
     slice it reads. The marks are brought up to the store's head by a
     cursor the serving loop advances; storing a new record of a slice is
@@ -1466,11 +1566,21 @@ executing:
   looked up at each record and at each pull, an instance whose actor holds
   none any longer is forgotten, which marks `2` each slice that read it,
   and a change to a space's access list disarms every space armed with
-  it. That index
+  it. A registration names the paths the reading space's slices read in
+  the instance, taken together, and the lowest seq of the source any of
+  them read it at, or neither for a read of the whole document. That index
   keeps, for each registered instance, the spaces that read it and what it
-  last told them, the instance's head and whether a piece there computes
-  it and does not answer for it at present, and the reading index keeps
-  what it was last told. A document no recorded piece writes is an input
+  last told them: whether a piece there computes the instance and does
+  not answer for it at present, the same for every reader, and the
+  instance's head, which a reader that registered paths is told as the
+  seq of the newest revision that wrote one of them or touched every path,
+  so a revision beside them moves nothing that reader is told and sends it
+  no trigger. At registration the source decides over the revisions above
+  the seq named, below its cursor too, and tells the head past the bound
+  on what is read of them. A second cursor says how far those readers'
+  seqs are complete, so an advance by a build that keeps none leaves them
+  to the next advance that does. The reading index keeps what it was last
+  told. A document no recorded piece writes is an input
   to its readers, in the space and across spaces, marking them only when
   it changes, unless no computation may have produced it yet: a derived
   document the store holds no instance of, or a cell of a piece (its
@@ -1582,7 +1692,8 @@ executing:
   slice's computation runs again. Another run's write of the slot leaves the
   row behind as well, and a row behind the slot's head answers for nothing,
   marks no slice, and refuses a root to a viewer of its slice who demands
-  the slot. A slice of another piece that read the slot at a viewer's key is
+  the slot. Such a row holds no paths: any commit to the slot leaves it
+  behind, whatever the commit wrote. A slice of another piece that read the slot at a viewer's key is
   stale through the slices of that viewer's chain that hold it, and one that
   read it at the slot's own key through whichever slice holds it.
   The records of one quiescent point reach the memory server in requests of
@@ -1597,7 +1708,9 @@ executing:
   for it. A vouch row does not move up to a head a commit other than a
   derivation put there: the piece's writer reads nothing it writes, so an
   overwrite does not wake it, and the slice stays marked until it writes
-  the instance again. A vouch row a record no longer names is released and
+  the instance again. The head tested is the newest commit since the
+  piece last answered for the instance that is ahead of the vouch row, so
+  a write inside a record-only field of the instance is no overwrite. A vouch row a record no longer names is released and
   kept, so the seq the piece last answered for the instance at survives a
   record taken while its writer was not running. A record taken below a
   commit to an instance answers for it at no seq: its vouch row keeps the
@@ -2965,8 +3078,9 @@ demandedWritersMax, demandRootEnters, demandRootLeaves, notCurrentRearms,
 demandPasses, demandPassMs, demandKeysReconciled, ownedDefaultSeeds,
 structureRootsPreloaded, pushGrowthWakes, watchWakes, warmWakes}, currency:
 {recordsStored, unvouched, judged, servable, refused, servedFromStore,
-plainRoots, rearmed, indexWakes, expiryWakes, falseClean, carried,
-carriedRefused, heldUpstream, upstreamAbandoned},
+plainRoots, rearmed, indexWakes, expiryWakes, falseClean, falseCleanUndecided,
+pathSpared, pathWhole, pathRowsWhole, pathRowsShortened, pathBytes,
+advancePathMicros, carried, carriedRefused, heldUpstream, upstreamAbandoned},
 settle:
 {series, dropped}, settleAdvances: {count, lastDelta, series, dropped}, events:
 {appended, processed, coalescedPerWaveMax, skippedIdempotent,
@@ -3184,7 +3298,26 @@ would have served a stale value. An instance a slice vouches for at its own
 key counts whichever derivation wrote it, and a slot it decides at another
 key counts where each revision of the slot since is attributed
 (protocol.md §1) to a run at the slice's key and the record being stored
-names the slot as one the slice decides; `indexWakes` and `expiryWakes` the times
+names the slot as one the slice decides. An input changed where a commit
+above its read row is ahead of the row (§3b), and a commit no derivation
+made to an instance the slice vouched for prompted the write where it is
+ahead of the vouch row. `falseCleanUndecided` the pieces that would have
+been counted in `falseClean` but for an input whose revisions above its row
+pass the bound on what is read of them, which the count cannot decide.
+`pathSpared` the rows an advance found a revision above that it was not
+ahead of; `pathWhole` the instances an advance found with revisions above
+the cursor that touched every path, counted where a row behind them names
+paths, by the reason of the newest such revision: `set`, `delete`, `first`,
+`root-field`, `unreadable` or `revisions`; `pathRowsWhole` the read rows
+stored with no paths, `root` for a deep read of the document's root, a row
+whose deep paths the bounds shortened to it among them, and `none` for one
+the record named no paths for; `pathRowsShortened` the read rows
+stored with a path shortened to fit the bound of 8 paths and 256 bytes a
+row; `pathBytes` the bytes of paths stored in read and vouch rows; and
+`advancePathMicros` the time advances spent reading what revisions wrote
+and deciding rows by it. The memory server hands each of these to the
+space's loop with the next answer to its advance, store or judgment, for
+the advances made on any request for the space; `indexWakes` and `expiryWakes` the times
 the loop was woken to judge a root it had left unloaded, or a piece that
 runs and is stale upstream, because the index changed from outside the loop
 or a slice's record expired; `carried` the
@@ -3201,12 +3334,22 @@ completed — the ARRIVAL SEED: a pattern-owned cell declaring a default at a
 scope narrower than its result (scoped-cell-instances.md, "A pattern-owned
 cell narrower than its result starts from its declared default for each
 actor instance") is seeded in a demanding pair's instance when the pair's
-demand for a loaded root arrives, as the piece's start seeds it for the
-identity the start runs under. A viewer whose runtime runs none of the
-pattern never starts the piece; without the seed its first write into such
-a cell would create the instance holding that one field alone. The pass
-awaits the seeds ahead of the arrival re-arm, so a node re-run for the
-arriving demander reads the seeded instance.
+demand for a loaded root arrives and reaches that instance, as the piece's
+start seeds it for the identity the start runs under. A viewer whose runtime
+runs none of the pattern never starts the piece; without the seed its first
+write into such a cell would create the instance holding that one field
+alone. A view writes only a cell it renders, and rendering one watches the
+viewer's instance of it, absent or not, so the instance is in the pair's
+demand before the first write. A piece the pair reaches only for its values,
+as a list card's link reaches the piece it shows, is seeded nothing for it.
+A node run for the pair that reads an instance the seed passed over reads the
+default the cell declares: a derivation through its argument schema, and a
+SQLite query through the schema its parameter's link carries
+(sqlite-builtin/01-api.md).
+A pair whose demand later reaches a cell an earlier seeding passed over has
+the root seeded again, which counts as another seeding. The pass awaits the
+seeds ahead of the arrival re-arm, so a node re-run for the arriving demander
+reads the seeded instance.
 The pass reads the demand set per session (`demandForSpace`): the memory
 server keeps each session's share and hands back the same object until a
 write to that session's watches, views, delivered entities, graph misses, or

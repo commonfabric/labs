@@ -290,6 +290,8 @@ fixes it. The test records carry the seed each run used, and
 [test selection](test-selection.md) compares outcomes only between runs that
 agree on it, so a run under an override is not read as a flake either.
 
+#### Fixing a flaky test
+
 The tests withheld as flaky, with the runs each one passed and failed in at one
 commit, are served by the dashboard as JSON at `/test-selection/flaky.json`, on
 the dashboard's tailnet host, `https://dashboard.<tailnet>.ts.net`.
@@ -301,6 +303,13 @@ for its share to fall. An old `lastRun` suggests the test is no longer in the
 tree. A failing run's `url` opens its workflow
 run attempt on GitHub, and the failure is in the log of the job its `job` names.
 A run on a workstation has no `url`.
+
+A test whose `fix` has the status `tentative` has been marked as fixed and has
+not failed with the fix since, so it needs no fixing. Once your own fix of a test
+has merged, mark the test in the same way, so that the dashboard stops asking for
+it to be fixed: send a `PUT` naming the merged commit and the tests it fixes to
+`/test-selection/flaky/fixes`, as ["Marking a flaky test as
+fixed"](../../dashboard/README.md#marking-a-flaky-test-as-fixed) describes.
 
 #### Tomorrow's seed, run a day ahead
 

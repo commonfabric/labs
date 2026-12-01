@@ -43,6 +43,13 @@ describe("verb-input", () => {
       expect(normalizeAbsentVerbPayload(undefined, { $ref: "#/$defs/None" }))
         .toBeUndefined();
     });
+
+    it("returns an absent payload as absent where a reference names a boolean schema", () => {
+      expect(normalizeAbsentVerbPayload(undefined, {
+        $ref: "#/$defs/Anything",
+        $defs: { Anything: true },
+      })).toBeUndefined();
+    });
   });
 
   describe("undeclaredVerbFieldError()", () => {

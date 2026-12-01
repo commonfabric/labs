@@ -155,6 +155,17 @@ const pairOrder = (a: ScopeKeyIdentity, b: ScopeKeyIdentity): number => {
 };
 
 /**
+ * Whether a demanding pair counts for the per-session instances of a node
+ * (scopes.md §2, RULED 2026-11-30): the pair's session demands a document at
+ * that session's scope, or acts in a served event queued for the node's piece.
+ * A pair that does not count still counts at space and user depth.
+ */
+export type SessionDemandTest = (identity: ScopeKeyIdentity) => boolean;
+
+/** The test under which every demanding pair counts at session depth. */
+const everyPairCountsAtSession: SessionDemandTest = () => true;
+
+/**
  * The instance-set function (design §B2), over the ratchet and the
  * demanders D:
  *
@@ -163,7 +174,12 @@ const pairOrder = (a: ScopeKeyIdentity, b: ScopeKeyIdentity): number => {
  *   `space`;
  * - narrowed → one run per distinct principal p in D at its depth: key
  *   `user:p` with the representative session, or — if p is session-deep
- *   — one run per (p, s) pair in D, key `session:p:s`.
+ *   — one run per (p, s) pair in D that `countsAtSession` accepts, key
+ *   `session:p:s`.
+ *
+ * The probe and each principal's representative are taken from the pairs
+ * `countsAtSession` accepts where there are any, so that a run that discovers
+ * `session` writes the instance of a session that demands it.
  *
  * Demanders without a principal (anonymous sessions) cannot own an
  * instance and are dropped; an empty D is the caller's fallback (the
@@ -172,10 +188,19 @@ const pairOrder = (a: ScopeKeyIdentity, b: ScopeKeyIdentity): number => {
 export function fanOutInstances(
   state: Pick<FanOutNodeState, "narrowed" | "sessionPrincipals">,
   demanders: readonly ScopeKeyIdentity[],
+  countsAtSession: SessionDemandTest = everyPairCountsAtSession,
 ): FanOutInstance[] {
+  const counted = new Set<ScopeKeyIdentity>();
+  for (const demander of demanders) {
+    if (demander.principal !== undefined && countsAtSession(demander)) {
+      counted.add(demander);
+    }
+  }
   const owned = demanders
     .filter((d) => d.principal !== undefined)
-    .sort(pairOrder);
+    .sort((a, b) =>
+      Number(!counted.has(a)) - Number(!counted.has(b)) || pairOrder(a, b)
+    );
   if (owned.length === 0) return [];
   if (!state.narrowed) {
     return [{ identity: owned[0], key: "space" }];
@@ -185,7 +210,9 @@ export function fanOutInstances(
   for (const demander of owned) {
     const principal = demander.principal!;
     if (state.sessionPrincipals.has(principal)) {
-      if (demander.sessionId === undefined) continue;
+      if (demander.sessionId === undefined || !counted.has(demander)) {
+        continue;
+      }
       const key = resolveScopeKey("session", demander);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -194,8 +221,9 @@ export function fanOutInstances(
       const key = resolveScopeKey("user", demander);
       if (seen.has(key)) continue;
       seen.add(key);
-      // Sorted, so the first pair of a principal carries its smallest
-      // session — the representative.
+      // Sorted, so the first pair of a principal is the representative: its
+      // smallest session among the pairs counted at session depth, else
+      // among all of its pairs.
       instances.push({ identity: demander, key });
     }
   }
@@ -256,6 +284,23 @@ export function keyAtRatchet(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Like {@link keyAtRatchet}, except that it returns `undefined` for an
+ * identity that `countsAtSession` refuses at a principal the ratchet holds
+ * at session depth: `fanOutInstances()` gives such an identity no instance
+ * there, so the node has nothing to run for it.
+ */
+export function instanceKeyFor(
+  state: Pick<FanOutNodeState, "narrowed" | "sessionPrincipals">,
+  identity: ScopeKeyIdentity,
+  countsAtSession: boolean,
+): ScopeKey | undefined {
+  if (!countsAtSession && ratchetDepthFor(state, identity) === "session") {
+    return undefined;
+  }
+  return keyAtRatchet(state, identity);
 }
 
 /** Every instance key `identity` covers at ANY depth on its own chain —

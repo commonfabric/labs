@@ -792,6 +792,9 @@ describe("SpaceServer", () => {
                 return Promise.resolve("ran");
               },
             });
+            // The park can refuse the verb turns before the case reads the
+            // refusal below, which is still the case's to read.
+            verb.catch(() => {});
           });
           using _spans = observeSpans((span) => {
             if (span === "executor/wave/commit-wait") {

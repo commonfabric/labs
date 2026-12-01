@@ -30,6 +30,7 @@
 import type { Manifest } from "@commonfabric/test-support/records";
 
 import { maxOf } from "@commonfabric/collections/math";
+import type { FlakyFixes } from "../flaky-fixes.ts";
 import { compactSpan, groupDigits } from "../lib.ts";
 import {
   collectSelectionTile,
@@ -58,7 +59,11 @@ export const MANIFEST_STALE_HOURS = 8;
 
 /** Builds the tile against a data source and a clock. */
 export function makeTestSelection(
-  options: { source?: TestSelectionSource; now?: () => number } = {},
+  options: {
+    source?: TestSelectionSource;
+    fixes?: FlakyFixes;
+    now?: () => number;
+  } = {},
 ): Tile {
   const source = options.source ?? sharedTestSelection;
   return {
@@ -67,7 +72,8 @@ export function makeTestSelection(
     intervalMs: MANIFEST_SHARE_MS,
     routes: [{
       path: TEST_SELECTION_PATH,
-      handler: () => testSelectionResponse(source.latest, options.now),
+      handler: () =>
+        testSelectionResponse(source.latest, options.now, options.fixes),
       live: true,
     }],
     collectActivity: publisherRunning,

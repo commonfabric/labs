@@ -16,6 +16,7 @@ import type {
   FlakeEvidence,
   ScoreInputs,
   SeenRun,
+  TestFailure,
   TestIdentity,
 } from "@commonfabric/test-support/records";
 import {
@@ -23,6 +24,7 @@ import {
   parseCiJob,
   parseDisagreement,
   parseSeenRun,
+  parseTestFailure,
   testIdentityKey,
 } from "@commonfabric/test-support/records";
 import { minOf } from "@commonfabric/collections/math";
@@ -203,30 +205,33 @@ export interface IdentityState {
   pendingMain: Array<PendingMainFailure>;
 
   /**
-   * The newest `DISAGREEMENTS_KEPT` of the disagreements `flakesByDay`
+   * The newest `FAILURES_KEPT` of the disagreements `flakesByDay`
    * counts, oldest first, aged over the same window. Absent where there
    * are none.
    */
   disagreements?: Disagreement[];
+
+  /**
+   * The newest `FAILURES_KEPT` of the failures `mainFailuresByDay` counts
+   * outside the runs that failed a crowd of tests, oldest first, aged over
+   * the same window. Absent where there are none.
+   */
+  mainFailures?: TestFailure[];
 }
 
 /**
- * How many of an identity's disagreements a state keeps, which is enough
- * for someone fixing the test to open several of the runs it disagreed
- * across without the state growing with every flake.
+ * How many of an identity's disagreements, and how many of its failures on
+ * `main`, a state keeps, which is enough for someone fixing the test to open
+ * several of the runs without the state growing with every flake.
  */
-const DISAGREEMENTS_KEPT = 10;
+const FAILURES_KEPT = 10;
 
 /**
- * Sets a state's disagreements to the newest `DISAGREEMENTS_KEPT` distinct
- * ones of `list`, by the day of the failing run. A job that runs a test
- * several times and sees it fail more than once beside one pass names the
- * same runs each time, and those are kept once.
+ * The newest `FAILURES_KEPT` distinct ones of `list`, by the day of the
+ * failing run. A job that runs a test several times and sees it fail more
+ * than once names the same runs each time, and those are kept once.
  */
-function keepDisagreements(
-  state: IdentityState,
-  list: readonly Disagreement[],
-): void {
+function newestFailures<F extends Disagreement>(list: readonly F[]): F[] {
   const runKey = (
     run: SeenRun | undefined,
   ) => [run?.place, run?.ci?.runId, run?.ci?.runAttempt, run?.ci?.job];
@@ -240,11 +245,29 @@ function keepDisagreements(
     ]),
     held,
   ]));
-  const kept = [...distinct.values()]
+  return [...distinct.values()]
     .sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0)
-    .slice(-DISAGREEMENTS_KEPT);
+    .slice(-FAILURES_KEPT);
+}
+
+/** Sets a state's disagreements to the newest of `list`. */
+function keepDisagreements(
+  state: IdentityState,
+  list: readonly Disagreement[],
+): void {
+  const kept = newestFailures(list);
   if (kept.length > 0) state.disagreements = kept;
   else delete state.disagreements;
+}
+
+/** Sets a state's failures on `main` to the newest of `list`. */
+function keepMainFailures(
+  state: IdentityState,
+  list: readonly TestFailure[],
+): void {
+  const kept = newestFailures(list);
+  if (kept.length > 0) state.mainFailures = kept;
+  else delete state.mainFailures;
 }
 
 /**
@@ -276,11 +299,11 @@ function runOfObservation(observation: Observation): SeenRun {
 }
 
 /**
- * Reads a state's disagreements forward, keeping those that read as one,
- * and the jobs its pending failures on `main` name, dropping any that do
- * not, since each becomes the failing run of a disagreement.
+ * Reads a state's disagreements and its failures on `main` forward, dropping
+ * any that do not read as such, and the jobs its pending failures on `main`
+ * name likewise, since each becomes the failing run of a disagreement.
  */
-export function readDisagreementsForward(state: IdentityState): void {
+export function readFailuresForward(state: IdentityState): void {
   for (const pending of state.pendingMain) {
     if (pending.ci !== undefined && parseCiJob(pending.ci) === undefined) {
       delete pending.ci;
@@ -291,6 +314,13 @@ export function readDisagreementsForward(state: IdentityState): void {
     state,
     Array.isArray(held)
       ? held.map(parseDisagreement).filter((read) => read !== undefined)
+      : [],
+  );
+  const failures: unknown = state.mainFailures;
+  keepMainFailures(
+    state,
+    Array.isArray(failures)
+      ? failures.map(parseTestFailure).filter((read) => read !== undefined)
       : [],
   );
 }
@@ -544,6 +574,7 @@ export function daysHeld(state: IdentityState): Set<string> {
   for (const pending of state.pendingMain) days.add(pending.day);
   for (const day of state.ordersOnMain ?? []) days.add(day);
   for (const held of state.disagreements ?? []) days.add(held.day);
+  for (const held of state.mainFailures ?? []) days.add(held.day);
   return days;
 }
 
@@ -611,6 +642,12 @@ export function moveHistory(
     ...disagreements.filter((held) => moves(held.day)),
   ]);
   keepDisagreements(from, disagreements.filter((held) => !moves(held.day)));
+  const mainFailures = from.mainFailures ?? [];
+  keepMainFailures(into, [
+    ...(into.mainFailures ?? []),
+    ...mainFailures.filter((held) => moves(held.day)),
+  ]);
+  keepMainFailures(from, mainFailures.filter((held) => !moves(held.day)));
   const recorded = from.ordersOnMain ?? [];
   const moved = recorded.filter((day) => moves(day));
   if (moved.length > 0) {
@@ -1376,6 +1413,28 @@ export function foldObservations(
   // counts once.
   const credited = context.credited;
 
+  // Whether `main` failed a crowd of tests at a point, in this batch and the
+  // ones before it together. What an earlier batch kept of a crowd that was
+  // not one yet goes.
+  const massFailures = new Map<string, boolean>();
+  const massFailedOnMain = (point: string): boolean => {
+    const known = massFailures.get(point);
+    if (known !== undefined) return known;
+    const failed = [...outcomesAtCommit.get(point)?.identities ?? []]
+      .filter(([, outcomes]) => outcomes.get("fail")?.place === "main");
+    const mass = failed.length >= MASS_FAILURE_MIN_IDENTITIES;
+    massFailures.set(point, mass);
+    for (const [key] of mass ? failed : []) {
+      const state = states.get(key);
+      if (state?.mainFailures === undefined) continue;
+      keepMainFailures(
+        state,
+        state.mainFailures.filter((held) => pointOf(held) !== point),
+      );
+    }
+    return mass;
+  };
+
   const keeping = counting();
   for (const observation of observations) {
     const key = testIdentityKey(observation.test);
@@ -1422,7 +1481,17 @@ export function foldObservations(
     if (observation.outcome === "pass") continue;
 
     bump(state.failuresByDay, day);
-    if (observation.place === "main") bump(state.mainFailuresByDay, day);
+    if (observation.place === "main") {
+      bump(state.mainFailuresByDay, day);
+      if (!massFailedOnMain(pointOf(observation))) {
+        keepMainFailures(state, [...(state.mainFailures ?? []), {
+          day,
+          commit: observation.commit,
+          ...(observation.seed === undefined ? {} : { seed: observation.seed }),
+          failed: sharedRun(observation),
+        }]);
+      }
+    }
 
     if (disagreed(key, observation)) {
       disagreedAt(
@@ -1729,6 +1798,12 @@ export function trimWindows(state: IdentityState, today: string): void {
   keepDisagreements(
     state,
     (state.disagreements ?? []).filter((held) =>
+      daysBetween(held.day, today) <= FLAKE_WINDOW_DAYS
+    ),
+  );
+  keepMainFailures(
+    state,
+    (state.mainFailures ?? []).filter((held) =>
       daysBetween(held.day, today) <= FLAKE_WINDOW_DAYS
     ),
   );

@@ -14,6 +14,7 @@ import {
   seedIdentity,
   seedTopicBoardOutOfProcess,
   topicAt,
+  topicIndexTitles,
   topicTitle,
 } from "./topic-board-fixture.ts";
 
@@ -50,6 +51,12 @@ describe("topic board seed", () => {
       });
       try {
         const board = await reader.get(fixture.boardId, false);
+        // The index follows the collection, which follows each topic after
+        // the write that changed it.
+        await topicIndexTitles(
+          board,
+          fixture.topics.map((topic) => topic.title),
+        );
         const rows = await board.result.get(["index"]) as { title: string }[];
         expect(rows.map((row) => row.title)).toEqual(
           fixture.topics.map((topic) => topic.title),
@@ -61,6 +68,10 @@ describe("topic board seed", () => {
           const topic = await topicAt(board, index);
           expect(topic.id).toBe(fixture.topics[index].fid);
           expect(await topic.result.get(["title"])).toBe(topicTitle(index));
+          // The number the fixture records for the topic, which its card's
+          // badge shows, is the one the topic publishes.
+          expect(await topic.result.get(["shortName"]))
+            .toBe(fixture.topics[index].name);
           const body = await topic.result.get(["body"]) as string;
           expect(body.split(" ")).toHaveLength(shape.bodyWords);
           topics.push(topic);

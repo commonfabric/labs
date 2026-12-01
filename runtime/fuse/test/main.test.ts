@@ -1,13 +1,7 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
-import type { CellBridgeOptions } from "../cell-bridge.ts";
-import {
-  logEscapedErrors,
-  main,
-  type MainHost,
-  type MountBridge,
-} from "../mod.ts";
+import { logEscapedErrors, main, type MainHost } from "../mod.ts";
 import linuxPlatform from "../platform-linux.ts";
 import type {
   FuseLib,
@@ -15,8 +9,7 @@ import type {
   LoadedFuse,
   MountHandle,
 } from "../platform.ts";
-import type { FsTree } from "../tree.ts";
-import { FakeBridge } from "./fake-bridge.ts";
+import { FakeMountBridge } from "./fake-bridge.ts";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import {
   afterEach,
@@ -104,33 +97,6 @@ function fakeFuse(options: {
     },
   };
   return fuse;
-}
-
-/** A bridge as the daemon makes one, recording how it was set up. */
-class FakeMountBridge extends FakeBridge implements MountBridge {
-  onInvalidate: ((parentIno: bigint, names: string[]) => void) | null = null;
-  onInvalidateInode: ((ino: bigint) => void) | null = null;
-  readonly setup: unknown[] = [];
-
-  constructor(
-    readonly tree: FsTree,
-    readonly execCli: string,
-    readonly options: CellBridgeOptions,
-  ) {
-    super();
-  }
-
-  init(config: { apiUrl: string; identity: string }): void {
-    this.setup.push(config);
-  }
-
-  setDebug(debug: boolean): void {
-    this.setup.push({ debug });
-  }
-
-  initStatus(): void {
-    this.setup.push(this.options.statusProvider?.());
-  }
 }
 
 /**

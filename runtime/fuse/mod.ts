@@ -241,7 +241,8 @@ export interface MainHost {
   removeSignalListener(signal: Deno.Signal, handler: () => void): void;
 }
 
-const PROCESS_HOST: MainHost = {
+/** The process that the daemon runs in. */
+export const PROCESS_HOST: MainHost = {
   getPlatform: () => getPlatform(),
   createBridge: (tree, execCli, options) =>
     new CellBridge(tree, execCli, options),

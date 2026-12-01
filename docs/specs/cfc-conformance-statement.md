@@ -444,16 +444,17 @@ dials.
   #49's text. This is a nonconforming semantic gap and does not satisfy the
   correspondence procedure's step 4; it needs #110's ruling and a reconciled
   pin.
-- With the default-off `cfcPatternReclassification` dial and
-  `pieceCreatorRecord` both on, commit preparation stores a value declaring
+- With the `cfcPatternReclassification` dial and `pieceCreatorRecord` both
+  on, as they are by default, commit preparation stores a value declaring
   `ifc.reclassify` with each `User` clause its piece's recorded creator may
   release widened to that clause or the declared policy
   (`reclassifiedFlowConfidentiality` in `runtime/runner/src/cfc/prepare.ts`).
   This implements [specs#111](https://github.com/commonfabric/specs/pull/111)
   (SC-58), open and unruled, which the pinned §3.1.8 and §8.12.7 do not
-  permit. At the strict default the dial is off and nothing changes; with it
-  on this is a nonconforming semantic gap that needs #111's ruling and a
-  reconciled pin.
+  permit. This is a nonconforming semantic gap at the default posture, and
+  needs #111's ruling and a reconciled pin; with either dial off nothing
+  changes. Over a store that does not report enforcing space access lists,
+  nothing is released.
   The new clause is absent on `user` and `session` stores, even when their
   scoped principal is unavailable. No foreign-space clause or unbound
   `User` clause is added. Full derived labels still persist and taint readers;
@@ -465,14 +466,38 @@ dials.
   itself, which carries a serving runtime's writes, is not judged. It runs at every posture and refuses more than
   [specs#87](https://github.com/commonfabric/specs/pull/87) does, so the store
   side is fail-closed.
-- With the default-off `pieceCreatorRecord` on, a runtime on a client records
+- With `pieceCreatorRecord` on, as it is by default, a runtime on a client records
   only its own identity, so a child it instantiates under another principal's
-  piece and a legacy piece whose evidence names another principal record
-  none, where #87 records the parent's creator or the evidence's principal.
-  This client side under-protects #87's owner binding: such a piece's
-  update-added owner fields bind their first writer, as a piece recording none
-  does under #87. For reclassification it is fail-closed. Both are a semantic
-  gap whose ruling is [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+  piece records none, where #87 records the parent's creator. This client
+  side under-protects #87's owner binding: such a piece's update-added owner
+  fields bind their first writer, as a piece recording none does under #87.
+  For reclassification it is fail-closed. It is a semantic gap whose ruling is
+  [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+- With the same dial on, a piece created before the record gains none, on any
+  runtime: commit preparation admits a record only in the transaction that
+  brings the piece into being (`pieceCreatorRecordReasons` in
+  `runtime/runner/src/cfc/prepare.ts`). #87 as filed records one at the first
+  source transition, from the space's access-list owner for a space root and
+  from the principal its owner-declaring fields' claims unanimously name for
+  any other piece. Both are arrangeable by another writer of the space, who
+  can point the space's `defaultPattern` or a piece of their own at another
+  principal's documents. The runtime under-protects #87's owner binding there
+  in the same way, and is fail-closed for reclassification. It is a semantic
+  gap under #87's marker.
+- With both dials on, a reclassification is honored only where the access list
+  of the piece's space, and of the written document's space, lets its creator
+  and no one else write, only where the store serving each of those spaces
+  reports, when the session opens, that it enforces the space's access list
+  (`accessListsEnforced`, set under `MEMORY_ACL_MODE=enforce`), and only in a
+  run acting for no one or for the creator
+  (`reclassifiedFlowConfidentiality` in
+  `runtime/runner/src/cfc/prepare.ts`, `writableOnlyBy` in
+  `runtime/runner/src/cfc/space-membership.ts`). This approximates §3.8.4's
+  requirement that low-integrity values not choose what is released, which no
+  stored integrity can carry against a co-writer, since the store admits
+  integrity as a client states it. It refuses more than
+  [specs#111](https://github.com/commonfabric/specs/pull/111) and persists
+  nothing, so it is fail-closed; its ruling belongs with #111.
 - Under strict, an authorized runtime-owned store with a live enrollment or
   an authenticated piece-setup claim admits eligible writer-fit misfits and
   records them only in the derived component.

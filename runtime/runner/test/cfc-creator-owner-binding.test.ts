@@ -9,9 +9,8 @@
 import { expect } from "@std/expect";
 
 import { Identity } from "@commonfabric/identity";
-import { aclDocId } from "@commonfabric/memory/acl";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
-import type { MemorySpace, URI } from "@commonfabric/memory/interface";
+import type { MemorySpace } from "@commonfabric/memory/interface";
 import {
   afterEach,
   beforeEach,
@@ -278,14 +277,6 @@ describe("cfc-creator-owner-binding", () => {
         const stored = runtime.getCellFromLink<Result>(link);
         await stored.sync();
         await runtime.getCellFromLink(getMetaLink(stored, "argument")!).sync();
-        // What a space root's legacy evidence reads: the space cell, and the
-        // access list naming the space's owner.
-        await runtime.getSpaceCell(link.space).sync();
-        await runtime.getCellFromLink({
-          space: link.space,
-          id: aclDocId(link.space) as URI,
-          path: [],
-        }).sync();
         const tx = runtime.edit();
         runtime.stampServerRun(tx, {
           actionId: "test-verb/source-transition",
@@ -417,9 +408,11 @@ describe("cfc-creator-owner-binding", () => {
     expect(await ownersOfItems(link)).toEqual([bob.did()]);
   });
 
-  it("records the space's owner on a space root with no record at its next source transition, and binds the field to them", async () => {
-    // A space alice owns, whose root a serving runtime moves to the next
-    // release.
+  it("records no creator on a space root with no record at its next source transition, and leaves the field to its first writer", async () => {
+    // Which piece is a space's root is the space cell's `defaultPattern`,
+    // which any writer of the space may point at a piece of their own, so a
+    // root's access-list owner is no evidence it created the piece.
+
     const owned = await managers[0].createSpace({ [alice.did()]: "OWNER" });
     const legacy = connect(alice, { pieceCreatorRecord: false });
     const compiled = await compile(legacy, FIRST_RELEASE, owned);
@@ -433,37 +426,42 @@ describe("cfc-creator-owner-binding", () => {
     legacy.getSpaceCell(owned, undefined, tx).key("defaultPattern").set(result);
     expect((await tx.commit().settled).error).toBeUndefined();
     const link = result.getAsNormalizedFullLink();
-    expect(await creatorOf(link)).toBeUndefined();
 
     expect(await servedUpdate(link)).toBeUndefined();
-    const theirs = await update(member, link);
 
-    expect(await creatorOf(link)).toBe(alice.did());
-    expect(await ownersOfItems(link)).toEqual([alice.did()]);
-    await add(member, theirs.result, "forged");
-    expect(await itemsOf(link)).toEqual([]);
-  });
-
-  it("records the one principal a piece with no record's owned fields name at its next source transition, and binds the field to them", async () => {
-    const legacy = connect(alice, { pieceCreatorRecord: false });
-    const link = await createPiece(legacy, LEGACY_RELEASE);
     expect(await creatorOf(link)).toBeUndefined();
-
-    expect(await servedUpdate(link, LEGACY_SECOND_RELEASE)).toBeUndefined();
-    const theirs = await update(member, link, LEGACY_SECOND_RELEASE);
-
-    expect(await creatorOf(link)).toBe(alice.did());
-    expect(await ownersOfItems(link)).toEqual([alice.did()]);
-    await add(member, theirs.result, "forged");
-    expect(await itemsOf(link)).toEqual([]);
+    expect(await ownersOfItems(link)).toEqual([]);
   });
 
-  it("records no creator at a source transition another member's client makes, where the evidence names someone else, and binds the field to its first writer", async () => {
-    // The store admits a session's record only when it names the session's
-    // own principal, so bob's client leaves alice's piece without one, and
-    // the added field binds whoever writes it first, as on any piece that
-    // records no creator.
+  for (
+    const [performer, perform] of [
+      [
+        "a serving runtime",
+        (link: NormalizedFullLink) => servedUpdate(link, LEGACY_SECOND_RELEASE),
+      ],
+      [
+        "the client of the principal its owned fields name",
+        async (link: NormalizedFullLink) =>
+          (await update(client, link, LEGACY_SECOND_RELEASE)).refusal,
+      ],
+    ] as const
+  ) {
+    it(`records no creator on a piece with no record at a source transition ${performer} makes, whatever its owned fields name`, async () => {
+      // A co-writer of the space can point a piece of theirs at another
+      // principal's owner-labeled documents, so those labels are no evidence
+      // of who created the piece.
 
+      const legacy = connect(alice, { pieceCreatorRecord: false });
+      const link = await createPiece(legacy, LEGACY_RELEASE);
+
+      expect(await perform(link)).toBeUndefined();
+
+      expect(await creatorOf(link)).toBeUndefined();
+      expect(await ownersOfItems(link)).toEqual([]);
+    });
+  }
+
+  it("leaves the field a source transition another member's client makes on a piece with no record to its first writer", async () => {
     const legacy = connect(alice, { pieceCreatorRecord: false });
     const link = await createPiece(legacy, LEGACY_RELEASE);
 
@@ -474,16 +472,5 @@ describe("cfc-creator-owner-binding", () => {
     await add(member, theirs.result, "theirs");
     expect(await itemsOf(link)).toEqual(["theirs"]);
     expect(await ownersOfItems(link)).toEqual([bob.did()]);
-  });
-
-  it("records the creator at a source transition the evidence's own principal's client makes", async () => {
-    const legacy = connect(alice, { pieceCreatorRecord: false });
-    const link = await createPiece(legacy, LEGACY_RELEASE);
-
-    const mine = await update(client, link, LEGACY_SECOND_RELEASE);
-    expect(mine.refusal).toBeUndefined();
-
-    expect(await creatorOf(link)).toBe(alice.did());
-    expect(await ownersOfItems(link)).toEqual([alice.did()]);
   });
 });

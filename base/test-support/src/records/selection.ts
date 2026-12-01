@@ -209,6 +209,14 @@ export interface ManifestEntry {
    */
   disagreements?: Disagreement[];
 
+  /**
+   * The newest of its failures on `main` outside the runs that failed a
+   * crowd of tests, oldest first. Some of them are also the failing run of
+   * one of `disagreements`. Carried only for a test the manifest
+   * withholds as flaky, and absent where the publisher has kept none.
+   */
+  mainFailures?: TestFailure[];
+
   /** How many times a lane runs it. Every one of them must pass. */
   repeats: number;
 
@@ -265,21 +273,25 @@ export interface SeenRun {
   ci?: CiJob;
 }
 
+/** One time a test failed. */
+export interface TestFailure {
+  /** The UTC day of the failing run, "yyyy-mm-dd". */
+  day: string;
+
+  /** The commit the tests ran against. */
+  commit: string;
+
+  /** The seed the run shuffled its tests by, absent for declared order. */
+  seed?: number;
+
+  failed: SeenRun;
+}
+
 /**
  * One time a test both passed and failed at one commit in one order, which
  * is what a flake is counted from.
  */
-export interface Disagreement {
-  /** The UTC day of the failing run, "yyyy-mm-dd". */
-  day: string;
-
-  commit: string;
-
-  /** The seed the runs shuffled their tests by, absent for declared order. */
-  seed?: number;
-
-  failed: SeenRun;
-
+export interface Disagreement extends TestFailure {
   /** Absent where the passing run was folded before runs were kept. */
   passed?: SeenRun;
 }
@@ -652,29 +664,35 @@ function parseEntry(value: unknown): ManifestEntry | undefined {
     )
     : [];
   if (disagreements.length > 0) entry.disagreements = disagreements;
+  const mainFailures = Array.isArray(value.mainFailures)
+    ? value.mainFailures.map(parseTestFailure).filter((held) =>
+      held !== undefined
+    )
+    : [];
+  if (mainFailures.length > 0) entry.mainFailures = mainFailures;
   return entry;
+}
+
+/** Validates one failure, or undefined for anything that is not one. */
+export function parseTestFailure(value: unknown): TestFailure | undefined {
+  if (!isRecord(value)) return undefined;
+  const { day, commit, seed } = value;
+  const failed = parseSeenRun(value.failed);
+  if (!isDay(day) || !isNonEmptyString(commit) || failed === undefined) {
+    return undefined;
+  }
+  if (seed !== undefined && !isSeed(seed)) return undefined;
+  return { day, commit, ...(seed === undefined ? {} : { seed }), failed };
 }
 
 /** Validates one disagreement, or undefined for anything that is not one. */
 export function parseDisagreement(value: unknown): Disagreement | undefined {
   if (!isRecord(value)) return undefined;
-  const { day, commit, seed } = value;
-  const failed = parseSeenRun(value.failed);
+  const failure = parseTestFailure(value);
+  if (failure === undefined) return undefined;
+  if (value.passed === undefined) return failure;
   const passed = parseSeenRun(value.passed);
-  if (
-    !isDay(day) || !isNonEmptyString(commit) || failed === undefined ||
-    (value.passed !== undefined && passed === undefined)
-  ) {
-    return undefined;
-  }
-  if (seed !== undefined && !isSeed(seed)) return undefined;
-  return {
-    day,
-    commit,
-    ...(seed === undefined ? {} : { seed }),
-    failed,
-    ...(passed === undefined ? {} : { passed }),
-  };
+  return passed === undefined ? undefined : { ...failure, passed };
 }
 
 /** Validates one run, or undefined for anything that is not one. */

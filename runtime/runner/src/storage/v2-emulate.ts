@@ -33,17 +33,26 @@ export const newLoopbackServer = (options?: {
   store?: URL;
 
   /** A registry the caller owns (tests): the registry's own detached-session
-   * TTL decides how long a closed connection's sessions — and their watches,
-   * i.e. their DEMAND — linger, and pruning against it is lazy, so a test
-   * that has to observe a session GONE removes it rather than waiting the
-   * window out. Absent, the server's default registry and resume window
-   * apply. */
+   * TTL decides how long the sessions of a connection that closed without
+   * ending them — and their watches, i.e. their DEMAND — linger, and pruning
+   * against it is lazy, so a test that has to observe a session GONE removes
+   * it rather than waiting the window out. A manager's `close()` ends its
+   * sessions first, which leaves them no demand at once. Absent, the
+   * server's default registry and resume window apply. */
   sessions?: MemoryV2Server.SessionRegistry;
 
   /** The server's delegating class (tests): the service identity a serving
    * runtime's sessions carry, as a toolshed running server execution lists
-   * its own process identity. Access lists stay off. */
+   * its own process identity. */
   delegatingDids?: readonly string[];
+
+  /**
+   * The server's access-list mode (tests), `"off"` when absent, as for a
+   * memory server given no `acl` option. Under `"enforce"` the server refuses
+   * what a space's list does not grant and reports `accessListsEnforced` when
+   * a session opens.
+   */
+  aclMode?: MemoryV2Server.MemoryAclMode;
 
   /**
    * The server's posture (INV-16), asked at each open of an unmarked space
@@ -58,8 +67,15 @@ export const newLoopbackServer = (options?: {
     sessionOpenAuth: {
       audience: options?.audience ?? emulatedMemoryAudience,
     },
-    ...(options?.delegatingDids !== undefined
-      ? { acl: { mode: "off", delegatingDids: options.delegatingDids } }
+    ...(options?.delegatingDids !== undefined || options?.aclMode !== undefined
+      ? {
+        acl: {
+          mode: options?.aclMode ?? "off",
+          ...(options?.delegatingDids !== undefined
+            ? { delegatingDids: options.delegatingDids }
+            : {}),
+        },
+      }
       : {}),
     ...(options?.subscriptionRefreshDelayMs !== undefined
       ? { subscriptionRefreshDelayMs: options.subscriptionRefreshDelayMs }
