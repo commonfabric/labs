@@ -943,20 +943,22 @@ selected count policy, and the policy line in the summary says when the list is
 sorted.
 
 Press `C` in a diff or in its list to hide the files whose changes touch only
-comments, and press it again to show them. `C` compares the complete file before
-and after the change, using the comments that syntax highlighting finds. It
-therefore selects only files in a language whose highlighting marks comments, in
-a diff whose `index` line names both versions of the file (as `git diff` does),
-and only when the versions the viewer rebuilds from the repository or the
-working tree are the ones named. Editing a comment's text, or adding or removing
-a line that holds only comments and whitespace, leaves the code as it was. Where
-such a line can be content, an error, or an attribute, as in XML text, a YAML
-scalar, JSON, or a Rust doc comment, adding, removing, or editing it changes the
-file too. A line that follows code ending with a backslash continues that code,
-and a first line that starts with `#!` names the program that runs the file, so
-both are read exactly as written. Adding or removing a comment on a line that
-holds anything else changes the code, and so does a change to blank lines or
-other whitespace. Each side is read on its own, so a comment marker that turns
+comments, and press it again to show them. A Python or Starlark docstring is a
+comment, and syntax highlighting colors it as it colors other languages' doc
+comments. `C` compares the complete file before and after the change, using the
+comments that syntax highlighting finds. It therefore selects only files in a
+language whose highlighting marks comments, in a diff whose `index` line names
+both versions of the file (as `git diff` does), and only when the versions the
+viewer rebuilds from the repository or the working tree are the ones named.
+Editing a comment's text, or adding or removing a line that holds only comments
+and whitespace, leaves the code as it was. Where such a line can be content, an
+error, or an attribute, as in XML text, a YAML scalar, JSON, or a Rust doc
+comment, adding, removing, or editing it changes the file too. A line that
+follows code ending with a backslash continues that code, and a first line that
+starts with `#!` names the program that runs the file, so both are read exactly
+as written. Adding or removing a comment on a line that holds anything else
+changes the code, and so does a change to blank lines or other whitespace
+outside comments. Each side is read on its own, so a comment marker that turns
 unchanged lines into a comment changes the code. `C` never selects a renamed or
 new file, a file whose mode changes, or a file whose byte order mark is added or
 removed.

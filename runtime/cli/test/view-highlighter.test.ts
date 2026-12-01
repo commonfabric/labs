@@ -92,6 +92,8 @@ test("highlighter: opening and closing multi-line constructs matches a full pars
     at("/* note"),
     at("/* note\n"),
     at("/* note\nmore"),
+    at("/* note\n\nmore"),
+    at("/* note\n\nmore */"),
     at("/* note\nmore */"),
     at("`"),
     at("`abc"),

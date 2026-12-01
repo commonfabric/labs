@@ -352,6 +352,36 @@ describe("template", () => {
       expect(classesOf(lines, "endfor")).toEqual(["controlKeyword"]);
     });
 
+    it("tells its host whether the source starts partway through its file", () => {
+      const language = languageForName("jinja-python")!;
+      const source = '"""Text."""\nx = {{ v }}\n';
+      const colors = (midFile: boolean) =>
+        [
+          language.highlightLines(source, "a.py.j2", midFile),
+          language.parseDocument(source, "a.py.j2", midFile).lines,
+        ].map((lines) => classesOf(lines, '"""Text."""'));
+      expect(colors(false)).toEqual([["docComment"], ["docComment"]]);
+      expect(colors(true)).toEqual([["string"], ["string"]]);
+    });
+
+    it("colors an empty line inside its host's comment as the comment", () => {
+      const language = templateLanguage(
+        jinjaSyntax,
+        languageForName("python")!,
+      );
+      const source = '"""Text.\n\n{{ v }}."""\n\nx = 1\n';
+      expect(
+        language.highlightLines(source).map((line) => line.spans.at(-1)?.cls),
+      ).toEqual([
+        "docComment",
+        "docComment",
+        "docComment",
+        undefined,
+        "number",
+        undefined,
+      ]);
+    });
+
     it("reconstructs incomplete source exactly", () => {
       for (
         const source of [

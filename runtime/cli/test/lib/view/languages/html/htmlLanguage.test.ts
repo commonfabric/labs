@@ -354,6 +354,8 @@ describe("htmlLanguage", () => {
       const edits: [string, string][] = [
         ['id="a"', 'id="b" onclick="go()" style="margin: 0"'],
         ["color: red;", "color: red; --gap: 2px"],
+        ["<style>", "<style>/* a\n\nb */"],
+        ["const total", "/* c\n\nd */ const total"],
         ["sum(1, 2)", "sum(1, 2"],
         ["</script>", "</scrip>"],
         ["<script>", '<script type="importmap">'],

@@ -96,6 +96,22 @@ describe("starlarkLanguage", () => {
       expect(classesOf(lines, "load")).toEqual(["identifier", "propertyName"]);
     });
 
+    it("colors docstrings as doc comments, except one that may not start its file", () => {
+      const source = '"""Rules."""\n\ndef rule():\n    """Makes."""\n';
+      const colors = (lines: readonly Line[]) =>
+        ['"""Rules."""', '"""Makes."""'].map((text) => classesOf(lines, text));
+      expect(colors(highlight(source)))
+        .toEqual([["docComment"], ["docComment"]]);
+      for (
+        const lines of [
+          starlarkLanguage.highlightLines(source, "a.bzl", true),
+          starlarkLanguage.parseDocument(source, "a.bzl", true).lines,
+        ]
+      ) {
+        expect(colors(lines)).toEqual([["string"], ["docComment"]]);
+      }
+    });
+
     it("colors definitions, parameters, and control flow", () => {
       const lines = highlight([
         "def _impl(ctx, *srcs, **kwargs):",

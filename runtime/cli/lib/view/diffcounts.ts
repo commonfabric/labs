@@ -11,7 +11,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { type DiffFile, type DiffLine, parseDiff } from "./diff.ts";
 import { type DiffFileLanguages, diffLanguages } from "./diffdoc.ts";
 import type { Language } from "./languages/language.ts";
-import type { Line, TokenClass } from "./model.ts";
+import { isCommentClass, type Line, type TokenClass } from "./model.ts";
 
 /** The line-count policies available in the diff jump list. */
 export type DiffCountMode = "normal" | "whitespace" | "comments";
@@ -380,7 +380,7 @@ function withoutComments(line: ChangedLine): string {
 }
 
 function isCommentSpan(cls: TokenClass, text: string): boolean {
-  return cls === "comment" || cls === "docComment" ||
+  return isCommentClass(cls) ||
     (cls === "sectionHeader" && /^\s*\/\/\s*transformed:/.test(text));
 }
 
