@@ -165,6 +165,12 @@ test("yaml: a cloud-init header is a keyword only where a file starts", () => {
   ]);
   assertEquals(headers("k: 1\n## template: x"), ["propertyName", "comment"]);
   assertEquals(headers("## Template: x"), ["keyword"]);
+  assertEquals(
+    yamlHighlightLines("\uFEFF## template: x\n  #cloud-config\n# a").map((
+      line,
+    ) => line.spans.at(-1)?.cls),
+    ["keyword", "keyword", "comment"],
+  );
   assertEquals(headers("k: 1\n\n#cloud-config"), [
     "propertyName",
     undefined,

@@ -14,10 +14,11 @@ import type { Highlighter } from "../language.ts";
 type Chomping = "+" | "-" | "";
 
 /** A comment that makes cloud-init read its file as a template. */
-const CLOUD_INIT_TEMPLATE = /^##\s*template:/i;
+const CLOUD_INIT_TEMPLATE = /^\s*##\s*template:/i;
 
-/** A comment that tells cloud-init what kind of file it starts. */
-const CLOUD_INIT_KIND = /^#cloud-config/i;
+/** A comment that tells cloud-init what kind of file it starts. The white space
+ * before it may include a byte order mark. */
+const CLOUD_INIT_KIND = /^\s*#cloud-config/i;
 
 /**
  * The start of a Helm or Jinja tag, which takes effect before the YAML around
