@@ -346,8 +346,9 @@ export interface Language {
 
   /**
    * Whether adding or removing a line that holds only comments and whitespace
-   * leaves what the source means as it was. Absent where it may not, such as
-   * in XML text, a YAML scalar, or JSON, which has no comments.
+   * leaves what the source means as it was, except where the line's
+   * {@link Line.commentIsCode} says otherwise. Absent where it may not, such
+   * as in XML text or JSON, which has no comments.
    */
   readonly commentLinesAreInert?: boolean;
 

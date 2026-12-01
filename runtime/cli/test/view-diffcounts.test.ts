@@ -1677,13 +1677,131 @@ describe("diffcounts", () => {
             before: ["{", '  "a": 1', "}"],
             after: ["{", "  // note", '  "a": 1', "}"],
           },
-          {
-            path: "edited.yaml",
-            before: ["# a", "k: 1"],
-            after: ["# b", "k: 1"],
-          },
         ),
-      ).toEqual([false, false, true]);
+      ).toEqual([false, false]);
+    });
+
+    it("returns true for YAML comment lines that are edited, or added or removed between values", async () => {
+      // Every line that starts with `#` is a comment.
+      const sources = [
+        ["# a", "#", "k: 1", "  # indented", "j: 2", "# end"],
+        ["k:", "# a", "  - x", "  # b", "  - y: z", "    # c", "    w: v"],
+        ["- plain", "# a", "- - nested", "  # b", "  - entry"],
+        ["run: |", "  go", "# a", "next: |+", "  text", "# b", "last: 1"],
+        ["run: |+", "  text", "", " # a", "# b"],
+        ["run: >-", "  go", "", "# a", "", "# b", "next: 1"],
+        ["k: a", "", "# a", "", "j: b"],
+        ["k: a # why", "# a", "j: b"],
+        ["k: [", "  # a", "  x,", "  # b", "  y", "  # c", "]"],
+        ["k: {a: b", "# a", ", c: d", "# b", "}"],
+        ["? a", "# a", ": b"],
+        ["a", "# a", "---", "b", "# b", "..."],
+        ["k: &x !t", "  # a", "  value"],
+        ["k: 'one", "  two'", "# a", "j: 1"],
+        ["%YAML 1.2", "# a", "---", "# b", "k: 1"],
+        ["k: one", "  two", "# a", "j: 1"],
+        ["k: one", "  two # why", "# a", "j: 1"],
+        ["a: 1", "b:", "  # a", "  d: 2"],
+        ["k: a", "# a", "  # b", "j: 1"],
+        ["run: |\r", "  go\r", "# a\r", "next: 1\r"],
+      ];
+      const files = sources.flatMap((lines): Side[] => {
+        const without = lines.filter((line) => !/^\s*#/.test(line));
+        return [
+          { path: "added.yaml", before: without, after: lines },
+          { path: "removed.yaml", before: lines, after: without },
+        ];
+      });
+      files.push(
+        {
+          path: "edited.yaml",
+          before: ["# a", "k: 1"],
+          after: ["# b", "k: 1"],
+        },
+        {
+          path: "moved.yml",
+          before: ["steps:", "  # a", "  # b", "  - run: x"],
+          after: ["steps:", "  # c", "  - run: x", "  # d"],
+        },
+        {
+          path: "second.yml",
+          before: ["k: |+", "  a", "# c", "", "j: 1"],
+          after: ["k: |+", "  a", "# c", "# d", "", "# e", "j: 1"],
+        },
+      );
+      const decided = await commentOnly(...files);
+
+      expect(files.filter((_, index) => !decided[index])).toEqual([]);
+    });
+
+    it("returns false for a YAML comment line that ends a scalar early, and for a line that starts with `#` inside a scalar", async () => {
+      // `at` is the index of the line that is added or removed.
+      const sources = [
+        { lines: ["k: a", "  # c", "  b"], at: 1 },
+        { lines: ["k: a", "", "# c", "", "  b"], at: 2 },
+        { lines: ["k: a", "  b", "  # c", "  d"], at: 2 },
+        { lines: ["- a", "# c", "  b"], at: 1 },
+        { lines: ["a", "# c", "b"], at: 1 },
+        { lines: ["? a", "  # c", "  b", ": d"], at: 1 },
+        { lines: ["k: [a", "# c", "b]"], at: 1 },
+        { lines: ["k: [a", "b", "# c", "d]"], at: 2 },
+        { lines: ["k: |", "    a", "  # c", "    b"], at: 2 },
+        { lines: ["k: |", "# c", "  a"], at: 1 },
+        { lines: ["k: |+", "  a", "# c", "", "j: 1"], at: 2 },
+        { lines: ["k: |+", "  a", "# c", "", ""], at: 2 },
+        { lines: ["k: >2+ # why", "  a", "# c", "", "j: 1"], at: 2 },
+        { lines: ["k: |", "  a", "# c", "    ", "j: 1"], at: 2 },
+        { lines: ["run: |", "  a", "  # c", "  b"], at: 2 },
+        { lines: ["run: |", "  # c", "  a"], at: 1 },
+        { lines: ["k: 'a", "  # c", "  b'"], at: 1 },
+      ];
+      const files = sources.flatMap(({ lines, at }): Side[] => {
+        const without = lines.toSpliced(at, 1);
+        return [
+          { path: "added.yaml", before: without, after: lines },
+          { path: "removed.yaml", before: lines, after: without },
+        ];
+      });
+      files.push(
+        {
+          path: "script.yml",
+          before: ["run: |", "  # a", "  go"],
+          after: ["run: |", "  # b", "  go"],
+        },
+        {
+          path: "value.yml",
+          before: ["# a", "k: 1"],
+          after: ["# b", "k: 2"],
+        },
+      );
+      const decided = await commentOnly(...files);
+
+      expect(files.filter((_, index) => decided[index])).toEqual([]);
+    });
+
+    it("returns false for a comment that gives a YAML block scalar's last line its line break", () => {
+      const decide = (before: string, after: string) =>
+        commentOnlyFiles(
+          [
+            "diff --git a/a.yml b/a.yml",
+            `index ${gitBlobName(before)}..${gitBlobName(after)}`,
+            "--- a/a.yml",
+            "+++ b/a.yml",
+            "@@ -1 +1 @@",
+            "-before",
+            "+after",
+            "",
+          ].join("\n"),
+          [{
+            languages: sideLanguages("a.yml"),
+            oldLines: () => contextLines("a.yml", before.split("\n")),
+            newLines: () => contextLines("a.yml", after.split("\n")),
+          }],
+        );
+
+      expect(decide("k: |\n  a", "k: |\n  a\n# c")).toEqual([false]);
+      expect(decide("k: |\n  a\n", "k: |\n  a\n# c\n")).toEqual([true]);
+      expect(decide("k: a", "k: a\n# c")).toEqual([true]);
     });
 
     it("returns false for languages whose highlighting marks no comments", async () => {

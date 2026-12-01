@@ -97,6 +97,13 @@ export interface Line {
   readonly text: string;
   readonly spans: readonly Span[];
 
+  /**
+   * Set on a line that holds only a comment whose presence decides what the
+   * lines after it mean, such as a YAML comment that ends a scalar they would
+   * otherwise continue.
+   */
+  readonly commentIsCode?: boolean;
+
   /** Full-row background tint for diff views (added/removed lines). */
   readonly bg?: "add" | "del";
 
