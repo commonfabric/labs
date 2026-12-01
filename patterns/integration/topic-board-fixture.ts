@@ -140,15 +140,11 @@ function topicBoardIndex(board: PieceController): Cell<unknown> {
 /**
  * How many topics carry citations, counted back from the newest.
  *
- * Citations are what a board can least afford: each one is a reference the
- * citing topic resolves and the board's collection indexes, so each edge costs
- * the seeding runtime far more than each topic does.
- * A thirty-topic board whose newest three topics cite two earlier ones each
- * seeds in about half a minute and peaks near two and a half gigabytes; six
- * citing topics doubles that peak, and citing from every topic exhausts an
- * eight-gigabyte heap around the twentieth topic. Keeping the citations few
- * leaves the prose corpus — the part that grows with the board — as large as
- * the board is.
+ * Each citation is a `mention` call on the citing topic, a reference the
+ * topic derives into `mentions`, and a row of each of the board's collection's
+ * relation tables, so a seed's cost grows with the citations as well as with
+ * the topics. A few citing topics give a benchmark references to follow while
+ * the topic count stays what sets the seed's cost.
  *
  * The newest topics are the ones that cite, because the board orders its cards
  * by last activity, so those are the cards a reader reaches first.
@@ -444,10 +440,10 @@ export async function seedTopicBoard(
     // client execution the seed's runtime is the only runtime running the
     // board and its topics, so what it never reads is never derived, and a
     // board opened elsewhere would find no published summaries and no
-    // references in the collection. Under server execution the serving runtime derives a
-    // published value when a reader demands it, so the seed sends its events
-    // and reads none of it: every read here would be demand for the serving
-    // runtime to derive, and a wait for it to do so, per topic.
+    // references in the collection. Under server execution the serving
+    // runtime derives a published value when a reader demands it, and every
+    // read here is demand for it to derive and a wait for it to do so, per
+    // topic, so the seed reads only the two values a topic computes.
     const served = cc.runtime.experimental.serverExecution === true;
 
     const topics: SeededTopic[] = [];
