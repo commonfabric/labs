@@ -19,6 +19,7 @@ import { type DID, Identity } from "@commonfabric/identity";
 import { createTestSpace } from "@commonfabric/integration/test-space";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import type { Cell } from "@commonfabric/runner";
+import type { ACL } from "@commonfabric/memory/acl";
 import {
   streamEntriesDocId,
   type StreamEventsDocValue,
@@ -39,6 +40,10 @@ export interface SeededTopic {
   /** The topic piece's tagged hash (`fid1:…`), as pasted into prose. */
   fid: string;
   title: string;
+
+  /** The number the board filed the topic under, which its card's badge
+   * shows. */
+  name: string;
 }
 
 export interface TopicBoardFixture {
@@ -60,6 +65,9 @@ export interface SeedTopicBoardOptions {
 
   /** Owner of the space the board is created in. */
   identity: Identity;
+
+  /** Access the board's space grants to principals other than its owner. */
+  grants?: ACL;
 
   /** How many topics the board carries. */
   topicCount: number;
@@ -412,6 +420,7 @@ export async function seedTopicBoard(
 
   const spaceDid = await createTestSpace(options.identity, {
     apiUrl: options.apiUrl,
+    grants: options.grants,
   });
   const cc = await initializePiecesController({
     space: spaceDid,
@@ -523,7 +532,9 @@ export async function seedTopicBoard(
         await created.result.get();
       }
       pieces.push(created);
-      topics.push({ fid: created.id, title });
+      // The board numbers its topics in the order they are filed, from 1 on a
+      // board that holds none, and this files them one at a time.
+      topics.push({ fid: created.id, title, name: String(index + 1) });
       options.onTopic?.(index);
     }
     if (served) {

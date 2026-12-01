@@ -15,6 +15,7 @@ import {
   type OpaqueCell,
   pattern,
   type PerSession,
+  type PerUser,
   type ReadonlyCell,
   Stream,
   UI,
@@ -262,7 +263,7 @@ export function activityOrderOf(
  * card list is a mapped sub-pattern, so any helper call or conditional in the
  * card's JSX — `snippet(card.body)`, `topicAuthorLabel(card.createdBy)`,
  * `whenLabel(...)`, `x ? <a/> : null` — becomes a computed cell of its own,
- * minted per card, persisted per session and watched by every reader.
+ * minted per card, persisted per user and watched by every reader.
  * Deriving the strings in one computation over the query's rows pays that
  * once per change in place of every card paying it on every load.
  *
@@ -288,14 +289,30 @@ export interface CardRow {
   caption: string;
 }
 
-/** How many cards the board shows at first, and adds per "Show more". */
-const CARD_PAGE = 50;
+/**
+ * How many cards a user is shown at first, and how many each press of "Show
+ * more…" adds: the most recently active topics, a page at a time.
+ *
+ * Every card a user is shown is an instance of the card list's mapped
+ * sub-pattern, and a browser rendering the list watches each instance. Under
+ * server execution each watched instance is demand, so the server starts every
+ * card a viewer is shown. So a user starts at one page and holds more only
+ * once they ask for them, and what one user asks for grows no other user's
+ * list.
+ *
+ * What a user asks for persists until they reset it with "Show fewer", which
+ * returns them to one page. Until then every later load of theirs, in every
+ * tab, shows each page they asked for, and each page beyond the first adds up
+ * to 50 card instances that the server starts and the browser watches on
+ * every one of those loads.
+ */
+export const CARD_PAGE = 50;
 
 /**
- * The cards' topics, most recently active first, as many as the session has
- * asked to see, each with what its card shows. The order is `activityOrderOf()`'s, stated
- * in SQL, with the topic's reference breaking ties so that the order is
- * total.
+ * The cards' topics, most recently active first, as many as the user has
+ * asked to see, each with what its card shows. The order is
+ * `activityOrderOf()`'s, stated in SQL, with the topic's reference breaking
+ * ties so that the order is total.
  */
 const CARDS_SQL = `
   SELECT member_cf_link AS topic,
@@ -315,12 +332,19 @@ const CARDS_SQL = `
 /**
  * The cards of the rows the card query returned. A lift at module scope, so
  * that its declared parameter is the whole of what it reads, and so that a
- * measurement can name it. The rows are the session's, as the count of them
- * is, so the cards are stored per session too: at space scope, each session's
- * page would replace the last one written.
+ * measurement can name it.
+ *
+ * The rows are the user's, as the count of them is, so the cards are stored
+ * per user too: at space scope, each user's page would replace the last one
+ * written. A page load is a new session, and cards stored per session would be
+ * derived and committed again, card instances and all, by every load; under
+ * server execution a new session would also find no stored instance of them to
+ * be served from, so its first card would wait for the board to start. Stored
+ * per user, a later session of the same user starts from what an earlier one
+ * stored.
  */
 const cardRowsByActivity = lift(
-  ({ rows }: { rows?: CardFields[] }): PerSession<CardRow[]> =>
+  ({ rows }: { rows?: CardFields[] }): PerUser<CardRow[]> =>
     cardRowsOf(rows ?? []),
 );
 
@@ -680,10 +704,23 @@ type BoardGuard = WritePolicyAnyOf<number, [
   WriteAuthorizedBy<unknown, typeof submitProfileTopic>,
 ]>;
 
-/** Shows another page of cards in the session that asked. */
+/**
+ * Shows another page of cards to the user who asked for it, in every session
+ * of theirs.
+ */
 const showMoreCards = handler<void, { shown: Writable<number> }>(
   (_, { shown }) => {
-    shown.set(shown.get() + CARD_PAGE);
+    shown.set((shown.get() ?? CARD_PAGE) + CARD_PAGE);
+  },
+);
+
+/**
+ * Returns the user who asked for it to the first page of cards, in every
+ * session of theirs.
+ */
+const showFewerCards = handler<void, { shown: Writable<number> }>(
+  (_, { shown }) => {
+    shown.set(CARD_PAGE);
   },
 );
 
@@ -691,10 +728,16 @@ export default pattern<TopicsInput, TopicsOutput>((
   { lastNumber, names, topicCount },
 ) => {
   const newTitle = new Writable.perSession("");
-  // How many cards this session is looking at. A board is read most recent
-  // first, so a session that wants older topics asks for them a page at a
-  // time, and no other session's list grows with it.
-  const shown = new Writable.perSession(CARD_PAGE);
+  // How many cards this user is shown. A board is read most recent first, so
+  // a user who wants older topics asks for them a page at a time, and no other
+  // user's list grows with it.
+  //
+  // The name of each paging binding is the name of the document it is stored
+  // in. A board that has run per-session paging holds session instances under
+  // the names that paging used, and a document whose broader instance links to
+  // a narrower one goes on being written behind that link. So the user's
+  // count, query, cards and checks are stored under names of their own.
+  const userCardCount = new Writable.perUser(CARD_PAGE);
 
   // The board's topics. Membership lives here and nowhere else: every listing
   // below is a query, so none of them reads a topic.
@@ -732,19 +775,24 @@ export default pattern<TopicsInput, TopicsOutput>((
   const hasNoTopics = computed<boolean>(() => counted.result?.[0]?.n === 0);
 
   // The cards the board shows, already in order, and the strings each
-  // renders, derived in one computation. The query is asked for the
-  // session's own count, so its result is the session's: at the default
-  // scope, the result every session reads would be the page the session that
+  // renders, derived in one computation. The query is asked for the user's
+  // own count, so its result, and each row it returns, is the user's: at the
+  // default scope, the result every user reads would be the page the user who
   // asked last asked for.
-  const listed = board.query<CardSource>(CARDS_SQL, {
-    params: { shown },
-    scope: "session",
+  const userCardQuery = board.query<CardSource>(CARDS_SQL, {
+    params: { shown: userCardCount },
+    scope: "user",
   });
-  const cards = cardRowsByActivity({ rows: listed.result });
-  const hasMoreCards = computed<boolean>(() =>
-    (counted.result?.[0]?.n ?? 0) > shown.get()
+  const userCards = cardRowsByActivity({ rows: userCardQuery.result });
+  const userHasMoreCards = computed<boolean>(() =>
+    (counted.result?.[0]?.n ?? 0) > userCardCount.get()
   );
-  const showMore = showMoreCards({ shown });
+  // Whether the user has asked for more than the first page.
+  const userHasExtraPages = computed<boolean>(() =>
+    userCardCount.get() > CARD_PAGE
+  );
+  const showMore = showMoreCards({ shown: userCardCount });
+  const showFewer = showFewerCards({ shown: userCardCount });
 
   // Every topic, in filing order. The rows are the board's `topics`, `index`
   // and `mentionable` as they stand, and the mention universe every child's
@@ -814,7 +862,7 @@ export default pattern<TopicsInput, TopicsOutput>((
           </cf-vstack>
 
           <cf-vstack gap="2" padding="4">
-            {cards.map((card) => (
+            {userCards.map((card) => (
               <cf-card>
                 <cf-hstack gap="3" align="center">
                   {card.badge
@@ -844,17 +892,30 @@ export default pattern<TopicsInput, TopicsOutput>((
               </cf-card>
             ))}
 
-            {hasMoreCards
-              ? (
-                <cf-button
-                  id="show-more-cards"
-                  variant="secondary"
-                  onClick={showMore}
-                >
-                  Show more…
-                </cf-button>
-              )
-              : null}
+            <cf-hstack gap="2">
+              {userHasMoreCards
+                ? (
+                  <cf-button
+                    id="show-more-cards"
+                    variant="secondary"
+                    onClick={showMore}
+                  >
+                    Show more…
+                  </cf-button>
+                )
+                : null}
+              {userHasExtraPages
+                ? (
+                  <cf-button
+                    id="show-fewer-cards"
+                    variant="secondary"
+                    onClick={showFewer}
+                  >
+                    Show fewer
+                  </cf-button>
+                )
+                : null}
+            </cf-hstack>
 
             {hasNoTopics
               ? (
