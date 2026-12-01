@@ -50,7 +50,7 @@ const SERVER_EXECUTION_FROM_ENV = experimentalOptionsFromEnv(Deno.env.get)
 // loudly (its reason is printed), and only while the entry exists — the OFF
 // arm and an unlisted step always run. The registry is EMPTY: no step of
 // any file is listed today, so this guard is inert everywhere and stays
-// wired on the pivot baseline case only so a future entry binds without
+// wired on the mention baseline case only so a future entry binds without
 // re-plumbing. Note
 // the key: it is the RAW env, while the on-skips module asks callers to
 // resolve env-else-first-party-default (as runtime-client's host now
@@ -132,7 +132,7 @@ describe("topic-board-child-contract", () => {
     ).toBe("");
   });
 
-  it("wires a filed topic to the board's pivot, so a sibling's mention becomes an inbound reference", async () => {
+  it("wires a filed topic to the board's collection, so a sibling's mention becomes an inbound reference", async () => {
     const cited = await topicAt(board, 0);
     const citing = await topicAt(board, 1);
 
@@ -180,8 +180,8 @@ describe("topic-board-child-contract", () => {
 });
 
 /**
- * The board's mention pivot, exercised through a board and the topics it
- * created.
+ * Mentions between topics on a board, exercised through a board and the
+ * topics it created.
  *
  * The board's collection mirrors what each topic mentions, and each topic asks
  * it which topics mention it. Testing that needs two things at the same time:
@@ -190,7 +190,7 @@ describe("topic-board-child-contract", () => {
  * hold, because a caller files through the board and then addresses the
  * created topic by its own fid.
  */
-describe("topic-board-pivot-contract", () => {
+describe("topic-board-mention-contract", () => {
   let cc: PiecesController;
   let board: PieceController;
   let releaseBoard: (() => void) | undefined;
@@ -230,8 +230,8 @@ describe("topic-board-pivot-contract", () => {
   });
 
   /** Await a derived edge count rather than reading straight after `set()`.
-   * A verb's completion says the event ran, not that the pivot has recomputed
-   * and served its consequence — under server execution those are different
+   * A verb's completion says the event ran, not that the collection and the
+   * topic's query have followed it — under server execution those are different
    * moments, and reading between them sees a transient count.
    *
    * Only ever awaited for a count the write is about to PRODUCE. An absence is
@@ -265,9 +265,9 @@ describe("topic-board-pivot-contract", () => {
 
   /** The edges as they stand, with no waiting. Read only once something the
    * same write produces has already been awaited. A path that has produced
-   * nothing yet reads as no edges: `referencedBy` is served from the
-   * board-wide pivot, and a case run on its own can read a topic before the
-   * pivot has written that path, which `PieceController.result.get()` refuses
+   * nothing yet reads as no edges: `referencedBy` is the answer of a query
+   * over the board's collection, and a case run on its own can read a topic
+   * before that query has written that path, which `PieceController.result.get()` refuses
    * as a missing property. */
   const edgesNow = async (
     t: PieceController,
@@ -283,10 +283,10 @@ describe("topic-board-pivot-contract", () => {
 
   /** Await `t`'s inbound edges being exactly the topics named, in any order.
    *
-   * Names the whole set rather than a count, because `referencedBy` is served
-   * from the board-wide pivot rather than written here: a count-wait cannot
-   * tell a number that has not arrived from one that never will, so a pivot
-   * serving the wrong number spends the stuck net's whole span before it says
+   * Names the whole set rather than a count, because `referencedBy` is the
+   * answer of a query over the board's collection rather than written here: a
+   * count-wait cannot tell a number that has not arrived from one that never
+   * will, so a query returning the wrong number spends the stuck net's whole span before it says
    * so. Naming the set covers an edge arriving, an edge going, and a row that
    * should not be there, in one wait.
    *
@@ -329,8 +329,8 @@ describe("topic-board-pivot-contract", () => {
     ));
   };
 
-  /** Ensure `source` mentions both `target` and `third`, and that the board's
-   * pivot serves an inbound edge for each.
+  /** Ensure `source` mentions both `target` and `third`, and that each of
+   * them lists an inbound edge from it.
    *
    * Reads the edges that are there and writes only what is missing, so the two
    * mentions the case above makes are made once however this file is run. A
@@ -420,8 +420,8 @@ describe("topic-board-pivot-contract", () => {
     // edge going is a change this wait observes rather than an absence.
     await awaitInbound(target);
 
-    // The pivot has served the retraction, so `third`'s row is read as it
-    // stands. The edge that was not retracted survives as a reference, not a
+    // The collection has followed the retraction, so `third`'s row is read
+    // as it stands. The edge that was not retracted survives as a reference, not a
     // flattened copy of the piece it names.
     expect(await inboundTitles(third)).toEqual(["Graph source"]);
   });
