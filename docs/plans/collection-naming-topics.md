@@ -255,12 +255,12 @@ ruled. A later reversal is a decision recorded here, not a discovery.
    mention that shows the number. Pasted text is left alone. The `#` sigil is
    provisional: the spec leaves tags versus citations open.
 7. **The board publishes a machine-readable `naming` declaration.**
-8. **Models.** Fable implements until Mike says otherwise.
+8. **Models.** Fable implements until a human says otherwise.
 9. **Slug names.** `top` names the namespace; `topics` may name the board
    root.
-10. **Estuary is untouched**, read-only calls included, until Mike directs.
-    Deployment and the production backfill are Mike's steps, rehearsed on a
-    clone first.
+10. **Estuary is untouched**, read-only calls included, until a human directs.
+    Deployment and the production backfill need human confirmation, and are
+    rehearsed on a clone first.
 11. **The work lands in `patterns/product/collection-naming/`**: `naming.ts`
     (the library a collection pattern calls), `board.tsx` and `item.tsx` (the
     exemplar the demos run on), and tests. `patterns/apps/topics` is not
@@ -314,7 +314,7 @@ Every stage runs `deno fmt --check`, `deno lint`, `deno task check`, and
 changed; and the gates in `AGENTS.md` § Automated gates that its files reach —
 `check-command-docs` and `check-completion-slots` for a `cf` option,
 `check-no-waitfor` for a test, `check-docs` for a document. Codex reviews each
-round through `stage-loop`. Nothing merges without Mike.
+round through `stage-loop`. Nothing merges without human confirmation.
 
 ## Stages
 
@@ -477,7 +477,7 @@ mention).
 
 ### S6 — Graft onto Topics
 
-Mike's call, after S4.
+Needs human confirmation, after S4.
 
 1. `apps/topics/main.tsx` adopts `naming.ts` with the wiring the rehearsal board
    already carries; the diff is the rehearsal board's diff against today's
