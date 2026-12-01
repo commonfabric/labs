@@ -18,20 +18,37 @@
  * them twice.
  */
 
+import {
+  type BrowsingScopeRecord,
+  type BrowsingScopeSession,
+  MemoryScopeRecord,
+} from "@commonfabric/cf-harness/browsing/scope-record";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
+import type { HarnessTakenMessage } from "@commonfabric/cf-harness/prompt-loop";
 import type { HarnessModelLimits } from "@commonfabric/cf-harness/model/client";
 import type {
   HarnessTaskDomain,
   HarnessTaskTag,
 } from "@commonfabric/cf-harness/task-classification";
+import { sha256 } from "@commonfabric/content-hash";
 import { hashStringOf } from "@commonfabric/data-model";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
+import { encodeHex } from "@std/encoding/hex";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { Database } from "@db/sqlite";
+import { declaresBrowsingSessions } from "@commonfabric/cf-harness/browsing/host-sessions";
 
 import type {
   LocalJobHostMountSelection,
   ReasoningEffort,
 } from "./profiles.ts";
+
+/** The most of a person's browsing scopes kept that no job holds. */
+export const BROWSING_MAX_SCOPES = 100;
+
+/** The longest record of a browsing scope the store keeps, as JSON. */
+export const BROWSING_SCOPE_MAX_LENGTH = 1 << 20;
 
 /** A job's state. */
 export type LocalJobState =
@@ -85,8 +102,9 @@ export interface LocalJobRequest extends HarnessModelLimits {
   reasoningEffort?: ReasoningEffort;
 
   /**
-   * The caller can host the job's browser. Its contents are not read yet;
-   * declaring it is what counts, as on the console's task route.
+   * The caller can host the job's browser. `sessions: true` says that the host
+   * keeps named sessions; the rest of it is not read, and declaring it is what
+   * counts, as on the console's task route.
    */
   browserHost?: Record<string, unknown>;
 
@@ -125,6 +143,9 @@ export interface LocalJobMessage extends LocalJobAttachments {
   target: string;
   message: string;
   instructions?: string;
+
+  /** The intent the runner minted over `message`, if it minted one. */
+  authorizedBy?: string;
   acceptedAt: string;
   delivery: "pending" | "delivered" | "follow-up" | "dropped";
   jobId: string;
@@ -138,7 +159,67 @@ export interface LocalJobMessageRequest extends LocalJobAttachments {
   idempotencyKey: string;
   message: string;
   instructions?: string;
+
+  /**
+   * Set when the command host vouches that `message` is exactly what the
+   * person typed, so that the runner mints an intent over it: consent for
+   * what the run does after it, as a job's own intent is.
+   */
+  directCommand?: { person: string };
 }
+
+/** An intent the runner minted over words the person typed. */
+export interface LocalJobIntent {
+  id: string;
+
+  /** The person, as a DID. */
+  person: string;
+
+  /** The SHA-256 of the words, in hex. */
+  promptDigest: string;
+  mintedAt: string;
+}
+
+/**
+ * The person a job's or message's `context.directCommand` names, when the
+ * command host vouches its words are exactly the person's: `{ person }`, a
+ * DID, and nothing else. A word of any other shape names nobody.
+ */
+export const directCommandPersonOf = (context: unknown): string | undefined => {
+  if (!isObjectNotArray(context) || !isObjectNotArray(context.directCommand)) {
+    return undefined;
+  }
+  const { person, ...rest } = context.directCommand;
+  return typeof person === "string" && person.startsWith("did:") &&
+      Object.keys(rest).length === 0
+    ? person
+    : undefined;
+};
+
+/**
+ * The person a job's `context` is for: the one its direct command names, or
+ * else its `person`, a DID.
+ */
+export const personOf = (context: unknown): string | undefined => {
+  const commanded = directCommandPersonOf(context);
+  if (commanded !== undefined || !isObjectNotArray(context)) return commanded;
+  const { person } = context;
+  return typeof person === "string" && person.startsWith("did:")
+    ? person
+    : undefined;
+};
+
+/**
+ * Whether the runner reads the person's consent in a job's `context`, and in
+ * the messages to its conversation: where the job's browser host keeps sessions
+ * and the command host names the person. Any other job is as it was before
+ * sessions.
+ */
+export const readsConsent = (
+  request: { browserHost?: unknown; context?: unknown },
+): boolean =>
+  declaresBrowsingSessions(request.browserHost) &&
+  personOf(request.context) !== undefined;
 
 /** A refusal to add a job the host's profiles do not admit. */
 export interface LocalJobEnqueueRefusal {
@@ -159,6 +240,7 @@ export interface LocalJobMessageRefusal {
     | "not_callers"
     | "not_continuable"
     | "follow_up_only"
+    | "another_person"
     | "beyond_profile"
     | "unknown_profile"
     | "idempotency_conflict";
@@ -173,6 +255,22 @@ export interface LocalJob {
   idempotencyKey: string;
   request: LocalJobRequest;
   state: LocalJobState;
+
+  /**
+   * The intent the runner minted over the job's task, or that the message
+   * opening a follow-up job carried: the run's consent.
+   */
+  authorizedBy?: string;
+
+  /**
+   * Set when the runner read the person's consent as it added the job, as
+   * {@link readsConsent} decides, or the message that opened it; a job that a
+   * runner which predates sessions added has none.
+   */
+  readsConsent?: true;
+
+  /** Whether the job browses, which is decided when it starts. */
+  browses?: true;
 
   /** The predecessor whose recorded run this job continues. */
   continues?: string;
@@ -197,6 +295,13 @@ export interface LocalJob {
 
   /** Every command the job ran, from its `command` events, in order. */
   commands: Record<string, unknown>[];
+
+  /**
+   * Every receipt of the job's browsing, from its `receipt` events, in
+   * order: each subagent it started, each typed answer, and each proposed
+   * action with its verdicts and outcome.
+   */
+  receipts?: Record<string, unknown>[];
 
   /** The job's validated result or final text, once it completed. */
   result?: unknown;
@@ -263,6 +368,13 @@ CREATE TABLE IF NOT EXISTS job_events (
   body_json TEXT NOT NULL,
   PRIMARY KEY (job_id, seq)
 );
+CREATE TABLE IF NOT EXISTS intents (
+  id TEXT PRIMARY KEY,
+  job TEXT NOT NULL REFERENCES jobs (id),
+  person TEXT NOT NULL,
+  prompt_digest TEXT NOT NULL,
+  minted_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages (
   seq INTEGER PRIMARY KEY,
   caller TEXT NOT NULL,
@@ -271,6 +383,7 @@ CREATE TABLE IF NOT EXISTS messages (
   message TEXT NOT NULL,
   instructions TEXT,
   attachments_json TEXT NOT NULL DEFAULT '{}',
+  authorized_by TEXT,
   accepted_at TEXT NOT NULL,
   holder TEXT NOT NULL REFERENCES jobs (id),
   delivery TEXT NOT NULL,
@@ -280,6 +393,14 @@ CREATE TABLE IF NOT EXISTS messages (
   after_cancel INTEGER NOT NULL DEFAULT 0,
   UNIQUE (caller, idempotency_key)
 );
+CREATE TABLE IF NOT EXISTS browsing_scopes (
+  person TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  sessions INTEGER NOT NULL,
+  used INTEGER NOT NULL,
+  record_json TEXT NOT NULL,
+  PRIMARY KEY (person, scope)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS messages_holder ON messages (holder, delivery, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_opened_job ON messages (opened_job);
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, created_at);
@@ -288,6 +409,9 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, created_at);
 /** A `jobs` row as SQLite returns it. */
 interface JobRow {
   continues: string | null;
+  authorized_by: string | null;
+  reads_consent: number;
+  browses: number;
   recorded_run: number;
   run_root: string | null;
   id: string;
@@ -314,6 +438,8 @@ interface MessageRow {
   message: string;
   instructions: string | null;
   attachments_json: string;
+  authorized_by: string | null;
+  reads_consent: number;
   accepted_at: string;
   holder: string;
   delivery: LocalJobMessage["delivery"];
@@ -331,6 +457,21 @@ interface EventRow {
   body_json: string;
 }
 
+/** What the store keeps of a browsing scope for its later jobs, as JSON. */
+interface KeptBrowsingScope {
+  label: readonly CfcConfClause[];
+  sessions: (BrowsingScopeSession & { label: readonly CfcConfClause[] })[];
+}
+
+/** A browsing scope that jobs hold. */
+interface OpenBrowsingScope {
+  record: MemoryScopeRecord;
+  holders: number;
+
+  /** What is kept of it, if anything is. */
+  kept: string | undefined;
+}
+
 /** The store, over one SQLite database it owns. */
 export class LocalJobStore {
   #appended: [string, LocalJobEvent][] = [];
@@ -339,7 +480,11 @@ export class LocalJobStore {
   #database: Database;
   #now: () => Date;
   #newId: () => string;
+
   #listeners = new Set<(jobId: string, event: LocalJobEvent) => void>();
+
+  /** The browsing scopes that jobs hold, by person and scope. */
+  #browsingScopes = new Map<string, OpenBrowsingScope>();
 
   /**
    * Constructs an instance over an open database. Use `open` to create the
@@ -347,7 +492,10 @@ export class LocalJobStore {
    */
   constructor(
     database: Database,
-    options: { now?: () => Date; newId?: () => string } = {},
+    options: {
+      now?: () => Date;
+      newId?: () => string;
+    } = {},
   ) {
     this.#database = database;
     this.#now = options.now ?? (() => new Date());
@@ -408,6 +556,20 @@ export class LocalJobStore {
     | { job: LocalJob; created: boolean }
     | { conflict: string }
     | { refusal: LocalJobEnqueueRefusal } {
+    const { context } = request;
+    const reads = readsConsent(request);
+    if (
+      reads && isObjectNotArray(context) &&
+      "directCommand" in context
+    ) {
+      const commanded = directCommandPersonOf(context);
+      if (commanded === undefined) {
+        throw new Error("a job's direct command names no person");
+      }
+      if ("person" in context && context.person !== commanded) {
+        throw new Error("a job's direct command names another person");
+      }
+    }
     const result = this.#write(():
       | { id: string; created: boolean }
       | { conflict: string }
@@ -432,16 +594,22 @@ export class LocalJobStore {
       }
       const refusal = options.admit?.(profile, request);
       if (refusal !== undefined) return { refusal };
-      return {
-        id: this.#insert(
-          caller,
-          profile,
-          idempotencyKey,
-          request,
-          this.#now().toISOString(),
-        ),
-        created: true,
-      };
+      const at = this.#now().toISOString();
+      const id = this.#insert(
+        caller,
+        profile,
+        idempotencyKey,
+        request,
+        at,
+        reads,
+      );
+      const person = directCommandPersonOf(request.context);
+      if (reads && person !== undefined) {
+        this.#database.prepare(
+          "UPDATE jobs SET authorized_by = :intent WHERE id = :id",
+        ).run({ id, intent: this.#mintIntent(id, person, request.task, at) });
+      }
+      return { id, created: true };
     });
     return "conflict" in result || "refusal" in result
       ? result
@@ -469,6 +637,62 @@ export class LocalJobStore {
       head = next;
     }
     return { root: this.#view(root), head: this.#view(head) };
+  }
+
+  /** Records that a running job browses. */
+  recordBrowses(id: string): void {
+    this.#database.prepare("UPDATE jobs SET browses = 1 WHERE id = :id").run({
+      id,
+    });
+  }
+
+  /**
+   * The record of `person`'s browsing scope `scope`, which every job of the
+   * scope adds to, and which the jobs that hold it at once share. Each disposes
+   * of its own as it ends. What the record says of the scope's open sessions is
+   * kept for later jobs, unless it takes more than
+   * {@link BROWSING_SCOPE_MAX_LENGTH}, or its scope is not among the
+   * person's {@link BROWSING_MAX_SCOPES} last written, those with an open session first. A
+   * later job of a scope that is not kept starts with no session, and can address
+   * none the scope had.
+   */
+  openBrowsingScope(
+    person: string,
+    scope: string,
+  ): BrowsingScopeRecord & Disposable {
+    const key = JSON.stringify([person, scope]);
+    const open = this.#browsingScopes.get(key) ??
+      this.#loadBrowsingScope(person, scope);
+    this.#browsingScopes.set(key, open);
+    open.holders += 1;
+    const { record } = open;
+    const changed = () => {
+      if (this.#browsingScopes.get(key) === open) {
+        this.#saveBrowsingScope(person, scope, open);
+      }
+    };
+    return {
+      sessions: () => record.sessions(),
+      opened: (session) => {
+        record.opened(session);
+        changed();
+      },
+      closed: (name) => {
+        record.closed(name);
+        changed();
+      },
+      labelOf: (session) => record.labelOf(session),
+      join: (session, clauses) => {
+        record.join(session, clauses);
+        changed();
+      },
+      [Symbol.dispose]: () => {
+        open.holders -= 1;
+        if (open.holders === 0) {
+          this.#browsingScopes.delete(key);
+        }
+      },
+    };
   }
 
   /** Records the harness artifact root while its job is running. */
@@ -514,7 +738,17 @@ export class LocalJobStore {
     const hasAttachments = attachments !== "{}";
     const result = this.#write(
       (): { created: boolean } | LocalJobMessageRefusal => {
-        const { caller, idempotencyKey: key, message, instructions } = request;
+        const {
+          caller,
+          idempotencyKey: key,
+          message,
+          instructions,
+          directCommand: commanded,
+        } = request;
+        const conversation = this.conversation(target);
+        const reads = conversation !== undefined &&
+          readsConsent(conversation.head.request);
+        const directCommand = reads ? commanded : undefined;
         const conflict: LocalJobMessageRefusal = {
           code: "idempotency_conflict",
           error: "The key already names another request.",
@@ -523,6 +757,9 @@ export class LocalJobStore {
         if (existing !== undefined) {
           return existing.target === target && existing.message === message &&
               existing.instructions === (instructions ?? null) &&
+              (!reads || existing.authorized_by === null ||
+                this.intent(existing.authorized_by)?.person ===
+                  directCommand?.person) &&
               hashStringOf(JSON.parse(existing.attachments_json)) ===
                 hashStringOf(JSON.parse(attachments))
             ? { created: false }
@@ -544,6 +781,18 @@ export class LocalJobStore {
           };
         }
         const head = this.#row(this.conversation(target)!.head.id)!;
+        const headRequest: LocalJobRequest = JSON.parse(head.request_json);
+        const person = personOf(headRequest.context);
+        if (
+          directCommand !== undefined && person !== undefined &&
+          directCommand.person !== person
+        ) {
+          return {
+            code: "another_person",
+            error:
+              "The direct command names someone other than the job's person.",
+          };
+        }
         const finished = LOCAL_JOB_TERMINAL_STATES.has(head.state);
         if (
           finished && head.recorded_run === 0
@@ -565,17 +814,21 @@ export class LocalJobStore {
           const refusal = options.validateFollowUp?.(
             head.profile,
             localJobRunRequestOf(
-              followUpRequestOf(JSON.parse(head.request_json), request),
+              this.#followUpRequestOf(headRequest, request),
               request,
             ),
           );
           if (refusal !== undefined) return refusal;
         }
         const at = this.#now().toISOString();
+        const authorizedBy = directCommand === undefined
+          ? undefined
+          : this.#mintIntent(head.id, directCommand.person, message, at);
         this.#database.prepare(`
         INSERT INTO messages (caller, idempotency_key, target, message, instructions, attachments_json,
-          accepted_at, holder, delivery, after_cancel)
-        VALUES (:caller, :key, :target, :message, :instructions, :attachments, :at, :holder, 'pending', :after)
+          authorized_by, reads_consent, accepted_at, holder, delivery, after_cancel)
+        VALUES (:caller, :key, :target, :message, :instructions, :attachments, :authorizedBy, :reads, :at,
+          :holder, 'pending', :after)
       `).run({
             caller,
             key,
@@ -583,6 +836,8 @@ export class LocalJobStore {
             message,
             instructions: instructions ?? null,
             attachments,
+            authorizedBy: authorizedBy ?? null,
+            reads: reads ? 1 : 0,
             at,
             holder: head.id,
             after: head.cancel_requested_at === null ? 0 : 1,
@@ -607,15 +862,29 @@ export class LocalJobStore {
     return { message, job: this.get(message.jobId)!, created: result.created };
   }
 
-  /** Takes the answerable prefix of waiting messages for a running turn. */
-  takeMessages(id: string, turn: number): string[] {
+  /**
+   * Takes the answerable prefix of waiting messages for a running turn. With
+   * `admits`, takes it up to the first that `admits` does not let into the run,
+   * and gives each message with the intent the runner minted over it.
+   */
+  takeMessages(id: string, turn: number): string[];
+  takeMessages(
+    id: string,
+    turn: number,
+    admits: (message: LocalJobMessage) => boolean,
+  ): HarnessTakenMessage[];
+  takeMessages(
+    id: string,
+    turn: number,
+    admits?: (message: LocalJobMessage) => boolean,
+  ): HarnessTakenMessage[] {
     return this.#write(() => {
       if (this.#row(id)?.state !== "running") return [];
-      const taken: string[] = [];
+      const taken: HarnessTakenMessage[] = [];
       for (const row of this.#waiting(id)) {
         if (
           row.instructions !== null || row.attachments_json !== "{}" ||
-          row.after_cancel !== 0
+          row.after_cancel !== 0 || admits?.(messageOf(row)) === false
         ) break;
         this.#database.prepare(
           "UPDATE messages SET delivery = 'delivered', turn = :turn WHERE seq = :seq",
@@ -625,10 +894,29 @@ export class LocalJobStore {
           delivery: "delivered",
           turn,
         }, this.#now().toISOString());
-        taken.push(row.message);
+        taken.push(
+          admits === undefined || row.authorized_by === null
+            ? row.message
+            : { content: row.message, authorizedBy: row.authorized_by },
+        );
       }
       return taken;
     });
+  }
+
+  /** The intent the runner minted under `id`, or `undefined`. */
+  intent(id: string): LocalJobIntent | undefined {
+    const row = this.#database.prepare(
+      "SELECT * FROM intents WHERE id = :id",
+    ).get({ id }) as
+      | { id: string; person: string; prompt_digest: string; minted_at: string }
+      | undefined;
+    return row === undefined ? undefined : {
+      id: row.id,
+      person: row.person,
+      promptDigest: row.prompt_digest,
+      mintedAt: row.minted_at,
+    };
   }
 
   /** The job named `id`, or `undefined`. */
@@ -692,7 +980,7 @@ export class LocalJobStore {
    */
   report(
     id: string,
-    kind: "step" | "command" | "text" | "usage",
+    kind: "step" | "command" | "text" | "usage" | "receipt",
     body: Record<string, unknown>,
   ): LocalJobEvent | undefined {
     const appended = this.#write(() => {
@@ -863,13 +1151,14 @@ export class LocalJobStore {
     key: string,
     request: LocalJobRequest,
     at: string,
+    reads: boolean,
     continues?: string,
   ): string {
     const id = this.#newId();
     this.#database.prepare(
       `INSERT INTO jobs (id, caller, profile, idempotency_key,
-      request_json, state, created_at, continues)
-      VALUES (:id, :caller, :profile, :key, :request, 'queued', :at, :continues)`,
+      request_json, state, created_at, continues, reads_consent)
+      VALUES (:id, :caller, :profile, :key, :request, 'queued', :at, :continues, :reads)`,
     )
       .run({
         id,
@@ -879,8 +1168,31 @@ export class LocalJobStore {
         request: JSON.stringify(request),
         at,
         continues: continues ?? null,
+        reads: reads ? 1 : 0,
       });
     this.#append(id, "state", { state: "queued" }, at);
+    return id;
+  }
+
+  /**
+   * Records an intent over `text`, words `person` typed for `job`, and
+   * returns its id.
+   */
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+  #mintIntent(job: string, person: string, text: string, at: string): string {
+    const id = `intent_${
+      encodeHex(crypto.getRandomValues(new Uint8Array(12)))
+    }`;
+    this.#database.prepare(
+      `INSERT INTO intents (id, job, person, prompt_digest, minted_at)
+      VALUES (:id, :job, :person, :digest, :at)`,
+    ).run({
+      id,
+      job,
+      person,
+      digest: encodeHex(sha256(new TextEncoder().encode(text))),
+      at,
+    });
     return id;
   }
 
@@ -898,6 +1210,22 @@ export class LocalJobStore {
     ).all({ id }) as MessageRow[];
   }
 
+  /**
+   * Helper for follow-ups: {@link followUpRequestOf}, less what consented where
+   * the runner reads consent for `request`, so that an earlier job's command or
+   * grant never authorizes a later one, even one opened from a message that a
+   * runner which predates sessions accepted.
+   */
+  #followUpRequestOf(
+    request: LocalJobRequest,
+    message: Parameters<typeof followUpRequestOf>[1],
+  ): LocalJobRequest {
+    return followUpRequestOf(
+      readsConsent(request) ? withoutConsent(request) : request,
+      message,
+    );
+  }
+
   /** Opens the sole follow-up and records the message that opened it. */
   #openFollowUp(head: JobRow, message: MessageRow, at: string): string {
     const request: LocalJobRequest = JSON.parse(head.request_json);
@@ -905,10 +1233,16 @@ export class LocalJobStore {
       head.caller,
       head.profile,
       message.idempotency_key,
-      followUpRequestOf(request, messageOf(message)),
+      this.#followUpRequestOf(request, messageOf(message)),
       at,
+      message.reads_consent === 1,
       head.id,
     );
+    // The follow-up job's consent is the intent minted over the words that
+    // opened it, never the earlier job's.
+    this.#database.prepare(
+      "UPDATE jobs SET authorized_by = :intent WHERE id = :id",
+    ).run({ id, intent: message.authorized_by });
     this.#database.prepare(
       "UPDATE messages SET holder = :id, opened_job = :id, delivery = 'follow-up', after_cancel = 0 WHERE seq = :seq",
     ).run({ id, seq: message.seq });
@@ -959,6 +1293,69 @@ export class LocalJobStore {
         this.#append(followUp, "message", { key, delivery: "pending" }, at);
       }
     }
+  }
+
+  /** Helper for `openBrowsingScope`, which reads what is kept of a scope. */
+  #loadBrowsingScope(person: string, scope: string): OpenBrowsingScope {
+    const row = this.#database.prepare(
+      "SELECT record_json FROM browsing_scopes WHERE person = :person AND scope = :scope",
+    ).get({ person, scope }) as { record_json: string } | undefined;
+    const record = new MemoryScopeRecord();
+    if (row !== undefined) {
+      const kept = JSON.parse(row.record_json) as KeptBrowsingScope;
+      record.join(undefined, kept.label);
+      for (const { label, ...session } of kept.sessions) {
+        record.opened(session);
+        record.join(session.name, label);
+      }
+    }
+    return { record, holders: 0, kept: row?.record_json };
+  }
+
+  /** Helper for `openBrowsingScope`, which keeps a scope that has changed. */
+  #saveBrowsingScope(
+    person: string,
+    scope: string,
+    open: OpenBrowsingScope,
+  ): void {
+    const { record } = open;
+    const now: KeptBrowsingScope = {
+      label: record.labelOf(undefined),
+      sessions: record.sessions().map((session) => ({
+        ...session,
+        label: record.labelOf(session.name),
+      })),
+    };
+    const json = JSON.stringify(now);
+    if (json === open.kept) {
+      return;
+    }
+    const keep = json.length <= BROWSING_SCOPE_MAX_LENGTH;
+    this.#write(() => {
+      if (!keep) {
+        this.#dropBrowsingScope(person, scope);
+        return;
+      }
+      this.#database.prepare(
+        "INSERT OR REPLACE INTO browsing_scopes (person, scope, record_json, sessions, used) VALUES (:person, :scope, :json, :sessions, (SELECT coalesce(max(used), 0) + 1 FROM browsing_scopes))",
+      ).run({ person, scope, json, sessions: now.sessions.length });
+      const beyond = this.#database.prepare(
+        "SELECT scope FROM browsing_scopes WHERE person = :person ORDER BY sessions > 0 DESC, used DESC LIMIT -1 OFFSET :kept",
+      ).all({ person, kept: BROWSING_MAX_SCOPES }) as { scope: string }[];
+      for (const { scope } of beyond) {
+        if (!this.#browsingScopes.has(JSON.stringify([person, scope]))) {
+          this.#dropBrowsingScope(person, scope);
+        }
+      }
+    });
+    open.kept = keep ? json : undefined;
+  }
+
+  /** Helper for `#saveBrowsingScope`, which keeps nothing of a scope. */
+  #dropBrowsingScope(person: string, scope: string): void {
+    this.#database.prepare(
+      "DELETE FROM browsing_scopes WHERE person = :person AND scope = :scope",
+    ).run({ person, scope });
   }
 
   /** Helper for writes, which runs `body` in one immediate transaction. */
@@ -1045,6 +1442,11 @@ export class LocalJobStore {
       idempotencyKey: row.idempotency_key,
       request: JSON.parse(row.request_json),
       state: row.state,
+      ...(row.authorized_by !== null
+        ? { authorizedBy: row.authorized_by }
+        : {}),
+      ...(row.reads_consent === 1 ? { readsConsent: true as const } : {}),
+      ...(row.browses === 1 ? { browses: true as const } : {}),
       ...(row.continues !== null ? { continues: row.continues } : {}),
       ...(continuedBy !== undefined ? { continuedBy: continuedBy.id } : {}),
       ...(openedBy !== undefined ? { openedBy: messageOf(openedBy) } : {}),
@@ -1054,6 +1456,13 @@ export class LocalJobStore {
       commands: events.filter((event) => event.kind === "command").map((
         event,
       ) => event.body),
+      ...(row.browses === 1
+        ? {
+          receipts: events.filter((event) => event.kind === "receipt").map((
+            event,
+          ) => event.body),
+        }
+        : {}),
       ...(row.result_json !== null
         ? { result: JSON.parse(row.result_json) }
         : {}),
@@ -1081,7 +1490,10 @@ export class LocalJobStore {
    */
   static open(
     path: string,
-    options: { now?: () => Date; newId?: () => string } = {},
+    options: {
+      now?: () => Date;
+      newId?: () => string;
+    } = {},
   ): LocalJobStore {
     const database = new Database(path, { create: true });
     try {
@@ -1089,11 +1501,22 @@ export class LocalJobStore {
       database.exec(INIT);
       for (
         const [table, additions] of [
-          ["jobs", [["continues", "TEXT REFERENCES jobs (id)"], [
-            "recorded_run",
-            "INTEGER NOT NULL DEFAULT 0",
-          ], ["run_root", "TEXT"]]],
-          ["messages", [["attachments_json", "TEXT NOT NULL DEFAULT '{}'"]]],
+          ["jobs", [
+            ["continues", "TEXT REFERENCES jobs (id)"],
+            [
+              "recorded_run",
+              "INTEGER NOT NULL DEFAULT 0",
+            ],
+            ["run_root", "TEXT"],
+            ["authorized_by", "TEXT"],
+            ["browses", "INTEGER NOT NULL DEFAULT 0"],
+            ["reads_consent", "INTEGER NOT NULL DEFAULT 0"],
+          ]],
+          ["messages", [
+            ["attachments_json", "TEXT NOT NULL DEFAULT '{}'"],
+            ["authorized_by", "TEXT"],
+            ["reads_consent", "INTEGER NOT NULL DEFAULT 0"],
+          ]],
         ] as const
       ) {
         const columns = database.prepare(`PRAGMA table_info(${table})`)
@@ -1131,6 +1554,7 @@ const messageOf = (row: MessageRow): LocalJobMessage => ({
   target: row.target,
   message: row.message,
   ...(row.instructions !== null ? { instructions: row.instructions } : {}),
+  ...(row.authorized_by !== null ? { authorizedBy: row.authorized_by } : {}),
   ...JSON.parse(row.attachments_json),
   acceptedAt: row.accepted_at,
   delivery: row.delivery,
@@ -1165,6 +1589,28 @@ const followUpRequestOf = (
     foreignSpaces: { ...request.foreignSpaces, ...message.foreignSpaces },
   }),
 });
+
+/**
+ * `request` without its task's direct command and the standing grant of the
+ * want it ran, which authorize nothing a later message says; the message's own
+ * intent, which the follow-up job holds, does. The job is still for the same
+ * person.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+const withoutConsent = (request: LocalJobRequest): LocalJobRequest => {
+  const { context } = request;
+  if (!isObjectNotArray(context)) return request;
+  const {
+    directCommand: _directCommand,
+    standingGrants: _standingGrants,
+    ...rest
+  } = context;
+  const person = personOf(context);
+  return {
+    ...request,
+    context: { ...rest, ...(person !== undefined ? { person } : {}) },
+  };
+};
 
 /** Selects this run's attachments, retaining the request's other bounds. */
 export const localJobRunRequestOf = (

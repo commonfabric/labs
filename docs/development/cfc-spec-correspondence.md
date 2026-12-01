@@ -632,6 +632,27 @@ requests ahead of unresolved specs dependencies covers landing it; that
 authorization does not establish specification conformance or amend this
 procedure. The conformance statement's §2 records the gap.
 
+The labels and release rules of agent browsing in separate sessions
+(`runtime/cf-harness/src/cfc-browsing.ts` and
+`runtime/cf-harness/src/browsing/`) implement
+[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
+its ruling, as its head `91e00514` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. What labels a result, a session, a browsing scope or the
+person's words adds clauses, and what a site may receive is refused unless a
+rule names it, so each is fail-closed at the strict default. The agents'
+observing the person's account data and released values, and the main agent's
+acting, admit more at the strict default, with no default-off dial, so they do
+not satisfy step 4 above. They run wherever a job's browser host declares that
+it keeps sessions and the command host names the person. That condition keeps a
+browser host or command host that predates sessions working as before, and is
+not a dial. Ian Hickson directed landing it this way, recorded here as a
+nonconforming semantic gap pending specs#113, on 2026-12-01, in these words as
+given to the agent session coordinating the work: "you may assume specs#113 is
+going to be approved eventually; work under that assumption. do not put
+anything behind experimental flags." That direction does not supply a ruling: the
+deciding sites keep their `SPEC-PENDING` markers, and the conformance statement's
+§12 records the gap until specs#113 merges and a reconciled pin addresses it.
+
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
 `runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's

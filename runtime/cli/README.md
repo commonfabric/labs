@@ -2986,15 +2986,19 @@ bindings.
 A caller that can show a browser declares `browserHost: {}` on enqueue, under a
 profile that admits one, and the job browses through it: the lane adds
 `delegate_task` and the `browser` subagent profile to that job alone, as the
-console's `--allow-browser-host` does for a turn. The caller holds
-`GET /jobs/<id>/browser/stream` open, a stream of server-sent
-`request {id, session, operation}` (with `session` absent for the job's unnamed
-session), `withdraw {id}` and `close` events, and answers each operation with
-`POST /jobs/<id>/browser/result {id, result}` (the operations and results are
-cf-harness's `contracts/browser-host.ts`). The semantics are the console host's:
-every operation is answered, one withdrawn while the host holds it is
-acknowledged by its answer before the next operation for the same session is
-sent, other sessions and every `session-list` and `site-of` carry on, and the
+console's `--allow-browser-host` does for a turn. A caller whose browser keeps
+named sessions declares `browserHost: {"sessions": true}`. Where the job's
+`context` also names the person, the runner reads the person's consent in it and
+in the messages to its conversation, and the job then browses in those sessions,
+or has no browser. A job that a runner which predates sessions added browses
+through a child. The caller holds `GET /jobs/<id>/browser/stream` open, a stream
+of server-sent `request {id, session, operation}` (with `session` absent for the
+job's unnamed session), `withdraw {id}` and `close` events, and answers each
+operation with `POST /jobs/<id>/browser/result {id, result}` (the operations and
+results are cf-harness's `contracts/browser-host.ts`). The semantics are the
+console host's: every operation is answered, one withdrawn while the host holds
+it is acknowledged by its answer before the next operation for the same session
+is sent, other sessions and every `session-list` and `site-of` carry on, and the
 job's end says `close` and settles anything outstanding as `session-ended`.
 Unlike the console's, the stream is resumable, since the caller is usually a
 relay: a dropped stream leaves the host open, a new attach replaces the old and

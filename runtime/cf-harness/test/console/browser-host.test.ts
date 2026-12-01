@@ -324,6 +324,26 @@ describe("console/browser-host", () => {
         );
       });
 
+      it("says which sessions hold the person's account data", async () => {
+        const host = new ConsoleBrowserHost("token");
+        const stream = host.attach()!;
+        const operation = { action: "reload" } as const;
+        const held = host.perform({
+          session: "a",
+          holdsAccount: true,
+          operation,
+        });
+        const other = host.perform({ session: "b", operation });
+        host.close();
+
+        await Promise.all([held, other]);
+        expect(await drain(stream)).toBe(
+          'event: request\ndata: {"id":"1","session":"a","holdsAccount":true,"operation":{"action":"reload"}}\n\n' +
+            'event: request\ndata: {"id":"2","session":"b","operation":{"action":"reload"}}\n\n' +
+            "event: close\ndata: {}\n\n",
+        );
+      });
+
       it("sends a session-list while the unnamed session owes an acknowledgment of a withdrawal", async () => {
         const host = new ConsoleBrowserHost("token");
         const stream = host.attach()!;

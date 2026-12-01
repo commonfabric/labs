@@ -1266,3 +1266,41 @@ procedure's step 4. Its two deciding sites, the recording in
   reads it re-stamps the importer's compiled record, which the next load
   erases again; a setup of the importer still commits, since it reads source
   records only.
+
+## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+
+A run of the harness may browse through a trusted browser host's sessions, as
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
+specification has no text for this arrangement: §13.13.19 is
+commonfabric/specs#113, open and unruled, and the implementation follows its head
+`91e00514`. The arrangement admits more in the agents' observing the person's account data
+and released values and in the main agent's acting. It is on wherever a job's
+browser host declares that it keeps sessions and the command host names the
+person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+
+Where the implementation departs from that text:
+
+- None of its evidence atoms but `ReleaseDecided` and `AnswerReleased` is minted.
+  The code enforces each guard directly, and the run's receipts record each
+  verdict, with the digests of the proposal and the action it judged.
+- The consent checker judges the whole set of the run's intents and standing
+  grants, and the receipt names no one of them.
+- Whether a node reference names an element of the current document, in a frame on
+  the bound site, is learned from the host's description of it, after consent
+  rather than in the first step. A refusal there delivers nothing.
+- A standing grant is the command host's to vouch for. The harness does not see
+  one withdrawn while its job runs; a job withdrawn stops at once.
+- The sources a search reads are the command host's to keep to the person's own.
+  A hit with a clause that is neither the person's nor a caveat joins that clause
+  to the label of the answer, which no agent's ceiling may then admit.
+- The label of a job's result is kept with the job's report, not with the result.
+  The receipts and turn texts of a job, which are the person's record of it, carry
+  no label.
+- The record of a browsing scope outlives the want it belongs to. The runner bounds the
+  length of each record and how many it keeps, and drops a record beyond either
+  bound. A later job's list of sessions then lacks the
+  label of the openings and closings before that, and of what filled the record.
+
+`agent-browsing-sessions.md`, "Where the code departs from the CFC
+specification", lists those and the departures of the components outside this
+repository.

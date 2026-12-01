@@ -5,6 +5,8 @@ import type {
 import type { BuiltinToolInputMap, BuiltinToolOutputMap } from "../engine.ts";
 import type { SandboxRuntimeDescription } from "../sandbox/types.ts";
 import { acquireSkillTool } from "./acquire-skill.ts";
+import { answerTool } from "./answer.ts";
+import { askAgentTool } from "./ask-agent.ts";
 import { assignSlugTool } from "./assign-slug.ts";
 import {
   loomAuthoringContextTool,
@@ -22,9 +24,14 @@ import {
   loomProfileTool,
   loomSearchTool,
 } from "./loom-retrieval.ts";
+import { loomSearchReleasedTool } from "./loom-search-released.ts";
 import { bashTool } from "./bash.ts";
+import { browseTool } from "./browse.ts";
 import { browserTool } from "./browser.ts";
+import { browserActTool } from "./browser-act.ts";
+import { browserSessionsTool } from "./browser-sessions.ts";
 import { callVerbTool } from "./call-verb.ts";
+import { pageTool } from "./page.ts";
 import { readValueTool } from "./read-value.ts";
 import { delegateTaskTool } from "./delegate-task.ts";
 import { describeHandleTool } from "./describe-handle.ts";
@@ -57,7 +64,18 @@ export type BuiltinToolTable = {
   >;
 };
 
-const BUILTIN_TOOL_TABLE: BuiltinToolTable = {
+/** The tools of a run that browses in sessions, which no other run offers. */
+const BROWSING_TOOL_TABLE = {
+  browser_sessions: browserSessionsTool,
+  browser_act: browserActTool,
+  ask_agent: askAgentTool,
+  loom_search_released: loomSearchReleasedTool,
+  browse: browseTool,
+  page: pageTool,
+  answer: answerTool,
+} satisfies Partial<BuiltinToolTable>;
+
+const ORDINARY_TOOL_TABLE = {
   bash: bashTool,
   browser: browserTool,
   read_file: readFileTool,
@@ -99,14 +117,30 @@ const BUILTIN_TOOL_TABLE: BuiltinToolTable = {
   pattern_preview: patternPreviewTool,
   report_progress: reportProgressTool,
   submit_result: submitResultTool,
+} satisfies Partial<BuiltinToolTable>;
+
+const BUILTIN_TOOL_TABLE: BuiltinToolTable = {
+  ...ORDINARY_TOOL_TABLE,
+  ...BROWSING_TOOL_TABLE,
 };
 
 /** The builtin tools, in the order they are offered. */
-export const BUILTIN_TOOLS = Object.values(BUILTIN_TOOL_TABLE);
+export const BUILTIN_TOOLS: readonly HarnessToolDefinition[] = Object.values(
+  ORDINARY_TOOL_TABLE,
+);
+
+/** The tools of a run that browses in sessions, as {@link BUILTIN_TOOLS} is. */
+export const BROWSING_TOOLS: readonly HarnessToolDefinition[] = Object.values(
+  BROWSING_TOOL_TABLE,
+);
 
 /** Each builtin tool under the id the table registers it with. */
 export const BUILTIN_TOOL_REGISTRY: ReadonlyMap<string, HarnessToolDefinition> =
-  new Map(Object.entries(BUILTIN_TOOL_TABLE));
+  new Map(Object.entries(ORDINARY_TOOL_TABLE));
+
+/** Each of {@link BROWSING_TOOLS}, as {@link BUILTIN_TOOL_REGISTRY} is. */
+const BROWSING_TOOL_REGISTRY: ReadonlyMap<string, HarnessToolDefinition> =
+  new Map(Object.entries(BROWSING_TOOL_TABLE));
 
 /**
  * The builtin tool registered under `toolId`, or `undefined` when no tool
@@ -117,6 +151,11 @@ export const BUILTIN_TOOL_REGISTRY: ReadonlyMap<string, HarnessToolDefinition> =
 export const getBuiltinTool = (
   toolId: string,
 ): HarnessToolDefinition | undefined => BUILTIN_TOOL_REGISTRY.get(toolId);
+
+/** The tool of {@link BROWSING_TOOLS} registered under `toolId`, if one is. */
+export const getBrowsingTool = (
+  toolId: string,
+): HarnessToolDefinition | undefined => BROWSING_TOOL_REGISTRY.get(toolId);
 
 /**
  * The builtin tool registered under `toolId`, typed with that id's input and

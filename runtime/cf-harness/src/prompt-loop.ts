@@ -1,4 +1,5 @@
 import {
+  type CfcConfClause,
   type CfcEnforcementMode,
   cfcObservationFitsCeiling,
   type CfcSandboxExitCodeObservation,
@@ -142,6 +143,9 @@ import type {
   HarnessToolEffectClass,
 } from "./contracts/tool-descriptor.ts";
 import {
+  BROWSING_MAIN_TOOL_IDS,
+  BROWSING_RUN_TOOL_IDS,
+  BROWSING_SUBAGENT_TOOL_IDS,
   type HarnessToolBackingAvailability,
   isSubagentOnlyToolId,
   LOOM_RETRIEVAL_TOOL_IDS,
@@ -209,6 +213,21 @@ import {
   browserHostHandedOff,
   browserHostResultLabel,
 } from "./tools/browser-host-backend.ts";
+import {
+  BROWSING_AGENT_GUIDANCE,
+  BROWSING_MAIN_GUIDANCE,
+} from "./browsing/guidance.ts";
+import { type BrowsingAccess, BrowsingAnswerSlot } from "./browsing/access.ts";
+import {
+  browsingCeilingOf,
+  browsingHoldsMaterialRisk,
+  browsingHoldsReleasedValue,
+} from "./cfc-browsing.ts";
+import {
+  type BrowsingAgentOutcome,
+  type BrowsingAgentSpec,
+  VERDICT_SCHEMA,
+} from "./browsing/agents.ts";
 import { PIECE_OUTPUT_GUIDANCE } from "./piece-output.ts";
 import { isClosedResearchTask } from "./research/closed-task.ts";
 import { collapseSupersededRunPatternDiagnostics } from "./run-pattern-diagnostic-collapse.ts";
@@ -284,8 +303,10 @@ import {
   scrubBareFabricIdentifiersDeep,
 } from "./fabric-identifier-scrub.ts";
 import {
+  BROWSING_TOOLS,
   BUILTIN_TOOLS,
   builtinToolDescriptorForRuntime,
+  getBrowsingTool,
   getBuiltinTool,
 } from "./tools/registry.ts";
 import { isSearchPatternsToolSuccessOutput } from "./tools/search-patterns.ts";
@@ -429,7 +450,7 @@ export interface RunHarnessPromptOptions {
    */
   takeMessages?: (
     turn: number,
-  ) => readonly string[] | Promise<readonly string[]>;
+  ) => readonly HarnessTakenMessage[] | Promise<readonly HarnessTakenMessage[]>;
 
   /** Reports each completed model call, including research and descendants. */
   onModelUsage?: (update: HarnessModelUsageUpdate) => void | Promise<void>;
@@ -461,7 +482,7 @@ export interface RunHarnessTranscriptOptions {
    */
   takeMessages?: (
     turn: number,
-  ) => readonly string[] | Promise<readonly string[]>;
+  ) => readonly HarnessTakenMessage[] | Promise<readonly HarnessTakenMessage[]>;
 
   /** Host research activity, independent of the model's transcript. */
   onOpeningResearch?: (
@@ -525,14 +546,38 @@ type ParsedToolArguments =
   | { invalid: CreateHarnessInvalidToolCallOptions };
 
 /**
+ * A message the driver hands the loop as its next turn's user message, with
+ * the intent, if any, that the command host minted over the words, which the
+ * person typed: consent for what a run with browser sessions does from then on.
+ */
+export type HarnessTakenMessage = string | {
+  content: string;
+  authorizedBy?: string;
+};
+
+/** The session tools, whose output carries the label of what it shows. */
+const BROWSING_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
+  ...BROWSING_SUBAGENT_TOOL_IDS,
+  ...BROWSING_MAIN_TOOL_IDS,
+]);
+
+/**
  * Whether the loop may start the calls after `toolCall` while it runs. True
  * of a delegation, whose child works in an engine of its own, except one on
  * the `browser` profile: two browser children share one persistent profile
- * and so one page, and would drive it at once. A call whose arguments do not
- * decode is held like any other, since the complaint it gets is written
- * before it would have started anything.
+ * and so one page, and would drive it at once. True of a question to a
+ * browsing agent, which reads only its own sessions, and the browser host
+ * performs operations on one session in the order it receives them. A call
+ * whose arguments do not decode is held like any other, since the complaint
+ * it gets is written before it would have started anything.
  */
-const delegationHoldsNothingAfterIt = (toolCall: HarnessToolCall): boolean => {
+const delegationHoldsNothingAfterIt = (
+  toolCall: HarnessToolCall,
+  browsing: boolean,
+): boolean => {
+  if (browsing && toolCall.function.name === "ask_agent") {
+    return true;
+  }
   if (
     getBuiltinTool(toolCall.function.name)?.descriptor.toolId !==
       "delegate_task"
@@ -789,7 +834,8 @@ const summarizeToolInput = async (
           : {}),
       };
     }
-    case "browser": {
+    case "browser":
+    case "browse": {
       const urlSummary = typeof input.url === "string"
         ? await summarizeSensitiveText(input.url)
         : undefined;
@@ -3381,21 +3427,28 @@ export class CfHarnessPromptLoop {
       (options.requirePieceOutput === true ||
         (!this.engine.structuredResultAvailable && requiredByRun));
     this.engine.setPieceOutputRequired(this.#requirePieceOutput);
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+    // A run with browser sessions sends the web nothing outside them, and
+    // reads nothing that no label covers, since only a session's checks
+    // release what the run holds, by its labels. Its only subagents are the
+    // browsing agents, so it delegates to no other.
+    const browsingRun = this.engine.browsing !== undefined;
+    this.#allowedSubagentProfiles = new Set(
+      browsingRun ? [] : options.allowedSubagentProfiles ??
+        (options.allowedToolIds === undefined
+          ? [DEFAULT_SUBAGENT_PROFILE]
+          : []),
+    );
     this.#allowedToolIds = new Set(
       requestedToolIds.filter((toolId) =>
         !withheld.has(toolId) &&
+        (!browsingRun || BROWSING_RUN_TOOL_IDS.has(toolId)) &&
         (isSubagent || !isSubagentOnlyToolId(toolId)) &&
         (!isSubagent ||
           (toolId !== "finish_task" && toolId !== "weaver_action"))
       ),
     );
     this.#nativeModelToolIds = options.nativeModelToolIds ?? [];
-    this.#allowedSubagentProfiles = new Set(
-      options.allowedSubagentProfiles ??
-        (options.allowedToolIds === undefined
-          ? [DEFAULT_SUBAGENT_PROFILE]
-          : []),
-    );
     this.#browserAccess = options.browserAccess;
     this.#cacheAffinityKey = options.cacheAffinityKey;
     this.#promptCacheMode = options.promptCacheMode;
@@ -3448,7 +3501,15 @@ export class CfHarnessPromptLoop {
       previewAvailable: this.engine.previewService !== undefined,
       progressAvailable: this.engine.progressAvailable,
       clientActionsAvailable: this.engine.clientActionsAvailable,
+      browsingAvailable: this.engine.browsing?.role === "main",
     };
+  }
+
+  /** Whether this run is a browsing subagent that owes its answer still. */
+  #answerOwed(): boolean {
+    const browsing = this.engine.browsing;
+    return browsing !== undefined && browsing.role !== "main" &&
+      browsing.answer.answer === undefined;
   }
 
   /**
@@ -3905,8 +3966,9 @@ export class CfHarnessPromptLoop {
       patternRefs: runState.patternRefs,
       skillRegistry: runState.skillRegistry,
       inputCells: runState.inputCells,
-      browserHost: this.engine.browserHost !== undefined &&
-        this.#allowedSubagentProfiles.has(BROWSER_SUBAGENT_PROFILE),
+      browserHost: this.engine.browsing?.role === "main" ||
+        this.engine.browserHost !== undefined &&
+          this.#allowedSubagentProfiles.has(BROWSER_SUBAGENT_PROFILE),
     }, this.#taskShape);
     await this.engine.recordTaskClassification(classification);
     return classification;
@@ -4009,19 +4071,20 @@ export class CfHarnessPromptLoop {
         message.role !== "user" || !message.turnLocal
       );
     // A host the run cannot delegate to has nothing to brief the parent on.
-    const browserHost = this.#allowedSubagentProfiles.has(
-        BROWSER_SUBAGENT_PROFILE,
-      ) &&
-        sendsSection("browser-host-parent", this.#shapeOf(initialRunState))
-      ? this.engine.browserHost
+    const browserGuidance = this.engine.browsing?.role === "main"
+      ? BROWSING_MAIN_GUIDANCE
+      : this.engine.browserHost !== undefined &&
+          this.#allowedSubagentProfiles.has(BROWSER_SUBAGENT_PROFILE) &&
+          sendsSection("browser-host-parent", this.#shapeOf(initialRunState))
+      ? BROWSER_HOST_PARENT_GUIDANCE
       : undefined;
-    if (this.#requirePieceOutput || browserHost !== undefined) {
+    if (this.#requirePieceOutput || browserGuidance !== undefined) {
       const guidance: HarnessTranscriptMessage = {
         role: "user",
         turnLocal: true,
         content: [
           ...(this.#requirePieceOutput ? [PIECE_OUTPUT_GUIDANCE] : []),
-          ...(browserHost !== undefined ? [BROWSER_HOST_PARENT_GUIDANCE] : []),
+          ...(browserGuidance !== undefined ? [browserGuidance] : []),
         ].join("\n\n"),
       };
       // Each root task gets its own contract, immediately before its input.
@@ -4139,6 +4202,24 @@ export class CfHarnessPromptLoop {
       onUsage: recordModelUsage,
     });
     this.engine.setResearchRunner(runResearch);
+    // Only the main agent starts browsing agents, and the model it spends on
+    // them is this loop's.
+    if (this.engine.browsing?.role === "main") {
+      this.engine.setBrowsingAgentRunner((spec, signal, parentToolCallId) =>
+        this.#runBrowsingAgent(spec, {
+          ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+          model,
+          ...(promptSlotBinding !== undefined ? { promptSlotBinding } : {}),
+          ...(signal ?? options.signal) !== undefined
+            ? { signal: signal ?? options.signal }
+            : {},
+          recordModelUsage,
+          ...(options.onTranscriptEvent !== undefined
+            ? { onTranscriptEvent: options.onTranscriptEvent }
+            : {}),
+        })
+      );
+    }
     await this.engine.ensureDiagnosticsInitialized();
     this.engine.startRun();
     if (options.systemPromptInputs !== undefined) {
@@ -4151,6 +4232,10 @@ export class CfHarnessPromptLoop {
       promptSlotBinding,
       promptSlotBindingSource,
     );
+    const browsing = this.engine.browsing;
+    if (browsing?.role === "main") {
+      await this.#observePrompt(browsing.sessions.promptConfidentiality);
+    }
     await this.engine.persistRunState();
     await this.engine.persistTranscript(transcript);
     const initialTranscriptAt = this.engine.getRunState().updatedAt;
@@ -4246,7 +4331,23 @@ export class CfHarnessPromptLoop {
         options.signal?.throwIfAborted();
         const messages = await options.takeMessages(turn);
         lastMessagesTurn = turn;
-        for (const content of messages) {
+        for (const taken of messages) {
+          const { content, authorizedBy = undefined } =
+            typeof taken === "string" ? { content: taken } : taken;
+          // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+          // A message the person typed is a gesture, as their first prompt
+          // is, so its intent is consent for what the run does from here on.
+          // Its driver gives a run that browses no other.
+          const browsing = this.engine.browsing;
+          if (browsing?.role === "main") {
+            if (authorizedBy === undefined) {
+              throw new Error(
+                "a run that browses is given only messages the person consented with",
+              );
+            }
+            browsing.sessions.addIntent({ authorizedBy, prompt: content });
+            await this.#observePrompt(browsing.sessions.promptConfidentiality);
+          }
           const message: HarnessTranscriptMessage = { role: "user", content };
           transcript.push(message);
           await this.engine.persistTranscript(transcript);
@@ -4263,6 +4364,7 @@ export class CfHarnessPromptLoop {
 
       let emptyTurnNudged = false;
       let resultNudged = false;
+      let answerNudged = false;
       while (modelTurns < maxModelTurns) {
         options.signal?.throwIfAborted();
         modelTurns += 1;
@@ -4301,20 +4403,24 @@ export class CfHarnessPromptLoop {
         // inputs a tool offers (bash takes `session` only where a session
         // can be used).
         const sandboxDescription = this.engine.sandbox.describe();
+        const browsing = this.engine.browsing;
         const toolRun = {
           cfcEnforcementMode: this.engine.getRunState().cfcEnforcementMode,
           browserHost: this.engine.browserHost !== undefined,
           subagentProfiles: [...this.#allowedSubagentProfiles],
+          ...(browsing !== undefined && browsing.role !== "main"
+            ? { answerSchema: browsing.answer.schema }
+            : {}),
         };
         try {
           response = await this.modelClient.complete({
             model,
             transcript,
-            tools: finalizing
-              ? []
-              : BUILTIN_TOOLS.filter((tool) =>
-                this.#allowedToolIds.has(tool.descriptor.toolId)
-              ).map((tool) =>
+            tools: finalizing ? [] : [
+              ...BUILTIN_TOOLS,
+              ...(browsing !== undefined ? BROWSING_TOOLS : []),
+            ].filter((tool) => this.#allowedToolIds.has(tool.descriptor.toolId))
+              .map((tool) =>
                 builtinToolDescriptorForRuntime(
                   tool,
                   sandboxDescription,
@@ -4426,6 +4532,14 @@ export class CfHarnessPromptLoop {
             await appendHostNotice(emptyTurnNotice(completionTool));
             continue;
           }
+          if (!finalizing && !answerNudged && this.#answerOwed()) {
+            // Once: a subagent that ends in words again has no answer.
+            answerNudged = true;
+            await appendHostNotice(
+              "Host completion check: you have not given an accepted answer. Call answer with a value that matches your schema; that is the only way to finish.",
+            );
+            continue;
+          }
           if (!finalizing && this.#pieceOutputOwed()) {
             await appendHostNotice(
               "Host completion check: this run has no successful assign_slug receipt. " +
@@ -4514,7 +4628,11 @@ export class CfHarnessPromptLoop {
             turnFailure ??= { error };
             turn.abort(error);
           });
-          if (!delegationHoldsNothingAfterIt(toolCall)) await settled;
+          const holdsNothing = delegationHoldsNothingAfterIt(
+            toolCall,
+            this.engine.browsing !== undefined,
+          );
+          if (!holdsNothing) await settled;
         }
         await Promise.allSettled(invocations);
         options.signal?.removeEventListener("abort", abortTurn);
@@ -4538,6 +4656,33 @@ export class CfHarnessPromptLoop {
         ) {
           finalAssistantText = assistantMessage.content;
         }
+        const recordLabels = async (): Promise<void> => {
+          for (const invokedToolCall of invokedToolCalls) {
+            if (invokedToolCall.reviewFrame !== undefined) {
+              const { outputId, attachment } = invokedToolCall.reviewFrame;
+              observedFrames[outputId] = attachment;
+            }
+            for (
+              const observation of invokedToolCall
+                .cfcModelContextObservations ?? []
+            ) {
+              pendingCfcModelContextObservations.push(observation);
+            }
+          }
+          if (pendingCfcModelContextObservations.length > 0) {
+            await this.engine.recordCfcModelContextObservations(
+              pendingCfcModelContextObservations,
+              Object.keys(observedFrames).length > 0
+                ? observedFrames
+                : undefined,
+            );
+          }
+        };
+        // A run that browses in sessions records labels before the text they
+        // label, so that no recorded transcript of one holds text its run state
+        // does not label.
+        const labelsFirst = this.engine.browsing !== undefined;
+        if (labelsFirst) await recordLabels();
         for (const invokedToolCall of invokedToolCalls) {
           const toolMessage = invokedToolCall.toolMessage;
           const outcome = invokedToolCall.taskOutcome;
@@ -4583,16 +4728,6 @@ export class CfHarnessPromptLoop {
               followupMessages.push(followupMessage);
             }
           }
-          if (invokedToolCall.reviewFrame !== undefined) {
-            const { outputId, attachment } = invokedToolCall.reviewFrame;
-            observedFrames[outputId] = attachment;
-          }
-          const observations = invokedToolCall.cfcModelContextObservations;
-          if (observations !== undefined) {
-            for (const observation of observations) {
-              pendingCfcModelContextObservations.push(observation);
-            }
-          }
         }
         for (const followupMessage of followupMessages) {
           transcript.push(followupMessage);
@@ -4608,12 +4743,7 @@ export class CfHarnessPromptLoop {
             transcript,
           });
         }
-        if (pendingCfcModelContextObservations.length > 0) {
-          await this.engine.recordCfcModelContextObservations(
-            pendingCfcModelContextObservations,
-            Object.keys(observedFrames).length > 0 ? observedFrames : undefined,
-          );
-        }
+        if (!labelsFirst) await recordLabels();
         options.signal?.throwIfAborted();
         if (
           finalAssistantText !== undefined &&
@@ -5069,7 +5199,9 @@ export class CfHarnessPromptLoop {
     // The lookup is the check: a name the registry does not answer to is not
     // a tool id. What it returns carries the canonical id, so the rest of the
     // call works from `toolId` rather than from the string the model wrote.
-    const tool = getBuiltinTool(toolCall.function.name);
+    const { name } = toolCall.function;
+    const tool = getBuiltinTool(name) ??
+      (this.engine.browsing === undefined ? undefined : getBrowsingTool(name));
     if (tool === undefined) {
       return await rejectUnknownTool();
     }
@@ -5576,6 +5708,7 @@ export class CfHarnessPromptLoop {
           input,
           signal,
           sideEffectsAuthorized,
+          toolCall.id,
         );
       signal?.throwIfAborted();
     } catch (error) {
@@ -5640,17 +5773,38 @@ export class CfHarnessPromptLoop {
     );
     await this.#persistRunPatternSource(toolId, input, result.resultRef);
     await this.#recordDescribedHandle(toolId, result.output);
-    const modelOutputResult = await this.#modelFacingToolOutput(
+    const facing = await this.#modelFacingToolOutput(
       toolId,
       result.output,
       result.resultRef,
       toolCall.id,
       recordPolicyEvent,
     );
-    const observations = [
-      ...(modelOutputResult.cfcModelContextObservations ?? []),
+    const facingObservations = [
+      ...(facing.cfcModelContextObservations ?? []),
       ...(result.cfcModelContextObservations ?? []),
     ];
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+    // The main agent of a run with browser sessions observes no text a page
+    // wrote. Its browsing tools hand it typed values, and anything else that
+    // carries the material-risk caveat is withheld.
+    const withheld = this.engine.browsing?.role === "main" &&
+      !BROWSING_MAIN_TOOL_IDS.has(toolId) &&
+      facingObservations.some((observation) =>
+        browsingHoldsMaterialRisk(observation.label.confidentiality ?? [])
+      );
+    const modelOutputResult: ModelFacingToolOutputResult = withheld
+      ? {
+        output: {
+          outputId: result.resultRef.outputId,
+          status: "error",
+          code: "observation_refused",
+          message:
+            "the output holds text a web page may have written, which the main agent of a run with browser sessions does not read; ask a browsing agent a typed question about it",
+        },
+      }
+      : facing;
+    const observations = withheld ? [] : facingObservations;
     // The raw output is already persisted by the tool invocation above, so
     // artifacts keep the raw addresses; only this model-bound rendering
     // carries tokens.
@@ -5686,13 +5840,20 @@ export class CfHarnessPromptLoop {
     const labeled = observations.length > 0
       ? { cfcModelContextObservations: observations }
       : {};
-    if (toolId === "browser" && isBrowserScreenshotOutput(result.output)) {
+    if (
+      (toolId === "browser" || toolId === "browse" || toolId === "page") &&
+      isBrowserScreenshotOutput(result.output)
+    ) {
       return {
         toolMessage,
         followupMessages: [{
           role: "user",
           content:
-            `Screenshot taken by browser (outputId: ${result.output.outputId}). Its pixels are the coordinates a click at a point takes.`,
+            `Screenshot taken by ${toolId} (outputId: ${result.output.outputId}).${
+              toolId !== "page"
+                ? " Its pixels are the coordinates a click at a point takes."
+                : ""
+            }`,
           imageAttachments: [result.output.imageAttachment],
         }],
         ...labeled,
@@ -5727,7 +5888,10 @@ export class CfHarnessPromptLoop {
         "taskOutcome" in result.output
       ? readHarnessTaskOutcome(result.output.taskOutcome)
       : undefined;
-    const resultAccepted = toolId === "submit_result" &&
+    // A browsing subagent's accepted answer ends its run, as an accepted
+    // structured result ends a run that returns one.
+    const resultAccepted =
+      (toolId === "submit_result" || toolId === "answer") &&
       isObjectNotArray(result.output) && result.output.status === "ok";
     return {
       toolMessage,
@@ -5774,6 +5938,33 @@ export class CfHarnessPromptLoop {
       if (label !== undefined) {
         return { output: stripInternalToolFields(output), ...observations };
       }
+    }
+    if (BROWSING_TOOL_IDS.has(toolId) && isObjectNotArray(output)) {
+      // A browsing tool's output carries the label of what it shows: a page
+      // a session showed, or a typed answer derived from pages. The label
+      // stays on the artifact as the observation the run's model context
+      // accumulates, and the pixels of a screenshot follow as an image.
+      const { cfc, imageAttachment: _attached, ...publicOutput } = output;
+      const label = isObjectNotArray(cfc) && isObjectNotArray(cfc.observedLabel)
+        ? cfc.observedLabel as IFCLabel
+        : undefined;
+      return {
+        output: stripInternalToolFields({
+          ...publicOutput,
+          ...(_attached !== undefined ? { imageAttached: true } : {}),
+        }),
+        ...(label !== undefined
+          ? {
+            cfcModelContextObservations: [{
+              toolCallId,
+              toolId,
+              outputId: resultRef.outputId,
+              channels: ["output" as const],
+              label,
+            }],
+          }
+          : {}),
+      };
     }
     if (toolId === "view_image" && isViewImageToolSuccessOutput(output)) {
       return {
@@ -6268,6 +6459,7 @@ export class CfHarnessPromptLoop {
     input: Record<string, unknown>,
     signal: AbortSignal | undefined,
     sideEffectsAuthorized: boolean,
+    toolCallId: string,
   ): Promise<{
     output: Awaited<ReturnType<CfHarnessEngine["invokeBuiltinTool"]>>["output"];
     resultRef: ToolResultRef;
@@ -6275,7 +6467,11 @@ export class CfHarnessPromptLoop {
     const result = await this.engine.invokeBuiltinTool(
       toolId,
       input as unknown as BuiltinToolInputMap[TToolId],
-      { ...(signal !== undefined ? { signal } : {}), sideEffectsAuthorized },
+      {
+        ...(signal !== undefined ? { signal } : {}),
+        sideEffectsAuthorized,
+        toolCallId,
+      },
     );
     return {
       output: result.output,
@@ -7023,5 +7219,230 @@ export class CfHarnessPromptLoop {
         }
         : {}),
     };
+  }
+
+  /**
+   * Records in the run's model context that it holds the person's words,
+   * labeled `confidentiality`.
+   */
+  async #observePrompt(confidentiality: CfcConfClause): Promise<void> {
+    await this.engine.recordCfcModelContextObservations([{
+      toolCallId: "prompt",
+      toolId: "prompt",
+      outputId: this.engine.nextToolOutputId("prompt"),
+      channels: ["output"],
+      label: { confidentiality: [confidentiality] },
+    }]);
+  }
+
+  /**
+   * Starts the browsing subagent `spec` describes, in an engine of its own
+   * that shares this run's browsing scope, and settles when it finishes: with
+   * its typed answer, or with none when it ended without one. Either way the
+   * outcome carries the label of everything the subagent read, and receipts
+   * record the question and the answer.
+   *
+   * When what the question tells, the main agent's whole context with it, is
+   * above the subagent's ceiling, none starts, and the outcome is no answer.
+   */
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+  async #runBrowsingAgent(
+    spec: BrowsingAgentSpec,
+    options: {
+      /** The main agent's tool call the subagent works for. */
+      parentToolCallId?: string;
+      model: string;
+      promptSlotBinding?: PromptSlotBinding;
+      signal?: AbortSignal;
+      recordModelUsage: (usage: HarnessModelUsage | undefined) => Promise<void>;
+      onTranscriptEvent?: (
+        event: HarnessTranscriptEvent,
+      ) => void | Promise<void>;
+    },
+  ): Promise<BrowsingAgentOutcome> {
+    const parentAccess = this.engine.browsing;
+    if (parentAccess?.role !== "main") {
+      throw new Error("only the main agent starts browsing agents");
+    }
+    const { sessions } = parentAccess;
+    const schema = "schema" in spec ? spec.schema : VERDICT_SCHEMA;
+    const answer = new BrowsingAnswerSlot(schema);
+    const access: BrowsingAccess = spec.role === "research"
+      ? {
+        role: "research",
+        sessions,
+        ...(spec.session !== undefined ? { handed: spec.session } : {}),
+        answer,
+      }
+      : spec.role === "consent-checker"
+      ? { role: spec.role, sessions, answer }
+      : { role: spec.role, sessions, session: spec.session, answer };
+    const profileConfig = getHarnessSubagentProfileConfig(spec.role);
+    const parentRunState = this.engine.getRunState();
+    const site = spec.role === "consent-checker"
+      ? spec.site
+      : spec.session === undefined
+      ? null
+      : sessions.session(spec.session)?.site;
+    if (
+      !sessions.admits(browsingCeilingOf(spec.role, site), [
+        ...parentRunState.cfcModelContext?.label.confidentiality ?? [],
+        ...spec.shown ?? [],
+      ])
+    ) {
+      return {
+        id: parentRunState.runId,
+        status: "no-answer",
+        confidentiality: [],
+      };
+    }
+    const modelProvider = parentRunState.modelProvider ??
+      this.engine.config.modelProvider;
+    const subagentSequence = Math.max(
+      nextSubagentSequence(parentRunState),
+      this.#lastReservedSubagentSequence + 1,
+    );
+    this.#lastReservedSubagentSequence = subagentSequence;
+    const childRunId = `${parentRunState.runId}.subagent.${subagentSequence}`;
+    const parentToolCallId = options.parentToolCallId ??
+      `browsing-${subagentSequence}`;
+    const model = ("model" in spec ? spec.model : undefined) ?? options.model;
+    const childEngine = new CfHarnessEngine({
+      runId: childRunId,
+      lineage: {
+        role: "subagent",
+        rootRunId: parentRunState.lineage?.role === "subagent"
+          ? parentRunState.lineage.rootRunId
+          : parentRunState.runId,
+        parentRunId: parentRunState.runId,
+        parentToolCallId,
+        depth: (parentRunState.lineage?.role === "subagent"
+          ? parentRunState.lineage.depth
+          : 0) + 1,
+      },
+      ...childSandboxOptions({
+        sandbox: this.engine.sandbox,
+        ownedRunscSandboxConfig: this.engine.ownedRunscSandboxConfig,
+      }, undefined),
+      ...(this.engine.sandboxRuntimeChoice !== undefined
+        ? { sandboxRuntimeChoice: this.engine.sandboxRuntimeChoice }
+        : {}),
+      workspaceHostPath: this.engine.workspaceHostPath,
+      processRunner: this.engine.hostProcessRunner,
+      artifactRoot: this.engine.artifactStore?.artifactRoot,
+      model,
+      modelProvider,
+      ...(modelProvider === "openai-codex"
+        ? { credentialOwnerKey: this.engine.config.credentialOwnerKey }
+        : this.engine.config.modelProvider === "openai-compatible-gateway"
+        ? {
+          gatewayBaseUrl: this.engine.config.gatewayBaseUrl,
+          gatewayAuthMode: this.engine.config.gatewayAuthMode,
+        }
+        : {}),
+      cwd: parentRunState.currentDir,
+      ...(parentRunState.cfcModelContext !== undefined
+        ? { inheritedCfcModelContext: parentRunState.cfcModelContext }
+        : {}),
+      cfcEnforcementMode: parentRunState.cfcEnforcementMode,
+      taskText: spec.question,
+      ...(parentRunState.runManifest !== undefined
+        ? { runManifest: parentRunState.runManifest }
+        : {}),
+      browsing: access,
+    });
+    // What the question shows beyond the main agent's context, the child
+    // observes on its first turn.
+    if (spec.shown !== undefined && spec.shown.length > 0) {
+      await childEngine.recordCfcModelContextObservations([{
+        toolCallId: parentToolCallId,
+        toolId: spec.role,
+        outputId: childEngine.nextToolOutputId(spec.role),
+        channels: ["output"],
+        label: { confidentiality: [...spec.shown] },
+      }]);
+    }
+    const now = () => new Date().toISOString();
+    await sessions.receipt({
+      type: "subagent",
+      at: now(),
+      run: parentRunState.runId,
+      id: childRunId,
+      role: spec.role,
+      ...("session" in spec && spec.session !== undefined
+        ? { session: spec.session }
+        : {}),
+      // What the question quotes of the person's data stays in the run.
+      question: browsingHoldsReleasedValue(spec.shown ?? [])
+        ? "It quotes values released to a site, which this record does not hold."
+        : spec.question,
+      schema,
+    });
+    const childLoop = new CfHarnessPromptLoop({
+      engine: childEngine,
+      modelClient: this.modelClient,
+      cacheAffinityKey: childRunId,
+      maxModelTurns: profileConfig.maxModelTurns,
+      allowedToolIds: profileConfig.allowedToolIds,
+      allowedSubagentProfiles: [],
+    });
+    const subagentContext: HarnessTranscriptSubagentContext = {
+      parentToolCallId,
+      childRunId,
+      profile: spec.role,
+      goal: spec.question,
+    };
+    try {
+      await childLoop.runPrompt({
+        systemPrompt: [
+          "You are a cf-harness browsing subagent. You start with a fresh context and know nothing of the conversation that started you; your task holds everything you are told.",
+          ...BROWSING_AGENT_GUIDANCE[spec.role],
+        ].join("\n"),
+        prompt: "schema" in spec
+          ? `${spec.question}\n\nThe schema your answer must match:\n${
+            JSON.stringify(spec.schema)
+          }`
+          : spec.question,
+        model,
+        maxModelTurns: profileConfig.maxModelTurns,
+        ...(options.promptSlotBinding !== undefined
+          ? { promptSlotBinding: options.promptSlotBinding }
+          : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        onModelUsage: ({ usage }) => options.recordModelUsage(usage),
+        ...(options.onTranscriptEvent !== undefined
+          ? {
+            onTranscriptEvent: (event: HarnessTranscriptEvent) =>
+              options.onTranscriptEvent?.({
+                ...event,
+                subagent: subagentContext,
+              }),
+          }
+          : {}),
+      });
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      if (!isTerminalHarnessRunStatus(childEngine.getRunState().status)) {
+        await childEngine.failRun("setup_error", error, {
+          source: "run_error",
+        });
+      }
+    }
+    const confidentiality = [
+      ...(childEngine.getRunState().cfcModelContext?.label.confidentiality ??
+        []),
+    ];
+    const answered = answer.answer;
+    if (answered !== undefined && spec.role !== "consent-checker") {
+      this.#browsed = true;
+    }
+    return answered === undefined
+      ? { id: childRunId, status: "no-answer", confidentiality }
+      : {
+        id: childRunId,
+        status: "answered",
+        value: answered.value,
+        confidentiality,
+      };
   }
 }
