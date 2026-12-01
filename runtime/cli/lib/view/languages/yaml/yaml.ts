@@ -13,6 +13,19 @@ import type { Highlighter } from "../language.ts";
  * strip them all, or, when its header does not say, keep one. */
 type Chomping = "+" | "-" | "";
 
+/** A comment that makes cloud-init read its file as a template. */
+const CLOUD_INIT_TEMPLATE = /^##\s*template:/i;
+
+/** A comment that tells cloud-init what kind of file it starts. */
+const CLOUD_INIT_KIND = /^#cloud-config/i;
+
+/**
+ * The start of a Helm or Jinja tag, which takes effect before the YAML around
+ * it is read, even in a comment. A `${{ … }}` expression of a GitHub workflow
+ * is not one.
+ */
+const TEMPLATE_TAG = /(?<!\$)\{[{%#]/;
+
 interface QuoteState {
   readonly quote: "'" | '"';
   readonly cls: TokenClass;
@@ -76,9 +89,38 @@ export function yamlHighlightLines(text: string): Line[] {
     documentPrefix: true,
     documentEmpty: true,
   };
-  return rawLines.map((line, index) =>
-    highlightLine(line, state, rawLines, index)
-  );
+  let opensFile = true;
+  return rawLines.map((line, index) => {
+    const highlighted = withActingComment(
+      highlightLine(line, state, rawLines, index),
+      opensFile,
+    );
+    opensFile &&= line.trim() === "" || CLOUD_INIT_TEMPLATE.test(line);
+    return highlighted;
+  });
+}
+
+/**
+ * `line` with the part of its comment that cloud-init or a template processor
+ * acts on colored as a keyword: a cloud-init header, which only a line that
+ * opens the file can hold, or what follows the start of a template tag.
+ */
+function withActingComment(line: Line, opensFile: boolean): Line {
+  const comment = line.spans.at(-1);
+  if (comment?.cls !== "comment") return line;
+  const header = opensFile &&
+    (CLOUD_INIT_TEMPLATE.test(line.text) || CLOUD_INIT_KIND.test(line.text));
+  const start = header ? 0 : comment.text.search(TEMPLATE_TAG);
+  if (start < 0) return line;
+  const before = comment.text.slice(0, start);
+  const spans = line.spans.slice(0, -1);
+  if (before !== "") spans.push({ ...comment, text: before });
+  spans.push({
+    col: comment.col + cpLen(before),
+    text: comment.text.slice(start),
+    cls: "keyword",
+  });
+  return { ...line, spans };
 }
 
 /** A full YAML document. YAML currently contributes syntax color only. */
