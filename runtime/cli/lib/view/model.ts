@@ -48,6 +48,11 @@ export type TokenClass =
   | "diffHunk" // a `@@ -a,b +c,d @@` hunk header
   | "diffMeta"; // diff metadata: `diff --git`, `index`, `---`, `+++`, …
 
+/** Whether a token class is a comment's. */
+export function isCommentClass(cls: TokenClass): boolean {
+  return cls === "comment" || cls === "docComment";
+}
+
 /** Which representation of the underlying source the pager is displaying. */
 export type ViewMode = "source" | "rendered";
 
@@ -84,7 +89,10 @@ export interface Span {
   readonly href?: string;
 }
 
-/** One logical display line and its colored spans. */
+/**
+ * One logical display line and its colored spans. An empty line inside a
+ * comment has one span, which is empty and has the comment's class.
+ */
 export interface Line {
   readonly text: string;
   readonly spans: readonly Span[];

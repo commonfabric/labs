@@ -339,8 +339,10 @@ export interface Language {
   prepare?(): Promise<void>;
 
   /** Parse `text` into the full document model: colored lines, a structure
-   * tree, and a name → definition index. `fileName` is advisory. */
-  parseDocument(text: string, fileName?: string): Document;
+   * tree, and a name → definition index. `fileName` is advisory. `midFile` says
+   * that `text` starts partway through its file, as a diff's hunk can, so that
+   * its start is not the file's. */
+  parseDocument(text: string, fileName?: string, midFile?: boolean): Document;
 
   /**
    * Whether adding or removing a line that holds only comments and whitespace
@@ -353,6 +355,10 @@ export interface Language {
    * attributes that macros and documentation tests read. */
   readonly docCommentsAreCode?: boolean;
 
+  /** Whether a doc comment is a statement, as a Python docstring is, so that a
+   * block may hold nothing else. */
+  readonly docCommentsAreStatements?: boolean;
+
   /**
    * Whether every value is a literal, such as a number or a quoted string, so
    * that a bare word cannot stand where a value does, as in TOML and JSON. A
@@ -363,8 +369,9 @@ export interface Language {
   /** Color `text` into rendered lines only — the per-keystroke-safe subset of
    * {@link parseDocument}, with no structure tree or definitions. Used by the
    * non-interactive fast path and the diff fragment renderer. `fileName` is
-   * advisory (a language may parse `.ts` and `.tsx` differently). */
-  highlightLines(text: string, fileName?: string): Line[];
+   * advisory (a language may parse `.ts` and `.tsx` differently). `midFile` is
+   * as for {@link parseDocument}. */
+  highlightLines(text: string, fileName?: string, midFile?: boolean): Line[];
 
   /**
    * Format `text` as the language's rendered representation. A source-topology

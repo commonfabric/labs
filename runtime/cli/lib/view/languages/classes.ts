@@ -6,7 +6,12 @@
  * uncolored.
  */
 
-import type { Line, Span, TokenClass } from "../model.ts";
+import {
+  isCommentClass,
+  type Line,
+  type Span,
+  type TokenClass,
+} from "../model.ts";
 import { cpLen } from "../ansi.ts";
 import { computeLineStarts } from "../lines.ts";
 import type { Highlighter } from "./language.ts";
@@ -57,6 +62,10 @@ export function linesFromClasses(
       column += cpLen(segment);
       offset = next;
     }
+    const inside = classes[start];
+    if (start === end && inside !== undefined && isCommentClass(inside)) {
+      spans.push({ col: 0, text: "", cls: inside });
+    }
     lines.push({ text: text.slice(start, end), spans });
   }
   return lines;
@@ -70,7 +79,11 @@ export function classesFromLines(lines: readonly Line[]): TokenClass[] {
     const classes = line.spans.flatMap((span) =>
       new Array<TokenClass>(span.text.length).fill(span.cls)
     );
-    if (index < lines.length - 1) classes.push("whitespace");
+    if (index < lines.length - 1) {
+      // An empty line inside a comment has an empty span.
+      const last = line.spans.at(-1);
+      classes.push(last?.text === "" ? last.cls : "whitespace");
+    }
     return classes;
   });
 }

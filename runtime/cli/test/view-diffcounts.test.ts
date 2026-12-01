@@ -141,6 +141,49 @@ describe("diffcounts", () => {
     expect(counts.comments.totals).toEqual({ adds: 1, dels: 1 });
   });
 
+  it("discounts Python docstrings, and counts the strings that are not docstrings", async () => {
+    await prepareLanguages([languageForFile("tool.py")]);
+    const diff = [
+      "diff --git a/tool.py b/tool.py",
+      "--- a/tool.py",
+      "+++ b/tool.py",
+      "@@ -1,4 +1,7 @@",
+      " def run(x):",
+      '-    """Old."""',
+      '-    y = """Old."""',
+      '+    """New.',
+      "+",
+      "+    Details, with \\n.",
+      '+    """',
+      '+    y = """New."""',
+      "     return y",
+      "",
+    ].join("\n");
+
+    expect(countsFor(diff).comments.totals).toEqual({ adds: 1, dels: 1 });
+  });
+
+  it("discounts a Python module's docstring, and counts the code that a hunk partway through a file shows after a docstring's end", async () => {
+    await prepareLanguages([languageForFile("tool.py")]);
+    const diff = (start: number) =>
+      [
+        "diff --git a/tool.py b/tool.py",
+        "--- a/tool.py",
+        "+++ b/tool.py",
+        `@@ -${start},5 +${start},5 @@`,
+        ' """',
+        "-old",
+        "+new",
+        " ",
+        " def run(x):",
+        '     """',
+        "",
+      ].join("\n");
+
+    expect(countsFor(diff(1)).comments.totals).toEqual({ adds: 0, dels: 0 });
+    expect(countsFor(diff(12)).comments.totals).toEqual({ adds: 1, dels: 1 });
+  });
+
   it("counts Markdown headings even though they share a display style", () => {
     const diff = [
       "diff --git a/readme.md b/readme.md",
@@ -1240,6 +1283,176 @@ describe("diffcounts", () => {
           },
         ),
       ).toEqual([false, false, true]);
+    });
+
+    it("returns true for a Python docstring that is edited, added, or removed", async () => {
+      const header = ["def run(x):"];
+      const body = ["    return x"];
+      expect(
+        await commentOnly(
+          {
+            path: "edited.py",
+            before: ['"""Old."""', ...header, "    'Old.'", ...body],
+            after: ['"""New."""', ...header, '    """New."""', ...body],
+          },
+          {
+            path: "added.py",
+            before: [...header, ...body],
+            after: [...header, '    """Runs.', "", '    Twice."""', ...body],
+          },
+          {
+            path: "removed.py",
+            before: [...header, '    """Runs.', "", '    Twice."""', ...body],
+            after: [...header, ...body],
+          },
+          {
+            path: "crlf.py",
+            before: ['"""Old."""\r', "x = 1\r"],
+            after: ['"""Old.\r', "\r", '\\x41"""\r', "x = 1\r"],
+          },
+          {
+            path: "inline.py",
+            before: ['def run(): "Old."'],
+            after: ['def run(): "New."'],
+          },
+          {
+            path: "rules.bzl",
+            before: [...header, '    """Old."""', ...body],
+            after: [...header, '    """New."""', ...body],
+          },
+        ),
+      ).toEqual([true, true, true, true, true, true]);
+    });
+
+    it("returns false when a Python string that is not a docstring changes, or code beside a docstring does", async () => {
+      expect(
+        await commentOnly(
+          {
+            path: "value.py",
+            before: ['x = """Old."""'],
+            after: ['x = """New."""'],
+          },
+          {
+            path: "lines.py",
+            before: ['x = """a', 'b"""'],
+            after: ['x = """a', "", 'b"""'],
+          },
+          {
+            path: "bytes.py",
+            before: ["def run():", '    b"Old."'],
+            after: ["def run():", '    b"New."'],
+          },
+          {
+            path: "assigned.py",
+            before: ['"""Doc."""'],
+            after: ['x = """Doc."""'],
+          },
+          {
+            path: "beside.py",
+            before: ['def run(): """Old."""; go(1)'],
+            after: ['def run(): """New."""; go(2)'],
+          },
+          {
+            path: "swallowed.py",
+            before: ['"""Doc."""', "go()"],
+            after: ['"""Doc.', 'go()"""'],
+          },
+        ),
+      ).toEqual(Array(6).fill(false));
+    });
+
+    it("returns true when a Python docstring that is the whole of a body is edited, and false when it is removed or replaced", async () => {
+      const exception = ["class Gone(Exception):", '    """Gone."""'];
+      const nested = [
+        "class Store:",
+        "    def get(self):  # note",
+        '        """Get.',
+        "",
+        '        Again."""',
+        "",
+        "    def put(self):",
+        '        """Put."""',
+        "        go()",
+      ];
+      const without = (lines: readonly string[], ...dropped: number[]) =>
+        lines.filter((_, index) => !dropped.includes(index));
+      expect(
+        await commentOnly(
+          {
+            path: "edited.py",
+            before: exception,
+            after: [exception[0], '    """Gone', "", '    now."""'],
+          },
+          {
+            path: "nested.py",
+            before: nested,
+            after: nested.with(2, "        '''Get one.").with(
+              4,
+              "        Twice.'''",
+            ),
+          },
+          { path: "other.py", before: nested, after: without(nested, 7) },
+          { path: "gone.py", before: exception, after: without(exception, 1) },
+          { path: "inner.py", before: nested, after: without(nested, 2, 3, 4) },
+          {
+            path: "replaced.py",
+            before: [...exception, "x = 1"],
+            after: [exception[0], "    # Gone.", "x = 1"],
+          },
+          {
+            path: "rules.bzl",
+            before: ["def rule():  # note", '    """Makes."""'],
+            after: ["def rule():  # note"],
+          },
+        ),
+      ).toEqual([true, true, true, false, false, false, false]);
+    });
+
+    it("returns true for an empty line added inside a block comment, and false for one added between comments", async () => {
+      expect(
+        await commentOnly(
+          {
+            path: "inside.kt",
+            before: ["/* a", "b */", "val x = 1"],
+            after: ["/* a", "", "b */", "val x = 1"],
+          },
+          {
+            path: "inside.ts",
+            before: ["/** a", "b */", "run();"],
+            after: ["/** a", "", "", "b */", "run();"],
+          },
+          {
+            path: "inside.jsonc",
+            before: ["/* a", "b */", "{}"],
+            after: ["/* a", "", "b */", "{}"],
+          },
+          {
+            path: "inside.html",
+            before: ["<script>", "/* a", "c", "b */", "run();", "</script>"],
+            after: ["<script>", "/* a", "", "b */", "run();", "</script>"],
+          },
+          {
+            path: "between.ts",
+            before: ["// a", "// b", "run();"],
+            after: ["// a", "", "// b", "run();"],
+          },
+          {
+            path: "between.jsonc",
+            before: ["/* a */", "/* b */", "{}"],
+            after: ["/* a */", "", "/* b */", "{}"],
+          },
+          {
+            path: "between.kt",
+            before: ["// a", "// b", "val x = 1"],
+            after: ["// a", "", "// b", "val x = 1"],
+          },
+          {
+            path: "documentation.rs",
+            before: ["/** a", "b */", "fn run() {}"],
+            after: ["/** a", "", "b */", "fn run() {}"],
+          },
+        ),
+      ).toEqual([true, true, true, true, false, false, false, false]);
     });
 
     it("returns true for comment lines added to or removed from JSONC, and false for one added to strict JSON or for a changed JSONC value", async () => {

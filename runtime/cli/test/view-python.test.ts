@@ -186,6 +186,127 @@ test("python: multiline strings carry state across blank lines", () => {
   assertEquals(verbatim(lines), source);
 });
 
+test("python: docstrings are doc comments", () => {
+  for (
+    const [source, docstring] of [
+      ['"""Module."""\nimport sys', '"""Module."""'],
+      ['#!/usr/bin/env python3\n# c\n\n"Module."\nx = 1', '"Module."'],
+      ["class A:\n    'Class.'\n    x = 1", "'Class.'"],
+      ["def f():\n    # c\n    r'''Raw \\d.'''\n    pass", "r'''Raw \\d.'''"],
+      ['async def f():\n    u"Old."', 'u"Old."'],
+      ["def f():\n    'Joined, ' \"in parts.\"", "'Joined, ' \"in parts.\""],
+      ['def f():\n    (("Enclosed."))', '(("Enclosed."))'],
+      ['def f(): "Inline."; g()', '"Inline."'],
+      [
+        'def f():\n    """Escaped \\n and {x}."""',
+        '"""Escaped \\n and {x}."""',
+      ],
+    ]
+  ) {
+    const lines = highlight(source);
+    assertEquals([...classesOf(lines, docstring)], ["docComment"], source);
+    assertEquals(verbatim(lines), source);
+  }
+});
+
+test("python: a docstring's every line is a doc comment, and nothing after it is", () => {
+  const source = [
+    "def f(x):",
+    '    """Adds one.',
+    "",
+    "    \\tdef g(): # no code",
+    "    ",
+    '    """',
+    "    return x",
+  ].join("\n");
+  const lines = highlight(source);
+
+  assertEquals(
+    lines.slice(1, 6).map((line) => line.spans.at(-1)?.cls),
+    ["docComment", "docComment", "docComment", "docComment", "docComment"],
+  );
+  assertEquals(
+    lines[3].spans.map((span) => span.cls),
+    ["docComment"],
+  );
+  assertEquals(classOnLine(lines, "    return x", "return"), "controlKeyword");
+  assertEquals(verbatim(lines), source);
+});
+
+test("python: strings that are not docstrings are not comments", () => {
+  for (
+    const source of [
+      'x = """Value."""',
+      'f("""Argument.""")',
+      'def f():\n    return """Result."""',
+      'def f():\n    """Text.""".strip()',
+      'def f():\n    """%s""" % x',
+      'def f():\n    b"""Bytes."""',
+      'def f():\n    f"""Formatted."""',
+      'def f():\n    "Joined, " f"formatted."',
+      'def f():\n    x = 1\n    "Second."',
+      'if x:\n    "First."',
+      '"""Tuple.""",',
+      '("""Tuple.""",)',
+      '("""Text.""").strip()',
+      "x = 1\n'''Attribute.'''",
+      // An IPython magic, and a misspelled keyword.
+      '%sql """select 1"""',
+      'def f():\n    retrun """select 1"""',
+      // Parts of files, as a diff's hunks can show them.
+      '    "a",\n    "b",\n]',
+    ]
+  ) {
+    const lines = highlight(source);
+    const classes = lines.flatMap((line) => line.spans.map(({ cls }) => cls));
+    assert(!classes.includes("docComment"), source);
+    assert(
+      classes.includes("string") || classes.includes("template"),
+      source,
+    );
+    assertEquals(verbatim(lines), source);
+  }
+});
+
+test("python: a docstring in parts holds the comments between them", () => {
+  const lines = highlight(
+    'def f():\n    (  # why\n        "Joined, "  # how\n        "in parts."\n    )\n    g()',
+  );
+  assertEquals(
+    lines.map((line) => line.spans.at(-1)?.cls),
+    ["punctuation", ...Array(4).fill("docComment"), "bracket"],
+  );
+});
+
+test("python: a string that starts part of a file is not a docstring", () => {
+  for (
+    const source of [
+      '"""\nimport a\n\n"""',
+      '    "a "\n    "b"\n)',
+      '    """\n    a = 1\n\n    """',
+    ]
+  ) {
+    for (
+      const lines of [
+        pythonLanguage.highlightLines(source, "part.py", true),
+        pythonLanguage.parseDocument(source, "part.py", true).lines,
+      ]
+    ) {
+      const classes = lines.flatMap((line) => line.spans.map(({ cls }) => cls));
+      assert(classes.includes("string"), source);
+      assert(!classes.includes("docComment"), source);
+      assertEquals(verbatim(lines), source);
+    }
+  }
+  const lines = pythonLanguage.highlightLines(
+    '"Text."\ndef f():\n    "Docstring."',
+    "part.py",
+    true,
+  );
+  assertEquals([...classesOf(lines, '"Text."')], ["string"]);
+  assertEquals([...classesOf(lines, '"Docstring."')], ["docComment"]);
+});
+
 test("python: CRLF backslash continuations stay inside strings", () => {
   const continuation = "\\\r\n";
   const source = `plain = "left${continuation}right"\r\n` +
@@ -503,6 +624,8 @@ test("python: an incremental update matches a complete re-highlight", () => {
     ["def main(argv: list[str]) -> int:", "def main(argv) -> int:"],
     ["    store = Store()", "    store = Store(("],
     ["# café ☕ and an astral 😀", "# café ☕ and an astral 😀 and more"],
+    ["class Store:", "class Store:\n    size = 0"],
+    ["\n    size = 0", ""],
     ['    """Keeps items."""', '    """Keeps items'],
   ];
   const highlighter = pythonLanguage.createHighlighter(source);
@@ -568,6 +691,29 @@ test("python: a seedless diff highlighter joins both hunk sides", () => {
   );
   assertEquals(verbatim(highlighter.update(renamedHeader)), renamedHeader);
   assertEquals(verbatim(highlighter.update("not a diff")), "not a diff");
+});
+
+test("python: a live diff edit without the file reads a hunk's first string as the built diff does", () => {
+  for (const [start, cls] of [[1, "docComment"], [9, "string"]] as const) {
+    const diff = [
+      "diff --git a/example.py b/example.py",
+      "--- a/example.py",
+      "+++ b/example.py",
+      `@@ -${start},3 +${start},3 @@`,
+      '-"""Old."""',
+      '+"""New."""',
+      " y = 3",
+      "",
+    ].join("\n");
+    const highlighter = createDiffHighlighter(diff);
+    const colors = () =>
+      ['"""Old."""', '"""New."""'].map((text) => [
+        ...classesOf(highlighter.lines, text),
+      ]);
+    assertEquals(colors(), [[cls], [cls]]);
+    highlighter.update(diff.replace(" y = 3", " y = 35"));
+    assertEquals(colors(), [[cls], [cls]]);
+  }
 });
 
 test("python: live diff edits retain complete-file multiline state", () => {

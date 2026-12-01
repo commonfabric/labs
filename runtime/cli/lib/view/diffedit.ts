@@ -1842,6 +1842,7 @@ function rehighlightHunkSide(
   const highlighted = fileSide.language.highlightLines(
     fragment.map((entry) => entry.code).join("\n"),
     fileSide.fileName,
+    (side === "old" ? hunk.oldStart : hunk.newStart) > 1,
   );
   for (let index = 0; index < fragment.length; index++) {
     const { diffLine } = fragment[index];

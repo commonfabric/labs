@@ -419,7 +419,9 @@ class Scanner {
       let offset = starts[i];
       for (const span of colored.spans) {
         if (span.cls !== "plain" && span.cls !== "whitespace") {
-          this.classes.fill(span.cls, offset, offset + span.text.length);
+          // An empty span is an empty line's, and colors its line break.
+          const length = Math.max(1, span.text.length);
+          this.classes.fill(span.cls, offset, offset + length);
         }
         offset += span.text.length;
       }

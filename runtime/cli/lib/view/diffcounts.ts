@@ -11,7 +11,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { type DiffFile, type DiffLine, parseDiff } from "./diff.ts";
 import { type DiffFileLanguages, diffLanguages } from "./diffdoc.ts";
 import type { Language } from "./languages/language.ts";
-import type { Line, TokenClass } from "./model.ts";
+import { isCommentClass, type Line, type TokenClass } from "./model.ts";
 
 /** The line-count policies available in the diff jump list. */
 export type DiffCountMode = "normal" | "whitespace" | "comments";
@@ -245,6 +245,22 @@ function sideCode(
   language: Language,
 ): string | undefined {
   const code: string[] = [];
+  let header = "";
+  let documented = false;
+  // Reads a doc comment that is all that a block holds as a line of code.
+  const push = (text: string) => {
+    if (text.trim() !== "") {
+      if (
+        documented && indentation(text) <= indentation(header) &&
+        header.replaceAll(COMMENT_CODE, "").trimEnd().endsWith(":")
+      ) {
+        code.push(COMMENT_CODE);
+      }
+      header = text;
+      documented = false;
+    }
+    code.push(text);
+  };
   let verbatim = lines[0]?.text.startsWith("#!") ?? false;
   for (const line of lines) {
     if (
@@ -254,7 +270,7 @@ function sideCode(
       return undefined;
     }
     if (verbatim) {
-      code.push(line.text);
+      push(line.text);
       verbatim = /\\\r?$/.test(line.text);
       continue;
     }
@@ -270,6 +286,8 @@ function sideCode(
         comments.has(span) || span.cls === "whitespace"
       )
     ) {
+      documented ||= language.docCommentsAreStatements === true &&
+        line.spans.some((span) => span.cls === "docComment");
       continue;
     }
     const text = line.spans.map((span) =>
@@ -277,10 +295,16 @@ function sideCode(
         ? COMMENT_CODE + span.text.slice(span.text.trimEnd().length)
         : span.text
     ).join("");
-    code.push(text);
+    push(text);
     verbatim = /\\\r?$/.test(text);
   }
+  push(COMMENT_CODE);
   return code.join("\n");
+}
+
+/** How far `text` is indented, in characters. */
+function indentation(text: string): number {
+  return text.length - text.trimStart().length;
 }
 
 /** Short label for a count policy in the jump-list summary. */
@@ -380,7 +404,7 @@ function withoutComments(line: ChangedLine): string {
 }
 
 function isCommentSpan(cls: TokenClass, text: string): boolean {
-  return cls === "comment" || cls === "docComment" ||
+  return isCommentClass(cls) ||
     (cls === "sectionHeader" && /^\s*\/\/\s*transformed:/.test(text));
 }
 
