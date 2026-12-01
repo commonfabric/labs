@@ -13,11 +13,12 @@
  * `cf test` runs one identity and no display, so it cannot show that a reader
  * of the share space sees the window. This test can.
  *
- * Which arm runs is decided by the environment every process inherits: with
- * `EXPERIMENTAL_PIECE_CREATOR_RECORD` and
- * `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` both `true`, the reader sees
- * the window; otherwise the window stays the owner's alone and the reader sees
- * none of it. The owner sees the window and the source on either arm.
+ * Which arm runs is decided by the environment every process inherits: unless
+ * `EXPERIMENTAL_PIECE_CREATOR_RECORD` or
+ * `EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION` is `false`, or `MEMORY_ACL_MODE`
+ * is set to something other than `enforce`, the reader sees the window;
+ * otherwise the window stays the owner's alone and the reader sees none of
+ * it. The owner sees the window and the source on either arm.
  *
  * The window's flow join reads the owner's fixes from the owner's space, so
  * label-metadata protection stores its policy's subject as a commitment. The
@@ -67,8 +68,11 @@ const SERVER_EXECUTION = (() => {
 })();
 
 const RECLASSIFYING =
-  Deno.env.get("EXPERIMENTAL_PIECE_CREATOR_RECORD") === "true" &&
-  Deno.env.get("EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION") === "true";
+  Deno.env.get("EXPERIMENTAL_PIECE_CREATOR_RECORD") !== "false" &&
+  Deno.env.get("EXPERIMENTAL_CFC_PATTERN_RECLASSIFICATION") !== "false" &&
+  // A release is honored only over a store that enforces access lists,
+  // which an unset mode does.
+  (Deno.env.get("MEMORY_ACL_MODE") ?? "enforce") === "enforce";
 
 /** The fixes inside the window, and every fix. */
 const RECENT = "37.1, 37.2";
