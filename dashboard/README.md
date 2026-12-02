@@ -2571,16 +2571,15 @@ summary; no service-account JSON key is used.
 
 Stage runs whatever image infra `main` pins. The infra stage overlay,
 `k8s/overlays/stage/dev-dashboard/kustomization.yaml`, names the image by its
-`sha256:` digest in `images[].digest`. Infra's image pin roller, a scheduled
-infra workflow (`.github/workflows/roll-image-pins.yml`, described in infra's
+`sha256:` digest in `images[].digest`. Infra's image pin roller, an infra
+workflow (`.github/workflows/roll-image-pins.yml`, described in infra's
 `scripts/image-pins/README.md`), moves that pin forward each time this workflow
 publishes from a push to `main`. Nobody has to act:
 
-1. The roller runs at 7, 22, 37, and 52 minutes past each hour. When one of
-   those runs finds this workflow running on labs `main`, it watches that run
-   and starts the roller again within about a minute of the run finishing. A
-   run that starts and finishes between two scheduled roller runs waits for
-   the next one.
+1. When a run of this workflow for a push to `main` succeeds,
+   `.github/workflows/notify-image-pins.yml` starts the roller, with a token of
+   the `common-tools-ci` GitHub App (`RAPIDS_APP_ID` and
+   `RAPIDS_APP_PRIVATE_KEY`) that can only start infra workflows.
 2. The roller picks the newest run of this workflow that a push to `main`
    started, whose commit is ahead of the commit pinned now, and whose latest
    attempt succeeded. It never moves the pin back. It checks the image's labels against GitHub with
@@ -2596,9 +2595,9 @@ publishes from a push to `main`. Nobody has to act:
    checks for a new artifact every minute, applies it: the Deployment replaces
    the pod and Flux waits for the new pod to become ready.
 
-The stage dashboard usually changes 15 to 25 minutes after a labs pull request
-that touches it merges. Most of that time is the publish run, the wait for the
-next roller run, and infra's Checks on the pin pull request.
+Most of the time between a labs pull request that touches the dashboard merging
+and the stage dashboard changing is the publish run and infra's Checks on the pin
+pull request.
 
 To see that a deploy happened, or where one is held up:
 
