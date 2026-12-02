@@ -19,7 +19,13 @@ import { readGenesisRoot, readSpaceKind } from "../v2/genesis-root.ts";
 import { getSlowQueries, Server, SessionRegistry } from "../v2/server.ts";
 import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import { sameAcl } from "../acl.ts";
-import { SpaceInviteError } from "../space-invites.ts";
+import {
+  createInviteCredentials,
+  inviteCodeVerifier,
+  SPACE_INVITES_REVISION_DOC_ID,
+  SpaceInviteError,
+} from "../space-invites.ts";
+import { executeInvite } from "../v2/invites.ts";
 import {
   encodeMemoryBoundary,
   getMemoryProtocolFlags,
@@ -3918,6 +3924,81 @@ describe("v2-server-acl", () => {
             `SELECT id FROM revision WHERE commit_seq = 2`,
           ).all(),
         ).toEqual([{ id: `of:${space}` }]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("retires, in the transaction of the change, the invitations of an issuer the change leaves without `OWNER`", async () => {
+      const server = await servedAclServer("retire", "enforce", {
+        e1: ALICE,
+        e2: ALICE,
+        e3: ALICE,
+      });
+      try {
+        await server.commitServedAclChange({
+          ...served(ALICE, "e1", { [BOB]: "OWNER" }),
+          ...envelope(1),
+        });
+        const engine = await server.engineForSpace(space);
+        const host = "https://served-acl.test";
+        const credentials = createInviteCredentials();
+        executeInvite(engine, {
+          host,
+          space,
+          principal: BOB,
+          now: Date.now(),
+          operation: "create",
+          body: {
+            inviteId: credentials.inviteId,
+            // Never redeemed here, so the verifier need only be one: this
+            // test's space is not a DID a verifier can be made for.
+            codeVerifier: inviteCodeVerifier({
+              host,
+              space: "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
+              ...credentials,
+            }),
+            access: "READ",
+            ttlSeconds: 60,
+          },
+        });
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const demotion = {
+          ...served(ALICE, "e2", { [BOB]: "WRITE" }),
+          ...envelope(2),
+        };
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // Where the retirement cannot be written, the list does not change.
+        engine.database.exec(
+          "CREATE TRIGGER retirement_fails BEFORE DELETE ON space_invites " +
+            "BEGIN SELECT RAISE(ABORT, 'the retirement cannot be written'); END;",
+        );
+        await expect(server.commitServedAclChange(demotion)).rejects.toThrow(
+          "the retirement cannot be written",
+        );
+        expect((await server.readDocument(space, `of:${space}`))?.value)
+          .toEqual({ [ALICE]: "OWNER", [BOB]: "OWNER" });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+        engine.database.exec("DROP TRIGGER retirement_fails");
+
+        // A change that takes `OWNER` from no one retires nothing.
+        await server.commitServedAclChange({
+          ...served(ALICE, "e3", { [CAROL]: "READ" }),
+          ...envelope(2),
+        });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        expect(
+          await server.commitServedAclChange({ ...demotion, ...envelope(3) }),
+        )
+          .toMatchObject({ admitted: true });
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
       } finally {
         await server.close();
       }

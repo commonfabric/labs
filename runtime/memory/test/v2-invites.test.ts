@@ -25,6 +25,7 @@ import {
   type InviteOperation,
   parseInviteOperation,
   retireUnownedInvites,
+  retireUnownedInvitesWith,
 } from "../v2/invites.ts";
 
 const space = "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
@@ -1016,8 +1017,8 @@ describe("invites", () => {
     }
   });
   it("returns `invite-unavailable` for a preview of an invitation whose issuer no longer owns the space, and retires nothing", async () => {
-    // The access list changes here with no retirement after it, as when a
-    // server stops between the two.
+    // The access list changes here with no retirement, as when another
+    // process changed it and this one has not yet followed.
 
     const f = await fixture();
     try {
@@ -1599,6 +1600,48 @@ describe("invites", () => {
         expect(
           f.engine.database.prepare("SELECT inviteId FROM space_invites").all(),
         ).toEqual([{ inviteId: held.inviteId }]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("retires inside the atomic commit it is given, and not at all when that commit does not land", async () => {
+      const f = await fixture();
+      try {
+        const held = f.create();
+        const demoting = (lands: boolean) =>
+          Engine.runAtomicCommit(f.engine, (apply) => {
+            apply({
+              sessionId: crypto.randomUUID(),
+              space,
+              commitClass: "system",
+              commit: {
+                localSeq: 1,
+                reads: { confirmed: [], pending: [] },
+                operations: [{
+                  op: "set",
+                  id: aclDocId(space),
+                  value: { value: { [f.guest]: "OWNER" } },
+                }],
+              },
+            });
+            const moved = retireUnownedInvitesWith(
+              f.engine,
+              apply,
+              space,
+              Date.now(),
+            );
+            if (!lands) throw new Error("the commit does not land");
+            return moved;
+          });
+        expect(() => demoting(false)).toThrow("the commit does not land");
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([
+          { inviteId: held.inviteId },
+        ]);
+        expect(revisionOf(f)).toBe(1);
+        expect(demoting(true)).not.toBeUndefined();
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+        expect(revisionOf(f)).toBe(2);
       } finally {
         await f.close();
       }

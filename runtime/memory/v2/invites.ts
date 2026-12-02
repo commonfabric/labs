@@ -667,74 +667,99 @@ export function executeInvite(
 
 /**
  * Retires every invitation of `space` whose issuer does not hold `OWNER`
- * there, with what each shows a holder, and returns the commit that moved the
- * ledger's revision document on, for the caller to publish: `undefined` when
- * it retired no invitation that `list` returns. An issuer who no longer owns
- * the space cannot honor their invitations, and retiring them as the access
- * list changes means that restoring the issuer's ownership later brings none
- * back.
+ * there, with what each shows a holder, inside the atomic commit the caller
+ * has open, whose `apply` this is given. Returns the commit that moved the
+ * ledger's revision document on, for the caller to publish once its
+ * transaction has landed: `undefined` when it retired no invitation that
+ * `list` returns. An issuer who no longer owns the space cannot honor their
+ * invitations, and retiring them with the change that took their ownership
+ * means that restoring it later brings none back.
  *
- * This runs after the commit that changed the access list, not in its
- * transaction. A server that stops between the two leaves the invitations as
- * they were until the access list next changes, or until a redemption retires
- * the one it was sent ({@link applyInvite}); no preview shows one in the
- * meantime. A deleted space is left alone, and so is one that has never held
+ * A commit that can take `OWNER` from someone calls this after applying the
+ * access list, so the list and the retirement land together or not at all: a
+ * server that stops, or a retirement that cannot be written, leaves the list
+ * as it was. A deleted space is left alone, and so is one that has never held
  * an invitation, which gains no invitation table. One that holds invitations
  * gains whichever invitation tables it lacks.
+ */
+export function retireUnownedInvitesWith(
+  engine: Engine,
+  apply: Apply,
+  space: string,
+  now: number,
+): AppliedCommit | undefined {
+  const db = engine.database;
+  if (!holdsInvites(db)) return undefined;
+  // A store that holds invitations may lack the tables that came after
+  // them: nothing migrates a store, and an invitation operation is what
+  // makes the ones it lacks ({@link applyInvite}). This may run first.
+  db.exec(TABLES);
+  const value = read(engine, { id: aclDocId(space) })?.value;
+  if (isDeletionTombstone(value)) return undefined;
+  const acl: ACL | null = isACL(value) && hasConcreteOwner(value)
+    ? value
+    : null;
+  const unowned = (issuedBy: string) =>
+    acl?.[issuedBy as keyof ACL] !== "OWNER";
+  let moved = false;
+  for (
+    const row of db.prepare(
+      "SELECT inviteId, issuedBy, expiresAt FROM space_invites",
+    ).all<{ inviteId: string; issuedBy: string; expiresAt: number }>()
+  ) {
+    if (!unowned(row.issuedBy)) continue;
+    // An expired invitation is already gone from `list`.
+    if (removeInvite(db, row.inviteId, now) && row.expiresAt > now) {
+      moved = true;
+    }
+    forgetShown(db, row.inviteId);
+  }
+  // What an invitation shows outlives its row once every use is taken.
+  for (
+    const table of ["space_invite_suggestions", "space_invite_previews"]
+  ) {
+    for (
+      const row of db.prepare(`SELECT inviteId, issuedBy FROM ${table}`)
+        .all<{ inviteId: string; issuedBy: string }>()
+    ) {
+      if (unowned(row.issuedBy)) forgetShown(db, row.inviteId);
+    }
+  }
+  return moved ? moveRevision(engine, apply, space) : undefined;
+}
+
+/**
+ * {@link retireUnownedInvitesWith} in a transaction of its own, for an access
+ * list that some other commit has already changed: one made through another
+ * connection to the store, which this process learns of afterwards. It runs
+ * after that commit and not with it, so a process that stops in between
+ * leaves the invitations as they were until the access list next changes, or
+ * until a redemption retires the one it was sent ({@link applyInvite}). If
+ * that next change restores the issuer, their invitations stand.
  */
 export function retireUnownedInvites(
   engine: Engine,
   space: string,
   now: number,
 ): AppliedCommit | undefined {
-  const db = engine.database;
-  if (
-    db.prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_invites'",
-    ).get() === undefined
-  ) return undefined;
-  return runAtomicCommit(engine, (apply) => {
-    // A store that holds invitations may lack the tables that came after
-    // them: nothing migrates a store, and an invitation operation is what
-    // makes the ones it lacks ({@link applyInvite}). This may run first.
-    db.exec(TABLES);
-    const value = read(engine, { id: aclDocId(space) })?.value;
-    if (isDeletionTombstone(value)) return undefined;
-    const acl: ACL | null = isACL(value) && hasConcreteOwner(value)
-      ? value
-      : null;
-    const unowned = (issuedBy: string) =>
-      acl?.[issuedBy as keyof ACL] !== "OWNER";
-    let moved = false;
-    for (
-      const row of db.prepare(
-        "SELECT inviteId, issuedBy, expiresAt FROM space_invites",
-      ).all<{ inviteId: string; issuedBy: string; expiresAt: number }>()
-    ) {
-      if (!unowned(row.issuedBy)) continue;
-      // An expired invitation is already gone from `list`.
-      if (removeInvite(db, row.inviteId, now) && row.expiresAt > now) {
-        moved = true;
-      }
-      forgetShown(db, row.inviteId);
-    }
-    // What an invitation shows outlives its row once every use is taken.
-    for (
-      const table of ["space_invite_suggestions", "space_invite_previews"]
-    ) {
-      for (
-        const row of db.prepare(`SELECT inviteId, issuedBy FROM ${table}`)
-          .all<{ inviteId: string; issuedBy: string }>()
-      ) {
-        if (unowned(row.issuedBy)) forgetShown(db, row.inviteId);
-      }
-    }
-    return moved ? moveRevision(engine, apply, space) : undefined;
-  }, { durable: true });
+  // Asked first, so that a space with no invitation takes no write lock.
+  if (!holdsInvites(engine.database)) return undefined;
+  return runAtomicCommit(
+    engine,
+    (apply) => retireUnownedInvitesWith(engine, apply, space, now),
+    { durable: true },
+  );
+}
+
+/** Returns whether the store has ever held an invitation. */
+function holdsInvites(db: Engine["database"]): boolean {
+  return db.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space_invites'",
+  ).get() !== undefined;
 }
 
 /**
- * Helper for {@link applyInvite} and {@link retireUnownedInvites}, which moves
+ * Helper for {@link applyInvite} and {@link retireUnownedInvitesWith}, which moves
  * the ledger's revision document on by one in a system commit of its own, so
  * that a redemption's grant stays the ACL-only commit INV-12 requires. The
  * commit is the service's and names no principal: a space's history, which

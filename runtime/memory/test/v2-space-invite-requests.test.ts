@@ -530,6 +530,52 @@ describe("space.invite", () => {
       expect(redeemedRevision).toEqual({ value: { revision: 2 } });
     });
 
+    it("lands a change to the access list and the retirement it causes together, and neither when the retirement cannot be written", async () => {
+      const server = serverWith({ inviteHost: INVITE_HOST });
+      const other = (await Identity.generate()).did();
+      const { space, owner, session } = await ownedSpace(server, {
+        [other]: "OWNER",
+      });
+      const otherSession = await sessionAs(server, space, other);
+      await otherSession.administerInvites(creation(space).invite);
+      const accessList = (access: "OWNER" | "WRITE", localSeq: number) =>
+        session.transact({
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: `of:${space}`,
+            value: { value: { [owner]: "OWNER", [other]: access } },
+          }],
+        });
+      // The store refuses the retirement's write, as a full disk or a held
+      // lock would.
+      const database = (await server.engineForSpace(space)).database;
+      database.exec(
+        "CREATE TRIGGER retirement_fails BEFORE DELETE ON space_invites " +
+          "BEGIN SELECT RAISE(ABORT, 'the retirement cannot be written'); END;",
+      );
+
+      const refused = await failureOf(accessList("WRITE", 2));
+      const kept = await server.readDocument(space, `of:${space}`);
+      const stillListed = await otherSession.administerInvites({
+        operation: "list",
+        body: {},
+      });
+      database.exec("DROP TRIGGER retirement_fails");
+      await accessList("WRITE", 3);
+
+      expect(refused).not.toBeUndefined();
+      // The issuer is an owner still, and their invitation stands: the list
+      // did not change without the retirement.
+      expect(kept).toEqual({
+        value: { [owner]: "OWNER", [other]: "OWNER" },
+      });
+      expect(stillListed).toHaveLength(1);
+      expect(await session.administerInvites({ operation: "list", body: {} }))
+        .toEqual([]);
+    });
+
     it("reaches an owner watching it when a change to the access list retires an invitation whose issuer no longer owns the space", async () => {
       const server = serverWith({ inviteHost: INVITE_HOST });
       const other = (await Identity.generate()).did();

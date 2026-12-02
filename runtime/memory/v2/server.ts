@@ -205,6 +205,7 @@ import {
   type InviteResult,
   parseInviteOperation,
   retireUnownedInvites,
+  retireUnownedInvitesWith,
 } from "./invites.ts";
 import {
   type RedeemReceipt,
@@ -5690,20 +5691,29 @@ export class Server {
     // A space that rests on `space` may hold an instance of an actor the
     // list no longer grants, so each pulls again before it rests on.
     this.#disarmCurrencyReaders(space);
-    // An issuer the list no longer names an owner cannot honor their
-    // invitations. The move of the ledger's revision document is published
-    // as an invitation operation's is.
-    const revision = retireUnownedInvites(engine, space, Date.now());
-    if (revision !== undefined) {
-      this.markSpaceDirty(space, [toDirtyKey(SPACE_INVITES_REVISION_DOC_ID)]);
-      this.#notifyCommitAdmitted({
-        space,
-        seq: revision.seq,
-        class: "system",
-        sessionId: "invite-service",
-        writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
-      });
-    }
+  }
+
+  /**
+   * Publishes the move of the invitation ledger's revision document that a
+   * retirement made (`retireUnownedInvitesWith`), as an invitation
+   * operation's is; nothing where it retired no invitation that `list`
+   * returns. An issuer the access list no longer names an owner cannot honor
+   * their invitations, so a commit that can take `OWNER` from someone retires
+   * them in its own transaction, and tells of it here once that has landed.
+   */
+  #publishRetirement(
+    space: string,
+    revision: Engine.AppliedCommit | undefined,
+  ): void {
+    if (revision === undefined) return;
+    this.markSpaceDirty(space, [toDirtyKey(SPACE_INVITES_REVISION_DOC_ID)]);
+    this.#notifyCommitAdmitted({
+      space,
+      seq: revision.seq,
+      class: "system",
+      sessionId: "invite-service",
+      writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
+    });
   }
 
   /**
@@ -6337,6 +6347,8 @@ export class Server {
       const { commit, revision } = outcome;
       if (commit !== undefined) {
         this.#invalidateAclCapabilities(request.space);
+        // A redemption's grant takes `OWNER` from no one, so it leaves no
+        // invitation for a retirement to find.
         this.#accessListChanged(engine, request.space);
         this.markSpaceDirty(request.space, [
           toDirtyKey(aclDocId(request.space)),
@@ -7088,7 +7100,10 @@ export class Server {
           apply,
         ):
           | { refused: string; deleted?: true }
-          | { applied?: Engine.AppliedCommit } => {
+          | {
+            applied?: Engine.AppliedCommit;
+            retired?: Engine.AppliedCommit;
+          } => {
           const prepared = this.#prepareServedAclChange(
             engine,
             sourceEngine,
@@ -7097,21 +7112,27 @@ export class Server {
           );
           if ("refused" in prepared) return prepared;
           if (prepared.commit === undefined) return {};
-          return {
-            applied: apply({
-              sessionId: request.sessionId,
-              space: request.space,
-              commit: prepared.commit,
-              commitClass: "authored",
-              delegated: {
-                actingPrincipal: request.actingPrincipal,
-                ...(request.actingSession === undefined
-                  ? {}
-                  : { actingSession: request.actingSession }),
-                capabilityRef: request.capabilityRef,
-              },
-            }),
-          };
+          const applied = apply({
+            sessionId: request.sessionId,
+            space: request.space,
+            commit: prepared.commit,
+            commitClass: "authored",
+            delegated: {
+              actingPrincipal: request.actingPrincipal,
+              ...(request.actingSession === undefined
+                ? {}
+                : { actingSession: request.actingSession }),
+              capabilityRef: request.capabilityRef,
+            },
+          });
+          // With the list, in the one transaction.
+          const retired = retireUnownedInvitesWith(
+            engine,
+            apply,
+            request.space,
+            Date.now(),
+          );
+          return { applied, ...(retired === undefined ? {} : { retired }) };
         },
       );
       if ("refused" in outcome) return outcome;
@@ -7120,6 +7141,7 @@ export class Server {
       const aclId = aclDocId(request.space);
       this.#invalidateAclCapabilities(request.space);
       this.#accessListChanged(engine, request.space);
+      this.#publishRetirement(request.space, outcome.retired);
       this.markSpaceDirty(request.space, [toDirtyKey(aclId)]);
       this.#notifyCommitAdmitted({
         space: request.space,
@@ -8876,6 +8898,7 @@ export class Server {
           }
           const marks = !marked && session.instanceNames === true;
           let markedNow = false;
+          let retired: Engine.AppliedCommit | undefined;
           // Fold-in SQLite writes: ATTACH their cell-db(s) BEFORE applyCommit (ATTACH
           // cannot run inside a transaction); the engine executes them inside the
           // commit txn (atomic with cell ops). Detach in finally.
@@ -8951,6 +8974,18 @@ export class Server {
                       markedNow = Engine.recordInstanceNameMark(
                         engine,
                         applied.seq,
+                      );
+                    }
+                    // An issuer the list no longer names an owner cannot
+                    // honor their invitations: retired here, in the
+                    // transaction that changes the list, so the two land
+                    // together or not at all.
+                    if (aclTouched) {
+                      retired = retireUnownedInvitesWith(
+                        engine,
+                        apply,
+                        message.space,
+                        Date.now(),
                       );
                     }
                     return applied;
@@ -9159,6 +9194,7 @@ export class Server {
             // applies immediately instead of waiting for a marker no
             // detached session will ever be delivered.
             this.#accessListChanged(engine, message.space, message.sessionId);
+            this.#publishRetirement(message.space, retired);
             this.#attributeSpan(span, session);
           }
           span.setAttribute("commit.seq", commit.seq);
@@ -15690,6 +15726,15 @@ export class Server {
               // session.
               const engine = await this.#openEngine(space);
               this.#accessListChanged(engine, space);
+              // The list changed through another connection to the store,
+              // in a commit this process did not make, so the retirement
+              // follows it in a transaction of its own
+              // (`retireUnownedInvites`). A server of this build retired in
+              // its own commit already, and this finds nothing to do.
+              this.#publishRetirement(
+                space,
+                retireUnownedInvites(engine, space, Date.now()),
+              );
             }
             await tracer.startActiveSpan(
               "memory.fanout",
