@@ -182,8 +182,7 @@ these hold:
 The snapshot covers the pieces with a computation that changed status or
 dependencies since the last one, which the scheduler's node registry reports,
 and the pieces whose program the runner installed since then, at a start or
-when a piece took on another pattern
-(`Scheduler.notePieceInstalled()`).
+when a piece took on another pattern (`Scheduler.notePieceInstalled()`).
 The record is sent once the wave's commit has landed with every contribution
 committed, or at once when the cycle commits nothing. A wave that dropped,
 requeued, withdrew or aborted anything sends nothing, and its pieces are
@@ -202,13 +201,13 @@ that enclose it, which the runner reports (`Runner.pieceCurrencyFacts()`). The
 index stores a `space` slice for a record that names none, and every slice
 reads its piece's result document, so the piece holds one clean slice whose
 only read is that document. A write to its pattern pointer, to its argument or
-result links, or under its `value` marks the slice, and the next install of
-its program, at a start or when the running piece takes on the new pattern,
-records it again. A start of such a piece runs nothing, so the store holds everything
-a start would produce but the default of an owned cell a session holds no
+result links, or under its `value` marks the slice, and the next install of its
+program, at a start or when the running piece takes on the new pattern, records
+it again. A start of such a piece runs nothing, so the store holds everything a
+start would produce but the default of an owned cell a session holds no
 instance of, which the owned rows of the record refuse a root for as they do
-for any piece. An event to one of its streams starts it whether or not its
-root was left unstarted, and the handler runs on the started piece. The runner
+for any piece. An event to one of its streams starts it whether or not its root
+was left unstarted, and the handler runs on the started piece. The runner
 reports a piece as having handlers only when every node of the program its
 pattern pointer names is a handler, so a piece that instantiates another piece
 is not recorded this way.
@@ -1664,13 +1663,13 @@ For the serving loop, in `space-server-currency.test.ts`:
     and of a viewer's home space, with its counts recorded.
 42. A piece with a handler and no computation is recorded clean once it has
     started and settled, and again when its pattern pointer moves while it
-    runs. Under `skip` the next tenure leaves its root
-    unstarted, following its origin first where it records one; a move of
-    its pattern pointer, or an origin that offers new source, starts it; an
-    event to its stream starts it and the handler's write lands; and a
-    session that demands an owned cell with an object default it holds no
-    instance of starts it and is seeded. A piece with no computation of its
-    own that instantiates another keeps no record and is started.
+    runs. Under `skip` the next tenure leaves its root unstarted, following
+    its origin first where it records one; a move of its pattern pointer, or
+    an origin that offers new source, starts it; an event to its stream
+    starts it and the handler's write lands; and a session that demands an
+    owned cell with an object default it holds no instance of starts it and
+    is seeded. A piece with no computation of its own that instantiates
+    another keeps no record and is started.
 
 ## Related
 
