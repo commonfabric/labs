@@ -143,19 +143,24 @@ takes one, with `VACUUM INTO`, one file per space.
 
 Each profile is then inspected live, through an ordinary connection as the
 signing identity, which needs no privilege: a profile space grants every
-principal `WRITE`. The command prints JSON with one row per profile, a tally by
-status, and an `inspection` receipt for the whole run:
+principal `WRITE`. A profile whose space owns itself, as the create pattern
+makes every profile's, is recognized as one only through the delegation its
+space issued to the person it represents, which that person's Home records and
+the signing identity's Home does not. An operator's run therefore reports it as
+`not-a-profile`, and leaves it to the person's own run below, or to their
+runtime's next bring-up of Home. The command prints JSON with one row per
+profile, a tally by status, and an `inspection` receipt for the whole run:
 
-| Status          | Meaning                                                                                                                                                                                                    | Applying it                  |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `root`          | the space's root already is the profile                                                                                                                                                                    | nothing                      |
-| `unrooted`      | the space has no root                                                                                                                                                                                      | links the profile            |
-| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it | replaces it with the profile |
-| `occupied`      | any other root                                                                                                                                                                                             | nothing                      |
-| `not-a-profile` | the piece's label names no single owner of its space that it represents                                                                                                                                    | nothing                      |
-| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                           | nothing                      |
-| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                      | nothing                      |
-| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                      | nothing                      |
+| Status          | Meaning                                                                                                                                                                                                               | Applying it                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `root`          | the space's root already is the profile                                                                                                                                                                               | nothing                      |
+| `unrooted`      | the space has no root                                                                                                                                                                                                 | links the profile            |
+| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it            | replaces it with the profile |
+| `occupied`      | any other root                                                                                                                                                                                                        | nothing                      |
+| `not-a-profile` | the piece's label names no single principal it represents, or that principal neither owns the space nor holds a delegation the space issued over itself that the signing identity's Home records; `reason` says which | nothing                      |
+| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                                      | nothing                      |
+| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                                 | nothing                      |
+| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                                 | nothing                      |
 
 Two ensures create the roots reported as `junk-root`. A client's open of a
 profile space creates one only when its signing identity holds `OWNER` there;
@@ -220,7 +225,8 @@ it; any other changed entity means stop.
 ### A person's own profiles
 
 Without `--from-snapshot`, the command repairs the profiles the identity's own
-Home lists, read live as that identity, which owns them:
+Home lists, read live as that identity, which owns them or, for a profile whose
+space owns itself, holds the delegation its space issued:
 
 ```bash
 deno task cf profile repair-root -i <keyfile> -a <url>
