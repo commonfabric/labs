@@ -184,7 +184,8 @@ export async function offerSocialSpace(
     delivered: false,
   };
   const actor = actingPrincipalOf(runtime);
-  const { principal, profile } = destination;
+  const { principal } = destination;
+  const profile = destination.profile.resolveAsCell();
   const vetted = await vetSocialSpace(runtime, space, actor, principal);
   if (!("root" in vetted)) return { ...outcome, error: vetted.refusal };
   const { root, kind } = vetted;
@@ -223,7 +224,7 @@ export async function offerSocialSpace(
     runtime,
     root.getAsNormalizedFullLink(),
     "addParticipant",
-    { profile: profile.resolveAsCell().getAsLink() },
+    { profile: profile.getAsLink() },
   );
   if (listing.status !== "settled") {
     return { ...outcome, error: "roster", detail: listing.message };
