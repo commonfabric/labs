@@ -440,8 +440,8 @@ export function applyInvite(
       };
     };
     // An invitation addressed to a profile admits that profile's principal
-    // alone. Its row is what holds the addressee, so an invitation is never
-    // admitted to someone else without the row that admits it.
+    // alone. The addressee is read from the row that admits, never from what
+    // is kept beside it, so no admission outlives the check.
     const addressedElsewhere = (row: ActiveRow) =>
       row.addresseePrincipal !== null && row.addresseePrincipal !== principal;
     // Cleanup is committed even when admission is refused. Refusals therefore
@@ -633,8 +633,8 @@ export function applyInvite(
           (body.issuerName !== undefined &&
             !isInvitePreviewName(body.issuerName)) ||
           (body.spaceKind !== undefined && !isSpaceKind(body.spaceKind)) ||
-          // So is an addressee: an invitation addressed to a profile admits
-          // that profile's principal, once.
+          // An addressee names one person too, so only an invitation that
+          // admits one identity carries one.
           (body.addressee !== undefined &&
             (!isInviteAddressee(body.addressee) || maxUses !== 1))
         ) return failure("invalid-request");
