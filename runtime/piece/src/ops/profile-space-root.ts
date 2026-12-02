@@ -5,9 +5,16 @@
  * DID reaches it too. An operator runs this over a whole store, as an
  * identity of its own with no special privilege: a profile space grants every
  * principal `WRITE`, so the link is an ordinary commit. A person runs it over
- * the profiles their own Home lists, as the identity that owns them, and the
- * owner's runtime worker runs it that way as part of its housekeeping over
- * Home, once per worker.
+ * the profiles their own Home lists, as the identity that owns them or holds
+ * their delegation, and the owner's runtime worker runs it that way as part of
+ * its housekeeping over Home, once per worker.
+ *
+ * A profile is one whose label represents a single principal, and that
+ * principal either owns the profile's space or, where the space owns itself,
+ * holds the delegation the space issued over itself. That delegation is
+ * recorded in the principal's own Home (`docs/specs/profile-delegation.md`),
+ * so a profile that owns itself is recognized only by a run whose identity's
+ * Home records it: its owner's, and not an operator's.
  *
  * What it replaces is a root that only a space-root ensure created: at the
  * address the ensure derives, running the default app by the evidence of its
@@ -18,7 +25,7 @@
  */
 
 import { type FabricValue, hashStringOf } from "@commonfabric/data-model";
-import type { DID } from "@commonfabric/identity";
+import { DelegationError, type DID } from "@commonfabric/identity";
 import { hasConcreteOwner, isACL } from "@commonfabric/memory/acl";
 import {
   ACLManager,
@@ -37,6 +44,7 @@ import {
   type Runtime,
   spaceRootPatternConfig,
 } from "@commonfabric/runner";
+import { DelegationStore } from "@commonfabric/runner/storage/delegation-store";
 
 import type { PiecesController } from "./pieces-controller.ts";
 
@@ -48,8 +56,9 @@ import type { PiecesController } from "./pieces-controller.ts";
  * - `junk-root`: the root is one a space-root ensure created and nothing was
  *   added to, which linking the profile replaces.
  * - `occupied`: some other root, which is left alone.
- * - `not-a-profile`: the piece does not read as a profile its space's owner
- *   holds, so nothing is changed.
+ * - `not-a-profile`: the piece does not read as a profile its space's owner,
+ *   or the delegate of a space that owns itself, holds, so nothing is
+ *   changed.
  */
 export type ProfileSpaceRootStatus =
   | "root"
@@ -198,13 +207,31 @@ async function readPlan(
       principal !== "*" && capability === "OWNER" ? [principal] : []
     )
     : [];
-  if (represented?.length !== 1 || !owners.includes(represented[0])) {
+  if (represented?.length !== 1) {
     return decide("not-a-profile", {
-      reason: "its label names no single owner of the space it represents",
+      reason: `its label names no single principal it represents: it names ${
+        represented === undefined || represented.length === 0
+          ? "none"
+          : represented.join(", ")
+      }`,
       evidence: { owners, represented: represented ?? null },
     });
   }
   const owner = represented[0];
+  if (
+    !owners.includes(owner) &&
+    !(owners.includes(space) && await delegatedBy(runtime, space, owner))
+  ) {
+    return decide("not-a-profile", {
+      reason: `the principal its label represents, ${owner}, is neither an ` +
+        "owner of its space nor, by a delegation the running identity's " +
+        "Home records, the delegate of a space that owns itself; the " +
+        `space's owners are ${
+          owners.length === 0 ? "none" : owners.join(", ")
+        }`,
+      evidence: { owners, represented },
+    });
+  }
 
   if (root === undefined) return decide("unrooted", { owner });
   if (root.resolveAsCell().equalLinks(profile)) {
@@ -239,6 +266,30 @@ async function readPlan(
       registered === 0
     ? decide("junk-root", { owner, evidence })
     : decide("occupied", { owner, evidence });
+}
+
+/**
+ * Whether `principal` holds the delegation `space` issued over itself: a
+ * delegation the running identity's Home records for `space`, rooted at the
+ * space, ending at `principal`, verified, and holding now, as the chain a
+ * runtime presents to open the space under its grant.
+ */
+async function delegatedBy(
+  runtime: Runtime,
+  space: MemorySpace,
+  principal: DID,
+): Promise<boolean> {
+  const store = new DelegationStore();
+  for (const delegation of await runtime.recordedDelegations(space)) {
+    // Each recorded delegation is a chain of its own. One that does not
+    // decode or verify grants nothing, and the others are judged on theirs.
+    try {
+      await store.add([delegation]);
+    } catch (error) {
+      if (!(error instanceof DelegationError)) throw error;
+    }
+  }
+  return store.chainFor(space, principal)?.[0].payload.iss === space;
 }
 
 /** The key the default app is served under. */
