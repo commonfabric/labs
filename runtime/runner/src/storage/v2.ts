@@ -9709,14 +9709,20 @@ export class SpaceReplica
       this.#notifySinksForIds(touched);
     }
 
-    const settled = this.#settleSealedCommit(
+    // Registered unconditionally — unlike a pushed commit, a sealed commit
+    // needs the entry even with zero pending reads: reset() sweeps
+    // in-flight entries to reject them locally, and a sealed commit's
+    // verdict is held externally by the wave, so without the entry a reset
+    // would strand its pending writes until a verdict for a wave that no
+    // longer exists.
+    const inFlight = this.#registerInFlightCommit(
       localSeq,
       operations,
       commit,
       source,
-      verdict,
-      identity,
-    );
+      { alwaysRegister: true, identity },
+    )!;
+    const settled = this.#settleSealedCommit(inFlight, verdict);
     if (speculationSettled === undefined) {
       // Durable sealed commits (the wave's) join the synced() barrier
       // and the ordered-push outcome map as any commit does. A CLIENT
@@ -9748,7 +9754,12 @@ export class SpaceReplica
         speculationSettled.resolve();
       });
     }
-    return { localSeq, commit, settled };
+    return {
+      localSeq,
+      commit,
+      settled,
+      rejectedLocally: () => inFlight.localRejectionValue !== undefined,
+    };
   }
 
   /** Records accepted sealed operations before their promotion continuation. */
@@ -9780,26 +9791,10 @@ export class SpaceReplica
   }
 
   async #settleSealedCommit(
-    localSeq: number,
-    operations: NativeCommitOperation[],
-    commit: ClientCommit,
-    source: IStorageTransaction | undefined,
+    inFlight: InFlightCommit,
     verdict: Promise<SealedCommitVerdict>,
-    identity?: ScopeKeyIdentity,
   ): Promise<Result<Unit, StorageTransactionRejected>> {
-    // Registered unconditionally — unlike a pushed commit, a sealed commit
-    // needs the entry even with zero pending reads: reset() sweeps
-    // in-flight entries to reject them locally, and a sealed commit's
-    // verdict is held externally by the wave, so without the entry a reset
-    // would strand its pending writes until a verdict for a wave that no
-    // longer exists.
-    const inFlight = this.#registerInFlightCommit(
-      localSeq,
-      operations,
-      commit,
-      source,
-      { alwaysRegister: true, identity },
-    )!;
+    const { localSeq, operations, commit, source, identity } = inFlight;
     try {
       const outcome = await Promise.race([
         verdict.then(

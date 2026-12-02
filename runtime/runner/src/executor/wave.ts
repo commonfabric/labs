@@ -2841,6 +2841,20 @@ export class WaveAccumulator
     };
 
     const resolveConflicts = async (): Promise<void> => {
+      // A contribution whose sealed writes the replica has already rejected
+      // on its own ran on writes that never landed: a pending write it read
+      // was dropped, as when an earlier wave withdraws the run that wrote it.
+      // It withdraws whole, and the closure below takes its readers along.
+      // Asked on every pass, since a rejection can land between passes.
+      for (const contribution of this.#contributions) {
+        if (
+          !requeued.has(contribution.index) &&
+          !droppedWhole.has(contribution.index) &&
+          contribution.spaces.some(({ sealed }) => sealed.rejectedLocally())
+        ) {
+          withdrawWhole(contribution);
+        }
+      }
       for (const contribution of this.#contributions) {
         if (
           requeued.has(contribution.index) ||
