@@ -140,11 +140,13 @@ for CF1 signing.
 Apart from redeeming an invite or moving a root to a new key, the index answers
 a signed request only when the signing key acts for a member; any other key
 gets 403. Each member has one root key. Another key of the same person acts for
-the member in one of two ways. It can send a chain of `/index` delegations from
-the root as the request's `proofs` (`src/membership.ts`). Or, when Google
-sign-in added it, it is a linked key, which signs only for itself and never acts
-as an admin. A key becomes a member's in one of three ways, each decided by the
-server:
+the member in one of three ways. It can send a chain of `/index` delegations
+from the root as the request's `proofs` (`src/membership.ts`). It can be a
+linked key, which Google sign-in added, or a legacy key, which the index
+admitted before chains existed and no longer creates. Linked and legacy keys
+sign only for themselves and never root a chain. A linked key always acts as
+`user`; a legacy key acts with its member's role. A key becomes a member's in
+one of three ways, each decided by the server:
 
 - **Google sign-in.** `loom index enroll`, in the `commonfabric/cfs` repository,
   opens the index's enroll page for the host's DID. Signing in there with a
@@ -166,16 +168,20 @@ server:
 
 A join records the membership under the membership store, the directory
 `--membership-store` names (`~/.local/state/commonfabric/pattern-index` for
-`cf`), in a subdirectory for the index's host. With a store, every helper call
-presents the chain the root issued to `--identity`, and renews it first when the
-root is kept on this machine and the chain has less than a week left. Without
-one, the identity signs as its own root. A second machine joins the same member
-with `cf index join --chain` or `{"op":"join","chain":"..."}`, not with a second
-invite, which would make a second member. The chain is one the root issued to
-that machine's identity: `cf delegation issue --index` on the machine that keeps
+`cf`), in a subdirectory for the index's host. With a store, every request the
+helper signs as `--identity` presents the chain the root issued to that
+identity, and renews it first when the root is kept on this machine and the
+chain has less than a week left. Without one, the identity signs as its own
+root. Joining with an invite signs its requests to redeem the invite with the
+new root, not with `--identity`. A second machine joins the same member with a
+chain, not with a second invite, which would make a second member. The chain is
+one the root issued to that machine's identity:
+`cf delegation issue --index --to <did> --out <file>` on the machine that keeps
 the root writes one, and `{"op":"chain"}` answers the current one when both
-machines hold the same identity key. `{"op":"whoami"}` answers the member the
-identity acts as, with the `signer` DID. A join answers
+machines hold the same identity key. The second machine then runs
+`cf index join --chain <file>`, or the helper's `{"op":"join","chain":"..."}`
+with the file's text. `{"op":"whoami"}` answers the member the identity acts as,
+with the `signer` DID. A join answers
 `{handle, role, root, signer, joined, storeDir, rootKeptHere}`.
 
 `join` and `chain` answer 400 without `--membership-store`. A refused join
