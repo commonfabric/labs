@@ -172,6 +172,40 @@ describe("findHandlerStaleReadSeq()", () => {
     ).toThrow();
   });
 
+  it("treats an append to an ordinary entries field as a conflicting write", () => {
+    const id = "of:ordinary-entries";
+    const write = (op: "set" | "append") =>
+      applyCommit(engine, {
+        sessionId: "session:client",
+        space,
+        commit: {
+          localSeq: ++localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: op === "set"
+            ? [{ op: "set", id, value: { value: { entries: ["first"] } } }]
+            : [{
+              op: "patch",
+              id,
+              patches: [{
+                op: "append",
+                path: "/value/entries",
+                values: ["second"],
+              }],
+            }],
+        },
+      }).seq;
+    const basis = write("set");
+    const appended = write("append");
+    expect(
+      createHandlerReadCheck(engine, holder)({
+        id,
+        scopeKey: "space",
+        seq: basis,
+        path: ["value", "entries", "0"],
+      }),
+    ).toBe(appended);
+  });
+
   it("returns `null` for a tail append after a read of an entry the sidecar held", () => {
     const seq = append("e1");
     append("e2");
