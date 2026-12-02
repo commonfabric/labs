@@ -1678,6 +1678,13 @@ describe("invites", () => {
       try {
         f.acl({ [f.guest]: "OWNER" });
         expect(f.retire()).toBeUndefined();
+        // And inside a commit, as the commit that changes the list runs it.
+        expect(
+          Engine.runAtomicCommit(
+            f.engine,
+            (apply) => retireUnownedInvitesWith(f.engine, apply, space, 0),
+          ),
+        ).toBeUndefined();
         expect(
           f.engine.database.prepare(
             "SELECT name FROM sqlite_master WHERE name LIKE 'space_invite%'",

@@ -4001,10 +4001,20 @@ describe("v2-server-acl", () => {
         });
         expect(invitations()).toEqual([{ issuedBy: BOB }]);
 
+        // The retirement is told of, as the change itself is.
+        const told: string[] = [];
+        const unwatch = server.watchAdmittedCommits((notice) => {
+          if (notice.space === space) {
+            told.push(...notice.writes.map(({ id }) => id));
+          }
+        });
         expect(
           await server.commitServedAclChange({ ...demotion, ...envelope(3) }),
-        )
-          .toMatchObject({ admitted: true });
+        ).toMatchObject({ admitted: true });
+        unwatch();
+        expect(told.sort()).toEqual(
+          [SPACE_INVITES_REVISION_DOC_ID, `of:${space}`].sort(),
+        );
         expect(invitations()).toEqual([]);
         expect(
           (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
