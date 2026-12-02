@@ -599,12 +599,14 @@ export class CFVoiceInput extends BaseElement {
     this.emit("cf-transcription-start", { id });
 
     try {
+      const { runtime } = this;
+      if (!runtime) throw new Error("No runtime to transcribe with");
+
       // Try to convert to WAV for best compatibility with transcription APIs
       const content = await this._convertToWav(audioBlob);
 
       // Send to transcription API
-      if (!this.runtime) throw new Error("No runtime to transcribe with");
-      const response = await this.runtime.fetchToolshed(
+      const response = await runtime.fetchToolshed(
         "/api/ai/voice/transcribe",
         {
           method: "POST",

@@ -833,7 +833,12 @@ describe("CFVoiceInput", () => {
       expect(button(element).disabled).toBe(false);
     });
 
-    it("fires `cf-transcription-error` without a runtime to send the recording", async () => {
+    it("fires `cf-transcription-error`, converting nothing, without a runtime to send the recording", async () => {
+      let decoded = 0;
+      StandInAudioContext.decode = () => {
+        decoded++;
+        throw new Error("decoded a recording it could not send");
+      };
       const { element, events } = await voiceInputWith({
         recordingMode: "toggle",
         runtime: undefined,
@@ -846,6 +851,7 @@ describe("CFVoiceInput", () => {
         "No runtime to transcribe with",
       );
       expect(world.requests).toEqual([]);
+      expect(decoded).toBe(0);
     });
 
     it("does not transcribe where `autoTranscribe` is off", async () => {
