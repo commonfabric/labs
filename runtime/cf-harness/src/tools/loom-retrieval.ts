@@ -2,11 +2,12 @@
  * Reads Loom through a host-owned command transport: search, page reads,
  * person resolution, calendar events, ambient context, and the profile. Each
  * tool measures every row a command returns against the run's observation
- * ceiling before the row enters model context — a row above the ceiling
- * becomes a typed opaque entry, and a row whose `ifc` is present and cannot
- * be read is refused — and records the admitted rows' labels as one
- * observation for the run's model-context accumulation. A row with no `ifc`
- * at all is labeled by `labelForUnlabeledLoomRow()`.
+ * ceiling, beside which the run's observation policy may admit caveat kinds,
+ * before the row enters model context — a row neither admits becomes a typed
+ * opaque entry, and a row whose `ifc` is present and cannot be read is
+ * refused — and records the admitted rows' labels as one observation for the
+ * run's model-context accumulation. A row with no `ifc` at all is labeled by
+ * `labelForUnlabeledLoomRow()`.
  */
 
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";

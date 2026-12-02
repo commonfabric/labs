@@ -2672,20 +2672,22 @@ refused rather than trusted to bound anything.
 
 Beside the ceiling, a run may carry an observation policy that admits caveat
 kinds (CFC §18.3): `--admit-caveat-kinds`, a JSON array of caveat kind URIs,
-given only with `--max-confidentiality`. A host's answer that the harness
-measures, a Loom retrieval row or a command's answer, reaches the model when
-each of its clauses fits the ceiling or has a `Caveat` alternative of a listed
-kind, whatever that caveat's source, which is what a ceiling listing every
-caveat of those kinds would admit. The caveat stays on the label: admission is
-not discharge. The policy changes nothing the session's runtime reads, since
-cells and queries are bounded by the ceiling alone. A run manifest's ceiling and
-a loom read-ceiling record admit no kind, so meeting either leaves none
-admitted. The kinds are recorded in `fabricSessionCfc` as `readCaveatKinds`, a
-resume under other kinds is refused like one under another ceiling, and a
-delegated child runs under its parent's policy. What a tool call may do does not
-depend on the policy: its effect and the task's prompt-slot binding decide that,
-so writes, external deliveries and unknown effects still need a direct command
-under the enforce modes.
+given only with `--max-confidentiality`. A Loom retrieval row or a command's
+answer reaches the model when each of its clauses fits the ceiling or has a
+`Caveat` alternative of a listed kind, whatever that caveat's source, which is
+what a ceiling listing every caveat of those kinds would admit; a clause bearing
+the read-failed marker stays withheld whatever its alternatives. The caveat
+stays on the label: admission is not discharge. The harness's other measurements
+against the ceiling (a browser host's page, `view_image`, an image review's
+parent context, a child's return referent) apply the ceiling alone. The policy
+changes nothing the session's runtime reads, since cells and queries are bounded
+by the ceiling alone. A run manifest's ceiling and a loom read-ceiling record
+admit no kind, so meeting either leaves none admitted. The kinds are recorded in
+`fabricSessionCfc` as `readCaveatKinds`, a resume under other kinds is refused
+like one under another ceiling, and a delegated child runs under its parent's
+policy. What a tool call may do does not depend on the policy: its effect and
+the task's prompt-slot binding decide that, so writes, external deliveries and
+unknown effects still need a direct command under the enforce modes.
 
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an

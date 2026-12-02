@@ -100,7 +100,8 @@ configured ones. A run with neither ceiling admits every label.
 Beside the fabric session's ceiling, the run's observation policy may admit
 caveat kinds (`--admit-caveat-kinds`): a clause with a `Caveat` alternative of a
 listed kind is admitted whatever the caveat's source, and keeps its caveat. A
-loom read-ceiling record admits no kind, so a configuration that names one
+clause bearing the read-failed marker stays withheld whatever its alternatives.
+A loom read-ceiling record admits no kind, so a configuration that names one
 admits none.
 
 Loom's own filtering runs first, under the facet scope the host launched the
