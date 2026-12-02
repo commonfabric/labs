@@ -106,7 +106,8 @@ export interface SocialSpaceOfferDestination {
  *   whether it points at an inbox is unknown, and nothing was granted;
  * - `no-inbox`: the profile points at no inbox, and nothing was granted;
  * - `grant`: the access list was not changed to grant the principal the
- *   level, or after the change does not grant it;
+ *   level, or after the change does not grant it, or the acting principal
+ *   holds no `OWNER` there, whether or not the list needed a change;
  * - `roster`: the root's `addParticipant` was not sent, or its handling
  *   failed;
  * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
@@ -164,12 +165,13 @@ export interface SocialSpaceOfferOutcome {
  * 3. reads the inbox the profile points at, so that a profile with no inbox
  *    is answered with nothing granted;
  * 4. grants the principal at least `offer.access`, by its own entry, leaving
- *    a higher level as it is, through `ACLManager.change()`, which holds the
+ *    a higher level as it is, and writing that entry at no less than the
+ *    grant to every principal (`"*"`) gives, through `ACLManager.change()`, which holds the
  *    change to the rules a handler's `grantSpaceAccess()` is held to;
  * 5. adds the profile to the roster, through the space root's
  *    `addParticipant`, started in `runtime` when it is not running;
- * 6. sends the offer to the inbox's `receive`, naming the kind the space
- *    declares, this runtime's host, the acting principal as its sender, and
+ * 6. sends the offer to the inbox's `receive`, naming the space's social
+ *    kind, the one it declares or `loom` for a Loom space declaring none, this runtime's host, the acting principal as its sender, and
  *    the profile's space as `toProfile`, and confirms it in the inbox's
  *    offers.
  *
@@ -226,10 +228,20 @@ export async function offerSocialSpace(
   try {
     acl = await new ACLManager(runtime, space).change(
       actor,
-      (current) =>
-        rankOf(current[principal]) >= rankOf(offer.access)
-          ? []
-          : [{ principal, level: offer.access }],
+      (current) => {
+        // The principal's own entry overrides the grant to every principal,
+        // so it is written at no less than what that grant gives them.
+        const own = current[principal];
+        const effective = own ?? current["*"];
+        if (rankOf(own) >= rankOf(offer.access)) return [];
+        return [{
+          principal,
+          level: effective !== undefined &&
+              rankOf(effective) > rankOf(offer.access)
+            ? effective
+            : offer.access,
+        }];
+      },
     );
   } catch (error) {
     return { ...outcome, error: "grant", detail: describeFailure(error) };

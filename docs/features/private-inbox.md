@@ -862,16 +862,19 @@ that fails:
    read `inbox-unavailable`, with nothing granted. The inbox is always the one
    the profile points at now, never one the caller names;
 3. grants the principal at least the access, by its own entry, through
-   `ACLManager.change()`, leaving a higher level as it is (`grant` when that
-   fails);
+   `ACLManager.change()`, leaving a higher level as it is, and writing that
+   entry at no less than the grant to every principal (`"*"`) gives, since the
+   principal's own entry overrides that grant (`grant` when this fails, or when
+   the acting principal holds no `OWNER`, whether or not the list needs a
+   change);
 4. adds the profile to the roster through the space root's `addParticipant`
    (`roster` when that fails);
-5. sends the offer to the inbox's `receive`, with the kind the space declares,
-   this host's origin as `host` and `ownerOrigin`, the acting principal as
-   `from`, and the profile's space as `toProfile`, and reads the inbox's
-   offers back for a row with its `id`, `from`, `space` and `toProfile`
-   (`deliver` when the send or its handling fails, `unconfirmed` when no such
-   row is there).
+5. sends the offer to the inbox's `receive`, with the space's social kind, the
+   one it declares or `loom` for a Loom space declaring none, this host's
+   origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
+   profile's space as `toProfile`, and reads the inbox's offers back for a row
+   with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
+   its handling fails, `unconfirmed` when no such row is there).
 
 It returns whether the principal is granted, the profile listed and the offer
 delivered, the inbox, and the step that failed, if one did. Each step leaves

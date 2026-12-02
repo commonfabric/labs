@@ -902,6 +902,23 @@ test("ACLManager.change refuses, writing nothing, with the reason as the error's
   }
 });
 
+test("ACLManager.change refuses `not-owner` to a non-owner whose changes would change nothing", async () => {
+  const ctx = await withGenesisedSpace("acl-change-none-not-owner");
+  const bob = await Identity.fromPassphrase("acl-change-none-not-owner bob");
+  try {
+    await ctx.acl.set(bob.did(), "WRITE");
+    const marker = ctx.factory.mark();
+    const error = await assertRejects(
+      () => ctx.acl.change(bob.did(), () => []),
+      AccessChangeRefusedError,
+    );
+    assertEquals(error.code, "not-owner");
+    assertEquals(ctx.factory.since(marker), []);
+  } finally {
+    await ctx.dispose();
+  }
+});
+
 test("ACLManager.change refuses `no-concrete-owner` for the last concrete owner's entry", async () => {
   const ctx = await withGenesisedSpace("acl-change-last-owner");
   const bob = await Identity.fromPassphrase("acl-change-last-owner bob");

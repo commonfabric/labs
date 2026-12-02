@@ -99,8 +99,8 @@ interface ProfileSpaceRootPlan {
 /**
  * The principals the label of `profile`, a loaded profile document, says it
  * represents, as `attestedPrincipalsAt()` reads its `represents-principal`
- * claims: one for a profile its owner set up, `[]` for one whose label names
- * none or that this runtime cannot read, and `undefined` for a label in a form
+ * claims: one for a profile its owner set up, and `[]` for one whose label
+ * names none or that this runtime cannot read, skipping a claim in a form
  * this build does not mint. Loads the document the profile's `name` resolves
  * to first, since whether the owner wrote a name decides which of the label's
  * entries name its owner.

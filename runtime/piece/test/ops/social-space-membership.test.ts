@@ -461,6 +461,22 @@ describe("social-space-membership", () => {
       expect((await aclOf(space))?.[recipient]).toBe("OWNER");
     });
 
+    it("writes the principal's entry at no less than the grant to every principal", async () => {
+      const space = await roomSpace({ "*": "WRITE" });
+      const { profile } = await profileOf();
+
+      const outcome = await offerSocialSpace(
+        runtime,
+        space,
+        { ...OFFER, access: "READ" },
+        { principal: recipient, profile },
+      );
+
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.granted).toBe(true);
+      expect((await aclOf(space))?.[recipient]).toBe("WRITE");
+    });
+
     it("adds one roster entry and one offer when the offer is made again", async () => {
       const space = await roomSpace();
       const { profile, inbox } = await profileOf();
@@ -583,6 +599,28 @@ describe("social-space-membership", () => {
       });
 
       expect(outcome.error).toBe("actor-entry");
+      expect(await offersIn(inbox!)).toEqual([]);
+    });
+
+    it("returns `grant`, listing and delivering nothing, when the acting principal holds no `OWNER` and the principal holds the level already", async () => {
+      const space = await roomSpace(
+        { [owner.did()]: "WRITE", [recipient]: "OWNER" },
+        someoneElse,
+      );
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpace(runtime, space, OFFER, {
+        principal: recipient,
+        profile,
+      });
+
+      expect(outcome).toMatchObject({
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: "grant",
+      });
+      expect(await rosterOf(space)).toEqual([]);
       expect(await offersIn(inbox!)).toEqual([]);
     });
 

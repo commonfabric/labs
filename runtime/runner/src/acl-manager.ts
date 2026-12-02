@@ -115,7 +115,9 @@ export class ACLManager {
    * calls are, by `applyAccessListChanges()`, so they are held to the same
    * rules. A conflict has `changesFor` called again with the list as it then
    * stands. When it returns no change for the list as this runtime holds it,
-   * nothing is written, and that list is returned.
+   * nothing is written, and that list is returned, as long as `actor` holds
+   * `OWNER` there: a call that changes nothing is refused as one that changes
+   * something would be.
    *
    * @throws AccessChangeRefusedError when `applyAccessListChanges()` refuses
    *   a change; Error when there is no list, or a malformed one.
@@ -126,7 +128,10 @@ export class ACLManager {
   ): Promise<ACL> {
     const known = await this.get();
     if (known === null) throw new Error("No ACL initialized for space.");
-    if (changesFor(known).length === 0) return known;
+    if (changesFor(known).length === 0) {
+      requireOwner(this.#spaceDid, known, actor);
+      return known;
+    }
     return await this.#write((current) => {
       if (current === null) throw new Error("No ACL initialized for space.");
       const changes = changesFor(current);
@@ -397,6 +402,27 @@ export function accessChangeRefusal(
 }
 
 /**
+ * Helper for {@link applyAccessListChanges} and `ACLManager.change()`, which
+ * requires `actor` to hold `OWNER` in `acl`, the access list of `space`.
+ *
+ * @throws AccessChangeRefusedError (`not-owner`) when it does not, or when
+ *   there is no list.
+ */
+function requireOwner(
+  space: string,
+  acl: ACL | null,
+  actor: string,
+): asserts acl is ACL {
+  if (acl === null || spaceReaderRole(acl, actor) !== "owner") {
+    throw new AccessChangeRefusedError(
+      "not-owner",
+      `Changing the access list of ${space} requires \`OWNER\` there, ` +
+        `which ${actor} does not hold.`,
+    );
+  }
+}
+
+/**
  * Returns `current`, the access list of `space`, with `changes` applied in
  * order. `current` is `null` when the space has no list. A handler's staged
  * `grantSpaceAccess()` and `revokeSpaceAccess()` calls are applied through
@@ -422,13 +448,7 @@ export function applyAccessListChanges(
           `list of ${space} (\`${refusal}\`).`,
       );
     }
-    if (acl === null || spaceReaderRole(acl, actor) !== "owner") {
-      throw new AccessChangeRefusedError(
-        "not-owner",
-        `Changing the access list of ${space} requires \`OWNER\` there, ` +
-          `which ${actor} does not hold.`,
-      );
-    }
+    requireOwner(space, acl, actor);
     const { [principal]: _removed, ...rest } = acl;
     const next: ACL = level === undefined
       ? rest
