@@ -17,10 +17,13 @@ import {
 } from "@commonfabric/test-support/test";
 import {
   admit,
+  allowEmail,
+  emailQueue,
   type IndexDeps,
   join as joinIndex,
   joinReport,
   moveRoot,
+  rejectEmail,
   requireIdentityPath,
   rethrowAsNotMember,
   sharing,
@@ -257,6 +260,22 @@ describe("pattern-index", () => {
       });
     });
 
+    it("counts the member's own keys when the index reports them", async () => {
+      const counting = (keys: number): IndexDeps => ({
+        ...deps,
+        fetchFn: async (input, init) =>
+          String(input).endsWith("/whoami")
+            ? Response.json({ handle: "p-me", role: "admin", keys })
+            : await index.fetchFn(input, init),
+      });
+      await whoami(options(), counting(3));
+      await whoami(options(), counting(1));
+      expect(rendered.map((r) => r.value)).toEqual([
+        `p-me (admin, 3 keys), signing as ${signer.did()}`,
+        `p-me (admin, 1 key), signing as ${signer.did()}`,
+      ]);
+    });
+
     it("throws what to do for an identity the index does not know", async () => {
       await expect(whoami(options(), deps)).rejects.toThrow(
         "join with your invite link",
@@ -306,6 +325,137 @@ describe("pattern-index", () => {
       await expect(
         admit(options(), "did:web:example.com", admitting(bodies)),
       ).rejects.toThrow('"did:web:example.com" is not an ed25519 did:key.');
+      expect(bodies).toEqual([]);
+      expect(index.calls).toEqual([]);
+    });
+  });
+
+  describe("the email-access queue", () => {
+    /** The fake index, also answering one admin endpoint with `reply`. */
+    const answering = (
+      fn: string,
+      reply: unknown,
+      bodies: unknown[],
+    ): IndexDeps => ({
+      ...deps,
+      fetchFn: async (input, init) => {
+        if (String(input).endsWith(`/${fn}`)) {
+          bodies.push(JSON.parse(String(init?.body)));
+          return Response.json(reply);
+        }
+        return await index.fetchFn(input, init);
+      },
+    });
+
+    it("lists the pending addresses by default, with how to let one in", async () => {
+      const bodies: unknown[] = [];
+      await emailQueue(
+        options(),
+        answering("listEmailAccess", {
+          entries: [
+            {
+              email: "a@example.com",
+              status: "pending",
+              at: "2026-12-01T10:00:00Z",
+            },
+            { email: "b@example.com", status: "pending", at: null },
+          ],
+        }, bodies),
+      );
+      expect(bodies).toEqual([
+        expect.objectContaining({ status: "pending" }),
+      ]);
+      expect(String(rendered[0].value).split("\n")).toEqual([
+        "a@example.com  (asked 2026-12-01T10:00:00Z)",
+        "b@example.com",
+        expect.stringContaining("allow-email <address>"),
+      ]);
+    });
+
+    it("asks for the status named, and says when none has it", async () => {
+      const bodies: unknown[] = [];
+      await emailQueue(
+        options({ status: "rejected" }),
+        answering("listEmailAccess", { entries: [] }, bodies),
+      );
+      expect(bodies).toEqual([
+        expect.objectContaining({ status: "rejected" }),
+      ]);
+      expect(rendered[0].value).toBe("No address is rejected.");
+    });
+
+    it("prints the entries as JSON with --json", async () => {
+      const entries = [
+        {
+          email: "a@example.com",
+          status: "allowed",
+          at: "2026-12-01T10:00:00Z",
+        },
+      ];
+      await emailQueue(
+        options({ json: true, status: "allowed" }),
+        answering("listEmailAccess", { entries }, []),
+      );
+      expect(rendered[0]).toEqual({ value: { entries }, json: true });
+    });
+
+    it("allows an address and says how many waiting keys joined", async () => {
+      const bodies: unknown[] = [];
+      await allowEmail(
+        options(),
+        "a@example.com",
+        answering("decideEmail", {
+          email: "a@example.com",
+          status: "allowed",
+          enrolled: 2,
+        }, bodies),
+      );
+      await allowEmail(
+        options(),
+        "c@example.com",
+        answering("decideEmail", {
+          email: "c@example.com",
+          status: "allowed",
+          enrolled: 0,
+        }, []),
+      );
+      expect(bodies).toEqual([
+        expect.objectContaining({ email: "a@example.com", allow: true }),
+      ]);
+      expect(rendered.map((r) => r.value)).toEqual([
+        "Allowed a@example.com and enrolled the 2 keys it was waiting with.",
+        "Allowed c@example.com: signing in with it enrolls the keys presented.",
+      ]);
+    });
+
+    it("rejects an address", async () => {
+      const bodies: unknown[] = [];
+      await rejectEmail(
+        options(),
+        "a@example.com",
+        answering("decideEmail", {
+          email: "a@example.com",
+          status: "rejected",
+          enrolled: 0,
+        }, bodies),
+      );
+      expect(bodies).toEqual([
+        expect.objectContaining({ email: "a@example.com", allow: false }),
+      ]);
+      expect(rendered[0].value).toBe(
+        "Rejected a@example.com: signing in with it no longer enrolls a key.",
+      );
+    });
+
+    it("throws a usage error for something that is not an address, calling nothing", async () => {
+      const bodies: unknown[] = [];
+      await expect(
+        allowEmail(
+          options(),
+          "not-an-address",
+          answering("decideEmail", {}, bodies),
+        ),
+      ).rejects.toThrow('"not-an-address" is not an email address.');
       expect(bodies).toEqual([]);
       expect(index.calls).toEqual([]);
     });

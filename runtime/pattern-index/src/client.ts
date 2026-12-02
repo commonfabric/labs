@@ -1217,14 +1217,20 @@ export interface PatternIndexRedeemInviteRequest {
 
 /**
  * A member of the index: the caller (`whoami`) or one just admitted or moved.
- * A member is a delegation-chain root; the index keeps no list of the other
- * keys a person acts through.
+ * A member is a delegation-chain root, plus the linked and legacy keys that
+ * sign only for themselves. `role` is the calling key's: a linked key is
+ * always `user`, whatever its member's role.
  */
 export interface PatternIndexMember {
   handle: string;
   role: "admin" | "user";
 
-  /** @deprecated Always 1: the index knows only a member's root. */
+  /**
+   * The member's own keys: its root, linked keys (one per further key the
+   * person presented when they signed in to enroll) and legacy keys. Keys
+   * that act through delegations are not counted; the index keeps no list
+   * of them. Absent from deployments that predate linked keys.
+   */
   keys?: number;
 }
 
@@ -1245,8 +1251,9 @@ export interface PatternIndexMoveMemberRootRequest {
 
 /**
  * Refuses a delegation in the caller's member's chains from now on, or
- * removes one of the caller's legacy keys (one admitted before chains, which
- * has no delegation to revoke).
+ * removes one of the caller's own keys that has no delegation to revoke: a
+ * linked key (one the person added by signing in to enroll) or a legacy key
+ * (one admitted before chains). An admin may remove anyone's.
  */
 export type PatternIndexRevokeRequest =
   | { delegation: string }
@@ -1259,6 +1266,47 @@ export type PatternIndexRevokeResponse =
 /** An admin admits a key as a new member, invited by that admin. */
 export interface PatternIndexAdmitKeyRequest {
   did: string;
+}
+
+/** Where an address outside the always-allowed domain stands. */
+export type PatternIndexEmailAccessStatus = "pending" | "allowed" | "rejected";
+
+/** The addresses with one status; `pending` when absent. */
+export interface PatternIndexListEmailAccessRequest {
+  status?: PatternIndexEmailAccessStatus;
+}
+
+/**
+ * An address and its status, oldest first. `at` is when a pending address
+ * first asked to enroll, or when an allowed or rejected one was decided.
+ */
+export interface PatternIndexEmailAccessEntry {
+  email: string;
+  status: PatternIndexEmailAccessStatus;
+  at: string | null;
+}
+
+export interface PatternIndexListEmailAccessResponse {
+  entries: PatternIndexEmailAccessEntry[];
+}
+
+/**
+ * An admin allows or rejects an address, whether or not it has asked yet; a
+ * later call changes the decision.
+ */
+export interface PatternIndexDecideEmailRequest {
+  email: string;
+  allow: boolean;
+}
+
+/**
+ * The decision. `enrolled` counts the keys a pending request had presented
+ * that allowing it enrolled, so the person has nothing more to do.
+ */
+export interface PatternIndexDecideEmailResponse {
+  email: string;
+  status: "allowed" | "rejected";
+  enrolled: number;
 }
 
 /**
@@ -1825,7 +1873,7 @@ export class PatternIndexClient {
     return this.#call("moveMemberRoot", { ...request });
   }
 
-  /** Revokes a delegation in the caller's chains, or removes a legacy key. */
+  /** Revokes a delegation in the caller's chains, or removes a linked or legacy key. */
   revoke(
     request: PatternIndexRevokeRequest,
   ): Promise<PatternIndexRevokeResponse> {
@@ -1835,6 +1883,20 @@ export class PatternIndexClient {
   /** Admits a key as a new member. Admin only. */
   admitKey(request: PatternIndexAdmitKeyRequest): Promise<PatternIndexMember> {
     return this.#call("admitKey", { ...request });
+  }
+
+  /** Addresses waiting to enroll, or those allowed or rejected. Admin only. */
+  listEmailAccess(
+    request: PatternIndexListEmailAccessRequest = {},
+  ): Promise<PatternIndexListEmailAccessResponse> {
+    return this.#call("listEmailAccess", { ...request });
+  }
+
+  /** Allows or rejects an address, enrolling the keys it presented. Admin only. */
+  decideEmail(
+    request: PatternIndexDecideEmailRequest,
+  ): Promise<PatternIndexDecideEmailResponse> {
+    return this.#call("decideEmail", { ...request });
   }
 
   /** Who this client's key acts as. */
