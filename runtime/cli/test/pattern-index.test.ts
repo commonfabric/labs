@@ -424,7 +424,7 @@ describe("pattern-index", () => {
       ]);
       expect(rendered.map((r) => r.value)).toEqual([
         "Allowed a@example.com and enrolled the 2 keys it was waiting with.",
-        "Allowed c@example.com: signing in with it enrolls the keys presented.",
+        "Allowed c@example.com: no waiting key joined; signing in with it now enrolls the key presented.",
       ]);
     });
 

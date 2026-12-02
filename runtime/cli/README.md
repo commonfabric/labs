@@ -3857,13 +3857,12 @@ invite with `cf index admit <did>`.
 
 Anyone may sign in on the enroll page, but only addresses an admin has allowed
 enroll their keys. One nobody has decided on waits in a queue with the keys it
-presented: `cf index email-queue` lists it (`--status allowed` or
-`--status rejected` lists the decisions instead), `cf index allow-email
-
-<address>` lets an address in, enrolling the keys it was waiting with so the
-person has nothing more to do, and `cf index reject-email <address>` turns it
-away. An address can be allowed before its person signs in. All three are for
-admins.
+presented. `cf index email-queue` lists the queue (`--status allowed` or
+`--status rejected` lists the decisions instead). An admin lets an address in
+with `cf index allow-email`, which enrolls the keys it was waiting with so the
+person has nothing more to do, and turns one away with `cf index reject-email`;
+both take the address. An address can be allowed before its person signs in. All
+three are for admins.
 
 ### Private versions
 

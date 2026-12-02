@@ -312,7 +312,7 @@ async (
       : decided.status === "rejected"
       ? `Rejected ${decided.email}: signing in with it no longer enrolls a key.`
       : decided.enrolled === 0
-      ? `Allowed ${decided.email}: signing in with it enrolls the keys presented.`
+      ? `Allowed ${decided.email}: no waiting key joined; signing in with it now enrolls the key presented.`
       : `Allowed ${decided.email} and enrolled the ${decided.enrolled} key${
         decided.enrolled === 1 ? "" : "s"
       } it was waiting with.`,
