@@ -1147,13 +1147,10 @@ export type ConfirmedRead = {
   seq: number;
 
   /**
-   * When true, this is a SHALLOW (shape-only) read — the reader observed the
-   * container at `path` (its key set / existence) but did NOT depend on the deep
-   * values of its descendants. The engine then conflicts only with writes
-   * AT-OR-ABOVE `path` (including key add/remove, whose patch injects the parent
-   * path), not with disjoint deep-value writes strictly below `path`. Strict
-   * subset of the recursive overlap ⇒ never a false-negative. Absent/false ⇒
-   * recursive read (the historical behavior).
+   * A shallow read checks for writes at or above `path`. A patch that
+   * adds or removes a key also touches its parent for this check. A recursive
+   * read (absent or false) checks the written paths for overlap in either
+   * direction. Both modes can observe replacement of the value at `path`.
    */
   nonRecursive?: boolean;
 };
@@ -1380,6 +1377,8 @@ export type MemoryProtocolFlags = {
 
   /** Request/acknowledgment label/path tables, enabled by both peers' offers. */
   readonly commitLabelTableV1: boolean;
+  /** Ordered commit read lists sharing a basis and path prefix. */
+  readonly groupedCommitReadsV1?: boolean;
 
   /**
    * Server capability: a session sync payload carries the links the
@@ -1715,6 +1714,8 @@ export type WireMemoryProtocolFlags = {
 
   /** Optional advertisement of commit request/acknowledgment metadata tables. */
   readonly commitLabelTableV1?: boolean;
+  /** Ordered commit read lists sharing a basis and path prefix. */
+  readonly groupedCommitReadsV1?: boolean;
   syncCrossingsV1?: boolean;
   watchRemoveV1?: boolean;
   syncPartsV1?: boolean;
@@ -3472,6 +3473,7 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   syncSchemaTableV2: getSyncSchemaTableConfig(),
   syncLabelTableV1: true,
   commitLabelTableV1: true,
+  groupedCommitReadsV1: true,
   // Build-inherent: this build's query walk reports the links it follows
   // out of a space, and its session frames carry them.
   syncCrossingsV1: true,
@@ -3522,6 +3524,7 @@ const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   syncSchemaTableV2: true,
   syncLabelTableV1: true,
   commitLabelTableV1: true,
+  groupedCommitReadsV1: true,
   messageCompressionV1: true,
   sqliteCommitRowLabelEval: true,
   pendingReadStacks: true,
@@ -3597,6 +3600,7 @@ export const parseMemoryProtocolFlags = (
     syncSchemaTableV2: value.syncSchemaTableV2 === true,
     syncLabelTableV1: value.syncLabelTableV1 === true,
     commitLabelTableV1: value.commitLabelTableV1 === true,
+    groupedCommitReadsV1: value.groupedCommitReadsV1 === true,
     messageCompressionV1: value.messageCompressionV1 === true,
     // Absent (an older peer) parses to false: the capability must be
     // POSITIVELY advertised for the runner to relax its write gate.
@@ -3706,6 +3710,7 @@ export const wireMemoryProtocolFlags = (
   syncSchemaTableV2: flags.syncSchemaTableV2,
   syncLabelTableV1: flags.syncLabelTableV1,
   commitLabelTableV1: flags.commitLabelTableV1,
+  groupedCommitReadsV1: flags.groupedCommitReadsV1,
   messageCompressionV1: flags.messageCompressionV1,
   sqliteCommitRowLabelEval: flags.sqliteCommitRowLabelEval,
   sqliteQueryReader: flags.sqliteQueryReader,

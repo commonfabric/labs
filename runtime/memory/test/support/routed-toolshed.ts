@@ -190,9 +190,10 @@ export async function startRoutedToolshed(config: RoutedToolshedFixture) {
       const hold = admission;
       // The observer recognizes compact commits; the backend receives the
       // original payload and enforces its own negotiated capabilities.
-      const message = hold === undefined
-        ? null
-        : parseClientMessage(payload, { commitLabelTableV1: true });
+      const message = hold === undefined ? null : parseClientMessage(payload, {
+        commitLabelTableV1: true,
+        groupedCommitReadsV1: true,
+      });
       if (
         hold !== undefined && message?.type === "transact" &&
         message.sessionId === hold.sessionId
