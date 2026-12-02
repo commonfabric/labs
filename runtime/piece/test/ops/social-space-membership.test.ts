@@ -134,6 +134,40 @@ export default pattern(() => {
   }],
 };
 
+/** A stand-in for an inbox whose `receive` keeps nothing it is sent. */
+const droppingInboxProgram: RuntimeProgram = {
+  main: "/inbox.tsx",
+  files: [{
+    name: "/inbox.tsx",
+    contents: `
+import { handler, pattern, Writable } from "commonfabric";
+
+type Offer = { from: string; id: string; [field: string]: unknown };
+
+const receive = handler<Offer, { offers: Writable<Offer[]> }>(() => {});
+
+export default pattern(() => {
+  const offers = new Writable<Offer[]>([]).for("offers");
+  return { offers, receive: receive({ offers }) };
+});`,
+  }],
+};
+
+/** A stand-in for a room with no roster, so no `addParticipant`. */
+const rosterlessRoomProgram: RuntimeProgram = {
+  main: "/room.tsx",
+  files: [{
+    name: "/room.tsx",
+    contents: `
+import { pattern, Writable } from "commonfabric";
+
+export default pattern(() => {
+  const messages = new Writable<string[]>([]).for("messages");
+  return { messages };
+});`,
+  }],
+};
+
 /** The offer each case makes, unless it says otherwise. */
 const OFFER: SocialSpaceOffer = { access: "OWNER", id: "offer-1", title: "Hi" };
 
@@ -193,6 +227,7 @@ describe("social-space-membership", () => {
   async function roomSpace(
     grants: ACL = {},
     by?: string,
+    program: RuntimeProgram = roomProgram,
   ): Promise<MemorySpace> {
     const space = await runtime.createSpace({
       grants,
@@ -200,7 +235,7 @@ describe("social-space-membership", () => {
       root: (created) => ({ cause: inSpaceRootCause(created) }),
       spaceKind: "fabrichat-room",
     });
-    await placeRoot(space, roomProgram, inSpaceRootCause(space));
+    await placeRoot(space, program, inSpaceRootCause(space));
     return space;
   }
 
@@ -379,6 +414,46 @@ describe("social-space-membership", () => {
       expect(again.error).toBeUndefined();
       expect(await rosterOf(space)).toEqual([profile.space]);
       expect(await offersIn(inbox!)).toHaveLength(1);
+    });
+
+    it("returns `unconfirmed` when the inbox's offers hold no row for the offer sent", async () => {
+      const space = await roomSpace();
+      const { profile } = await profileOf(false);
+      const inbox = await placeRoot(
+        await runtime.createSpace({ grants: { "*": "WRITE" } }),
+        droppingInboxProgram,
+      );
+
+      const outcome = await offerSocialSpace(runtime, space, OFFER, {
+        principal: recipient,
+        profile,
+        inbox,
+      });
+
+      expect(outcome).toMatchObject({
+        granted: true,
+        listed: true,
+        delivered: false,
+        error: "unconfirmed",
+      });
+    });
+
+    it("returns `roster`, delivering nothing, for a root with no `addParticipant`", async () => {
+      const space = await roomSpace({}, undefined, rosterlessRoomProgram);
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpace(runtime, space, OFFER, {
+        principal: recipient,
+        profile,
+      });
+
+      expect(outcome).toMatchObject({
+        granted: true,
+        listed: false,
+        delivered: false,
+        error: "roster",
+      });
+      expect(await offersIn(inbox!)).toEqual([]);
     });
 
     it("returns `no-inbox`, granting nothing, for a profile pointing at no inbox", async () => {
