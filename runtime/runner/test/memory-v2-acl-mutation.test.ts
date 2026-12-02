@@ -29,7 +29,7 @@ import {
   StorageManager,
 } from "../src/storage/v2.ts";
 import { Runtime } from "../src/runtime.ts";
-import { ACLManager } from "../src/acl-manager.ts";
+import { AccessChangeRefusedError, ACLManager } from "../src/acl-manager.ts";
 
 const TEST_AUDIENCE = "did:key:z6Mk-runner-acl-mutation-audience";
 
@@ -812,6 +812,111 @@ test("ACLManager grants cannot initialize a missing ACL", async () => {
     );
     assertEquals(ctx.factory.since(marker), []);
     assertEquals(await ctx.readStoredAcl(), undefined);
+  } finally {
+    await ctx.dispose();
+  }
+});
+
+test("ACLManager.change applies its changes in one whole-document set", async () => {
+  const ctx = await withGenesisedSpace("acl-change-apply");
+  const bob = await Identity.fromPassphrase("acl-change-apply bob");
+  const carol = await Identity.fromPassphrase("acl-change-apply carol");
+  try {
+    await ctx.acl.set(carol.did(), "READ");
+    const marker = ctx.factory.mark();
+    const written = await ctx.acl.change(ctx.user.did(), () => [
+      { principal: bob.did(), level: "OWNER" },
+      { principal: carol.did(), level: undefined },
+    ]);
+
+    const expected = { [ctx.user.did()]: "OWNER", [bob.did()]: "OWNER" };
+    assertEquals<unknown>(written, expected);
+    assertEquals(await ctx.readStoredAcl(), expected);
+    assertEquals(ctx.factory.since(marker), [{
+      op: "set",
+      id: `of:${ctx.space}`,
+      scope: "space",
+    }]);
+  } finally {
+    await ctx.dispose();
+  }
+});
+
+test("ACLManager.change writes nothing when it makes no change", async () => {
+  const ctx = await withGenesisedSpace("acl-change-none");
+  try {
+    const marker = ctx.factory.mark();
+    const before = await ctx.readStoredAcl();
+    assertEquals(await ctx.acl.change(ctx.user.did(), () => []), before);
+    assertEquals(ctx.factory.since(marker), []);
+  } finally {
+    await ctx.dispose();
+  }
+});
+
+test("ACLManager.change refuses, writing nothing, with the reason as the error's code", async () => {
+  const ctx = await withGenesisedSpace("acl-change-refused");
+  const bob = await Identity.fromPassphrase("acl-change-refused bob");
+  try {
+    await ctx.acl.set(bob.did(), "WRITE");
+    const marker = ctx.factory.mark();
+    const before = await ctx.readStoredAcl();
+    const refusals: [string, () => Promise<unknown>][] = [
+      [
+        "actor-entry",
+        () =>
+          ctx.acl.change(ctx.user.did(), () => [
+            { principal: ctx.user.did(), level: undefined },
+          ]),
+      ],
+      [
+        "space-entry",
+        () =>
+          ctx.acl.change(ctx.user.did(), () => [
+            { principal: ctx.space, level: "READ" },
+          ]),
+      ],
+      [
+        "principal-invalid",
+        () =>
+          ctx.acl.change(ctx.user.did(), () => [
+            { principal: "*" as typeof ctx.space, level: "READ" },
+          ]),
+      ],
+      [
+        "not-owner",
+        () =>
+          ctx.acl.change(bob.did(), () => [
+            { principal: ctx.user.did(), level: undefined },
+          ]),
+      ],
+    ];
+    for (const [code, attempt] of refusals) {
+      const error = await assertRejects(attempt, AccessChangeRefusedError);
+      assertEquals(error.code, code);
+    }
+    assertEquals(ctx.factory.since(marker), []);
+    assertEquals(await ctx.readStoredAcl(), before);
+  } finally {
+    await ctx.dispose();
+  }
+});
+
+test("ACLManager.change refuses `no-concrete-owner` for the last concrete owner's entry", async () => {
+  const ctx = await withGenesisedSpace("acl-change-last-owner");
+  const bob = await Identity.fromPassphrase("acl-change-last-owner bob");
+  try {
+    await ctx.acl.set("*", "OWNER");
+    const before = await ctx.readStoredAcl();
+    const error = await assertRejects(
+      () =>
+        ctx.acl.change(bob.did(), () => [
+          { principal: ctx.user.did(), level: undefined },
+        ]),
+      AccessChangeRefusedError,
+    );
+    assertEquals(error.code, "no-concrete-owner");
+    assertEquals(await ctx.readStoredAcl(), before);
   } finally {
     await ctx.dispose();
   }
