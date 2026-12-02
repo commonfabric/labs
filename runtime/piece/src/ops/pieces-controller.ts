@@ -471,6 +471,19 @@ export class PiecesController<T = unknown> {
     return this.#spaceName;
   }
 
+  /**
+   * The controller for `space` on this runtime, acting as this identity: this
+   * one for its own space. Another space's cell is not synced, since a caller
+   * that reaches its pieces by id syncs what it reads.
+   */
+  forSpace(space: MemorySpace): PiecesController<T> {
+    return space === this.#space
+      ? this
+      : new PiecesController({ as: this.#session.as, space }, this.runtime, {
+        deferSpaceCellSync: true,
+      });
+  }
+
   async synced(): Promise<void> {
     await this.ready;
     return await this.runtime.storageManager.synced();
@@ -884,12 +897,10 @@ export class PiecesController<T = unknown> {
       // The registry names pieces without loading their documents.
       const target = piece.resolveAsCell();
       const space = target.getAsNormalizedFullLink().space;
-      const controller = space === this.#space ? this : new PiecesController(
-        { as: this.#session.as, space },
-        this.runtime,
-        { deferSpaceCellSync: true },
+      return new PieceController(
+        this.forSpace(space),
+        target.asSchema(undefined),
       );
-      return new PieceController(controller, target.asSchema(undefined));
     });
   }
 
@@ -2352,10 +2363,7 @@ export class PiecesController<T = unknown> {
       this.runtime.userIdentityDID,
       // Each repair syncs what it reads, so the controller makes no first
       // sync of its own that nothing would wait for.
-      (space) =>
-        new PiecesController({ as: this.#session.as, space }, this.runtime, {
-          deferSpaceCellSync: true,
-        }),
+      (space) => this.forSpace(space),
       signal,
     );
   }
