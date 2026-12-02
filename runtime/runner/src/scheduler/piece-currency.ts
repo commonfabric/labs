@@ -15,8 +15,8 @@ import {
 } from "@commonfabric/memory/v2";
 import type { CurrencyReadPaths } from "@commonfabric/memory/v2/currency-index";
 import {
+  addCurrencyPath,
   ANY_INSTANCE,
-  CURRENCY_PATH_DEPTH,
   sliceChain,
 } from "@commonfabric/memory/v2/currency-keys";
 import { encodePointer } from "@commonfabric/memory/v2/path";
@@ -284,11 +284,9 @@ const notePath = (
   path: readonly string[],
   forStore: boolean,
 ): void => {
-  const kept = forStore && path.length > CURRENCY_PATH_DEPTH
-    ? path.slice(0, CURRENCY_PATH_DEPTH)
-    : path;
-  const key = encodePointer(kept);
-  if (!paths.has(key)) paths.set(key, [...kept]);
+  if (forStore) return addCurrencyPath(paths, path);
+  const key = encodePointer(path);
+  if (!paths.has(key)) paths.set(key, [...path]);
 };
 
 /**
