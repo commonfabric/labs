@@ -2153,6 +2153,94 @@ describe("stage D seal-into-wave", () => {
     await lease.release();
   });
 
+  /**
+   * Seals into a first wave a handler run that writes `y`, then into a second
+   * wave a run of `kind` that reads that pending `y` and writes `z`, and has
+   * the first wave requeue its run over a rival commit to `y`. Commits both
+   * waves and returns the second wave's outcome and what the store holds for
+   * `z`.
+   */
+  const commitBehindWithdrawnWrite = async (
+    kind: "event-handler" | "derivation",
+  ) => {
+    const lease = await liveLease();
+    const y = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-y",
+      undefined,
+    );
+    const z = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-z",
+      undefined,
+    );
+    const run = async (
+      context: Parameters<typeof stampWaveRunContext>[1],
+      body: (tx: IExtendedStorageTransaction) => void,
+    ) => {
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, context);
+      body(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+    };
+
+    const wave1 = newWave({ lease });
+    runtime.installSealDestination(wave1);
+    await run(
+      { actionId: "handle-b", kind: "event-handler", eventId: "b" },
+      (tx) => y.withTx(tx).set({ value: 1 }),
+    );
+    runtime.clearSealDestination();
+    const wave2 = newWave({ lease });
+    runtime.installSealDestination(wave2);
+    await run(
+      kind === "event-handler"
+        ? { actionId: "handle-a", kind, eventId: "a" }
+        : { actionId: "derive-z", kind },
+      (tx) => z.withTx(tx).set({ value: y.withTx(tx).get()!.value + 1 }),
+    );
+    runtime.clearSealDestination();
+
+    // A rival commit to `y` has the first wave requeue its run.
+    Engine.applyCommit(engine, {
+      sessionId: "rival-session",
+      principal: "user:rival",
+      commit: {
+        localSeq: 1,
+        reads: { confirmed: [], pending: [] },
+        operations: [{
+          op: "set",
+          id: y.getAsNormalizedFullLink().id,
+          value: { value: { value: 1000 } },
+        }],
+      },
+    });
+    const outcome1 = await wave1.commitWave(newSink());
+    await wave1.settled();
+    expect(outcome1.requeuedEventIds).toEqual(["b"]);
+
+    const outcome2 = await wave2.commitWave(newSink());
+    await wave2.settled();
+    await lease.release();
+    return {
+      outcome: outcome2,
+      z: Engine.read(engine, { id: z.getAsNormalizedFullLink().id })?.value,
+    };
+  };
+
+  it("requeues a handler run that read the pending write of an earlier wave's run that wave requeued, rather than committing it", async () => {
+    const { outcome, z } = await commitBehindWithdrawnWrite("event-handler");
+    expect(outcome.committedEventIds).toEqual([]);
+    expect(outcome.requeuedEventIds).toEqual(["a"]);
+    expect(z).toBeUndefined();
+  });
+
+  it("drops a derivation that read the pending write of an earlier wave's run that wave requeued, rather than committing it", async () => {
+    const { outcome, z } = await commitBehindWithdrawnWrite("derivation");
+    expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+    expect(z).toBeUndefined();
+  });
+
   it("requeues a raced consequence (C8b) — never lost, never doubled across waves — and annotates + records its basis when it lands", async () => {
     const lease = await liveLease();
 

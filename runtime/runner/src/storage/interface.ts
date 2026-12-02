@@ -4570,6 +4570,13 @@ export interface SealedNativeCommit {
   /** Resolves when the verdict has been applied locally (promotion or
    * rollback complete). */
   settled: Promise<Result<Unit, StorageTransactionRejected>>;
+
+  /**
+   * Whether the replica has rejected the sealed writes on its own, ahead
+   * of any verdict: a pending write they read was dropped, or the replica
+   * was reset. Known as soon as it happens, before `settled` resolves.
+   */
+  rejectedLocally(): boolean;
 }
 
 export type PushError =

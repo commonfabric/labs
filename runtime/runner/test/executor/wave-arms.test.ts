@@ -171,6 +171,7 @@ const emptyReplicas = (): (target: MemorySpace) => ISpaceReplica => {
               },
             }
           ),
+          rejectedLocally: () => false,
         };
       },
     });
