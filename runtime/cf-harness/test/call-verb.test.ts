@@ -50,7 +50,10 @@ import {
   replacedAt,
 } from "../src/tools/call-verb.ts";
 import { describeHandleTool } from "../src/tools/describe-handle.ts";
-import { readPieceSourceTool } from "../src/tools/piece-source.ts";
+import {
+  readPieceSourceTool,
+  revisePieceTool,
+} from "../src/tools/piece-source.ts";
 import {
   runPatternTool,
   type RunPatternToolSuccessOutput,
@@ -1163,6 +1166,45 @@ describe("call-verb", () => {
       const files = (read as { files: { contents: string }[] }).files;
       expect(files.map((file) => file.contents).join("\n")).toContain(
         "How long the timer runs, in whole minutes.",
+      );
+    });
+
+    it("revises a piece in another space only once that space is admitted", async () => {
+      // A job asked to change a pattern on a loom revises the piece in the
+      // loom's space, where the loom's readers keep reading it.
+      const timer = await foreignTimer();
+      const inputs = [{ name: "timer", ...timer }];
+      const read = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+      const sourceText = read.files[0].contents.replace(
+        "How long the timer runs, in whole minutes.",
+        "How long the timer runs, in minutes.",
+      );
+
+      const refused = await revisePieceTool.invoke(
+        contextWith(session, held, inputs),
+        { token: timer.ref, sourceText },
+      );
+      const untouched = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+      const revised = await revisePieceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref, sourceText },
+      );
+      const after = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+
+      expect(refused).toMatchObject({ status: "error" });
+      expect(untouched.files[0].contents).toBe(read.files[0].contents);
+      expect(revised).toMatchObject({ status: "ok" });
+      expect(after.files[0].contents).toContain(
+        "How long the timer runs, in minutes.",
       );
     });
 
