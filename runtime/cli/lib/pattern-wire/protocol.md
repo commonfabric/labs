@@ -15,16 +15,18 @@ frame of their own, never encoded inside JSON. No message so far carries bytes.
 
 ## Messages
 
-Five kinds. One socket mounts at most one tree.
+Five kinds. One socket mounts at most one tree at a time: the server closes a
+socket that mounts again while its tree stands, or that sends a frame that is
+not one of these messages.
 
-| `type`    | From   | Fields                               | Meaning                                                                               |
-| --------- | ------ | ------------------------------------ | ------------------------------------------------------------------------------------- |
-| `mount`   | client | none                                 | Mount the server's pattern.                                                           |
-| `mount`   | server | `root: number`                       | The answer: the id of the node the tree's children are inserted into. Batches follow. |
-| `batch`   | server | `batchId: number`, `ops: VDomOp[]`   | Operations to apply in order, as one change.                                          |
-| `applied` | client | `batchId: number`                    | Every batch up to and including `batchId` is applied.                                 |
-| `event`   | client | `handlerId: number`, `event: object` | A person's event on a node, for the handler a `set-event` operation named.            |
-| `unmount` | either | none                                 | The tree is gone. Closing the socket means the same.                                  |
+| `type`    | From   | Fields                               | Meaning                                                                                  |
+| --------- | ------ | ------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `mount`   | client | none                                 | Mount the server's pattern.                                                              |
+| `mount`   | server | `root: number`                       | The answer: the id of the node the tree's children are inserted into. Batches follow.    |
+| `batch`   | server | `batchId: number`, `ops: VDomOp[]`   | Operations to apply in order, as one change.                                             |
+| `applied` | client | `batchId: number`                    | Every batch up to and including `batchId` is applied.                                    |
+| `event`   | client | `handlerId: number`, `event: object` | A person's event on a node, for the handler a `set-event` operation named.               |
+| `unmount` | either | none                                 | The tree is gone; the server's last batch removes it. Closing the socket means the same. |
 
 `ops` are the operations of `runtime/html/src/vdom-ops.ts`, unchanged:
 `create-element`, `create-text`, `update-text`, `set-prop`, `remove-prop`,
@@ -36,9 +38,13 @@ server's. `insert-child` with `beforeId: null` appends.
 `runtime/html/src/main/events.ts` that apply: at least `type` (`"click"` for a
 press), and for keys and pointers the modifier flags.
 
-A handler named by a `remove-event` stays callable until the client
-acknowledges, with `applied`, the batch that removed it, so an event the client
-sent before it saw the removal still lands.
+A handler removed by a `remove-event`, or with its node by a `remove-node`,
+stays callable until the client acknowledges, with `applied`, the batch that
+removed it, so an event the client sent before it saw the removal still lands. A
+client acknowledges a batch once it is applied to its tree.
+
+A press may produce no batch, or several, and so may a mount: a client applies
+batches as they come rather than counting them.
 
 ## A session
 

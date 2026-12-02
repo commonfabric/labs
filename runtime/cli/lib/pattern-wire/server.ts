@@ -63,10 +63,17 @@ export function attach(socket: WebSocket, view: Cell<unknown>): void {
     mounted?.unmount();
   };
   socket.onmessage = (frame) => {
-    const message = JSON.parse(frame.data) as ClientMessage;
+    // A client that breaks the protocol loses its own socket, not the
+    // server every other client shares.
+    let message: ClientMessage;
+    try {
+      message = JSON.parse(frame.data);
+    } catch {
+      return socket.close(1007, "not a JSON text message");
+    }
     switch (message.type) {
       case "mount":
-        unmount();
+        if (reconciler) return socket.close(1008, "a tree is mounted");
         send({ type: "mount", root: 0 });
         reconciler = new WorkerReconciler({
           onOps: (ops) => {
