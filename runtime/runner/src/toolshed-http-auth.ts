@@ -54,6 +54,7 @@ const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES: readonly FirstPartyRoute[] = [
   { methods: ["POST"], path: "/api/agent-tools/web-search" },
   { methods: ["GET", "POST"], path: "/api/ai/img" },
   { methods: ["POST"], path: "/api/ai/voice/transcribe" },
+  { methods: ["POST"], path: "/api/integrations/" },
   { methods: ["GET"], path: "/api/link-preview/" },
   { methods: ["POST"], path: "/api/sandbox/exec" },
 ];
