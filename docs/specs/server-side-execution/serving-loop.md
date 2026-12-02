@@ -2383,13 +2383,14 @@ first does so for free. The classes:
 
   A run sealed into a later wave can read a pending write of an earlier
   wave that is still to commit. When the earlier wave withdraws that
-  write, the replica rejects the later run's sealed writes in that space
-  on its own (a dependency cascade), and the later wave withdraws the
-  run when it commits, as it withdraws one that read a withdrawn
-  contribution of its own: an `event-handler` contribution requeues and
-  anything else drops, a derivation being re-armed by the replica's
-  rollback. Committing it would put writes in the store that the replica
-  has already rolled back, computed from a write that never landed.
+  write, the replica rejects the later run on its own (a dependency
+  cascade): its sealed writes in that space, or, in a space where it
+  wrote nothing, the reads its seal handed over. The later wave
+  withdraws the run when it commits, as it withdraws one that read a
+  withdrawn contribution of its own: an `event-handler` contribution
+  requeues and anything else drops, a derivation being re-armed by the
+  replica's rollback. Committing it would put writes in the store
+  computed from a write that never landed.
 
 **A consequence write the firing session overwrote is SUPERSEDED.** An
 event's consequence takes effect at the event's place in the order of
