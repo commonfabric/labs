@@ -65,14 +65,16 @@ export const PRIVATE_INBOX_SPACE_NAME = "private-inbox";
  * holds first; `refused` when the deciding profile's inbox failed vetting, for
  * `reason`, which `replace` names as its `refused` when Home holds an inbox it
  * did not make too. `profile` is the deciding profile, which `held` names only
- * when that profile advertises the inbox Home holds. `abandoned` is an ensure
+ * when that profile advertises the inbox Home holds. A `held` that is
+ * `settled` sent nothing, since Home's handling of its event would change
+ * nothing ({@link ensurePrivateInboxOf} says when). `abandoned` is an ensure
  * stopped before its send, which sent nothing, and `unavailable` one over a
  * Home without the stream.
  */
 export type PrivateInboxEnsure =
   | { outcome: "unavailable" }
   | { outcome: "abandoned" }
-  | { outcome: "held"; profile?: Cell<unknown> }
+  | { outcome: "held"; profile?: Cell<unknown>; settled?: true }
   | { outcome: "none-advertised" }
   | { outcome: "adopt"; inbox: Cell<unknown>; profile: Cell<unknown> }
   | {
@@ -136,6 +138,16 @@ const pointerSchema = {
  * Home takes an inbox of its own only if it holds none. A Home without the
  * stream is left as it is.
  *
+ * No event is sent, and the result is a `held` that is `settled`, when Home's
+ * handling of the event would change nothing. For a `held` finding that
+ * handling clears a refusal Home records, and has each profile in Home's list
+ * pointed at Home's inbox that points at none or at one Home retains. So
+ * nothing is to change when Home records no refusal, and every entry in Home's
+ * list is a profile this host has read that points at the inbox Home holds. An
+ * entry the host does not read, such as a retired profile or one whose
+ * document is absent or failed to load, leaves that unknown, and the event is
+ * sent.
+ *
  * Before the event, when Home may need an inbox of its own for it and has
  * none, which is when the event names nothing to adopt and either names
  * inboxes to replace or Home holds none, sends Home's `createOwnPrivateInbox`,
@@ -145,7 +157,8 @@ const pointerSchema = {
  *
  * Resolves once Home's handler has run on the event and its run has
  * committed, on the server that runs it under server execution, so that a
- * caller waiting on the ensure waits for Home's handling of it too. Rejects
+ * caller waiting on the ensure waits for Home's handling of it too, or at
+ * once for a finding that is `settled`. Rejects
  * when that handling fails, or when the creation it waited for first failed,
  * having then sent no event. Rejects, sending nothing, when a profile ordered
  * ahead of the deciding one cannot be loaded, since which profile decides is
@@ -164,6 +177,7 @@ export async function ensurePrivateInboxOf(
   if (ensure.getRaw() === undefined) return { outcome: "unavailable" };
   const found = await vetAdvertisedInbox(runtime, home, identity);
   if (stopped(runtime, signal)) return { outcome: "abandoned" };
+  if (found.outcome === "held" && found.settled) return found;
   const refusal = found.outcome === "refused"
     ? found
     : found.outcome === "replace"
@@ -438,7 +452,8 @@ function ensureEventOf(
  * one it holds: adopted if it passes every check and Home made it, replaced
  * beside any inbox replaced already if it passes every check and Home did not,
  * and refused beside it otherwise. A profile whose stored pointer is not an
- * object holding a link advertises nothing.
+ * object holding a link advertises nothing. An inbox Home keeps is `settled`
+ * when {@link isSettled} says the event for it would change nothing.
  */
 async function vetAdvertisedInbox(
   runtime: Runtime,
@@ -454,20 +469,26 @@ async function vetAdvertisedInbox(
     home.space,
     PRIVATE_INBOX_SPACE_NAME,
   );
-  const deciding = await decidingProfile(runtime, home, identity);
+  const listed = await listedProfiles(runtime, home, identity);
+  const deciding = await decidingProfile(runtime, home, listed);
   // The inbox Home holds when it is one Home did not make, to replace.
   const replacing = held !== undefined && await reachedSpace(held) !== own
     ? [held]
     : [];
   if (deciding === undefined) {
-    return replacing.length > 0
-      ? { outcome: "replace", inboxes: replacing }
-      : { outcome: held === undefined ? "none-advertised" : "held" };
+    if (replacing.length > 0) return { outcome: "replace", inboxes: replacing };
+    if (held === undefined) return { outcome: "none-advertised" };
+    return await isSettled(home, held, listed)
+      ? { outcome: "held", settled: true }
+      : { outcome: "held" };
   }
   const { profile, piece } = deciding;
   if (held !== undefined && await isSameDocument(piece, held)) {
-    return replacing.length > 0
-      ? { outcome: "replace", inboxes: replacing, profile }
+    if (replacing.length > 0) {
+      return { outcome: "replace", inboxes: replacing, profile };
+    }
+    return await isSettled(home, held, listed)
+      ? { outcome: "held", profile, settled: true }
       : { outcome: "held", profile };
   }
   const inbox = piece.resolveAsCell();
@@ -492,33 +513,89 @@ async function vetAdvertisedInbox(
 }
 
 /**
- * The first of `home`'s profiles, in the order `#profile` answers in, that
- * points at an inbox, with the link it holds; `undefined` when none does.
- * The candidates are the ones `loadProfileCandidates()` loads, as `#profile`
- * collects them, `identity` being the person whose profiles they are: a
- * retired profile, one whose document is absent, or one that is not
- * `identity`'s own is left out, and one whose document failed to load, or
- * whose space refuses this runtime, is ordered with the rest.
- *
- * @throws When a profile ordered ahead of the one found failed to load, since
- *   whether it advertises an inbox is then unknown.
+ * Whether Home's handling of the event for an inbox Home keeps, `held`, would
+ * change nothing, so that {@link ensurePrivateInboxOf} sends none. Sent that
+ * event, `decidePrivateInbox()` in
+ * `patterns/system/private-inbox/private-inbox.tsx` leaves Home's holder as
+ * it is, clears a refusal Home records, and has
+ * `pointProfilesAtPrivateInbox()` point each profile in Home's list that
+ * points at no inbox, or at one Home retains, at Home's. So it changes nothing
+ * when Home records no refusal and every entry in Home's list points at
+ * `held`, which Home never retains. Only a profile among `listed`'s candidates
+ * that loaded is read here, so any other entry in the list makes this `false`.
  */
-async function decidingProfile(
+async function isSettled(
+  home: Cell<unknown>,
+  held: Cell<unknown>,
+  { entries, candidates, failures }: ListedProfiles,
+): Promise<boolean> {
+  if (candidates.length !== entries || failures.size > 0) return false;
+  const refusal = await storedHolder(home.key("privateInboxRefusal"));
+  if (refusal?.refusal !== undefined) return false;
+  for (const profile of candidates) {
+    const piece = await storedPointer(profile.key("inbox"));
+    if (piece === undefined || !await isSameDocument(piece, held)) return false;
+  }
+  return true;
+}
+
+/** What {@link listedProfiles} read of a Home's profile list. */
+type ListedProfiles = {
+  /** How many entries the list holds, profiles or not. */
+  entries: number;
+
+  /** The candidates, in list order, as `loadProfileCandidates()` gives them. */
+  candidates: Cell<unknown>[];
+
+  /**
+   * The candidates that could not be read, each with why: its document failed
+   * to load, or its space refuses this runtime.
+   */
+  failures: Map<Cell<unknown>, Error>;
+};
+
+/**
+ * Reads `home`'s profile list: the candidates `loadProfileCandidates()` loads
+ * from it, as `#profile` collects them, `identity` being the person whose
+ * profiles they are. A retired profile, one whose document is absent, or one
+ * that is not `identity`'s own is no candidate, and one whose document failed
+ * to load, or whose space refuses this runtime, is one, with its failure.
+ */
+async function listedProfiles(
   runtime: Runtime,
   home: Cell<unknown>,
   identity: DID,
-): Promise<{ profile: Cell<unknown>; piece: Cell<unknown> } | undefined> {
-  const { candidates, failures } = await loadProfileCandidates(
-    runtime,
-    home,
-    identity,
-  );
-  if (candidates.length === 0) return undefined;
-  for (const profile of candidates) {
+): Promise<ListedProfiles> {
+  const loaded = await loadProfileCandidates(runtime, home, identity);
+  const failures = new Map<Cell<unknown>, Error>(loaded.failures);
+  for (const profile of loaded.candidates) {
     if (!failures.has(profile) && accessRefused(runtime, profile.space)) {
       failures.set(profile, new Error("access refused"));
     }
   }
+  const list = await storedValue(home.key("profiles"));
+  return {
+    entries: Array.isArray(list) ? list.length : 0,
+    candidates: loaded.candidates,
+    failures,
+  };
+}
+
+/**
+ * The first of `home`'s profiles, in the order `#profile` answers in, that
+ * points at an inbox, with the link it holds; `undefined` when none does.
+ * The profiles are `listed`'s candidates, one that could not be read ordered
+ * with the rest.
+ *
+ * @throws When a profile ordered ahead of the one found could not be read,
+ *   since whether it advertises an inbox is then unknown.
+ */
+async function decidingProfile(
+  runtime: Runtime,
+  home: Cell<unknown>,
+  { candidates, failures }: ListedProfiles,
+): Promise<{ profile: Cell<unknown>; piece: Cell<unknown> } | undefined> {
+  if (candidates.length === 0) return undefined;
   const { ordered } = orderProfileCandidates(
     runtime,
     home,
@@ -567,13 +644,23 @@ async function isSameDocument(
 async function storedPointer(
   holder: Cell<unknown>,
 ): Promise<Cell<unknown> | undefined> {
-  const container = await holder.asSchema({ asCell: ["cell"] }).pull();
-  const stored = isCell(container) ? container.getRaw() : container;
-  if (!isObjectNotArray(stored) || !isObjectNotArray(stored.piece)) {
-    return undefined;
-  }
+  const stored = await storedHolder(holder);
+  if (!isObjectNotArray(stored?.piece)) return undefined;
   const pointer = await holder.asSchema(pointerSchema).pull();
   return isCell(pointer?.piece) ? pointer.piece : undefined;
+}
+
+/**
+ * The object stored in `holder`, one of Home's holders or a profile's `inbox`,
+ * with whatever links it holds left as stored; `undefined` when what is stored
+ * there is not an object.
+ */
+async function storedHolder(
+  holder: Cell<unknown>,
+): Promise<Record<string, unknown> | undefined> {
+  const container = await holder.asSchema({ asCell: ["cell"] }).pull();
+  const stored = isCell(container) ? container.getRaw() : container;
+  return isObjectNotArray(stored) ? stored : undefined;
 }
 
 /**

@@ -144,8 +144,21 @@ be replaced. Each of these names the deciding profile. When the deciding
 profile points at the inbox Home holds, the event names that profile, and that
 inbox to replace when Home did not make it, and when no profile points at an
 inbox the event names the inbox Home holds to replace when Home did not make it,
-and nothing otherwise. A Home pattern without the stream is left alone. Home's
-handler
+and nothing otherwise. A Home pattern without the stream is left alone.
+
+The host sends no event when Home's handling of it would change nothing. For a
+Home that keeps the inbox it holds, that handling does two things: it clears a
+refusal Home records, and it has each profile in Home's list pointed at Home's
+inbox that points at none or at one Home retains. So the host sends nothing
+when Home holds an inbox it made, records no refusal, and every entry in its
+list is a profile the host has read that points at that inbox, which is every
+later bring-up for a person whose profiles Home has pointed. An entry the host
+does not read, such as a retired profile or one whose document is absent or
+failed to load, leaves that undecided, and the host sends the event. Under
+server execution an event starts Home on the server, so a bring-up that sends
+none leaves a Home the server is serving from its store as it is.
+
+Home's handler
 checks the host's decision rather than repeating it, against the profiles'
 pointers as it reads them, so a pointer that moved after the host vetted it
 is decided by where it now points:
@@ -216,8 +229,9 @@ elsewhere.
 
 Home opens without waiting for the ensure, which reads every profile's pointer
 and loads inbox documents in other spaces. The ensure itself waits for Home's
-handling of the event it sends, and for the creation of Home's own inbox when it
-has Home take that step first, as "Creating Home's own" says: it finishes once
+handling of the event it sends, when it sends one, and for the creation of
+Home's own inbox when it has Home take that step first, as "Creating Home's
+own" says: it finishes once
 each run has committed, on the server under server execution, and fails when
 either fails, sending no event after a creation that failed. Either kind of
 failure, one raised while sending an event, such as Home failing to come up, or
@@ -258,8 +272,10 @@ access list is the host's to read, and a handler's read of a labeled inbox in
 another space is the hazard the next paragraph describes. The pointing runs as a
 second event, queued behind the one that gives Home its inbox, so that it points
 the profiles at the inbox that event leaves Home holding, once that event's
-transaction has committed. It reads the list as a value too, for the same
-reason as the ensure. A profile of any vintage with a
+transaction has committed. The handler queues it only when it would change a
+profile: the event leaves Home holding an inbox, and a profile in the list
+points at none or at one Home retains. It reads the list as a value too, for
+the same reason as the ensure. A profile of any vintage with a
 `setInbox` is pointed this way; one predating `setInbox` drops the event, and
 the runtime logs a warning that no handler took it.
 
