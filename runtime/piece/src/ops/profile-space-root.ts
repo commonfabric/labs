@@ -34,6 +34,7 @@ import {
   type NormalizedFullLink,
   normalizePatternSource,
   resolveSpaceRootPattern,
+  type Runtime,
   spaceRootPatternConfig,
 } from "@commonfabric/runner";
 
@@ -84,6 +85,36 @@ interface ProfileSpaceRootPlan {
   report: ProfileSpaceRootInspection;
   profile: Cell<unknown>;
   root?: Cell<unknown>;
+}
+
+/**
+ * The principals the label of `profile`, a loaded profile document, says it
+ * represents, as `attestedPrincipalsAt()` reads its `represents-principal`
+ * claims: one for a profile its owner set up, `[]` for one whose label names
+ * none or that this runtime cannot read, and `undefined` for a label in a form
+ * this build does not mint. Loads the document the profile's `name` resolves
+ * to first, since whether the owner wrote a name decides which of the label's
+ * entries name its owner.
+ *
+ * @throws If the label is stored in a form this build cannot interpret, or a
+ *   read fails.
+ */
+export async function representedPrincipalsOf(
+  runtime: Runtime,
+  profile: Cell<unknown>,
+): Promise<DID[] | undefined> {
+  await profile.key("name").resolveAsCell().sync();
+  const tx = runtime.edit();
+  try {
+    return attestedPrincipalsAt(
+      runtime,
+      tx,
+      address(profile.getAsNormalizedFullLink()),
+      "represents-principal",
+    );
+  } finally {
+    tx.abort();
+  }
 }
 
 /** Helper for the inspection, which drops a link's schema from what it reports. */
@@ -161,27 +192,12 @@ async function readPlan(
   }
 
   const acl = await new ACLManager(runtime, space).getStored();
-  // Whether the profile's owner wrote a name decides which of its label's
-  // entries name its owner, so the document the name resolves to is loaded
-  // before the label is read.
-  await profile.key("name").resolveAsCell().sync();
+  const represented = await representedPrincipalsOf(runtime, profile);
   const owners = isACL(acl) && hasConcreteOwner(acl)
     ? Object.entries(acl).flatMap(([principal, capability]) =>
       principal !== "*" && capability === "OWNER" ? [principal] : []
     )
     : [];
-  const tx = runtime.edit();
-  let represented: DID[] | undefined;
-  try {
-    represented = attestedPrincipalsAt(
-      runtime,
-      tx,
-      profileLink,
-      "represents-principal",
-    );
-  } finally {
-    tx.abort();
-  }
   if (represented?.length !== 1 || !owners.includes(represented[0])) {
     return decide("not-a-profile", {
       reason: "its label names no single owner of the space it represents",

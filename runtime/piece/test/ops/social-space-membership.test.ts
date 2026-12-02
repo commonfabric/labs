@@ -1,6 +1,8 @@
 import { expect } from "@std/expect";
 import { createSession, Identity } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
+import * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import {
   ACLManager,
   type Cell,
@@ -9,27 +11,37 @@ import {
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
-import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { namesInstancesByDefault } from "@commonfabric/runner/storage/cache.deno";
 import {
   afterEach,
   beforeEach,
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { TestStorageManager } from "../../../runner/test/memory-v2-test-utils.ts";
+import {
+  createProfileThroughHome,
+  PrincipalSessionFactory,
+} from "../../../runner/test/support/profile-create-host.ts";
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   offerSocialSpace,
   removeFromSocialSpace,
   type SocialSpaceOffer,
 } from "../../src/ops/social-space-membership.ts";
+import { callVerb } from "../../src/verb-call.ts";
 import { installCustomRoot } from "../install-custom-root.ts";
 
 /** The principal the runtime acts as, which owns every space a case makes. */
 const owner = await Identity.fromPassphrase("social space owner");
 
+/** The person an offer is for, who owns the profile it is offered through. */
+const recipientIdentity = await Identity.fromPassphrase(
+  "social space recipient",
+);
+
 /** The principal an offer is for. */
-const recipient = (await Identity.fromPassphrase("social space recipient"))
-  .did();
+const recipient = recipientIdentity.did();
 
 /** A principal who is neither. */
 const someoneElse = (await Identity.fromPassphrase("social space other"))
@@ -172,47 +184,59 @@ export default pattern(() => {
 const OFFER: SocialSpaceOffer = { access: "OWNER", id: "offer-1", title: "Hi" };
 
 describe("social-space-membership", () => {
-  let storage: ReturnType<typeof StorageManager.emulate>;
+  let server: MemoryV2Server.Server;
+  let runtimes: Runtime[];
   let runtime: Runtime;
-  let controller: PiecesController;
 
-  beforeEach(async () => {
-    storage = StorageManager.emulate({ as: owner });
-    runtime = new Runtime({
-      apiUrl: new URL(HOST),
-      storageManager: storage,
-      experimental: { serverExecution: false },
+  beforeEach(() => {
+    runtimes = [];
+    server = new MemoryV2Server.Server({
+      namesInstances: namesInstancesByDefault,
+      authorizeSessionOpen: authorizeLoopbackSessionOpen,
+      sessionOpenAuth: { audience: "did:key:z6Mk-social-space-membership" },
+      acl: { mode: "enforce" },
+      subscriptionRefreshDelayMs: 0,
     });
-    controller = new PiecesController(
-      createSession({ identity: owner, spaceDid: owner.did() }),
-      runtime,
-    );
-    await controller.synced();
+    runtime = runtimeAs(owner);
   });
 
   afterEach(async () => {
-    await controller.dispose();
-    await storage.close();
+    for (const each of runtimes.splice(0).reverse()) await each.dispose();
+    await server.close();
   });
 
+  /** A runtime acting as `as`, over the test server. */
+  function runtimeAs(as: Identity): Runtime {
+    const made = new Runtime({
+      apiUrl: new URL(HOST),
+      storageManager: TestStorageManager.create(
+        { as, memoryHost: new URL("memory://") },
+        new PrincipalSessionFactory(server),
+      ),
+      experimental: { serverExecution: false },
+    });
+    runtimes.push(made);
+    return made;
+  }
+
   /**
-   * Runs `program` into `space` and links it as the space's root, at `cause`
-   * when given, and returns the root.
+   * Runs `program` into `space` through `by`, the owner's runtime unless
+   * given, and links it as the space's root, at `cause` when given, and
+   * returns the root.
    */
   async function placeRoot(
     space: MemorySpace,
     program: RuntimeProgram,
     cause?: string,
+    by: { runtime: Runtime; identity: Identity } = { runtime, identity: owner },
   ): Promise<Cell<unknown>> {
-    // Disposing a controller disposes the runtime, which `afterEach` does
-    // through the Home space's controller.
     const roots = new PiecesController(
-      createSession({ identity: owner, spaceDid: space }),
-      runtime,
+      createSession({ identity: by.identity, spaceDid: space }),
+      by.runtime,
     );
     await roots.synced();
     return await installCustomRoot(
-      runtime,
+      by.runtime,
       roots,
       program,
       cause === undefined ? {} : { cause },
@@ -221,8 +245,8 @@ describe("social-space-membership", () => {
 
   /**
    * A room's space granting `grants`, owned by the owner unless `by` names
-   * another, declaring `fabrichat-room`, whose root is a room at the address
-   * the space's genesis reserves.
+   * another, declaring `fabrichat-room`, whose root runs `program`, a room by
+   * default, at the address the space's genesis reserves.
    */
   async function roomSpace(
     grants: ACL = {},
@@ -255,31 +279,36 @@ describe("social-space-membership", () => {
   }
 
   /**
-   * A profile in a space of its own, pointing at a new inbox in another space
-   * every principal may write to, unless `withInbox` is `false`.
+   * The recipient's own profile, made through the real profile create
+   * pattern, so that its label says it represents the recipient, pointing at
+   * an inbox of the recipient's running `inbox`, in a space every principal
+   * may write to, or at none for `null`. Both are read through the owner's
+   * runtime.
    */
   async function profileOf(
-    withInbox = true,
+    inbox: RuntimeProgram | null = inboxProgram,
   ): Promise<{ profile: Cell<unknown>; inbox?: Cell<unknown> }> {
-    const inbox = withInbox
-      ? await placeRoot(
-        await runtime.createSpace({ grants: { "*": "WRITE" } }),
-        inboxProgram,
-      )
-      : undefined;
-    const profile = runtime.getCell<unknown>(
-      await runtime.createSpace(),
-      crypto.randomUUID(),
+    const theirs = runtimeAs(recipientIdentity);
+    const listed = await createProfileThroughHome(theirs, "Recipient");
+    const slot = theirs.getCellFromLink(listed);
+    await slot.sync();
+    const link = slot.resolveAsCell().getAsNormalizedFullLink();
+    if (inbox === null) return { profile: runtime.getCellFromLink(link) };
+    const held = await placeRoot(
+      await theirs.createSpace({ grants: { "*": "WRITE" } }),
+      inbox,
+      undefined,
+      { runtime: theirs, identity: recipientIdentity },
     );
-    await runtime.editWithRetry((tx) =>
-      profile.withTx(tx).set(
-        {
-          name: "Recipient",
-          ...(inbox === undefined ? {} : { inbox: { piece: inbox } }),
-        } as never,
-      )
-    );
-    return { profile, inbox };
+    const pointed = await callVerb(theirs, link, "setInbox", {
+      inbox: held.getAsLink(),
+    });
+    expect(pointed.status).toBe("settled");
+    await theirs.storageManager.synced();
+    return {
+      profile: runtime.getCellFromLink(link),
+      inbox: runtime.getCellFromLink(held.getAsNormalizedFullLink()),
+    };
   }
 
   /** The access list of `space`, as stored. */
@@ -371,20 +400,49 @@ describe("social-space-membership", () => {
       ]);
     });
 
-    it("sends to the inbox the destination names, without reading the profile's", async () => {
+    it("returns `profile-principal-mismatch`, granting nothing, for a profile that represents someone else", async () => {
       const space = await roomSpace();
-      const { profile } = await profileOf(false);
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpace(runtime, space, OFFER, {
+        principal: someoneElse,
+        profile,
+      });
+
+      expect(outcome).toEqual({
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: "profile-principal-mismatch",
+      });
+      expect((await aclOf(space))?.[someoneElse]).toBeUndefined();
+      expect(await rosterOf(space)).toEqual([]);
+      expect(await offersIn(inbox!)).toEqual([]);
+    });
+
+    it("returns `profile-principal-mismatch`, granting nothing, for a document whose label represents no one", async () => {
+      const space = await roomSpace();
       const { inbox } = await profileOf();
+      // Shaped as a profile pointing at the recipient's inbox, but written by
+      // the owner, so no label says whom it represents.
+      const unlabeled = runtime.getCell<unknown>(
+        await runtime.createSpace(),
+        crypto.randomUUID(),
+      );
+      await runtime.editWithRetry((tx) =>
+        unlabeled.withTx(tx).set(
+          { name: "Recipient", inbox: { piece: inbox } } as never,
+        )
+      );
 
       const outcome = await offerSocialSpace(runtime, space, OFFER, {
         principal: recipient,
-        profile,
-        inbox,
+        profile: unlabeled,
       });
 
-      expect(outcome.error).toBeUndefined();
-      expect(outcome.delivered).toBe(true);
-      expect(await offersIn(inbox!)).toHaveLength(1);
+      expect(outcome.error).toBe("profile-principal-mismatch");
+      expect((await aclOf(space))?.[recipient]).toBeUndefined();
+      expect(await offersIn(inbox!)).toEqual([]);
     });
 
     it("leaves a higher level the principal holds as it is", async () => {
@@ -418,16 +476,11 @@ describe("social-space-membership", () => {
 
     it("returns `unconfirmed` when the inbox's offers hold no row for the offer sent", async () => {
       const space = await roomSpace();
-      const { profile } = await profileOf(false);
-      const inbox = await placeRoot(
-        await runtime.createSpace({ grants: { "*": "WRITE" } }),
-        droppingInboxProgram,
-      );
+      const { profile } = await profileOf(droppingInboxProgram);
 
       const outcome = await offerSocialSpace(runtime, space, OFFER, {
         principal: recipient,
         profile,
-        inbox,
       });
 
       expect(outcome).toMatchObject({
@@ -458,7 +511,7 @@ describe("social-space-membership", () => {
 
     it("returns `no-inbox`, granting nothing, for a profile pointing at no inbox", async () => {
       const space = await roomSpace();
-      const { profile } = await profileOf(false);
+      const { profile } = await profileOf(null);
 
       const outcome = await offerSocialSpace(runtime, space, OFFER, {
         principal: recipient,

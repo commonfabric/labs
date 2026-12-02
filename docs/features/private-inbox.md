@@ -848,18 +848,25 @@ a grant would expose everything they hold, so these refusals are in the
 functions themselves rather than left to their callers.
 
 An offer takes the access to grant, the offer's `id` and `title`, and one
-destination: a principal, its profile, and the inbox the profile points at
-when the caller knows it. It then, stopping at the first step that fails:
+destination: a principal and its profile. It then, stopping at the first step
+that fails:
 
-1. reads the inbox from the profile's `inbox` pointer, unless the destination
-   names it, so that a profile pointing at none is answered `no-inbox`, and one
-   that cannot be read `inbox-unavailable`, with nothing granted;
-2. grants the principal at least the access, by its own entry, through
+1. reads whom the profile represents, as its label's `represents-principal`
+   claims say (`representedPrincipalsOf()`, the reading a profile space's root
+   repair makes too), and refuses a profile whose label does not name the
+   principal and no one else as `profile-principal-mismatch`, and one in a
+   space this runtime is refused as `profile-unavailable`, with nothing
+   granted, so the access and the offer cannot go to two different people;
+2. reads the inbox from the profile's `inbox` pointer, so that a profile
+   pointing at none is answered `no-inbox`, and one whose pointer cannot be
+   read `inbox-unavailable`, with nothing granted. The inbox is always the one
+   the profile points at now, never one the caller names;
+3. grants the principal at least the access, by its own entry, through
    `ACLManager.change()`, leaving a higher level as it is (`grant` when that
    fails);
-3. adds the profile to the roster through the space root's `addParticipant`
+4. adds the profile to the roster through the space root's `addParticipant`
    (`roster` when that fails);
-4. sends the offer to the inbox's `receive`, with the kind the space declares,
+5. sends the offer to the inbox's `receive`, with the kind the space declares,
    this host's origin as `host` and `ownerOrigin`, the acting principal as
    `from`, and the profile's space as `toProfile`, and reads the inbox's
    offers back for a row with its `id`, `from`, `space` and `toProfile`

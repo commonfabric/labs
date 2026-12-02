@@ -32,6 +32,8 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { callVerb } from "../verb-call.ts";
 import { profileInboxOf } from "./private-inbox.ts";
+import { representedPrincipalsOf } from "./profile-space-root.ts";
+import { accessRefused } from "./space-access.ts";
 import {
   CHAT_ROOM_SPACE_KIND,
   LOOM_SPACE_KIND,
@@ -77,19 +79,17 @@ export interface SocialSpaceOffer {
   title: string;
 }
 
-/** Whom an offer is for: a principal, its profile, and the profile's inbox. */
+/**
+ * Whom an offer is for: a principal, and the profile through which it is
+ * offered, whose label has to say it represents that principal. The inbox the
+ * offer is sent to is the one the profile points at.
+ */
 export interface SocialSpaceOfferDestination {
   /** The principal granted access. */
   principal: DID;
 
   /** The principal's profile, added to the roster and named by the offer. */
   profile: Cell<unknown>;
-
-  /**
-   * The inbox the profile points at, when the caller knows it already;
-   * otherwise it is read from the profile.
-   */
-  inbox?: Cell<unknown>;
 }
 
 /**
@@ -97,8 +97,13 @@ export interface SocialSpaceOfferDestination {
  * order:
  *
  * - a {@link SocialSpaceRefusal}, which left everything as it was;
- * - `inbox-unavailable`: the profile could not be read, so whether it points
- *   at an inbox is unknown, and nothing was granted;
+ * - `profile-unavailable`: this runtime is refused the profile's space, so
+ *   whose profile it is is unknown, and nothing was granted;
+ * - `profile-principal-mismatch`: the profile's label does not say it
+ *   represents the principal, and the principal alone, so the grant and the
+ *   offer would go to two different people, and nothing was granted;
+ * - `inbox-unavailable`: the profile's inbox pointer could not be read, so
+ *   whether it points at an inbox is unknown, and nothing was granted;
  * - `no-inbox`: the profile points at no inbox, and nothing was granted;
  * - `grant`: the access list was not changed to grant the principal the
  *   level, or after the change does not grant it;
@@ -110,6 +115,8 @@ export interface SocialSpaceOfferDestination {
  */
 export type SocialSpaceOfferError =
   | SocialSpaceRefusal
+  | "profile-unavailable"
+  | "profile-principal-mismatch"
   | "inbox-unavailable"
   | "no-inbox"
   | "grant"
@@ -151,14 +158,17 @@ export interface SocialSpaceOfferOutcome {
  * 1. refuses the space or the principal for a {@link SocialSpaceRefusal},
  *    vetting the space as the share intake vets an offered one, which reads
  *    the kind it declares, and runs none of its code;
- * 2. reads the inbox the profile points at, unless the destination names it,
- *    so that a profile with no inbox is answered with nothing granted;
- * 3. grants the principal at least `offer.access`, by its own entry, leaving
+ * 2. reads whom the profile represents, as its label says
+ *    (`representedPrincipalsOf()`), and refuses a profile that is not the
+ *    principal's alone, so that the grant and the offer go to one person;
+ * 3. reads the inbox the profile points at, so that a profile with no inbox
+ *    is answered with nothing granted;
+ * 4. grants the principal at least `offer.access`, by its own entry, leaving
  *    a higher level as it is, through `ACLManager.change()`, which holds the
  *    change to the rules a handler's `grantSpaceAccess()` is held to;
- * 4. adds the profile to the roster, through the space root's
+ * 5. adds the profile to the roster, through the space root's
  *    `addParticipant`, started in `runtime` when it is not running;
- * 5. sends the offer to the inbox's `receive`, naming the kind the space
+ * 6. sends the offer to the inbox's `receive`, naming the kind the space
  *    declares, this runtime's host, the acting principal as its sender, and
  *    the profile's space as `toProfile`, and confirms it in the inbox's
  *    offers.
@@ -190,19 +200,26 @@ export async function offerSocialSpace(
   if (!("root" in vetted)) return { ...outcome, error: vetted.refusal };
   const { root, kind } = vetted;
 
-  let inbox = destination.inbox;
-  if (inbox === undefined) {
-    try {
-      inbox = await profileInboxOf(runtime, profile);
-    } catch (error) {
-      return {
-        ...outcome,
-        error: "inbox-unavailable",
-        detail: describeFailure(error),
-      };
-    }
-    if (inbox === undefined) return { ...outcome, error: "no-inbox" };
+  await profile.sync();
+  const represented = await representedPrincipalsOf(runtime, profile);
+  if (accessRefused(runtime, profile.space)) {
+    return { ...outcome, error: "profile-unavailable" };
   }
+  if (represented?.length !== 1 || represented[0] !== principal) {
+    return { ...outcome, error: "profile-principal-mismatch" };
+  }
+
+  let inbox;
+  try {
+    inbox = await profileInboxOf(runtime, profile);
+  } catch (error) {
+    return {
+      ...outcome,
+      error: "inbox-unavailable",
+      detail: describeFailure(error),
+    };
+  }
+  if (inbox === undefined) return { ...outcome, error: "no-inbox" };
   outcome.inbox = inbox;
 
   let acl: ACL;
