@@ -275,6 +275,45 @@ export const readMemoryUrl = (
   }
 };
 
+/**
+ * Whether what a client sends `url` is protected on its way: it goes under
+ * TLS, or it never leaves this machine.
+ */
+export const protectedOnItsWay = (url: URL): boolean =>
+  url.protocol === "https:" || isLoopbackHostname(url.hostname);
+
+/**
+ * {@link readMemoryUrl} for a memory URL a deployment published, in the meta
+ * document or the page that `apiUrl` served. Besides being an HTTP or HTTPS
+ * origin, it is no less protected on its way than `apiUrl` is: a deployment
+ * reached under TLS, or on this machine, that names plain HTTP on another
+ * machine is refused, since a space's reads and writes would cross the
+ * network in the clear at the word of a document that came protected. Where
+ * `apiUrl` is itself plain HTTP on another machine, Memory was on that host
+ * before a deployment could name another, and any origin it names is read.
+ *
+ * A memory URL the embedder or the operator configures (an option, an
+ * environment variable) is theirs to choose, and is read by
+ * {@link readMemoryUrl}.
+ */
+export const readPublishedMemoryUrl = (
+  value: unknown,
+  apiUrl: URL,
+): { memoryUrl: URL | undefined } | { refused: string } => {
+  const read = readMemoryUrl(value, apiUrl);
+  if ("refused" in read) return read;
+  const { memoryUrl } = read;
+  if (
+    memoryUrl === undefined || !protectedOnItsWay(apiUrl) ||
+    protectedOnItsWay(memoryUrl)
+  ) return read;
+  return {
+    refused: `${memoryUrl.origin} is plain HTTP on another machine, while ` +
+      `${apiUrl.origin}, which names it, is reached ` +
+      (apiUrl.protocol === "https:" ? "under TLS" : "on this machine"),
+  };
+};
+
 /** Derives the shared host route represented by a `cf://` authority. */
 export const spaceHostFromFabricAuthority = (
   authority: string,

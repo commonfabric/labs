@@ -14,7 +14,7 @@ import {
   shellFlagsFromDeclared,
 } from "@commonfabric/runner/deployment-meta";
 import type { ExperimentalOptions } from "@commonfabric/runner";
-import { readMemoryUrl } from "@commonfabric/runner/space-host";
+import { readPublishedMemoryUrl } from "@commonfabric/runner/space-host";
 
 /**
  * What the page says about the deployment.
@@ -45,7 +45,8 @@ export type DeploymentFromPage =
  * that deployment. A page without the element (a CDN copy, or a development
  * shell that no compiled toolshed served) states nothing either. Nor does an
  * element whose content is not a JSON object, or whose memory URL is not an
- * HTTP or HTTPS origin: that is logged, and the shell reads the deployment's
+ * HTTP or HTTPS origin, or is one less protected on its way than the API URL
+ * (`readPublishedMemoryUrl`): that is logged, and the shell reads the deployment's
  * meta document rather than failing its boot. A toolshed writes the element
  * from values it validated, so only a page it did not write can carry such
  * content. The flags are read as the meta document's are: one declared with
@@ -65,7 +66,7 @@ export function deploymentFromPage(
   if (declared === undefined) {
     return ignoring(content, "not a JSON object", apiUrl);
   }
-  const read = readMemoryUrl(declared.memoryUrl, apiUrl);
+  const read = readPublishedMemoryUrl(declared.memoryUrl, apiUrl);
   if ("refused" in read) return ignoring(content, read.refused, apiUrl);
   return {
     from: "page",
