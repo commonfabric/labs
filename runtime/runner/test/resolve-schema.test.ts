@@ -9,6 +9,7 @@ import { describe, it } from "@std/testing/bdd";
 
 import {
   internSchema,
+  internSchemaAsTaggedHashString,
   isInternedSchema,
   isNontrivialSchema,
   toDeepFrozenSchema,
@@ -16,6 +17,7 @@ import {
 
 import type { JSONSchema, JSONSchemaObj } from "../src/builder/types.ts";
 import { resolveSchema, resolveSchemaForValue } from "../src/schema.ts";
+import { decomposeSchema } from "../src/schema-decompose.ts";
 
 /** Narrow a JSONSchema | undefined to JSONSchemaObj or fail the test. */
 function expectNontrivial(
@@ -386,6 +388,79 @@ describe("resolveSchema", () => {
 
         expect(narrowed.$defs).toEqual(definitions);
       });
+
+      it("returns a property that states the same map without it", () => {
+        const sharing: JSONSchema = {
+          type: "object",
+          properties: {
+            files: {
+              type: "array",
+              items: { $ref: "#/$defs/File" },
+              $defs: definitions,
+            },
+          },
+          $defs: definitions,
+        };
+        const copying: JSONSchema = JSON.parse(JSON.stringify(sharing));
+        const stated = { type: "array", items: { $ref: "#/$defs/File" } };
+
+        const shared = expectNontrivial(
+          resolveSchemaForValue(sharing, { files: [] }),
+        );
+        const copied = expectNontrivial(
+          resolveSchemaForValue(copying, { files: [] }),
+        );
+
+        expect(shared.properties?.files).toEqual(stated);
+        expect(copied.properties?.files).toEqual(stated);
+        expect(() => decomposeSchema(shared)).not.toThrow();
+        expect(internSchemaAsTaggedHashString(shared)).toBe(
+          internSchemaAsTaggedHashString(copied),
+        );
+      });
+
+      it("returns a property that states another map without it", () => {
+        const withOwnMap: JSONSchema = {
+          type: "object",
+          properties: {
+            sentAt: {
+              type: "number",
+              $defs: { Unused: { type: "string" } },
+            },
+            files: {
+              type: "array",
+              items: { $ref: "#/$defs/File" },
+              $defs: { Other: { type: "string" } },
+            },
+          },
+          $defs: definitions,
+        };
+
+        const narrowed = expectNontrivial(
+          resolveSchemaForValue(withOwnMap, { sentAt: 1, files: [] }),
+        );
+
+        expect(narrowed.properties?.sentAt).toEqual({ type: "number" });
+        expect(narrowed.properties?.files).toEqual({
+          type: "array",
+          items: { $ref: "#/$defs/File" },
+        });
+      });
+    });
+
+    it("leaves a property's `$defs` in place where the schema states none", () => {
+      const files = {
+        type: "array",
+        items: { $ref: "#/$defs/File" },
+        $defs: { File: { type: "object" } },
+      } as const;
+      const schema: JSONSchema = { type: "object", properties: { files } };
+
+      const narrowed = expectNontrivial(
+        resolveSchemaForValue(schema, { files: [] }),
+      );
+
+      expect(narrowed.properties?.files).toEqual(files);
     });
 
     it("selects the one `oneOf` branch the value matches", () => {

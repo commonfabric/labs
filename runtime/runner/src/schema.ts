@@ -542,74 +542,58 @@ const narrowUnionByValueType = (
 };
 
 /**
- * Helper for {@link resolveSchemaForValue}, which returns `resolved`, a
- * property's schema resolved under the `definitions` of the schema holding the
- * property, without its copy of that map: a `#/$defs/<name>` ref names a
- * definition of the document root (`docs/specs/json_schema.md`), which keeps
- * the map, so the copy is inert. Returns `original`, the property's schema as
- * it was, where the copy is all that resolving added, and `resolved` as it is
- * where it carries any other map.
+ * Helper for {@link resolveSchemaForValue}, which returns `resolved`, the
+ * resolved schema of a property whose holder states `$defs`, without a `$defs`
+ * of its own: a `#/$defs/<name>` ref names a definition of the document root
+ * (`docs/specs/json_schema.md`), which keeps the map, so a map on the property
+ * is inert whatever it holds. Returns `original`, the property's schema as it
+ * was, where the map is all that resolving added.
  */
-function withoutInheritedDefinitions(
+function withoutDefinitions(
   resolved: JSONSchema | undefined,
-  definitions: JSONSchemaObj["$defs"],
   original: JSONSchema,
 ): JSONSchema | undefined {
   if (!isObjectNotArray(resolved) || resolved.$defs === undefined) {
     return resolved;
   }
-  const cached = withoutInheritedDefinitionsCache.get(resolved);
-  if (
-    cached !== undefined && cached.definitions === definitions &&
-    cached.original === original
-  ) {
+  const cached = withoutDefinitionsCache.get(resolved);
+  if (cached !== undefined && cached.original === original) {
     return cached.result;
   }
-  let result: JSONSchema = resolved;
-  if (
-    resolved.$defs === definitions ||
-    fabricAwareEqual(resolved.$defs, definitions)
-  ) {
-    const { $defs: _inherited, ...body } = resolved;
-    const stated: unknown = original;
-    const unchanged = isObjectNotArray(stated) &&
-      Object.keys(body).length === Object.keys(stated).length &&
-      Object.entries(body).every(([key, member]) =>
-        Object.is(member, stated[key])
-      );
-    result = unchanged ? original : body;
-  }
+  const { $defs: _inert, ...body } = resolved;
+  const stated: unknown = original;
+  const unchanged = isObjectNotArray(stated) &&
+    Object.keys(body).length === Object.keys(stated).length &&
+    Object.entries(body).every(([key, member]) =>
+      Object.is(member, stated[key])
+    );
+  const result: JSONSchema = unchanged ? original : body;
   // A resolved schema is interned, so the same one comes back for the same
   // property on every write; a schema rebuilt around its own resolved
   // properties is not, and is stripped each time.
   if (isDeepFrozen(resolved)) {
-    withoutInheritedDefinitionsCache.set(resolved, {
-      definitions,
-      original,
-      result,
-    });
+    withoutDefinitionsCache.set(resolved, { original, result });
   }
   return result;
 }
 
 /**
- * What {@link withoutInheritedDefinitions} returned for a deep-frozen resolved
- * schema, with the map and the property's schema it was asked about.
+ * What {@link withoutDefinitions} returned for a deep-frozen resolved schema,
+ * with the property's schema it was asked about.
  */
-const withoutInheritedDefinitionsCache = new WeakMap<
+const withoutDefinitionsCache = new WeakMap<
   object,
-  {
-    definitions: JSONSchemaObj["$defs"];
-    original: JSONSchema;
-    result: JSONSchema;
-  }
+  { original: JSONSchema; result: JSONSchema }
 >();
 
 /**
  * Returns `schema` as it describes `value`: with a reference at its root
  * resolved, an `anyOf` or a `oneOf` narrowed to the one branch `value`
  * matches, and each property `value` holds resolved the same way. A schema
- * that states `$defs` keeps the map at its root alone.
+ * that states `$defs` keeps the map at its root alone, so a property of it
+ * comes back with no `$defs`, its own included. A schema that states none
+ * leaves a property's `$defs` in place: nothing above holds the definitions
+ * the property's refs name.
  */
 export function resolveSchemaForValue(
   schema: JSONSchema | undefined,
@@ -652,14 +636,16 @@ export function resolveSchemaForValue(
   const nextProperties: Record<string, JSONSchema> = {
     ...narrowed.properties,
   };
+  const definitions = narrowed.$defs;
   for (const [key, childSchema] of Object.entries(narrowed.properties)) {
     const childValue = value[key];
-    const inherited = cfcSchemaWithInheritedDefs(childSchema, narrowed.$defs);
-    const resolvedChild = inherited === childSchema
+    const resolvedChild = definitions === undefined
       ? resolveSchemaForValue(childSchema, childValue)
-      : withoutInheritedDefinitions(
-        resolveSchemaForValue(inherited, childValue),
-        narrowed.$defs,
+      : withoutDefinitions(
+        resolveSchemaForValue(
+          cfcSchemaWithInheritedDefs(childSchema, definitions),
+          childValue,
+        ),
         childSchema,
       );
     if (resolvedChild !== undefined && resolvedChild !== childSchema) {
