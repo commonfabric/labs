@@ -23,6 +23,7 @@ import {
 
 import {
   HARNESS_JOB_GRANT_ENV_KEYS,
+  type HarnessJobOptions,
   type HarnessJobSpec,
   runHarnessJob,
   selectHarnessJobSandboxRuntime,
@@ -123,6 +124,7 @@ describe("runHarnessJob()", () => {
       onEvent?: (event: HarnessTranscriptEvent) => void;
       report?: (message: string) => void;
       browserHost?: LocalJobBrowserHost;
+      browsing?: HarnessJobOptions["browsing"];
 
       /** Leaves the harness to read the process's environment. */
       processEnv?: boolean;
@@ -140,6 +142,7 @@ describe("runHarnessJob()", () => {
       ...(options.browserHost !== undefined
         ? { browserHost: options.browserHost }
         : {}),
+      ...(options.browsing !== undefined ? { browsing: options.browsing } : {}),
       harnessDeps: {
         ...(options.processEnv === true ? {} : { env: SCRIPTED_ENV }),
         fabricSessionFactory: () =>
@@ -486,6 +489,43 @@ describe("runHarnessJob()", () => {
       "delegate_task",
       "submit_result",
     ]);
+  });
+
+  it("hands a browser host's sessions to the run's main agent, with the subagent profiles the spec allows", async () => {
+    const host = new LocalJobBrowserHost();
+    const { result, seen } = await runScripted(
+      plainSpec({
+        tools: ["web_fetch", "delegate_task"],
+        subagentProfiles: ["browser"],
+      }),
+      answering("Titan"),
+      {
+        browserHost: host,
+        browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+      },
+    );
+    expect(result.outcome).toBe("completed");
+    expect(seen.loopOptions?.engine?.browsing?.role).toBe("main");
+    expect(seen.loopOptions?.allowedSubagentProfiles).toEqual(["browser"]);
+    expect(seen.loopOptions?.allowedToolIds).toEqual([
+      "web_fetch",
+      "delegate_task",
+      "submit_result",
+    ]);
+  });
+
+  it("fails a run handed a browser host without the person's consent to its task", async () => {
+    const { result, seen } = await runScripted(
+      plainSpec({}),
+      answering("Titan"),
+      {
+        browserHost: new LocalJobBrowserHost(),
+        browsing: { person: "did:key:zPerson" },
+      },
+    );
+
+    expect(result).toMatchObject({ outcome: "failed" });
+    expect(seen.loopOptions).toBeUndefined();
   });
 
   it("takes no grant from the runner's environment, and keeps its model settings", async () => {

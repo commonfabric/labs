@@ -378,6 +378,15 @@ describe("orgLanguage", () => {
     expect(spansOf(source, 9)).toEqual([["echo plain", "string"]]);
     expect(verbatim(lines)).toBe(source);
 
+    // An empty line inside a comment is colored as the comment.
+    const commented = "#+begin_src ts\n/* a\n\nb */\n\nc\n#+end_src";
+    expect([1, 2, 3, 4].map((line) => spansOf(commented, line))).toEqual([
+      [["/* a", "comment"]],
+      [["", "comment"]],
+      [["b */", "comment"]],
+      [],
+    ]);
+
     // A language that is not text, and a body of blank lines, stay literal.
     const binary = "#+begin_src binary\nff 00\n#+end_src";
     expect(spansOf(binary, 1)).toEqual([["ff 00", "string"]]);

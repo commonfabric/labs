@@ -260,3 +260,31 @@ test("multi-run CI Gantt keeps one aggregate bar per job", async () => {
   assertStringIncludes(svg, ">2:30<tspan");
   assertStringIncludes(svg, ">2:00–3:00</tspan>");
 });
+
+async function runScript(
+  args: string[],
+): Promise<{ code: number; out: string; err: string }> {
+  const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "--allow-env=GH_TOKEN,GITHUB_TOKEN", SCRIPT, ...args],
+    env: { GH_TOKEN: "", GITHUB_TOKEN: "" },
+  }).output();
+  return {
+    code,
+    out: new TextDecoder().decode(stdout),
+    err: new TextDecoder().decode(stderr),
+  };
+}
+
+test("the script says how it is used, and needs no token to", async () => {
+  for (const flag of ["--help", "-h"]) {
+    const { code, out, err } = await runScript([flag]);
+    assertEquals([code, err], [0, ""]);
+    assertStringIncludes(out, "Usage: scripts/ci-gantt.ts");
+  }
+});
+
+test("the script fails, naming the token to set, when it must read GitHub and has none", async () => {
+  const { code, out, err } = await runScript([]);
+  assertEquals([code, out], [1, ""]);
+  assertStringIncludes(err, "Set GH_TOKEN or GITHUB_TOKEN");
+});

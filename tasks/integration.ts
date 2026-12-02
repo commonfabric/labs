@@ -39,6 +39,7 @@ import {
   type RunRecording,
   startRunRecording,
 } from "./test-records.ts";
+import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import {
   type FailedCommand,
   passed,
@@ -662,16 +663,26 @@ export interface PackageOutcome {
  * A command that runs an integration test of `pkg` again: the run of the
  * test file holding it, or of the whole package where the file is not
  * known or the package takes no name. A pattern test is its file, named by
- * its whole path.
+ * its whole path. A test recorded under the variant of the server-execution
+ * posture that is not the default is run again in that posture.
  */
-export function integrationRerun(pkg: string, file?: string): string {
+export function integrationRerun(
+  pkg: string,
+  file?: string,
+  variant?: string,
+): string {
+  const opposite = serverExecutionCiLane("opposite");
+  const command = variant === opposite.recordVariant
+    ? `EXPERIMENTAL_SERVER_EXECUTION=${opposite.experimentalValue} ` +
+      "deno task integration"
+    : "deno task integration";
   if (file === undefined || UNFILTERED_PACKAGES.includes(pkg)) {
-    return `deno task integration ${pkg}`;
+    return `${command} ${pkg}`;
   }
   const name = pkg === "pattern-tests"
     ? file
     : path.basename(file).replace(/\.test\.ts$/, "");
-  return `deno task integration ${pkg} ${shellQuote(name)}`;
+  return `${command} ${pkg} ${shellQuote(name)}`;
 }
 
 /** What a package's integration tests run against, and how they are chosen. */
@@ -755,6 +766,18 @@ export async function runPackageIntegration(
     env.API_URL = apiUrl;
   }
 
+  // A package that runs against servers takes the server-execution posture
+  // from this environment, and its records in the posture that is not the
+  // default carry that posture's variant. What the package's own producers
+  // record is marked from the variable, which is empty where there is none.
+  const opposite = serverExecutionCiLane("opposite");
+  const variant = ALL_PACKAGES_WITH_SERVER.includes(pkg) &&
+      host.env.get("EXPERIMENTAL_SERVER_EXECUTION") ===
+        opposite.experimentalValue
+    ? opposite.recordVariant
+    : undefined;
+  env.CF_TEST_RECORDS_VARIANT = variant ?? "";
+
   // For browser test packages, pass through HEADLESS and PIPE_CONSOLE
   if (HEADLESS_PACKAGES.includes(pkg)) {
     // Default HEADLESS to "1" unless explicitly set in environment
@@ -784,6 +807,9 @@ export async function runPackageIntegration(
   for (const warning of report.warnings) {
     console.warn(`test records: ${warning}`);
   }
+  if (variant !== undefined) {
+    for (const record of report.records) record.test.v = variant;
+  }
   if (run.records === true) {
     const fragment = FragmentWriter.openForRun(hostEnvironment(host));
     for (const record of report.records) fragment?.append(record);
@@ -792,7 +818,7 @@ export async function runPackageIntegration(
   const tests = testResults(
     report.records,
     report.failures,
-    (record) => integrationRerun(pkg, record.file),
+    (record) => integrationRerun(pkg, record.file, record.test.v),
   );
   return { success: result.success, code: result.code, tests };
 }

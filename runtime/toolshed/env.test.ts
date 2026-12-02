@@ -120,24 +120,18 @@ test("OTEL_ENABLED parses strictly: only 'true'/'1' enable telemetry", () => {
   assertEquals(otel(undefined), false);
 });
 
-test("DISABLE_LOG_REQ_RES / PLAID_SYNC_ALL_TRANSACTIONS parse strictly", () => {
-  // The sibling boolean flags use the strict boolFlag() parse rather than
-  // z.coerce.boolean(), which reads "false" as true. Guard them so they
-  // can't silently regress.
+test("DISABLE_LOG_REQ_RES parses strictly", () => {
+  // The flag uses the strict `boolFlag()` parse rather than
+  // `z.coerce.boolean()`, which reads "false" as true.
 
-  const flag = (key: string, v: string | undefined) =>
-    (EnvSchema.parse(v === undefined ? {} : { [key]: v }) as Record<
-      string,
-      unknown
-    >)[key];
+  const flag = (v?: string) =>
+    EnvSchema.parse({ DISABLE_LOG_REQ_RES: v }).DISABLE_LOG_REQ_RES;
 
-  for (const key of ["DISABLE_LOG_REQ_RES", "PLAID_SYNC_ALL_TRANSACTIONS"]) {
-    assertEquals(flag(key, "true"), true);
-    assertEquals(flag(key, "1"), true);
-    assertEquals(flag(key, "false"), false); // previously coerced to true
-    assertEquals(flag(key, "0"), false);
-    assertEquals(flag(key, undefined), false);
-  }
+  assertEquals(flag("true"), true);
+  assertEquals(flag("1"), true);
+  assertEquals(flag("false"), false);
+  assertEquals(flag("0"), false);
+  assertEquals(flag(undefined), false);
 });
 
 test("MEMORY_MINIMUM_CLIENT_GENERATION only accepts disabled configuration", () => {
@@ -471,20 +465,6 @@ describe("loadEnv()", () => {
     expect(Object.keys(JSON.parse(String(reported[1][0])))).toEqual([
       "MEMORY_ACL_MODE",
     ]);
-  });
-});
-
-describe("PLAID_ENV", () => {
-  it("returns the Plaid environments the SDK has an address for, `sandbox` by default", () => {
-    expect(EnvSchema.parse({}).PLAID_ENV).toBe("sandbox");
-    expect(EnvSchema.parse({ PLAID_ENV: "sandbox" }).PLAID_ENV).toBe("sandbox");
-    expect(EnvSchema.parse({ PLAID_ENV: "production" }).PLAID_ENV).toBe(
-      "production",
-    );
-  });
-
-  it("refuses `development`, which the Plaid SDK has no address for", () => {
-    expect(() => EnvSchema.parse({ PLAID_ENV: "development" })).toThrow();
   });
 });
 

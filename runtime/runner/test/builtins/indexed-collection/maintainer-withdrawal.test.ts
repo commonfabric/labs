@@ -1,8 +1,9 @@
 /**
  * Drives an `IndexedCollectionMaintainer` on a runtime that seals every
  * transaction into a wave of its own, where the test decides whether each
- * wave commits or is abandoned, so that a maintenance transaction can be
- * withdrawn after it ended. The collections are seeded beforehand by a
+ * wave commits, is abandoned, or first takes a write to another database, so
+ * that a maintenance transaction can be withdrawn after it ended. The
+ * collections are seeded beforehand by a
  * runtime that commits to the same memory server directly.
  */
 
@@ -38,7 +39,7 @@ import { captureLogs } from "../../support/captured-logs.ts";
 import { newSharedServer } from "../../memory-v2-test-utils.ts";
 
 /** What becomes of the wave the `n`th sealed transaction went into. */
-type Policy = (n: number) => "commit" | "abandon";
+type Policy = (n: number) => "commit" | "abandon" | "defer";
 
 describe("IndexedCollectionMaintainer", () => {
   let signer: Identity;
@@ -171,10 +172,12 @@ describe("IndexedCollectionMaintainer", () => {
           scopeKeyIdentity: { principal: signer.did(), sessionId: "waves" },
           replicaFor: (target) => runtime.storageManager.open(target).replica,
         });
-        const result = await wave.seal(tx);
         const n = ++seals;
+        const verdict = policy(n);
+        if (verdict === "defer") await sealOtherDatabaseWrite(wave);
+        const result = await wave.seal(tx);
         ended.push(
-          end(wave, policy(n)).then(() => {
+          end(wave, verdict).then(() => {
             for (const waiter of waiters) {
               if (waiter.count <= n) waiter.resolve();
             }
@@ -188,9 +191,21 @@ describe("IndexedCollectionMaintainer", () => {
     });
   }
 
+  /** Seals a write to a database of its own into `wave`. */
+  async function sealOtherDatabaseWrite(wave: WaveAccumulator): Promise<void> {
+    const tx = runtime.edit();
+    stampWaveRunContext(tx, { actionId: "other", kind: "bookkeeping" });
+    tx.recordSqliteWrite(space, {
+      op: "sqlite",
+      db: { id: `of:${crypto.randomUUID()}`, tables: topics.tables },
+      sql: "DELETE FROM topics",
+    });
+    expect((await wave.seal(tx)).error).toBeUndefined();
+  }
+
   async function end(
     wave: WaveAccumulator,
-    verdict: "commit" | "abandon",
+    verdict: ReturnType<Policy>,
   ): Promise<void> {
     if (verdict === "abandon") {
       wave.abandon("withdrawn by the test");
@@ -276,6 +291,25 @@ describe("IndexedCollectionMaintainer", () => {
       expect(logs.messagesOf("maintenance-withdrawn")).toEqual([
         [runtime.getCell(space, "topics").getAsNormalizedFullLink().id],
       ]);
+      expect(await rows(topics, "SELECT title FROM topics")).toEqual([
+        { title: "renamed" },
+      ]);
+    });
+  });
+
+  describe("a re-read of members deferred behind another database's write", () => {
+    it("is made again however often it is deferred, and lands once no such write precedes it", async () => {
+      using logs = captureLogs("indexed-collection");
+      await adoptTopics();
+      sealIntoWaves();
+      policy = (n) => n <= 6 ? "defer" : "commit";
+
+      runtime.indexedCollections.noteWrites(space, [topicDoc()]);
+      await wavesEnded(7);
+      await runtime.settled();
+
+      expect(seals).toBe(7);
+      expect(logs.messagesOf("maintenance-withdrawn")).toEqual([]);
       expect(await rows(topics, "SELECT title FROM topics")).toEqual([
         { title: "renamed" },
       ]);

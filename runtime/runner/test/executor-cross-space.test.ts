@@ -3036,6 +3036,60 @@ export default pattern<
       ]);
     });
 
+    describe("a space reached through a bound list", () => {
+      // The preflight loads the list but not the piece it holds, so the
+      // handler's own resolution is what reaches the piece's space.
+
+      const standUpBoundList = (suffix: string, body: string) =>
+        standUpServed(
+          `bound-list-${suffix}`,
+          `
+import { action, pattern, spaceDeleted, type Writable } from "commonfabric";
+export default pattern<
+  { pieces: Writable<{ count?: number }[]>; answers: Writable<string[]> }
+>(({ pieces, answers }) => ({
+  check: action(() => { ${body} }),
+}));`,
+          async (client) => ({
+            pieces: [
+              await foreignDocument(
+                client,
+                `bound-list-${suffix}-piece`,
+                "space",
+                { count: 1 },
+              ),
+            ],
+            answers: [],
+          }),
+        );
+
+      it("reports the space deleted in a fresh runtime once it is", async () => {
+        const { result, entries, stored } = await standUpBoundList(
+          "deleted",
+          "answers.push(String(spaceDeleted(pieces.key(0))));",
+        );
+        await deleteForeignSpace();
+        result.key("check").send(undefined);
+        await clientManager.synced();
+        await host!.whenQuiescent();
+
+        expect(entries()[0].status).toBeUndefined();
+        expect(stored()?.answers).toEqual(["true"]);
+      });
+
+      it("reports the space live while it is", async () => {
+        const { result, stored } = await standUpBoundList(
+          "live",
+          "answers.push(String(spaceDeleted(pieces.key(0))));",
+        );
+        result.key("check").send(undefined);
+        await clientManager.synced();
+        await host!.whenQuiescent();
+
+        expect(stored()?.answers).toEqual(["false"]);
+      });
+    });
+
     it("runs the handler, which reads the document as absent and the space as deleted, when the memory server refuses the serving runtime's open of the space", async () => {
       // The space is deleted before the serving runtime reads anything there,
       // so its open is refused with the deleted space's permanent refusal.

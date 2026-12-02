@@ -136,8 +136,8 @@ const logger = getLogger("wave-accumulator", {
  *   dropped one again: it is written again only when its node runs
  *   again, which the requeue closure's re-arm of a derivation that read
  *   it causes, and so does a commit to the node's own cells that it
- *   reads. Watermark forgery is an accepted authored intrusion —
- *   protocol.md §1's threat model.
+ *   reads. Watermark forgery is the open problem protocol.md §1's threat
+ *   model records.
  *
  * The remaining §3d non-re-derivable members — `eventWatermark` advances
  * and effect intents — are produced by Phase 3 events and the stage-G
@@ -479,8 +479,10 @@ type WaveSettlement = Result<
     supersededOutputs?: readonly SupersededOutput[];
   },
   StorageTransactionRejected & {
-    /** This run read a contribution whose optimistic state was withdrawn. */
-    readDependencyWithdrawn?: true;
+    /** This run is owed again although its inputs may not have changed: it
+     * read a contribution whose optimistic state was withdrawn, or was
+     * deferred to keep the commit within its database limit. */
+    rerunOwed?: true;
 
     /** The documents the wave dropped this run's writes to: a derivation's
      * superseded writes, or every write of a bookkeeping contribution dropped
@@ -939,10 +941,23 @@ export interface WaveCommitOptions {
   derivedThrough?: number;
 }
 
+/** What appends the durable entry of an event in the wave delivering it. */
+interface Lt1Emitter {
+  /** Contribution whose sealed ops append the entry. */
+  index: number;
+
+  /** Home sidecar doc-instance key of that write. */
+  docKey: string;
+
+  /** Place of the entry in its stream, which has no seq until the wave
+   * commits: behind every stored entry, in the order the wave appends. */
+  entry: { sidecarId: string; index: number; seq: number };
+}
+
 /** One sealed action run held by the accumulator. */
 interface WaveContribution {
-  /** Set only by the closure that invalidates reads of withdrawn state. */
-  readDependencyWithdrawn?: true;
+  /** Set only where the commit step settles this run's withdrawal. */
+  rerunOwed?: true;
 
   /** The withdrawn write that drew this run into the withdrawn-read
    * closure, the first one found. Set only by that closure, and read only
@@ -1114,6 +1129,15 @@ export interface WaveCommitOutcome {
    * later entries of their streams folded in behind them included (§3d) —
    * §7's `events.staleReadRequeues` feeds from this. */
   staleReadRequeues: number;
+
+  /**
+   * Events this commit step requeued because an entry ahead of theirs in the
+   * stream had its consequence neither in the store nor in a contribution
+   * this wave sealed before theirs (events.md §2). The later entries such a
+   * requeue takes with it are not counted. §7's `events.streamOrderRequeues`
+   * feeds from this.
+   */
+  streamOrderRequeues: number;
 
   /** Per event requeued for a stale read: the doc instances whose commits
    * the replica must have taken before the event re-drains, each with the
@@ -1309,6 +1333,7 @@ export class WaveAccumulator
   readonly #scopeKeyIdentity: ScopeKeyIdentity;
   readonly #replicaFor: (space: MemorySpace) => ISpaceReplica;
   readonly #lease: WaveLease | undefined;
+  readonly #waitingDatabases: Set<string>;
   readonly #sealedTenure: number;
   readonly #foreignWrites: "refuse" | "accept";
   readonly #foreignWriteGrant:
@@ -1329,6 +1354,9 @@ export class WaveAccumulator
     | undefined;
   readonly #spaceAccessAuthority:
     | ((change: ServedAclChange) => Promise<ServedAclChangeVerdict>)
+    | undefined;
+  readonly #undeliveredStreamEventIds:
+    | ((sidecarId: string) => readonly string[])
     | undefined;
   #contributions: WaveContribution[] = [];
 
@@ -1415,6 +1443,11 @@ export class WaveAccumulator
     replicaFor: (space: MemorySpace) => ISpaceReplica;
     lease?: WaveLease;
 
+    /** The databases whose writes earlier waves deferred, longest waiting
+     * first. The wave's commit takes the one it writes off, and adds those
+     * it defers. */
+    waitingDatabases?: Set<string>;
+
     /** Counted observation of §3d's unstamped-seal refusal (the
      * serving loop feeds its §7 `unstampedSealRefusals` counter):
      * called once per refused write-carrying transaction, right
@@ -1491,12 +1524,22 @@ export class WaveAccumulator
     spaceAccessAuthority?: (
       change: ServedAclChange,
     ) => Promise<ServedAclChangeVerdict>;
+
+    /**
+     * The event ids of the entries of the stream whose sidecar is
+     * `sidecarId` that the store holds undelivered, in delivery order, asked
+     * when the wave commits. Without it the wave holds a stream's entries
+     * to their order only among the contributions it carries (events.md
+     * §2).
+     */
+    undeliveredStreamEventIds?: (sidecarId: string) => readonly string[];
   }) {
     this.#space = options.space;
     this.#basisSeq = options.basisSeq;
     this.#scopeKeyIdentity = options.scopeKeyIdentity;
     this.#replicaFor = options.replicaFor;
     this.#lease = options.lease;
+    this.#waitingDatabases = options.waitingDatabases ?? new Set();
     this.#sealedTenure = options.lease?.tenure ?? 0;
     this.#onUnstampedSeal = options.onUnstampedSeal;
     this.#onEarlyEmitRefusal = options.onEarlyEmitRefusal;
@@ -1518,6 +1561,7 @@ export class WaveAccumulator
     }
     this.#onForeignWriteRefusal = options.onForeignWriteRefusal;
     this.#spaceAccessAuthority = options.spaceAccessAuthority;
+    this.#undeliveredStreamEventIds = options.undeliveredStreamEventIds;
   }
 
   get space(): MemorySpace {
@@ -1932,9 +1976,7 @@ export class WaveAccumulator
             : {
               error: {
                 ...outcome.error,
-                ...(contribution.readDependencyWithdrawn
-                  ? { readDependencyWithdrawn: true }
-                  : {}),
+                ...(contribution.rerunOwed ? { rerunOwed: true } : {}),
                 ...superseded,
               },
             };
@@ -2462,6 +2504,7 @@ export class WaveAccumulator
       dispositions: this.#contributions.map(() => ({ kind: "committed" })),
       foreignCommits: [],
       staleReadRequeues: 0,
+      streamOrderRequeues: 0,
       requeueCatchUp: [],
     };
 
@@ -2525,6 +2568,21 @@ export class WaveAccumulator
      * same-eventId siblings down with it (the sibling fold below). */
     const orphanRefused = new Set<number>();
 
+    /** Contributions whose withdrawal owes their run again: see
+     * `WaveSettlement.rerunOwed`. */
+    const rerunOwed = new Set<number>();
+
+    /** Withdraws `contribution` whole, as its kind does: an event requeues,
+     * and anything else drops. */
+    const withdrawWhole = (contribution: WaveContribution): void => {
+      if (contribution.context.kind === "event-handler") {
+        requeued.add(contribution.index);
+      } else {
+        droppedWhole.add(contribution.index);
+        outcome.dependencyDroppedWrites += this.#homeOpCount(contribution);
+      }
+    };
+
     const orphanRefusedEvents = new Set<string>();
 
     /** eventId → the contribution (and its home sidecar doc-instance
@@ -2534,6 +2592,13 @@ export class WaveAccumulator
      * of the requeue closure keys on it: a cascade child whose emitter
      * write is withdrawn has no durable entry behind it. */
     const emitterOf = this.#lt1EmittersByEventId();
+
+    /** Where the durable entry `contribution` delivers sits in its stream. */
+    const streamEntryOf = ({ context }: WaveContribution) =>
+      context.streamEntry ??
+        (context.eventId === undefined
+          ? undefined
+          : emitterOf.get(context.eventId)?.entry);
 
     /** per contribution: home doc-instance keys whose ops are dropped */
     const droppedDocs: Set<string>[] = this.#contributions.map(() => new Set());
@@ -2878,6 +2943,10 @@ export class WaveAccumulator
         }
       }
 
+      closeWithdrawals();
+    };
+
+    const closeWithdrawals = (): void => {
       // Requeue closure: same-wave cascade descendants of a requeued
       // event fold in (the model's parent walk), and so does anything
       // that READ a withdrawn sealed write — whether its owner withdrew
@@ -2947,7 +3016,7 @@ export class WaveAccumulator
         grew = false;
         for (const contribution of this.#contributions) {
           const idx = contribution.index;
-          if (requeued.has(idx) || droppedWhole.has(idx)) continue;
+          if (droppedWhole.has(idx)) continue;
           const parent = contribution.context.parentEventId;
           const parentRequeued = parent !== undefined &&
             this.#contributions.some((c) =>
@@ -3026,20 +3095,23 @@ export class WaveAccumulator
           // cannot see a droppedWhole orphan, hence the separate fold.
           const eventOrphaned = sameEvent !== undefined &&
             orphanRefusedEvents.has(sameEvent);
+          const orphaned = (emitterWithdrawn || eventOrphaned) &&
+            !parentRequeued;
+          if (requeued.has(idx) && !orphaned) continue;
           // A requeue keeps the order events.md §2 promises per stream: an
           // event-handler contribution whose durable entry sits later in
           // the same stream as a requeued one requeues with it, and its
           // replay re-drains behind that head (§3d). Later is by seq, and
           // by position among entries one commit appended, which share a
-          // seq.
-          const entry = contribution.context.streamEntry;
+          // seq. An entry this wave appends sits behind every stored one.
+          const entry = streamEntryOf(contribution);
           const requeuedAheadInStream = (
             within: ReadonlySet<number>,
           ): boolean =>
             contribution.context.kind === "event-handler" &&
             entry !== undefined &&
             this.#contributions.some((c) => {
-              const ahead = c.context.streamEntry;
+              const ahead = streamEntryOf(c);
               return within.has(c.index) && ahead !== undefined &&
                 ahead.sidecarId === entry.sidecarId &&
                 (ahead.seq < entry.seq ||
@@ -3048,7 +3120,7 @@ export class WaveAccumulator
           const streamOrderRequeued = requeuedAheadInStream(requeued);
           if (
             !parentRequeued && !eventRequeued && !readWithdrawn &&
-            !emitterWithdrawn && !eventOrphaned && !streamOrderRequeued
+            !orphaned && !streamOrderRequeued
           ) {
             continue;
           }
@@ -3056,10 +3128,9 @@ export class WaveAccumulator
             contribution.withdrawnRead = withdrawnRead;
           }
           if (contribution.context.kind === "event-handler") {
-            if (
-              (emitterWithdrawn || eventOrphaned) && !parentRequeued &&
-              !eventRequeued && !readWithdrawn && !streamOrderRequeued
-            ) {
+            if (orphaned) {
+              requeued.delete(idx);
+              rerunOwed.delete(idx);
               droppedWhole.add(idx);
               orphanRefused.add(idx);
               // Counted once per EVENT: the copy and its folded siblings
@@ -3079,7 +3150,7 @@ export class WaveAccumulator
             }
           } else {
             if (readWithdrawn && contribution.context.kind === "derivation") {
-              contribution.readDependencyWithdrawn = true;
+              rerunOwed.add(idx);
             }
             droppedWhole.add(idx);
             outcome.dependencyDroppedWrites += this.#homeOpCount(
@@ -3111,6 +3182,64 @@ export class WaveAccumulator
       }
     }
 
+    // events.md §2: an entry commits only behind every earlier entry of its
+    // stream. The serving loop commits a wave only once the wave before it
+    // has its outcome, so the store is final about every earlier wave: an
+    // earlier entry it holds without a consequence would be overtaken unless
+    // a contribution this wave sealed before this one carries it, since a run
+    // that sealed first ran without that entry's writes. An earlier entry
+    // this wave carries and requeues takes the later ones with it in
+    // `resolveConflicts()`.
+    const outOfStreamOrder = new Set<string>();
+    if (this.#undeliveredStreamEventIds !== undefined) {
+      /**
+       * Per stream sidecar: where each undelivered event stands in delivery
+       * order, the events sealed so far, and how many of the undelivered
+       * entries, counted from the first, those carry.
+       */
+      const streams = new Map<string, {
+        position: Map<string, number>;
+        carried: Set<string>;
+        frontier: number;
+        pending: readonly string[];
+      }>();
+      for (const contribution of this.#contributions) {
+        const { kind, eventId, streamEntry } = contribution.context;
+        if (
+          kind !== "event-handler" || eventId === undefined ||
+          streamEntry === undefined
+        ) {
+          continue;
+        }
+        let stream = streams.get(streamEntry.sidecarId);
+        if (stream === undefined) {
+          const pending = this.#undeliveredStreamEventIds(
+            streamEntry.sidecarId,
+          );
+          stream = {
+            position: new Map(pending.map((id, at) => [id, at])),
+            carried: new Set(),
+            frontier: 0,
+            pending,
+          };
+          streams.set(streamEntry.sidecarId, stream);
+        }
+        const at = stream.position.get(eventId);
+        if (
+          at !== undefined && at > stream.frontier &&
+          !requeued.has(contribution.index)
+        ) {
+          requeued.add(contribution.index);
+          outOfStreamOrder.add(eventId);
+        }
+        stream.carried.add(eventId);
+        while (stream.carried.has(stream.pending[stream.frontier])) {
+          stream.frontier += 1;
+        }
+      }
+    }
+    outcome.streamOrderRequeues = outOfStreamOrder.size;
+
     // Seed withdrawals for contributions that sealed into a foreign
     // space whose co-hosted engine failed to resolve (failForeignSpace
     // — the F1b fix): action-scoped, per the standard kind semantics
@@ -3126,12 +3255,7 @@ export class WaveAccumulator
           this.#failedForeignSpaces.has(sealed.space)
         );
         if (!failed) continue;
-        if (contribution.context.kind === "event-handler") {
-          requeued.add(contribution.index);
-        } else {
-          droppedWhole.add(contribution.index);
-          outcome.dependencyDroppedWrites += this.#homeOpCount(contribution);
-        }
+        withdrawWhole(contribution);
       }
     }
 
@@ -3167,6 +3291,46 @@ export class WaveAccumulator
     }
 
     await resolveConflicts();
+
+    // The store attaches one database per commit. Those the events and runs
+    // of this wave write take turns: the one that has waited longest goes
+    // first, or the first one sealed when none has waited. An event or run
+    // writing only others withdraws, through the same closure as a conflicted
+    // consequence, to run in a later wave. An event's contributions are
+    // atomic together, and one writing several databases stays whole for the
+    // store to refuse.
+    const writers = [
+      ...Map.groupBy(
+        this.#survivors(requeued, droppedWhole),
+        (contribution) => contribution.context.eventId ?? contribution,
+      ).values(),
+    ].map((runs) => ({
+      runs,
+      databases: runs.flatMap((contribution) =>
+        this.#homeCommit(contribution).operations.flatMap((operation) =>
+          operation.op !== "sqlite" ? [] : [toDirtyKey(
+            operation.db.id,
+            this.#scopeKeyFor(operation.db.scope, contribution.context),
+          )]
+        )
+      ),
+    })).filter(({ databases }) => databases.length > 0);
+    const written = new Set(writers.flatMap(({ databases }) => databases));
+    const database = [...this.#waitingDatabases, ...written]
+      .find((candidate) => written.has(candidate));
+    for (const { runs, databases } of writers) {
+      if (databases.some((candidate) => candidate === database)) continue;
+      for (const waiting of databases) this.#waitingDatabases.add(waiting);
+      for (const contribution of runs) {
+        rerunOwed.add(contribution.index);
+        withdrawWhole(contribution);
+      }
+    }
+    closeWithdrawals();
+    // The selected database gives up its turn even when the closure withdrew
+    // its writers, so that a deferred run they read from goes next rather
+    // than being deferred behind them again.
+    if (database !== undefined) this.#waitingDatabases.delete(database);
 
     // access-list changes FIRST of all (space-access-changes.md): ahead of
     // every batch carrying a run's writes or appends, so whatever the run
@@ -3296,6 +3460,7 @@ export class WaveAccumulator
           foreignSeqs,
           orphanRefused,
           staleReadRequeued,
+          rerunOwed,
         );
         return outcome;
       }
@@ -3316,6 +3481,7 @@ export class WaveAccumulator
           foreignSeqs,
           orphanRefused,
           staleReadRequeued,
+          rerunOwed,
         );
         // A doc this wave field-merged sits at a merge the replica never
         // held, so it is left out: a successor's write to it conflicts.
@@ -3380,14 +3546,7 @@ export class WaveAccumulator
         ) {
           // A violated precondition (e.g. a create-only doc that appeared
           // mid-wave) is a semantic conflict for its contribution.
-          if (this.#contributions[owner].context.kind === "event-handler") {
-            requeued.add(owner);
-          } else {
-            droppedWhole.add(owner);
-            outcome.dependencyDroppedWrites += this.#homeOpCount(
-              this.#contributions[owner],
-            );
-          }
+          withdrawWhole(this.#contributions[owner]);
           progressed = true;
         }
       }
@@ -3821,8 +3980,8 @@ export class WaveAccumulator
    * same seq-less-entry detection the batch build uses to declare
    * `eventAppends`; first writer wins (one entry, one emitter). Stage C
    * build W3, (α3). */
-  #lt1EmittersByEventId(): Map<string, { index: number; docKey: string }> {
-    const emitters = new Map<string, { index: number; docKey: string }>();
+  #lt1EmittersByEventId(): Map<string, Lt1Emitter> {
+    const emitters = new Map<string, Lt1Emitter>();
     for (const contribution of this.#contributions) {
       for (const operation of this.#homeCommit(contribution).operations) {
         if (operation.op === "sqlite" || operation.op === "delete") continue;
@@ -3833,7 +3992,15 @@ export class WaveAccumulator
         );
         for (const eventId of seqLessStreamEntryEventIds(operation)) {
           if (!emitters.has(eventId)) {
-            emitters.set(eventId, { index: contribution.index, docKey });
+            emitters.set(eventId, {
+              index: contribution.index,
+              docKey,
+              entry: {
+                sidecarId: operation.id,
+                index: emitters.size,
+                seq: Infinity,
+              },
+            });
           }
         }
       }
@@ -4479,9 +4646,11 @@ export class WaveAccumulator
     >,
     homeSeq: number,
     foreignSeqs: ReadonlyMap<string, number>,
-    orphanRefused: ReadonlySet<number> = new Set(),
-    staleReadRequeued: ReadonlySet<number> = new Set(),
+    orphanRefused: ReadonlySet<number>,
+    staleReadRequeued: ReadonlySet<number>,
+    rerunOwed: ReadonlySet<number>,
   ): void {
+    for (const idx of rerunOwed) this.#contributions[idx].rerunOwed = true;
     this.#reportRequeuedEvents(outcome, (idx) => requeued.has(idx));
     // Counted per EVENT, as the requeue is reported: an event sealing
     // several contributions counts once, and one the report leaves out (a
@@ -4529,10 +4698,14 @@ export class WaveAccumulator
             "emitter write this wave withdrew, so no entry exists behind " +
             "this run and nothing re-emits it (events.md §4 — one " +
             "durable entry, one completed run; stage C build W3, (α3))"
-          : contribution.readDependencyWithdrawn
+          : context.kind === "derivation" &&
+              contribution.withdrawnRead !== undefined
           ? "pure derivation dropped: a read depended on a withdrawn " +
             "contribution; the current scheduled instance re-arms after " +
             "rollback (serving-loop.md §3d)"
+          : rerunOwed.has(idx)
+          ? "deferred: the wave's commit writes another database, and a " +
+            "later wave runs this again (serving-loop.md §3d)"
           : "contribution dropped from the wave commit " +
             "(serving-loop.md §3d)";
         this.#warnDropped(

@@ -1023,28 +1023,31 @@ cell's contents. The cache is designed around this:
   (self-verifying) source set, which re-runs the SES verifier. So the verifier
   always guards the compile/miss path; only integrity-valid warm hits skip it.
 - **Why skip the SES verifier on a hit.** That verifier's guarantee is that no
-  data flows between components in a way the runtime does not track. An attacker
-  who can write arbitrary storage can already create such untracked flows
-  (writing data a pattern reads), so re-verifying integrity-labeled cache hits
-  adds no protection beyond the label while costing per-load work. Once the label
-  is unforgeable (below), re-verification is redundant.
-- **Per-space containment, then server-only writes.** The cache is per-space, so
-  cross-tenant poisoning is impossible — only a space's own writers can affect
-  its cache. The stamp is the constant `cf-compiled-by:cf-compiler` atom
-  ([`COMPILED_INTEGRITY_ATOM`][c14]): it attests to the **code** that produced
-  the doc (the system compiler), not the user who ran it, so every member of a
-  shared space reads one cache (a per-user stamp made every other member a
-  permanent miss and made their write-backs collide on the label merge). Minting
-  is gated — prepare strips `cf-compiled-by:` atoms from any write not authored
-  by a trusted builtin, and at any path a write by another identity in the same
-  transaction reached — so pattern code cannot stamp a forged doc, nor keep
-  the stamp over a value it chose, before or after the cache writer's write. While
-  compilation is still client-side, the label remains client-asserted at the
-  raw-storage level, so within a space it amounts to self-poisoning (acceptable,
-  and contained by the per-space scope). The end state moves **compilation to the
-  server**: the server becomes the sole acceptor of that write integrity and can
-  attach real attestation data, making the label a hard guarantee — with no
-  change to the read path, which already requires it.
+  data flows between components in a way the runtime does not track.
+  Re-verifying integrity-labeled cache hits costs per-load work, and is
+  redundant once the label is unforgeable (below). Until then a forged label
+  gets bytes that no verifier has checked evaluated, which is an open problem.
+- **Per-space caches, then server-only writes.** The cache is per-space, and
+  only a space's own writers can write it. Poisoning can still cross spaces:
+  replication (below) copies compiled documents out of one space into another,
+  checks their label rather than their bytes, and stamps the copies again. That
+  is an open security problem. The stamp is the constant
+  `cf-compiled-by:cf-compiler` atom ([`COMPILED_INTEGRITY_ATOM`][c14]): it
+  attests to the **code** that produced the doc (the system compiler), not the
+  user who ran it, so every member of a shared space reads one cache (a per-user
+  stamp made every other member a permanent miss and made their write-backs
+  collide on the label merge). Minting is gated — prepare strips
+  `cf-compiled-by:` atoms from any write not authored by a trusted builtin, and
+  at any path a write by another identity in the same transaction reached — so
+  pattern code cannot stamp a forged doc, nor keep the stamp over a value it
+  chose, before or after the cache writer's write. While compilation is still
+  client-side, the label remains client-asserted at the raw-storage level, so
+  any writer of a space can store bytes its source does not produce, and every
+  runtime that loads them from that space evaluates them. That is an open
+  security problem. The end state moves **compilation to the server**: the
+  server becomes the sole acceptor of that write integrity and can attach real
+  attestation data, making the label a hard guarantee — with no change to the
+  read path, which already requires it.
 - **Cross-space closure replication (CT-1687).** Cache docs do not only live
   where they compiled: when a pattern materializes a child piece in another
   space (`Factory.inSpace(...)`), the runner replicates the child pattern's

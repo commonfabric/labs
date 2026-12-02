@@ -23,8 +23,9 @@ test("sgr builds truecolor codes and is empty for no-op", () => {
   assertEquals(sgr({ bg: [4, 5, 6] }), "\x1b[48;2;4;5;6m");
 });
 
-test("paint wraps and resets; no-op style leaves text untouched", () => {
+test("paint wraps and resets; a no-op style leaves text untouched, as any style does empty text", () => {
   assertEquals(paint("x", {}), "x");
+  assertEquals(paint("", { fg: [1, 2, 3] }), "");
   assertEquals(paint("x", { fg: [1, 2, 3] }), `\x1b[38;2;1;2;3mx${RESET}`);
 });
 

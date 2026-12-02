@@ -105,17 +105,6 @@ All blank by default. Each integration is gated on its `_CLIENT_ID` /
 | Strava | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET` |
 | Airtable | `AIRTABLE_CLIENT_ID`, `AIRTABLE_CLIENT_SECRET` |
 
-### Plaid
-
-| Var | Default | Notes |
-|---|---|---|
-| `PLAID_CLIENT_ID` / `PLAID_SECRET` | _(unset)_ | |
-| `PLAID_ENV` | `sandbox` | `sandbox` \| `production`. |
-| `PLAID_PRODUCTS` | `transactions` | Comma-separated. |
-| `PLAID_COUNTRY_CODES` | `US` | |
-| `PLAID_REDIRECT_URI` | _(unset)_ | Optional. |
-| `PLAID_SYNC_ALL_TRANSACTIONS` | `false` | Sync full history vs. incremental. |
-
 ---
 
 ## Ingest channels

@@ -217,7 +217,7 @@ describe("Topics retraction controls", () => {
     await resolved.pull();
     topic = new PieceController(
       board.pieces(),
-      resolved.key("topics").key(0).resolveAsCell(),
+      resolved.key("topics").key(0).key("topic").resolveAsCell(),
     );
     topicResult = cc.getResult(topic.getCell());
     sinkCancels.push(topicResult.sink(() => {}));

@@ -133,7 +133,12 @@ import {
   type SettlingTracker,
   summarizeNonSettlingWindow,
 } from "./execution.ts";
-import { dirtyFanOutKey, fanOutInstances, keyAtRatchet } from "./fan-out.ts";
+import {
+  dirtyFanOutKey,
+  fanOutInstances,
+  instanceKeyFor,
+  keyAtRatchet,
+} from "./fan-out.ts";
 import { SchedulerGates } from "./gates.ts";
 import {
   buildSchedulerGraphSnapshot,
@@ -1414,14 +1419,35 @@ export class Scheduler {
    * whether it narrows for the arriving principal. A node that never ran
    * has no fan-out record either and is left alone: whether it runs is the
    * pull scheduler's demand decision, and its first run is that probe
-   * whenever it comes. Returns the number of nodes re-armed.
+   * whenever it comes.
+   *
+   * Given `arriving`, the pairs that arrived, each with whether it counts
+   * for the per-session instances of a node (scopes.md §2), a narrowed node
+   * is re-armed only where one of them has an instance on it that is not
+   * current: a pair that does not count has none at a principal the node
+   * runs per session for, and a second session of a principal the node runs
+   * once for finds that principal's instance current. Returns the number of
+   * nodes re-armed.
    */
-  invalidateActionsForDemandRoots(rootIds: readonly string[]): number {
+  invalidateActionsForDemandRoots(
+    rootIds: readonly string[],
+    arriving?: ReadonlyArray<
+      { readonly identity: ScopeKeyIdentity; readonly session: boolean }
+    >,
+  ): number {
     let rearmed = 0;
     // Read from the registry's index by demand root rather than by walking
     // every node: the space server calls this once for each demand key it
     // maps to a piece, and a session on a large space brings thousands.
     for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
+      const fanOut = record.fanOut;
+      if (
+        arriving !== undefined && fanOut?.narrowed === true &&
+        !arriving.some(({ identity, session }) => {
+          const key = instanceKeyFor(fanOut, identity, session);
+          return key !== undefined && !fanOut.clean.has(key);
+        })
+      ) continue;
       if (this.#rearmForNewDemanders(record)) rearmed += 1;
     }
     if (rearmed > 0) this.queueExecution();
@@ -1844,8 +1870,10 @@ export class Scheduler {
    * applied to a demanding pair. A writer with NO fan-out record is
    * current iff clean (it never ran under the serving posture with a
    * principal-bearing demander, or ran unnarrowed); a dirty/never-ran one
-   * is already a runnable seed once live (enter made it live). Returns
-   * the number of writers re-armed. */
+   * is already a runnable seed once live (enter made it live). The
+   * demander demands what each writer writes, which counts it for the
+   * writer's per-session instances (scopes.md §2). Returns the number of
+   * writers re-armed. */
   rearmNotCurrentForDemander(
     address: { space: MemorySpace; id: string; scope: CellScope },
     demander: ScopeKeyIdentity,
@@ -2457,9 +2485,16 @@ export class Scheduler {
         : undefined);
     if (roots === undefined) return false;
     const demanders = this.runtime.serverRunDemandersFor(roots) ?? [];
-    return fanOutInstances(fanOut, demanders).some((candidate) =>
-      candidate.key === instance
+    const writtenIds = new Set(
+      (this.#writeIndex.getSchedulingWrites(action) ?? []).map((write) =>
+        write.id
+      ),
     );
+    return fanOutInstances(
+      fanOut,
+      demanders,
+      this.runtime.serverRunSessionDemandTestFor(roots, writtenIds),
+    ).some((candidate) => candidate.key === instance);
   }
 
   /**

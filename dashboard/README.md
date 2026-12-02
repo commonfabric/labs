@@ -52,6 +52,7 @@ dashboard/
   favicon-artwork.ts  build/test-only SVG source for those favicon copies
   version.ts    the browser/server compatibility version a page reloads on
   dashboard-message.ts  shared message storage and fade timing
+  flaky-fixes.ts  which flaky tests are marked as fixed, and whether they have failed since
   dashboard-header.ts  the page header: identity, shared message, freshness indicator
   render.ts     renderTile(label, view) + the page shell/CSS
   detail-page.ts  the frame, navigation and type a drill-down page starts from
@@ -66,6 +67,7 @@ dashboard/
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
   runner-board.ts  the pools, boxes, and slots the runners page shows, and run colors
+  runner-maximums.ts how many jobs some kinds of runner can run at once
   runner-layout.ts where everything on the runners page's board goes
   runner-physics.ts the heaps and flights of the runners page's balls
   runner-gl.ts     the WebGL drawing of the runners page's balls
@@ -730,7 +732,9 @@ serve the benchmark numbers as JSON (see
 [Benchmark data as JSON](#benchmark-data-as-json)), `/test-selection` holds
 the manifest behind the two test tiles, and `/test-selection/flaky.json` serves
 the tests held back as flaky as JSON (see
-[Flaky tests as JSON](#flaky-tests-as-json)). A page has the width to spell a test's
+[Flaky tests as JSON](#flaky-tests-as-json)), and takes
+[marks of the tests that have been fixed](#marking-a-flaky-test-as-fixed). A
+page has the width to spell a test's
 whole name, so nothing on one has to be abbreviated.
 
 ### Repository pages
@@ -851,15 +855,28 @@ its queue is on the left and its runners are on the right, in boxes:
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels,
   as `runs-on: group: labs` does, is pooled by that group, queued or running.
-- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own, with
-  a place for each job it can run at once when that is 64 or fewer; one that can
-  run more has places as many as it has needed, as a box of autoscaled runners
-  does.
+- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own.
 - GitHub's own runners are one pool, with a box for each set of labels jobs ask
   for, such as `ubuntu-latest`.
 
+A pool whose runners can run a known number of jobs at once says so in its
+heading, as `12 of 300 running`. GitHub's API says how many a larger runner can
+run. `RUNNER_MAXIMUMS`, in `runner-maximums.ts`, says it for pools whose number
+no API the dashboard reads gives, by the pool's heading: `cf-spot`, and
+`GitHub-hosted`, whose boxes share one limit. A name there ending in `*`, as
+`macos-*`, is a smaller limit shared by those of GitHub's own runners with a
+label that starts that way, which the heading gives as well while the pool has a
+box for such labels: `45 of 500 running, including 5 of 50 on macos-*`, where
+the 45 jobs count the 5. A pool with no known number says only how many jobs it
+is running.
+
 A box of runners that are not a machine's has numbered places. A job takes the
-first empty place and keeps it while it runs, so a running job never moves.
+first empty place and keeps it while it runs, so a running job never moves. A
+larger runner's box, or that of autoscaled runners, has a place for each job its
+pool can run at once, when that is known and so many are left of the 512 the
+board gives out to its pools in turn. Any other box, such as one of GitHub's own
+runners, has as many places as it has needed.
+
 Pools and boxes stay where they are, empty if their jobs have gone, until
 keeping them would make the balls smaller or leave a pool off the board. The
 balls are as big as lets every pool fit, from 16 pixels down to 6; pools that do
@@ -1015,9 +1032,9 @@ installation with the same permissions; see [Credentials](#credentials).
 | commit CI Gantt → `/ci-gantt` | job and step timing for every successful main workflow run attached to one commit, linked from run durations in recent commits; the commit wears the green branch's star when the branch is or was at it | `GH_TOKEN` |
 | CI duration history → `/bench?view=ci` | labs and cfs job, shard-group, and end-to-end workflow duration trends. The labs and cfs duration tiles open their repository's view, which charts runs on main rather than the pull request runs the tiles measure | `GH_TOKEN` |
 | CI run Gantt → `/bench?view=gantt` | detailed labs or cfs job phases from `scripts/ci-gantt.ts`, backed by the CI history cache | `GH_TOKEN` |
-| flaky tests | how many tests the test-selection publisher measured disagreeing with themselves often enough to keep off pull requests, read from the newest selection manifest. The headline names what it counts, so it reads `25 flaky tests`, or `no flaky tests` when there are none. The line under it says what the count was drawn from: the span of history a flake share is measured over, which the manifest's `FLAKE_WINDOW_DAYS` dial names, and how long ago the publisher measured. The sparkline plots the count across every available manifest. Which tests they are is on the page behind it, and its tooltip names `/test-selection/flaky.json`, where they are served as JSON with the runs each disagreed across (see [Flaky tests as JSON](#flaky-tests-as-json)). Amber from one, red from ten. Gray with a dash when no manifest is available, the newest readable manifest has an empty corpus, or none of the manifests it looked at can be read, naming the shape it found in that last case. Readable history remains visible when the newest object cannot be read | optional `GH_TOKEN` for publisher activity |
+| flaky tests | how many tests the test-selection publisher measured disagreeing with themselves often enough to keep off pull requests, read from the newest selection manifest. A test that is tentatively fixed is left out of the count (see [Marking a flaky test as fixed](#marking-a-flaky-test-as-fixed)). The headline names what it counts, so it reads `25 flaky tests`, or `no flaky tests` when there are none, or `no unfixed flakes` when every one is tentatively fixed. The line under it says what the count was drawn from: the span of history a flake share is measured over, which the manifest's `FLAKE_WINDOW_DAYS` dial names, and how long ago the publisher measured. While any test is tentatively fixed, it says how many are in place of the span, as in `3 tentatively fixed · 4h old`. The sparkline plots how many tests were held back across every available manifest, the tentatively fixed ones included. Which tests they are is on the page behind it, and its tooltip names `/test-selection/flaky.json`, where they are served as JSON with the runs each disagreed across (see [Flaky tests as JSON](#flaky-tests-as-json)). Amber from one counted test, red from ten. Gray with a dash when no manifest is available, the newest readable manifest has an empty corpus, or none of the manifests it looked at can be read, naming the shape it found in that last case. Readable history remains visible when the newest object cannot be read | optional `GH_TOKEN` for publisher activity |
 | test selection | two shares of the corpus the newest selection manifest would have a pull request run, read from the same manifest: the share of its tests and the share of its test time, as "3.8% tests · 0.5% time". In the share of tests each separately recorded test counts once, however long it takes and however many times a lane repeats it, so a test file that runs whole and is recorded as one test counts as one. In the share of test time each test counts once at the cost the manifest measured for one execution of it, so it does not move when tests are recorded more finely, and what a lane spends opening suites and repeating tests is in neither share. The lanes' budget is a number of seconds, so the share of test time falls as the corpus's test time grows, and how many tests fill the budget depends on what each costs. A corpus with no test time shows a dash for that share. The manifest's packing is built with nothing mandatory, so the shares are the ones a pull request touching no test would get; a real one re-packs against its own diff and spends part of the same budget on what that diff makes mandatory. Amber once that manifest is over eight hours old, because selection quality decays with it, and amber too while the corpus holds a test costing more on its own than a whole lane's budget, since no packing can place one and a pull request then runs it only where its own diff makes it mandatory. Red when a lane's projected work is past the budget the manifest was packed to, and red when the publisher found the cost model that manifest was packed by broken, in which case the tile links to the page's cost model section. Those three take the sub line off the counts of tests and test time, the broken model first and the overrun lane second. The sparkline plots the share of tests across every available manifest, using each manifest's own corpus size. Gray on the same conditions as the flaky tests tile, including an empty latest corpus. A manifest whose lanes name a test its corpus does not hold is read as a broken manifest | optional `GH_TOKEN` for publisher activity |
-| test selection detail → `/test-selection` | the manifest behind both test tiles, at full width: each share beside the counts behind it, of tests and of test time, and the counts of lanes and flaky tests; then every lane against its budget and how many tests it holds, the cost model the lanes were packed by against what they spent (what the publisher found broken in it, how many lanes ran past their bound, and each suite's charges against the manifest before and against what its batches spent), every test held back as flaky with the rate it was measured at, how many days ago it last failed on main or disagreed with itself and anything last ran it, and the newest run it disagreed across, linked to that attempt on GitHub where it ran in continuous integration, and every test no lane can hold. Both tiles link here, the flaky tests tile straight to its flaky section. The page closes by naming `/test-selection/flaky.json`. The page is live: an open copy shows a newly published manifest within about a minute, without reloading | none |
+| test selection detail → `/test-selection` | the manifest behind both test tiles, at full width: each share beside the counts behind it, of tests and of test time, and the counts of lanes and flaky tests; then every lane against its budget and how many tests it holds, the cost model the lanes were packed by against what they spent (what the publisher found broken in it, how many lanes ran past their bound, and each suite's charges against the manifest before and against what its batches spent), every test held back as flaky with the rate it was measured at, how many days ago it last failed on main or disagreed with itself and anything last ran it, and the newest run it disagreed across, linked to that attempt on GitHub where it ran in continuous integration, those tentatively fixed listed apart from the rest, each test marked as fixed beside the commit that fixed it and any failure with that commit since, and every test no lane can hold. Both tiles link here, the flaky tests tile straight to its flaky section, or to the tentatively fixed when there are no others. The page closes by naming `/test-selection/flaky.json` and `/test-selection/flaky/fixes`. The page is live: an open copy shows a newly published manifest within about a minute, without reloading | none |
 | labs coverage debt | the repository's whole uncovered-line count and what a median day does to it, read from the coverage measurements each `main` run writes into the test-run record store (`docs/development/COVERAGE.md`). A day's figure is the mean over every run of that day that measured it in a run attempt that passed, and the tile opens a coverage object only once the run lists say its attempt passed. A run attempt that failed measured through tests that failed or never ran, and reads high by as much as those tests would have covered, which can be thousands of lines. The store does not say whether a run passed, so the tile reads that from the dashboard's shared lists of `deno.yml` runs, which carry each `main` run's latest attempt and how it concluded, or, for an attempt newer than the one those lists hold, from GitHub's record of that run. An attempt that a later attempt of its run replaced is passed over, and so is a re-run of a run created more than a day before the day it is filed under, since it measured an older commit. A day holding an attempt not yet known to have finished, or last read before it was two days old, is charted with what it has and read again on every refresh until neither is true. A day on which no attempt passed has no measurement. The headline is the count the newest qualifying run measured. Under it, a signed rate gives the median day's move over the last three weeks, and how long that pace takes to double the debt, or, for a fall, to clear it, as in `+12 per day, doubles in 9mo`. The chart plots each day's mean over eight weeks with the three weeks highlighted. Its vertical scale uses the highlighted days, so older extremes can extend outside the chart. Amber means that pace doubles the debt within a year; a median rise takes more than half the days in the window, so a day that added debt says nothing on its own. Red means five days have passed with nothing measured: the measurement itself has stopped, and the tile does not stand on a stale number. It goes gray until the window holds a week of days to take a median over. A run whose pattern compile cache missed is passed over, because a cold run reaches branches a warm one does not and reads low. It looks for a landing every five minutes, which costs a listing of the store for each of today and yesterday, and a reading of the shared run lists, when none has happened. The tile's cache file keeps the figure of each object of a day that can still change, so a restart opens only objects that are new; with no usable history in the cache file, as when there is no file or its days are in another format, the first collection reads the shared run list back eight weeks and opens the coverage object of every passing `main` run in them; the figure itself cannot exist until the `main` run for a landed commit has finished and the relay has stored its coverage measurements | `GH_TOKEN` (or `GITHUB_TOKEN`) |
 | production | a direct synthetic HTTP check of the public commonfabric.com site, synthetic HTTP checks of `/_health` on estuary and rapids, plus a name or reachability check for all three and for the bastion, the production and staging shells, the LLM gateway, and the sandbox service. When every host is well the headline counts them up. When a host has nothing behind it at all, the headline names that host, as in `bastion down`, and counts them when there is more than one, as in `2 hosts down`. Otherwise it names the worst condition seen, such as a response time or an HTTP status. Estuary and rapids keep their response times in the body while the tile is green or orange. Commonfabric.com stays out of the body while it is good. Hosts without a health request stay out for as long as they answer, and a red tile drops all the green hosts. Red means the tile found nothing at the other end — a name with no A or AAAA record, a tailnet host the proxy cannot reach, or an HTTP request that never connected — and it also means a server health response other than 200, a health response over 1000 ms, or a commonfabric.com 5xx response. Orange means a health response over 500 ms, a commonfabric.com 4xx response or response over 2500 ms, or a resolver that failed, which leaves the tile unable to say either way. Hosts outside the tailnet are looked up by the dashboard itself. Tailnet hosts go through `PROD_PROXY`, because a dashboard that needs that proxy has no view of Tailscale's MagicDNS. Estuary and rapids are covered there by their health requests. The bastion has no health endpoint, so it gets a SOCKS5 connect that leaves the name for the proxy to resolve. The bastion records that connect in its own logs, so a bastion that answers is left alone for an hour and counts as reachable in between. One that does not answer is asked again on the next refresh, since a connect that reaches nothing leaves nothing behind. With no `PROD_PROXY` set, every host is looked up locally | optional `COMMON_FABRIC_URL`, `ESTUARY_URL`, `RAPIDS_URL`, `BASTION_HOST`, `PROD_PROXY`; `PROD_URL` remains an alias for `ESTUARY_URL` |
 | prod errors | SigNoz trace error rate for one service (errored spans / all spans): last-12h headline, with a per-hour sparkline over the retained trace history (~2 weeks) and the last-12h slice that feeds the headline highlighted. Scoped to `PROD_SERVICE` — the same SigNoz holds staging and one-off perf runs, whose rates are not production's. Gray (not red) when SigNoz is unreachable. Pops out to the SigNoz logs explorer | `SIGNOZ_URL`, `SIGNOZ_API_KEY`; optional `PROD_SERVICE`, `SIGNOZ_UI_URL` for the pop-out |
@@ -1373,13 +1390,16 @@ published manifests; unchanged objects reuse the cached inventory or counts.
 
 ### Flaky tests as JSON
 
-**`/test-selection/flaky.json`** serves the tests the flaky tests tile counts,
-for an agent or a script setting out to fix one. On the deployed dashboard it is
+**`/test-selection/flaky.json`** serves the tests held back as flaky, for an
+agent or a script setting out to fix one. On the deployed dashboard it is
 `https://dashboard.<tailnet>.ts.net/test-selection/flaky.json` (see
 [Deploying](#deploying-stage-gke-tailnet-only)). It reads the newest manifest
-the tiles already hold, so a request costs no GitHub requests. The tile's tooltip
-names it and the test selection page links to it. The response carries `generatedAt`,
-when it was assembled, and `manifest`, which is `null` when the store holds no
+the tiles already hold, so a request costs no GitHub requests unless a test is
+marked as fixed and the manifest holds failures of it that are new to the
+dashboard. The tile's tooltip names it and the test selection page links to it.
+The response carries `generatedAt`,
+when it was assembled, `marking`, which says in words how to mark a test as
+fixed, and `manifest`, which is `null` when the store holds no
 manifest. Otherwise `manifest` gives the `commit` the manifest was built at, its
 `generatedAt`, the `windowDays` a flake share is measured over, and the
 `exclusionRate` past which a test is held back.
@@ -1399,28 +1419,111 @@ Under `tests`, each test held back as flaky has, worst share first:
   was seen disagreeing with itself anywhere, which says how lately it failed
   while its share is still falling. A failure on a pull request or a
   workstation counts only as part of a disagreement, since on its own it may
-  be the change being worked on breaking the test. It is `null` where the
+  be the change being worked on breaking the test. A failure in a run with
+  uncommitted changes is never part of a disagreement, so it does not count
+  here, though it can still count toward the test's score as a failure the
+  test found. It is `null` where the
   manifest does not carry it, which never means the test has not failed: a
   test is held back only for disagreeing with itself;
 - `lastRun`, the last day anything ran it, which is long ago for a test the
   tree no longer holds, or `null` where nothing the publisher still counts
   has run it;
+- `fix`, what the test is marked as fixed by (see
+  [Marking a flaky test as fixed](#marking-a-flaky-test-as-fixed)), or `null`
+  for a test nobody has marked: the `commit` and its `url` on GitHub, when the
+  test was marked (`markedAt`), a `status`, and the `failure` that ended the
+  mark, which is `null` unless `status` is `failed`. `tentative` means that the
+  test has not failed with the fix, so it needs no fixing. `unchecked` means
+  that the dashboard could not place some failure before or after the fix;
 - `disagreements`, the newest ten times it both passed and failed at one
-  commit in one order, newest first. Each gives the `day` of the failing run,
-  the `commit`, the `seed` the runs shuffled their tests by (`null` for
-  declared order), the `failed` run, and the first run that `passed` there.
+  commit in one order, newest first. A run with uncommitted changes is never
+  one of the two runs compared, since it did not run the code at its commit.
+  Each gives the `day` of
+  the failing run, the `commit`, the `seed` the runs shuffled their tests by
+  (`null` for declared order), the `failed` run, and the first run that
+  `passed` there.
   A run gives its `place` (`main`, `pr` or `local`), and for a
   continuous-integration run its `runId`, `runAttempt` and `job`, and the
   `url` of that attempt on GitHub. A run on a workstation gives its place
   alone, so all four are `null`, and so does a run the publisher folded
   before it kept runs. `passed` is `null` where the passing run was folded
-  then.
+  then;
+- `mainFailures`, the newest ten times it failed on `main`, for whatever
+  reason, in the order and shape of `disagreements` without `passed`. A
+  failure in a run that failed fifty tests or more is left out, since it says
+  more about the run than about the test. A failure listed here that the test
+  also passed beside is listed in `disagreements` as well.
 
 `unit`, `flakeShare`, `flakes`, `runs`, `lastFailure` and `lastRun` are `null`
 for a test the manifest holds back without holding it in its corpus. A manifest
 that cannot be read is answered with status 503 and an `error`, the same short
 account of the failure the test selection page gives, in place of `manifest`
 and `tests`.
+
+### Marking a flaky test as fixed
+
+A flaky test stays held back until its flake share has fallen, which takes a
+couple of hundred passing runs after a single disagreement and more after
+several. An agent that has fixed a test marks it as fixed, which tells the
+dashboard that there is nothing left to do about it. The mark changes only what
+the dashboard shows. What continuous integration runs, and what it holds back,
+stay the publisher's decision.
+
+Once the fix has merged, send a `PUT` to **`/test-selection/flaky/fixes`**:
+
+```sh
+curl -X PUT https://dashboard.<tailnet>.ts.net/test-selection/flaky/fixes \
+  -H 'content-type: application/json' \
+  -d '{
+    "commit": "<full hash of the commit on main that fixes the tests>",
+    "tests": [{ "kind": "unit", "member": "memory", "name": "space > writes" }]
+  }'
+```
+
+Each of `tests` is named as `flaky.json` names it, by `kind`, `member`, `name`
+and `variant`, which may be `null` or left out for the default configuration.
+Other fields are ignored, so an entry copied from `flaky.json` serves. The
+response holds the entry of each test marked, as `flaky.json` gives it. Marking
+a test again replaces its mark. All of the tests are marked or none is. A
+request that is refused is answered with one of these:
+
+| Status | Meaning |
+|--|--|
+| 400 | the body is not JSON, or does not hold a full hash and at least one test |
+| 404 | some of the tests, which `tests` in the response lists, are not held back as flaky |
+| 409 | the commit is not on `main` |
+| 503 | the manifest, GitHub, or the marks could not be read. Sending the same request again later is safe |
+
+A `DELETE` of the same path, with a body holding `tests` alone, withdraws the
+marks of those tests.
+
+A marked test is tentatively fixed until one of two things happens:
+
+- It fails at a commit that contains the fix. The failures considered are its
+  `disagreements` and `mainFailures`, and GitHub says which commits contain
+  which. A failure at a commit without the fix, such as one on a pull request
+  that has not picked it up, leaves the test tentatively fixed. A failure on a workstation is not
+  considered, since the workstation may have held edits that its commit does
+  not. A disagreement counts however many other tests failed beside it, as it
+  does toward the test's flake share. The test counts as flaky again from then
+  on, and the page and `flaky.json` name the failure, until the test is marked
+  again.
+- A manifest newer than the one it was marked against no longer holds it back
+  as flaky. The mark is forgotten, so a test that is held back again later is an
+  ordinary flaky test. A manifest with no tests at all forgets nothing.
+
+While GitHub cannot say whether some failure's commit contains the fix, the test
+counts as flaky, and the dashboard asks again each time it reads the marks. A
+commit that GitHub does not hold cannot be placed, and counts in the same way
+without being asked about again. The dashboard remembers each answer for as
+long as it runs. Asking needs a GitHub credential,
+as `GH_TOKEN` or the GitHub App gives.
+
+The marks are kept in `fabric-wall-flaky-fixes.json` under the dashboard cache
+directory, so they outlast a deploy when that directory is on a volume that
+does. If that file cannot be read, the tile turns gray, the page lists
+every test as not marked and says so, and `flaky.json` is answered with status
+503.
 
 ### What the GitHub figure covers
 
@@ -1889,7 +1992,7 @@ it.
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
-| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, or the runtime benchmark history, it removes the temporary files beside that file that interrupted writes left behind. |
+| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, or the runtime benchmark history, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
 | `PROD_SERVICE` | prod errors, dau | the `service.name` production reports under in SigNoz, which both trace-reading tiles scope to. Defaults to `toolshed-production`. A name outside `[A-Za-z0-9._-]` is ignored, since it lands inside a query expression. |
 

@@ -15,20 +15,25 @@ import type {
 import { parseCfLinkToSigil } from "../sqlite/cf-link-codec.ts";
 import {
   COLLECTION_META_TABLE,
+  indexedCollectionDeclaration,
   type IndexedCollectionDescriptor,
   indexedCollectionDescriptorOf,
   MEMBER_COLUMN,
   MEMBER_DEPS_TABLE,
+  recordedIndexedCollectionDeclaration,
   SOURCE_COLUMN,
   TARGET_COLUMN,
 } from "./definition.ts";
 import {
+  type ColumnAffinity,
+  columnAffinitySql,
   type IndexedColumnValue,
   type MemberRows,
   moveMemberRows,
   projectMember,
   refreshMemberRows,
   sameMemberRows,
+  storedColumnValues,
 } from "./maintenance.ts";
 import {
   indexedCollectionRegistry,
@@ -360,7 +365,8 @@ export class IndexedCollectionMaintainer {
       const opened = await this.#open(collection);
       if (
         opened === undefined ||
-        JSON.stringify(opened.descriptor) === collection.declaration
+        indexedCollectionDeclaration(opened.descriptor) ===
+          collection.declaration
       ) {
         return;
       }
@@ -502,8 +508,8 @@ export class IndexedCollectionMaintainer {
    * Queues `event` for `collection` and waits for its transaction to end.
    *
    * A serving runtime commits in waves. A wave carries the transactions that
-   * ended together, a commit may write one database only, and a wave that is
-   * refused takes every transaction in it along. So the events of a space go
+   * ended together, and a commit may write one database only, so a wave
+   * defers the transactions that write any other. The events of a space go
    * one at a time, each after the wave of the one before has settled, and an
    * event whose transaction a wave withdrew is owed again. Once the
    * maintainer is disposed, its handlers are cancelled, so an event whose
@@ -531,7 +537,7 @@ export class IndexedCollectionMaintainer {
         void settlement.then((verdict) => {
           settle();
           if (verdict.error) {
-            this.#owe(collection, event);
+            this.#owe(collection, event, verdict.error.rerunOwed);
           } else {
             collection.withdrawn = 0;
           }
@@ -548,11 +554,17 @@ export class IndexedCollectionMaintainer {
    * the event carried. Past `WITHDRAWALS_OWED_AGAIN` withdrawals with no
    * transaction landing between them, what is owed waits for the drain the
    * next write to the space starts: a refusal that repeats is not one to
-   * answer by asking again.
+   * answer by asking again. A transaction `deferred` behind another
+   * database's write was not refused, and does not count as withdrawn.
    */
-  #owe(collection: CollectionState, event: MaintenanceEvent): void {
+  #owe(
+    collection: CollectionState,
+    event: MaintenanceEvent,
+    deferred = false,
+  ): void {
     if (this.#disposed) return;
-    const again = ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
+    const again = deferred ||
+      ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
     if (!again) {
       logger.warn("maintenance-withdrawn", () => [collection.handle.id]);
     }
@@ -602,14 +614,16 @@ export class IndexedCollectionMaintainer {
     // A declaration's record is written through the handle as well.
     const release = this.#hold([opened.handle]);
     try {
-      const declaration = JSON.stringify(opened.descriptor);
-      const recorded = await provider.sqliteQuery(
+      const declaration = indexedCollectionDeclaration(opened.descriptor);
+      const { rows: [row] } = await provider.sqliteQuery(
         opened.db,
         `SELECT value FROM ${COLLECTION_META_TABLE} WHERE key = 'declaration'`,
       );
-      const [row] = recorded.rows as { value?: unknown }[];
-      if (row?.value === declaration) collection.declaration = declaration;
-      if (this.#disposed || row?.value === declaration) return;
+      const recorded = recordedIndexedCollectionDeclaration(
+        (row as { value?: unknown } | undefined)?.value,
+      );
+      if (recorded === declaration) collection.declaration = declaration;
+      if (this.#disposed || recorded === declaration) return;
       await this.#dispatch(collection, { record: "migrating", declaration });
       const { rows } = await provider.sqliteQuery(
         opened.db,
@@ -761,6 +775,13 @@ export class IndexedCollectionMaintainer {
           kind,
           this.#memberCell(previous, tx),
         );
+        // `previous` holds what the database stores, and the affinity each
+        // column showed on it, so the member is compared, and written, in
+        // that form.
+        rows.values = storedColumnValues(
+          rows.values,
+          previous.affinities ?? [],
+        );
         if (rows.member !== previous.member) {
           // A member added by the transaction that created it was stored
           // under a reference that has since resolved to another cell. Its
@@ -823,7 +844,8 @@ function allMembersSql(descriptor: IndexedCollectionDescriptor): string {
 /**
  * Returns the query that selects every row the collection holds for the
  * members `selection` returns: part `0` carries a member's column values as a
- * JSON list, part `n` a reference of the relation at position `n - 1`, and
+ * JSON list, and as `affinity` the affinity each column shows on them as
+ * another, part `n` a reference of the relation at position `n - 1`, and
  * part `-1` a document the member was read from.
  */
 function memberRowsSql(
@@ -835,17 +857,21 @@ function memberRowsSql(
     return [
       `SELECT '${kind}' AS kind, 0 AS part, ${
         q(MEMBER_COLUMN)
-      } AS member, json_array(${own.columns.map(q).join(", ")}) AS value FROM ${
-        q(own.table)
-      } WHERE ${q(MEMBER_COLUMN)} IN (${selected})`,
+      } AS member, json_array(${
+        own.columns.map(q).join(", ")
+      }) AS value, json_array(${
+        own.columns.map(columnAffinitySql).join(", ")
+      }) AS affinity FROM ${q(own.table)} WHERE ${
+        q(MEMBER_COLUMN)
+      } IN (${selected})`,
       ...own.relations.map((name, at) =>
         `SELECT '${kind}', ${at + 1}, ${q(SOURCE_COLUMN)}, ${
           q(TARGET_COLUMN)
-        } FROM ${q(own.relationTables[name])} WHERE ${
+        }, NULL FROM ${q(own.relationTables[name])} WHERE ${
           q(SOURCE_COLUMN)
         } IN (${selected})`
       ),
-      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc FROM ${
+      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc, NULL FROM ${
         q(MEMBER_DEPS_TABLE)
       } WHERE kind = '${kind}' AND ${q(MEMBER_COLUMN)} IN (${selected})`,
     ];
@@ -860,11 +886,12 @@ function groupMemberRows(
 ): MemberRows[] {
   const members = new Map<string, MemberRows>();
   for (const row of rows) {
-    const { kind, part, member, value } = row as {
+    const { kind, part, member, value, affinity } = row as {
       kind: string;
       part: number;
       member: string;
       value: string;
+      affinity: string;
     };
     const key = `${kind}\n${member}`;
     let entry = members.get(key);
@@ -880,6 +907,7 @@ function groupMemberRows(
     }
     if (part === 0) {
       entry.values = JSON.parse(value) as IndexedColumnValue[];
+      entry.affinities = JSON.parse(affinity) as (ColumnAffinity | null)[];
     } else if (part === -1) {
       entry.deps.push(value);
     } else {

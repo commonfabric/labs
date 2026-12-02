@@ -29,6 +29,13 @@ test("performance view URLs share one canonical route and translate sort modes",
   );
 });
 
+test("only the runtime view's URL carries the choice of key benchmarks", () => {
+  const keyOnly = { ...state, keyOnly: true };
+  assertStringIncludes(performanceViewHref("runtime", keyOnly), "&amp;key=1");
+  assert(!performanceViewHref("ci", keyOnly).includes("key="));
+  assert(!performanceViewHref("runtime", state).includes("key="));
+});
+
 test("performance view navigation marks one stable-size selector active", () => {
   const html = performanceViewNav("ci", state);
 

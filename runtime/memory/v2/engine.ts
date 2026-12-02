@@ -95,6 +95,7 @@ import {
 import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
+import { prefixRange } from "./prefix-range.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -3449,17 +3450,17 @@ export type PendingStreamEventDoc = {
   eventWatermark: number;
 };
 
+/** The ids of the stream sidecar docs, as a range of the `head` table's key. */
+const STREAM_ENTRIES_DOC_ID_RANGE = prefixRange(STREAM_ENTRIES_DOC_PREFIX);
+
 /**
  * Scan the space's stream sidecar docs for undelivered events (Phase 3;
- * serving-loop.md §6 step 4). Cost, stated honestly (review 2026-08-11,
- * n1): the head query is a branch-wide scan filtered by the
- * `of:stream-events:` prefix — under SQLite's default collation a LIKE
- * prefix does NOT use the (branch, id, scope_key) primary key — so the
- * scan is bounded by the branch's HEAD COUNT, with a per-sidecar state
- * read on top. And it is not activation-only: the SpaceServer calls it
- * at activation, per drain, at park evaluation, and at wave-close. If
- * head counts make this hot, the fix is an indexed sidecar registry (or
- * `GLOB`/range bounds that can use the PK), not a comment. Entries at
+ * serving-loop.md §6 step 4). The head query reads the range of ids the
+ * `of:stream-events:` prefix selects off the `(branch, id, scope_key)`
+ * primary key, so its cost is bounded by the number of sidecar heads, with
+ * a state read per sidecar on top, and not by the branch's head count. That
+ * matters because it is not activation-only: the SpaceServer calls it at
+ * activation, per drain, at park evaluation, and at wave-close. Entries at
  * or below the watermark — and consequenced entries above it, which a
  * budget-exhausted wave left durable but processed — are excluded by
  * the idempotency rule (events.md §4).
@@ -3472,10 +3473,10 @@ export const selectPendingStreamEventDocs = (
   const heads = engine.prepare(`
 SELECT id, scope_key
 FROM head
-WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
+WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
 `).all({
       branch,
-      prefix: `${STREAM_ENTRIES_DOC_PREFIX}%`,
+      ...STREAM_ENTRIES_DOC_ID_RANGE,
     }) as Array<{ id: string; scope_key: string }>;
   const pending: PendingStreamEventDoc[] = [];
   for (const head of heads) {
@@ -3484,32 +3485,39 @@ WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
       branch,
       scopeKey: head.scope_key,
     });
-    const value = state?.document?.value as StreamEventsDocValue | undefined;
-    // A sidecar holding no log object (an authored creation may store
-    // `null`) holds no pending events.
-    if (!isObjectOrArray(value)) continue;
-    const eventWatermark = typeof value.eventWatermark === "number"
-      ? value.eventWatermark
-      : 0;
-    // Defensive (M1/m4, review 2026-08-11): admission refuses authored
-    // non-array logs, but a derived writer is trusted — a malformed log
-    // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
-    const storedEntries = Array.isArray(value.entries) ? value.entries : [];
-    const entries = storedEntries.filter((entry) =>
-      isObjectOrArray(entry) &&
-      typeof entry.eventId === "string" &&
-      entry.consequenced !== true &&
-      (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
-    );
-    if (entries.length === 0) continue;
-    pending.push({
-      id: head.id,
-      scopeKey: head.scope_key,
-      entries,
-      eventWatermark,
-    });
+    const undelivered = undeliveredStreamEntries(state?.document?.value);
+    if (undelivered.entries.length === 0) continue;
+    pending.push({ id: head.id, scopeKey: head.scope_key, ...undelivered });
   }
   return pending;
+};
+
+/**
+ * The undelivered entries of the stream sidecar doc value `value`, in the
+ * order the log holds them, with the stream's `eventWatermark`: entries
+ * above the watermark, or seq-less, and not yet consequenced (events.md §4).
+ * A value that holds no log object, as an authored creation storing `null`
+ * does, holds none.
+ */
+export const undeliveredStreamEntries = (
+  value: unknown,
+): { entries: StreamEventEntry[]; eventWatermark: number } => {
+  if (!isObjectOrArray(value)) return { entries: [], eventWatermark: 0 };
+  const log = value as StreamEventsDocValue;
+  const eventWatermark = typeof log.eventWatermark === "number"
+    ? log.eventWatermark
+    : 0;
+  // Defensive (M1/m4, review 2026-08-11): admission refuses authored
+  // non-array logs, but a derived writer is trusted — a malformed log
+  // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
+  const storedEntries = Array.isArray(log.entries) ? log.entries : [];
+  const entries = storedEntries.filter((entry) =>
+    isObjectOrArray(entry) &&
+    typeof entry.eventId === "string" &&
+    entry.consequenced !== true &&
+    (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
+  );
+  return { entries, eventWatermark };
 };
 
 /** One retirable effects instance (server-execution v2 Phase 4;
@@ -4522,7 +4530,7 @@ const isUnstampedEffectIntent = (
  *   by the WELL-KNOWN doc id (the id is the declaration — a producer
  *   cannot forget it); derived-class only — an authored write carrying
  *   the sentinel (a client authoring into its own instance,
- *   protocol.md §1's accepted intrusion class) is stored as-is.
+ *   protocol.md §1's intrusion class) is stored as-is.
  *
  * - **nonce dedupe on APPEND-shaped patches** — an appended intent whose
  *   nonce already exists in the STORED instance value is dropped from
@@ -9114,10 +9122,9 @@ const applyCommitTransaction = (
   // rides the consequenced flag alone. The STORED value is the floor,
   // exactly as in the model (`commitWave`'s `let wm =
   // st.eventWatermark`): the recompute never lowers it, so a derived
-  // producer that wrote a too-high watermark is trusted — the accepted
-  // single-deriver threat posture (only the lease holder commits
-  // derived; watermark forgery is protocol.md §1's accepted authored
-  // intrusion, and this is its derived twin).
+  // producer that wrote a too-high watermark is trusted. This is the derived
+  // twin of the watermark forgery that protocol.md §1's threat model records
+  // as an open problem.
   if (commitClass === "derived") {
     maintainStreamEventWatermarks(engine, branch, seq, sessionId, revisions);
   }

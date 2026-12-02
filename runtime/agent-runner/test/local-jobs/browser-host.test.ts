@@ -390,6 +390,23 @@ describe("LocalJobBrowserHost", () => {
       host.close();
     });
 
+    it("says which sessions hold the person's account data", async () => {
+      const host = new LocalJobBrowserHost();
+      const stream = reader(host.attach());
+      const operation = { action: "reload" } as const;
+      host.perform({ session: "a", holdsAccount: true, operation });
+      host.perform({ session: "b", operation });
+
+      expect(await stream.next()).toMatchObject({
+        data: { id: "1", session: "a", holdsAccount: true, operation },
+      });
+      expect((await stream.next())?.data).toEqual({
+        id: "2",
+        session: "b",
+        operation,
+      });
+    });
+
     it("settles each session's operation when the host answers it, in whatever order", async () => {
       const host = new LocalJobBrowserHost();
       const stream = reader(host.attach());

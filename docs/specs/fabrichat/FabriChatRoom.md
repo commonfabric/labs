@@ -63,12 +63,9 @@ which `spaceMembers()` reads, and from the profiles `participants` lists ahead
 of the authors. Only a member can read the list, and a profile lives in its
 owner's own space, so a reader that space refuses reads no owner from it. So
 `members` is derived per user: each user reads an instance of their own,
-derived under their own access, which every session of theirs shares. The
-deprecated `participantEntries` and `participantPrincipals` are computed from
-`members`, per user as well.
+derived under their own access, which every session of theirs shares.
 
-The contract's derived `PerUser` values are `members`, `participantEntries`
-and `participantPrincipals`.
+The contract's derived `PerUser` value is `members`.
 
 The room's `[UI]` keeps its composer's state, the drafts, the reply and the
 attachments being composed, in `PerSession` values of its own, so two

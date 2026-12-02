@@ -15,7 +15,7 @@ import type {
   TokenClass,
 } from "../model.ts";
 import { flattenStructure } from "../model.ts";
-import { linesFromClasses } from "./classes.ts";
+import { classesFromLines, linesFromClasses } from "./classes.ts";
 import { lineIndexOf } from "../lines.ts";
 import { structureSource } from "./structure.ts";
 import type { Language } from "./language.ts";
@@ -145,11 +145,11 @@ function layer(syntax: TemplateSyntax, host: Language): Language {
 
     ...(prepare === undefined ? {} : { prepare: () => prepare.call(host) }),
 
-    parseDocument(text, fileName) {
+    parseDocument(text, fileName, midFile) {
       const scan = syntax.scan(text);
       const marks = marksOf(text, scan.regions, numbers);
       const hidden = hide(text, scan.regions, marks);
-      const document = host.parseDocument(hidden, hostName(fileName));
+      const document = host.parseDocument(hidden, hostName(fileName), midFile);
       return {
         ...reveal(document, text, scan.regions, marks, hidden, numbers),
         text,
@@ -157,7 +157,7 @@ function layer(syntax: TemplateSyntax, host: Language): Language {
       };
     },
 
-    highlightLines(text, fileName) {
+    highlightLines(text, fileName, midFile) {
       const scan = syntax.scan(text);
       const hidden = hide(
         text,
@@ -167,7 +167,7 @@ function layer(syntax: TemplateSyntax, host: Language): Language {
       return overlay(
         text,
         scan,
-        host.highlightLines(hidden, hostName(fileName)),
+        host.highlightLines(hidden, hostName(fileName), midFile),
       );
     },
 
@@ -302,18 +302,10 @@ function overlay(
   scan: TemplateScan,
   hostLines: readonly Line[],
 ): Line[] {
-  const classes = new Array<TokenClass | undefined>(text.length);
-  let offset = 0;
-  for (const line of hostLines) {
-    for (const { cls, text: spanText } of line.spans) {
-      if (cls !== "plain" && cls !== "whitespace") {
-        classes.fill(cls, offset, offset + spanText.length);
-      }
-      offset += spanText.length;
-    }
-    offset++;
-  }
-  if (offset !== text.length + 1) {
+  const classes = classesFromLines(hostLines).map<TokenClass | undefined>((
+    cls,
+  ) => cls === "plain" || cls === "whitespace" ? undefined : cls);
+  if (classes.length !== text.length) {
     throw new Error("The host's lines do not reconstruct the hidden source");
   }
   for (const { start, end } of scan.regions) {

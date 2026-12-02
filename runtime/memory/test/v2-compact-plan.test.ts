@@ -180,6 +180,48 @@ describe("planCompaction", () => {
     });
   });
 
+  it("selects a document whose id is the ACL document's in other letter case", async () => {
+    await withStore((db, engine) => {
+      const variant = `of:${ACL.slice("of:".length).toUpperCase()}`;
+      applyCommit(engine, {
+        sessionId: "s:b",
+        commit: commit(1, [{ op: "set", id: variant, value: { value: 0 } }]),
+      });
+      applyCommit(engine, {
+        sessionId: "s:b",
+        commit: commit(2, [{ op: "set", id: variant, value: { value: 1 } }]),
+      });
+
+      const report = planCompaction(db, { selection: { prefixes: ["of:"] } });
+
+      expect(report.instances.matched).toBe(2);
+      expect(report.largest.map((plan) => plan.id).sort()).toEqual(
+        [C, variant].sort(),
+      );
+    });
+  });
+
+  it("selects the documents under a prefix that ends in a character past U+FFFF", async () => {
+    await withStore((db, engine) => {
+      const id = "of:\u{1F600}a";
+      applyCommit(engine, {
+        sessionId: "s:b",
+        commit: commit(1, [{ op: "set", id, value: { value: 0 } }]),
+      });
+      applyCommit(engine, {
+        sessionId: "s:b",
+        commit: commit(2, [{ op: "set", id, value: { value: 1 } }]),
+      });
+
+      const report = planCompaction(db, {
+        selection: { prefixes: ["of:\u{1F600}"] },
+      });
+
+      expect(report.instances.matched).toBe(1);
+      expect(report.largest.map((plan) => plan.id)).toEqual([id]);
+    });
+  });
+
   it("keeps the newest n rows under --keep-last, materializing the oldest kept patch", async () => {
     await withStore((db) => {
       const report = planCompaction(db, {

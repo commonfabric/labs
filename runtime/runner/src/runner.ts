@@ -68,6 +68,7 @@ import {
   patternFromFrame,
   popFrame,
   pushFrameFromCause,
+  resultLoadSchemaFor,
 } from "./builder/pattern.ts";
 import { settleSpaceAccessChanges } from "./builder/space-access-change.ts";
 import {
@@ -153,6 +154,7 @@ import { MAP_INPUT_SCHEMA } from "./builtins/map.ts";
 import {
   areNormalizedLinksSame,
   createSigilLinkFromParsedLink,
+  declaresOpaqueReference,
   getDerivedInternalCell,
   getDerivedInternalCellLink,
   getMetaCell,
@@ -3228,8 +3230,10 @@ export class Runner {
   #releasingServedResult = false;
 
   /**
-   * Registrations a run installed in a transaction refused for a stale basis,
-   * by result document. The run keeps such a registration, but its graph read
+   * Registrations a run installed in a transaction that did not land, by
+   * result document: one refused for a stale basis, whose registration is
+   * kept, or one refused or withdrawn otherwise whose registration has a
+   * lifetime of its own. The run keeps such a registration, but its graph read
    * setup writes that never landed, and a winner's writes do not stand in for
    * all of them: a nested child whose scope is not `space` has instances only
    * this runtime writes. The next run of the same result retires the
@@ -5793,7 +5797,14 @@ export class Runner {
     // principal's proof chain creates for that principal. Each fails closed
     // for reclassification, and is logged, since nothing else shows it: only
     // a serving runtime, whose writes reach the store as the wave's `derived`
-    // commit, records a creator other than its own identity.
+    // commit, records a creator other than its own identity. The child is
+    // logged at `info`, since on a client every participant but the parent's
+    // creator instantiates such children; the other two lose the record of a
+    // piece's own creator, and are logged at `warn`. It records none
+    // naming the serving runtime's own identity, which commit preparation
+    // refuses: a parent can carry that record when a runtime keyed as the
+    // service, but not serving, created it, and the refusal would otherwise
+    // fail every commit that instantiates one of its children.
     if (
       !PatternManager.isKeylessPatternIdentity(entryRef.identity) &&
       this.#runtime.experimental.pieceCreatorRecord === true &&
@@ -5802,17 +5813,23 @@ export class Runner {
           meta: ignoreReadForScheduling,
         }) === undefined
     ) {
-      const creator = this.#pieceCreatorFor(tx, resultCell, validationOptions);
-      const clientIdentity = tx.getCfcState().clientIdentity;
+      const { clientIdentity, servingIdentity } = tx.getCfcState();
+      const proposed = this.#pieceCreatorFor(tx, resultCell, validationOptions);
+      const creator = proposed === servingIdentity ? undefined : proposed;
       if (
         creator !== undefined && clientIdentity !== undefined &&
         creator !== clientIdentity
       ) {
-        logger.warn("piece-creator-record-skipped", () => [
+        const message = () => [
           `piece ${resultCell.getAsNormalizedFullLink().id} records no ` +
           `creator: it would name ${creator}, and this client's commit ` +
           `may record only its own identity, ${clientIdentity}`,
-        ]);
+        ];
+        if (validationOptions.parentPieceRootId !== undefined) {
+          logger.info("piece-creator-record-skipped", message);
+        } else {
+          logger.warn("piece-creator-record-skipped", message);
+        }
       } else if (creator !== undefined) {
         resultCell.withTx(tx).setMetaRaw(
           "creator",
@@ -10776,31 +10793,30 @@ export class Runner {
     // exception: the re-run that follows reuses what is already there. A wave
     // withdrawing the transaction after accepting it releases the registration
     // too, because the runs of its nodes are withdrawn with the transaction and
-    // a later setup of the same result starts nothing while it stands.
+    // a later setup of the same result starts nothing while it stands. The next
+    // run of the result retires a registration left standing.
     if (installedCancel !== undefined) {
       const startedCancel = installedCancel;
-      tx.addCommitCallback((settledTx, result) => {
-        if (!result.error) {
-          const settlement = waveSettlementOf(settledTx) ??
-            waveSettlementOf(tx);
-          void settlement?.then(({ error }) => {
-            if (error) this.releaseChild(resultCell, startedCancel);
-          });
-          return;
-        }
+      const retire = (reuse: boolean) => {
         if (
-          isConflictRejection(result.error) ||
-          isStorageTransactionInconsistent(result.error)
+          (reuse || !this.releaseChild(resultCell, startedCancel)) &&
+          this.#cancels.get(docKey) === startedCancel
         ) {
-          if (this.#cancels.get(docKey) === startedCancel) {
-            this.#registrationsInstalledByRefusedRuns.set(
-              docKey,
-              startedCancel,
-            );
-          }
+          this.#registrationsInstalledByRefusedRuns.set(docKey, startedCancel);
+        }
+      };
+      tx.addCommitCallback((settledTx, { error }) => {
+        if (error) {
+          retire(
+            isConflictRejection(error) ||
+              isStorageTransactionInconsistent(error),
+          );
           return;
         }
-        this.releaseChild(resultCell, startedCancel);
+        const settlement = waveSettlementOf(settledTx) ?? waveSettlementOf(tx);
+        void settlement?.then((verdict) => {
+          if (verdict.error) retire(false);
+        });
       });
     }
 
@@ -11578,19 +11594,36 @@ export class Runner {
    * already. The argument and each linked document are read, and named, as
    * `identity`, so a scoped argument is read in the instance that identity's
    * setup reads.
+   *
+   * With `schema`, the schema setup validates the argument under, a link at a
+   * position that schema declares opaque is left unnamed too: the pattern
+   * holds it as a reference it does not read through, and setup judges it as
+   * a link. A resume passes the schema of the pattern it starts; a setup that
+   * stages the argument under another pattern's schema passes none, since the
+   * slot it judges may not be opaque there.
    */
   async #syncStoredArgumentLinkTargets(
     argumentCell: Cell<unknown>,
     identity?: ScopeKeyIdentity,
+    schema?: JSONSchema,
   ): Promise<void> {
     const home = argumentCell.getAsNormalizedFullLink();
     const targets: Cell<unknown>[] = [];
-    const collect = (value: unknown): void => {
+    // The schema at a path keeps a reference it ends on, and names its
+    // definitions by the root's.
+    const declaredOpaque = (path: readonly string[]): boolean =>
+      schema !== undefined &&
+      declaresOpaqueReference(
+        ContextualFlowControl.getSchemaAtPath(schema, [...path]),
+        isObjectOrArray(schema) ? schema.$defs : undefined,
+      );
+    const collect = (value: unknown, path: readonly string[]): void => {
       const link = parseLink(value, argumentCell);
       if (link !== undefined) {
         if (
           link.space === home.space &&
-          (link.scope ?? "space") === (home.scope ?? "space")
+          (link.scope ?? "space") === (home.scope ?? "space") &&
+          !declaredOpaque(path)
         ) {
           targets.push(
             this.#runtime.getCellFromLink({ ...link, schema: undefined }),
@@ -11602,9 +11635,12 @@ export class Runner {
       // inside a `FabricInstance` held in the stored argument is never named
       // here, and setup's proof over it reads a cold document.
       if (!isKeyableObjectOrArray(value)) return;
-      for (const key in value) collect(value[key]);
+      for (const key in value) collect(value[key], [...path, key]);
     };
-    collect(argumentCell.withTx(this.#familyReadTx(identity)).getRawUntyped());
+    collect(
+      argumentCell.withTx(this.#familyReadTx(identity)).getRawUntyped(),
+      [],
+    );
     const syncNamed = (cells: readonly Cell<unknown>[]): Promise<void> =>
       Promise.all(
         cells.map((cell) =>
@@ -12204,9 +12240,13 @@ export class Runner {
     );
     planTx.abort("resume node plans: read-only resolution");
 
-    // Sync all the previously computed results.
+    // Sync all the previously computed results, as far as the pattern reads
+    // them: a position its author declared opaque is a reference the pattern
+    // holds unread, and the documents such references name are not loaded.
     if (pattern.resultSchema !== undefined) {
-      cells.push(resultCell.asSchema(pattern.resultSchema));
+      cells.push(
+        resultCell.asSchema(resultLoadSchemaFor(pattern.resultSchema)),
+      );
     }
 
     // If the result has a UI and it wasn't already included in the result
@@ -12306,6 +12346,7 @@ export class Runner {
           schema: undefined,
         }),
         identity,
+        pattern.argumentSchema,
       );
       logger.time(argumentLinksStart, "start", "resumeArgumentLinksSync");
     }

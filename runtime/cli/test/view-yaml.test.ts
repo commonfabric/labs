@@ -35,6 +35,169 @@ function classesOf(lines: readonly Line[], token: string): Set<TokenClass> {
   return classes;
 }
 
+test("yaml: a block scalar that is the whole document holds unindented lines, up to a document marker", () => {
+  for (const header of ["--- |", "|", "--- >-", "--- !t &x |", "--- |2"]) {
+    const indent = header === "--- |2" ? "  " : "";
+    const lines = yamlHighlightLines(
+      [header, `${indent}# text`, `${indent}k: v`, "---", "# note", "k: 1"]
+        .join("\n"),
+    );
+
+    assertEquals(classesOf(lines, "# text"), new Set(["string"]), header);
+    assertEquals(classesOf(lines, "k: v"), new Set(["string"]), header);
+    assertEquals(classesOf(lines, "# note"), new Set(["comment"]), header);
+    assertEquals(classesOf(lines, "1"), new Set(["number"]), header);
+    assertEquals(
+      classesOf(
+        yamlHighlightLines(`${header}\n  text\n # less\n`),
+        "# less",
+      ),
+      new Set(["comment"]),
+      header,
+    );
+  }
+});
+
+test("yaml: a document's indentation starts over after its marker", () => {
+  const lines = yamlHighlightLines("k: &x\n--- |\n# text\n");
+
+  assertEquals(classesOf(lines, "# text"), new Set(["string"]));
+});
+
+test("yaml: a block scalar after an unclosed flow collection holds its lines", () => {
+  const lines = yamlHighlightLines("on: [push\nrun: |\n  # text\nk: 1\n");
+
+  assertEquals(classesOf(lines, "# text"), new Set(["string"]));
+});
+
+test("yaml: a block scalar continues after a less indented template tag", () => {
+  for (const tag of ["{{- if .x }}", "  {{- end }}", "{% if x %}"]) {
+    for (const first of ["    go", tag]) {
+      const lines = yamlHighlightLines(
+        ["a:", "  b: |", first, tag, "    # text", "  # note", "  c: 1"]
+          .join("\n"),
+      );
+
+      assertEquals(classesOf(lines, "# text"), new Set(["string"]), tag);
+      assertEquals(classesOf(lines, "# note"), new Set(["comment"]), tag);
+      assertEquals(classesOf(lines, "c"), new Set(["propertyName"]), tag);
+    }
+  }
+});
+
+test("yaml: a misplaced block scalar header leaves the lines after it as they are", () => {
+  for (
+    const before of ["k: 1\n|", "jobs:\n  a: 1\n>-", "on: [push\nrun: |"]
+  ) {
+    const lines = yamlHighlightLines(`${before}\nj: 2\n# note\n`);
+
+    assertEquals(classesOf(lines, "# note"), new Set(["comment"]), before);
+    assertEquals(classesOf(lines, "2"), new Set(["number"]), before);
+  }
+});
+
+test("yaml: a block scalar's lines are those its header or first line indents", () => {
+  const explicit = yamlHighlightLines("k: |2\n    a\n  # text\n # note\n");
+  const empty = yamlHighlightLines("a: |\nb:\n  # note\n  c: 1\n");
+  const quoted = yamlHighlightLines('- "k": |\n    a\n  # note\n  l: 1\n');
+  const anchored = yamlHighlightLines("- &x k: |\n    a\n  # note\n  l: 1\n");
+
+  assertEquals(classesOf(explicit, "# text"), new Set(["string"]));
+  for (const lines of [explicit, empty, quoted, anchored]) {
+    assertEquals(classesOf(lines, "# note"), new Set(["comment"]));
+  }
+  assertEquals(classesOf(empty, "c"), new Set(["propertyName"]));
+});
+
+test("yaml: a template tag in a comment is a keyword to the end of its line", () => {
+  for (
+    const tag of [
+      '{{ fail "}}" }} why',
+      "{{- end -}}",
+      "{% if x %}",
+      "{# a",
+      "{{ a\r",
+    ]
+  ) {
+    for (const before of ["", "k: v ", "k: v\n  w "]) {
+      const source = `${before}# 🦊 ${tag}`;
+      const lines = yamlHighlightLines(source);
+      const last = lines.at(-1)!;
+
+      assertEquals(verbatim(lines), source);
+      assertEquals(classesOf(lines, "# 🦊 "), new Set(["comment"]), source);
+      assertEquals(classesOf(lines, tag), new Set(["keyword"]), source);
+      assertEquals(
+        last.spans.map((span) => span.col),
+        last.spans.map((_, index) =>
+          [...last.spans.slice(0, index).map((span) => span.text).join("")]
+            .length
+        ),
+      );
+    }
+  }
+  const quoted = yamlHighlightLines('k: "{{ x }}"\n');
+  assertEquals(classesOf(quoted, '"{{ x }}"'), new Set(["string"]));
+
+  const workflow = yamlHighlightLines("# on ${{ github.ref }}\n");
+  assertEquals(
+    classesOf(workflow, "# on ${{ github.ref }}"),
+    new Set(["comment"]),
+  );
+});
+
+test("yaml: a cloud-init header is a keyword only where a file starts", () => {
+  const headers = (source: string) =>
+    yamlHighlightLines(source).map((line) => line.spans[0]?.cls);
+
+  assertEquals(headers("#cloud-config\r\n# a"), ["keyword", "comment"]);
+  assertEquals(headers("#Cloud-Config-archive x"), ["keyword"]);
+  assertEquals(headers("\n#cloud-config"), [undefined, "keyword"]);
+  assertEquals(
+    headers("## template: jinja\n#cloud-config\n#cloud-config"),
+    ["keyword", "keyword", "comment"],
+  );
+  assertEquals(headers("##template:jinja"), ["keyword"]);
+  assertEquals(headers("# a\n#cloud-config"), ["comment", "comment"]);
+  assertEquals(headers("# cloud-config\n# template: x"), [
+    "comment",
+    "comment",
+  ]);
+  assertEquals(headers("k: 1\n## template: x"), ["propertyName", "comment"]);
+  assertEquals(headers("## Template: x"), ["keyword"]);
+  assertEquals(
+    yamlHighlightLines("\uFEFF## template: x\n  #cloud-config\n# a").map((
+      line,
+    ) => line.spans.at(-1)?.cls),
+    ["keyword", "keyword", "comment"],
+  );
+  assertEquals(headers("k: 1\n\n#cloud-config"), [
+    "propertyName",
+    undefined,
+    "comment",
+  ]);
+});
+
+test("yaml: a tab at the start of a block scalar's line is text", () => {
+  const lines = yamlHighlightLines("k: |\n  \techo\n  # text\n# note\n");
+
+  assertEquals(classesOf(lines, "\techo"), new Set(["string"]));
+  assertEquals(classesOf(lines, "# text"), new Set(["string"]));
+  assertEquals(classesOf(lines, "# note"), new Set(["comment"]));
+});
+
+test("yaml: a collection in an explicit key's value is indented from its own start", () => {
+  const sequence = yamlHighlightLines("? k\n: - a\n  - |\n    # text\n");
+  const mapping = yamlHighlightLines("? k\n: j: a\n  l: |\n    # text\n");
+  const scalar = yamlHighlightLines("? k\n: one\n  two\n# note\n");
+
+  assertEquals(classesOf(sequence, "# text"), new Set(["string"]));
+  assertEquals(classesOf(mapping, "l"), new Set(["propertyName"]));
+  assertEquals(classesOf(mapping, "# text"), new Set(["string"]));
+  assertEquals(classesOf(scalar, "two"), new Set(["string"]));
+  assertEquals(classesOf(scalar, "# note"), new Set(["comment"]));
+});
+
 test("yaml: path matching recognizes yml and yaml", () => {
   assertEquals(languageForFile("config.yaml").id, "yaml");
   assertEquals(

@@ -29,7 +29,7 @@ export interface TopicsLift {
   /** Declaring module, relative to the program root. */
   readonly module: string;
 
-  /** Whether the lift produces the board's pivot or reads it per topic. */
+  /** Whether the lift derives something for the board or runs per topic. */
   readonly role: "producer" | "consumer";
 }
 

@@ -678,7 +678,7 @@ forged owner can only turn an ABSENT `dbOwner()` resolution into a present
 one — every structural failure the evaluator enforces (strict-if-present,
 `min` anchors, unique integrity subjects, malformed nodes) is
 owner-independent — and the read side re-resolves the owner from the handle
-cell, never from a writer's claim. Residual (accepted): a mid-session server
+cell, never from a writer's claim. Open problem: a mid-session server
 swap new→old behind one host could admit one relaxed write that neither side
 evaluates; no-laundering still ran runner-side, and the read side still
 re-derives.

@@ -10,11 +10,10 @@ end-to-end privacy guarantee.
 
 **The production environment is currently a test-net. Builders and operators can
 log into servers and access user data.** Enforcement has known gaps and
-deliberate development shortcuts. Our goal is to exclude ourselves from that
-access: run in confidential compute, release protected keys only to verified
-execution environments, and operate and update the service without an
-administrative back door. This roadmap describes intended work, not completed
-guarantees.
+development shortcuts. Our goal is to exclude ourselves from that access: run in
+confidential compute, release protected keys only to verified execution
+environments, and operate and update the service without an administrative back
+door. This roadmap describes intended work, not completed guarantees.
 
 The roadmap has two successive milestones:
 

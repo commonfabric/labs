@@ -25,9 +25,12 @@ import type {
   IMemorySpaceAddress,
   StorageNotification,
 } from "./storage/interface.ts";
+import { getTransactionReadActivities } from "./storage/transaction-inspection.ts";
 
 /** Observed renderer reads, directly writable bindings, and visible handlers. */
 export type ViewRenderReads = {
+  /** Whether another viewer may replay these observations at the same roots. */
+  shareable: boolean;
   reads: IMemorySpaceAddress[];
   shallowReads: IMemorySpaceAddress[];
   bindings: IMemorySpaceAddress[];
@@ -77,6 +80,7 @@ export class ViewRenderWalkMemo {
   }>();
   #keysByReader = new Map<Action, string>();
   #walked = 0;
+  #render: ViewRenderReads | undefined;
 
   constructor(identity: ScopeKeyIdentity) {
     this.#index = new SchedulerTriggerIndex(() => identity);
@@ -90,27 +94,34 @@ export class ViewRenderWalkMemo {
     return { walked: this.#walked, size: this.#entries.size };
   }
 
-  get(key: string): WalkedCell | undefined {
-    return this.#entries.get(key)?.cell;
+  /** The complete result while every cell contributing to it is still valid. */
+  get render(): ViewRenderReads | undefined {
+    return this.#render;
+  }
+
+  /** Replays a cached cell, indexing a peer's identity-free reads locally. */
+  get(key: string, peer?: ViewRenderWalkMemo): WalkedCell | undefined {
+    const own = this.#entries.get(key);
+    if (own !== undefined || peer === undefined) return own?.cell;
+    const other = peer.#entries.get(key)?.cell;
+    if (!other?.shareable) return undefined;
+    this.#indexCell(key, other);
+    return other;
   }
 
   set(key: string, cell: WalkedCell): void {
     this.#walked++;
     this.#delete(key);
-    const { entities } = this.#index.addActionReads(
-      cell.reader,
-      sortAndCompactPaths(cell.reads),
-      sortAndCompactPaths(cell.shallowReads, false),
-    );
-    this.#entries.set(key, { cell, entities });
-    this.#keysByReader.set(cell.reader, key);
+    this.#indexCell(key, cell);
   }
 
-  /** Forgets every cell whose key the latest walk did not reach. */
-  retainOnly(reached: ReadonlySet<string>): void {
-    for (const key of [...this.#entries.keys()]) {
+  /** Keeps the complete result under the dependencies of its reached cells. */
+  finish(reached: ReadonlySet<string>, render: ViewRenderReads): void {
+    for (const key of this.#entries.keys()) {
       if (!reached.has(key)) this.#delete(key);
     }
+    // A notification during a read can already have removed a reached cell.
+    this.#render = this.#entries.size === reached.size ? render : undefined;
   }
 
   /** Forgets every cell whose reads the notification's changes touch. */
@@ -132,14 +143,26 @@ export class ViewRenderWalkMemo {
   }
 
   clear(): void {
+    this.#render = undefined;
     this.#entries.clear();
     this.#keysByReader.clear();
     this.#index.clear();
   }
 
+  #indexCell(key: string, cell: WalkedCell): void {
+    const { entities } = this.#index.addActionReads(
+      cell.reader,
+      sortAndCompactPaths(cell.reads),
+      sortAndCompactPaths(cell.shallowReads, false),
+    );
+    this.#entries.set(key, { cell, entities });
+    this.#keysByReader.set(cell.reader, key);
+  }
+
   #delete(key: string): void {
     const entry = this.#entries.get(key);
     if (entry === undefined) return;
+    this.#render = undefined;
     this.#entries.delete(key);
     this.#keysByReader.delete(entry.cell.reader);
     this.#index.removeActionFromEntities(entry.cell.reader, entry.entities);
@@ -149,7 +172,8 @@ export class ViewRenderWalkMemo {
 /**
  * Reads only the visible tree and its component-declared property
  * projections. With a memo, a cell the memo holds is taken from it; every
- * other cell is read and recorded there.
+ * other cell is read and recorded there. A peer memo can supply a cell
+ * whose own observations and references belong entirely to the space.
  */
 export function collectViewRenderReads(
   runtime: Runtime,
@@ -157,6 +181,7 @@ export function collectViewRenderReads(
   view: ViewInterest,
   identity: ScopeKeyIdentity,
   memo?: ViewRenderWalkMemo,
+  peer?: ViewRenderWalkMemo,
 ): ViewRenderReads {
   const reads: IMemorySpaceAddress[] = [];
   const shallowReads: IMemorySpaceAddress[] = [];
@@ -180,15 +205,17 @@ export function collectViewRenderReads(
   };
 
   const reached = new Set<string>();
+  let shareable = true;
 
   function visitCell(link: NormalizedFullLink, key: string): void {
     if (reached.has(key)) return;
     reached.add(key);
-    let cell = memo?.get(key);
+    let cell = memo?.get(key, link.space === space ? peer : undefined);
     if (cell === undefined) {
       cell = walkCell(runtime, link, identity);
       memo?.set(key, cell);
     }
+    if (!cell.shareable || link.space !== space) shareable = false;
     addReads(reads, seenReads, cell.reads, cell.readKeys);
     addReads(
       shallowReads,
@@ -212,8 +239,9 @@ export function collectViewRenderReads(
     };
     visitCell(link, linkKey(link));
   }
-  memo?.retainOnly(reached);
-  return { reads, shallowReads, bindings, streams };
+  const render = { reads, shallowReads, bindings, streams, shareable };
+  memo?.finish(reached, render);
+  return render;
 }
 
 /**
@@ -313,12 +341,33 @@ function walkCell(
       runtime.getCellFromLink(link, rendererVDOMSchema, tx).get(),
     );
     const log = txToReactivityLog(tx);
+    // Identity checks include raw reads that scheduling omits, such as CFC
+    // verifier reads. The resolver records dependencies on the slots it
+    // follows and on missing targets in the scheduler log.
+    const inSpace = (
+      address: { space: string; scope?: string; scopeKey?: string },
+    ) =>
+      address.space === link.space &&
+      (address.scope === undefined || address.scope === "space") &&
+      (address.scopeKey === undefined || address.scopeKey === "space");
+    let shareable = inSpace(link) && children.every(inSpace) &&
+      bindings.every(inSpace) && streams.every(inSpace) &&
+      log.reads.every(inSpace) && log.shallowReads.every(inSpace);
+    if (shareable) {
+      for (const read of getTransactionReadActivities(tx)) {
+        if (!inSpace(read)) {
+          shareable = false;
+          break;
+        }
+      }
+    }
     return {
       reads: log.reads,
       shallowReads: log.shallowReads,
       bindings,
       streams,
       children,
+      shareable,
       reader: newReader(),
       readKeys: log.reads.map(addressKey),
       shallowReadKeys: log.shallowReads.map(addressKey),

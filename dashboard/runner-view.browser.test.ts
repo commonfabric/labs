@@ -145,7 +145,7 @@ function boardOf(
     problems?: readonly string[];
   } = {},
 ): Board {
-  return buildBoard(jobs, runners, [], (runId) => pulls.get(runId), problems);
+  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), problems);
 }
 
 const noOutcome = (): Outcome | undefined => undefined;

@@ -51,10 +51,10 @@ it may be unreachable right now. A client then shows the person with a neutral
 placeholder, and never with a name from anywhere else. The message itself, and
 whether it is verified, don't depend on reading the profile.
 
-## Prerequisite
+## Reading one another's profiles
 
 Showing people from their profiles assumes that a room's members can read one
-another's profiles. A profile space's access list decides that, and whether
-profile spaces should be readable by collaborators by default is an open
-question in [shared profile space](../shared-profile-space.md). FabriChat needs
-the answer to be yes for anyone who shares a room.
+another's profiles. A profile space's access list decides that. The list a new
+profile's space is created with grants everyone access, as [shared profile
+space](../shared-profile-space.md#profile-space-identity) says, so anyone who
+shares a room can read it.

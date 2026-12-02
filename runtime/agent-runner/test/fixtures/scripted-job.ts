@@ -53,6 +53,7 @@ export const scriptedJob = (
         engine: new CfHarnessEngine({
           ...options,
           runState: options.engine!.getRunState(),
+          browsing: options.engine!.browsing,
           workspaceHostPath: workspace,
           sandboxRuntime: {
             describe: () => ({

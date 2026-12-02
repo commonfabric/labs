@@ -83,6 +83,13 @@ const continuationRefusal = ({ runState, transcript = [] }: {
       `continue run ${runState.runId} has no recorded system-prompt inputs`,
     );
   }
+  if (
+    runState.browses !== undefined && runState.cfcModelContext === undefined
+  ) {
+    return new Error(
+      `continue run ${runState.runId} browsed, and nothing labels its transcript`,
+    );
+  }
   const boundary = inspectHarnessTranscriptPairing(transcript).safeBoundary;
   if (
     !transcript.slice(0, boundary).some((message) =>
@@ -171,6 +178,7 @@ export const NEXT_RUN_STATE_FIELDS = {
   cfcPolicySnapshotPath: sourceRunEvidence,
   policyTrace: sourceRunEvidence,
   policyTracePath: sourceRunEvidence,
+  browses: carriedContext,
   cfcModelContext: carriedContext,
   observedImageFrames: {
     kind: "excluded",

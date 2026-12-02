@@ -410,6 +410,7 @@ describe("piece-library", () => {
       "this value; reading what it has stored, which may be stale.";
     const space = "did:key:z6Mk-served-space";
     const cell = {
+      path: [],
       getAsNormalizedFullLink: () => ({
         space,
         id: "of:fid1:served",
@@ -419,6 +420,9 @@ describe("piece-library", () => {
     };
     let warnings: unknown[][];
     let asked: string[];
+
+    /** Moves the watermark the read subscribed to, once it has. */
+    let advanceWatermark: (seq: number) => void;
     let warn: Stub;
 
     beforeEach(() => {
@@ -432,13 +436,91 @@ describe("piece-library", () => {
     afterEach(() => warn.restore());
 
     /**
+     * A replica that registers the read's view and sends its plans through
+     * `send`, which `pull()` hands the plan observer to.
+     */
+    type ViewReplica = {
+      replica: Record<string, unknown>;
+      registered: Promise<void>;
+      send(plan: Record<string, unknown>): void;
+
+      /** Plays a reconnect that finds the view protocol gone. */
+      dropViews(): void;
+
+      released(): boolean;
+    };
+
+    /** A {@link ViewReplica} whose `set` delivers `atRegistration`, if any. */
+    function viewReplica(
+      atRegistration?: Record<string, unknown>,
+    ): ViewReplica {
+      let observer: ((plans: unknown[]) => void) | undefined;
+      let viewId: string | undefined;
+      let released = false;
+      let supported = true;
+      const registered = Promise.withResolvers<void>();
+      const send = (fields: Record<string, unknown>) =>
+        observer?.([{
+          id: viewId,
+          revision: 1,
+          generation: 1,
+          eligibleActions: [],
+          pieces: [],
+          ...fields,
+        }]);
+      return {
+        replica: {
+          supportsViewReplication: () => {
+            asked.push("views");
+            return Promise.resolve(true);
+          },
+          viewReplicationSupported: () => supported,
+          acquireViewInterests: () => ({
+            nextRevision: () => 1,
+            set: (views: { id: string }[]) => {
+              viewId = views[0].id;
+              if (atRegistration !== undefined) send(atRegistration);
+              registered.resolve();
+              return Promise.resolve(true);
+            },
+            release: () => {
+              released = true;
+            },
+          }),
+          subscribeViewPlans: (next: (plans: unknown[]) => void) => {
+            observer = next;
+            return () => {
+              observer = undefined;
+            };
+          },
+        },
+        registered: registered.promise,
+        send,
+        dropViews: () => {
+          supported = false;
+          observer?.([]);
+        },
+        released: () => released,
+      };
+    }
+
+    /**
      * Pulls through a connection whose server reports `head` and answers a
-     * request for its authored boundary with `authored`.
+     * request for its authored boundary with `authored`, over `replica`,
+     * which by default has no view protocol. The watermark the read waits on
+     * stays at zero, and `watched` settles once the read subscribes to it.
      */
     function pull(
       serverExecution: boolean,
-      head: number | undefined,
+      head: number | undefined | (() => Promise<number>),
       authored: () => Promise<number | undefined>,
+      replica: Record<string, unknown> = {
+        supportsViewReplication: () => {
+          asked.push("views");
+          return Promise.resolve(false);
+        },
+      },
+      watched?: PromiseWithResolvers<void>,
     ): Promise<void> {
       const pieces = {
         runtime: {
@@ -447,25 +529,40 @@ describe("piece-library", () => {
             open: () => ({
               serverHeadSeq: () => {
                 asked.push("head");
-                return Promise.resolve(head);
+                return typeof head === "function"
+                  ? head()
+                  : Promise.resolve(head);
               },
               serverAuthoredSeq: () => {
                 asked.push("authored");
                 return authored();
               },
-              replica: {
-                supportsViewReplication: () => {
-                  asked.push("views");
-                  return Promise.resolve(false);
-                },
-              },
+              replica,
             }),
           },
+          getCellFromLink: () => ({
+            sink: (callback: (value: { seq: number }) => void) => {
+              asked.push("watermark");
+              advanceWatermark = (seq) => callback({ seq });
+              callback({ seq: 0 });
+              watched?.resolve();
+              return () => {
+                asked.push("watermark cancelled");
+              };
+            },
+          }),
         },
         getSpace: () => space,
       };
       return pullServed(pieces as never, cell as never);
     }
+
+    /** What a read of a space whose worker reached its heap limit warns. */
+    const HEAP_STOPPED =
+      "This space is not being served: its serving worker was stopped " +
+      "after its heap reached its limit, and the space is served again " +
+      "only when a commit or a pattern-lifecycle verb names it. Reading " +
+      "what the server has stored, which may be stale.";
 
     it("asks nothing of a deployment that does not serve the piece", async () => {
       await pull(false, 1, () => Promise.resolve(undefined));
@@ -477,7 +574,7 @@ describe("piece-library", () => {
     it("pulls without waiting when the server reports no head", async () => {
       await pull(true, undefined, () => Promise.resolve(undefined));
 
-      expect(asked).toEqual(["head", "views"]);
+      expect(asked).toEqual(["views", "head"]);
       expect(warnings).toEqual([[NO_VIEWS]]);
     });
 
@@ -488,7 +585,7 @@ describe("piece-library", () => {
         () => Promise.reject(new UnreportedAuthoredBoundaryError()),
       );
 
-      expect(asked).toEqual(["head", "authored", "views"]);
+      expect(asked).toEqual(["views", "head", "authored"]);
       expect(warnings).toEqual([
         [
           "The serving server does not report authored commit boundaries; " +
@@ -499,13 +596,140 @@ describe("piece-library", () => {
       ]);
     });
 
-    it("throws any other failure to read the authored boundary, and pulls nothing", async () => {
+    it("throws any other failure to read the authored boundary, and warns of nothing", async () => {
       await expect(
         pull(true, 3, () => Promise.reject(new Error("the session closed"))),
       ).rejects.toThrow("the session closed");
 
-      expect(asked).toEqual(["head", "authored"]);
+      expect(asked).toEqual(["views", "head", "authored"]);
       expect(warnings).toEqual([]);
+    });
+
+    it("releases the view it registered when reading the authored boundary fails", async () => {
+      const views = viewReplica();
+
+      await expect(
+        pull(
+          true,
+          3,
+          () => Promise.reject(new Error("the session closed")),
+          views.replica,
+        ),
+      ).rejects.toThrow("the session closed");
+
+      expect(views.released()).toBe(true);
+    });
+
+    it("waits for neither the serving runtime nor a settled plan when the view's registration says the space is unserved, and warns that what it reads may be stale", async () => {
+      const views = viewReplica({ unserved: "heap-limit" });
+
+      await pull(true, 3, () => Promise.resolve(2), views.replica);
+
+      expect(asked).toEqual(["views", "head", "authored"]);
+      expect(warnings).toEqual([[HEAP_STOPPED]]);
+      expect(views.released()).toBe(true);
+    });
+
+    it("stops waiting for the serving runtime when a plan says the space is unserved during that wait, and warns that what it reads may be stale", async () => {
+      const views = viewReplica();
+      const watched = Promise.withResolvers<void>();
+
+      const pulling = pull(
+        true,
+        3,
+        () => Promise.resolve(2),
+        views.replica,
+        watched,
+      );
+      await watched.promise;
+      views.send({ unserved: "heap-limit" });
+      await pulling;
+
+      expect(asked).toEqual([
+        "views",
+        "head",
+        "authored",
+        "watermark",
+        "watermark cancelled",
+      ]);
+      expect(warnings).toEqual([[HEAP_STOPPED]]);
+      expect(views.released()).toBe(true);
+    });
+
+    it("goes on waiting for the serving runtime, as against a server with no views, when a reconnect drops the view protocol during that wait", async () => {
+      const views = viewReplica();
+      const watched = Promise.withResolvers<void>();
+
+      const pulling = pull(
+        true,
+        3,
+        () => Promise.resolve(2),
+        views.replica,
+        watched,
+      );
+      await watched.promise;
+      views.dropViews();
+      expect(asked).not.toContain("watermark cancelled");
+      advanceWatermark(2);
+      await pulling;
+
+      expect(asked).toEqual([
+        "views",
+        "head",
+        "authored",
+        "watermark",
+        "watermark cancelled",
+      ]);
+      expect(warnings).toEqual([[NO_VIEWS]]);
+      expect(views.released()).toBe(true);
+    });
+
+    it("waits for no watermark when a plan says the space is unserved while the server's head is being read", async () => {
+      const views = viewReplica();
+      const headAsked = Promise.withResolvers<void>();
+      const headAnswer = Promise.withResolvers<number>();
+
+      const pulling = pull(
+        true,
+        () => {
+          headAsked.resolve();
+          return headAnswer.promise;
+        },
+        () => Promise.resolve(2),
+        views.replica,
+      );
+      await headAsked.promise;
+      views.send({ unserved: "heap-limit" });
+      headAnswer.resolve(3);
+      await pulling;
+
+      expect(asked).toEqual(["views", "head", "authored"]);
+      expect(warnings).toEqual([[HEAP_STOPPED]]);
+    });
+
+    it("names the reason it was given for a space unserved for a reason it does not know", async () => {
+      const views = viewReplica({ unserved: "maintenance" });
+
+      await pull(true, 3, () => Promise.resolve(2), views.replica);
+
+      expect(warnings).toEqual([[
+        "This space is not being served (`maintenance`). Reading what the " +
+        "server has stored, which may be stale.",
+      ]]);
+    });
+
+    it("warns of nothing for a read the serving runtime settled", async () => {
+      const views = viewReplica({ settled: true });
+
+      await pull(
+        true,
+        undefined,
+        () => Promise.resolve(undefined),
+        views.replica,
+      );
+
+      expect(warnings).toEqual([]);
+      expect(views.released()).toBe(true);
     });
   });
 

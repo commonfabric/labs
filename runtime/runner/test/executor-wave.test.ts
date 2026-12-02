@@ -45,6 +45,7 @@ import {
   executionLeaseHolder,
 } from "@commonfabric/memory/v2/execution-lease";
 import { selectSchedulerBasisRows } from "@commonfabric/memory/v2/scheduler-basis";
+import { table } from "@commonfabric/memory/sqlite/schema";
 import {
   commitPreconditionValueHash,
   decodeMemoryBoundary,
@@ -388,6 +389,86 @@ describe("stage D seal-into-wave", () => {
     await runtime.dispose();
     await storageManager.close();
     await server.close();
+  });
+
+  it("commits one database and requeues another database's event for the next wave", async () => {
+    const lease = await liveLease();
+    const sink = new EngineWaveCommitSink({
+      engineFor: () => engine,
+      sessionId: lease.holder,
+      sqliteAttachmentsFor: (target, operations, keys) =>
+        server.attachWaveCommitSqliteDbs(engine, target, operations, keys),
+    });
+    const databases = ["first", "second"].map((name) => ({
+      id: `of:wave-sqlite-${name}-${crypto.randomUUID()}`,
+      tables: { notes: table({ body: "text" }) },
+    }));
+    const cells = ["first", "second"].map((name) =>
+      runtime.getCell<{ value: number }>(space, `wave-sqlite-${name}`)
+    );
+    await Promise.all(cells.map((cell) => cell.sync()));
+    /** Seals the event that writes one row and its companion cell. */
+    const write = async (index: number) => {
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, {
+        actionId: `sqlite/${index}`,
+        kind: "event-handler",
+        eventId: `sqlite-event-${index}`,
+      });
+      cells[index].withTx(tx).set({ value: index });
+      tx.recordSqliteWrite(space, {
+        op: "sqlite",
+        db: databases[index],
+        sql: "INSERT INTO notes (body) VALUES ('filed')",
+      });
+      expect((await tx.commit().settled).error).toBeUndefined();
+    };
+    const firstWave = newWave({ lease });
+    runtime.installSealDestination(firstWave);
+    await write(0);
+    await write(1);
+    runtime.clearSealDestination();
+
+    const first = await firstWave.commitWave(sink);
+    await firstWave.settled();
+    expect(first.aborted).toBeUndefined();
+    expect(first.committedEventIds).toEqual(["sqlite-event-0"]);
+    expect(first.requeuedEventIds).toEqual(["sqlite-event-1"]);
+    expect(
+      Engine.readState(engine, { id: cells[0].getAsNormalizedFullLink().id }),
+    )
+      .not.toBeNull();
+    expect(
+      Engine.readState(engine, { id: cells[1].getAsNormalizedFullLink().id }),
+    ).toBeNull();
+
+    await takeFromStore(...cells);
+    const secondWave = newWave({ lease });
+    runtime.installSealDestination(secondWave);
+    await write(1);
+    runtime.clearSealDestination();
+    const second = await secondWave.commitWave(sink);
+    await secondWave.settled();
+    expect(second.aborted).toBeUndefined();
+    expect(second.committedEventIds).toEqual(["sqlite-event-1"]);
+    expect(second.requeuedEventIds).toEqual([]);
+    for (const db of databases) {
+      const { attachments, detach } = server.attachWaveCommitSqliteDbs(
+        engine,
+        space,
+        [{ op: "sqlite", db, sql: "SELECT body FROM notes" }],
+        new Map([[0, "space"]]),
+      );
+      try {
+        const alias = attachments.get(db.id)!;
+        expect(
+          engine.database.prepare(`SELECT body FROM "${alias}".notes`).all(),
+        )
+          .toEqual([{ body: "filed" }]);
+      } finally {
+        detach();
+      }
+    }
   });
 
   it("refuses a seal destination off the flag", async () => {
@@ -5108,7 +5189,7 @@ describe("stage D seal-into-wave", () => {
     await wave2.settled();
     expect(outcome2.dispositions[0]).toEqual({ kind: "dropped" });
     expect(outcome2.requeuedEventIds).toEqual([]);
-    // The forged/raced authored value stands (accepted threat model).
+    // The forged/raced authored value stands (protocol.md §1's open problem).
     const stored = Engine.readState(engine, { id: wmLink.id });
     expect(stored?.document).toEqual({ value: { seq: 999 } });
   });

@@ -34,7 +34,7 @@
 // and names the parent's creator for a child; the store rule here also
 // refuses a session's record naming anyone but its principal. It refuses
 // more than #87 does and stores nothing new. A runtime on a client, behind
-// the default-off `pieceCreatorRecord`, then records none where #87 records
+// the default-on `pieceCreatorRecord`, then records none where #87 records
 // another principal (`#setupInternal` in the runner). The store's ruling
 // states both.
 

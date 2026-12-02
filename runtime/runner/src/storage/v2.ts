@@ -1758,29 +1758,49 @@ export function selectorSchemaForLink(
   const interned = internSchema(schema);
   let remembered = selectorSchemasForLinks.get(interned);
   if (remembered === undefined) {
-    remembered = internSchema(withoutOuterHandles(interned));
+    const selected = withoutOuterHandles(interned);
+    remembered = selected === false ? false : internSchema(selected);
     selectorSchemasForLinks.set(interned, remembered);
   }
   return remembered;
+}
+
+/** Whether `schema`'s outermost handle is a write-only one. */
+function isWriteOnlyHandle(schema: JSONSchema): boolean {
+  return isObjectOrArray(schema) &&
+    ContextualFlowControl.getAsCellKind(
+        ContextualFlowControl.getAsCellValues(schema).at(0),
+      ) === "writeonly";
 }
 
 /**
  * Helper for `selectorSchemaForLink()`, which returns `schema` rebuilt
  * without its outermost handle boundary, at its root and at the root of each
  * `anyOf`/`oneOf` branch.
+ *
+ * A write-only handle reads nothing, so it asks for nothing of the target but
+ * the document: a write through the handle needs the document it lands in,
+ * and nothing that document links to. At the root that is `false`, the
+ * selector of a document under no schema. A union branch that is one is left
+ * out, and a union left with no branch is `false` as well.
  */
-function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj {
+function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj | false {
+  if (isWriteOnlyHandle(schema)) return false;
   const unwrapped = unwrapOuterHandle(schema);
+  let emptied = false;
   const branches = (key: "anyOf" | "oneOf"): Partial<JSONSchemaObj> => {
     const list = unwrapped[key];
     if (!Array.isArray(list)) return {};
+    const read = list.filter((branch) => !isWriteOnlyHandle(branch));
+    if (read.length === 0 && list.length > 0) emptied = true;
     return {
-      [key]: list.map((branch) =>
+      [key]: read.map((branch) =>
         isObjectOrArray(branch) ? unwrapOuterHandle(branch) : branch
       ),
     };
   };
-  return { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  const rebuilt = { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  return emptied ? false : rebuilt;
 }
 
 /** `schema` with its outermost `asCell` boundary removed, if it has one. */
@@ -3109,6 +3129,10 @@ export class StorageManager implements IStorageManager {
           : new Error("memory replica route replaced");
       }
     };
+    // An abort of the route while this open is under way closes what it has
+    // dialed. Once a session is handed off the replica owns its connection,
+    // and closes it itself after ending the session on the server, which a
+    // close made here first would cut off; so the listener goes then.
     const activeClients = new Set<SessionConnection>();
     const closeActiveClients = (): void => {
       for (const client of activeClients) {
@@ -3204,8 +3228,10 @@ export class StorageManager implements IStorageManager {
       }
 
       // Do not reuse the bootstrap session for replica work: both it and the
-      // replica allocate localSeq from 1.
+      // replica allocate localSeq from 1. The session is resumed below, and
+      // is ended on the server meanwhile so that it is not client demand.
       activeClients.delete(normal.client);
+      await normal.session.endOnServer();
       await normal.client.close();
       assertCurrentRoute();
       const bootstrap = track(
@@ -3252,6 +3278,7 @@ export class StorageManager implements IStorageManager {
         }
       } finally {
         activeClients.delete(bootstrap.client);
+        await bootstrap.session.endOnServer();
         await bootstrap.client.close();
       }
 
@@ -3266,8 +3293,8 @@ export class StorageManager implements IStorageManager {
       );
       return handOff(resumed);
     } finally {
+      routeSignal.removeEventListener("abort", closeActiveClients);
       if (!completed) {
-        routeSignal.removeEventListener("abort", closeActiveClients);
         await Promise.allSettled(
           [...activeClients].map((client) => client.close()),
         );
@@ -8371,6 +8398,29 @@ export class SpaceReplica
       confirmed.seq <= this.#completeThroughSeq;
   }
 
+  /** ISpaceReplica.holdsStoredValue. */
+  holdsStoredValue(
+    id: URI,
+    scope?: CellScope,
+    identity?: ScopeKeyIdentity,
+  ): boolean {
+    const key = this.#docKeyOf({ id, scope }, identity);
+    const record = this.#docs.get(key);
+    if (
+      record === undefined || record.pending.length > 0 ||
+      record.confirmed.localFold === true
+    ) {
+      return false;
+    }
+    const delivered = this.#delivered.get(key);
+    // An accepted whole write stamps the version it promotes, a wave's
+    // included, and a later accepted patch replaces that version with one
+    // that carries no stamp.
+    return record.confirmed.acceptedWhole === true ||
+      (delivered !== undefined && record.confirmed.seq <= delivered.seq) ||
+      holdsImmutableContent(id, scope, record);
+  }
+
   /** Whether an optimistic local write for this doc is still pending — not
    *  yet promoted into the confirmed mirror (a parked accept keeps it
    *  pending until its marker arrives; CT-1927). */
@@ -8681,6 +8731,11 @@ export class SpaceReplica
         resolved = undefined;
       }
       if (resolved !== undefined) {
+        // Ended on the server first, so a server that ends a closed
+        // session's demand stops counting it as client demand now: a session
+        // whose connection only closes stays demand there for its detach
+        // grace, as one that may come back.
+        await resolved.session.endOnServer();
         // Closing the client rejects every in-flight request (pulls/watch
         // refreshes) with a ConnectionError and closes the session's watch
         // view — the generic drain for any open watch, not just the two views
@@ -13641,6 +13696,11 @@ export class SpaceReplica
    * earlier: `integrateStoreWrites()` is what moves either. A scope the
    * identity cannot resolve keys by name, which no store address
    * matches, so it is not served here either.
+   *
+   * The read is integrated as a `pull`, as `#pullFromStore()` integrates
+   * one: it is the replica's first load of the document, and nothing wrote
+   * it. A subscriber that follows writes, as the indexed-collection
+   * maintainer does, tells the two apart by that.
    */
   #readThroughOnMiss(
     id: URI,
@@ -13657,7 +13717,7 @@ export class SpaceReplica
     if (this.#docs.has(key) || this.#storeAbsences.has(key)) return;
     const upsert = read({ id, scopeKey: instance });
     if (upsert === undefined) return;
-    this.#integrateReadThrough([upsert], "integrate");
+    this.#integrateReadThrough([upsert], "pull");
   }
 
   /**

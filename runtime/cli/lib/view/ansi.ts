@@ -46,7 +46,7 @@ export function sgr(style: Style): string {
 /** Wrap `text` in the given style, resetting afterwards. */
 export function paint(text: string, style: Style): string {
   const open = sgr(style);
-  if (open === "") return text;
+  if (open === "" || text === "") return text;
   return `${open}${text}${RESET}`;
 }
 

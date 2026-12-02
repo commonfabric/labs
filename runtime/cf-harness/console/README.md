@@ -71,13 +71,16 @@ shared host, a tailnet with an access policy — and not behind a public address
   its identity can write to: the DID of one `cf space create` makes, or the
   legacy name of one that already exists. `assign_slug` composes the URL a
   person opens from the API URL, the space's DID, and the slug.
-- **A connected model provider.** The provider preference lives in
+- **A model provider.** The provider preference lives in
   `$CF_HARNESS_HOME/config.json` and its credentials in
   `$CF_HARNESS_HOME/auth.json`, both written by `cf-harness config set` and
   `cf-harness auth`. `CF_HARNESS_HOME` defaults to `$HOME/.cf-harness`. For
   `openai-compatible-gateway`, the key comes from `CF_HARNESS_API_KEY` or
-  `OPENAI_API_KEY` instead; for `openai-codex`, the server preflights the stored
-  credential and refuses to start when it is not connected.
+  `OPENAI_API_KEY` instead. For `openai-codex`, the server starts whether or not
+  the credential is connected. It refuses a task while none is, naming
+  `cf-harness auth`, and reads the store again for each task, so the task after
+  `cf-harness auth login openai-codex` runs without a restart. Its `model.auth`
+  health row reports the credential's status as last observed.
 - **A model credential.** For `openai-compatible-gateway`, `CF_HARNESS_API_KEY`
   or `OPENAI_API_KEY`; a turn started without one fails on its first model call
   rather than at startup, because the key is read per request.

@@ -2971,7 +2971,6 @@ interface CFGoogleOAuthElement extends CFHTMLElement {}
 interface CFOAuthElement extends CFHTMLElement {}
 interface CFCanvasElement extends CFHTMLElement {}
 interface CFDraggableElement extends CFHTMLElement {}
-interface CFPlaidLinkElement extends CFHTMLElement {}
 interface CFPieceElement extends CFHTMLElement {}
 interface CFIFrameElement extends CFHTMLElement {}
 interface CFVoiceInputElement extends CFHTMLElement {}
@@ -3063,11 +3062,6 @@ interface CFCanvasAttributes<T> extends CFHTMLAttributes<T> {
   "width"?: string | number;
   "height"?: string | number;
   "oncf-canvas-click"?: EventHandler<any>;
-}
-
-interface CFPlaidLinkAttributes<T> extends CFHTMLAttributes<T> {
-  "$auth"?: any;
-  "products"?: string[];
 }
 
 interface CFGoogleOAuthAttributes<T> extends CFHTMLAttributes<T> {
@@ -5460,10 +5454,6 @@ declare global {
       "cf-oauth": CFDOM.DetailedHTMLProps<
         CFOAuthAttributes<CFOAuthElement>,
         CFOAuthElement
-      >;
-      "cf-plaid-link": CFDOM.DetailedHTMLProps<
-        CFPlaidLinkAttributes<CFPlaidLinkElement>,
-        CFPlaidLinkElement
       >;
       "cf-webhook": CFDOM.DetailedHTMLProps<
         CFWebhookAttributes<CFWebhookElement>,

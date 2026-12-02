@@ -1141,5 +1141,5 @@ makes its own, and the room pattern makes none.
   other than a list: while it is one, `receive` keeps nothing and leaves the
   value as it is, so delivery stops until something puts a list back. It can
   also add an entry `receive` cannot read, such as a link into a space no
-  sender may read, which can make every delivery fail. A loom share inbox,
-  granting the same access, accepts the same.
+  sender may read, which can make every delivery fail. A loom share inbox
+  grants the same access and has the same problems.

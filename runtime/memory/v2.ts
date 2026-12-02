@@ -2186,6 +2186,15 @@ export type SessionSync = {
   more?: true;
 };
 
+/**
+ * Why no serving loop serves a space (`ViewPlan.unserved`). `heap-limit`: the
+ * worker that served the space alone reached its heap limit, and the space is
+ * placed on another only when a commit that would start a tenure is admitted
+ * for it or a pattern-lifecycle verb names it. A reader takes a reason it
+ * does not know as the same fact, with that reason.
+ */
+export type UnservedReason = "heap-limit";
+
 /** Local execution eligibility for one current renderer interest. */
 export type ViewPlan = {
   id: string;
@@ -2198,6 +2207,17 @@ export type ViewPlan = {
    * derived for them.
    */
   settled?: true;
+
+  /**
+   * While no serving loop serves the view's space and none will start for
+   * the view: why not (`Server.setSpaceUnserved()`). Nothing settles the
+   * view's demand meanwhile, so a client waiting on the serving loop for it
+   * stops waiting and takes what the store holds, which may be stale. A plan
+   * without the field, after one with it, says the space may be served
+   * again. A server that does not set the field leaves such a view with no
+   * plan from the serving loop at all.
+   */
+  unserved?: UnservedReason;
 
   eligibleActions: string[];
   pieces: { id: string; scope: CellScope; patternIdentity?: string }[];

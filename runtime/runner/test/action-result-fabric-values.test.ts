@@ -14,8 +14,10 @@ import {
 
 import { Runtime } from "../src/runtime.ts";
 import type { RuntimeProgram } from "../src/harness/types.ts";
-import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
-import { TEST_MEMORY_SERVER_AUTH } from "./memory-v2-test-utils.ts";
+import {
+  EmulatedStorageManager,
+  newLoopbackServer,
+} from "../src/storage/v2-emulate.ts";
 
 const signer = await Identity.fromPassphrase("action result FabricValues");
 const space = signer.did();
@@ -156,7 +158,10 @@ describe("action results use FabricValue legality", () => {
   let coldReader: Runtime;
 
   beforeEach(() => {
-    server = new MemoryV2Server.Server(TEST_MEMORY_SERVER_AUTH);
+    // The loopback authorizer admits each session as the key that signed it,
+    // as a deployed memory server does, so the store admits the creator
+    // record a runtime writes on the piece it creates.
+    server = newLoopbackServer();
     writerStorage = EmulatedStorageManager.connectTo(server, {
       as: signer,
     });

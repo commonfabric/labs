@@ -13,12 +13,16 @@ import {
   parseDocument,
   prepareGrammar,
 } from "../treesitter/adapter.ts";
-import { pythonGrammar } from "./python.ts";
+import { midFileGrammar, pythonGrammar } from "./python.ts";
+
+const fragmentGrammar = midFileGrammar(pythonGrammar);
 
 export const pythonLanguage: Language = {
   id: "python",
 
   commentLinesAreInert: true,
+
+  docCommentsAreStatements: true,
 
   input: { kind: "text", decoder: utf8Decoder },
 
@@ -41,9 +45,11 @@ export const pythonLanguage: Language = {
 
   prepare: () => prepareGrammar(pythonGrammar),
 
-  parseDocument: (text) => parseDocument(pythonGrammar, text),
+  parseDocument: (text, _fileName, midFile) =>
+    parseDocument(midFile ? fragmentGrammar : pythonGrammar, text),
 
-  highlightLines: (text) => highlightLines(pythonGrammar, text),
+  highlightLines: (text, _fileName, midFile) =>
+    highlightLines(midFile ? fragmentGrammar : pythonGrammar, text),
 
   highlightFullFileOnDiffEdit: true,
 

@@ -840,17 +840,17 @@ async function step(
 }
 
 /**
- * Refreshes the copy after a write and prints the Topic it wrote to, failing
- * when `wrote` does not hold of what reads back.
+ * Refreshes the copy after a write and prints the Topic it wrote to, which
+ * `find` finds in what reads back, failing when `wrote` does not hold of it.
  */
 async function confirm(
   deps: TopicsDeps,
   board: Board,
-  reference: string,
+  find: (read: Read) => Topic | Promise<Topic>,
   wrote: (topic: Topic) => boolean | Promise<boolean>,
   done: (topic: Topic) => string,
 ): Promise<void> {
-  const topic = findTopic(await readTopics(deps, board), reference);
+  const topic = await find(await readTopics(deps, board));
   if (!await wrote(topic)) {
     throw new UnconfirmedWrite(
       `The write settled but does not read back on top/${topic.number}.`,
@@ -887,7 +887,7 @@ async function writeTopic(
       await confirm(
         deps,
         board,
-        target.number,
+        (read) => findTopic(read, target.number),
         (after) => wrote(target, after, repeated),
         () => `${done} top/${target.number}${repeated ? REPEATED : ""}.`,
       );
@@ -1108,7 +1108,7 @@ export async function newAction(
       await confirm(
         deps,
         board,
-        topic,
+        (read) => createdTopic(deps, board, read, topic),
         (created) => created.title === title.trim(),
         (created) =>
           `Created top/${created.number} (${topic})${
@@ -1117,6 +1117,36 @@ export async function newAction(
       );
     },
   );
+}
+
+/**
+ * The Topic among those `read` holds that `addTopic` answered `address` for.
+ * A board that keeps a list answers with the address it names the Topic by.
+ * One that keeps a collection names a Topic by its piece and may answer with
+ * a document that leads to it, so an address that is no Topic's is followed
+ * to its piece.
+ *
+ * @throws Error when the board has no such Topic.
+ */
+async function createdTopic(
+  deps: TopicsDeps,
+  board: Board,
+  read: Read,
+  address: string,
+): Promise<Topic> {
+  const named = lookUp(read, address);
+  if (named !== undefined) return named;
+  const { id } = referenceParts(read.apiUrl, address);
+  const answered = `of:${hashStringForEntityAddress(id)}`;
+  const source = await deps.openDocSource(board);
+  try {
+    const { resolved } = await resolvePieces(source, [answered]);
+    const piece = resolved.get(answered)?.piece;
+    return read.topics.find((topic) => topic.piece === piece) ??
+      findTopic(read, address);
+  } finally {
+    await source.close();
+  }
 }
 
 /** Runs the `comment` command. */
@@ -1266,7 +1296,7 @@ export async function mentionAction(
       await confirm(
         deps,
         board,
-        from.number,
+        (read) => findTopic(read, from.number),
         async (after) => await mentions(after) === (verb === "mention"),
         () =>
           `top/${from.number} ${verb === "mention" ? "now" : "no longer"} ` +

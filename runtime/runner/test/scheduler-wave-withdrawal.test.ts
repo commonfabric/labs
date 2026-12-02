@@ -1,4 +1,5 @@
 import { stub } from "@std/testing/mock";
+import { table } from "@commonfabric/memory/sqlite/schema";
 import { resolveScopeKey } from "@commonfabric/memory/v2";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
@@ -114,6 +115,76 @@ describe("reactive wave withdrawal", () => {
       engineFor: () => engine,
       sessionId: executionLeaseHolder(`service:${space}`),
     });
+
+  it("recomputes a derivation deferred behind another database's write", async () => {
+    const databases = ["first", "second"].map((name) => ({
+      id: `of:deferred-${name}-${crypto.randomUUID()}`,
+      tables: { notes: table({ body: "text" }) },
+    }));
+    const output = runtime.getCell<string>(space, "database-deferred-output");
+    await output.sync();
+    const wave = newWave();
+    let recovering = false;
+    let recovery: WaveAccumulator | undefined;
+    runtime.installSealDestination({
+      seal: (tx) => (recovering ? recovery ??= newWave() : wave).seal(tx),
+    }, {
+      runStamper: (tx, info) =>
+        stampWaveRunContext(tx, {
+          actionId: info.actionId,
+          kind: info.kind,
+        }),
+    });
+    const first = runtime.edit();
+    stampWaveRunContext(first, { actionId: "first", kind: "bookkeeping" });
+    first.recordSqliteWrite(space, {
+      op: "sqlite",
+      db: databases[0],
+      sql: "INSERT INTO notes VALUES ('first')",
+    });
+    expect((await first.commit().settled).error).toBeUndefined();
+    let runs = 0;
+    const derive: Action = (tx) => {
+      runs++;
+      tx.writeValueOrThrow(output.getAsNormalizedFullLink(), "published");
+      tx.recordSqliteWrite(space, {
+        op: "sqlite",
+        db: databases[1],
+        sql: "INSERT INTO notes VALUES ('second')",
+      });
+    };
+    actions.push(derive);
+    runtime.scheduler.subscribe(derive, {
+      reads: [],
+      shallowReads: [],
+      writes: [],
+    }, { isEffect: true });
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(1);
+    const sink = new EngineWaveCommitSink({
+      engineFor: () => engine,
+      sessionId: lease.holder,
+      sqliteAttachmentsFor: (target, operations, keys) =>
+        server.attachWaveCommitSqliteDbs(engine, target, operations, keys),
+    });
+    recovering = true;
+    const outcome = await wave.commitWave(sink);
+    await wave.settled();
+    expect(outcome.dispositions.map((entry) => entry.kind)).toEqual([
+      "committed",
+      "dropped",
+    ]);
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(2);
+    expect(recovery).toBeDefined();
+    expect((await recovery!.commitWave(sink)).aborted).toBeUndefined();
+    await recovery!.settled();
+    expect(
+      Engine.readState(engine, { id: output.getAsNormalizedFullLink().id })
+        ?.document,
+    )
+      .toEqual({ value: "published" });
+  });
 
   for (
     const [boundary, description] of [

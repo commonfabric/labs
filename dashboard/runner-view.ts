@@ -39,6 +39,7 @@ import {
   type Rect,
   type TextStyle,
 } from "./runner-layout.ts";
+import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   heapDiameter,
@@ -942,6 +943,7 @@ export function followRunners(
       tracker.jobs.values(),
       runners,
       larger,
+      RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
       problems,
     );

@@ -444,16 +444,17 @@ dials.
   #49's text. This is a nonconforming semantic gap and does not satisfy the
   correspondence procedure's step 4; it needs #110's ruling and a reconciled
   pin.
-- With the default-off `cfcPatternReclassification` dial and
-  `pieceCreatorRecord` both on, commit preparation stores a value declaring
+- With the `cfcPatternReclassification` dial and `pieceCreatorRecord` both
+  on, as they are by default, commit preparation stores a value declaring
   `ifc.reclassify` with each `User` clause its piece's recorded creator may
   release widened to that clause or the declared policy
   (`reclassifiedFlowConfidentiality` in `runtime/runner/src/cfc/prepare.ts`).
   This implements [specs#111](https://github.com/commonfabric/specs/pull/111)
   (SC-58), open and unruled, which the pinned §3.1.8 and §8.12.7 do not
-  permit. At the strict default the dial is off and nothing changes; with it
-  on this is a nonconforming semantic gap that needs #111's ruling and a
-  reconciled pin.
+  permit. This is a nonconforming semantic gap at the default posture, and
+  needs #111's ruling and a reconciled pin; with either dial off nothing
+  changes. Over a store that does not report enforcing space access lists,
+  nothing is released.
   The new clause is absent on `user` and `session` stores, even when their
   scoped principal is unavailable. No foreign-space clause or unbound
   `User` clause is added. Full derived labels still persist and taint readers;
@@ -465,7 +466,7 @@ dials.
   itself, which carries a serving runtime's writes, is not judged. It runs at every posture and refuses more than
   [specs#87](https://github.com/commonfabric/specs/pull/87) does, so the store
   side is fail-closed.
-- With the default-off `pieceCreatorRecord` on, a runtime on a client records
+- With `pieceCreatorRecord` on, as it is by default, a runtime on a client records
   only its own identity, so a child it instantiates under another principal's
   piece records none, where #87 records the parent's creator. This client
   side under-protects #87's owner binding: such a piece's update-added owner
@@ -525,7 +526,7 @@ dials.
   `computed:` cells, stream entry documents and compilation-cache documents
   from the writer-fit refusal at every rung; the meta seam's residual, a
   runtime write of label-derived data arriving unlabeled, is `SC-55`'s
-  accepted residual, and for the others a declaration that reaches such a
+  open residual, and for the others a declaration that reaches such a
   document stays a read floor and stops being a write ceiling, as the same
   section states.
 - A served run is measured as any run is: its whole join fits a target by
@@ -1265,3 +1266,41 @@ procedure's step 4. Its two deciding sites, the recording in
   reads it re-stamps the importer's compiled record, which the next load
   erases again; a setup of the importer still commits, since it reads source
   records only.
+
+## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+
+A run of the harness may browse through a trusted browser host's sessions, as
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
+specification has no text for this arrangement: §13.13.19 is
+commonfabric/specs#113, open and unruled, and the implementation follows its head
+`91e00514`. The arrangement admits more in the agents' observing the person's account data
+and released values and in the main agent's acting. It is on wherever a job's
+browser host declares that it keeps sessions and the command host names the
+person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+
+Where the implementation departs from that text:
+
+- None of its evidence atoms but `ReleaseDecided` and `AnswerReleased` is minted.
+  The code enforces each guard directly, and the run's receipts record each
+  verdict, with the digests of the proposal and the action it judged.
+- The consent checker judges the whole set of the run's intents and standing
+  grants, and the receipt names no one of them.
+- Whether a node reference names an element of the current document, in a frame on
+  the bound site, is learned from the host's description of it, after consent
+  rather than in the first step. A refusal there delivers nothing.
+- A standing grant is the command host's to vouch for. The harness does not see
+  one withdrawn while its job runs; a job withdrawn stops at once.
+- The sources a search reads are the command host's to keep to the person's own.
+  A hit with a clause that is neither the person's nor a caveat joins that clause
+  to the label of the answer, which no agent's ceiling may then admit.
+- The label of a job's result is kept with the job's report, not with the result.
+  The receipts and turn texts of a job, which are the person's record of it, carry
+  no label.
+- The record of a browsing scope outlives the want it belongs to. The runner bounds the
+  length of each record and how many it keeps, and drops a record beyond either
+  bound. A later job's list of sessions then lacks the
+  label of the openings and closings before that, and of what filled the record.
+
+`agent-browsing-sessions.md`, "Where the code departs from the CFC
+specification", lists those and the departures of the components outside this
+repository.

@@ -8,6 +8,11 @@
  * and where it may go: a handle's value is resolved here, trusted-side, and
  * marked as a handle value, so the host keeps it out of later observations,
  * and no operation names this device, its network, or an IP literal.
+ *
+ * This is the whole of how a run browses on a browser host outside sessions,
+ * with `../browser-host-guidance.ts` and what uses the two. It is deleted when
+ * no supported browser host lacks sessions and console turns browse in
+ * sessions too.
  */
 
 import {

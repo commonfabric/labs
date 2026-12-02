@@ -454,6 +454,7 @@ describe("selection", () => {
           { ...kept, seed: 1.5 },
           { ...kept, failed: { place: "pr", ci: { runId: "1" } } },
           { ...kept, failed: { place: "pr", ci: "1001" } },
+          { ...kept, failed: "pr" },
           { ...kept, passed: { place: "ci" } },
           {
             ...kept,
@@ -482,6 +483,47 @@ describe("selection", () => {
       const parsed = parseManifest(JSON.stringify(manifest));
       expect(parsed?.entries.length).toBe(manifest.entries.length);
       expect(parsed?.entries[0]?.disagreements).toBeUndefined();
+    });
+
+    it("carries the failures on main an entry names, and drops one that does not read", () => {
+      const kept = {
+        day: "2026-08-19",
+        commit: "c2",
+        seed: 20260819,
+        failed: {
+          place: "main" as const,
+          ci: { runId: "1001", runAttempt: 1, job: "Test (3/8)" },
+        },
+      };
+      const unshuffled = {
+        day: "2026-08-18",
+        commit: "c1",
+        failed: { place: "main" as const },
+      };
+      const manifest = sampleManifest();
+      Object.assign(manifest.entries[0]!, {
+        mainFailures: [
+          unshuffled,
+          kept,
+          { ...kept, day: "2026-02-31" },
+          { ...kept, commit: "" },
+          { ...kept, seed: 1.5 },
+          { ...kept, failed: { place: "ci" } },
+          "not one",
+        ],
+      });
+      const parsed = parseManifest(JSON.stringify(manifest));
+      expect(parsed?.entries[0]?.mainFailures).toEqual([unshuffled, kept]);
+    });
+
+    it("reads an entry whose failures on main all fail to read as holding none", () => {
+      for (const mainFailures of [["not one"], "not a list"]) {
+        const manifest = sampleManifest();
+        Object.assign(manifest.entries[0]!, { mainFailures });
+        const parsed = parseManifest(JSON.stringify(manifest));
+        expect(parsed?.entries.length).toBe(manifest.entries.length);
+        expect(parsed?.entries[0]?.mainFailures).toBeUndefined();
+      }
     });
 
     it("rejects a generation time that is not one", () => {

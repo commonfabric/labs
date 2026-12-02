@@ -1,13 +1,18 @@
 // platform-linux.ts — Linux FUSE v3 low-level API implementation.
 //
-// The offsets here are confirmed by compiling and running verify-structs.c,
-// which reads the headers of the architecture it is built on.
+// The offsets here hold for every libfuse whose shared object version is listed
+// in library-paths.ts, and cover only the parts of each struct that all of those
+// releases lay out alike. verify-structs.test.ts compiles and runs
+// verify-structs.c to compare them with the headers of the libfuse and the
+// architecture it is built on. test/linux-mount.test.ts mounts a filesystem
+// through the libfuse that is installed. test/linux-distributions.sh runs both
+// on each of several Linux distributions.
 
 import { LINUX_LIBFUSE_PATHS } from "./library-paths.ts";
 import {
   COMMON_SYMBOLS,
   createFuseArgs,
-  type FileInfo,
+  fileInfoAccessors,
   type FusePlatform,
   type LoadedFuse,
   loadFirstLibrary,
@@ -33,6 +38,10 @@ const LINUX_SYMBOLS = {
   fuse_session_mount: {
     parameters: ["pointer", "buffer"],
     result: "i32",
+  },
+  fuse_session_exit: {
+    parameters: ["pointer"],
+    result: "void",
   },
   fuse_session_unmount: {
     parameters: ["pointer"],
@@ -109,38 +118,17 @@ function writeStat(buf: ArrayBuffer, opts: StatOpts): void {
 const ENTRY_PARAM_SIZE = 16 + STAT_SIZE + 16;
 const writeEntryParam = makeWriteEntryParam(writeStat, STAT_SIZE);
 
-// fuse_file_info (FUSE v3)
-// v3 removed the deprecated fh_old field.
-//   int flags             @  0  (i32)
-//   bitfield (32 bits)    @  4  (u32)
-//   bitfield (32 bits)    @  8  (u32)
-//   padding to align fh   @ 12  (u32)
-//   uint64_t fh           @ 16  (u64)
-//   uint64_t lock_owner   @ 24  (u64)
-//   uint32_t poll_events  @ 32  (u32)
-//   Total: 40 bytes (with trailing padding)
 //
-// NOTE: fh offset is a best-guess. Verify with verify-structs.c.
+// fuse_file_info
+//
+// libfuse makes every instance, and has put these two members in the same
+// place in every release since 3.0. What follows them grew in 3.17.
+//
+//   int flags    @  0  (i32)
+//   uint64_t fh  @ 16  (u64)
+//
 
-const FUSE_FILE_INFO_SIZE = 40;
 const FH_OFFSET = 16;
-
-function readFileInfo(ptr: Deno.PointerValue): FileInfo {
-  if (!ptr) return { flags: 0, fh: 0n };
-  const view = new Deno.UnsafePointerView(ptr);
-  return {
-    flags: view.getInt32(0),
-    fh: view.getBigUint64(FH_OFFSET),
-  };
-}
-
-function writeFileInfo(ptr: Deno.PointerValue, fh: bigint): void {
-  if (!ptr) return;
-  const fiArr = new BigUint64Array(
-    Deno.UnsafePointerView.getArrayBuffer(ptr, FUSE_FILE_INFO_SIZE),
-  );
-  fiArr[FH_OFFSET / 8] = fh; // offset 16 = index 2
-}
 
 //
 // O_* flags (Linux)
@@ -159,12 +147,13 @@ const ENOSYS = 38;
 const ENODATA = 61; // Linux equivalent of macOS ENOATTR
 const ENOTSUP = 95;
 
-// fuse_lowlevel_ops offsets
-// v3 keeps the same order for existing ops and adds new ones at the end.
-// The offsets below should match v2 for all ops we use.
-// Verify with verify-structs.c.
+//
+// fuse_lowlevel_ops
+//
+// The operations every libfuse 3 release starts its table with, in the order
+// every release has them. Releases add operations after these.
+//
 
-const OPS_SIZE = 352; // v3 has more ops than v2 (verified by verify-structs.c)
 const OPS_OFFSETS = {
   init: 0,
   destroy: 8,
@@ -198,6 +187,12 @@ const OPS_OFFSETS = {
   access: 232,
   create: 240,
 } as const;
+
+/**
+ * The length of the table above. `fuse_session_new()` takes the length of the
+ * table it is given, and treats every operation past that as absent.
+ */
+const OPS_SIZE = OPS_OFFSETS.create + 8;
 
 const FUSE_ARGS_STRUCT_SIZE = 24;
 
@@ -237,6 +232,10 @@ export function openLinuxFuse(
         return { session, notifyTarget: session };
       },
       unmount(handle) {
+        // Unmounting closes the device that the session loop, on a thread of
+        // its own, is reading. The loop takes the failed read for an error
+        // unless the session has been told to exit.
+        lib.symbols.fuse_session_exit(handle.session);
         lib.symbols.fuse_session_unmount(handle.session);
       },
       cleanup(handle, _mountpoint, alreadyUnmounted) {
@@ -245,9 +244,9 @@ export function openLinuxFuse(
       },
     }),
     `Could not open libfuse3. Install it with:\n` +
-      `  sudo apt-get install libfuse3-dev fuse3   # Debian/Ubuntu\n` +
-      `  sudo dnf install fuse3-devel fuse3         # Fedora/RHEL\n` +
-      `  sudo pacman -S fuse3                       # Arch\n`,
+      `  sudo apt-get install fuse3   # Debian/Ubuntu\n` +
+      `  sudo dnf install fuse3       # Fedora/RHEL\n` +
+      `  sudo pacman -S fuse3         # Arch\n`,
   );
 }
 
@@ -260,7 +259,6 @@ const linuxPlatform: FusePlatform = {
 
   STAT_SIZE,
   ENTRY_PARAM_SIZE,
-  FUSE_FILE_INFO_SIZE,
   OPS_SIZE,
   OPS_OFFSETS,
   FUSE_ARGS_STRUCT_SIZE,
@@ -269,8 +267,7 @@ const linuxPlatform: FusePlatform = {
 
   writeStat,
   writeEntryParam,
-  readFileInfo,
-  writeFileInfo,
+  ...fileInfoAccessors(FH_OFFSET),
   createFuseArgs(args: string[]) {
     return createFuseArgs(args, FUSE_ARGS_STRUCT_SIZE);
   },
