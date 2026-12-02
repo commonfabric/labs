@@ -15,6 +15,7 @@ import {
   type Board,
   boardTokens,
   buildBoard,
+  FAILURE_WINDOW_MS,
   forgetBeyond,
   type LargerRunner,
   newSteadiness,
@@ -27,6 +28,7 @@ import {
   type Slot,
   steadyBoard,
   type Token,
+  type Trouble,
 } from "./runner-board.ts";
 import { BallRenderer } from "./runner-gl.ts";
 import { JobTracker, type Outcome } from "./runner-jobs.ts";
@@ -65,6 +67,19 @@ export interface RunnersElements {
   readonly tooltip: HTMLElement;
   /** The badge that says, as on the dashboard's other live pages, whether the page hears the server. */
   readonly badge: HTMLElement;
+  /**
+   * The line that says how the relay and GitHub's API are doing, which
+   * holds `relay`, `chart`, `latency` and `failures`.
+   */
+  readonly status: HTMLElement;
+  /** Whether the relay is heard. */
+  readonly relay: HTMLElement;
+  /** The chart of how late each recent delivery arrived, as a bar for each. */
+  readonly chart: HTMLElement;
+  /** How late the latest delivery arrived. */
+  readonly latency: HTMLElement;
+  /** How many requests to GitHub's API failed lately. */
+  readonly failures: HTMLElement;
 }
 
 /**
@@ -79,6 +94,15 @@ export const OUTCOME_COLORS = {
   failed: "#e2504a",
   neither: "#7c828c",
 };
+
+/** How long a delivery's bar takes to cross the latency chart, in milliseconds. */
+export const LATENCY_SHOWN_MS = 10_000;
+
+/** How late a delivery must arrive, in milliseconds, to be shown as late. */
+export const LATENCY_LATE_MS = 5_000;
+
+/** How late a delivery arrived, in milliseconds, whose bar is as tall as the chart. */
+export const LATENCY_TOP_MS = 8_000;
 
 /** A job's ball while its job is on the board. */
 interface Ball {
@@ -861,6 +885,62 @@ export class RunnersView {
   }
 }
 
+/**
+ * Shows `trouble` on the status line of `elements`: whether the relay is
+ * heard, and, when any requests to GitHub's API failed recently, how many,
+ * with what the latest was when pointed at.
+ */
+export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
+  elements.status.hidden = false;
+  elements.relay.classList.toggle("silent", trouble.silent);
+  elements.relay.textContent = trouble.silent ? "relay silent" : "relay";
+  elements.relay.title = trouble.silent
+    ? "The GitHub webhook relay has fallen silent, so jobs may have started or ended unseen."
+    : "The GitHub webhook relay is heard. Each bar is a recent delivery, as tall as it was late after GitHub " +
+      "made it, and the time beside them is how late the latest was. GitHub or the relay may be delivering " +
+      "slowly, or the dashboard's clock may be wrong.";
+  elements.failures.hidden = trouble.failures === 0;
+  elements.failures.textContent = `${counted(trouble.failures, "failed GitHub request")} in the last ${
+    FAILURE_WINDOW_MS / 60_000
+  } minutes`;
+  elements.failures.title = trouble.latest === null ? "" : `The latest: ${trouble.latest}`;
+}
+
+/**
+ * Shows on the status line of `elements` that a delivery arrived `latency`
+ * milliseconds after GitHub made it: a bar at the right of the chart, as tall
+ * as the delivery was late up to `LATENCY_TOP_MS`, that moves across the
+ * chart and off it over `LATENCY_SHOWN_MS`, and how late it was, beside the
+ * chart, in the warning color when it was later than `LATENCY_LATE_MS`, that
+ * fades away as its bar crosses the chart. The browser moves and fades them
+ * without the page drawing anything between deliveries.
+ */
+export function showLatency(elements: RunnersElements, latency: number): void {
+  // Each bar is at the right of a track as wide as the chart, and the track
+  // moves its own width to the left.
+  const track = document.createElement("span");
+  const bar = document.createElement("i");
+  bar.style.height = `${Math.min(latency, LATENCY_TOP_MS) / LATENCY_TOP_MS * 100}%`;
+  track.append(bar);
+  elements.chart.append(track);
+  track.animate([{ transform: "translateX(0)" }, { transform: "translateX(-100%)" }], LATENCY_SHOWN_MS)
+    .finished.then(() => track.remove(), () => track.remove());
+  // Whole seconds from ten, as a tenth then says nothing.
+  const tenths = (latency / 1000).toFixed(1);
+  elements.latency.textContent = tenths.length > 3 ? `${Math.round(latency / 1000)}s` : `${tenths}s`;
+  elements.latency.classList.toggle("late", latency > LATENCY_LATE_MS);
+  const [fading] = elements.latency.getAnimations();
+  if (fading === undefined) {
+    elements.latency.animate([{ opacity: 1 }, { opacity: 1, offset: 0.2 }, { opacity: 0 }], {
+      duration: LATENCY_SHOWN_MS,
+      fill: "forwards",
+    });
+  } else {
+    fading.currentTime = 0;
+    fading.play();
+  }
+}
+
 /** The end of the server's socket that the runners page reads. */
 export interface PageSocket {
   addEventListener(type: "message", listener: (event: MessageEvent) => void): void;
@@ -895,8 +975,8 @@ export const SOCKET_CHECK_MS = 15_000;
  * opened by `openSocket`, which resolves once the socket is open, and shows the board in `elements` as what it hears
  * changes it, starting afresh with the first snapshot. A page served by
  * another version of the server than `version` reloads. While no socket is
- * open, the badge says OFFLINE and the board shows no jobs, as nothing says
- * which are queued or running.
+ * open, the badge says OFFLINE, the status line is hidden, and the board
+ * shows no jobs, as nothing says which are queued or running.
  * A socket that closes after carrying something is opened again at once.
  * Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the
  * page opens a socket if it has none, and gives up on one that has carried
@@ -917,7 +997,6 @@ export function followRunners(
   const tracker = new JobTracker();
   let runners: readonly Runner[] = [];
   let larger: readonly LargerRunner[] = [];
-  let problems: readonly string[] = [];
   let shown = false;
   let snapshotShown = false;
   let pending = 0;
@@ -945,7 +1024,6 @@ export function followRunners(
       larger,
       RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
-      problems,
     );
     view.show(board, (id) => tracker.outcome(id), afresh, regrow);
     shown = true;
@@ -959,7 +1037,7 @@ export function followRunners(
   const lost = (heard: boolean) => {
     socket = null;
     tracker.replace([]);
-    problems = [];
+    elements.status.hidden = true;
     live(false);
     show(false);
     if (heard) void connect();
@@ -973,7 +1051,7 @@ export function followRunners(
       tracker.restore(message.tracker);
       runners = message.runners;
       larger = message.larger;
-      problems = message.problems;
+      showTrouble(elements, message.trouble);
       show(!snapshotShown, true);
       snapshotShown = true;
     } else if (message.type === "news") {
@@ -981,8 +1059,12 @@ export function followRunners(
     } else if (message.type === "runners") {
       runners = message.runners;
       larger = message.larger;
-      problems = message.problems;
       showSoon();
+    } else if (message.type === "trouble") {
+      showTrouble(elements, message.trouble);
+    } else if (message.type === "delivery") {
+      // A hidden page draws no frames, so its bars would not cross the chart.
+      if (!document.hidden) showLatency(elements, message.latency);
     } else if (message.type !== "ping") {
       throw new Error("the dashboard sent a message the runners page does not understand");
     }

@@ -59,11 +59,19 @@ function mount(look: "" | "bordered" | "double" = ""): { elements: RunnersElemen
   // The badge as the page's markup, `LIVE_PAGE_BADGE`, starts it.
   const badge = element("div", "live-badge", "live-badge");
   badge.textContent = "● LIVE";
-  document.body.append(badge, board, legend);
+  const status = element("div", "status", "status");
+  status.hidden = true;
+  const relay = element("span", "relay", "relay");
+  const chart = element("span", "chart", "chart");
+  const latency = element("span", "latency", "latency");
+  const failures = element("span", "failures", "failures");
+  status.append(relay, chart, latency, failures);
+  document.body.append(badge, status, board, legend);
   return {
-    elements: { board, chrome, balls, effects, legend, tooltip, badge },
+    elements: { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures },
     remove: () => {
       badge.remove();
+      status.remove();
       board.remove();
       legend.remove();
     },
@@ -135,17 +143,15 @@ const RUNNERS = [runner("ci-mac-01-1"), runner("ci-mac-01-2")];
 // So many runners that their slots fit on the board only made smaller.
 const MANY_RUNNERS = Array.from({ length: 600 }, (_, i) => runner(`ci-mac-01-${i + 1}`));
 
-// The board of `jobs` on `runners`, with the pull requests `pulls` names and
-// `problems`.
+// The board of `jobs` on `runners`, with the pull requests `pulls` names.
 function boardOf(
   jobs: readonly ActiveJob[],
-  { pulls = new Map(), runners = RUNNERS, problems = [] }: {
+  { pulls = new Map(), runners = RUNNERS }: {
     pulls?: ReadonlyMap<number, number>;
     runners?: readonly Runner[];
-    problems?: readonly string[];
   } = {},
 ): Board {
-  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), problems);
+  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId));
 }
 
 const noOutcome = (): Outcome | undefined => undefined;
@@ -244,38 +250,6 @@ function colorAt(canvas: HTMLCanvasElement, x: number, y: number): number[] {
   const rect = canvas.getBoundingClientRect();
   const scale = canvas.width / rect.width;
   return rgba(pixels(canvas), Math.floor((x - rect.left) * scale), Math.floor((y - rect.top) * scale));
-}
-
-// How far from its left edge, in pixels, `canvas` shows anything in `color`.
-function rightmost(canvas: HTMLCanvasElement, color: string): number {
-  const image = pixels(canvas);
-  const [r, g, b] = rgb(color);
-  let right = 0;
-  for (let at = 0; at < image.data.length; at += 4) {
-    const d = image.data;
-    if (d[at + 3] < 64 || Math.abs(d[at] - r) > 12 || Math.abs(d[at + 1] - g) > 12 || Math.abs(d[at + 2] - b) > 12) {
-      continue;
-    }
-    right = Math.max(right, (at / 4) % image.width + 1);
-  }
-  return right * canvas.getBoundingClientRect().width / canvas.width;
-}
-
-// How far from the board's left edge the ink of `problem` reaches, drawn as
-// the board draws a problem: in its detail font, between insets of 18 pixels
-// on each side of a board laid out `BOARD_WIDTH` wide, cut short with an ellipsis to as
-// much of it as fits.
-function problemRight(problem: string): number {
-  const measure = context2d(document.createElement("canvas"));
-  measure.font = "10px -apple-system,Segoe UI,Roboto,sans-serif";
-  const room = BOARD_WIDTH - 2 * 18;
-  let line = problem;
-  if (measure.measureText(line).width > room) {
-    let kept = problem.length;
-    while (kept > 0 && measure.measureText(`${problem.slice(0, kept)}…`).width > room) kept--;
-    line = `${problem.slice(0, kept)}…`;
-  }
-  return 18 + measure.measureText(line).actualBoundingBoxRight;
 }
 
 // Clears the balls' WebGL canvas to magenta, which stays until the view next
@@ -452,8 +426,7 @@ function checkedClock(): {
 // jobs' ends `outcomes`.
 function snapshot(
   jobs: readonly ActiveJob[],
-  { problems = [], runners = RUNNERS, outcomes = [] }: {
-    problems?: readonly string[];
+  { runners = RUNNERS, outcomes = [] }: {
     runners?: readonly Runner[];
     outcomes?: readonly (readonly [number, Outcome])[];
   } = {},
@@ -464,7 +437,7 @@ function snapshot(
     tracker: { jobs, runs: [], pullRequests: [[4, 12]], outcomes },
     runners,
     larger: [],
-    problems,
+    trouble: { silent: false, failures: 0, latest: null },
   };
 }
 
@@ -491,8 +464,6 @@ function queuedNews(id: number, runId: number, repository: string): JobNews {
     url: `https://github.com/acme/${repository}/actions/runs/${runId}/job/${id}`,
   };
 }
-
-const PROBLEM = "GitHub did not list the organization's runners.";
 
 test("RunnersView.show() lists each run in the legend alphabetically, numbers in order, with how many of its jobs show", async () => {
   const { elements, remove } = mount();
@@ -705,19 +676,6 @@ test("RunnersView labels the board with its summary, and gives each line of the 
   }
 });
 
-test("RunnersView draws a problem too long for the board cut short with an ellipsis, keeping as much of it as fits", () => {
-  const { elements, remove } = mount();
-  try {
-    const view = new RunnersView(elements);
-    for (const problem of ["Short", "W".repeat(120)]) {
-      view.show(boardOf([], { problems: [problem] }), noOutcome, true);
-      expect(Math.abs(rightmost(elements.chrome, OUTCOME_COLORS.failed) - problemRight(problem))).toBeLessThan(2);
-    }
-  } finally {
-    remove();
-  }
-});
-
 test("RunnersView.show() lets the balls grow again when asked to regrow, and only then", () => {
   const { elements, remove } = mount();
   try {
@@ -897,7 +855,7 @@ test("RunnersView draws the same board at twice the size on a board shown twice 
     const { elements, remove } = mount(look);
     try {
       const view = new RunnersView(elements);
-      view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { problems: ["Short"] }), noOutcome, true);
+      view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })]), noOutcome, true);
       await nextFrame();
       const rect = elements.board.getBoundingClientRect();
       const center = ballCenter(elements);
@@ -909,7 +867,6 @@ test("RunnersView draws the same board at twice the size on a board shown twice 
         x: center.x - rect.left,
         y: center.y - rect.top,
         across: inkExtent(elements.balls).width,
-        problem: rightmost(elements.chrome, OUTCOME_COLORS.failed),
       });
     } finally {
       remove();
@@ -919,7 +876,6 @@ test("RunnersView draws the same board at twice the size on a board shown twice 
   expect(Math.abs(double.x - 2 * single.x)).toBeLessThan(1);
   expect(Math.abs(double.y - 2 * single.y)).toBeLessThan(1);
   expect(Math.abs(double.across - 2 * single.across)).toBeLessThan(2);
-  expect(Math.abs(double.problem - 2 * single.problem)).toBeLessThan(3);
 });
 
 test("RunnersView names a ball pointed at on a board shown twice as wide, with the tooltip beside the pointer", async () => {
@@ -1108,8 +1064,8 @@ test("followRunners() shows no jobs and a badge saying OFFLINE once its socket c
     expect(view.counts).toEqual({ shown: 0, leaving: 0 });
     expect(elements.legend.querySelector(".empty")?.textContent).toBe("No jobs on the board.");
     expect(badgeOf(elements)).toEqual(OFFLINE);
-    // The board itself names no problem; the badge says what is wrong.
-    expect(shows(pixels(elements.chrome), OUTCOME_COLORS.failed)).toBe(false);
+    // The status line goes; the badge says what is wrong.
+    expect(elements.status.hidden).toBe(true);
     expect(opened.map(([url]) => url)).toEqual(["ws://runners.test/socket", "ws://runners.test/socket"]);
 
     // The socket opened again starts with its own snapshot.
@@ -1118,20 +1074,6 @@ test("followRunners() shows no jobs and a badge saying OFFLINE once its socket c
     opened[1][1].deliver(snapshot([job(2, 4, { running: false })]));
     expect(legendLines(elements.legend)).toEqual([["labs PR #12 · CI @ aaaaaaa", "1 job"]]);
     expect(badgeOf(elements)).toEqual(LIVE);
-    await nextFrame();
-  } finally {
-    remove();
-  }
-});
-
-test("followRunners() shows the problems a snapshot names in red", async () => {
-  const { elements, remove } = mount();
-  try {
-    const { opened } = await follow(elements);
-    opened[0][1].deliver(snapshot([]));
-    expect(shows(pixels(elements.chrome), OUTCOME_COLORS.failed)).toBe(false);
-    opened[0][1].deliver(snapshot([], { problems: [PROBLEM] }));
-    expect(shows(pixels(elements.chrome), OUTCOME_COLORS.failed)).toBe(true);
     await nextFrame();
   } finally {
     remove();
@@ -1170,6 +1112,32 @@ test("followRunners() shows the first snapshot afresh, and animates later ones, 
   }
 });
 
+test("followRunners() moves each delivery's bar across the chart and removes it once across, and fades only the latest latency", async () => {
+  const { elements, remove } = mount();
+  try {
+    const { opened } = await follow(elements);
+    const socket = opened[0][1];
+    socket.deliver(snapshot([]));
+    socket.deliver({ type: "delivery", latency: 400 });
+    socket.deliver({ type: "delivery", latency: 6_000 });
+
+    const tracks = [...elements.chart.children];
+    expect(tracks.map((track) => track.getAnimations().map(({ playState }) => playState))).toEqual([
+      ["running"],
+      ["running"],
+    ]);
+    expect(elements.latency.getAnimations().map(({ playState }) => playState)).toEqual(["running"]);
+
+    const [crossing] = tracks[0].getAnimations();
+    crossing.finish();
+    await crossing.finished;
+    await nextFrame();
+    expect([...elements.chart.children]).toEqual([tracks[1]]);
+  } finally {
+    remove();
+  }
+});
+
 test("followRunners() lets the balls grow again with each snapshot, but not with a change of runners", async () => {
   const { elements, remove } = mount();
   try {
@@ -1177,7 +1145,7 @@ test("followRunners() lets the balls grow again with each snapshot, but not with
     const socket = opened[0][1];
     socket.deliver(snapshot([], { runners: MANY_RUNNERS }));
     const crowded = widthNamed(elements, "ci-mac-01-2: idle");
-    socket.deliver({ type: "runners", runners: RUNNERS, larger: [], problems: [] });
+    socket.deliver({ type: "runners", runners: RUNNERS, larger: [] });
     await nextFrame();
     expect(widthNamed(elements, "ci-mac-01-2: idle")).toBe(crowded);
     socket.deliver(snapshot([]));

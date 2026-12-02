@@ -233,7 +233,6 @@ function exercise(use: ScriptCopies) {
       LARGER,
       { "spare": 3, "GitHub-hosted": 500, "ubuntu-*": 9 },
       (runId) => tracker.pullRequest(runId),
-      ["a problem"],
     );
   const memory = use.newSteadiness();
   const first = board();
@@ -294,7 +293,20 @@ describe("runners-page", () => {
       const ids = [...runnersScript(VERSION).matchAll(/document\.getElementById\("([^"]+)"\)/g)]
         .map((match) => match[1]);
 
-      expect(ids.sort()).toEqual(["balls", "board", "chrome", "effects", "legend", "live-badge", "tooltip"]);
+      expect(ids.sort()).toEqual([
+        "balls",
+        "board",
+        "chart",
+        "chrome",
+        "effects",
+        "failures",
+        "latency",
+        "legend",
+        "live-badge",
+        "relay",
+        "status",
+        "tooltip",
+      ]);
       for (const id of ids) expect(page).toContain(`id="${id}"`);
     });
 

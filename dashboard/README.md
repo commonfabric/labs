@@ -942,23 +942,22 @@ each run under way, starts afresh from what it read, takes in again what the
 relay delivered during the read, and sends every page a new snapshot. A held run
 found completed ends its jobs as it ended. A repository GitHub says does not
 exist has no runs. One the dashboard is forbidden to read keeps the jobs the
-relay told of, is named on the board, and does not keep the read from counting
-as current, since reading it again would be forbidden again. The jobs of a
-repository that could not be read for any other reason, or of a run whose jobs
-could not be read, are kept as they were, and the read does not count as
+relay told of, counts as a failed request, and does not keep the read from
+counting as current, since reading it again would be forbidden again. The jobs
+of a repository that could not be read for any other reason, or of a run whose
+jobs could not be read, are kept as they were, and the read does not count as
 current; a read that cannot list the repositories changes nothing. While no page
 is open, the server holds no jobs and takes in no deliveries, and the next page
 to open has them read afresh. A page tells the server whether a reader can see
 it, and the server reads GitHub, jobs and runners alike, only while one can: a
 page left open behind other tabs is still sent every delivery, which costs
 nothing, and what is not current is read when a reader looks at one again. When
-the relay falls silent for two minutes, or is heard again, open pages are told,
-and while it is silent the board says that jobs may have started or ended
-unseen. The organization's self-hosted and larger runners are read when a page
+the relay falls silent for two minutes, or is heard again, open pages are told.
+The organization's self-hosted and larger runners are read when a page
 opens, at most twice a minute, and on the server's tick every five minutes while
 a page is open, since no delivery says when a runner comes, goes, or loses its
-connection. A list that cannot be read is kept as it was, and named on the
-board. The larger runners are read group by group, so listing both takes one
+connection. A list that cannot be read is kept as it was, and counts as a failed
+request. The larger runners are read group by group, so listing both takes one
 permission: a GitHub App or a fine-grained token needs read-only access to the
 organization's "Self-hosted runners", and a classic token needs `admin:org`.
 Without it, the jobs' runners are pooled by what the jobs say.
@@ -998,6 +997,25 @@ fifteen seconds, as the main dashboard page looks at its stream. The server says
 it is still there on each tick, every fifteen seconds, so a page gives up on a
 socket that has carried nothing for forty-five, as one left open after the
 computer slept does, or that has not opened in that time, and opens another.
+
+At the end of the line that holds the page's name, a status line says whether
+the relay is heard. While it is, a chart beside that has a bar for each delivery
+of the last ten seconds, as tall as the delivery was late after GitHub made it,
+up to eight seconds. A bar is gray up to two seconds, turns orange by five, and
+is red at eight. Each bar moves left across the chart and off it. Beside the
+chart, the page says how late the latest delivery was, in orange when that was
+more than five seconds, fading as its bar crosses the chart. GitHub says when it
+made a delivery through the time-based UUID in its `X-GitHub-Delivery` header,
+so a late delivery may mean that GitHub or the relay is slow, that the
+dashboard's clock is wrong, or that someone had GitHub make it again. A delivery
+that seems to arrive before it was made arrived on time. The browser moves and
+fades all of this without the page drawing anything between deliveries, and a
+page no reader can see charts nothing. While the relay is silent, the status
+line says so in red, since jobs may have started or ended unseen. When requests
+to GitHub's API failed in the last hour, the status line says how many, and
+pointing at that says what the latest failure was. The server tells pages again
+whenever that count changes, including on its tick when a failure stops being
+recent.
 
 ### The `TileView` a tile returns
 

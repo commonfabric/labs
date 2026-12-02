@@ -1,7 +1,13 @@
 import { expect } from "@std/expect";
-import { type Board, buildBoard, type Runner, type RunnersMessage, RunPalette } from "../runner-board.ts";
+import {
+  type Board,
+  buildBoard,
+  type Runner,
+  type RunnersMessage,
+  RunPalette,
+  type Trouble,
+} from "../runner-board.ts";
 import type { ActiveJob, JobNews, Outcome } from "../runner-jobs.ts";
-import { BOARD_INSET } from "../runner-layout.ts";
 import { RUNNER_MAXIMUMS } from "../runner-maximums.ts";
 import {
   BOARD_WIDTH,
@@ -34,8 +40,15 @@ function mount(): RunnersElements {
   const legend = element("div", "legend");
   const badge = element("div", "live-badge");
   badge.textContent = "● LIVE";
-  document.body.append(badge, board, legend);
-  return { board, chrome, balls, effects, legend, tooltip, badge };
+  const status = element("div", "status");
+  status.hidden = true;
+  const relay = element("span", "relay");
+  const chart = element("span", "chart");
+  const latency = element("span", "latency");
+  const failures = element("span", "failures");
+  status.append(relay, chart, latency, failures);
+  document.body.append(badge, status, board, legend);
+  return { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures };
 }
 
 // Shows `board` `width` by `height` pixels of the page inside a border
@@ -154,17 +167,15 @@ const RUNNERS = [runner("ci-mac-01-1"), runner("ci-mac-01-2")];
 // So many runners that their slots fit on the board only made smaller.
 const MANY_RUNNERS = Array.from({ length: 600 }, (_, i) => runner(`ci-mac-01-${i + 1}`));
 
-// The board of `jobs` on `runners`, with the pull requests `pulls` names and
-// `problems`.
+// The board of `jobs` on `runners`, with the pull requests `pulls` names.
 function boardOf(
   jobs: readonly ActiveJob[],
-  { pulls = new Map(), runners = RUNNERS, problems = [] }: {
+  { pulls = new Map(), runners = RUNNERS }: {
     pulls?: ReadonlyMap<number, number>;
     runners?: readonly Runner[];
-    problems?: readonly string[];
   } = {},
 ): Board {
-  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), problems);
+  return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId));
 }
 
 const noOutcome = (): Outcome | undefined => undefined;
@@ -305,12 +316,12 @@ function checkedClock(): {
   };
 }
 
-// The snapshot a socket opens with, holding `jobs` on `runners`, and the
-// jobs' ends `outcomes`.
+// The snapshot a socket opens with, holding `jobs` on `runners`, the jobs'
+// ends `outcomes`, and `trouble`.
 function snapshot(
   jobs: readonly ActiveJob[],
-  { problems = [], runners = RUNNERS, outcomes = [], version = "v1", runs = [] }: {
-    problems?: readonly string[];
+  { trouble = CALM, runners = RUNNERS, outcomes = [], version = "v1", runs = [] }: {
+    trouble?: Trouble;
     runners?: readonly Runner[];
     outcomes?: readonly (readonly [number, Outcome])[];
     version?: string;
@@ -323,9 +334,12 @@ function snapshot(
     tracker: { jobs, runs, pullRequests: [[4, 12]], outcomes },
     runners,
     larger: [],
-    problems,
+    trouble,
   };
 }
+
+// What the server says while nothing is wrong.
+const CALM: Trouble = { silent: false, failures: 0, latest: null };
 
 // News that job `id` of attempt `attempt` of run `runId` is queued.
 function queuedNews(id: number, runId: number, repository: string, attempt = 1): JobNews {
@@ -485,19 +499,26 @@ describe("runner-view", () => {
             ]));
           });
 
-          it("draws a problem in red, cut short with an ellipsis to as much of it as fits when too long", () => {
+          it("draws a pool's title whole when it fits, and cut short with an ellipsis to as much as fits when not", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            // The fake context measures each character of the board's 10
-            // pixel detail font 6 pixels wide.
-            const fits = Math.floor((BOARD_WIDTH - 2 * BOARD_INSET) / 6);
-            const red = () => texts(elements.chrome).filter(({ color }) => color === OUTCOME_COLORS.failed);
-            view.show(boardOf([], { problems: ["Short"] }), noOutcome, true);
-            expect(red()).toEqual([{ text: "Short", color: OUTCOME_COLORS.failed }]);
-            view.show(boardOf([], { problems: ["W".repeat(fits)] }), noOutcome, true);
-            expect(red()).toEqual([{ text: "W".repeat(fits), color: OUTCOME_COLORS.failed }]);
-            view.show(boardOf([], { problems: ["W".repeat(fits + 1)] }), noOutcome, true);
-            expect(red()).toEqual([{ text: `${"W".repeat(fits - 1)}…`, color: OUTCOME_COLORS.failed }]);
+            const titled = (label: string) => {
+              view.show(
+                boardOf([job(1, 3, { labels: ["self-hosted", label], running: false })], { runners: [] }),
+                noOutcome,
+                true,
+              );
+              return texts(elements.chrome).map(({ text }) => text).find((text) => text.startsWith("W"));
+            };
+
+            // The fake context measures an ellipsis as wide as any other
+            // character, so the longest title that fits whole is one
+            // character longer than the start of a cut title.
+            const cut = titled("W".repeat(500)) ?? "";
+            expect(cut).toMatch(/^W+…$/);
+            const kept = cut.length - 1;
+            expect(titled("W".repeat(kept + 1))).toBe("W".repeat(kept + 1));
+            expect(titled("W".repeat(kept + 2))).toBe(cut);
           });
 
           it("outlines each runner's slot, labeling an idle one with its runner's name, or its first letter where that is too long", () => {
@@ -1069,7 +1090,7 @@ describe("runner-view", () => {
           const elements = mount();
           place(elements.board);
           const { view } = viewOf(elements);
-          view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { problems: ["Short"] }), noOutcome, true);
+          view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })]), noOutcome, true);
           browser.frame();
           const ball = onlyBall(elements);
           const chrome = context2dOf(elements.chrome);
@@ -1078,7 +1099,10 @@ describe("runner-view", () => {
           place(elements.board, { width: 2 * BOARD_WIDTH, height: 1200 });
           view.rescale();
           expect([elements.chrome.width, elements.chrome.height, chrome.scale]).toEqual([1560, 1200, 2]);
-          expect(texts(elements.chrome)).toContainEqual({ text: "Short", color: OUTCOME_COLORS.failed });
+          expect(texts(elements.chrome)).toContainEqual({
+            text: "1 running · 0 queued · 1 of 2 machine runners idle",
+            color: "#202020",
+          });
           browser.frame();
           expect([elements.balls.width, elements.balls.height]).toEqual([1560, 1200]);
           expect(shown(elements)).toEqual([ball]);
@@ -1222,11 +1246,73 @@ describe("runner-view", () => {
       const elements = mount();
       const { opened } = await follow(elements);
       opened[0][1].deliver(snapshot([]));
-      opened[0][1].deliver({ type: "runners", runners: [runner("ci-mac-01-1")], larger: [], problems: ["Gone"] });
+      opened[0][1].deliver({ type: "runners", runners: [runner("ci-mac-01-1")], larger: [] });
       expect(elements.board.getAttribute("aria-label")).toBe("0 running · 0 queued · 2 of 2 machine runners idle");
       browser.frame();
       expect(elements.board.getAttribute("aria-label")).toBe("0 running · 0 queued · 1 of 1 machine runner idle");
-      expect(texts(elements.chrome)).toContainEqual({ text: "Gone", color: OUTCOME_COLORS.failed });
+    });
+
+    it("shows on its status line whether the relay is heard and how many GitHub requests failed lately, with the latest when pointed at", async () => {
+      const elements = mount();
+      const { opened } = await follow(elements);
+      const relay = () => [elements.relay.textContent, elements.relay.classList.contains("silent")];
+      expect(elements.status.hidden).toBe(true);
+
+      opened[0][1].deliver(snapshot([]));
+      expect(elements.status.hidden).toBe(false);
+      expect(relay()).toEqual(["relay", false]);
+      expect(elements.failures.hidden).toBe(true);
+
+      opened[0][1].deliver({ type: "trouble", trouble: { silent: true, failures: 3, latest: "acme/labs: HTTP 502" } });
+      expect(relay()).toEqual(["relay silent", true]);
+      expect(elements.failures.hidden).toBe(false);
+      expect(elements.failures.textContent).toBe("3 failed GitHub requests in the last 60 minutes");
+      expect(elements.failures.title).toBe("The latest: acme/labs: HTTP 502");
+
+      opened[0][1].deliver({ type: "trouble", trouble: { silent: false, failures: 1, latest: "HTTP 500" } });
+      expect(relay()).toEqual(["relay", false]);
+      expect(elements.failures.textContent).toBe("1 failed GitHub request in the last 60 minutes");
+
+      opened[0][1].deliver({ type: "trouble", trouble: CALM });
+      expect(elements.failures.hidden).toBe(true);
+    });
+
+    it("charts how late each delivery arrived as a bar that crosses the chart and goes, and says how late the latest was", async () => {
+      const elements = mount();
+      const { opened } = await follow(elements);
+      const socket = opened[0][1];
+      socket.deliver(snapshot([]));
+      const bars = () => [...elements.chart.querySelectorAll("i")].map((bar) => bar.style.height);
+      const latency = () => [elements.latency.textContent, elements.latency.classList.contains("late")];
+
+      socket.deliver({ type: "delivery", latency: 400 });
+      expect(bars()).toEqual(["5%"]);
+      expect(latency()).toEqual(["0.4s", false]);
+      const [fading] = elements.latency.getAnimations();
+      fading.currentTime = 9_000;
+
+      socket.deliver({ type: "delivery", latency: 12_400 });
+      expect(bars()).toEqual(["5%", "100%"]);
+      expect(latency()).toEqual(["12s", true]);
+      // The latest's latency fades from the start again.
+      expect([elements.latency.getAnimations().length, fading.currentTime]).toEqual([1, 0]);
+
+      socket.deliver({ type: "delivery", latency: 9_960 });
+      expect(latency()).toEqual(["10s", true]);
+
+      socket.deliver({ type: "delivery", latency: 5_000 });
+      // A page no reader can see charts nothing, since it draws no frames.
+      browser.setHidden(true);
+      socket.deliver({ type: "delivery", latency: 7_000 });
+      browser.setHidden(false);
+      expect(bars()).toEqual(["5%", "100%", "100%", "62.5%"]);
+      expect(latency()).toEqual(["5.0s", false]);
+
+      const [first] = elements.chart.children;
+      const [crossing] = first.getAnimations();
+      crossing.finish();
+      await crossing.finished;
+      expect(bars()).toEqual(["100%", "100%", "62.5%"]);
     });
 
     it("reloads the page for a snapshot from another version of the server, showing nothing of it", async () => {
@@ -1243,16 +1329,17 @@ describe("runner-view", () => {
     it("shows no jobs and a badge saying OFFLINE once its socket closes, and opens another at once", async () => {
       const elements = mount();
       const { view, opened } = await follow(elements);
-      opened[0][1].deliver(snapshot([job(1, 3, { runner: "ci-mac-01-1" })], { problems: ["Trouble"] }));
+      opened[0][1].deliver(snapshot([job(1, 3, { runner: "ci-mac-01-1" })]));
       expect(view.counts.shown).toBe(1);
       expect(badgeOf(elements)).toEqual(LIVE);
+      expect(elements.status.hidden).toBe(false);
 
       opened[0][1].drop();
       expect(view.counts).toEqual({ shown: 0, leaving: 0 });
       expect(elements.legend.querySelector(".empty")?.textContent).toBe("No jobs on the board.");
       expect(badgeOf(elements)).toEqual(OFFLINE);
-      // The board itself names no problem; the badge says what is wrong.
-      expect(texts(elements.chrome).filter(({ color }) => color === OUTCOME_COLORS.failed)).toEqual([]);
+      // The status line goes; the badge says what is wrong.
+      expect(elements.status.hidden).toBe(true);
       expect(opened.map(([url]) => url)).toEqual(["ws://runners.test/socket", "ws://runners.test/socket"]);
 
       await opened[1][1].listening;
@@ -1283,7 +1370,7 @@ describe("runner-view", () => {
       const size = () => outlines(elements.chrome)[0].r;
       socket.deliver(snapshot([], { runners: MANY_RUNNERS }));
       const crowded = size();
-      socket.deliver({ type: "runners", runners: RUNNERS, larger: [], problems: [] });
+      socket.deliver({ type: "runners", runners: RUNNERS, larger: [] });
       browser.frame();
       expect(size()).toBe(crowded);
       socket.deliver(snapshot([]));

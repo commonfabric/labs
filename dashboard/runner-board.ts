@@ -20,7 +20,7 @@ export type RunnersMessage =
     readonly tracker: TrackerSnapshot;
     readonly runners: readonly Runner[];
     readonly larger: readonly LargerRunner[];
-    readonly problems: readonly string[];
+    readonly trouble: Trouble;
   }
   | { readonly type: "news"; readonly news: News }
   /** Says the server is still there, on its tick, so that a page can tell a dead socket. */
@@ -29,8 +29,26 @@ export type RunnersMessage =
     readonly type: "runners";
     readonly runners: readonly Runner[];
     readonly larger: readonly LargerRunner[];
-    readonly problems: readonly string[];
-  };
+  }
+  | { readonly type: "trouble"; readonly trouble: Trouble }
+  /** Says a delivery arrived from the relay `latency` milliseconds after GitHub made it. */
+  | { readonly type: "delivery"; readonly latency: number };
+
+/** How long a failed request to GitHub's API counts as recent. */
+export const FAILURE_WINDOW_MS = 60 * 60_000;
+
+/** What the runners page says is wrong. */
+export interface Trouble {
+  /**
+   * Whether the relay has been silent for two minutes or more, so that jobs
+   * may have started or ended unseen.
+   */
+  readonly silent: boolean;
+  /** How many requests to GitHub's API failed in the last `FAILURE_WINDOW_MS`. */
+  readonly failures: number;
+  /** What the latest of those failures was, or `null` when there were none. */
+  readonly latest: string | null;
+}
 
 /** What a runners page says up its socket: whether a reader can see it. */
 export interface PageMessage {
@@ -151,8 +169,6 @@ export interface Board {
   pools: Pool[];
   /** The runs of the jobs on the board, those with the most first. */
   readonly runs: readonly BoardRun[];
-  /** What is wrong, in words. */
-  readonly problems: readonly string[];
 }
 
 /**
@@ -272,7 +288,6 @@ export function buildBoard(
   larger: readonly LargerRunner[],
   maximums: Readonly<Record<string, number>>,
   pullRequest: (runId: number) => number | undefined,
-  problems: readonly string[],
 ): Board {
   const SYSTEM = [
     "self-hosted",
@@ -618,7 +633,7 @@ export function buildBoard(
     if (pool.kind === 3) pool.boxes.sort((a, b) => compareTuples([a.title], [b.title]));
     for (const box of pool.boxes) box.jobs.sort(older);
   }
-  const board: Board = { pools: sorted, runs: [], problems };
+  const board: Board = { pools: sorted, runs: [] };
   const counts = new Map<string, number>();
   for (const token of boardTokens(board)) {
     counts.set(token.runId, (counts.get(token.runId) ?? 0) + 1);
