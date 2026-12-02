@@ -13,7 +13,7 @@ import {
 } from "@commonfabric/data-model/codec-json";
 import { utf8ByteLength } from "@commonfabric/text/utf8";
 
-import { encodeMemoryBoundary } from "../v2.ts";
+import { encodeMemoryBoundary, MAX_UNTRUSTED_MESSAGE_SLOTS } from "../v2.ts";
 
 /** The maximum additional bytes of shared header and prefix expanded per request. */
 const EXPANSION_BYTES = 16 * 1024 * 1024;
@@ -195,9 +195,13 @@ export function encodeGroupedCommitReads(
     groupedReads: true,
     commit: { ...commit, reads: { ...reads, confirmed, pending } },
   });
-  if (slotLimit !== undefined) {
+  // When the endpoint limit is unknown, it still admits at least the default.
+  // Prefer inline if grouping alone could push the frame past that minimum.
+  const knownLimit = slotLimit ??
+    (extraSlots < 0 ? MAX_UNTRUSTED_MESSAGE_SLOTS : undefined);
+  if (knownLimit !== undefined) {
     try {
-      assertReadExpansionFits(encoded, extraSlots, slotLimit);
+      assertReadExpansionFits(encoded, extraSlots, knownLimit);
     } catch (error) {
       // A small group can cost more slots than its inline reads.
       if (error instanceof SlotLimitError && extraSlots < 0) return;

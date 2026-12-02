@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 
-import type { FabricPlainObject } from "@commonfabric/api";
+import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
 import { linkRefFrom } from "@commonfabric/data-model/cell-rep";
 import { isPlainObject } from "@commonfabric/js-values/types";
@@ -591,6 +591,38 @@ describe("commit-label-negotiation", () => {
       }
     });
   }
+
+  it("preserves a commit encoding error when its reads are grouped", async () => {
+    const server = new CapabilityServer({
+      ...testSessionOpenServerOptions,
+      store: new URL("memory://grouped-read-encoding"),
+    });
+    const wire = transportFor(server);
+    const client = await connect({ transport: wire.transport });
+    try {
+      const value: FabricValue[] = [];
+      value.push(value);
+      await expect(client.request({
+        type: "transact",
+        requestId: "encoding-error",
+        commit: {
+          operations: [{ op: "set", id: "of:doc", value: { value } }],
+          reads: {
+            confirmed: ["a", "b"].map((field) => ({
+              id: "of:doc",
+              seq: 0,
+              path: [field],
+            })),
+            pending: [],
+          },
+        },
+      })).rejects.toThrow("Circular reference detected during encoding");
+      expect(wire.commits).toHaveLength(0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 
   it("refuses an oversized logical read set before sending a grouped commit", async () => {
     const server = new CapabilityServer({

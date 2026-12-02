@@ -7,7 +7,11 @@ import {
 } from "@commonfabric/data-model/codec-json";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { decodeMemoryBoundary, encodeMemoryBoundary } from "../../v2.ts";
+import {
+  decodeMemoryBoundary,
+  encodeMemoryBoundary,
+  MAX_UNTRUSTED_MESSAGE_SLOTS,
+} from "../../v2.ts";
 import {
   encodeGroupedCommitReads,
   expandCommitReads,
@@ -128,6 +132,32 @@ describe("grouped commit reads", () => {
     );
     expect(encodeGroupedCommitReads(input)).toBeDefined();
     expect(encodeGroupedCommitReads(input, limit)).toBeUndefined();
+  });
+
+  it("keeps an inline frame at the protocol minimum admissible through a router", () => {
+    const values: number[] = [];
+    const input = {
+      ...request,
+      commit: {
+        operations: [{ op: "set", id: "target", value: { value: values } }],
+        reads: {
+          confirmed: ["first", "second"].map((field) => ({
+            id: "doc",
+            seq: 0,
+            path: [field],
+          })),
+          pending: [],
+        },
+      },
+    };
+    const overhead = membersWritten(
+      JsonCodecEngine.unwrapEncodedValueForTesting(encodeMemoryBoundary(input)),
+    );
+    values.length = MAX_UNTRUSTED_MESSAGE_SLOTS - overhead;
+    values.fill(0);
+    expect(encodeGroupedCommitReads(input)).toBeUndefined();
+    expect(encodeGroupedCommitReads(input, MAX_UNTRUSTED_MESSAGE_SLOTS + 10))
+      .toBeDefined();
   });
 
   it("charges a repeated prefix even when the prefix alone would fill the budget", () => {
