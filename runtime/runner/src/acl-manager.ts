@@ -429,9 +429,10 @@ function requireOwner(
  * this on a client and on a serving runtime alike, and so are the changes
  * `ACLManager.change()` makes.
  *
- * @throws AccessChangeRefusedError when {@link accessChangeRefusal} refuses a
- *   change, when a change's actor holds no `OWNER` in the list it changes, or
- *   when a change would leave no concrete `OWNER`.
+ * @throws AccessChangeRefusedError when a change's actor holds no `OWNER` in
+ *   the list it changes, which is checked first, when
+ *   {@link accessChangeRefusal} refuses the change, or when a change would
+ *   leave no concrete `OWNER`.
  */
 export function applyAccessListChanges(
   space: MemorySpace,
@@ -440,6 +441,9 @@ export function applyAccessListChanges(
 ): ACL {
   let acl: ACL | null = current;
   for (const { principal, level, actor } of changes) {
+    // Ownership comes first, so that an actor without `OWNER` is told that
+    // and nothing about the list's other rules.
+    requireOwner(space, acl, actor);
     const refusal = accessChangeRefusal(space, principal, actor);
     if (refusal !== undefined) {
       throw new AccessChangeRefusedError(
@@ -448,7 +452,6 @@ export function applyAccessListChanges(
           `list of ${space} (\`${refusal}\`).`,
       );
     }
-    requireOwner(space, acl, actor);
     const { [principal]: _removed, ...rest } = acl;
     const next: ACL = level === undefined
       ? rest
