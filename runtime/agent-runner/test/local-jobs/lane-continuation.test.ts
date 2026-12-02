@@ -121,7 +121,7 @@ const conversation = async () => {
         required: ["answer"],
       },
     });
-    if ("conflict" in enqueued) throw new Error(enqueued.conflict);
+    if (!("job" in enqueued)) throw new Error("The job was not added.");
     lane.kick();
     const first = await ended(store, enqueued.job.id);
     expect(first.state).toBe("completed");

@@ -11,6 +11,8 @@
  * newest job, are delivered at a turn boundary, or open or move to its
  * follow-up when it ends with a recorded run. Pending messages receive their
  * outcome before the terminal event, which is always the job's last event.
+ * A caller may name the conversation a job belongs to, and of the jobs so
+ * named at most one is queued or running at a time.
  *
  * A job found `running` when the store opens was cut off by a stop or a
  * crash. It is ended `interrupted` and never run again: a job may already
@@ -85,6 +87,13 @@ export interface LocalJobRequest extends HarnessModelLimits {
 
   /** A person is waiting: ordered first and eligible for the reserved slot. */
   interactive?: boolean;
+
+  /**
+   * The caller's name for the conversation the job belongs to, which its
+   * follow-ups keep. The store adds a job to a named conversation only when
+   * none of that conversation's jobs is queued or running.
+   */
+  conversation?: string;
 
   /** How far the caller wants the job taken; the harness's default when absent. */
   depth?: HarnessRunDepth;
@@ -221,9 +230,12 @@ export const readsConsent = (
   declaresBrowsingSessions(request.browserHost) &&
   personOf(request.context) !== undefined;
 
-/** A refusal to add a job the host's profiles do not admit. */
+/**
+ * A refusal to add a job: one the host's profiles do not admit, or one named
+ * into a conversation that holds a job which has not ended.
+ */
 export interface LocalJobEnqueueRefusal {
-  code: "unknown_profile" | "beyond_profile";
+  code: "unknown_profile" | "beyond_profile" | "conversation_busy";
   error: string;
 }
 
@@ -240,6 +252,7 @@ export interface LocalJobMessageRefusal {
     | "not_callers"
     | "not_continuable"
     | "follow_up_only"
+    | "conversation_busy"
     | "another_person"
     | "beyond_profile"
     | "unknown_profile"
@@ -409,6 +422,7 @@ CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, created_at);
 /** A `jobs` row as SQLite returns it. */
 interface JobRow {
   continues: string | null;
+  conversation: string | null;
   authorized_by: string | null;
   reads_consent: number;
   browses: number;
@@ -526,26 +540,12 @@ export class LocalJobStore {
    * Adds a job, or returns the one `caller` already added under
    * `idempotencyKey` when its request is the same; `created` says which. A
    * key that already names a different request is a `conflict`, and adds
-   * nothing. `admit` is asked about a job only when it would be added, so a
-   * request the store already holds is answered with its job whatever the
-   * host's profiles say now; its refusal adds nothing.
+   * nothing. A job to be added is refused, adding nothing, when it names a
+   * conversation that holds a job which has not ended, and then when `admit`
+   * refuses it. Both are asked about a job only when it would be added, so a
+   * request the store already holds is answered with its job whatever runs in
+   * its conversation and whatever the host's profiles say now.
    */
-  enqueue(
-    caller: string,
-    profile: string,
-    idempotencyKey: string,
-    request: LocalJobRequest,
-  ): { job: LocalJob; created: boolean } | { conflict: string };
-  enqueue(
-    caller: string,
-    profile: string,
-    idempotencyKey: string,
-    request: LocalJobRequest,
-    options: { admit: LocalJobEnqueueAdmission },
-  ):
-    | { job: LocalJob; created: boolean }
-    | { conflict: string }
-    | { refusal: LocalJobEnqueueRefusal };
   enqueue(
     caller: string,
     profile: string,
@@ -592,6 +592,8 @@ export class LocalJobStore {
         ) return conflict;
         return { id: existing.id, created: false };
       }
+      const busy = this.#busy(caller, request.conversation);
+      if (busy !== undefined) return { refusal: busy };
       const refusal = options.admit?.(profile, request);
       if (refusal !== undefined) return { refusal };
       const at = this.#now().toISOString();
@@ -815,6 +817,10 @@ export class LocalJobStore {
             };
           }
         }
+        if (finished) {
+          const busy = this.#busy(caller, headRequest.conversation);
+          if (busy !== undefined) return busy;
+        }
         if (finished || hasAttachments) {
           const refusal = options.validateFollowUp?.(
             head.profile,
@@ -934,7 +940,9 @@ export class LocalJobStore {
   /**
    * The newest `limit` jobs, newest first: only `of.caller`'s and only
    * `of.profile`'s where `of` names them. A context filter matches a top-level
-   * string field or a string member of its array. `before` names the last job
+   * string field or a string member of its array. `of.conversation` keeps the
+   * jobs named into that conversation, which is one conversation only beside
+   * `of.caller`, since each caller names its own. `before` names the last job
    * of the preceding page; all filters apply before the limit.
    */
   list(
@@ -942,14 +950,21 @@ export class LocalJobStore {
     of: {
       caller?: string;
       profile?: string;
+      conversation?: string;
       contextKey?: string;
       contextValue?: string;
       before?: string;
     } = {},
   ): LocalJob[] {
+    // The conversation is compared directly, so that its index serves the read.
+    const named = of.conversation === undefined
+      ? {}
+      : { conversation: of.conversation };
     return (this.#database.prepare(`
       SELECT * FROM jobs
-      WHERE (:caller IS NULL OR caller = :caller)
+      WHERE ${
+      of.conversation === undefined ? "" : "conversation = :conversation AND"
+    } (:caller IS NULL OR caller = :caller)
         AND (:profile IS NULL OR profile = :profile)
         AND (:contextKey IS NULL OR (
           json_type(jobs.request_json, '$.context.' || :contextKey) IN ('text', 'array')
@@ -968,6 +983,7 @@ export class LocalJobStore {
       contextKey: of.contextKey ?? null,
       contextValue: of.contextValue ?? null,
       before: of.before ?? null,
+      ...named,
     }) as JobRow[]).map((row) => this.#view(row));
   }
 
@@ -1162,8 +1178,8 @@ export class LocalJobStore {
     const id = this.#newId();
     this.#database.prepare(
       `INSERT INTO jobs (id, caller, profile, idempotency_key,
-      request_json, state, created_at, continues, reads_consent)
-      VALUES (:id, :caller, :profile, :key, :request, 'queued', :at, :continues, :reads)`,
+      request_json, state, created_at, continues, reads_consent, conversation)
+      VALUES (:id, :caller, :profile, :key, :request, 'queued', :at, :continues, :reads, :conversation)`,
     )
       .run({
         id,
@@ -1174,6 +1190,7 @@ export class LocalJobStore {
         at,
         continues: continues ?? null,
         reads: reads ? 1 : 0,
+        conversation: request.conversation ?? null,
       });
     this.#append(id, "state", { state: "queued" }, at);
     return id;
@@ -1387,6 +1404,27 @@ export class LocalJobStore {
     return result;
   }
 
+  /**
+   * Helper for writes, which refuses a job about to be added to `caller`'s
+   * `conversation` while one of that conversation's jobs is queued or running.
+   */
+  #busy(
+    caller: string,
+    conversation: string | undefined,
+  ): { code: "conversation_busy"; error: string } | undefined {
+    if (conversation === undefined) return undefined;
+    const live = this.#database.prepare(`
+      SELECT id FROM jobs
+      WHERE conversation = :conversation AND caller = :caller
+        AND state IN ('queued', 'running')
+    `).get({ caller, conversation }) as { id: string } | undefined;
+    return live === undefined ? undefined : {
+      code: "conversation_busy",
+      error:
+        `Job \`${live.id}\` of conversation \`${conversation}\` has not ended.`,
+    };
+  }
+
   /** Helper for writes, which reads one row inside the open transaction. */
   #row(id: string): JobRow | undefined {
     return this.#database.prepare("SELECT * FROM jobs WHERE id = :id")
@@ -1516,6 +1554,7 @@ export class LocalJobStore {
             ["authorized_by", "TEXT"],
             ["browses", "INTEGER NOT NULL DEFAULT 0"],
             ["reads_consent", "INTEGER NOT NULL DEFAULT 0"],
+            ["conversation", "TEXT"],
           ]],
           ["messages", [
             ["attachments_json", "TEXT NOT NULL DEFAULT '{}'"],
@@ -1536,6 +1575,9 @@ export class LocalJobStore {
       }
       database.exec(
         "CREATE UNIQUE INDEX IF NOT EXISTS jobs_continues ON jobs (continues)",
+      );
+      database.exec(
+        "CREATE INDEX IF NOT EXISTS jobs_conversation ON jobs (conversation, caller, created_at)",
       );
     } catch (error) {
       database.close();
