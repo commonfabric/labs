@@ -344,7 +344,7 @@ const denoRunFlagsFromShebang = (shebang: string | undefined): string[] => {
 interface ScriptExecution {
   runtime: HarnessSkillScriptRuntime;
   argv: string[];
-  stdinText?: string;
+  stdinText: string;
 }
 
 type ScriptExecutionPlan =
@@ -1619,18 +1619,14 @@ export const runSkillScriptTool: HarnessToolDefinition<
               ? { AGENT_BROWSER_CDP: hostAgentBrowserCdpOrigin }
               : {}),
           }),
-          ...(scriptExecution.stdinText !== undefined
-            ? { stdinText: scriptExecution.stdinText }
-            : {}),
+          stdinText: scriptExecution.stdinText,
           timeoutMs,
         })
         : await sandbox.run({
           argv: scriptExecution.argv,
           cwd,
           env: sandboxEnv,
-          ...(scriptExecution.stdinText !== undefined
-            ? { stdinText: scriptExecution.stdinText }
-            : {}),
+          stdinText: scriptExecution.stdinText,
           timeoutMs,
           cfcInvocationContext: await context.createCfcInvocationContext({
             toolId: "run_skill_script",
@@ -1640,9 +1636,7 @@ export const runSkillScriptTool: HarnessToolDefinition<
             argv: scriptExecution.argv,
             args,
             env: sandboxEnv,
-            ...(scriptExecution.stdinText !== undefined
-              ? { stdinText: scriptExecution.stdinText }
-              : {}),
+            stdinText: scriptExecution.stdinText,
             // Confidentiality only, and no integrity — including for an
             // acquired script, whose acquisition minted an ExternalIngest atom
             // that would otherwise belong on this invocation. A non-empty
@@ -1660,9 +1654,7 @@ export const runSkillScriptTool: HarnessToolDefinition<
               ["args"],
               ...(input.cwd !== undefined ? [["cwd"] as const] : []),
               ["env"],
-              ...(scriptExecution.stdinText !== undefined
-                ? [["stdin"] as const]
-                : []),
+              ["stdin"],
             ],
           }),
         });

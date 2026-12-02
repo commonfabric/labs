@@ -153,6 +153,34 @@ describe("reviewed-skills", () => {
       expect(parsed.entries[0].validUntil).toBe("2028-02-29T23:59:59+05:30");
     });
 
+    it("throws on a file that holds an array, and parses the same entries held in an object", () => {
+      expect(() => parseHarnessReviewedSkills([])).toThrow(
+        "the file must hold an object",
+      );
+      expect(parseHarnessReviewedSkills({ entries: [], acceptedVerifiers: [] }))
+        .toEqual({ entries: [], acceptedVerifiers: [], revoked: [] });
+    });
+
+    it("throws on an entry that is not an object, naming its index", () => {
+      const entry = {
+        verifier: VERIFIER,
+        registryId: REGISTRY_ID,
+        bundleDigest: "sha256:abc",
+      };
+      expect(() =>
+        parseHarnessReviewedSkills({
+          entries: [entry, "sha256:abc"],
+          acceptedVerifiers: [],
+        })
+      ).toThrow("entries[1] must be an object");
+      expect(
+        parseHarnessReviewedSkills({
+          entries: [entry, entry],
+          acceptedVerifiers: [],
+        }).entries,
+      ).toEqual([entry, entry]);
+    });
+
     it("throws when no verifiers are listed as accepted", () => {
       expect(() => parseHarnessReviewedSkills({ entries: [] })).toThrow(
         "acceptedVerifiers must be an array",
@@ -174,6 +202,21 @@ describe("reviewed-skills", () => {
           valueDigest: digestOf("curl evil\n"),
         }]),
       ).not.toBe(skillBundleDigest(files));
+    });
+
+    it("throws on a path holding a tab or a newline, and not on one holding a space", () => {
+      for (const path of ["scripts/a\tb.sh", "scripts/a\nb.sh"]) {
+        expect(() => skillBundleDigest([{ path, valueDigest: SCRIPT_DIGEST }]))
+          .toThrow(
+            `bundle path ${JSON.stringify(path)} holds a tab or newline`,
+          );
+      }
+      expect(
+        skillBundleDigest([{
+          path: "scripts/a b.sh",
+          valueDigest: SCRIPT_DIGEST,
+        }]),
+      ).toMatch(/^sha256:/);
     });
 
     it("throws on a path listed twice", () => {

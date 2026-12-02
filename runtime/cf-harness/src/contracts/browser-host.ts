@@ -227,7 +227,8 @@ export type BrowserHostOperation =
      * Opens the named session the request names, which no open session of
      * the browsing scope holds, and loads `url` in it. A `read-only` session
      * takes any http or https address; a `locked-down` one takes only an
-     * address that has a site, and is bound to that site. A URL reference
+     * address that has an `https` site, and is bound to that site. A URL
+     * reference
      * opens here only if a read-only session of the browsing scope minted it,
      * since one a locked-down session minted opens only in that session.
      */
@@ -303,6 +304,12 @@ export interface BrowserHostRequest<
   O extends BrowserHostOperation = BrowserHostOperation,
 > {
   session?: BrowserHostSessionName;
+
+  /**
+   * Set on every request to a locked-down session that, by the harness's
+   * rules, holds the owner's account data from this operation's start.
+   */
+  holdsAccount?: true;
   operation: O;
 }
 
@@ -327,9 +334,10 @@ export interface BrowserHostPage {
   site?: string | null;
 
   /**
-   * The sites of the main frame and of every subframe the host knows about,
-   * with `"null"` standing for every such frame whose address has no site,
-   * distinct and in ascending order by UTF-8. Present exactly when `site` is.
+   * The sites of every frame the session held at any moment of the
+   * operation, the main frame and subframes alike, with `"null"` standing for
+   * every such frame whose address has no site, distinct and in ascending
+   * order by UTF-8. Present exactly when `site` is.
    */
   sites?: string[];
 
@@ -349,8 +357,9 @@ export interface BrowserHostSessionInfo {
   kind: BrowserHostSessionKind;
 
   /**
-   * The site a locked-down session is bound to, or the site of a read-only
-   * session's first address, which is `null` when that address has none.
+   * The `https` site a locked-down session is bound to, or the site of a
+   * read-only session's first address, which is `null` when that address has
+   * none.
    */
   site: string | null;
 }
@@ -429,8 +438,45 @@ export const BROWSER_HOST_REFUSALS = [
 /** One of {@link BROWSER_HOST_REFUSALS}. */
 export type BrowserHostRefusal = typeof BROWSER_HOST_REFUSALS[number];
 
+/**
+ * What the host knows of the owner's state in a locked-down session, for as
+ * long as the session lives: none of it is ever taken back.
+ */
+export interface BrowserHostAccount {
+  /**
+   * Whether the owner has had input in the session, by a hand-off or in a
+   * window the host showed it in, or the host has answered a request for a
+   * credential in it. Set before the input or the answer has any effect.
+   */
+  input: boolean;
+
+  /**
+   * Whether a navigation in the session went to an address this device's
+   * sign-on may authorize with no event the host sees.
+   */
+  signOn: boolean;
+
+  /**
+   * The sites of the frames shown while the owner had input or a hand-off, and
+   * every site the session was away at since it held account data: since
+   * `input`, `signOn`, or a request marked `holdsAccount`. They are ordered as
+   * a page's `sites` are.
+   */
+  sites: string[];
+}
+
+/**
+ * What the host says of a locked-down session beside the result of every
+ * operation in it, performed or refused, with a page or without one. A harness
+ * takes a result that leaves it out as one after the owner's input, with every
+ * site among its sites.
+ */
+export interface BrowserHostSessionState {
+  account?: BrowserHostAccount;
+}
+
 /** What a host returns for an operation it performed on a page. */
-export interface BrowserHostPageResult {
+export interface BrowserHostPageResult extends BrowserHostSessionState {
   status: "ok";
   page: BrowserHostPage;
 
@@ -511,9 +557,16 @@ export type BrowserHostOkResult<
   : BrowserHostPageResult;
 
 /** What a host returns for an operation it declined or failed. */
-export interface BrowserHostRefusalResult {
+export interface BrowserHostRefusalResult extends BrowserHostSessionState {
   status: BrowserHostRefusal;
+
+  /**
+   * Why, in words that may quote the page, so that they are labeled by `page`
+   * and tell an agent nothing without one.
+   */
   message: string;
+
+  /** The page, always present when an `evaluate` ended as `failed`. */
   page?: BrowserHostPage;
 }
 
@@ -570,12 +623,20 @@ export const browserHostPageFitsSession = (
 /**
  * Whether `value` is written as a site is: `http` or `https`, then a domain of
  * at least two labels in lowercase ASCII, each starting and ending with a
- * letter or digit and the last holding a letter, so never an IP literal, with
- * no port and no trailing dot or slash. It does not check that the domain is
- * registrable, which only the Public Suffix List decides.
+ * letter or digit, with no port and no trailing dot or slash. The last label
+ * is not a number, which a URL parser would read as ending an IPv4 address. It
+ * does not check that the domain is registrable, which only the Public Suffix
+ * List decides.
  */
 export const isBrowserHostSite = (value: unknown): value is string =>
   typeof value === "string" && SITE.test(value);
+
+/**
+ * Whether `site` is an `https` site, the only kind a locked-down session is
+ * bound to, since the owner's sign-in would reach any other in cleartext.
+ */
+export const isHttpsSite = (site: string | null): site is string =>
+  site !== null && site.startsWith("https://");
 
 /**
  * What is wrong with `request` as the harness would send it, or `undefined`
@@ -633,7 +694,8 @@ export const browserHostQueueOf = (
  * checked before the harness reads it. Fields it does not know are ignored,
  * and so are known fields on a result that does not carry them, except that a
  * URL reference is refused anywhere but an ok `get url` in a named session,
- * and text and pixels are refused beside an away page.
+ * and text and pixels are refused beside an away page. An `evaluate` that
+ * failed names its page, since its message is the page's.
  */
 export const isBrowserHostResult = <O extends BrowserHostOperation>(
   value: unknown,
@@ -648,7 +710,10 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
     return false;
   }
   const { operation } = request;
-  const { text, image, handoff, urlRef } = value;
+  const { text, image, handoff, urlRef, account } = value;
+  if (named && account !== undefined && !isAccount(account)) {
+    return false;
+  }
   const away = page?.away === true;
   // A named session's `get url` reports the address as a token, and as text
   // too unless the session is away.
@@ -664,7 +729,9 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
   }
   if (value.status !== "ok") {
     return typeof value.status === "string" && REFUSALS.has(value.status) &&
-      typeof value.message === "string";
+      typeof value.message === "string" &&
+      (operation.action !== "evaluate" || value.status !== "failed" ||
+        page !== undefined);
   }
   if (operation.action === "session-list") {
     return Array.isArray(value.sessions) &&
@@ -677,7 +744,7 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
     const { sites } = value;
     return Array.isArray(sites) && sites.length === operation.hosts.length &&
       sites.every((site) =>
-        site === null || (isBrowserHostSite(site) && site.startsWith("https:"))
+        site === null || (isBrowserHostSite(site) && isHttpsSite(site))
       );
   }
   if (page === undefined) {
@@ -700,6 +767,8 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
       return isObjectNotArray(value.signIn) &&
         isCount(value.signIn.copied) &&
         (handoff !== undefined) === (operation.from === "owner");
+    case "handoff":
+      return !named || handoff !== undefined;
     case "evaluate":
       return typeof text === "string";
     case "describe":
@@ -715,10 +784,10 @@ const SESSION_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 const SCOPE_ACTIONS: ReadonlySet<string> = new Set(["session-list", "site-of"]);
 
 /** One label of a domain, which starts and ends with a letter or digit. */
-const LABEL = "[a-z0-9](?:[a-z0-9-]*[a-z0-9])?";
+const LABEL = "[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?";
 
 const SITE = new RegExp(
-  `^https?://(?:${LABEL}\\.)+(?=[a-z0-9-]*[a-z])${LABEL}$`,
+  `^https?://(?:${LABEL}\\.)+(?!(?:[0-9]+|0x[0-9a-f]*)$)${LABEL}$`,
 );
 
 const REFUSALS: ReadonlySet<string> = new Set(BROWSER_HOST_REFUSALS);
@@ -764,6 +833,11 @@ const isSiteList = (value: unknown): value is string[] =>
     index === 0 || utf8Compare(value[index - 1], site) < 0
   );
 
+/** Helper for {@link isBrowserHostResult}, which checks account facts. */
+const isAccount = (value: unknown): value is BrowserHostAccount =>
+  isObjectNotArray(value) && typeof value.input === "boolean" &&
+  typeof value.signOn === "boolean" && isSiteList(value.sites);
+
 /** Helper for {@link isBrowserHostResult}, which checks a count of things. */
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -775,13 +849,14 @@ const isUrlRef = (value: unknown): value is BrowserHostUrlRef =>
 
 /**
  * Helper for {@link isBrowserHostResult}, which checks what `session-open`
- * reports. A locked-down session is always bound to a site.
+ * reports. A locked-down session is always bound to an `https` site.
  */
 const isSessionInfo = (value: unknown): value is BrowserHostSessionInfo =>
   isObjectNotArray(value) && SESSION_KINDS.has(value.kind) &&
   (value.site === null
     ? value.kind === "read-only"
-    : isBrowserHostSite(value.site));
+    : isBrowserHostSite(value.site) &&
+      (value.kind === "read-only" || isHttpsSite(value.site)));
 
 /**
  * Helper for {@link isBrowserHostResult}, which checks one entry of what

@@ -386,6 +386,42 @@ describe("image-attachments", () => {
       );
     });
 
+    describe("with the bytes the sandbox observed", () => {
+      const attachObserved = (observedBase64: string) =>
+        createHarnessImageAttachment({
+          workspaceHostPath: workspace,
+          cwd: workspace,
+          path: "render.png",
+          observedBase64,
+        });
+
+      it("returns an attachment of the observed bytes rather than the file's", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes(1, 2));
+        const observed = await attachObserved(encodeBase64(pngBytes(3)));
+        expect(observed.bytes).toBe(pngBytes(3).byteLength);
+        expect(observed.digest).not.toBe((await attach("render.png")).digest);
+      });
+
+      it("throws for an observation longer than an attachment's encoding may be", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes(1));
+        const limit = Math.ceil(20 * 1024 * 1024 / 3) * 4;
+        await expect(attachObserved("A".repeat(limit + 4))).rejects.toThrow(
+          "image path is too large",
+        );
+        expect((await attachObserved("A".repeat(limit - 4))).bytes).toBe(
+          (limit - 4) / 4 * 3,
+        );
+      });
+
+      it("throws for an observation in noncanonical base64, and not for the canonical spelling of its bytes", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes());
+        await expect(attachObserved("iVBORw0KGgp=")).rejects.toThrow(
+          "invalid observed image bytes",
+        );
+        expect((await attachObserved("iVBORw0KGgo=")).bytes).toBe(8);
+      });
+    });
+
     it("returns the media type an image's name gives where its bytes carry no known signature", async () => {
       const unsigned = new TextEncoder().encode("not a known signature");
       for (

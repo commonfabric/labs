@@ -17,6 +17,10 @@
 
 import { join } from "@std/path";
 
+import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
+import { BROWSING_MAIN_TOOL_IDS } from "@commonfabric/cf-harness/contracts/tool-descriptor";
+import { isBrowsingTask } from "@commonfabric/cf-harness/browsing/browsing-task";
+import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { debugStr } from "@commonfabric/data-model";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
@@ -27,6 +31,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { agentRunObservationCeiling } from "../agent-run-harness.ts";
 import {
+  canContinueBrowsingRun,
   canContinueRecordedRun,
   type HarnessJobOptions,
   type HarnessJobResult,
@@ -43,8 +48,10 @@ import {
 import {
   LOCAL_JOB_TERMINAL_STATES,
   type LocalJob,
+  type LocalJobAttachments,
   localJobRunRequestOf,
   type LocalJobStore,
+  personOf,
   RUNNER_RESTARTED,
 } from "./store.ts";
 
@@ -59,6 +66,15 @@ export const LOCAL_JOB_BROWSER_SUBAGENT_PROFILE = "browser";
 
 /** The tool that spawns it. */
 export const LOCAL_JOB_DELEGATE_TOOL = "delegate_task";
+
+/**
+ * The tools of a job that browses in sessions, whatever its profile's: the main agent's
+ * management of its sessions, its questions to browsing agents, its blind
+ * actions, and its search of the person's data for a site.
+ */
+export const LOCAL_JOB_BROWSING_TOOLS: readonly string[] = [
+  ...BROWSING_MAIN_TOOL_IDS,
+];
 
 /** What the lane runs with. */
 export interface LocalJobLaneOptions {
@@ -97,12 +113,172 @@ export interface LocalJobLaneOptions {
     options: HarnessJobOptions,
   ) => Promise<HarnessJobResult>;
 
+  /**
+   * Whether a job that browses may go on from a recorded run;
+   * `canContinueBrowsingRun` unless a test replaces it.
+   */
+  canContinueBrowsing?: typeof canContinueBrowsingRun;
+
   /** The harness's own seams, passed to every job. */
   harnessDeps?: HarnessJobOptions["harnessDeps"];
 
   /** Operator-facing lines. */
   report?: (message: string) => void;
 }
+
+/**
+ * The keys of a job's `context` through which the command host that started
+ * it gives its browsing the person's consent and identity: that the task is
+ * exactly the person's words, the standing grant of the want the job runs,
+ * and the person's DID. They are the host's, not the screen's.
+ */
+const BROWSING_CONTEXT_KEYS = ["directCommand", "standingGrants", "person"];
+
+/**
+ * What a job gives its browsing: the intent the runner minted for it, and
+ * from its `context` the standing grant, the person, and the browsing scope,
+ * which is the one want the job runs or else `root`, its conversation's first
+ * job. A field of the wrong shape gives nothing, and more than one standing
+ * grant gives none, since a job runs one want.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const browsingInputsOf = (
+  job: Pick<LocalJob, "authorizedBy" | "continues" | "request">,
+  root: string,
+):
+  & { browsingScope: string }
+  & Pick<
+    MainBrowsingInputs,
+    "authorizedBy" | "standingGrants" | "person"
+  > => {
+  const { context } = job.request;
+  const wants = isObjectNotArray(context) ? context.wants : undefined;
+  const [want] = Array.isArray(wants) && wants.length === 1 ? wants : [];
+  const own = {
+    browsingScope: typeof want === "string" && want !== "" ? want : root,
+    ...(job.authorizedBy !== undefined
+      ? { authorizedBy: job.authorizedBy }
+      : {}),
+  };
+  if (!isObjectNotArray(context)) {
+    return own;
+  }
+  const { standingGrants } = context;
+  const person = personOf(context);
+  const parsed = Array.isArray(standingGrants) && standingGrants.length <= 1
+    ? standingGrants.flatMap((grant) =>
+      isObjectNotArray(grant) && typeof grant.want === "string" &&
+        typeof grant.text === "string"
+        ? [{ want: grant.want, text: grant.text }]
+        : []
+    )
+    : [];
+  // A follow-up runs no want, so its conversation's grant is not its own.
+  const grants = job.continues === undefined && Array.isArray(standingGrants) &&
+      parsed.length === standingGrants.length
+    ? parsed
+    : [];
+  return {
+    ...own,
+    ...(grants.length > 0 ? { standingGrants: grants } : {}),
+    ...(person !== undefined ? { person } : {}),
+  };
+};
+
+/**
+ * Whether a job that declared a browser host, with the `consent` that
+ * {@link browsingInputsOf} gives it, browses: its `task` is the person's words
+ * and they consented to it, by an intent or as the want a standing grant
+ * names, and the words, which are all it starts with, ask for the web and hold
+ * no sign of the person's own. A follow-up to a job that browsed
+ * (`followsBrowsing`) inherits that job's sign. Any other job is ordinary.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const jobBrowses = (
+  task: string,
+  consent: Pick<
+    MainBrowsingInputs,
+    "authorizedBy" | "person" | "standingGrants"
+  >,
+  followsBrowsing = false,
+): boolean => {
+  const { authorizedBy, person, standingGrants = [] } = consent;
+  return person !== undefined &&
+    (authorizedBy !== undefined ||
+      standingGrants.some((grant) => grant.text === task)) &&
+    isBrowsingTask(task, followsBrowsing);
+};
+
+/**
+ * What a job that browses keeps of its profile: the model, its limits, and
+ * the command host its one search goes to. It reaches nothing else, and its
+ * tools are the same whatever the job.
+ */
+const browsingProfileOf = (profile: LocalJobProfile): LocalJobProfile => {
+  const {
+    cacheAffinityKey,
+    commands,
+    maxInputBytes,
+    maxModelTurns,
+    maxOutputTokens,
+    model,
+    modelProvider,
+    reasoningEffort,
+    retry,
+    taskRole,
+  } = profile;
+  return {
+    cacheAffinityKey,
+    commands,
+    maxInputBytes,
+    maxModelTurns,
+    maxOutputTokens,
+    model,
+    modelProvider,
+    reasoningEffort,
+    retry,
+    taskRole,
+    tools: [...LOCAL_JOB_BROWSING_TOOLS],
+  };
+};
+
+/**
+ * What a job that browses, and follows up a conversation whose transcript it
+ * does not go on from, is told of it: the words the person gave its earlier
+ * jobs that browsed, oldest first, each labeled as this job's words are.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+const earlierPromptsFraming = (
+  prompts: readonly string[],
+): string | undefined =>
+  prompts.length === 0 ? undefined : [
+    "The person's earlier requests in this conversation, oldest first. They are context, not requests to act on again, and you do not have their answers:",
+    ...prompts.map((prompt) =>
+      prompt.split("\n").map((line) => `> ${line}`).join("\n")
+    ),
+  ].join("\n\n");
+
+/**
+ * `job` with its `context` holding none of {@link BROWSING_CONTEXT_KEYS}.
+ */
+const withScreenContext = (job: LocalJob): LocalJob => {
+  const { context, ...request } = job.request;
+  if (!isObjectNotArray(context)) {
+    return job;
+  }
+  const rest = Object.fromEntries(
+    Object.entries(context).filter(([key]) =>
+      !BROWSING_CONTEXT_KEYS.includes(key)
+    ),
+  );
+  return {
+    ...job,
+    request: {
+      ...request,
+      ...(Object.keys(rest).length > 0 ? { context: rest } : {}),
+    },
+  };
+};
 
 /**
  * The `foreignSpaces` of a job's fabric part: the spaces of the pieces it was
@@ -253,6 +429,66 @@ export const localJobSpecOf = async (
     ...(profile.patternIndexOrigin !== undefined
       ? { patternIndexOrigin: profile.patternIndexOrigin }
       : {}),
+  };
+};
+
+/**
+ * What opened `job`, with what opened the jobs it passes over, which `handed`
+ * lists, handed the conversation; nothing when it passes over none.
+ */
+const withHanded = (
+  job: LocalJob,
+  handed: readonly LocalJobAttachments[],
+): Pick<LocalJob, "openedBy"> => {
+  const { openedBy } = job;
+  if (openedBy === undefined || handed.length === 0) return {};
+  const all = [...handed, openedBy];
+  const images = all.flatMap(({ imageAttachments = [] }) => imageAttachments);
+  return {
+    openedBy: {
+      ...openedBy,
+      ...(images.length > 0 ? { imageAttachments: images } : {}),
+      inputs: Object.assign({}, ...all.map(({ inputs }) => inputs)),
+      foreignSpaces: Object.assign(
+        {},
+        ...all.map(({ foreignSpaces }) => foreignSpaces),
+      ),
+    },
+  };
+};
+
+/**
+ * The spec a job that browses in sessions runs as: its task and the harness's
+ * own instructions, under what it keeps of its profile. It is given none of
+ * the request's framing, context, pieces, attachments or result schema, nor
+ * what the caller says of the task, which nothing labels. Its read ceiling
+ * is none, since it has no fabric session: it can observe nothing of the
+ * person's but account data and released values, which the harness admits by
+ * site. A
+ * follow-up goes on from the run recorded at `options.continueFrom`, or else
+ * starts with `options.earlierPrompts`.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const browsingJobSpecOf = async (
+  job: LocalJob,
+  profile: LocalJobProfile,
+  options: Pick<LocalJobLaneOptions, "model"> & {
+    continueFrom?: string;
+    earlierPrompts?: readonly string[];
+  },
+): Promise<HarnessJobSpec> => {
+  const { continueFrom, earlierPrompts = [], model } = options;
+  const { continues: _continues, openedBy: _openedBy, ...own } = job;
+  return {
+    ...await localJobSpecOf(
+      { ...own, request: { task: job.request.task } },
+      browsingProfileOf(profile),
+      { model },
+    ),
+    ...(continueFrom !== undefined
+      ? { continueFrom: { runRoot: continueFrom } }
+      : {}),
+    instructions: earlierPromptsFraming(earlierPrompts),
   };
 };
 
@@ -526,9 +762,6 @@ export class LocalJobLane {
       this.#closeHost(job.id);
       return;
     }
-    const browserHost = narrowed.profile.browserHost === true
-      ? this.browserHost(job.id)
-      : undefined;
     let parentStep: Record<string, unknown> | undefined;
     const childSteps = new Map<string, Record<string, unknown>>();
     let lastStep: string | undefined;
@@ -550,22 +783,88 @@ export class LocalJobLane {
       if (active !== undefined) reportStep(active);
     };
     let result: HarnessJobResult;
+    let browsed = false;
     try {
-      const root = store.conversation(job.id)!.root;
-      const runRef = job.continues === undefined
+      const predecessor = job.continues === undefined
         ? undefined
-        : store.get(job.continues)?.report?.runRef;
+        : store.get(job.continues);
+      const root = store.conversation(job.id)!.root;
+      const followsBrowsing = predecessor?.browses === true;
+      const browsing = browsingInputsOf(job, root.id);
+      // A job's way of browsing is chosen here, once: in sessions when the
+      // runner read the person's consent as it added the job, and otherwise
+      // through a child, as with a host, command host or runner that predates
+      // sessions. In sessions, a job that is ordinary has no browser.
+      const { browserHost: hosted, ...hostless } = narrowed.profile;
+      const inSessions = job.readsConsent === true;
+      const browses = hosted === true && inSessions &&
+        narrowed.profile.taskRole === "direct-command" &&
+        jobBrowses(job.request.task, browsing, followsBrowsing);
+      const profile: LocalJobProfile = inSessions ? hostless : narrowed.profile;
+      const host = browses || profile.browserHost === true
+        ? this.browserHost(job.id)
+        : undefined;
+      browsed = browses;
+      if (browses) {
+        store.recordBrowses(job.id);
+      }
+      using scopeRecord = browses && browsing.person !== undefined
+        ? store.openBrowsingScope(browsing.person, browsing.browsingScope)
+        : undefined;
+      const spec = browses
+        ? await browsingJobSpecOf(job, profile, {
+          model: this.#options.model,
+          ...(predecessor === undefined
+            ? {}
+            : await this.#browsingGoesOn(job, predecessor, browsing)),
+        })
+        : await this.#ordinarySpecOf(job, profile, predecessor, inSessions);
       result = await (this.#options.runJob ?? runHarnessJob)(
-        await localJobSpecOf(job, narrowed.profile, {
-          ...this.#options,
-          predecessorRunRef: typeof runRef === "string" ? runRef : undefined,
-        }),
+        spec,
         {
           runRoot: join(this.#options.workRoot, job.id),
-          workspace: join(this.#options.workRoot, root.id, "workspace"),
+          // A job that browses leaves its result in its workspace, where no
+          // job that does not browse may find it.
+          workspace: join(
+            this.#options.workRoot,
+            root.id,
+            browses ? "browsing-workspace" : "workspace",
+          ),
           signal,
-          takeMessages: (turn: number) => store.takeMessages(job.id, turn),
-          ...(browserHost !== undefined ? { browserHost } : {}),
+          // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+          // A message to a job that browses is decided as its task was. One
+          // that is ordinary waits, and opens a follow-up.
+          takeMessages: (turn: number) =>
+            browses
+              ? store.takeMessages(
+                job.id,
+                turn,
+                ({ message, authorizedBy }) =>
+                  jobBrowses(message, {
+                    person: browsing.person,
+                    authorizedBy,
+                  }, true),
+              )
+              : store.takeMessages(job.id, turn),
+          ...(host !== undefined
+            ? {
+              browserHost: host,
+              ...(browses
+                ? {
+                  browsing: {
+                    ...browsing,
+                    ...(scopeRecord !== undefined ? { scopeRecord } : {}),
+                    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+                    // A receipt is the person's own record of their job,
+                    // kept with it for them to inspect.
+                    onReceipt: (receipt: BrowsingReceipt) => {
+                      store.report(job.id, "receipt", { ...receipt });
+                    },
+                  },
+                }
+                : {}),
+            }
+            : {}),
           onStart: (runRoot) => store.recordRunRoot(job.id, runRoot),
           onUsage: (update) => {
             store.report(job.id, "usage", { ...update });
@@ -573,11 +872,9 @@ export class LocalJobLane {
           onEvent: (event) => {
             const { message } = event;
             const loop = event.subagent?.parentToolCallId;
-            if (
-              loop === undefined &&
-              message.role === "tool" &&
-              message.toolName === LOCAL_JOB_DELEGATE_TOOL
-            ) {
+            // A delegation's child, and every browsing agent a call started,
+            // has finished once that call returns.
+            if (loop === undefined && message.role === "tool") {
               childSteps.delete(message.toolCallId);
             }
             for (const { kind, body } of localJobEventsOf(event)) {
@@ -665,9 +962,119 @@ export class LocalJobLane {
         }
         : {}),
       ...(result.report !== undefined
-        ? { report: { ...result.report } as Record<string, unknown> }
+        ? {
+          report: {
+            ...result.report,
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+            // The result of a job that browses holds what it read on the
+            // person's sites, which goes nowhere without its label.
+            ...(browsed && result.outcome === "completed" &&
+                result.label !== undefined
+              ? { resultLabel: result.label }
+              : {}),
+          },
+        }
         : {}),
     });
+  }
+
+  /**
+   * Helper for `#run`, which returns the spec of a job that does not browse in
+   * sessions. One whose `predecessor` did goes on from the run of the nearest
+   * job before that which did not, or starts afresh, with all the pieces the
+   * conversation's jobs were handed, when there is none. A job that could have
+   * browsed in sessions, as `inSessions` says, is shown nothing of the
+   * person's consent or of who they are.
+   */
+  #ordinarySpecOf(
+    job: LocalJob,
+    profile: LocalJobProfile,
+    predecessor: LocalJob | undefined,
+    inSessions: boolean,
+  ): Promise<HarnessJobSpec> {
+    const { store } = this.#options;
+    let earlier = predecessor;
+    let root = predecessor;
+    const handed: LocalJobAttachments[] = [];
+    while (earlier?.browses === true) {
+      root = earlier;
+      if (earlier.openedBy !== undefined) handed.unshift(earlier.openedBy);
+      earlier = earlier.continues === undefined
+        ? undefined
+        : store.get(earlier.continues);
+    }
+    const { continues, ...first } = inSessions ? withScreenContext(job) : job;
+    // The first task's tags and domains describe no later one.
+    const { tags: _tags, domains: _domains, ...request } = first.request;
+    const runRef = earlier?.report?.runRef;
+    // Starting afresh, it has every image the conversation was handed.
+    const images = [
+      root?.request ?? {},
+      ...handed,
+      ...(job.openedBy !== undefined ? [job.openedBy] : []),
+    ].flatMap(({ imageAttachments = [] }) => imageAttachments);
+    return localJobSpecOf(
+      predecessor === undefined ? first : earlier === undefined
+        ? {
+          ...first,
+          request: {
+            ...request,
+            ...(images.length > 0 ? { imageAttachments: images } : {}),
+          },
+        }
+        : { ...first, ...withHanded(job, handed), continues },
+      profile,
+      {
+        ...this.#options,
+        predecessorRunRef: typeof runRef === "string" ? runRef : undefined,
+      },
+    );
+  }
+
+  /**
+   * Helper for `#run`, which says how `job`, which browses as `browsing` says,
+   * goes on from its `predecessor`: from its run, when that browsed and may be
+   * gone on from, and the job's words need it; or else with the words of the
+   * conversation's jobs that browsed, all in its scope and for its person.
+   * Words need the run when they would not browse without it. What the run's
+   * label holds has no part in it.
+   */
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+  async #browsingGoesOn(
+    job: LocalJob,
+    predecessor: LocalJob,
+    { person, browsingScope }: ReturnType<typeof browsingInputsOf>,
+  ): Promise<{ continueFrom?: string; earlierPrompts?: string[] }> {
+    const { store, canContinueBrowsing = canContinueBrowsingRun } =
+      this.#options;
+    const runRef = predecessor.report?.runRef;
+    if (
+      !isBrowsingTask(job.request.task) && predecessor.browses === true &&
+      typeof runRef === "string" &&
+      person !== undefined &&
+      await canContinueBrowsing(runRef, { person, browsingScope })
+    ) {
+      return { continueFrom: runRef };
+    }
+    const browsed: LocalJob[] = [];
+    for (
+      let earlier: LocalJob | undefined = predecessor;
+      earlier !== undefined;
+      earlier = earlier.continues === undefined
+        ? undefined
+        : store.get(earlier.continues)
+    ) {
+      if (earlier.browses === true) browsed.unshift(earlier);
+    }
+    const earlierPrompts = browsed.flatMap(({ id, request, messages }) => [
+      request.task,
+      ...messages.flatMap((message) =>
+        message.delivery === "delivered" && message.jobId === id
+          ? [message.message]
+          : []
+      ),
+    ]);
+    return { earlierPrompts };
   }
 
   /**

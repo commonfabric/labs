@@ -60,6 +60,7 @@ import type {
   HarnessModelProviderId,
 } from "./config.ts";
 import type { HarnessSystemPromptInputs } from "./contracts/system-prompt.ts";
+import type { BrowsingTask } from "./cfc-browsing.ts";
 import type { HarnessTaskClassification } from "./task-classification.ts";
 
 export type HarnessRunStatus =
@@ -297,6 +298,12 @@ export interface HarnessRunState {
   /** Current user goal carried into research and delegated work. */
   researchGoal?: string;
 
+  /**
+   * Whose browsing the run does, and in which browsing scope, for a run that
+   * has browser sessions, which only another such run continues.
+   */
+  browses?: BrowsingTask;
+
   /** Opening-research intent and recoverable model-context handoff. */
   openingResearch?: HarnessOpeningResearch;
 
@@ -395,6 +402,7 @@ export interface CreateHarnessRunStateOptions {
   policyDecisions?: HarnessPolicyDecisionRecord[];
   researchRuns?: HarnessResearchRunSummary[];
   researchGoal?: string;
+  browses?: BrowsingTask;
   openingResearch?: HarnessOpeningResearch;
   researchFailures?: number;
   docsQueryFailures?: number;
@@ -567,6 +575,7 @@ export const createHarnessRunState = (
     ...(options.researchRuns !== undefined
       ? { researchRuns: structuredClone(options.researchRuns) }
       : {}),
+    ...(options.browses !== undefined ? { browses: options.browses } : {}),
     ...(options.openingResearch !== undefined
       ? { openingResearch: structuredClone(options.openingResearch) }
       : {}),

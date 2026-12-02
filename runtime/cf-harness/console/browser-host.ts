@@ -142,7 +142,6 @@ export class ConsoleBrowserHost implements HarnessBrowserHost {
       return Promise.reject(signal.reason);
     }
     const id = String(++this.#nextId);
-    const { session, operation } = request;
     const queue = browserHostQueueOf(request);
     return new Promise<BrowserHostResult<O>>((resolve, reject) => {
       const onAbort = () => {
@@ -159,7 +158,7 @@ export class ConsoleBrowserHost implements HarnessBrowserHost {
         queue,
         frame: sseFrame(
           BROWSER_HOST_REQUEST_EVENT,
-          JSON.stringify({ id, session, operation }),
+          JSON.stringify({ id, ...request }),
         ),
         settle: (answer) => {
           signal?.removeEventListener("abort", onAbort);
