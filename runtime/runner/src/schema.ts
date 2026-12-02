@@ -541,6 +541,76 @@ const narrowUnionByValueType = (
   return selected;
 };
 
+/**
+ * Helper for {@link resolveSchemaForValue}, which returns `resolved`, a
+ * property's schema resolved under the `definitions` of the schema holding the
+ * property, without its copy of that map: a `#/$defs/<name>` ref names a
+ * definition of the document root (`docs/specs/json_schema.md`), which keeps
+ * the map, so the copy is inert. Returns `original`, the property's schema as
+ * it was, where the copy is all that resolving added, and `resolved` as it is
+ * where it carries any other map.
+ */
+function withoutInheritedDefinitions(
+  resolved: JSONSchema | undefined,
+  definitions: JSONSchemaObj["$defs"],
+  original: JSONSchema,
+): JSONSchema | undefined {
+  if (!isObjectNotArray(resolved) || resolved.$defs === undefined) {
+    return resolved;
+  }
+  const cached = withoutInheritedDefinitionsCache.get(resolved);
+  if (
+    cached !== undefined && cached.definitions === definitions &&
+    cached.original === original
+  ) {
+    return cached.result;
+  }
+  let result: JSONSchema = resolved;
+  if (
+    resolved.$defs === definitions ||
+    fabricAwareEqual(resolved.$defs, definitions)
+  ) {
+    const { $defs: _inherited, ...body } = resolved;
+    const stated: unknown = original;
+    const unchanged = isObjectNotArray(stated) &&
+      Object.keys(body).length === Object.keys(stated).length &&
+      Object.entries(body).every(([key, member]) =>
+        Object.is(member, stated[key])
+      );
+    result = unchanged ? original : body;
+  }
+  // A resolved schema is interned, so the same one comes back for the same
+  // property on every write; a schema rebuilt around its own resolved
+  // properties is not, and is stripped each time.
+  if (isDeepFrozen(resolved)) {
+    withoutInheritedDefinitionsCache.set(resolved, {
+      definitions,
+      original,
+      result,
+    });
+  }
+  return result;
+}
+
+/**
+ * What {@link withoutInheritedDefinitions} returned for a deep-frozen resolved
+ * schema, with the map and the property's schema it was asked about.
+ */
+const withoutInheritedDefinitionsCache = new WeakMap<
+  object,
+  {
+    definitions: JSONSchemaObj["$defs"];
+    original: JSONSchema;
+    result: JSONSchema;
+  }
+>();
+
+/**
+ * Returns `schema` as it describes `value`: with a reference at its root
+ * resolved, an `anyOf` or a `oneOf` narrowed to the one branch `value`
+ * matches, and each property `value` holds resolved the same way. A schema
+ * that states `$defs` keeps the map at its root alone.
+ */
 export function resolveSchemaForValue(
   schema: JSONSchema | undefined,
   value: unknown,
@@ -584,10 +654,14 @@ export function resolveSchemaForValue(
   };
   for (const [key, childSchema] of Object.entries(narrowed.properties)) {
     const childValue = value[key];
-    const resolvedChild = resolveSchemaForValue(
-      cfcSchemaWithInheritedDefs(childSchema, narrowed.$defs),
-      childValue,
-    );
+    const inherited = cfcSchemaWithInheritedDefs(childSchema, narrowed.$defs);
+    const resolvedChild = inherited === childSchema
+      ? resolveSchemaForValue(childSchema, childValue)
+      : withoutInheritedDefinitions(
+        resolveSchemaForValue(inherited, childValue),
+        narrowed.$defs,
+        childSchema,
+      );
     if (resolvedChild !== undefined && resolvedChild !== childSchema) {
       nextProperties[key] = resolvedChild;
       changed = true;

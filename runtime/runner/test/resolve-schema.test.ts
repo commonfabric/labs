@@ -346,6 +346,48 @@ describe("resolveSchema", () => {
       });
     });
 
+    describe("given a schema that states `$defs`", () => {
+      const definitions = {
+        Profile: { type: "object", properties: { name: { type: "string" } } },
+        File: { type: "object", properties: { path: { type: "string" } } },
+      } as const;
+      const schema: JSONSchema = {
+        type: "object",
+        properties: {
+          author: { $ref: "#/$defs/Profile", description: "Who sent it." },
+          files: { type: "array", items: { $ref: "#/$defs/File" } },
+          sentAt: { type: "number" },
+        },
+        $defs: definitions,
+      };
+      const value = { author: { name: "alice" }, files: [], sentAt: 1 };
+
+      it("returns a property whose reference it resolved without a copy of the map", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.properties?.author).toEqual({
+          type: "object",
+          properties: { name: { type: "string" } },
+          description: "Who sent it.",
+        });
+      });
+
+      it("returns a property that keeps a reference below it as the schema states it", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.properties?.files).toEqual({
+          type: "array",
+          items: { $ref: "#/$defs/File" },
+        });
+      });
+
+      it("returns the map at the root", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.$defs).toEqual(definitions);
+      });
+    });
+
     it("selects the one `oneOf` branch the value matches", () => {
       const schema: JSONSchema = {
         oneOf: [{ type: "string" }, { type: "number" }],
