@@ -5718,8 +5718,9 @@ export const createHandlerReadCheck = (
   engine: Engine,
   holder?: string,
   branch?: BranchName,
-  heads = new Map<string, number>(),
+  heads?: Map<string, number>,
 ): (read: WaveHandlerRead) => number | null => {
+  const cachedHeads = heads ?? new Map<string, number>();
   const scans = new Map<string, {
     basis: number;
     index: TouchedPathIndex;
@@ -5729,14 +5730,16 @@ export const createHandlerReadCheck = (
   }>();
   return (read) => {
     const key = JSON.stringify([read.id, read.scopeKey]);
-    let head = heads.get(key);
+    // A caller-supplied map uses the document and scope separated by a space.
+    const headKey = heads === undefined ? key : `${read.id} ${read.scopeKey}`;
+    let head = cachedHeads.get(headKey);
     if (head === undefined) {
       head = selectDocHead(engine, {
         branch,
         id: read.id,
         scopeKey: read.scopeKey,
       });
-      heads.set(key, head);
+      cachedHeads.set(headKey, head);
     }
     if (head <= read.seq) return null;
     let scan = scans.get(key);

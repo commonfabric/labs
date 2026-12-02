@@ -120,6 +120,16 @@ describe("findHandlerStaleReadSeq()", () => {
     await Deno.remove(path);
   });
 
+  it("checks against the document head captured by its caller", () => {
+    const first = append("e1");
+    const heads = new Map([[`${sidecar} space`, first]]);
+    const second = append("e2");
+    const read = { id: sidecar, scopeKey: "space", path: [], seq: first };
+    expect(findHandlerStaleReadSeq(engine, read, holder, undefined, heads))
+      .toBeNull();
+    expect(findHandlerStaleReadSeq(engine, read, holder)).toBe(second);
+  });
+
   it("shares revisions across reads with different bases and stream entry exemptions", () => {
     const first = append("e1");
     const second = append("e2");
