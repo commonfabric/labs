@@ -3849,8 +3849,22 @@ under a name, though a shared pattern opened by its id, as an import or
 `--from-index` does, still works. `--self-built` says whether that covers the
 patterns they build themselves in `cf` and Claude Code.
 
-`cf index whoami` says which member the index sees the identity as. An admin
-admits a key without an invite with `cf index admit <did>`.
+`cf index whoami` says which member the index sees the identity as, and how many
+keys of its own it has (`keys` in `--json`, absent from an index that does not
+count them): its root, a linked key for each further key the person enrolled by
+signing in on the index's enroll page, and any legacy keys. A linked key signs
+only for itself and always acts as `user`. An admin admits a key without an
+invite with `cf index admit <did>`.
+
+Anyone may sign in on the enroll page. An address in the index's own domain
+enrolls its keys at once; any other enrolls them only once an admin allows it.
+One nobody has decided on waits in a queue with the keys it presented.
+`cf index email-queue` lists the queue (`--status allowed` or
+`--status rejected` lists the decisions instead). An admin lets an address in
+with `cf index allow-email`, which enrolls the keys it was waiting with so the
+person has nothing more to do, and turns one away with `cf index reject-email`;
+both take the address. An address can be allowed before its person signs in. All
+three are for admins.
 
 ### Private versions
 
