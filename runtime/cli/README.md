@@ -3855,9 +3855,10 @@ person enrolled by signing in on the index's enroll page. A linked key signs
 only for itself and always acts as `user`. An admin admits a key without an
 invite with `cf index admit <did>`.
 
-Anyone may sign in on the enroll page, but only addresses an admin has allowed
-enroll their keys. One nobody has decided on waits in a queue with the keys it
-presented. `cf index email-queue` lists the queue (`--status allowed` or
+Anyone may sign in on the enroll page. An address in the index's own domain
+enrolls its keys at once; any other enrolls them only once an admin allows it.
+One nobody has decided on waits in a queue with the keys it presented.
+`cf index email-queue` lists the queue (`--status allowed` or
 `--status rejected` lists the decisions instead). An admin lets an address in
 with `cf index allow-email`, which enrolls the keys it was waiting with so the
 person has nothing more to do, and turns one away with `cf index reject-email`;

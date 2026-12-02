@@ -1218,8 +1218,9 @@ export interface PatternIndexRedeemInviteRequest {
 /**
  * A member of the index: the caller (`whoami`) or one just admitted or moved.
  * A member is a delegation-chain root, plus the linked and legacy keys that
- * sign only for themselves. `role` is the calling key's: a linked key is
- * always `user`, whatever its member's role.
+ * sign only for themselves. `role` is the role of the key the answer is
+ * about: from `whoami`, the calling key's (a linked key is always `user`,
+ * whatever its member's role); from `admitKey` and the like, the member's.
  */
 export interface PatternIndexMember {
   handle: string;
