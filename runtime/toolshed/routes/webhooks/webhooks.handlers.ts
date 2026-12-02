@@ -5,8 +5,8 @@
  * are the OAuth integration endpoints other than the OAuth callbacks.
  * That is an open security problem. The "Deferred Routes" section of
  * docs/specs/toolshed-access-control.md covers the webhook endpoints and says
- * what they should adopt; the ingest-channel, agent-tool, and sandbox endpoints
- * already require request proofs.
+ * what they should adopt; the ingest-channel, agent-tool, sandbox, image,
+ * voice, and link-preview endpoints already require request proofs.
  */
 
 import { bodyLimit } from "@hono/hono/body-limit";

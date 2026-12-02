@@ -33,7 +33,7 @@ export interface ImageHandlerDeps {
 
 const IMAGE_HEADERS = {
   "Content-Type": "image/webp",
-  "Cache-Control": "public, max-age=31536000",
+  "Cache-Control": "private, max-age=31536000",
 };
 
 export function createImageHandlers(deps: ImageHandlerDeps) {

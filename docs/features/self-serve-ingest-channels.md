@@ -241,7 +241,7 @@ concrete:
 1. The data plane carries `cors({ origin: "*" })` (`ingest.index.ts`).
    Mounting a credentialed control plane under a wildcard-CORS prefix violates a
    written invariant: "The protected routes do not expose wildcard CORS"
-   (`docs/specs/toolshed-access-control.md:31-33`).
+   (`docs/specs/toolshed-access-control.md`).
 2. `POST /api/ingest/channels` collides with `POST /api/ingest/:id` at the
    router.
 3. Data plane and control plane should not share middleware. Keep `ingest` and
@@ -249,10 +249,10 @@ concrete:
    `ingest*` pattern would silently merge them.
 
 **All verbs are POST**, including list and revoke. This is not aesthetics: the
-in-runtime signer is a hardcoded, POST-only path allowlist
-(`PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES`, `toolshed-http-auth.ts:37-41`,
-enforced at `:64-70`), so a `GET` or `DELETE` is unsignable by any in-pattern
-caller, ever. POST-only keeps the door open for a shell/pattern client later.
+in-runtime signer is a hardcoded allowlist of methods and paths
+(`PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES` in `toolshed-http-auth.ts`) that admits
+no `DELETE`, and a `GET` only where a route lists it. POST-only keeps the door
+open for a shell/pattern client later.
 
 | Verb | Purpose |
 |---|---|
@@ -274,16 +274,10 @@ answers the 401 of an unknown channel, whatever token comes with it.
 `POST /api/ingest/:id` reaches the same channel for a device whose URL names
 no space.
 
-*Correction found while testing:* not mounting `cors()` here does **not** yield
-an absent `access-control-allow-origin`. `routes/static` and `routes/shell`
-register `cors({ origin: "*" })` on `"*"` / `"/*"`, and since every router is
-mounted at `app.route("/", …)` those apply app-wide — every toolshed route,
-including the three already-protected ones, answers with
-`access-control-allow-origin: *`. What actually blocks a cross-origin POST is
-that the preflight replies `access-control-allow-methods: GET,OPTIONS`. Worth
-knowing before anyone relies on the spec's "protected routes do not expose
-wildcard CORS" as a response-header property; it is true of what those routers
-*mount*, not of what they *answer*.
+`routes/shell` registers `cors({ origin: "*" })` on `"/*"`. The app mounts it
+last, so a request that the auth middleware refuses never reaches it. A
+preflight carries no proof, so its response is a 401 with no CORS headers, which
+blocks the cross-origin request.
 
 `bodyLimit` (a few KB) mounts **before** the auth middleware: signature
 verification buffers the whole body (`toolshed-http-auth.ts:118-124`) *before*

@@ -130,6 +130,11 @@ import {
   readCustodyAnswer,
 } from "@commonfabric/runner/cfc/custody-seal";
 import {
+  isProtectedToolshedFirstPartyRoute,
+  isToolshedApiOrigin,
+  signFirstPartyHttpRequest,
+} from "@commonfabric/runner/toolshed-http-auth";
+import {
   blobSuffix,
   storeBlob,
   storedBlobPath,
@@ -225,6 +230,8 @@ import {
   type EventAttentionResolveResponse,
   type EventIntentOutcomeNotification,
   type EventNeedsAttentionNotification,
+  type FetchToolshedRequest,
+  type FetchToolshedResponse,
   type GetActionRunTraceRequest,
   type GetCellRequest,
   GetGraphSnapshotRequest,
@@ -4502,6 +4509,46 @@ export class RuntimeProcessor {
   }
 
   /**
+   * Sends the request, with a proof made by this runtime's user, to the
+   * runtime's toolshed and returns the response.
+   *
+   * @throws Error when the request is malformed, or names anything but a
+   *   route `isProtectedToolshedFirstPartyRoute()` admits on the toolshed.
+   */
+  async handleFetchToolshed(
+    request: FetchToolshedRequest,
+  ): Promise<FetchToolshedResponse> {
+    const { path, method, content } = request;
+    if (typeof path !== "string" || typeof method !== "string") {
+      throw new Error("fetchToolshed requires a path and a method");
+    }
+    if (content !== undefined && !(content.body instanceof FabricBytes)) {
+      throw new Error("fetchToolshed requires bytes as its body");
+    }
+    const { apiUrl } = this.#runtime;
+    const url = new URL(path, apiUrl);
+    if (
+      !isToolshedApiOrigin(url, apiUrl) ||
+      !isProtectedToolshedFirstPartyRoute(url, method)
+    ) {
+      throw new Error("fetchToolshed admits no such route");
+    }
+    const body = content?.body.slice();
+    const headers = await signFirstPartyHttpRequest({
+      url,
+      method,
+      headers: content === undefined ? {} : { "Content-Type": content.type },
+      body,
+      signer: this.#identity,
+    });
+    const response = await this.#runtime.fetch(url, { method, headers, body });
+    return {
+      status: response.status,
+      body: new FabricBytes(await response.arrayBuffer()),
+    };
+  }
+
+  /**
    * Returns the steps of the requested space's history that the next page of
    * its commit log holds.
    */
@@ -4890,6 +4937,8 @@ export class RuntimeProcessor {
         return await this.handleUploadBlob(request);
       case RequestType.BlobUrl:
         return this.handleBlobUrl(request);
+      case RequestType.FetchToolshed:
+        return await this.handleFetchToolshed(request);
       case RequestType.SpaceHistoryList:
         return await this.handleSpaceHistoryList(request);
       case RequestType.SpaceHistoryWatch:

@@ -1756,15 +1756,21 @@ What this costs, and what is not covered:
   refused under the block. A value set some other way and read through
   `image-set(var(--u))` is not decided here; no such CSS exists today.
 - **Fixed endpoints.** `/api/ai/img` sends a prompt to a fixed provider. A
-  caveated prompt reaching it through `src` is refused like any `src`.
+  caveated prompt reaching it through `src` is refused like any `src`, and the
+  toolshed refuses a request without a request proof, which an image request
+  cannot carry.
 - **A click.** `<a href>`, forms and popups need a user action.
 - **A label change on a document a link only passes through.** A cell child
   that follows a link subscribes to its target. A relabel of the linking
   document is not observed until the target changes. This holds for the
   display gate too, and predates SC-54.
-- **Same-origin relays.** `/api/link-preview/<url>` fetches any URL it is
-  given. The gate keys on labels, not URLs, so a labelled value does not get
-  through; an unlabelled one is outside this entry.
+- **Same-origin addresses.** An image a guest loads from the host's origin can
+  carry data in its address. The toolshed's relay, `/api/link-preview/<url>`,
+  refuses a request without a request proof. An image request cannot carry
+  one, and a guest's script cannot send one, since the guest's origin is
+  opaque and the relay allows no cross-origin requests. The gate keys on
+  labels, not URLs, so a labelled value does not get through; an unlabelled
+  one is outside this entry.
 
 ## From appending to another principal's private list (2026-10-01)
 

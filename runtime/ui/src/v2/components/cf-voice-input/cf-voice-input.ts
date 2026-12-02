@@ -1,6 +1,7 @@
 import type { Schema } from "@commonfabric/api/schema";
 import { TranscriptionDataSchema } from "@commonfabric/runner/component-read-contract";
-import type { CellHandle } from "@commonfabric/runtime-client";
+import type { CellHandle, RuntimeClient } from "@commonfabric/runtime-client";
+import { consume } from "@lit/context";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { classMap } from "lit/directives/class-map.js";
@@ -8,6 +9,7 @@ import { createRef, type Ref, ref } from "lit/directives/ref.js";
 
 import { BaseElement } from "../../core/base-element.ts";
 import { createCellController } from "../../core/cell-controller.ts";
+import { runtimeContext } from "../../runtime-context.ts";
 import { applyThemeToElement, type CFTheme } from "../theme-context.ts";
 
 import "../cf-audio-visualizer/index.ts";
@@ -248,6 +250,11 @@ export class CFVoiceInput extends BaseElement {
 
   @property({ type: Boolean })
   accessor showWaveform = true;
+
+  /** The runtime that sends a recording to be transcribed. */
+  @consume({ context: runtimeContext, subscribe: true })
+  @property({ attribute: false })
+  accessor runtime: RuntimeClient | undefined = undefined;
 
   @property({ type: Boolean })
   accessor disabled = false;
@@ -578,7 +585,7 @@ export class CFVoiceInput extends BaseElement {
     this.emit("cf-recording-stop", { duration, audioData: audioBlob });
 
     if (this.autoTranscribe) {
-      await this._transcribeAudio(audioBlob, mimeType, duration);
+      await this._transcribeAudio(audioBlob, duration);
     }
 
     if (this.#request === request) this._recordingState = "idle";
@@ -586,28 +593,29 @@ export class CFVoiceInput extends BaseElement {
 
   private async _transcribeAudio(
     audioBlob: Blob,
-    originalMimeType: string,
     duration: number,
   ) {
     const id = this._generateId();
     this.emit("cf-transcription-start", { id });
 
     try {
+      const { runtime } = this;
+      if (!runtime) throw new Error("No runtime to transcribe with");
+
       // Try to convert to WAV for best compatibility with transcription APIs
-      const { blob: processedBlob, mimeType: finalMimeType } = await this
-        ._convertToWav(audioBlob, originalMimeType);
+      const content = await this._convertToWav(audioBlob);
 
       // Send to transcription API
-      const response = await fetch("/api/ai/voice/transcribe", {
-        method: "POST",
-        headers: {
-          "Content-Type": finalMimeType,
+      const response = await runtime.fetchToolshed(
+        "/api/ai/voice/transcribe",
+        {
+          method: "POST",
+          content,
         },
-        body: processedBlob,
-      });
+      );
 
       if (!response.ok) {
-        throw new Error(`Transcription failed: ${response.statusText}`);
+        throw new Error(`The server returned status ${response.status}`);
       }
 
       const result = await response.json();
@@ -637,21 +645,16 @@ export class CFVoiceInput extends BaseElement {
     }
   }
 
-  private async _convertToWav(
-    blob: Blob,
-    originalMimeType: string,
-  ): Promise<{ blob: Blob; mimeType: string }> {
+  private async _convertToWav(blob: Blob): Promise<Blob> {
     try {
       // Convert to WAV format at 16kHz (optimal for transcription)
-      const wavBlob = await convertToWav(blob, 16000);
-      return { blob: wavBlob, mimeType: "audio/wav" };
+      return await convertToWav(blob, 16000);
     } catch (error) {
       console.warn(
         "Failed to convert audio to WAV, using original format:",
         error,
       );
-      // Fallback to original blob with correct mimeType
-      return { blob, mimeType: originalMimeType };
+      return blob;
     }
   }
 
