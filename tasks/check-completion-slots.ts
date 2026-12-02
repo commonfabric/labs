@@ -215,6 +215,10 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "pattern publish:profile",
     "a profile space DID, which cf profile ls answers from a live home",
   ],
+  [
+    "space invite create:for-profile",
+    "the invitee's profile space DID, which no local listing holds",
+  ],
   ["space invite create:max-uses", "a distinct identity count"],
   ["space invite create:shell", "a caller-selected shell origin"],
   [

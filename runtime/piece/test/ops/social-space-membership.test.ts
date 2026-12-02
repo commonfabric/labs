@@ -26,6 +26,7 @@ import {
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   offerSocialSpace,
+  profileAddressee,
   removeFromSocialSpace,
   type SocialSpaceOffer,
 } from "../../src/ops/social-space-membership.ts";
@@ -715,6 +716,34 @@ describe("social-space-membership", () => {
 
       expect(removal).toEqual({ refused: "space-not-social" });
       expect((await aclOf(space))?.[recipient]).toBe("WRITE");
+    });
+  });
+
+  describe("profileAddressee()", () => {
+    it("names the profile's space and the principal its label represents", async () => {
+      const { profile } = await profileOf(null);
+
+      const found = await profileAddressee(runtime, profile.space);
+
+      expect(found).toEqual({
+        addressee: { principal: recipient, profile: profile.space },
+      });
+    });
+
+    it("returns `not-a-profile` for a space whose root represents no one", async () => {
+      const space = await roomSpace();
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "not-a-profile",
+      });
+    });
+
+    it("returns `not-a-profile` for a space with no root", async () => {
+      const space = await runtime.createSpace({});
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "not-a-profile",
+      });
     });
   });
 });
