@@ -28,6 +28,7 @@ import {
   SPACE_INVITES_REVISION_DOC_ID,
   SpaceInviteError,
 } from "../space-invites.ts";
+import { isSpaceKind } from "./space-kind.ts";
 import {
   type AppliedCommit,
   type ApplyCommitOptions,
@@ -72,6 +73,7 @@ export function parseInviteOperation(
         suggestedProfile,
         spaceName,
         issuerName,
+        spaceKind,
       } = body;
       if (
         !only(
@@ -83,6 +85,7 @@ export function parseInviteOperation(
           "suggestedProfile",
           "spaceName",
           "issuerName",
+          "spaceKind",
         ) ||
         typeof inviteId !== "string" || typeof codeVerifier !== "string" ||
         !isInviteAccess(access) || typeof ttlSeconds !== "number" ||
@@ -90,7 +93,8 @@ export function parseInviteOperation(
         (suggestedProfile !== undefined &&
           !isSuggestionShape(suggestedProfile)) ||
         (spaceName !== undefined && typeof spaceName !== "string") ||
-        (issuerName !== undefined && typeof issuerName !== "string")
+        (issuerName !== undefined && typeof issuerName !== "string") ||
+        (spaceKind !== undefined && typeof spaceKind !== "string")
       ) return null;
       return {
         operation,
@@ -103,6 +107,7 @@ export function parseInviteOperation(
           ...(suggestedProfile === undefined ? {} : { suggestedProfile }),
           ...(spaceName === undefined ? {} : { spaceName }),
           ...(issuerName === undefined ? {} : { issuerName }),
+          ...(spaceKind === undefined ? {} : { spaceKind }),
         },
       };
     }
@@ -227,8 +232,20 @@ CREATE TABLE IF NOT EXISTS space_invite_suggestions (
 );
 CREATE TABLE IF NOT EXISTS space_invite_previews (
   inviteId TEXT PRIMARY KEY, issuedBy TEXT NOT NULL, access TEXT NOT NULL,
-  spaceName TEXT, issuerName TEXT, expiresAt REAL NOT NULL
+  spaceName TEXT, issuerName TEXT, expiresAt REAL NOT NULL, spaceKind TEXT
 );`;
+
+/**
+ * Adds `spaceKind` to a `space_invite_previews` table made before previews
+ * named a kind, where every row reads as naming none. A table {@link TABLES}
+ * makes has the column already, last, as the addition puts it.
+ */
+function addPreviewKindColumn(db: Engine["database"]): void {
+  const columns = db.prepare("PRAGMA table_info(space_invite_previews)")
+    .all<{ name: string }>();
+  if (columns.some((column) => column.name === "spaceKind")) return;
+  db.exec("ALTER TABLE space_invite_previews ADD COLUMN spaceKind TEXT");
+}
 
 /**
  * Applies admission, receipts, and any ACL grant in one durable transaction,
@@ -249,6 +266,7 @@ export function applyInvite(
   const decide = (apply: Apply) => {
     const db = engine.database;
     db.exec(TABLES);
+    addPreviewKindColumn(db);
     const { space, principal } = request;
     const now = typeof request.now === "function" ? request.now() : request.now;
     if (
@@ -291,18 +309,20 @@ export function applyInvite(
     };
     const previewNames = (inviteId: string) => {
       const row = db.prepare(
-        "SELECT issuedBy, access, spaceName, issuerName FROM space_invite_previews WHERE inviteId = ?",
+        "SELECT issuedBy, access, spaceName, issuerName, spaceKind FROM space_invite_previews WHERE inviteId = ?",
       ).get<{
         issuedBy: string;
         access: InviteAccess;
         spaceName: string | null;
         issuerName: string | null;
+        spaceKind: string | null;
       }>(inviteId);
       return row === undefined ? undefined : {
         issuedBy: row.issuedBy,
         access: row.access,
         ...(row.spaceName === null ? {} : { spaceName: row.spaceName }),
         ...(row.issuerName === null ? {} : { issuerName: row.issuerName }),
+        ...(row.spaceKind === null ? {} : { spaceKind: row.spaceKind }),
       };
     };
     const suggestion = (inviteId: string) => {
@@ -420,6 +440,9 @@ export function applyInvite(
         ...(names?.issuerName === undefined
           ? {}
           : { issuerName: names.issuerName }),
+        ...(names?.spaceKind === undefined
+          ? {}
+          : { spaceKind: names.spaceKind }),
         ...(held === undefined ? {} : { suggestedProfile: held }),
       };
       return { result };
@@ -518,7 +541,8 @@ export function applyInvite(
           (body.spaceName !== undefined &&
             !isInvitePreviewName(body.spaceName)) ||
           (body.issuerName !== undefined &&
-            !isInvitePreviewName(body.issuerName))
+            !isInvitePreviewName(body.issuerName)) ||
+          (body.spaceKind !== undefined && !isSpaceKind(body.spaceKind))
         ) return failure("invalid-request");
         const existing = db.prepare(
           "SELECT * FROM space_invites WHERE inviteId = ?",
@@ -534,7 +558,8 @@ export function applyInvite(
             held?.name !== body.suggestedProfile?.name ||
             held?.picture !== body.suggestedProfile?.picture ||
             names?.spaceName !== body.spaceName ||
-            names?.issuerName !== body.issuerName
+            names?.issuerName !== body.issuerName ||
+            names?.spaceKind !== body.spaceKind
           ) return failure("invite-id-unavailable");
           return { result: metadata(existing) };
         }
@@ -544,7 +569,13 @@ export function applyInvite(
             "SELECT inviteId FROM space_invite_rejections WHERE inviteId = ?",
           ).get(body.inviteId)
         ) return failure("invite-id-unavailable");
-        const { suggestedProfile, spaceName, issuerName, ...settings } = body;
+        const {
+          suggestedProfile,
+          spaceName,
+          issuerName,
+          spaceKind,
+          ...settings
+        } = body;
         const row: ActiveRow = {
           ...settings,
           maxUses,
@@ -578,7 +609,7 @@ export function applyInvite(
         // Kept for every invitation, names or not: it holds the access and
         // issuer a redeemer's preview reads once the row is used up.
         db.prepare(
-          "INSERT INTO space_invite_previews VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT INTO space_invite_previews (inviteId, issuedBy, access, spaceName, issuerName, expiresAt, spaceKind) VALUES (?, ?, ?, ?, ?, ?, ?)",
         ).run(
           row.inviteId,
           row.issuedBy,
@@ -586,6 +617,7 @@ export function applyInvite(
           spaceName ?? null,
           issuerName ?? null,
           row.expiresAt,
+          spaceKind ?? null,
         );
         return { result: metadata(row) };
       }
