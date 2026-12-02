@@ -1,0 +1,16 @@
+{
+  "$comment": "Hints for patterns/apps/file-share, laid over its result schema by several.ts: what its author would write in its types.",
+  "properties": {
+    "fileCount": { "heddle": { "role": "fact" } }
+  },
+  "$defs": {
+    "SharedFile": {
+      "properties": {
+        "name": { "heddle": { "role": "title" } },
+        "url": { "heddle": { "role": "picture" } },
+        "mediaType": { "heddle": { "role": "group" } },
+        "uploadedBy": { "heddle": { "is": "person" } }
+      }
+    }
+  }
+}

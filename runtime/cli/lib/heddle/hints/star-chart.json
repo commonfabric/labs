@@ -1,0 +1,45 @@
+{
+  "$comment": "Hints for patterns/apps/star-chart, laid over its result schema by several.ts: what its author would write in its types.",
+  "properties": {
+    "goalName": {
+      "heddle": {
+        "role": "title"
+      }
+    },
+    "currentStreak": {
+      "heddle": {
+        "role": "fact"
+      }
+    },
+    "bestStreak": {
+      "heddle": {
+        "role": "fact"
+      }
+    },
+    "earnStar": {
+      "heddle": {
+        "action": "primary"
+      }
+    },
+    "toggleDay": {
+      "properties": {
+        "date": {
+          "heddle": {
+            "refersTo": "days"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "DayRecord": {
+      "properties": {
+        "date": {
+          "heddle": {
+            "role": "time"
+          }
+        }
+      }
+    }
+  }
+}

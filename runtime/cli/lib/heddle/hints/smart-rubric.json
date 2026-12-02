@@ -1,0 +1,28 @@
+{
+  "$comment": "Hints for patterns/apps/smart-rubric, laid over its result schema by several.ts: what its author would write in its types.",
+  "properties": {
+    "title": { "heddle": { "role": "title" } },
+    "selected": { "heddle": { "role": "fact" } },
+    "selectOption": {
+      "heddle": { "action": "primary" },
+      "properties": { "name": { "heddle": { "refersTo": "ranked" } } }
+    },
+    "moveOption": {
+      "properties": { "name": { "heddle": { "refersTo": "ranked" } } }
+    },
+    "removeOption": {
+      "heddle": { "action": "destructive" },
+      "properties": { "name": { "heddle": { "refersTo": "ranked" } } }
+    },
+    "removeDimension": { "heddle": { "action": "destructive" } },
+    "resetManualRanks": { "heddle": { "action": "destructive" } }
+  },
+  "$defs": {
+    "RankedOption": {
+      "properties": {
+        "name": { "heddle": { "role": "title" } },
+        "score": { "heddle": { "role": "weight" } }
+      }
+    }
+  }
+}

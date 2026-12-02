@@ -1,0 +1,15 @@
+{
+  "$comment": "Lane 6's words for patterns/apps/lunch-poll, laid over hints/lunch-poll.json: an option weighs as many votes as refer to it, and which facts matter.",
+  "properties": {
+    "hostName": { "heddle": { "role": "fact" } },
+    "todayDate": { "heddle": { "role": "fact" } },
+    "todayVoteCount": { "heddle": { "role": "fact" } }
+  },
+  "$defs": {
+    "Vote": {
+      "properties": {
+        "optionId": { "heddle": { "refersTo": "options", "role": "weight" } }
+      }
+    }
+  }
+}
