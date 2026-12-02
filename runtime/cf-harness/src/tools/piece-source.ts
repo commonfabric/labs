@@ -798,13 +798,16 @@ export const revisePieceTool: HarnessToolDefinition<
     );
     if (!piece.ok) return fail(piece.message);
     // The revision is compiled into, applied in and recorded against the
-    // space the piece lives in, which an admitted piece shares with no other.
-    const owner = pieces.forSpace(piece.cell.getAsNormalizedFullLink().space);
+    // space the piece lives in, which an admitted piece shares with no other,
+    // and reaches the instance the token named: a user-scoped piece is not
+    // its space instance.
+    const link = piece.cell.getAsNormalizedFullLink();
+    const owner = pieces.forSpace(link.space);
 
     const previousPattern = getPatternIdentityRef(piece.cell);
     let controller: PieceController;
     try {
-      controller = await owner.get(piece.id);
+      controller = await owner.get(piece.id, false, undefined, link.scope);
     } catch (error) {
       return fail(
         `revise_piece could not open the piece: ${describeFailure(error)}`,
