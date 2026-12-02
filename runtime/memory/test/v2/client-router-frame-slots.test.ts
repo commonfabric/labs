@@ -1,9 +1,14 @@
 import { expect } from "@std/expect";
 
+import { isFabricPlainObject } from "@commonfabric/data-model";
 import { Identity } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { getMemoryProtocolFlags } from "../../v2.ts";
+import {
+  decodeMemoryBoundary,
+  encodeMemoryBoundary,
+  getMemoryProtocolFlags,
+} from "../../v2.ts";
 import { connect, type Transport } from "../../v2/client.ts";
 
 /** Constructs a peer that advertises one slot limit per handshake. */
@@ -74,6 +79,56 @@ describe("client-router-frame-slots", () => {
       expect(p.selections).toEqual([[false]]);
     });
   }
+
+  it("sends grouped reads that fit the router when the endpoint's slot limit is unknown", async () => {
+    const p = await peer([150_000]);
+    const sendHello = p.transport.send;
+    let receive = (_payload: string) => {};
+    const client = await connect({
+      transport: {
+        ...p.transport,
+        setReceiver(callback) {
+          receive = callback;
+          p.transport.setReceiver(callback);
+        },
+        async send(payload) {
+          const frame = decodeMemoryBoundary(payload);
+          if (!isFabricPlainObject(frame) || frame.type !== "transact") {
+            return await sendHello(payload);
+          }
+          expect(frame.groupedReads).toBe(true);
+          receive(encodeMemoryBoundary({
+            type: "response",
+            requestId: frame.requestId,
+            ok: "received",
+          }));
+        },
+      },
+    });
+    try {
+      const prefix = Array<string>(62_500).fill("x");
+      const confirmed = Array.from({ length: 16 }, (_, i) => ({
+        id: "of:doc",
+        seq: 0,
+        path: [...prefix, String(i)],
+      }));
+      expect(
+        await client.request({
+          type: "transact",
+          requestId: "submit",
+          space: "space",
+          sessionId: "session",
+          commit: {
+            localSeq: 1,
+            operations: [],
+            reads: { confirmed, pending: [] },
+          },
+        }, { checkNewCommitSlots: true }),
+      ).toBe("received");
+    } finally {
+      await client.close();
+    }
+  });
 
   it("omits the advertised slot limit for a direct deployment", async () => {
     const p = await peer([null], false);

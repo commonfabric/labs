@@ -1575,6 +1575,10 @@ components are literal strings. Other reads stay inline and in order.
 The receiver reconstructs the original commit before admission and replay.
 The expanded request must fit its slot limit, and repeated encoded headers
 and prefixes together may account for at most 16 MiB per request.
+Before a first send, the client checks the grouped frame against its transport
+bounds and the expanded read list against the endpoint slot limit when known.
+A routed hello that carries only the router's frame limit leaves the expanded
+read check to the endpoint. Replays are encoded for the current connection.
 
 When both peers advertise `commitLabelTableV1`, a `transact` may carry dense
 `commit.labelTable` and `commit.labelPathTable` arrays. Each table is local to

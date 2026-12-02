@@ -70,22 +70,49 @@ function partsOf(read: FabricValue) {
 }
 
 /**
+ * Slots restored by repeating a header and prefix, including each explicit
+ * nonRecursive member. The group adds three container slots.
+ */
+function addedSlots(
+  header: FabricPlainObject,
+  prefix: readonly string[],
+  width: number,
+  explicitModes: number,
+): number {
+  const shared = Object.keys(header).length + prefix.length +
+    (Array.isArray(header.localSeq) ? header.localSeq.length : 0);
+  return (width - 1) * shared - 3 + explicitModes;
+}
+
+/** Charges the logical read list to the endpoint's slot budget. */
+function assertReadExpansionFits(
+  payload: string,
+  extraSlots: number,
+  limit: number,
+): void {
+  if (extraSlots > limit) throw new SlotLimitError(limit, "");
+  JsonCodecEngine.assertSlotLimit(payload, limit - Math.max(0, extraSlots));
+}
+
+/**
  * Packs consecutive reads of one basis in place. A new frame can always be
  * encoded from the original request after a reconnect.
  */
-export function groupCommitReads(
+export function encodeGroupedCommitReads(
   message: FabricPlainObject,
-): FabricPlainObject {
+  slotLimit?: number,
+): string | undefined {
   const commit = message.commit;
   if (
     message.type !== "transact" || !isFabricPlainObject(commit) ||
     !isFabricPlainObject(commit.reads) || Object.hasOwn(message, "groupedReads")
-  ) return message;
+  ) return;
   const reads = commit.reads;
   if (!Array.isArray(reads.confirmed) || !Array.isArray(reads.pending)) {
-    return message;
+    return;
   }
   let changed = false;
+  let extraSlots = -1;
   let remaining = EXPANSION_BYTES;
   function pack(
     list: readonly FabricValue[],
@@ -141,6 +168,12 @@ export function groupCommitReads(
         utf8ByteLength(encodeMemoryBoundary(prefix))) * run.length;
       if (weight <= remaining) {
         remaining -= weight;
+        extraSlots += addedSlots(
+          first.header,
+          prefix,
+          run.length,
+          run.reduce((count, part) => count + Number(part.mode !== 0), 0),
+        );
         out.push([
           first.header,
           prefix,
@@ -156,13 +189,22 @@ export function groupCommitReads(
   }
   const confirmed = pack(reads.confirmed);
   const pending = pack(reads.pending);
-  return changed
-    ? {
-      ...message,
-      groupedReads: true,
-      commit: { ...commit, reads: { ...reads, confirmed, pending } },
+  if (!changed) return;
+  const encoded = encodeMemoryBoundary({
+    ...message,
+    groupedReads: true,
+    commit: { ...commit, reads: { ...reads, confirmed, pending } },
+  });
+  if (slotLimit !== undefined) {
+    try {
+      assertReadExpansionFits(encoded, extraSlots, slotLimit);
+    } catch (error) {
+      // A small group can cost more slots than its inline reads.
+      if (error instanceof SlotLimitError && extraSlots < 0) return;
+      throw error;
     }
-    : message;
+  }
+  return encoded;
 }
 
 /** Expands only marked transact requests, before the store validates or hashes them. */
@@ -204,12 +246,7 @@ export function expandCommitReads(
       if (remainingBytes < 0) {
         throw new Error("Grouped commit reads exceed the expansion byte bound");
       }
-      const sharedSlots = Object.keys(header).length + prefix.length +
-        (Array.isArray(header.localSeq) ? header.localSeq.length : 0);
-      // A group replaces N list entries with one and holds the header and
-      // prefix once. Each suffix's mode slot becomes the read's path field;
-      // an explicit nonRecursive below adds one more record member.
-      extraSlots += (suffixes.length - 1) * sharedSlots - 3;
+      extraSlots += addedSlots(header, prefix, suffixes.length, 0);
       if (extraSlots > slotLimit) throw new SlotLimitError(slotLimit, "");
       for (const suffix of suffixes) {
         if (!Array.isArray(suffix)) {
@@ -231,10 +268,7 @@ export function expandCommitReads(
   };
   const confirmed = expand(commit.reads.confirmed);
   const pending = expand(commit.reads.pending);
-  if (extraSlots > slotLimit) throw new SlotLimitError(slotLimit, "");
-  if (extraSlots > 0) {
-    JsonCodecEngine.assertSlotLimit(payload, slotLimit - extraSlots);
-  }
+  if (extraSlots > 0) assertReadExpansionFits(payload, extraSlots, slotLimit);
   return deepFreeze({
     ...envelope,
     commit: { ...commit, reads: { ...commit.reads, confirmed, pending } },

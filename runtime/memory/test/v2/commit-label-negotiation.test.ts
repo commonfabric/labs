@@ -592,6 +592,37 @@ describe("commit-label-negotiation", () => {
     });
   }
 
+  it("refuses an oversized logical read set before sending a grouped commit", async () => {
+    const server = new CapabilityServer({
+      ...testSessionOpenServerOptions,
+      store: new URL("memory://grouped-read-limit"),
+    });
+    const wire = transportFor(server);
+    const client = await connect({ transport: wire.transport });
+    try {
+      const session = await client.mount(
+        "did:key:read-limit",
+        {},
+        testSessionOpenAuthFactory,
+      );
+      const prefix = Array<string>(62_500).fill("x");
+      const confirmed = Array.from({ length: 16 }, (_, i) => ({
+        id: "of:donuts" as const,
+        seq: 0,
+        path: toDocumentPath([...prefix, String(i)]),
+      }));
+      await expect(session.transact({
+        localSeq: 1,
+        reads: { confirmed, pending: [] },
+        operations: [],
+      })).rejects.toMatchObject({ name: "MessageTooLargeError" });
+      expect(wire.commits).toHaveLength(0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("compacts before transport validation when inline metadata exceeds the routed node cap", async () => {
     const server = new CapabilityServer({
       ...testSessionOpenServerOptions,
