@@ -4004,9 +4004,8 @@ describe("v2-server-acl", () => {
         // The retirement is told of, as the change itself is.
         const told: string[] = [];
         const unwatch = server.watchAdmittedCommits((notice) => {
-          if (notice.space === space) {
-            told.push(...notice.writes.map(({ id }) => id));
-          }
+          if (notice.space !== space) return;
+          for (const { id } of notice.writes) told.push(id);
         });
         expect(
           await server.commitServedAclChange({ ...demotion, ...envelope(3) }),
