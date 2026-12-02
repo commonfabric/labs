@@ -9920,15 +9920,6 @@ type ConflictExclusion = {
   readonly namedLocalSeqs: readonly number[];
 };
 
-/** The patches after one basis, read to the last of them and indexed. */
-type PatchIndexes = {
-  /** Each patch op's leaf paths, tagged with its patch's `seq`. */
-  readonly leaves: TouchedPathIndex;
-
-  /** Each patch op's shape paths, tagged with its patch's `seq`. */
-  readonly shapes: TouchedPathIndex;
-};
-
 /**
  * The row {@link SELECT_SET_DELETE_CONFLICT} returns: the newest `set` or
  * `delete` after a basis, or `null` when there is none, and whether a patch
@@ -9951,7 +9942,7 @@ type DocumentConflicts = {
    * newer than its basis. A read at an earlier basis replaces it with the
    * patches after its own.
    */
-  patches?: { readonly basis: number; readonly indexes: PatchIndexes };
+  patches?: { readonly basis: number; readonly index: TouchedPathIndex };
 };
 
 /**
@@ -9988,19 +9979,6 @@ const conflictScanKey = (
         : [...new Set(exclude.namedLocalSeqs)].sort((a, b) => a - b),
     ])
     : undefined;
-
-/**
- * Helper for `findConflictSeq()`, which returns the newest `seq` among the
- * patches in `indexes` that a read at `readPath` conflicts with, or `null`.
- */
-const newestPatchConflict = (
-  indexes: PatchIndexes,
-  readPath: readonly string[],
-  nonRecursive: boolean,
-): number | null =>
-  (nonRecursive
-    ? indexes.shapes.newestPrefixOf(readPath)
-    : indexes.leaves.newestOverlapping(readPath)) ?? null;
 
 /**
  * Returns the `seq` of the write a read at `readPath` on one document
@@ -10175,14 +10153,11 @@ const findConflictSeqOnBranch = (
   // `applyCommitTransaction()` refuses in any other form.
   const kept = document?.patches;
   if (kept !== undefined && kept.basis <= afterSeq) {
-    const seq = newestPatchConflict(kept.indexes, readPath, nonRecursive);
-    return seq !== null && seq > afterSeq ? seq : null;
+    const seq = kept.index.newestMatching(readPath, nonRecursive);
+    return seq !== undefined && seq > afterSeq ? seq : null;
   }
 
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   let exhausted = false;
   // `using` retains both errors in a `SuppressedError` if the scan and its
   // cleanup fail, rather than replacing the scan error with the cleanup error.
@@ -10210,19 +10185,17 @@ const findConflictSeqOnBranch = (
   ) {
     for (const patch of decodeStoredPatchList(conflict.data)) {
       const leaves = touchedLeafPathsForPatch(patch);
-      for (const path of leaves) indexes.leaves.add(path, conflict.seq);
-      for (const path of touchedPathsForPatch(patch, leaves)) {
-        indexes.shapes.add(path, conflict.seq);
-      }
-      const seq = newestPatchConflict(indexes, readPath, nonRecursive);
-      if (seq !== null) {
+      const changesKeys = patchOpChangesParentKeySet(patch);
+      for (const path of leaves) index.add(path, conflict.seq, changesKeys);
+      const seq = index.newestMatching(readPath, nonRecursive);
+      if (seq !== undefined) {
         return seq;
       }
     }
   }
   exhausted = true;
   if (document !== undefined) {
-    document.patches = { basis: afterSeq, indexes };
+    document.patches = { basis: afterSeq, index };
   }
   return null;
 };
@@ -10424,10 +10397,7 @@ export const revisionsTouchedSince = (
   const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
     { seq: number; op: string; data: string | null }
   >;
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   const roots = new Map<string, number>();
   for (const { seq, op, data } of rows) {
     if (op === "set" || op === "delete") {
@@ -10435,7 +10405,7 @@ export const revisionsTouchedSince = (
     }
     if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
     let patches: PatchOp[];
-    let touched: Array<{ leaves: string[][]; shapes: string[][] }>;
+    let touched: Array<{ leaves: string[][]; changesKeys: boolean }>;
     // A revision whose operations do not decode, or name a kind or a path
     // this build does not read, says nothing of where it wrote, which is an
     // answer here: it touched every path.
@@ -10443,18 +10413,17 @@ export const revisionsTouchedSince = (
       patches = decodeStoredPatchList(data);
       touched = patches.map((patch) => {
         const leaves = touchedLeafPathsForPatch(patch);
-        return { leaves, shapes: touchedPathsForPatch(patch, leaves) };
+        return { leaves, changesKeys: patchOpChangesParentKeySet(patch) };
       });
     } catch {
       return { whole: true, seq, reason: "unreadable" };
     }
-    for (const { leaves, shapes } of touched) {
+    for (const { leaves, changesKeys } of touched) {
       for (const path of leaves) {
-        indexes.leaves.add(path, seq);
+        index.add(path, seq, changesKeys);
         const root = path[0] ?? "";
         if (!roots.has(root)) roots.set(root, seq);
       }
-      for (const path of shapes) indexes.shapes.add(path, seq);
     }
   }
   const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
@@ -10469,8 +10438,7 @@ export const revisionsTouchedSince = (
   return {
     whole: false,
     roots,
-    newestMatching: (path, shallow) =>
-      newestPatchConflict(indexes, path, shallow) ?? undefined,
+    newestMatching: (path, shallow) => index.newestMatching(path, shallow),
   };
 };
 
