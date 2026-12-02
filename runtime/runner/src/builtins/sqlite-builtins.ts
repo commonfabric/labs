@@ -1047,7 +1047,12 @@ export function sqliteDatabase(
       // The scheduler retries this same action closure after a stale-basis
       // rejection. In a serving runtime, a successful transaction commit only
       // seals the write into its wave; the wave can still withdraw it. Advance
-      // the one-shot guard only when the handle is durable at the destination.
+      // the one-shot guard only when every write of the run is durable at the
+      // destination, the output link as much as the handle. A wave can drop
+      // one of them as superseded while the rest commit, and when the commit
+      // that superseded it left its document with no value, the scheduler
+      // runs the action again to write it; a closed guard would make that run
+      // write nothing.
       // Failed older attempts never reset it, so a later durable attempt wins.
       tx.addCommitCallback((settledTx, result) => {
         if (result.error) {
@@ -1068,7 +1073,10 @@ export function sqliteDatabase(
           return;
         }
         void waveSettlement.then((waveResult) => {
-          if (!waveResult.error) {
+          if (
+            !waveResult.error &&
+            waveResult.ok.supersededOutputs === undefined
+          ) {
             durable();
           }
         });
