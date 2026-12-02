@@ -679,7 +679,8 @@ export function executeInvite(
  * they were until the access list next changes, or until a redemption retires
  * the one it was sent ({@link applyInvite}); no preview shows one in the
  * meantime. A deleted space is left alone, and so is one that has never held
- * an invitation, which gains no invitation table.
+ * an invitation, which gains no invitation table. One that holds invitations
+ * gains whichever invitation tables it lacks.
  */
 export function retireUnownedInvites(
   engine: Engine,
@@ -693,6 +694,10 @@ export function retireUnownedInvites(
     ).get() === undefined
   ) return undefined;
   return runAtomicCommit(engine, (apply) => {
+    // A store that holds invitations may lack the tables that came after
+    // them: nothing migrates a store, and an invitation operation is what
+    // makes the ones it lacks ({@link applyInvite}). This may run first.
+    db.exec(TABLES);
     const value = read(engine, { id: aclDocId(space) })?.value;
     if (isDeletionTombstone(value)) return undefined;
     const acl: ACL | null = isACL(value) && hasConcreteOwner(value)

@@ -1604,6 +1604,32 @@ describe("invites", () => {
       }
     });
 
+    it("retires on a store that holds invitations and lacks the tables that came after them", async () => {
+      const f = await fixture();
+      try {
+        // A store as a server from before suggestions and previews left it:
+        // nothing migrates a store, and only an invitation operation makes
+        // the tables it lacks. An access-list change comes first here.
+        const held = f.create();
+        f.engine.database.exec(
+          "DROP TABLE space_invite_suggestions; DROP TABLE space_invite_previews;",
+        );
+        // Its issuer still owns the space: nothing to retire.
+        expect(f.retire()).toBeUndefined();
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([
+          { inviteId: held.inviteId },
+        ]);
+        f.engine.database.exec(
+          "DROP TABLE space_invite_suggestions; DROP TABLE space_invite_previews;",
+        );
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).not.toBeUndefined();
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
     it("returns `undefined` for a space that has held no invitation, and makes it no invitation table", async () => {
       const f = await fixture();
       try {
