@@ -17,11 +17,20 @@ type Schema = Exclude<JSONSchema, boolean> & {
   $defs?: Record<string, JSONSchema>;
 };
 
-/** What `describe` answers: the pattern's fields and actions, by name. */
+/** A field or an action, and its schema. */
+export interface Offered {
+  name: string;
+  schema: JSONSchema;
+}
+
+/**
+ * What `describe` answers: the pattern's fields and actions, each in the
+ * order its result schema declares them.
+ */
 export interface Description {
   name: string;
-  fields: Record<string, JSONSchema>;
-  actions: Record<string, JSONSchema>;
+  fields: Offered[];
+  actions: Offered[];
   $defs: Record<string, JSONSchema>;
 }
 
@@ -91,16 +100,16 @@ export async function startPattern(
  * one's; every other property is a field.
  */
 export function describe(schema: Schema, name: string): Description {
-  const fields: Record<string, JSONSchema> = {};
-  const actions: Record<string, JSONSchema> = {};
+  const fields: Offered[] = [];
+  const actions: Offered[] = [];
   for (const [key, entry] of Object.entries(schema.properties ?? {})) {
     if (key === "$UI" || key === "$NAME") continue;
     const asCell = typeof entry === "object" ? entry.asCell : undefined;
     if (Array.isArray(asCell) && asCell.includes("stream")) {
       const { asCell: _, ...event } = entry as Schema;
-      actions[key] = event;
+      actions.push({ name: key, schema: event });
     } else {
-      fields[key] = entry;
+      fields.push({ name: key, schema: entry });
     }
   }
   return { name, fields, actions, $defs: schema.$defs ?? {} };
@@ -121,10 +130,12 @@ export function overlay(base: unknown, over: unknown): unknown {
 
 /** A field's schema, standing alone: with the document's `$defs`. */
 function standing(running: Running, field: string): JSONSchema {
-  const declared = running.description.fields[field];
+  const declared = running.description.fields.find((offered) =>
+    offered.name === field
+  )?.schema;
   return typeof declared === "object"
     ? { ...declared, $defs: running.description.$defs }
-    : declared;
+    : declared ?? false;
 }
 
 /**
@@ -155,7 +166,7 @@ export function attach(socket: WebSocket, running: Running): void {
       case "sub":
         for (const field of message.fields) {
           if (subscribed.has(field)) continue;
-          if (!(field in running.description.fields)) {
+          if (!running.description.fields.some((f) => f.name === field)) {
             send({ type: "value", field, error: "no such field" });
             continue;
           }
@@ -178,7 +189,7 @@ export function attach(socket: WebSocket, running: Running): void {
         break;
       case "send": {
         const { id, action, event } = message;
-        if (!(action in running.description.actions)) {
+        if (!running.description.actions.some((a) => a.name === action)) {
           send({ type: "sent", id, ok: false, error: "no such action" });
           break;
         }

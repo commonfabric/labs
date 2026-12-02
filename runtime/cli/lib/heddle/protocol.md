@@ -25,15 +25,15 @@ closes that socket only.
 
 ## Messages
 
-| `type`        | From   | Fields                                          | Meaning                                                                                          |
-| ------------- | ------ | ----------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `describe`    | client | none                                            | Ask what the pattern offers.                                                                     |
-| `description` | server | `name`, `fields`, `actions`, `$defs`            | Each field's JSON Schema and each action's event schema, by name; `$defs` their refs resolve in. |
-| `sub`         | client | `fields: string[]`                              | Send these fields' values, now and on every change.                                              |
-| `value`       | server | `field`, `value` or `error`                     | A subscribed field's whole value.                                                                |
-| `unsub`       | client | `fields: string[]`                              | Stop sending these fields.                                                                       |
-| `send`        | client | `id: number`, `action: string`, `event: object` | Send `event` to the action.                                                                      |
-| `sent`        | server | `id`, `ok: boolean`, `error?`                   | The handling of `send` `id` committed (`ok`), or did not.                                        |
+| `type`        | From   | Fields                                          | Meaning                                                                                                                      |
+| ------------- | ------ | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `describe`    | client | none                                            | Ask what the pattern offers.                                                                                                 |
+| `description` | server | `name`, `fields`, `actions`, `$defs`            | `{ name, schema }` for each field and each action (its event's schema), in declaration order; `$defs` their refs resolve in. |
+| `sub`         | client | `fields: string[]`                              | Send these fields' values, now and on every change.                                                                          |
+| `value`       | server | `field`, `value` or `error`                     | A subscribed field's whole value.                                                                                            |
+| `unsub`       | client | `fields: string[]`                              | Stop sending these fields.                                                                                                   |
+| `send`        | client | `id: number`, `action: string`, `event: object` | Send `event` to the action.                                                                                                  |
+| `sent`        | server | `id`, `ok: boolean`, `error?`                   | The handling of `send` `id` committed (`ok`), or did not.                                                                    |
 
 ### The description
 
