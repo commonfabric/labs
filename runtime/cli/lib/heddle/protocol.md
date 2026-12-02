@@ -80,6 +80,20 @@ client                              server
                       ◀───────────  sent { 1, ok: true }
 ```
 
+## Hints: the `heddle` keyword
+
+A schema may carry one keyword of Heddle's own, `heddle`, an object of these
+words, which a client reads to present the pattern better than its data alone
+says. `--hints` lays them over a pattern's schema without editing it.
+
+| Word       | On                       | Says                                                               |
+| ---------- | ------------------------ | ------------------------------------------------------------------ |
+| `refersTo` | a property               | Its value is the `id` of an element of the named field.            |
+| `is`       | an object, or a property | `"person"`: it is a person, named by its `name`.                   |
+| `role`     | a record's property      | `"title"`, `"picture"` or `"weight"` of the record it is in.       |
+| `role`     | a field                  | `"title"`: its value heads the pattern.                            |
+| `action`   | an action                | `"primary"`: offered first; `"destructive"`: asks before it sends. |
+
 ## Seeding
 
 `--seed` is the server's, not the protocol's: a plan of steps sent to the

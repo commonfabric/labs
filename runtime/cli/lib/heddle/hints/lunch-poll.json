@@ -1,0 +1,40 @@
+{
+  "$comment": "Hints for patterns/apps/lunch-poll, laid over its result schema by --hints: what its author would write in its types.",
+  "properties": {
+    "question": { "heddle": { "role": "title" } },
+    "castVote": { "heddle": { "action": "primary" } },
+    "removeOption": { "heddle": { "action": "destructive" } },
+    "resetVotes": { "heddle": { "action": "destructive" } },
+    "clearHistory": { "heddle": { "action": "destructive" } },
+    "removeHistoryEntry": { "heddle": { "action": "destructive" } }
+  },
+  "$defs": {
+    "Option": {
+      "properties": {
+        "title": { "heddle": { "role": "title" } },
+        "imageUrl": { "heddle": { "role": "picture" } }
+      }
+    },
+    "Vote": {
+      "properties": {
+        "optionId": { "heddle": { "refersTo": "options" } },
+        "voter": { "heddle": { "is": "person" } }
+      }
+    },
+    "CastVoteEvent": {
+      "properties": { "optionId": { "heddle": { "refersTo": "options" } } }
+    },
+    "ClearVoteEvent": {
+      "properties": { "optionId": { "heddle": { "refersTo": "options" } } }
+    },
+    "RemoveOptionEvent": {
+      "properties": { "optionId": { "heddle": { "refersTo": "options" } } }
+    },
+    "SetOptionImageEvent": {
+      "properties": { "optionId": { "heddle": { "refersTo": "options" } } }
+    },
+    "LogVisitEvent": {
+      "properties": { "optionId": { "heddle": { "refersTo": "options" } } }
+    }
+  }
+}
