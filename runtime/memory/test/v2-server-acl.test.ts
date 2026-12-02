@@ -287,6 +287,37 @@ const deleteElsewhere = async (
   }
 };
 
+/**
+ * Makes an invitation to `space` as `issuer`, an owner of it, in `engine`'s
+ * store. It is never redeemed, so its verifier need only be one: these tests'
+ * spaces are not DIDs a verifier can be made for.
+ */
+const inviteAs = (
+  engine: Engine.Engine,
+  space: string,
+  issuer: string,
+): void => {
+  const host = "https://acl-invites.test";
+  const credentials = createInviteCredentials();
+  executeInvite(engine, {
+    host,
+    space,
+    principal: issuer,
+    now: Date.now(),
+    operation: "create",
+    body: {
+      inviteId: credentials.inviteId,
+      codeVerifier: inviteCodeVerifier({
+        host,
+        space: "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
+        ...credentials,
+      }),
+      access: "READ",
+      ttlSeconds: 60,
+    },
+  });
+};
+
 describe("v2-server-acl", () => {
   describe("the `accessListsEnforced` session-open field", () => {
     for (
@@ -3941,27 +3972,7 @@ describe("v2-server-acl", () => {
           ...envelope(1),
         });
         const engine = await server.engineForSpace(space);
-        const host = "https://served-acl.test";
-        const credentials = createInviteCredentials();
-        executeInvite(engine, {
-          host,
-          space,
-          principal: BOB,
-          now: Date.now(),
-          operation: "create",
-          body: {
-            inviteId: credentials.inviteId,
-            // Never redeemed here, so the verifier need only be one: this
-            // test's space is not a DID a verifier can be made for.
-            codeVerifier: inviteCodeVerifier({
-              host,
-              space: "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
-              ...credentials,
-            }),
-            access: "READ",
-            ttlSeconds: 60,
-          },
-        });
+        inviteAs(engine, space, BOB);
         const invitations = () =>
           engine.database.prepare("SELECT issuedBy FROM space_invites").all();
         const demotion = {
@@ -4455,6 +4466,68 @@ describe("v2-server-acl", () => {
             message.type === "session/admissible"
           ),
         ).toEqual([{ type: "session/admissible", space, principal: BOB }]);
+      } finally {
+        await server.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("retires the invitations of an issuer another connection demoted, when this server follows the change", async () => {
+      const directory = await Deno.makeTempDir({
+        prefix: "memory-acl-foreign-demotion-",
+      });
+      const store = toFileUrl(`${directory}/`);
+      const space = "did:key:z6Mk-acl-space-foreign-demotion";
+      const server = createAclServer(store, { mode: "enforce" });
+      try {
+        await initializeSpaceAcl(server, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "OWNER",
+        });
+        const engine = await server.engineForSpace(space);
+        inviteAs(engine, space, BOB);
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const bob = await connect(server);
+        const bobSession = await openSession(bob, space, BOB);
+        expectExists(bobSession.ok);
+        // Admitted, and the grant is now the cached decision for Bob.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 1 },
+            1,
+          )).ok,
+        );
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // A process that does not retire demotes Bob, who may still write.
+        await writeAclElsewhere(store, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "WRITE",
+        });
+        // Bob's next write finds the list changed; the space's next refresh
+        // follows the change, and retires what Bob can no longer honor.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 2 },
+            2,
+          )).ok,
+        );
+        await server.flushSessions();
+
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
       } finally {
         await server.close();
         await Deno.remove(directory, { recursive: true });
