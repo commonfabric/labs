@@ -197,10 +197,12 @@ repaired profile as `root` and writes nothing.
 
 Rehearse it before running it against a store with real data. The live part of a
 repair reads and writes the profile's own space and nothing else, so a rehearsal
-clones one real profile space, as
+clones one real profile space whose access list names its creator as owner, as
 [the space clone procedure](../../docs/development/space-clone-rehearsal.md)
 does, and repairs that profile alone against the clone's server, naming it with
-`--cell` and taking the profile list from the snapshot:
+`--cell` and taking the profile list from the snapshot. A profile whose space
+owns itself is no subject for this rehearsal: the operator's run reports it as
+`not-a-profile`, as above, and writes nothing.
 
 ```bash
 deno task cf space clone <profile-space> --from <snapshot>/<profile-space>.sqlite \

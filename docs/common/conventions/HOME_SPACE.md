@@ -272,8 +272,9 @@ created before the create passed `root: true`, gets its profile as its root when
 its owner next brings Home up, if Home lists the profile and the space has no
 root or one the repair below replaces. A runtime worker's bring-up of Home repairs each
 profile that Home lists and that the worker's identity owns, or, for a profile
-whose space owns itself, holds the delegation from that Home records, once per
-worker, as part of the housekeeping it starts beside the private inbox ensure
+whose space owns itself, holds the delegation that space issued, which Home
+records, once per worker, as part of the housekeeping it starts beside the
+private inbox ensure
 (`PiecesController.repairProfileRoots()`). Home opens without waiting for the
 repair, and a failure is logged and tried again at the worker's next bring-up of
 Home. `cf profile repair-root` makes the same repair, run by an operator across a
