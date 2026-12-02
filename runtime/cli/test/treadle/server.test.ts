@@ -1,5 +1,5 @@
 /**
- * The pattern-wire server, driven as a client with no browser drives it: a
+ * The Treadle server, driven as a client with no browser drives it: a
  * mount answered with the tree, and a press answered with the change.
  */
 
@@ -7,11 +7,11 @@ import { expect } from "@std/expect";
 import { resolve } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 import type { VDomOp } from "@commonfabric/html/vdom-ops";
-import { serve, startPattern } from "../../lib/pattern-wire/server.ts";
+import { serve, startPattern } from "../../lib/treadle/server.ts";
 
 const EXAMPLE = resolve(
   import.meta.dirname!,
-  "../../lib/pattern-wire/example.tsx",
+  "../../lib/treadle/example.tsx",
 );
 
 type ServerMessage =
@@ -48,7 +48,7 @@ const isBatch = (
 ): message is Extract<ServerMessage, { type: "batch" }> =>
   message.type === "batch";
 
-describe("pattern-wire server", {
+describe("Treadle server", {
   sanitizeOps: false,
   sanitizeResources: false,
 }, () => {

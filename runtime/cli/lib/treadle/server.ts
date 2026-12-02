@@ -1,9 +1,9 @@
 /**
- * A prototype server for `protocol.md` beside this file: one pattern, run in
- * the CLI's runtime on emulated storage, its UI mounted for each client that
- * asks over a WebSocket.
+ * `cf serve`, a prototype server for Treadle (`protocol.md` beside this
+ * file): one pattern, run in the CLI's runtime on emulated storage, its UI
+ * mounted for each client that asks over a WebSocket.
  *
- * Run: deno run -A runtime/cli/lib/pattern-wire/server.ts <pattern.tsx> [port]
+ * Run: deno run -A runtime/cli/lib/treadle/server.ts <pattern.tsx> [port]
  */
 
 import { WorkerReconciler } from "@commonfabric/html/worker";
@@ -33,7 +33,7 @@ export async function startPattern(main: string): Promise<Cell<unknown>> {
   const tx = runtime.edit();
   const result = runtime.getCell<Record<string, unknown>>(
     space,
-    `pattern-wire ${main}`,
+    `treadle ${main}`,
     undefined,
     tx,
   );
@@ -81,7 +81,7 @@ export function attach(socket: WebSocket, view: Cell<unknown>): void {
             send({ type: "batch", batchId: id, ops });
             return id;
           },
-          onError: (error) => console.error("pattern-wire:", error.message),
+          onError: (error) => console.error("treadle:", error.message),
         });
         reconciler.mount(view);
         break;
@@ -120,5 +120,5 @@ export function serve(
 if (import.meta.main) {
   const [main, port = "7417"] = Deno.args;
   const server = serve(await startPattern(main), Number(port));
-  console.error(`pattern-wire: ws://127.0.0.1:${server.addr.port}/ ${main}`);
+  console.error(`cf serve: ws://127.0.0.1:${server.addr.port}/ ${main}`);
 }

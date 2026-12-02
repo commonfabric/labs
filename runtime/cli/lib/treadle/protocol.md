@@ -1,11 +1,13 @@
-# pattern-wire
+# Treadle
 
-A pattern's UI, mounted over a WebSocket by a client with no browser. The server
-(`server.ts` beside this file) holds the runtime and one reconciler for each
-mount; the client holds the node tree the operations build, draws it, and sends
-back the events a person makes on it.
+Treadle is an experimental code name. Formalized, this protocol becomes the
+Common Fabric Pattern Protocol.
 
-`pattern-wire` is a placeholder name.
+A pattern's UI, mounted over a WebSocket by a client with no browser. The
+server, `cf serve` (`server.ts` beside this file, a standalone script and not a
+`cf` command), holds the runtime and one reconciler for each mount; the client
+holds the node tree the operations build, draws it, and sends back the events a
+person makes on it.
 
 ## Transport
 
