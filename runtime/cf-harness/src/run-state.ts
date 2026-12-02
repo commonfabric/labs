@@ -154,6 +154,12 @@ export interface HarnessFabricSessionCfcPosture {
   readMaxConfidentialitySource?: "session" | "run-manifest" | "both";
 
   /**
+   * The caveat kinds the session's observation policy admits beside the read
+   * ceiling, from any source (CFC §18.3). Absent when it admits none.
+   */
+  readCaveatKinds?: readonly string[];
+
+  /**
    * The session runtime's whole posture, as the shared record every surface
    * publishes (`cfc-posture.ts`). The itemized fields above are the dials an
    * operator or a run manifest sets and where each came from; this is what

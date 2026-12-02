@@ -2774,6 +2774,17 @@ harness admits one level of delegation, so depth is `1`. Only a child's
 operation's arguments or page content. Other child tool steps, such as
 `submit_result`, omit `action`.
 
+A profile's fabric session reads at its identity's ceiling: that identity's own
+clause, and the space's clause while the space's ACL grants the identity READ. A
+profile whose `fabric` sets `admitsUnscreened: true` also admits, beside that
+ceiling, a clause carrying the unscreened prompt-injection caveat
+(`prompt-injection-risk-unscreened`) from any source, which is how its jobs see
+the owner's data that came in unscreened, such as a Loom command's answer
+labeled the owner's and unscreened. Clauses of other caveat kinds and of other
+principals stay outside the run, and the jobs' acts are gated as any job's are:
+writes, external deliveries and unknown effects need a direct command under the
+enforce modes.
+
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
 submitted task verbatim to `.job-task` before the first turn and puts its

@@ -106,6 +106,15 @@ export interface HarnessFabricSessionConfig {
 
   /** Its `onExceed` default (`RuntimeOptions.cfcReadOnExceed`). */
   cfcReadOnExceed?: CfcReadOnExceed;
+
+  /**
+   * The caveat kinds the run's observation policy admits beside the read
+   * ceiling (CFC §18.3), whatever each caveat's source: the harness observes
+   * a host's answer whose every clause the ceiling or this list admits
+   * (`clausesOutsideObservationBound`). Only with a ceiling. The session's
+   * runtime reads cells under the ceiling alone.
+   */
+  cfcReadCaveatKinds?: readonly string[];
 }
 
 /** Where a resolved session's read ceiling came from. */
@@ -647,10 +656,12 @@ const meetReadOnExceed = (
  * read ceiling. A ceiling the session config carries and one the manifest
  * carries are met, so a query fits the result only if it fits both: neither
  * the operator's session nor Loom's dispatch can widen what the other
- * declared, and `onExceed` meets toward `fail` on the same terms. The fold
- * happens once: a config already resolved passes through unchanged, so a
- * child built from its parent's resolved config and the same manifest records
- * the ceiling its parent's runtime holds.
+ * declared, and `onExceed` meets toward `fail` on the same terms. A
+ * manifest's ceiling admits no caveat kind, so the session's admitted kinds
+ * do not survive a fold. The fold happens once: a config already resolved
+ * passes through unchanged, so a child built from its parent's resolved
+ * config and the same manifest records the ceiling its parent's runtime
+ * holds.
  *
  * @throws Error when the manifest declares a ceiling and the run has no
  * fabric session to apply it to — a ceiling accepted with nothing bounding
@@ -707,8 +718,10 @@ export const resolveFabricSessionConfig = (
     options.fabricSession.cfcReadOnExceed,
     options.runManifest?.cfc?.onExceed,
   );
+  const { cfcReadCaveatKinds: _kinds, ...fabricSession } =
+    options.fabricSession;
   return {
-    ...options.fabricSession,
+    ...fabricSession,
     // Snapshots, not references: the session is built lazily on the first
     // tool call, and a manifest array mutated in between must not widen
     // what that session is built under.

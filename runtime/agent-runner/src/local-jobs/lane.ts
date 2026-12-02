@@ -22,6 +22,7 @@ import { BROWSING_MAIN_TOOL_IDS } from "@commonfabric/cf-harness/contracts/tool-
 import { isBrowsingTask } from "@commonfabric/cf-harness/browsing/browsing-task";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
+import { CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { debugStr } from "@commonfabric/data-model";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import { isDID } from "@commonfabric/identity/did";
@@ -310,7 +311,9 @@ const foreignSpacesOf = async (
  * profile narrowed to a browser host adds the tool and the subagent profile
  * the browser runs under, for this job alone. A profile's fabric session is
  * read-capped at the ceiling the host grants its identity in its space, as
- * the Fabric lane resolves it, with nothing narrower requested. The request's
+ * the Fabric lane resolves it, with nothing narrower requested; where the
+ * profile grants the owner's unscreened data, the run's observation policy
+ * admits the unscreened caveat beside that ceiling. The request's
  * `inputs` become the run's input cells, each held by the model as a handle,
  * and the space of each one living outside the profile's is admitted for the
  * run on the host the request's `foreignSpaces` names for it; `narrowLocalJobProfile` has already refused them
@@ -405,7 +408,9 @@ export const localJobSpecOf = async (
       : {}),
     hostMounts: profile.hostMounts,
     fabric: fabric && {
-      ...fabric,
+      host: fabric.host,
+      space: fabric.space,
+      identityKeyPath: fabric.identityKeyPath,
       maxConfidentiality: await agentRunObservationCeiling(
         {
           identityKeyPath: fabric.identityKeyPath,
@@ -421,6 +426,9 @@ export const localJobSpecOf = async (
         fabric.space,
         undefined,
       ),
+      ...(fabric.admitsUnscreened === true
+        ? { caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened] }
+        : {}),
       inputs: { ...runRequest.inputs },
       ...await foreignSpacesOf(fabric, request),
     },

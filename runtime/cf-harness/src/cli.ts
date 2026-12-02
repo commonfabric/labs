@@ -287,6 +287,7 @@ const CLI_STRING_FLAGS = [
   "fabric-cfc-flow-labels",
   "fabric-cfc-posture",
   "max-confidentiality",
+  "admit-caveat-kinds",
   "space-db",
   "pattern-index-url",
   "pattern-index-origin",
@@ -815,6 +816,11 @@ Options:
                                 JSON array of confidentiality clauses every
                                 db.query the run issues is bounded by, met with
                                 any the run manifest declares (never widened)
+  --admit-caveat-kinds <json>   Caveat kinds the run observes beside its read
+                                ceiling, from any source: a JSON array of kind
+                                URIs. A host's answer whose every clause the
+                                ceiling or a listed kind admits reaches the
+                                model; needs --max-confidentiality
   --space-db <path>             The space database the run's per-cell label
                                 snapshot reads. Give it when this run's working
                                 directory shares no ancestor with the server's,
