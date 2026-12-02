@@ -69,6 +69,55 @@ const PLAIN_PROGRAM = {
   }],
 };
 
+/** A piece with a handler and no computation. */
+const HANDLER_PROGRAM = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { handler, pattern, type Stream, Writable } from 'commonfabric';",
+      "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+      "  (event, { notes }) => { notes.push(event.text); },",
+      ");",
+      "export default pattern<",
+      "  { n?: number },",
+      "  { notes: string[]; add: Stream<{ text: string }> }",
+      ">(() => {",
+      "  const notes = new Writable<string[]>([]).for('notes');",
+      "  return { notes, add: add({ notes }) };",
+      "});",
+    ].join("\n"),
+  }],
+};
+
+/**
+ * A piece with no computation of its own that instantiates another, `inner`,
+ * which has a handler and no computation.
+ */
+const ENCLOSING_PROGRAM = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { handler, pattern, type Stream, Writable } from 'commonfabric';",
+      "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+      "  (event, { notes }) => { notes.push(event.text); },",
+      ");",
+      "const Inner = pattern<",
+      "  { n?: number },",
+      "  { notes: string[]; add: Stream<{ text: string }> }",
+      ">(() => {",
+      "  const notes = new Writable<string[]>([]).for('notes');",
+      "  return { notes, add: add({ notes }) };",
+      "});",
+      "export default pattern<",
+      "  { n?: number },",
+      "  { inner: { notes: string[] } }",
+      ">(() => ({ inner: Inner({}) }));",
+    ].join("\n"),
+  }],
+};
+
 describe("Runner.pieceCurrencyFacts()", () => {
   describe("on a runtime that serves no space", () => {
     let storage: ReturnType<typeof StorageManager.emulate>;
@@ -120,6 +169,54 @@ describe("Runner.pieceCurrencyFacts()", () => {
       );
     });
 
+    it("says a piece whose program registers a handler and nothing else has handlers only", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        HANDLER_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "handler piece");
+      await runtime.runSynced(result, pattern, {});
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.handlersOnly).toBe(
+        true,
+      );
+    });
+
+    it("says a piece whose program registers nothing has handlers only", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        OWNING_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "nodeless piece");
+      await runtime.runSynced(result, pattern, {});
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.handlersOnly).toBe(
+        true,
+      );
+    });
+
+    it("says a piece that instantiates another has more than handlers, and names it as enclosing that one", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        ENCLOSING_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell<{ inner: unknown }>(
+        space,
+        "enclosing piece",
+      );
+      await runtime.runSynced(result, pattern, {});
+      const inner = result.key("inner").resolveAsCell();
+
+      expect(runtime.runner.pieceCurrencyFacts(result)).toMatchObject({
+        handlersOnly: false,
+        enclosing: [],
+      });
+      expect(runtime.runner.pieceCurrencyFacts(inner)).toMatchObject({
+        handlersOnly: true,
+        enclosing: [result.getAsNormalizedFullLink().id],
+      });
+    });
+
     it("names no owned cell for a piece that owns none narrower than itself", async () => {
       const pattern = await runtime.patternManager.compilePattern(
         PLAIN_PROGRAM,
@@ -129,6 +226,8 @@ describe("Runner.pieceCurrencyFacts()", () => {
       await runtime.runSynced(result, pattern, { value: 2 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
+        handlersOnly: false,
+        enclosing: [],
         followsOrigin: false,
         owned: [],
         absentAsDefault: [],
@@ -293,6 +392,8 @@ describe("Runner.pieceCurrencyFacts()", () => {
       expect(await result.pull()).toEqual({ doubled: 6 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
+        handlersOnly: false,
+        enclosing: [],
         followsOrigin: false,
         owned: [],
         absentAsDefault: [],

@@ -180,7 +180,10 @@ these hold:
 - the outbox holds no effect that is dispatched, held, or unretired.
 
 The snapshot covers the pieces with a computation that changed status or
-dependencies since the last one, which the scheduler's node registry reports.
+dependencies since the last one, which the scheduler's node registry reports,
+and the pieces whose program the runner installed since then, at a start or
+when a piece took on another pattern
+(`Scheduler.notePieceInstalled()`).
 The record is sent once the wave's commit has landed with every contribution
 committed, or at once when the cycle commits nothing. A wave that dropped,
 requeued, withdrew or aborted anything sends nothing, and its pieces are
@@ -190,6 +193,25 @@ Its `as_of` is the visible input head the settle covered
 (`#visibleInputHead()`), not the batch head and not the watermark. The
 sequence numbers of the loop's own derived commits above it, the wave's
 included, travel with it as seen.
+
+A piece whose program registers handlers and nothing else has no computation,
+so the scheduler holds no node of it and the registry never reports it. The
+snapshot covers it because its program was installed, and its record names no
+slice and no write, beside the cells it owns, its source origin and the pieces
+that enclose it, which the runner reports (`Runner.pieceCurrencyFacts()`). The
+index stores a `space` slice for a record that names none, and every slice
+reads its piece's result document, so the piece holds one clean slice whose
+only read is that document. A write to its pattern pointer, to its argument or
+result links, or under its `value` marks the slice, and the next install of
+its program, at a start or when the running piece takes on the new pattern,
+records it again. A start of such a piece runs nothing, so the store holds everything
+a start would produce but the default of an owned cell a session holds no
+instance of, which the owned rows of the record refuse a root for as they do
+for any piece. An event to one of its streams starts it whether or not its
+root was left unstarted, and the handler runs on the started piece. The runner
+reports a piece as having handlers only when every node of the program its
+pattern pointer names is a handler, so a piece that instantiates another piece
+is not recorded this way.
 
 A slice is **not vouched for**, and is stored marked, when any of these hold
 of its runs at the snapshot:
@@ -1370,10 +1392,11 @@ each row.
   writer's inputs refuses that root and its start runs the writer. Where
   neither is demanded, a client reads what the store holds of the document,
   with the index or without it.
-- **A piece with no computation of its own has no record.** A pattern that
-  only instantiates others registers no computation under its own result
-  document, so no snapshot is taken of it, and a root that leads to it is
-  loaded.
+- **A piece with no computation of its own that instantiates another piece
+  has no record.** Its program registers no computation under its own result
+  document and is not one of handlers alone, so no snapshot is taken of it,
+  and a root that leads to it is loaded. A piece of handlers alone is
+  recorded, as "When a record is taken" says.
 - **A write a computation makes outside its declared surface is not in the
   write rows.** A document written that way reads as an input nothing
   computes. The documents a lift writes through `Writable.for(...).set()`,
@@ -1639,6 +1662,15 @@ For the serving loop, in `space-server-currency.test.ts`:
     start when the first piece's pattern pointer moves.
 41. The experiment under "Measuring it", run on a clone of a board's space
     and of a viewer's home space, with its counts recorded.
+42. A piece with a handler and no computation is recorded clean once it has
+    started and settled, and again when its pattern pointer moves while it
+    runs. Under `skip` the next tenure leaves its root
+    unstarted, following its origin first where it records one; a move of
+    its pattern pointer, or an origin that offers new source, starts it; an
+    event to its stream starts it and the handler's write lands; and a
+    session that demands an owned cell with an object default it holds no
+    instance of starts it and is seeded. A piece with no computation of its
+    own that instantiates another keeps no record and is started.
 
 ## Related
 

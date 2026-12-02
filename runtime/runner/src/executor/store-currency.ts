@@ -19,6 +19,7 @@ import {
 } from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
+import type { PieceCurrencySnapshot } from "../scheduler/piece-currency.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { ServingLoopStats } from "./stats.ts";
@@ -110,6 +111,32 @@ const RECORDS_PER_REQUEST = 64;
 
 /** Whether `id` has the `scheme:rest` form of a document id. */
 const isDocumentId = (id: string): id is URI => id.includes(":");
+
+/**
+ * What there is to record of `piece` where the scheduler holds no node of
+ * it: a snapshot with no slice and no write, for a piece `facts` says runs
+ * under a program that registers handlers and nothing else, and `undefined`
+ * for any other. The store holds all of such a piece that a start would
+ * produce, since a start of it runs no computation. Its record names no
+ * slice, so the index holds a `space` slice of it that read the piece's
+ * result document and nothing else, which a change to its pattern pointer
+ * marks.
+ */
+const handlersOnlySnapshot = (
+  piece: string,
+  facts: ReturnType<Runtime["runner"]["pieceCurrencyFacts"]>,
+): PieceCurrencySnapshot | undefined =>
+  facts?.handlersOnly === true
+    ? {
+      piece,
+      rootScope: "space",
+      under: facts.enclosing,
+      unvouched: [],
+      writes: [],
+      slices: [],
+      readsUnstarted: false,
+    }
+    : undefined;
 
 /** One tenure's records and judgments. */
 export class StoreCurrency {
@@ -499,11 +526,20 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(
+      const computing = runtime.scheduler.pieceCurrencySnapshot(
         this.#space,
         piece,
         "store",
       );
+      const facts = runtime.runner.pieceCurrencyFacts(
+        runtime.getCellFromLink({
+          space: this.#space,
+          id: piece,
+          path: [],
+          scope: computing?.rootScope ?? "space",
+        }),
+      );
+      const taken = computing ?? handlersOnlySnapshot(piece, facts);
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
@@ -520,14 +556,6 @@ export class StoreCurrency {
         this.#foreignReads.set(piece, foreign);
         this.#foreignReadsChanged = true;
       }
-      const facts = runtime.runner.pieceCurrencyFacts(
-        runtime.getCellFromLink({
-          space: this.#space,
-          id: piece,
-          path: [],
-          scope: taken.rootScope,
-        }),
-      );
       // What keeps the whole piece from being vouched for.
       const reasons: string[] = [...taken.unvouched];
       if (facts === undefined) reasons.push("no-pattern");

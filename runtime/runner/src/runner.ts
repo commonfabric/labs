@@ -7141,6 +7141,14 @@ export class Runner {
             schedulerRehydration,
           ));
         }
+        // A program that registers no computation changes no node of the
+        // scheduler's, so the piece is reported as changed here, for a
+        // serving loop that records it (`pieceCurrencyFacts()`).
+        if (variantRegistration === undefined) {
+          this.#runtime.scheduler.notePieceInstalled(
+            resultCell.getAsNormalizedFullLink().id,
+          );
+        }
         for (const [nodeIndex, node] of pattern.nodes.entries()) {
           const baseCell = resultCell.withTx(actualTx);
           this.#instantiateNode(
@@ -13414,14 +13422,27 @@ export class Runner {
    * program that owns them. For a piece whose result document is narrower
    * than the space, `resultCell` is at that scope, and the answer is taken
    * over every viewer's instance: whether any of them records an origin,
-   * and the cells owned under any program the instances point at. Returns
-   * `undefined` for a piece that is not running here, or whose pattern
-   * this runtime cannot name from what its replica holds.
+   * and the cells owned under any program the instances point at.
+   * `handlersOnly` is whether the program the piece's pattern pointer names
+   * registers handlers and nothing else, so that a start of the piece runs
+   * no computation, instantiates no other piece, and writes nothing a
+   * reader of its result waits on; it is `false` for a piece whose result
+   * document is narrower than the space. `enclosing` are the roots of the
+   * pieces whose start instantiated this one in this runtime, none for a
+   * piece started alone. Returns `undefined` for a piece that is not running
+   * here, or whose pattern this runtime cannot name from what its replica
+   * holds.
    */
   pieceCurrencyFacts(
     resultCell: Cell<any>,
   ):
-    | { followsOrigin: boolean; owned: string[]; absentAsDefault: string[] }
+    | {
+      followsOrigin: boolean;
+      owned: string[];
+      absentAsDefault: string[];
+      handlersOnly: boolean;
+      enclosing: string[];
+    }
     | undefined {
     const link = resultCell.getAsNormalizedFullLink();
     const rootCell = link.path.length > 0
@@ -13429,6 +13450,9 @@ export class Runner {
       : resultCell;
     if (!this.isRunning(rootCell)) return undefined;
     const ownerScope = rootCell.getAsNormalizedFullLink().scope;
+    const enclosing = (this.#demandRootChains.get(link.id) ?? []).filter((
+      root,
+    ) => root !== link.id);
     const ownedBy = (patterns: readonly Pattern[]) => {
       const owned = new Set<string>();
       const notAsDefault = new Set<string>();
@@ -13453,6 +13477,8 @@ export class Runner {
     if (scoped !== undefined) {
       if (scoped.programs.size === 0) return undefined;
       return {
+        handlersOnly: false,
+        enclosing,
         followsOrigin: scoped.originInstances.size > 0,
         ...ownedBy(
           [...scoped.programs.values()].map((program) =>
@@ -13484,9 +13510,16 @@ export class Runner {
         rootCell.space,
       );
     if (loaded === undefined) return undefined;
+    const pattern = this.#resolveToPattern(loaded as Pattern);
     return {
+      // A node whose module is named by a ref is one of the registry's
+      // modules, none of which is a handler.
+      handlersOnly: pattern.nodes.every(({ module }) =>
+        module.type === "javascript" && module.wrapper === "handler"
+      ),
+      enclosing,
       followsOrigin,
-      ...ownedBy([this.#resolveToPattern(loaded as Pattern)]),
+      ...ownedBy([pattern]),
     };
   }
 
