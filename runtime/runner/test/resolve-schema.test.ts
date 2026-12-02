@@ -448,7 +448,7 @@ describe("resolveSchema", () => {
       });
     });
 
-    it("leaves a property's `$defs` in place where the schema states none", () => {
+    it("returns a property without its `$defs` where the schema states none", () => {
       const files = {
         type: "array",
         items: { $ref: "#/$defs/File" },
@@ -460,7 +460,11 @@ describe("resolveSchema", () => {
         resolveSchemaForValue(schema, { files: [] }),
       );
 
-      expect(narrowed.properties?.files).toEqual(files);
+      expect(narrowed.properties?.files).toEqual({
+        type: "array",
+        items: { $ref: "#/$defs/File" },
+      });
+      expect(narrowed.$defs).toBeUndefined();
     });
 
     it("selects the one `oneOf` branch the value matches", () => {

@@ -543,11 +543,12 @@ const narrowUnionByValueType = (
 
 /**
  * Helper for {@link resolveSchemaForValue}, which returns `resolved`, the
- * resolved schema of a property whose holder states `$defs`, without a `$defs`
- * of its own: a `#/$defs/<name>` ref names a definition of the document root
- * (`docs/specs/json_schema.md`), which keeps the map, so a map on the property
- * is inert whatever it holds. Returns `original`, the property's schema as it
- * was, where the map is all that resolving added.
+ * resolved schema of a property, without a `$defs` of its own: a
+ * `#/$defs/<name>` ref names a definition of the document root
+ * (`docs/specs/json_schema.md`), so no ref reaches a map on a property,
+ * whatever it holds and whether or not the root states one. Returns
+ * `original`, the property's schema as it was, where the map is all that
+ * resolving added.
  */
 function withoutDefinitions(
   resolved: JSONSchema | undefined,
@@ -589,11 +590,8 @@ const withoutDefinitionsCache = new WeakMap<
 /**
  * Returns `schema` as it describes `value`: with a reference at its root
  * resolved, an `anyOf` or a `oneOf` narrowed to the one branch `value`
- * matches, and each property `value` holds resolved the same way. A schema
- * that states `$defs` keeps the map at its root alone, so a property of it
- * comes back with no `$defs`, its own included. A schema that states none
- * leaves a property's `$defs` in place: nothing above holds the definitions
- * the property's refs name.
+ * matches, and each property `value` holds resolved the same way. Only the
+ * root keeps `$defs`: a property comes back with none, its own included.
  */
 export function resolveSchemaForValue(
   schema: JSONSchema | undefined,
@@ -639,15 +637,13 @@ export function resolveSchemaForValue(
   const definitions = narrowed.$defs;
   for (const [key, childSchema] of Object.entries(narrowed.properties)) {
     const childValue = value[key];
-    const resolvedChild = definitions === undefined
-      ? resolveSchemaForValue(childSchema, childValue)
-      : withoutDefinitions(
-        resolveSchemaForValue(
-          cfcSchemaWithInheritedDefs(childSchema, definitions),
-          childValue,
-        ),
-        childSchema,
-      );
+    const resolvedChild = withoutDefinitions(
+      resolveSchemaForValue(
+        cfcSchemaWithInheritedDefs(childSchema, definitions),
+        childValue,
+      ),
+      childSchema,
+    );
     if (resolvedChild !== undefined && resolvedChild !== childSchema) {
       nextProperties[key] = resolvedChild;
       changed = true;
