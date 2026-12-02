@@ -3850,8 +3850,9 @@ under a name, though a shared pattern opened by its id, as an import or
 patterns they build themselves in `cf` and Claude Code.
 
 `cf index whoami` says which member the index sees the identity as, and how many
-keys of its own it has: its root, plus a linked key for each further key the
-person enrolled by signing in on the index's enroll page. A linked key signs
+keys of its own it has (`keys` in `--json`, absent from an index that does not
+count them): its root, a linked key for each further key the person enrolled by
+signing in on the index's enroll page, and any legacy keys. A linked key signs
 only for itself and always acts as `user`. An admin admits a key without an
 invite with `cf index admit <did>`.
 
