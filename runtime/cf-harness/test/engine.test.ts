@@ -2451,6 +2451,30 @@ test("CfHarnessEngine records the caveat kinds the read ceiling's observation po
   );
 });
 
+test("CfHarnessEngine admits no caveat kind once a run manifest's read ceiling is met in", () => {
+  const recorded = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: {
+      apiUrl: "https://toolshed.example/",
+      identityKeyPath: "/keys/agent.pkcs8",
+      space: "my-space",
+      cfcReadMaxConfidentiality: ["did:key:zOwner"],
+      cfcReadCaveatKinds: [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ],
+    },
+    runManifest: {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { maxConfidentiality: ["did:key:zOwner"] },
+    },
+  }).getRunState().fabricSessionCfc;
+  assertEquals(recorded?.readMaxConfidentiality, ["did:key:zOwner"]);
+  assertEquals(recorded?.readCaveatKinds, undefined);
+});
+
 test("CfHarnessEngine records the same read ceiling in a delegated child as in its parent", () => {
   const runManifest = {
     type: "cf-harness.loom-run-manifest" as const,

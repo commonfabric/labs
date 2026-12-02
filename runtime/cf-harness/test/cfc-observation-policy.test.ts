@@ -34,7 +34,14 @@ describe("clausesOutsideObservationBound()", () => {
     ).toEqual([influence, OTHER]);
   });
 
-  it("admits a clause any of whose alternatives is an admitted caveat, as subsumption by that caveat would", () => {
+  it("leaves outside a clause that offers an admitted caveat beside another principal", () => {
+    const eitherOf = { anyOf: [cfcAtom.user("did:key:zOther"), unscreened] };
+    expect(
+      clausesOutsideObservationBound([eitherOf], [OWNER], [UNSCREENED]),
+    ).toEqual([eitherOf]);
+  });
+
+  it("admits a clause of caveats alone when one of them is of an admitted kind", () => {
     const screened = cfcAtom.caveat(
       CFC_CONCEPT_KIND.PromptInjectionRiskIngressScreened,
       source,
