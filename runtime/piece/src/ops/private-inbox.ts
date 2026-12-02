@@ -522,14 +522,18 @@ async function vetAdvertisedInbox(
  * points at no inbox, or at one Home retains, at Home's. So it changes nothing
  * when Home records no refusal and every entry in Home's list points at
  * `held`, which Home never retains. Only a profile among `listed`'s candidates
- * that loaded is read here, so any other entry in the list makes this `false`.
+ * that loaded is read here, so any other entry in Home's stored list, which
+ * is counted against them, makes this `false`.
  */
 async function isSettled(
   home: Cell<unknown>,
   held: Cell<unknown>,
-  { entries, candidates, failures }: ListedProfiles,
+  { candidates, failures }: ListedProfiles,
 ): Promise<boolean> {
-  if (candidates.length !== entries || failures.size > 0) return false;
+  if (failures.size > 0) return false;
+  const list = await storedValue(home.key("profiles"));
+  const entries = Array.isArray(list) ? list.length : 0;
+  if (candidates.length !== entries) return false;
   const refusal = await storedHolder(home.key("privateInboxRefusal"));
   if (refusal?.refusal !== undefined) return false;
   for (const profile of candidates) {
@@ -541,9 +545,6 @@ async function isSettled(
 
 /** What {@link listedProfiles} read of a Home's profile list. */
 type ListedProfiles = {
-  /** How many entries the list holds, profiles or not. */
-  entries: number;
-
   /** The candidates, in list order, as `loadProfileCandidates()` gives them. */
   candidates: Cell<unknown>[];
 
@@ -573,12 +574,7 @@ async function listedProfiles(
       failures.set(profile, new Error("access refused"));
     }
   }
-  const list = await storedValue(home.key("profiles"));
-  return {
-    entries: Array.isArray(list) ? list.length : 0,
-    candidates: loaded.candidates,
-    failures,
-  };
+  return { candidates: loaded.candidates, failures };
 }
 
 /**
