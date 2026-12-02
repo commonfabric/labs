@@ -208,6 +208,7 @@ import {
   type ScopedReadStanding,
   SealedCommitVerdict,
   SealedNativeCommit,
+  SealedReads,
   State,
   StorageNotification,
   StorageTransactionRejected,
@@ -788,6 +789,10 @@ type ConfirmedCommitRead = {
   seq: number;
   nonRecursive?: boolean;
 };
+
+/** A document a run read in a space where it wrote nothing
+ * (`SpaceReplica.sealReads()`), with the pending layers it saw there. */
+type DependentRead = { id: URI; scope?: CellScope; localSeq: number[] };
 
 type PendingCommitRead = {
   id: URI;
@@ -6355,6 +6360,18 @@ export class SpaceReplica
   readonly #inFlightCommits = new Map<number, InFlightCommit>();
 
   /**
+   * Runs' reads of pending writes here, in a space they wrote nothing to
+   * (`sealReads()`): each names, per document, the layers it read, as a
+   * sealed commit's pending reads do, and `#cascadeDroppedDependency()`
+   * marks it rejected as it would such a commit. A dependent is let go once
+   * it is rejected, or once every commit whose layers it read has settled.
+   */
+  readonly #readDependents = new Set<{
+    reads: DependentRead[];
+    rejected: boolean;
+  }>();
+
+  /**
    * Commits whose rejection verdict is known but whose optimistic layer is
    * still standing in `record.pending`, because `#finalizeRejection()` holds
    * the drop until the conflict read repair completes. `buildReads()` names
@@ -6369,8 +6386,9 @@ export class SpaceReplica
   /**
    * Every unsettled commit's outcome promise, keyed by `localSeq` (a superset
    * of `#inFlightCommits`: zero-read commits appear here too). The old-server
-   * scalarization hold awaits these for the _omitted_ lower dependencies —
-   * entries are removed on settlement, so an absent key means settled.
+   * scalarization hold awaits these for the _omitted_ lower dependencies, and
+   * `sealReads()` for the layers a read dependent names — entries are removed
+   * on settlement, so an absent key means settled.
    */
   readonly #commitOutcomeBySeq = new Map<
     number,
@@ -9583,6 +9601,31 @@ export class SpaceReplica
     );
   }
 
+  sealReads(
+    reads: readonly { id: URI; scope?: CellScope }[],
+    identity?: ScopeKeyIdentity,
+  ): SealedReads | undefined {
+    const pending = new Map<string, DependentRead>();
+    for (const { id, scope } of reads) {
+      const key = docKey(id, this.instanceKey(scope, identity));
+      const localSeq = this.#docs.get(key)?.pending.map((version) =>
+        version.localSeq
+      ) ?? [];
+      if (localSeq.length > 0) pending.set(key, { id, scope, localSeq });
+    }
+    if (pending.size === 0) return undefined;
+    const dependent = { reads: [...pending.values()], rejected: false };
+    this.#readDependents.add(dependent);
+    // Once every commit whose layers it read has settled, nothing can reject
+    // it. A rejected commit settles only after its cascade.
+    Promise.all(
+      dependent.reads.flatMap(({ localSeq }) => localSeq).map((seq) =>
+        this.#commitOutcomeBySeq.get(seq) ?? this.#speculativeLocalSeqs.get(seq)
+      ),
+    ).finally(() => this.#readDependents.delete(dependent));
+    return { rejectedLocally: () => dependent.rejected };
+  }
+
   /**
    * The operations, preconditions, and read set `transaction` hands the
    * store, as {@link sealNative} builds them into a sealed commit, without
@@ -10075,6 +10118,8 @@ export class SpaceReplica
         this.#makeLocalRejection(entry.commit, "memory replica reset"),
       );
     }
+    for (const dependent of this.#readDependents) dependent.rejected = true;
+    this.#readDependents.clear();
     this.#docs.clear();
     this.#watchedIds.clear();
     this.#rootWatches.clear();
@@ -12910,21 +12955,36 @@ export class SpaceReplica
    * Differential before its own drop, so the scan itself never re-enters.
    * Given `dropped`, only a commit with a pending read of that localSeq which
    * `dropped` accepts is rejected: one that read a document whose layer the
-   * dropped commit lost, rather than one it kept.
+   * dropped commit lost, rather than one it kept. A read dependent
+   * (`sealReads()`) is marked rejected on the same terms.
    */
   #cascadeDroppedDependency(
     droppedLocalSeq: number,
-    dropped?: (read: ClientCommit["reads"]["pending"][number]) => boolean,
+    dropped?: (read: { id: string; scope?: CellScope }) => boolean,
   ): void {
+    const readDropped = (
+      reads: readonly {
+        id: string;
+        scope?: CellScope;
+        localSeq: number | number[];
+      }[],
+    ) =>
+      reads.some((read) =>
+        [read.localSeq].flat().includes(droppedLocalSeq) &&
+        (dropped?.(read) ?? true)
+      );
+    for (const dependent of this.#readDependents) {
+      if (readDropped(dependent.reads)) {
+        dependent.rejected = true;
+        this.#readDependents.delete(dependent);
+      }
+    }
     for (const entry of [...this.#inFlightCommits.values()]) {
       if (
         entry.settled ||
         entry.localRejectionValue !== undefined ||
         !entry.dependencies.has(droppedLocalSeq) ||
-        (dropped !== undefined &&
-          !entry.commit.reads.pending.some((read) =>
-            [read.localSeq].flat().includes(droppedLocalSeq) && dropped(read)
-          ))
+        (dropped !== undefined && !readDropped(entry.commit.reads.pending))
       ) {
         continue;
       }

@@ -62,6 +62,7 @@ import type {
   Result,
   SealedCommitVerdict,
   SealedNativeCommit,
+  SealedReads,
   StorageTransactionRejected,
   TransactionSealDestination,
   Unit,
@@ -985,10 +986,17 @@ interface WaveContribution {
    * `${space}\0${docInstanceKey}`, folded into the withdrawn-read
    * closure by DOC IDENTITY. Conservative by design: a reader of a doc
    * some withdrawn contribution wrote folds in even when it read the
-   * pre-seal state (layer provenance is replica-internal for unsealed
-   * spaces) — over-dropping a derivation is sound, committing one
-   * derived from withdrawn state is not (§3d). */
+   * pre-seal state (the closure has no layer provenance for these reads;
+   * what the replica records of them, `readOnlyReads`, tells only of
+   * rollbacks it has already made) — over-dropping a derivation is sound,
+   * committing one derived from withdrawn state is not (§3d). */
   readOnlyReadKeys: Set<string>;
+
+  /** What the replicas of those spaces hold of the pending writes the same
+   * reads saw (`ISpaceReplica.sealReads()`), which says when an earlier
+   * wave's withdrawal dropped one of them: `readOnlyReadKeys` reaches only
+   * this wave's writers. */
+  readOnlyReads: SealedReads[];
 
   /** Verdict for a publication obligation with no replica writes. */
   emptySettlement?: {
@@ -1287,6 +1295,7 @@ interface PendingAssembly {
 
   spaces: SealedSpaceContribution[];
   readOnlyReadKeys: Set<string>;
+  readOnlyReads: SealedReads[];
   discoveredScope: CellScope;
 }
 
@@ -1824,6 +1833,7 @@ export class WaveAccumulator
       context,
       spaces: [],
       readOnlyReadKeys: new Set(),
+      readOnlyReads: [],
       // Read BEFORE sealInto: the seal's own bookkeeping reads nothing
       // scoped, and the ratchet is complete once the action body and its
       // result write have run.
@@ -1859,13 +1869,21 @@ export class WaveAccumulator
       }
       // Closing releases the transaction's activity; write-free publication
       // obligations need its read identities after the storage no-op has closed.
-      const localReads = localAcceptance
-        ? [...getTransactionReadActivities(tx)].map(({ space, id, scope }) => ({
-          space,
-          id,
-          scope,
-        }))
-        : [];
+      const localReads = Map.groupBy(
+        localAcceptance
+          ? [...getTransactionReadActivities(tx)].map((
+            { space, id, scope },
+          ) => ({ space, id, scope }))
+          : [],
+        ({ space }) => space,
+      );
+      // Taken now, as the seal checks the reads and before it waits on
+      // anything, so that the replicas name the pending writes the reads
+      // saw, even when one is rolled back during the seal.
+      const localReadDependencies = [...localReads].flatMap(([space, reads]) =>
+        this.#replicaFor(space).sealReads(reads, context?.scopeKeyIdentity) ??
+          []
+      );
       const result = await inner.sealInto(this);
       const assembly = this.#assembly;
       if (result.error) {
@@ -1937,8 +1955,11 @@ export class WaveAccumulator
       if (emptySettlement !== undefined) {
         // A storage no-op has no sealSpaceReads handoff. Its publication
         // obligation still depends on the same reads as a written contribution.
-        for (const read of localReads) {
-          this.sealSpaceReads(read.space, [read]);
+        for (const [space, reads] of localReads) {
+          this.#noteReadOnlyReadKeys(assembly, space, reads);
+        }
+        for (const reads of localReadDependencies) {
+          assembly.readOnlyReads.push(reads);
         }
       }
       this.#sealedTxs.add(tx);
@@ -1947,6 +1968,7 @@ export class WaveAccumulator
         context,
         spaces: assembly.spaces,
         readOnlyReadKeys: assembly.readOnlyReadKeys,
+        readOnlyReads: assembly.readOnlyReads,
         ...(emptySettlement === undefined ? {} : { emptySettlement }),
         // Copied: a (refused) post-seal enqueue must not be able to
         // mutate the sealed contribution through the shared array.
@@ -2328,14 +2350,30 @@ export class WaveAccumulator
    * currently-sealing tx read but wrote nothing to. Recorded per
    * contribution and folded into the withdrawn-read closure by doc
    * identity (see WaveContribution.readOnlyReadKeys — the stage-D
-   * bound's discharge).
+   * bound's discharge), and handed to that space's replica, which says
+   * when an earlier wave's withdrawal drops a pending write they saw
+   * (WaveContribution.readOnlyReads).
    */
   sealSpaceReads(
     space: MemorySpace,
-    reads: readonly { space: MemorySpace; id: string; scope?: CellScope }[],
+    reads: readonly { space: MemorySpace; id: URI; scope?: CellScope }[],
   ): void {
     const assembly = this.#assembly;
     if (assembly === undefined) return;
+    this.#noteReadOnlyReadKeys(assembly, space, reads);
+    const sealed = this.#replicaFor(space).sealReads(
+      reads,
+      assembly.context?.scopeKeyIdentity,
+    );
+    if (sealed !== undefined) assembly.readOnlyReads.push(sealed);
+  }
+
+  /** Adds `reads`, in `space`, to `assembly.readOnlyReadKeys`. */
+  #noteReadOnlyReadKeys(
+    assembly: PendingAssembly,
+    space: MemorySpace,
+    reads: readonly { id: URI; scope?: CellScope }[],
+  ): void {
     for (const read of reads) {
       assembly.readOnlyReadKeys.add(
         `${space}\0${
@@ -2841,16 +2879,19 @@ export class WaveAccumulator
     };
 
     const resolveConflicts = async (): Promise<void> => {
-      // A contribution whose sealed writes the replica has already rejected
-      // on its own ran on writes that never landed: a pending write it read
-      // was dropped, as when an earlier wave withdraws the run that wrote it.
-      // It withdraws whole, and the closure below takes its readers along.
-      // Asked on every pass, since a rejection can land between passes.
+      // A contribution a replica has already rejected on its own ran on
+      // writes that never landed: a pending write it read was dropped, as
+      // when an earlier wave withdraws the run that wrote it. It withdraws
+      // whole, and the closure below takes its readers along. Asked on every
+      // pass, since a rejection can land between passes. The serving loop
+      // waits for an earlier wave to settle before committing the next, so
+      // the earlier wave's rollbacks have all cascaded by the first pass.
       for (const contribution of this.#contributions) {
         if (
           !requeued.has(contribution.index) &&
           !droppedWhole.has(contribution.index) &&
-          contribution.spaces.some(({ sealed }) => sealed.rejectedLocally())
+          (contribution.spaces.some(({ sealed }) => sealed.rejectedLocally()) ||
+            contribution.readOnlyReads.some((reads) => reads.rejectedLocally()))
         ) {
           withdrawWhole(contribution);
         }
@@ -2979,9 +3020,9 @@ export class WaveAccumulator
           (droppedDocs[ownerIndex].has(readDocKey) ||
             droppedPatches[ownerIndex].has(readDocKey)));
       // Sealed writers per `${space}\0${docInstanceKey}` — the doc-identity
-      // index the read-only-space closure folds through (a read handed
-      // over by sealSpaceReads carries no layer provenance, so the fold
-      // is by doc identity — conservative and sound; see
+      // index the read-only-space closure folds through (the closure has
+      // no layer provenance for a read handed over by sealSpaceReads, so
+      // the fold is by doc identity — conservative and sound; see
       // WaveContribution.readOnlyReadKeys).
       const sealedWriters = new Map<string, Set<number>>();
       for (const contribution of this.#contributions) {
