@@ -76,6 +76,30 @@ describe("share intake across runtimes", () => {
   const catalog = async (): Promise<Catalog | undefined> =>
     (await owner.read(["sharedSpaceCatalog"])) as Catalog | undefined;
 
+  /** The two joins can arrive in either order. Both profiles must be present once. */
+  const expectRoomMembers = async (
+    room: PieceAddress,
+    field: "participants" | "roster",
+    invited: PieceAddress,
+  ) => {
+    await harness.settleUntil(async () =>
+      (await sender.read([field, "length"], { piece: room })) === 2
+    );
+    const entries = await Promise.all([0, 1].map(async (index) => {
+      const { id, space } = await sender.link([field, index], { piece: room });
+      const name = await sender.read([field, index, "name"], { piece: room });
+      return { id, space, name };
+    }));
+    const creator = await sender.link(["senderProfile"]);
+    expect(await sender.read([field, "length"], { piece: room })).toBe(2);
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: invited.id, space: invited.space }),
+        { id: creator.id, space: creator.space, name: "Sender" },
+      ]),
+    );
+  };
+
   /** The receipt key of an offer from `from`, keyed `id`. */
   const receiptKey = (from: MultiRuntimeSession, id: string): string =>
     JSON.stringify([from.identity.did(), id]);
@@ -303,18 +327,7 @@ describe("share intake across runtimes", () => {
     // again, which the roster holds once. The join is an event the serving
     // runtime sends into the room's space, which `settle()` does not wait
     // for, so this waits on the roster itself.
-    await harness.settleUntil(async () =>
-      (await sender.read(["participants", "length"], { piece: room })) === 2
-    );
-    expect(await sender.read(["participants", "length"], { piece: room }))
-      .toBe(2);
-    expect(await sender.read(["participants", 0, "name"], { piece: room }))
-      .toBe("Sender");
-    const joined = await sender.link(["participants", 1], { piece: room });
-    expect({ id: joined.id, space: joined.space }).toEqual({
-      id: profile.id,
-      space: profile.space,
-    });
+    await expectRoomMembers(room, "participants", profile);
 
     // The owner's start with the room's creator finds it in `direct` rather
     // than creating another.
@@ -377,14 +390,7 @@ describe("share intake across runtimes", () => {
 
     // The group's roster holds its creator and the owner, read through the
     // field a manager's link declares.
-    await harness.settleUntil(async () =>
-      (await sender.read(["roster", "length"], { piece: room })) === 2
-    );
-    const joined = await sender.link(["roster", 1], { piece: room });
-    expect({ id: joined.id, space: joined.space }).toEqual({
-      id: profile.id,
-      space: profile.space,
-    });
+    await expectRoomMembers(room, "roster", profile);
   });
 
   it("registers an offer arriving while the owner's worker runs, without a restart", async () => {
