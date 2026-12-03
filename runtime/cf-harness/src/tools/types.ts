@@ -363,13 +363,6 @@ export interface HarnessToolContext {
    * (`clausesOutsideObservationBound`).
    */
   cfcReadCaveatKinds?: readonly string[];
-
-  /**
-   * The person, as a DID, whose account data on any site the run's
-   * observation policy admits beside that ceiling (CFC §18.3); the ceiling
-   * names them as a `User` principal (`clausesOutsideObservationBound`).
-   */
-  cfcReadAccountDataOf?: string;
   currentDir: string;
   workspaceHostPath?: string;
   resolvePath(path: string): string;

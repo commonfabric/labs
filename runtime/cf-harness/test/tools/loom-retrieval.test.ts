@@ -1,9 +1,5 @@
 import { expect } from "@std/expect";
-import {
-  CFC_ATOM_TYPE,
-  CFC_CONCEPT_KIND,
-  cfcAtom,
-} from "@commonfabric/api/cfc";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -23,7 +19,10 @@ import {
   type HarnessLoomRetrievalConfig,
   LOOM_SEARCH_SCHEMA_VERSION,
 } from "../../src/loom-retrieval.ts";
-import { WEB_ACCOUNT_DATA_CLASS } from "../../src/cfc-browsing.ts";
+import {
+  webAccountDataAtom,
+  webAccountDataConfidentiality,
+} from "../../src/cfc-browsing.ts";
 import { harnessSessionToolBacking } from "../../src/session-assembly.ts";
 import { validateStructuredResultValue } from "../../src/structured-result.ts";
 import type {
@@ -96,7 +95,6 @@ const contextWith = (
     exitCode?: number;
     ceiling?: readonly unknown[];
     caveatKinds?: readonly string[];
-    accountDataOf?: string;
     config?: HarnessLoomRetrievalConfig;
     configured?: boolean;
     aborted?: boolean;
@@ -133,9 +131,6 @@ const contextWith = (
       : {}),
     ...(options.caveatKinds !== undefined
       ? { cfcReadCaveatKinds: options.caveatKinds }
-      : {}),
-    ...(options.accountDataOf !== undefined
-      ? { cfcReadAccountDataOf: options.accountDataOf }
       : {}),
     ...(options.queryLabel !== undefined
       ? {
@@ -633,38 +628,26 @@ describe("loom-retrieval tools", () => {
       }
     });
 
-    it("admits the person's own account data from any site, and not another's, nor a clause naming another principal beside it", async () => {
+    it("admits the person's account data labeled with their principal under a ceiling of that principal, and withholds a bare account-data clause", async () => {
+      // Agent browsing labels account data `anyOf(User(p), web-account-data)`,
+      // which the ceiling `[User(p)]` admits by clause fit, with no
+      // observation policy. A clause of the account-data resource alone, or
+      // of another person's, answers to the ceiling and is withheld.
       const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
       const other = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
-      const accountData = (subject: string, site: string) =>
-        cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, subject, { site });
+      const ceiling = [cfcAtom.user(person)];
       const stdout = searchPayload([
         hit("m-1", {
-          confidentiality: [OWNER, accountData(person, "mail.example")],
-        }),
-        hit("m-2", {
           confidentiality: [
-            OWNER,
-            {
-              anyOf: [
-                accountData(person, "mail.example"),
-                accountData(person, "shop.example"),
-              ],
-            },
+            webAccountDataConfidentiality(person, "https://mail.example"),
           ],
         }),
-        hit("m-3", {
-          confidentiality: [OWNER, accountData(other, "mail.example")],
+        hit("m-2", {
+          confidentiality: [webAccountDataAtom(person, "https://mail.example")],
         }),
-        hit("m-4", {
+        hit("m-3", {
           confidentiality: [
-            OWNER,
-            {
-              anyOf: [
-                accountData(person, "mail.example"),
-                cfcAtom.user(other),
-              ],
-            },
+            webAccountDataConfidentiality(other, "https://mail.example"),
           ],
         }),
       ]);
@@ -677,58 +660,18 @@ describe("loom-retrieval tools", () => {
           }),
         ).entries.map((entry) => entry.status);
 
-      expect(await statuses({ ceiling, accountDataOf: person, stdout }))
-        .toEqual(["admitted", "admitted", "withheld", "withheld"]);
       expect(await statuses({ ceiling, stdout })).toEqual([
-        "withheld",
-        "withheld",
+        "admitted",
         "withheld",
         "withheld",
       ]);
-      // A policy of caveat kinds alone admits no account data.
       expect(
         await statuses({
           ceiling,
           caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
           stdout,
         }),
-      ).toEqual(["withheld", "withheld", "withheld", "withheld"]);
-
-      // The admitted row keeps its account-data clause on its label, which
-      // the entry states by atom type.
-      const admitted = ok(
-        await loomSearchTool.invoke(
-          contextWith({ ceiling, accountDataOf: person, stdout }).context,
-          { query: "orders" },
-        ),
-      ).entries[0];
-      expect(admitted).toMatchObject({
-        status: "admitted",
-        label: { confidentiality: [[OWNER], [CFC_ATOM_TYPE.Resource]] },
-      });
-
-      // A read-ceiling record admits nothing beside its ceiling.
-      const path = await Deno.makeTempFile({ suffix: ".json" });
-      try {
-        await Deno.writeTextFile(
-          path,
-          JSON.stringify({
-            loomReadCeiling: [OWNER, HEALTH],
-            facets: ["health"],
-            facetSource: "wish",
-          }),
-        );
-        expect(
-          await statuses({
-            ceiling,
-            accountDataOf: person,
-            config: { ...config, readCeilingFile: path, facets: ["health"] },
-            stdout,
-          }),
-        ).toEqual(["withheld", "withheld", "withheld", "withheld"]);
-      } finally {
-        await Deno.remove(path);
-      }
+      ).toEqual(["admitted", "withheld", "withheld"]);
     });
 
     it("refuses to run when the configured facets differ from the record's", async () => {
