@@ -117,18 +117,20 @@ printout's `sandbox` row says which and why:
   any other Mac is refused outright. Linux runs the native runtime too, the
   direct driver over the store gVisor's Linux installer writes under
   `~/.local/share/runsc-cfc`, rootless for a console that is not root, with
-  `pasta` (passt) for its default network. The launch is refused where the host
-  gives a user that is not root no unprivileged user namespace
-  (`user.max_user_namespaces` 0, `kernel.unprivileged_userns_clone` 0 or
+  `pasta` (passt) for the network of a console that forwards host ports or names
+  `bridge`. The launch is refused where the host gives a user that is not root
+  no unprivileged user namespace (`user.max_user_namespaces` 0,
+  `kernel.unprivileged_userns_clone` 0 or
   `kernel.apparmor_restrict_unprivileged_userns` 1), naming the
   `sudo sysctl -w <parameter>=<value>` that allows them, or running as root: the
   store's rootless `runsc` needs one whatever the network, and pasta's network
   needs one even for a `runsc` named by `CF_HARNESS_RUNSC_BINARY`, which runs as
-  it is. It is refused where the default network finds no `pasta` or `setpriv`
-  on `PATH` or, for root, no `unshare`, naming passt or util-linux to install (a
-  named `none` or `host` network needs none of the three), and where that store
-  is not set up, naming what it lacks. Every other platform has no default, and
-  the launch is refused there unless the variable names `runsc`.
+  it is. It is refused where that network finds no `pasta` or `setpriv` on
+  `PATH` or, for root, no `unshare`, naming passt or util-linux to install (a
+  console that forwards no port and names no `bridge` needs none of the three),
+  and where that store is not set up, naming what it lacks. Every other platform
+  has no default, and the launch is refused there unless the variable names
+  `runsc`.
 
 The printout names the console's `runsc` binary, rootfs and CFC policy, each
 beside the variable or the store it came from, or beside `harness default` where
@@ -156,12 +158,13 @@ CF_HARNESS_SANDBOX_RUNTIME=runsc \
 
 **A console that cannot start does not take the fabric down.** It needs its
 sandbox runtime (on a Mac or Linux the native store, which on Linux needs
-`pasta` and `setpriv` for its default network, `unshare` too for root, and
-unprivileged user namespaces for a user that is not root, unless
-`CF_HARNESS_SANDBOX_RUNTIME` names it with its settings) and a connected model
-provider, and when either is missing the flag reports it in the script's output
-and in `runtime/cf-harness/local-dev-console.log`, and the shell and toolshed
-keep running. A Mac or a Linux host whose native store is not set up is one such
+`pasta` and `setpriv` for the network of a console that forwards host ports or
+names `bridge`, `unshare` too for root, and unprivileged user namespaces for a
+user that is not root, unless `CF_HARNESS_SANDBOX_RUNTIME` names it with its
+settings) and a connected model provider, and when either is missing the flag
+reports it in the script's output and in
+`runtime/cf-harness/local-dev-console.log`, and the shell and toolshed keep
+running. A Mac or a Linux host whose native store is not set up is one such
 case: the log holds the refusal, with the store and what it lacks. That is the
 shape to expect: the pair is the fabric, and the console is a surface on it.
 

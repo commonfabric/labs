@@ -263,7 +263,7 @@ describe("childSandboxOptions() on the runsc runtime", () => {
     expect(asRoot).not.toHaveProperty("sandboxRunscSetpriv");
   });
 
-  it("gives a child the host ports its parent forwards, beside the parent's network helper, mount or no mount", () => {
+  it("gives a child the host ports its parent forwards, and the internet its parent reaches, beside the parent's network helper, mount or no mount", () => {
     // A child given the helper without the ports would reach every port of
     // the host's loopback that its parent could not.
     const forwarding = resolveRunscSandboxConfig({
@@ -273,9 +273,11 @@ describe("childSandboxOptions() on the runsc runtime", () => {
       scratchDir: "/tmp/scratch",
       runId: "run-1",
       platform: "linux",
+      networkMode: "sandbox",
       networkHelper: "/usr/bin/pasta",
       setpriv: "/usr/bin/setpriv",
       forwardedHostPorts: [8000],
+      internet: true,
     });
 
     for (const acquired of [acquiredAt(COMMIT_SHA), undefined]) {
@@ -286,14 +288,15 @@ describe("childSandboxOptions() on the runsc runtime", () => {
       expect([
         options.sandboxRunscNetworkHelper,
         options.sandboxRunscForwardedHostPorts,
-      ]).toEqual([forwarding.networkHelper, [8000]]);
+        options.sandboxRunscInternet,
+      ]).toEqual([forwarding.networkHelper, [8000], true]);
     }
-    expect(
-      childSandboxOptions(
-        { sandbox, ownedRunscSandboxConfig: parentRunsc },
-        undefined,
-      ),
-    ).not.toHaveProperty("sandboxRunscForwardedHostPorts");
+    const unforwarded = childSandboxOptions(
+      { sandbox, ownedRunscSandboxConfig: parentRunsc },
+      undefined,
+    );
+    expect(unforwarded).not.toHaveProperty("sandboxRunscForwardedHostPorts");
+    expect(unforwarded).not.toHaveProperty("sandboxRunscInternet");
   });
 
   it("gives a child of root's run the `unshare` its network helper runs under, mount or no mount", () => {

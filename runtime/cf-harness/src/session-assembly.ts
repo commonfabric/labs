@@ -135,6 +135,8 @@ export interface HarnessSessionConfig {
   sandboxRunscSetpriv?: string;
   /** The host ports a container under pasta reaches, and the only ones. */
   sandboxRunscForwardedHostPorts?: readonly number[];
+  /** Whether a container on the `sandbox` network reaches the internet. */
+  sandboxRunscInternet?: boolean;
 
   /** How the sandbox runtime was selected, as the run records it. */
   sandboxRuntimeChoice?: SandboxRuntimeChoice;
@@ -369,6 +371,9 @@ export const harnessSessionEngineOptions = (
       ? {
         sandboxRunscForwardedHostPorts: config.sandboxRunscForwardedHostPorts,
       }
+      : {}),
+    ...(config.sandboxRunscInternet === true
+      ? { sandboxRunscInternet: true }
       : {}),
     ...(config.sandboxRuntimeChoice !== undefined
       ? { sandboxRuntimeChoice: config.sandboxRuntimeChoice }

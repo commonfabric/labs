@@ -8,8 +8,8 @@ import type { HarnessCfcInvocationContext } from "../contracts/cfc-invocation-co
 
 /**
  * How a direct runsc sandbox is networked: `none`, loopback alone; `sandbox`,
- * runsc's own network stack in the container's network namespace; `host`,
- * the host's network.
+ * the network that reaches forwarded host ports and, where granted, the
+ * internet: pasta's on Linux, the VM's on macOS; `host`, the host's network.
  */
 export type RunscNetworkMode = "none" | "sandbox" | "host";
 

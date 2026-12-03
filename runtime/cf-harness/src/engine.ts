@@ -543,6 +543,8 @@ export interface CreateHarnessEngineOptions
   sandboxRunscSetpriv?: string;
   /** runsc runtime: the host ports a container under pasta reaches. */
   sandboxRunscForwardedHostPorts?: readonly number[];
+  /** runsc runtime: whether a container on the `sandbox` network reaches the internet. */
+  sandboxRunscInternet?: boolean;
 
   /**
    * runsc runtime: the platform whose driver defaults apply, as
@@ -1147,6 +1149,7 @@ export class CfHarnessEngine {
           ? { setpriv: options.sandboxRunscSetpriv }
           : {}),
         forwardedHostPorts: options.sandboxRunscForwardedHostPorts,
+        internet: options.sandboxRunscInternet,
         additionalMounts: options.additionalMounts,
         runId,
         ...(options.sandboxPlatform !== undefined

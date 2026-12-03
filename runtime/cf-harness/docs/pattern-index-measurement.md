@@ -102,11 +102,11 @@ named as not taken rather than left out.
    `kernel.apparmor_restrict_unprivileged_userns` 1; the refusal names the
    `sudo sysctl -w` that allows them), which the store's rootless `runsc` needs
    whatever the network and pasta needs even for a `runsc` named by
-   `CF_HARNESS_RUNSC_BINARY`, and where its default network finds no `pasta` or
-   `setpriv` (or, for root, no `unshare`), which a named `none` or `host`
-   network does not need. A named `runsc` takes no default, so none of those
-   refusals applies to it. A run written before runs recorded the runtime reads
-   as not recorded.
+   `CF_HARNESS_RUNSC_BINARY`, and where a network that forwards host ports or
+   names `bridge` finds no `pasta` or `setpriv` (or, for root, no `unshare`),
+   which any other network does not need. A named `runsc` takes no default, so
+   none of those refusals applies to it. A run written before runs recorded the
+   runtime reads as not recorded.
 
 ## Running a batch
 

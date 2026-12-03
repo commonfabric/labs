@@ -123,10 +123,10 @@ Where neither names a runtime, the entrypoint decides:
   lacks keeps nothing from it; one that cannot be read refuses the default, and
   so does a user id that cannot be read. A binary named by
   `CF_HARNESS_RUNSC_BINARY` is run as it is, without `--rootless` and without
-  that check for its sake; under pasta's default network a process that is not
-  root still has pasta make a user namespace, and is checked and refused the
-  same way for that, unless it names a `none` or `host` network. It is refused
-  where there is no home, or the home is not an absolute path.
+  that check for its sake; on pasta's network, which a run has where it forwards
+  host ports or names `bridge`, a process that is not root still has pasta make
+  a user namespace, and is checked and refused the same way for that. It is
+  refused where there is no home, or the home is not an absolute path.
 - Each refusal of a default says it is the default of its platform, `macOS` or
   `Linux`, and what is in the way.
 - Every other platform has no default. No other platform has a native runtime,
@@ -178,27 +178,42 @@ with the reason, and one this process cannot read or execute is refused for
 that. The store's policy is the home's default policy, so the selection looks
 for it once.
 
-The Linux default's `sandbox` network, unless `CF_HARNESS_DOCKER_NETWORK_MODE`
-names another, is `pasta`'s, from passt, found on `PATH` as the selection runs;
-with none there the default is refused, naming passt and the two networks,
-`none` and `host`, that need none of `pasta`, `setpriv` or `unshare`. Those two
-do not lift the user-namespace check above: a process that is not root runs the
-store's `runsc` rootless whatever the network. The driver starts each container
-inside `pasta --config-net --quiet -4 -a 10.0.2.15 -n 24 -g 10.0.2.2` with every
-port forward off (`-t none -u none -T none -U none`) and its log in
+A Linux run on the `sandbox` network, which it has where it lists host ports in
+`CFC_VM_FORWARD_PORTS` or where `CF_HARNESS_DOCKER_NETWORK_MODE` names `bridge`,
+whether its `runsc` is named or the default, gets `pasta`'s network, from passt,
+found on `PATH` as the selection runs. With none there the run is refused,
+naming passt, and offering to forward no host ports and to name no `bridge`
+network, which need none of `pasta`, `setpriv` or `unshare`. That does not lift
+the user-namespace check above: a process that is not root runs the store's
+`runsc` rootless whatever the network. The driver starts each container inside
+`pasta --quiet` with `-T <ports>` (`-T none` for none) and every other port
+forward off (`-t none -u none -U none`), and its log in
 `--log-file <scratch>/pasta.log` (for root with `--netns-only --runas 0`, inside
 `unshare --mount --propagation private`, since pasta then mounts its own `/proc`
 in the mount namespace it runs in, and refused where no `unshare` is on `PATH`;
-whoever else runs, a named `runsc` included, has pasta make a user namespace),
-runs runsc there through `setpriv --pdeathsig KILL` (util-linux, refused where
-no `setpriv` is on `PATH`) with `--network=host` and a bundle with no network
-namespace of its own, and binds a hosts file over `/etc/hosts` that names the
-gateway, which pasta maps to the host's loopback, `host.docker.internal`, and a
-resolver configuration over `/etc/resolv.conf` that names the gateway, where
-pasta answers DNS with the host's resolver. The container has egress, by address
-and by name, and the host, and sees none of the host's interfaces. Pasta shares
+whoever else runs, a named `runsc` included, has pasta make a user namespace).
+It runs runsc there through `setpriv --pdeathsig KILL` (util-linux, refused
+where no `setpriv` is on `PATH`) with `--network=host` and a bundle with no
+network namespace of its own, and binds a hosts file over `/etc/hosts` that
+names the container's own loopback `host.docker.internal`, and a resolver
+configuration over `/etc/resolv.conf` that names the gateway, 10.0.2.2. Pasta
+listens on each listed port at the container's loopback and forwards it to the
+same port of the host's, so a command in the container cannot listen on a
+forwarded port itself, and reaches no other port of the host's loopback. Under
+`bridge` pasta is also given
+`--config-net -4 -a 10.0.2.15 -n 24 -g 10.0.2.2 --no-map-gw --dns-forward 10.0.2.2`:
+it configures the namespace's other interface and translates its traffic to the
+host's sockets, the gateway does not lead to the host's loopback, and the
+gateway answers DNS with the host's resolver. It is given no `--dns`, because
+with one pasta (passt 2024-02, Ubuntu 24.04's) forwards queries to the address
+`--dns` names rather than to the host's resolver, and none would be answered.
+Without it, on a host whose nameservers are all on its loopback, pasta warns
+before the call's command starts that it finds no nameserver to hand the
+container, and names resolve all the same. Without `bridge` that interface stays
+down, with no address and no route, and the namespace reaches nothing but its
+loopback (see [What a network reaches](#what-a-network-reaches)). Pasta shares
 its stderr with that command and writes to it before the command starts (root's
-two warnings about user mappings, and the one below), so under pasta the
+two warnings about user mappings, and the one above), so under pasta the
 driver's shell is named for the call (`cf-harness-call:<call id>`), writes that
 name to stderr before it starts runsc, and the call's stderr is what follows it;
 where the line is missing, pasta stopped first, and all it wrote is kept. Pasta
@@ -217,35 +232,14 @@ ends. A mount at or over `/etc/hosts` or `/etc/resolv.conf` is refused under
 pasta's network. `none` gives the container loopback alone, and `host` the
 host's own network, with no network namespace of its own either.
 
-On Linux a run that lists host ports in `CFC_VM_FORWARD_PORTS` reaches those
-ports of the host's loopback and no other port of it, whether its `runsc` is
-named or the default. The list is read as the macOS `runsc` reads it:
-comma-separated, with empty entries skipped, so an empty or unset variable lists
-none. An entry that is not a port number from 1 to 65535 refuses the run, naming
-the entry. The run's network is pasta's, as above, where the network mode is
-unnamed or `bridge`; a named `runsc` takes pasta's network for such a run, with
-the same lookups and the same refusals, which then offer to forward no ports. A
+`CFC_VM_FORWARD_PORTS` is read as the macOS `runsc` reads it: comma-separated,
+with empty entries skipped, so an empty or unset variable lists none. An entry
+that is not a port number from 1 to 65535 refuses the run, naming the entry. A
 run that lists ports under `none` or `host`, which forward nothing, is refused.
-A named `runsc` under `bridge` takes the same network where the run lists no
-port, with `-T none`: egress, and no port of the host's loopback. runsc's own
-`sandbox` network is loopback alone there, and a rootless `runsc` refuses it, so
-`bridge` would otherwise give no egress. Its refusals name `bridge` as what
-needs pasta, and offer `none`. Pasta runs with `--no-map-gw`, so the gateway
-does not lead to the host's loopback; with `-T <ports>` in place of `-T none`,
-so pasta listens on each port at the container's loopback and forwards it to the
-host's, and a command in the container cannot listen on a forwarded port itself;
-and with `--dns-forward 10.0.2.2`, so the gateway answers DNS as it does for the
-default. It is given no `--dns`, because with one pasta (passt 2024-02, Ubuntu
-24.04's) forwards queries to the address `--dns` names rather than to the host's
-resolver, and none would be answered. Without it, on a host whose nameservers
-are all on its loopback, pasta warns before the call's command starts that it
-finds no nameserver to hand the container, and names resolve all the same. The
-hosts file names the container's own loopback `host.docker.internal`. Egress is
-kept, so a service the host binds to an address of another interface is reached
-at that address, as from any other machine. Such a run offers no sandbox
-session, as any run under pasta's network does. On macOS the variable is the
-macOS `runsc`'s, which forwards the listed ports into its VM, and the selection
-does not read it.
+On macOS the variable is also the macOS `runsc`'s, which forwards the listed
+ports into its VM, and only the VM's network reaches them, which reaches the
+internet as well: a macOS run that lists ports is refused unless it names
+`bridge`.
 
 The macOS default is refused for two more things, and the Linux default for the
 last, each checked before the pieces above:
@@ -372,13 +366,13 @@ The settings below are read for a named `runsc` and for the macOS and Linux
 defaults. A setting that is named means the same under all three; what an
 unnamed one falls to differs:
 
-| Setting              | Batch CLI flag         | Environment                      | Unnamed, for a named `runsc`                                                                                                                                                                                              | Unnamed, for the macOS default                                                                                       | Unnamed, for the Linux default                                                                                         |
-| -------------------- | ---------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Rootfs               | `--sandbox-rootfs`     | `CF_HARNESS_SANDBOX_ROOTFS`      | On macOS, the kitchen-sink image in the store `CFC_VM_HOME` names, else in the one under the home. On Linux, `images/kitchensink` in the Linux store under the home, where there is a home; with none the run is refused. | `images/kitchensink` in the store.                                                                                   | `images/kitchensink` in the store.                                                                                     |
-| CFC policy           | `--sandbox-cfc-policy` | `CF_HARNESS_RUNSC_CFC_POLICY`    | `$HOME/.local/share/runsc-cfc/cfc-policy.json` where that file exists, otherwise none.                                                                                                                                    | That file where it exists, otherwise `policy.json` in the store where that exists, otherwise the default is refused. | `cfc-policy.json` in the store, which is that file, where it exists; otherwise the default is refused.                 |
-| `runsc` binary       | none                   | `CF_HARNESS_RUNSC_BINARY`        | `runsc`, looked for on `PATH` when the configuration is resolved; the run is refused when no entry holds it.                                                                                                              | `bin/runsc` in the store.                                                                                            | `bin/runsc` in the store, with `--rootless` for a process that is not root, where the host allows it a user namespace. |
-| Network mode         | none                   | `CF_HARNESS_DOCKER_NETWORK_MODE` | `sandbox`.                                                                                                                                                                                                                | `sandbox`.                                                                                                           | `sandbox`, which pasta gives: egress and `host.docker.internal`.                                                       |
-| Forwarded host ports | none                   | `CFC_VM_FORWARD_PORTS`           | None. On Linux, listed ones give it pasta's network, which reaches those ports of the host's loopback alone, and `bridge` gives it that network with none.                                                                | None; the macOS `runsc` reads the variable itself.                                                                   | None, so the gateway reaches every port of the host's loopback; listed ones are the only ports of it reached.          |
+| Setting              | Batch CLI flag         | Environment                      | Unnamed, for a named `runsc`                                                                                                                                                                                              | Unnamed, for the macOS default                                                                                           | Unnamed, for the Linux default                                                                                         |
+| -------------------- | ---------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| Rootfs               | `--sandbox-rootfs`     | `CF_HARNESS_SANDBOX_ROOTFS`      | On macOS, the kitchen-sink image in the store `CFC_VM_HOME` names, else in the one under the home. On Linux, `images/kitchensink` in the Linux store under the home, where there is a home; with none the run is refused. | `images/kitchensink` in the store.                                                                                       | `images/kitchensink` in the store.                                                                                     |
+| CFC policy           | `--sandbox-cfc-policy` | `CF_HARNESS_RUNSC_CFC_POLICY`    | `$HOME/.local/share/runsc-cfc/cfc-policy.json` where that file exists, otherwise none.                                                                                                                                    | That file where it exists, otherwise `policy.json` in the store where that exists, otherwise the default is refused.     | `cfc-policy.json` in the store, which is that file, where it exists; otherwise the default is refused.                 |
+| `runsc` binary       | none                   | `CF_HARNESS_RUNSC_BINARY`        | `runsc`, looked for on `PATH` when the configuration is resolved; the run is refused when no entry holds it.                                                                                                              | `bin/runsc` in the store.                                                                                                | `bin/runsc` in the store, with `--rootless` for a process that is not root, where the host allows it a user namespace. |
+| Network mode         | none                   | `CF_HARNESS_DOCKER_NETWORK_MODE` | On Linux, `sandbox` where host ports are forwarded, which reaches them alone; otherwise `none`, and on macOS a run that forwards host ports is refused.                                                                   | `none`; a run that forwards host ports is refused.                                                                       | As for a named `runsc` on Linux; `sandbox` is pasta's.                                                                 |
+| Forwarded host ports | none                   | `CFC_VM_FORWARD_PORTS`           | None.                                                                                                                                                                                                                     | None; the macOS `runsc` also reads the variable itself, and forwards the ports into its VM, which only `bridge` reaches. | None.                                                                                                                  |
 
 The macOS default requires a policy because a run enforces CFC unless told
 otherwise, and an enforcing run with none is refused as it starts. The selection
@@ -439,24 +433,46 @@ operator summary, as `runsc (default on macOS: the native store at <store>)`,
 `runsc (default on Linux: the native store at <store>)`, or `runsc` followed by
 `(named by --sandbox-runtime)` or `(named by CF_HARNESS_SANDBOX_RUNTIME)`.
 
-`sandbox` is the driver's default network. On macOS it is the VM's network. On
-Linux under the platform default it is `pasta`'s network namespace, taken as
-runsc's host network, with egress and the host at `host.docker.internal`.
-Missing `pasta` refuses that default. A named Linux `runsc` under `bridge` gets
-pasta's network forwarding the listed ports, none included. A named Linux
-`runsc` whose network is unnamed and that lists no port, with no `pasta`
-configured, uses runsc's own network stack, loopback alone; the platform default
-does not, and refuses without `pasta`. `none` and `host` bypass pasta and use
-their respective network modes. `CF_HARNESS_DOCKER_NETWORK_MODE` keeps the name
+The driver's default network is `none`: runsc's own, a loopback private to the
+container and nothing else. A run reaches forwarded host ports or the internet
+on the `sandbox` network. On macOS it is the VM's network. On Linux it is
+`pasta`'s network namespace, taken as runsc's host network, as above, and
+missing `pasta` refuses it. `none` and `host` need no pasta, and use runsc's
+network modes of those names. `CF_HARNESS_DOCKER_NETWORK_MODE` keeps the name
 and the vocabulary of the Docker driver it was first read by, which maps onto
 the driver's as follows:
 
-| `CF_HARNESS_DOCKER_NETWORK_MODE` | Network   |
-| -------------------------------- | --------- |
-| unset                            | `sandbox` |
-| `none`                           | `none`    |
-| `bridge`                         | `sandbox` |
-| `host`                           | `host`    |
+| `CF_HARNESS_DOCKER_NETWORK_MODE` | Network                                                                                 |
+| -------------------------------- | --------------------------------------------------------------------------------------- |
+| unset                            | on Linux `sandbox`, reaching the forwarded host ports, where some are; otherwise `none` |
+| `none`                           | `none`                                                                                  |
+| `bridge`                         | `sandbox`, reaching the forwarded host ports, if any, and the internet                  |
+| `host`                           | `host`                                                                                  |
+
+#### What a network reaches
+
+Each network's reach is the network itself, so it holds at the address actually
+connected to, for every program in the container, and the `bash` tool inspects
+no command's text.
+
+| Network                         | Reaches                                                                                      |
+| ------------------------------- | -------------------------------------------------------------------------------------------- |
+| `none`                          | a loopback private to the container, and nothing else                                        |
+| `sandbox` on Linux, not granted | the forwarded ports of the host's loopback, at the container's loopback, and nothing else    |
+| `sandbox` on Linux, `bridge`    | the same, and the internet as the host reaches it                                            |
+| `sandbox` on macOS, `bridge`    | the VM's network: the internet, and every port any run forwards into the VM, at its loopback |
+| `host`                          | the host's own network                                                                       |
+
+Under `none` the container has no interface but its loopback, and no route, so a
+connection to any other address fails with `ENETUNREACH`. Under pasta without
+`bridge` the namespace's other interface stays down with no route, so the same
+holds for every address but the loopback, where pasta listens on the forwarded
+ports alone. Nothing in the container can configure that interface: gVisor's
+host network neither brings an interface up nor adds a route. The `bridge` grant
+is the internet as the host reaches it, so a granted container also reaches the
+host's addresses on its other interfaces, and the host's local network; on macOS
+the host is the VM's gateway. The resolver of a granted container is pasta's
+gateway on Linux and the VM's on macOS.
 
 A value outside that vocabulary is refused. White space around a value is
 trimmed, so `bridge` written with a space on either side selects `sandbox`.

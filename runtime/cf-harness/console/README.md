@@ -49,14 +49,15 @@ shared host, a tailnet with an access policy — and not behind a public address
   store is not set up, and on a Mac that is not Apple silicon at all. On Linux
   it is the direct driver too, over the store gVisor's Linux installer writes
   under `~/.local/share/runsc-cfc`, run rootless for a console that is not root,
-  with `pasta` (passt) giving its default network egress and the host. The
-  console refuses to start where the default network
-  (`CF_HARNESS_DOCKER_NETWORK_MODE` unset, or `bridge`) finds no `pasta` or
-  `setpriv` on `PATH`, or, for a console run as root, no `unshare` (install
-  passt or util-linux; `none` or `host` needs none of the three), and where a
-  piece of that store that no setting replaces is missing. A console that is not
-  root also needs unprivileged user namespaces, for the store's `runsc`, which
-  runs rootless whatever the network, and for pasta's network even where
+  with `pasta` (passt) giving the sandbox network of a console that forwards
+  host ports (`CFC_VM_FORWARD_PORTS`) or grants the internet
+  (`CF_HARNESS_DOCKER_NETWORK_MODE=bridge`). Such a console refuses to start
+  where it finds no `pasta` or `setpriv` on `PATH`, or, for a console run as
+  root, no `unshare` (install passt or util-linux; a console that does neither
+  needs none of the three), and any console refuses to start where a piece of
+  that store that no setting replaces is missing. A console that is not root
+  also needs unprivileged user namespaces, for the store's `runsc`, which runs
+  rootless whatever the network, and for pasta's network even where
   `CF_HARNESS_RUNSC_BINARY` names a `runsc`, which runs as it is: where
   `user.max_user_namespaces` is 0, `kernel.unprivileged_userns_clone` is 0 or
   `kernel.apparmor_restrict_unprivileged_userns` is 1, it refuses, naming the
@@ -251,15 +252,15 @@ environment alone, through the derivation every cf-harness entrypoint shares
 one environment execute in the same sandbox. The package's
 [CURRENT_STATE](../docs/CURRENT_STATE.md#sandbox-runtimes) describes the driver.
 
-| Environment                      | Selects                                                                                                                                                                                                                                                                                                                                   |
-| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CF_HARNESS_SANDBOX_RUNTIME`     | `runsc`; `docker`, the Docker driver cf-harness no longer has, and any other value refuse to start. Unset, or set to white space alone, macOS takes the native runtime from the cfc-vm store and Linux from the store under `~/.local/share/runsc-cfc`; every other platform, and a launch with `--instance`, refuses                     |
-| `CF_HARNESS_SANDBOX_ROOTFS`      | under `runsc`, the rootfs a bundle names; unset on macOS, `images/kitchensink` in the store `CFC_VM_HOME` names, else in the one under the home, and unset on Linux, `images/kitchensink` in `~/.local/share/runsc-cfc`, whether `runsc` is named or the default                                                                          |
-| `CF_HARNESS_RUNSC_BINARY`        | under `runsc`, the `runsc` binary; unset, a named `runsc` is looked for on `PATH`, and the macOS or Linux default takes its store's `bin/runsc` (on Linux, `~/.local/share/runsc-cfc/bin/runsc`). On Linux, a named one is run as it is, without `--rootless`                                                                             |
-| `CF_HARNESS_RUNSC_CFC_POLICY`    | under `runsc`, the CFC policy; unset, `$HOME/.local/share/runsc-cfc/cfc-policy.json` if there, which is the Linux store's own, and under the macOS default the store's `policy.json` next                                                                                                                                                 |
-| `CF_HARNESS_DOCKER_NETWORK_MODE` | the network mode, in the vocabulary of the Docker driver it kept the name of                                                                                                                                                                                                                                                              |
-| `CFC_VM_HOME`                    | the cfc-vm store the macOS `runsc` and the macOS default use; unset, `~/Library/Application Support/cfc-vm`                                                                                                                                                                                                                               |
-| `CFC_VM_FORWARD_PORTS`           | the host ports a sandbox reaches, comma-separated: the macOS `runsc` forwards them into its VM, and on Linux pasta forwards them and no other port of the host's loopback, whether `runsc` is named or the default; unset, the Linux default's sandbox reaches every port of the host's loopback, and a named `runsc` under `bridge` none |
+| Environment                      | Selects                                                                                                                                                                                                                                                                                                               |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CF_HARNESS_SANDBOX_RUNTIME`     | `runsc`; `docker`, the Docker driver cf-harness no longer has, and any other value refuse to start. Unset, or set to white space alone, macOS takes the native runtime from the cfc-vm store and Linux from the store under `~/.local/share/runsc-cfc`; every other platform, and a launch with `--instance`, refuses |
+| `CF_HARNESS_SANDBOX_ROOTFS`      | under `runsc`, the rootfs a bundle names; unset on macOS, `images/kitchensink` in the store `CFC_VM_HOME` names, else in the one under the home, and unset on Linux, `images/kitchensink` in `~/.local/share/runsc-cfc`, whether `runsc` is named or the default                                                      |
+| `CF_HARNESS_RUNSC_BINARY`        | under `runsc`, the `runsc` binary; unset, a named `runsc` is looked for on `PATH`, and the macOS or Linux default takes its store's `bin/runsc` (on Linux, `~/.local/share/runsc-cfc/bin/runsc`). On Linux, a named one is run as it is, without `--rootless`                                                         |
+| `CF_HARNESS_RUNSC_CFC_POLICY`    | under `runsc`, the CFC policy; unset, `$HOME/.local/share/runsc-cfc/cfc-policy.json` if there, which is the Linux store's own, and under the macOS default the store's `policy.json` next                                                                                                                             |
+| `CF_HARNESS_DOCKER_NETWORK_MODE` | the network mode, in the vocabulary of the Docker driver it kept the name of: `bridge` grants the sandbox the internet, `none` and `host` name runsc's networks of those names, and unset, the sandbox reaches the forwarded host ports alone                                                                         |
+| `CFC_VM_HOME`                    | the cfc-vm store the macOS `runsc` and the macOS default use; unset, `~/Library/Application Support/cfc-vm`                                                                                                                                                                                                           |
+| `CFC_VM_FORWARD_PORTS`           | the host ports a sandbox reaches, comma-separated: the macOS `runsc` forwards them into its VM, which only `bridge` reaches, and on Linux pasta forwards them and no other port of the host; unset, a sandbox reaches no port of the host                                                                             |
 
 A console launched for a Loom instance takes no default at all. `console:launch`
 given `--instance`, which is how `scripts/start-local-dev.sh` launches it where
@@ -302,11 +303,12 @@ sandboxes.
 The console builds the direct driver: no Docker, and the runtime description
 reads `runsc-cfc`. `bash` takes no `session`: the console's turns run at
 `enforce-strict`, and no enforcing run can use a sandbox session, and on Linux
-pasta's default network offers none either. `console:launch` refuses
-`--cfc-result-dir` and `--cfc-invocation-context-dir`, the Docker driver's
-sidecar directories, as flags it does not take. It prints the `runsc` binary,
-rootfs and CFC policy, and so does the server when it binds. With no CFC policy,
-which only a named `runsc` can have, both say that every turn is refused.
+pasta's network, which a console that forwards host ports or names `bridge` has,
+offers none either. `console:launch` refuses `--cfc-result-dir` and
+`--cfc-invocation-context-dir`, the Docker driver's sidecar directories, as
+flags it does not take. It prints the `runsc` binary, rootfs and CFC policy, and
+so does the server when it binds. With no CFC policy, which only a named `runsc`
+can have, both say that every turn is refused.
 
 Both printouts say how the driver was selected. `console:launch` prints a
 `sandbox` row whose source is `CF_HARNESS_SANDBOX_RUNTIME`, inherited, or the
