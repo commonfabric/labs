@@ -264,6 +264,29 @@ values. See [host embedding](../features/host-embedding.md) and the
 [`cf-share-snapshot` component](../common/components/COMPONENTS.md#cf-share-snapshot)
 for the host and pattern interfaces.
 
+#### Standing copies
+
+`cfc/standing-share.ts` is the standing form of the snapshot copy, for a trusted
+host that holds the owner's recorded consent instead of a click; it takes no
+consent token, so it has its own export. `commitStandingShare` writes one sheet
+per owner per loom, at the first of four addresses derived from the
+authenticated actor (`{sharedBy, attempt}`) that holds the actor's sheet (a
+document carrying the snapshot writer's lock) or is empty and can take the
+sheet's claims and label. A document someone else wrote there blocks that
+address, whether locked or not; a locked one naming another owner refuses the
+call. `readStandingSheet` is the same rule for a reader: the owner is the one
+the address derives from, never the one the document names.
+
+The sheet is one raw inline document, `{owner, shares}`, so the writer's lock
+covers every row and removing the last share empties it. Its schema declares
+`anyOf(User(actor), Space(loom))`, the clauses `shareCopyRetainedClauses` keeps
+from the label the host declares for the rows, and every clause the stored
+schema already declares, since a declared label gains clauses and never loses
+one (§8.12.8). A caveat once declared on a sheet therefore stays on it. The host
+attests the rows' label rather than the runtime reading them labelled, and the
+lock names the snapshot writer rather than the owner; both are recorded as CFC
+debt in the design (commonfabric/loom#11028).
+
 ### 3.2 Sealed custody copies
 
 A second route-3 host operation copies a reviewed value into the custody of a
