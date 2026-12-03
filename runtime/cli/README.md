@@ -2777,13 +2777,22 @@ operation's arguments or page content. Other child tool steps, such as
 A profile's fabric session reads at its identity's ceiling, that identity's own
 clause; the runner reads no space's ACL for a local job, so no space's clause is
 granted. A profile whose `fabric` sets `admitsUnscreened: true` also admits,
-beside that ceiling, a clause carrying the unscreened prompt-injection caveat
-(`prompt-injection-risk-unscreened`) from any source, which is how its jobs see
-the owner's data that came in unscreened, such as a Loom command's answer
-labeled the owner's and unscreened. Clauses of other caveat kinds and of other
-principals stay outside the run, and the jobs' acts are gated as any job's are:
-writes, external deliveries and unknown effects need a direct command under the
-enforce modes.
+beside that ceiling, a clause carrying either caveat on text someone else wrote,
+the unscreened prompt-injection caveat (`prompt-injection-risk-unscreened`) or
+the prompt-influence caveat (`prompt-influence`), from any source. That is how
+its jobs see the owner's data that came in unscreened, such as a Loom command's
+answer labeled the owner's and unscreened, and what a web page showed, which
+carries both. A profile whose `fabric` sets `admitsAccountData: true` admits,
+beside the ceiling, the person's own account data from any site: a clause of
+`web-account-data` resources whose subject is the person, as agent browsing
+labels what a signed-in session shows. The person is the identity the ceiling is
+for, and a job whose `context` names another person (`context.person`, or its
+`directCommand`'s) is admitted no account data. Clauses of other caveat kinds,
+of another person's account data and of other principals stay outside the run,
+and every label stays on what the job observes. The jobs' acts are gated as any
+job's are: writes, external deliveries and unknown effects need a direct command
+under the enforce modes. A job that browses in its host's sessions keeps no
+fabric session, so neither grant reaches its agents.
 
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the

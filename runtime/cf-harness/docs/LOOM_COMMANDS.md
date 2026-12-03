@@ -212,10 +212,10 @@ prompt slots; every other effect requires a `direct-command` binding. Under
 
 The command's whole answer is measured the way a [retrieval](LOOM_RETRIEVAL.md)
 row is, as one row and through the same function, against the run's observation
-ceiling and the caveat kinds its observation policy admits beside it. An answer
-that declares its reads is labeled by them (below). One that does not, because
-its command has not declared yet, is labeled by its own `ifc` label where it
-carries one, else by the query's label (`labelForUnlabeledLoomRow`, published as
+ceiling and what its observation policy admits beside it. An answer that
+declares its reads is labeled by them (below). One that does not, because its
+command has not declared yet, is labeled by its own `ifc` label where it carries
+one, else by the query's label (`labelForUnlabeledLoomRow`, published as
 deviation 10 in the [implementation profile](IMPLEMENTATION_PROFILE.md)).
 
 - An admitted answer is shown to the model as the `entry`, its strings bounded,

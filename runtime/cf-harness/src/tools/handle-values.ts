@@ -59,6 +59,7 @@ export type HandleValueResolutionContext = Pick<
   | "handleTable"
   | "cfcReadMaxConfidentiality"
   | "cfcReadCaveatKinds"
+  | "cfcReadAccountDataOf"
 >;
 
 /**
@@ -240,7 +241,10 @@ export const resolveHandleValue = async (
 export const resolveReturnReferent = (
   context: Pick<
     HandleValueResolutionContext,
-    "handleTable" | "cfcReadMaxConfidentiality" | "cfcReadCaveatKinds"
+    | "handleTable"
+    | "cfcReadMaxConfidentiality"
+    | "cfcReadCaveatKinds"
+    | "cfcReadAccountDataOf"
   >,
   handle: string,
   label: string,
@@ -271,7 +275,7 @@ export const resolveReturnReferent = (
     !cfcObservationFitsBound(
       referent.label.confidentiality ?? [],
       context.cfcReadMaxConfidentiality,
-      context.cfcReadCaveatKinds,
+      context,
     )
   ) {
     return {

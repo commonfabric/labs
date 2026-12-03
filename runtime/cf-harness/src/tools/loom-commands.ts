@@ -988,7 +988,7 @@ const OMITTED_BODY_HINT_SIZE = Math.max(
 
 /**
  * Helper for command tools, which measures an answer against the run's
- * ceiling and the output bound, `reserved` being the size of everything the
+ * ceiling, what its observation policy admits beside it, and the output bound, `reserved` being the size of everything the
  * output carries beside this answer's entry, and `readsLeft` the reads the
  * output's observation may still record. An answer that declares more reads
  * than that is left out like one past the output bound, so the model is
@@ -1029,7 +1029,7 @@ const measureAnswer = async (
     reads === undefined || reads === "unreadable"
       ? reads
       : labelOfReads(reads, context.toolInputCfcLabel),
-    context.cfcReadCaveatKinds,
+    context,
   );
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   const [entry] = measured.entries;
@@ -1096,7 +1096,7 @@ export const runCommandTool: HarnessToolDefinition<
     title: "Run Command",
     effectClass: "write",
     description:
-      `Run host commands as the agent: one call as {command, args, loomId?, expectedVersion?}, or up to ${RUN_COMMAND_BATCH_LIMIT} independent calls as {calls: [...]}. Each executed call returns its outcome (ok, code, mayHaveLanded, completed) and its answer, admitted with a handle or withheld under this run's confidentiality ceiling; CFS decides whether the caller may attempt each command.`,
+      `Run host commands as the agent: one call as {command, args, loomId?, expectedVersion?}, or up to ${RUN_COMMAND_BATCH_LIMIT} independent calls as {calls: [...]}. Each executed call returns its outcome (ok, code, mayHaveLanded, completed) and its answer, admitted with a handle or withheld under this run's confidentiality ceiling and observation policy; CFS decides whether the caller may attempt each command.`,
     inputSchema: {
       type: "object",
       additionalProperties: false,

@@ -277,6 +277,52 @@ describe("handle-values", () => {
       expect(resolve([CFC_CONCEPT_KIND.PromptInfluence]).error).toBe(refusal);
     });
 
+    it("returns a returned value holding the person's account data only under a policy that admits that person's", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const label = {
+        confidentiality: [
+          "did:key:zOwner",
+          {
+            type: CFC_ATOM_TYPE.Resource,
+            class: "web-account-data",
+            subject: person,
+            scope: { site: "shop.example" },
+          },
+        ],
+      };
+      const minted = await mintReferentHandle(
+        createHarnessHandleTable("handle-values-run"),
+        {
+          kind: "return",
+          source: "delegate_task:child",
+          value: "https://shop.example/orders/7",
+          label,
+          labelSource: "child",
+        },
+      );
+      const resolve = (accountDataOf?: string) =>
+        resolveReturnReferent(
+          {
+            handleTable: minted.table,
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(accountDataOf !== undefined
+              ? { cfcReadAccountDataOf: accountDataOf }
+              : {}),
+          },
+          minted.token,
+          "browser urlHandle",
+        );
+      const refusal =
+        "browser urlHandle names a value labeled above this run's read ceiling";
+
+      expect(resolve(person))
+        .toEqual({ value: "https://shop.example/orders/7", label });
+      expect(resolve().error).toBe(refusal);
+      expect(resolve("did:key:z6MkSomeoneElseWhoBrowsedSignedIn").error).toBe(
+        refusal,
+      );
+    });
+
     it("returns an error for a referent token naming something other than a return", async () => {
       const minted = await mintReferentHandle(
         createHarnessHandleTable("handle-values-run"),

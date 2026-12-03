@@ -8,6 +8,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { WEB_ACCOUNT_DATA_CLASS } from "../../src/cfc-browsing.ts";
 import { createCfHarnessCliCapabilities } from "../../src/cli.ts";
 import {
   HARNESS_COMMAND_ARGS_MAX_BYTES,
@@ -284,6 +285,7 @@ const engineWith = (
   options: {
     ceiling?: readonly unknown[];
     caveatKinds?: readonly string[];
+    accountDataOf?: string;
     cfcEnforcementMode?: CfcEnforcementMode;
     manifest?: () => string;
   } = {},
@@ -311,6 +313,9 @@ const engineWith = (
             .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
           ...(options.caveatKinds !== undefined
             ? { cfcReadCaveatKinds: options.caveatKinds }
+            : {}),
+          ...(options.accountDataOf !== undefined
+            ? { cfcReadAccountDataOf: options.accountDataOf }
             : {}),
         },
       }
@@ -2382,6 +2387,44 @@ describe("loom-commands tools", () => {
         );
         expect(executed(output).entry?.status).toBe(
           caveatKinds !== undefined ? "admitted" : "withheld",
+        );
+      }
+    });
+
+    it("admits an answer holding the account data of the person the fabric session's policy names, and no one else's", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const other = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
+      const answerOf = (subject: string) =>
+        JSON.stringify({
+          ok: true,
+          detail: "an order confirmation",
+          ifc: {
+            confidentiality: [
+              OWNER,
+              cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, subject, {
+                site: "shop.example",
+              }),
+            ],
+          },
+        });
+      const cases: [string, string | undefined, string][] = [
+        [person, person, "admitted"],
+        [other, person, "withheld"],
+        [person, undefined, "withheld"],
+      ];
+      for (const [subject, accountDataOf, status] of cases) {
+        const { engine } = engineWith(answerOf(subject), {
+          ceiling: [OWNER],
+          caveatKinds: [UNSCREENED],
+          ...(accountDataOf !== undefined ? { accountDataOf } : {}),
+        });
+        const { output } = await engine.invokeBuiltinTool(
+          "run_command",
+          { command: "loom.compose", args: {} },
+        );
+        expect(executed(output).entry?.status).toBe(status);
+        expect(JSON.stringify(output).includes("an order confirmation")).toBe(
+          status === "admitted",
         );
       }
     });
