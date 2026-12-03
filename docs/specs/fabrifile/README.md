@@ -219,8 +219,9 @@ the Loom's space uses the Loom's (see
   may change an entry with one function, `mayChangeAs()`, given a principal and
   their access: the handlers give it the principal the event acts for, and
   `entryRights` its reader, the owner of the viewer's profile. So the store
-  says a reader may change exactly what it would admit from them, short of a
-  level not known yet, which `entryRights` reads as no access.
+  says a reader may change what it would admit from the events they send,
+  wherever the principal those events act for owns the profile they read by,
+  and short of a level not known yet, which `entryRights` reads as no access.
 - **Blobs.** `add` and `rename` store the entry's bytes under its name with
   `nameBlob()` ([files](../../common/capabilities/files.md#renaming)), and an
   `add` naming a blob the space doesn't hold is refused with `no-blob`. An

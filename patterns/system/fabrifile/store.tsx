@@ -181,9 +181,11 @@ const takenIn = (
  * Indicates whether `principal`, whose access to the store's space is `level`,
  * may change the entry `entry`: its adder, as its `addedBy` attests, or an
  * OWNER of the store's space. The handlers ask it of the principal an event
- * acts for, and the store's `entryRights` of its reader, so what a reader is
- * offered is what a handler admits. It reads the label on the entry's
- * `addedBy` field, and nothing of the profile that field links.
+ * acts for, and the store's `entryRights` of its reader, the owner of their
+ * profile, so what a reader is offered is what a handler admits from the
+ * events they send, wherever those two are the same principal. It reads the
+ * label on the entry's `addedBy` field, and nothing of the profile that field
+ * links.
  */
 const mayChangeAs = (
   entry: Cell<StoredEntryValue>,

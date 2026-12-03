@@ -116,9 +116,12 @@ session's profile can resolve later than another session's of the same person.
   `addedBy` label attests them as the adder; for anyone else, none. The reader
   is the principal whose own profile the store's viewer's profile is
   (`profileOwnerOf()`), since a stream's actor is known only to the handler
-  that runs it; a reader whose profile is no one's, or is not known yet, may
-  change an entry only as an OWNER, and a reader whose access is not known yet
-  may change none. Deciding it reads the label on each entry's `addedBy` field,
+  that runs it. So `entryRights` says what the store would admit only where the
+  principal a session's events act for owns the profile the session reads by;
+  where they differ, it says what the store would admit from the profile's
+  owner. A reader whose profile is no one's, or is not known yet, may change an
+  entry only as an OWNER, and a reader whose access is not known yet may change
+  none. Deciding it reads the label on each entry's `addedBy` field,
   and nothing of the profile the field links. It is absent until the session
   has derived it, and from an implementation that doesn't say; a client reading
   it absent offers a change by its own rule, such as only to the entries the
