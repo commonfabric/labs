@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
-import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -1571,6 +1571,45 @@ describe("local-jobs/lane", () => {
         });
         expect(reads).toEqual([]);
         run.settle({ outcome: "cancelled" });
+        await Deno.remove(key.dir, { recursive: true });
+      });
+
+      it("admits the unscreened caveat beside the ceiling only where the profile grants the owner's unscreened data", async () => {
+        // The ceiling stays the identity's; the grant adds the caveat kind
+        // the run's observation policy admits, and nothing else.
+        const key = await identityKey();
+        const fabric = {
+          ...CARRY.fabric!,
+          space: key.did,
+          identityKeyPath: key.path,
+        };
+        const { lane, nextRun, enqueue } = laneWith({
+          profiles: new Map([
+            ["carry", {
+              ...CARRY,
+              fabric: { ...fabric, admitsUnscreened: true },
+            }],
+            ["plain", { ...CARRY, fabric }],
+          ]),
+        });
+        await lane.start();
+        enqueue("a", REQUEST, "carry");
+        const admitting = await nextRun(0);
+        expect(admitting.spec.fabric).toEqual({
+          host: "https://toolshed.example",
+          space: key.did,
+          identityKeyPath: key.path,
+          maxConfidentiality: [{ type: CFC_ATOM_TYPE.User, subject: key.did }],
+          caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+          inputs: {},
+        });
+        admitting.settle({ outcome: "cancelled" });
+
+        enqueue("b", REQUEST, "plain");
+        const plain = await nextRun(1);
+        expect(plain.spec.fabric).not.toHaveProperty("caveatKinds");
+        expect(plain.spec.fabric).not.toHaveProperty("admitsUnscreened");
+        plain.settle({ outcome: "cancelled" });
         await Deno.remove(key.dir, { recursive: true });
       });
 

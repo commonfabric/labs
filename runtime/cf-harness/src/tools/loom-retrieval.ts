@@ -2,16 +2,16 @@
  * Reads Loom through a host-owned command transport: search, page reads,
  * person resolution, calendar events, ambient context, and the profile. Each
  * tool measures every row a command returns against the run's observation
- * ceiling before the row enters model context — a row above the ceiling
- * becomes a typed opaque entry, and a row whose `ifc` is present and cannot
- * be read is refused — and records the admitted rows' labels as one
- * observation for the run's model-context accumulation. A row with no `ifc`
- * at all is labeled by `labelForUnlabeledLoomRow()`.
+ * ceiling, beside which the run's observation policy may admit caveat kinds,
+ * before the row enters model context — a row neither admits becomes a typed
+ * opaque entry, and a row whose `ifc` is present and cannot be read is
+ * refused — and records the admitted rows' labels as one observation for the
+ * run's model-context accumulation. A row with no `ifc` at all is labeled by
+ * `labelForUnlabeledLoomRow()`.
  */
 
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import {
-  atomsOutsideCeiling,
   joinCfcObservedConfidentiality,
   meetCfcObservationCeilings,
 } from "@commonfabric/runner/cfc";
@@ -23,6 +23,7 @@ import {
   type DisclosedCfcLabel,
 } from "../cfc-label-disclosure.ts";
 import { isCfcAtomShape, isCfcClauseShape } from "../cfc-label-shape.ts";
+import { clausesOutsideObservationBound } from "../cfc-observation-policy.ts";
 import {
   type HarnessCfcModelContextObservationInput,
   mergeConfidentialityOnlyLabels,
@@ -317,13 +318,14 @@ const rowsOf = (
 const HANDLE_SIZE_STAND_IN = "cfh:v:22222";
 
 /**
- * Measures each row against `ceiling` and bounds what is admitted. Rows are
- * measured in order, and an entry is added only while the serialized result
- * — the `reserved` size of everything beside the entries, the entries so
- * far, and this entry — stays within the output bound; the rows left out are
- * counted rather than carried. Every tool that shows the model Loom data
- * measures it here, a host command's answer as one row, so one label rule
- * covers all of it.
+ * Measures each row against `ceiling`, beside which the observation policy
+ * admits caveats of `caveatKinds` (`clausesOutsideObservationBound`), and
+ * bounds what is admitted. Rows are measured in order, and an entry is added
+ * only while the serialized result — the `reserved` size of everything beside
+ * the entries, the entries so far, and this entry — stays within the output
+ * bound; the rows left out are counted rather than carried. Every tool that
+ * shows the model Loom data measures it here, a host command's answer as one
+ * row, so one label rule covers all of it.
  *
  * A row is labeled by its own `ifc`, or, without one, by the query
  * (`labelForUnlabeledLoomRow`). Where the host declared what the rows read,
@@ -343,6 +345,7 @@ export const measureLoomRows = async (
     referent: Omit<HarnessDocumentReferentDraft, "source">,
   ) => Promise<string>,
   declared?: LoomDeclaredRowLabel,
+  caveatKinds?: readonly string[],
 ): Promise<{
   entries: LoomRetrievalEntry[];
   omitted: number;
@@ -379,7 +382,13 @@ export const measureLoomRows = async (
     let entry: LoomRetrievalEntry;
     if (label === undefined) {
       entry = { status: "withheld", reasonCode: "cfc_label_read_failed" };
-    } else if (atomsOutsideCeiling(label.confidentiality, ceiling).length > 0) {
+    } else if (
+      clausesOutsideObservationBound(
+        label.confidentiality,
+        ceiling,
+        caveatKinds,
+      ).length > 0
+    ) {
       entry = { status: "withheld", reasonCode: "cfc_ceiling_exceeded" };
     } else {
       const { ifc: _ifc, ...value } = row as JSONObject;
@@ -454,7 +463,11 @@ const invoke = async <C extends LoomRetrievalCommand>(
     return fail("cancelled", "The turn was cancelled before the host command.");
   }
   let ceiling = context.cfcReadMaxConfidentiality;
+  // A read-ceiling record admits no caveat kind, so the meet with one admits
+  // none.
+  let caveatKinds = context.cfcReadCaveatKinds;
   if (config.readCeilingFile !== undefined) {
+    caveatKinds = undefined;
     let record;
     try {
       record = await readLoomReadCeilingRecord(config.readCeilingFile);
@@ -519,6 +532,8 @@ const invoke = async <C extends LoomRetrievalCommand>(
     mint === undefined
       ? undefined
       : (referent) => mint({ source: outputToolId, ...referent }),
+    undefined,
+    caveatKinds,
   );
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   return {

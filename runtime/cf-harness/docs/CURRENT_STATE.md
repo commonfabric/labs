@@ -1119,7 +1119,11 @@ The current package provides:
   space server, whose runtime reads under it); it is refused without a fabric
   session, recorded with its source as `readMaxConfidentiality` in
   `fabricSessionCfc`, printed in the operator summary, and inherited unchanged
-  by a delegated child;
+  by a delegated child; beside it, `--admit-caveat-kinds` names the caveat kinds
+  the run's observation policy admits from any source (CFC §18.3) when the
+  harness measures a host's answer, a Loom retrieval row or a command's answer,
+  recorded as `readCaveatKinds` and dropped by a meet with a manifest's ceiling
+  or a loom read-ceiling record, neither of which admits a kind;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity
