@@ -91,6 +91,8 @@ import {
   type SpaceAccessRestoredNotification,
   type SpaceAclCapability,
   type SpaceAclView,
+  type SpaceInviteJoinResponse,
+  type SpaceInvitePreviewResponse,
   type SpaceSeqAdvancedNotification,
   TelemetryNotification,
   type UploadBlobResponse,
@@ -1416,6 +1418,31 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
       access,
       shell,
       ...(options.profile === undefined ? {} : { profile: options.profile }),
+    });
+  }
+
+  /**
+   * Reads what the invitation `link` carries shows before it is redeemed, as
+   * the worker's principal, and whether that principal holds access to its
+   * space already. Redeems nothing.
+   */
+  async previewSpaceInvite(link: string): Promise<SpaceInvitePreviewResponse> {
+    return await this.#conn.request<RequestType.SpaceInvitePreview>({
+      type: RequestType.SpaceInvitePreview,
+      link,
+    });
+  }
+
+  /**
+   * Redeems the invitation `link` carries as the worker's principal, unless
+   * it holds access to the space already, and joins the user's Home to the
+   * space by the kind the invitation names. Resolves with the space and what
+   * joining decided, or why it was refused.
+   */
+  async joinSpaceInvite(link: string): Promise<SpaceInviteJoinResponse> {
+    return await this.#conn.request<RequestType.SpaceInviteJoin>({
+      type: RequestType.SpaceInviteJoin,
+      link,
     });
   }
 

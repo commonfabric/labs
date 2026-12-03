@@ -56,6 +56,11 @@ The shell currently supports these browser URL forms:
   segment that is nothing but the mark names no space and opens the home view.
 - `/.embed/<space-name-or-did>/<piece-id-or-slug>`: opens the same piece in
   embed mode.
+- `/join?host&space&invite#code=<code>`: an invitation link. The shell takes it
+  out of the address at once, shows the home view, and offers the invitation to
+  its signed-in user, redeeming it only when they press Join;
+  [the private inbox](../../docs/features/private-inbox.md#joining-with-an-invitation-link-in-the-shell)
+  says what joining does.
 
 [space-vocabulary]: ../../docs/specs/cell-reference-grammar.md#d8-the-space-segments-vocabulary
 

@@ -1062,16 +1062,13 @@ export class ShareIntake {
     const admitted = result.status === "registered" ||
       (result.status === "conflict" && result.registration === "registered");
     if (admitted && room !== undefined) {
-      const accept = this.#home.key("chatManager").key("accept");
-      if (accept.getRaw() !== undefined) {
-        try {
-          sendEvent(accept, { room, keepArchived: true });
-        } catch (error) {
-          logger.warn("accept-failed", () => [
-            `Sending the chat manager the offer ${receipt}:`,
-            error,
-          ]);
-        }
+      try {
+        acceptOfferedRoom(this.#home, room);
+      } catch (error) {
+        logger.warn("accept-failed", () => [
+          `Sending the chat manager the offer ${receipt}:`,
+          error,
+        ]);
       }
     }
     if (result.status !== "conflict") return;
@@ -1103,6 +1100,24 @@ export class ShareIntake {
       (acl) => isWriter(acl?.[offer.from]) ? undefined : "sender-not-member",
     );
   }
+}
+
+/**
+ * Has the chat manager of `home`, a Home result, accept `room`, a vetted room
+ * Home has just registered, with `keepArchived` set, so that the manager
+ * records the room as an acceptance from the room itself would, and an entry
+ * archived since it was registered stays archived. Does nothing for a Home
+ * whose chat manager has no `accept`.
+ *
+ * @throws When the event cannot be sent.
+ */
+export function acceptOfferedRoom(
+  home: Cell<unknown>,
+  room: Cell<unknown>,
+): void {
+  const accept = home.key("chatManager").key("accept");
+  if (accept.getRaw() === undefined) return;
+  sendEvent(accept, { room, keepArchived: true });
 }
 
 /**
