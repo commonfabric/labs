@@ -2680,10 +2680,13 @@ bearing the read-failed marker stays withheld. The caveat stays on the label:
 admission is not discharge.
 
 The policy admits no account data. A session of agent browsing labels the
-person's state on a site `anyOf(User(<person>), web-account-data)`, so a ceiling
-that names that person as a `User` principal admits it by its `User`
-alternative, and a clause of `web-account-data` resources alone answers to the
-ceiling like any other clause.
+person's state on a site
+`anyOf(User(<person>), web-account-data{<person>,
+<site>})`, so a ceiling that
+names that person as a `User` principal admits it by its `User` alternative. A
+clause of the `web-account-data{<person>, <site>}` resource alone has no such
+alternative and answers to the ceiling like any other clause, so that ceiling
+withholds it.
 
 The harness's other measurements against the ceiling apply the same policy: a
 browser host's page, a frame `view_image` loads, an image review's parent

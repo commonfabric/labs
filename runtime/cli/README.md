@@ -2783,13 +2783,15 @@ the prompt-influence caveat (`prompt-influence`), from any source. That is how
 its jobs see the owner's data that came in unscreened, such as a Loom command's
 answer labeled the owner's and unscreened, and what a web page showed, which
 carries both. What agent browsing reads from a signed-in session is labeled
-`anyOf(User(<person>), web-account-data)`, so the person's own account data fits
-the identity's ceiling through its `User` alternative and needs no grant.
-Clauses of other caveat kinds and of other principals stay outside the run, and
-every label stays on what the job observes. The jobs' acts are gated as any
-job's are: writes, external deliveries and unknown effects need a direct command
-under the enforce modes. A job that browses in its host's sessions keeps no
-fabric session, so the grant does not reach its agents.
+`anyOf(User(<person>), web-account-data{<person>, <site>})`, so the person's own
+account data fits the identity's ceiling through its `User` alternative and
+needs no grant. A clause with no alternative that the ceiling or an admitted
+caveat kind covers stays outside the run, such as one made up of other
+principals or of caveats of other kinds, and every label stays on what the job
+observes. The jobs' acts are gated as any job's are: writes, external deliveries
+and unknown effects need a direct command under the enforce modes. A job that
+browses in its host's sessions keeps no fabric session, so the grant does not
+reach its agents.
 
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
