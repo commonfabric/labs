@@ -99,10 +99,11 @@ with the file and the sources above in hand:
   status color still lives only on gates and threats.
 
 One boundary is described in words rather than drawn: the read ceiling a run
-carries (`--max-confidentiality` / `cfc.maxConfidentiality`) is told in the
-value-release gate's copy, because it is a second read boundary and the map has
-one release diamond. Giving it a diamond of its own is a geometry change, so it
-waits for a redraw rather than an edit.
+carries (`--max-confidentiality` / `cfc.maxConfidentiality`), with the caveat
+kinds its observation policy admits beside it (`--admit-caveat-kinds`), is told
+in the value-release gate's copy, because it is a second read boundary and the
+map has one release diamond. Giving it a diamond of its own is a geometry
+change, so it waits for a redraw rather than an edit.
 
 Regenerating the review screenshots takes a local static server, since browsers
 block `file:` navigation from automation:

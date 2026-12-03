@@ -906,6 +906,17 @@ principal holds no `OWNER` there, and as `no-concrete-owner` when it would
 leave no concrete `OWNER`. It writes nothing to the roster: a profile the
 roster lists whose principal holds no access is no member.
 
+An invitation addressed to a profile is the third act, and the invitation
+service holds it
+([the service contract](../../runtime/toolshed/README.md#space-invitations)).
+`profileAddressee()`, beside the other two, reads the addressee to name: the
+profile that is the root of a profile space, and the one principal its label
+represents, by the same reading an offer makes. It returns `not-a-profile` for
+a space with no root there, or one whose root does not represent one principal
+alone, and `profile-unavailable` for a space this runtime is refused. The
+service admits that principal alone, so an issuer reads the pairing from the
+label rather than naming a principal of its own.
+
 ## Reading them
 
 The owner reads `offers`. Nothing marks an offer as read or removes it, so a

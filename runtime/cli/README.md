@@ -2774,6 +2774,17 @@ harness admits one level of delegation, so depth is `1`. Only a child's
 operation's arguments or page content. Other child tool steps, such as
 `submit_result`, omit `action`.
 
+A profile's fabric session reads at its identity's ceiling, that identity's own
+clause; the runner reads no space's ACL for a local job, so no space's clause is
+granted. A profile whose `fabric` sets `admitsUnscreened: true` also admits,
+beside that ceiling, a clause carrying the unscreened prompt-injection caveat
+(`prompt-injection-risk-unscreened`) from any source, which is how its jobs see
+the owner's data that came in unscreened, such as a Loom command's answer
+labeled the owner's and unscreened. Clauses of other caveat kinds and of other
+principals stay outside the run, and the jobs' acts are gated as any job's are:
+writes, external deliveries and unknown effects need a direct command under the
+enforce modes.
+
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
 submitted task verbatim to `.job-task` before the first turn and puts its
@@ -4542,6 +4553,12 @@ request instead.
   Redemption never lowers access someone already has. Output includes the bearer
   code; `--shell <origin>` also produces a join URL whose code is in the
   fragment. The link carries no access; the service holds it.
+  `--for-profile <space>` addresses the invitation to the profile that is that
+  space's root: the command reads the one principal the profile's label
+  represents, through a runtime of its own, and only that principal can redeem
+  or preview the invitation. It admits one identity, so `--max-uses` must be 1.
+  A space with no profile there, or one whose profile does not represent one
+  principal alone, is refused before anything is sent.
 - `cf space invite redeem <invite-id> --code-file <path>` reads the code from a
   file; `--code-file -` reads stdin. The signing identity receives the grant.
 - `cf space invite list` lists active metadata without codes or verifiers.
@@ -4559,11 +4576,12 @@ Creation saves its credentials before sending the request. With
 and exclusively creates a private file (0600), or loads an existing private
 regular file. Existing files are never overwritten; symlinks, malformed data,
 and mismatched host, space, signing identity, access, TTL, or max uses are
-refused before sending. Retry with the same creation flags and `--request-file`
-to reuse the exact invitation after a lost response or CLI restart. `--shell`
-only changes the output link and may differ on a retry. Retained requests are
-read through one verified open file descriptor. The CLI refuses reuse when it
-cannot verify the opened file's identity.
+refused before sending, as is a mismatched addressee, which the command reads
+again on a retry. Retry with the same creation flags and `--request-file` to
+reuse the exact invitation after a lost response or CLI restart. `--shell` only
+changes the output link and may differ on a retry. Retained requests are read
+through one verified open file descriptor. The CLI refuses reuse when it cannot
+verify the opened file's identity.
 
 Without `--request-file`, each creation saves a new file under
 `$XDG_STATE_HOME/commonfabric/space-invites`, defaulting to

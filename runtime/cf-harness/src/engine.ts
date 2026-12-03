@@ -1304,6 +1304,9 @@ export class CfHarnessEngine {
               this.config.fabricSession.readCeilingSource,
           }
           : {}),
+        ...(this.config.fabricSession.cfcReadCaveatKinds !== undefined
+          ? { readCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
+          : {}),
         ...(sessionRecord !== undefined ? { record: sessionRecord } : {}),
       }
       : undefined;
@@ -1336,6 +1339,10 @@ export class CfHarnessEngine {
           clauses === undefined
             ? "none"
             : `${clauses.length} clause${clauses.length === 1 ? "" : "s"}`;
+        const kindCount = (kinds?: readonly string[]) =>
+          kinds === undefined
+            ? "none"
+            : `${kinds.length} kind${kinds.length === 1 ? "" : "s"}`;
         const differences = [
           ...([
             [
@@ -1370,6 +1377,17 @@ export class CfHarnessEngine {
               } against ${
                 clauseCount(fabricSessionCfc.readMaxConfidentiality)
               })`,
+            ]
+            : []),
+          // And what the observation policy admits beside the ceiling.
+          ...(JSON.stringify([...recorded.readCaveatKinds ?? []].sort()) !==
+              JSON.stringify(
+                [...fabricSessionCfc.readCaveatKinds ?? []].sort(),
+              )
+            ? [
+              `admitted caveat kinds (${
+                kindCount(recorded.readCaveatKinds)
+              } against ${kindCount(fabricSessionCfc.readCaveatKinds)})`,
             ]
             : []),
         ];
@@ -3345,6 +3363,9 @@ export class CfHarnessEngine {
           cfcReadMaxConfidentiality:
             this.config.fabricSession.cfcReadMaxConfidentiality,
         }
+        : {}),
+      ...(this.config.fabricSession?.cfcReadCaveatKinds !== undefined
+        ? { cfcReadCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
         : {}),
       resolvePath: (path: string) =>
         this.sandbox.resolvePath(path, this.#runState.currentDir),

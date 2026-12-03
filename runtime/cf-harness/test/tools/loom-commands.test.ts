@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import type { CfcEnforcementMode } from "@commonfabric/runner/cfc";
 import {
   afterAll,
@@ -66,6 +67,13 @@ import { responsesBodyFromChatFixture } from "../support/responses-fixture.ts";
 const OWNER = "https://cfc.test/atom/owner";
 const HEALTH = "https://cfc.test/atom/facet/health";
 const VOUCHED = "https://cfc.test/atom/vouched";
+
+/** The kind of caveat the owner's stores carry: text nobody screened. */
+const UNSCREENED = CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened;
+
+/** A caveat of `kind` on what the host's store `store` holds. */
+const storeCaveat = (kind: string, store: string) =>
+  cfcAtom.caveat(kind, { type: "https://cfc.test/atom/store", store });
 
 /** A read the host declares, of `ref` at `revision` under `confidentiality`. */
 const readOf = (
@@ -169,6 +177,7 @@ const contextWith = (
     aborted?: boolean;
     cancelDuringListing?: boolean;
     ceiling?: readonly unknown[];
+    caveatKinds?: readonly string[];
     queryLabel?: unknown[];
     referents?: Record<string, unknown>[];
   } = {},
@@ -202,6 +211,9 @@ const contextWith = (
         cfcReadMaxConfidentiality: options
           .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
       }
+      : {}),
+    ...(options.caveatKinds !== undefined
+      ? { cfcReadCaveatKinds: options.caveatKinds }
       : {}),
     ...(options.queryLabel !== undefined
       ? {
@@ -271,6 +283,7 @@ const engineWith = (
   answer: string,
   options: {
     ceiling?: readonly unknown[];
+    caveatKinds?: readonly string[];
     cfcEnforcementMode?: CfcEnforcementMode;
     manifest?: () => string;
   } = {},
@@ -296,6 +309,9 @@ const engineWith = (
           space: "my-space",
           cfcReadMaxConfidentiality: options
             .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
+          ...(options.caveatKinds !== undefined
+            ? { cfcReadCaveatKinds: options.caveatKinds }
+            : {}),
         },
       }
       : {}),
@@ -1642,6 +1658,71 @@ describe("loom-commands tools", () => {
       expect(referents).toEqual([]);
     });
 
+    it("admits an answer whose clause above the ceiling is a caveat of a kind the observation policy admits, and keeps the caveat", async () => {
+      const caveat = storeCaveat(UNSCREENED, "loom.file-cabinet");
+      const answer = JSON.stringify({
+        ok: true,
+        detail: "the owner's page",
+        ifc: { confidentiality: [OWNER, caveat] },
+      });
+      const admitted = executed(
+        await runCommandTool.invoke(
+          contextWith({
+            answer,
+            ceiling: [OWNER],
+            caveatKinds: [UNSCREENED],
+          }).context,
+          { command: "loom.inspect", args: {} },
+        ),
+      );
+      expect(admitted.entry?.status).toBe("admitted");
+      expect(JSON.stringify(admitted)).toContain("the owner's page");
+      expect(admitted.cfc.observedLabel?.confidentiality).toHaveLength(2);
+      expect(admitted.cfc.observedLabel?.confidentiality).toEqual(
+        expect.arrayContaining([OWNER, caveat]),
+      );
+
+      const bare = executed(
+        await runCommandTool.invoke(
+          contextWith({ answer, ceiling: [OWNER] }).context,
+          { command: "loom.inspect", args: {} },
+        ),
+      );
+      expect(bare.entry).toEqual({
+        status: "withheld",
+        reasonCode: "cfc_ceiling_exceeded",
+      });
+    });
+
+    it("withholds, under the same policy, an answer carrying a caveat of another kind or a clause outside the ceiling", async () => {
+      for (
+        const confidentiality of [
+          [OWNER, storeCaveat(CFC_CONCEPT_KIND.PromptInfluence, "loom.ties")],
+          [HEALTH, storeCaveat(UNSCREENED, "loom.ties")],
+        ]
+      ) {
+        const output = executed(
+          await runCommandTool.invoke(
+            contextWith({
+              answer: JSON.stringify({
+                ok: true,
+                detail: "secret detail",
+                ifc: { confidentiality },
+              }),
+              ceiling: [OWNER],
+              caveatKinds: [UNSCREENED],
+            }).context,
+            { command: "loom.inspect", args: {} },
+          ),
+        );
+        expect(output.entry).toEqual({
+          status: "withheld",
+          reasonCode: "cfc_ceiling_exceeded",
+        });
+        expect(JSON.stringify(output)).not.toContain("secret detail");
+      }
+    });
+
     it("restates the host's and the command layer's refusals as `not_granted`, keeping the host's code", async () => {
       for (const hostCode of ["forbidden", "refused"]) {
         const { context } = contextWith({
@@ -2282,6 +2363,28 @@ describe("loom-commands tools", () => {
       );
       expect(executed(unboundedOutput.output).entry?.status).toBe("admitted");
     });
+
+    it("admits an answer the fabric session's observation policy admits beside its ceiling", async () => {
+      const answer = JSON.stringify({
+        ok: true,
+        ifc: {
+          confidentiality: [OWNER, storeCaveat(UNSCREENED, "loom.looms")],
+        },
+      });
+      for (const caveatKinds of [[UNSCREENED], undefined]) {
+        const { engine } = engineWith(answer, {
+          ceiling: [OWNER],
+          ...(caveatKinds !== undefined ? { caveatKinds } : {}),
+        });
+        const { output } = await engine.invokeBuiltinTool(
+          "run_command",
+          { command: "loom.compose", args: {} },
+        );
+        expect(executed(output).entry?.status).toBe(
+          caveatKinds !== undefined ? "admitted" : "withheld",
+        );
+      }
+    });
   });
 
   describe("prompt loop", () => {
@@ -2382,6 +2485,57 @@ describe("loom-commands tools", () => {
           expect(calls.map((call) => call.path)).toEqual(
             allowed ? ["/commands", "/command"] : ["/commands"],
           );
+        }
+      }
+    });
+
+    it("gates effects as before when the observation policy admits the unscreened caveat", async () => {
+      const context: PromptSlotBinding = {
+        type: CFC_PROMPT_SLOT_BOUND_ATOM_TYPE,
+        source: { type: "test.prompt-slot", subject: "pattern-request" },
+        role: "context",
+        kernelName: "cf-harness",
+        surface: "test",
+        subject: "pattern-request",
+        eventId: "event-pattern-request",
+      };
+      const caveat = storeCaveat(UNSCREENED, "loom.file-cabinet");
+      for (const effect of ["read", "write", "external", "unknown"]) {
+        for (
+          const binding of [
+            undefined,
+            context,
+            directPromptSlotBindingFor("loom-commands"),
+          ]
+        ) {
+          const allowed = binding?.role === "direct-command" ||
+            effect === "read";
+          const { engine, calls } = engineWith(
+            JSON.stringify({
+              ok: true,
+              ifc: { confidentiality: [OWNER, caveat] },
+            }),
+            {
+              ceiling: [OWNER],
+              caveatKinds: [UNSCREENED],
+              cfcEnforcementMode: "enforce-explicit",
+              manifest: () =>
+                JSON.stringify({ commands: [{ id: "loom.compose", effect }] }),
+            },
+          );
+          const result = await composeOnce(engine, binding);
+          expect(
+            (result.runState.policyDecisions ?? []).find((entry) =>
+              entry.toolId === "run_command"
+            )?.decision,
+          ).toBe(allowed ? "allowed" : "denied");
+          expect(calls.map((call) => call.path)).toEqual(
+            allowed ? ["/commands", "/command"] : ["/commands"],
+          );
+          // The answer of a call that ran reached the model, caveat and all.
+          expect(
+            result.runState.cfcModelContext?.label.confidentiality ?? [],
+          ).toEqual(allowed ? expect.arrayContaining([caveat]) : []);
         }
       }
     });

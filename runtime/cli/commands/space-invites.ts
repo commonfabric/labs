@@ -3,10 +3,12 @@ import { dirname, resolve } from "@std/path";
 import { Command, ValidationError } from "@cliffy/command";
 import type { Identity } from "@commonfabric/identity";
 import { type DIDKey, isDIDKey } from "@commonfabric/identity/did";
+import { profileAddressee } from "@commonfabric/piece/ops";
 import {
   buildInviteLink,
   createInviteCredentials,
   type InviteAccess,
+  type InviteAddressee,
   inviteCodeVerifier,
   isInviteAccess,
   normalizeInviteHost,
@@ -19,6 +21,7 @@ import { settingsForDeployedClient } from "@commonfabric/runner/deployment-meta"
 import { namesInstancesByDefault } from "@commonfabric/runner/instance-naming";
 import { StorageManager } from "@commonfabric/runner/storage/cache";
 import { loadIdentity } from "../lib/identity.ts";
+import { loadPieces } from "../lib/piece.ts";
 import { parseSpaceOptions } from "./piece.ts";
 
 interface InviteRequestBinding {
@@ -28,6 +31,12 @@ interface InviteRequestBinding {
   access: InviteAccess;
   ttlSeconds: number;
   maxUses: number;
+
+  /** The principal of the profile the invitation is addressed to, if any. */
+  addresseePrincipal: string | undefined;
+
+  /** The space of the profile the invitation is addressed to, if any. */
+  addresseeProfile: string | undefined;
 }
 
 interface PreparedInviteRequest extends InviteRequestBinding {
@@ -269,11 +278,45 @@ export function inviteStorageOpener(
 }
 
 /**
+ * Returns the addressee of an invitation for the profile that is the root of
+ * `profile`, read as `identity` from the deployment behind `apiUrl`.
+ *
+ * @throws ValidationError when the space holds no profile that represents one
+ *   principal, or the identity is refused it.
+ */
+export type InviteAddresseeResolver = (
+  options: { apiUrl: string; identity: string; profile: DIDKey },
+) => Promise<InviteAddressee>;
+
+/**
+ * The default {@link InviteAddresseeResolver}, which reads the profile's label
+ * through a runtime of its own, as `profileAddressee()` does.
+ */
+const resolveProfileAddressee: InviteAddresseeResolver = async (
+  { apiUrl, identity, profile },
+) => {
+  const pieces = await loadPieces({ apiUrl, identity, space: profile });
+  try {
+    const found = await profileAddressee(pieces.runtime, profile);
+    if ("refused" in found) {
+      throw new ValidationError(
+        `--for-profile names no profile to address: ${found.refused}.`,
+      );
+    }
+    return found.addressee;
+  } finally {
+    await pieces.runtime.dispose();
+  }
+};
+
+/**
  * Builds the `cf space invite` command group, which sends on the storage
- * `openStorage` opens.
+ * `openStorage` opens, and reads the addressee of an invitation addressed to a
+ * profile through `resolveAddressee`.
  */
 export function buildSpaceInviteCommand(
   openStorage: InviteStorageOpener = inviteStorageOpener(),
+  resolveAddressee: InviteAddresseeResolver = resolveProfileAddressee,
 ) {
   // A client sends on memory sessions on the space as the identity, which
   // reach the process serving the space; they close when the returned value
@@ -345,6 +388,10 @@ export function buildSpaceInviteCommand(
       "--shell <origin:string>",
       "Shell origin for a fragment-secret join link.",
     )
+    .option(
+      "--for-profile <space:string>",
+      "Address the invitation to the profile that is this space's root; only the principal it represents can redeem it.",
+    )
     .action(async (options) => {
       if (!isInviteAccess(options.access)) {
         throw new ValidationError("--access must be READ, WRITE, or OWNER.");
@@ -362,11 +409,28 @@ export function buildSpaceInviteCommand(
       ) {
         throw new ValidationError("--max-uses must be between 1 and 1000.");
       }
+      if (options.forProfile !== undefined) {
+        if (!isDIDKey(options.forProfile)) {
+          throw new ValidationError("--for-profile must be a space DID.");
+        }
+        if (options.maxUses !== 1) {
+          throw new ValidationError(
+            "--for-profile admits one identity, so --max-uses must be 1.",
+          );
+        }
+      }
       const shell = options.shell === undefined
         ? undefined
         : normalizeInviteHost(options.shell);
       await using opened = await client(options);
       const { client: api, config, issuer } = opened;
+      const addressee = options.forProfile === undefined
+        ? undefined
+        : await resolveAddressee({
+          apiUrl: config.apiUrl,
+          identity: config.identity,
+          profile: options.forProfile as DIDKey,
+        });
       const { request, requestFile } = await prepareInviteRequest({
         host: normalizeInviteHost(config.apiUrl),
         space: config.space,
@@ -374,11 +438,16 @@ export function buildSpaceInviteCommand(
         access: options.access,
         ttlSeconds: options.ttl,
         maxUses: options.maxUses,
+        addresseePrincipal: addressee?.principal,
+        addresseeProfile: addressee?.profile,
       }, options.requestFile);
       console.error(
         `Invite request saved: ${requestFile} (reuse with --request-file)`,
       );
-      const invite = await api.create(request);
+      const invite = await api.create({
+        ...request,
+        ...(addressee === undefined ? {} : { addressee }),
+      });
       console.log(
         JSON.stringify({
           ...invite,

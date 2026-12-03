@@ -88,6 +88,7 @@
     "./cfc/default-display-ceiling": "./src/cfc/default-display-ceiling.ts",
     "./cfc/confidentiality-release": "./src/cfc/confidentiality-release.ts",
     "./cfc/share-snapshot": "./src/cfc/share-snapshot.ts",
+    "./cfc/standing-share": "./src/cfc/standing-share.ts",
     "./cfc/custody-seal": "./src/cfc/custody-seal.ts",
     "./cfc/trust-authority": "./src/cfc/trust-authority.ts",
     "./cfc/owner-adoption": "./src/cfc/owner-adoption.ts",

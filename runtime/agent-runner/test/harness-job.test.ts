@@ -943,6 +943,36 @@ describe("runHarnessJob()", () => {
       ).toEqual(["book"]);
     });
 
+    it("configures the observation policy the spec's fabric part admits beside its ceiling", async () => {
+      const ceiling = [{ type: "https://cfc.test/atom/user", subject: "me" }];
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: ceiling as never,
+        inputs: {},
+      };
+      const kinds = [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ];
+      const admitting = await runScripted(
+        plainSpec({ fabric: { ...fabric, caveatKinds: kinds } }),
+        answering("Titan"),
+      );
+      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
+        cfcReadMaxConfidentiality: ceiling,
+        cfcReadCaveatKinds: kinds,
+      });
+
+      const plain = await runScripted(
+        plainSpec({ fabric }),
+        answering("Titan"),
+      );
+      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
+        "cfcReadCaveatKinds",
+      );
+    });
+
     it("admits the spec's foreign spaces to the fabric session", async () => {
       // A piece handed in from another space is reached in that space.
       const other = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";

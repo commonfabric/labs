@@ -204,6 +204,24 @@ describe("local-jobs/profiles", () => {
       expect((await read({ carry: CARRY })).get("carry")).toEqual(CARRY);
     });
 
+    it("reads a fabric session whose observation policy admits the owner's unscreened data", async () => {
+      const admitting = {
+        ...CARRY,
+        fabric: { ...CARRY.fabric, admitsUnscreened: true },
+      };
+      expect((await read({ carry: admitting })).get("carry")).toEqual(
+        admitting,
+      );
+      expect(
+        (await read({
+          carry: {
+            ...CARRY,
+            fabric: { ...CARRY.fabric, admitsUnscreened: false },
+          },
+        })).get("carry"),
+      ).toEqual(CARRY);
+    });
+
     it("publishes to the pattern index unless the file says not to", async () => {
       expect(
         (await read({ carry: carryWithout("patternIndexPublish") })).get(
@@ -349,6 +367,11 @@ describe("local-jobs/profiles", () => {
         "a relative identity key",
         { ...CARRY, fabric: { ...CARRY.fabric, identityKeyPath: "id.key" } },
         "`fabric.identityKeyPath`",
+      ],
+      [
+        "a grant of unscreened data that is not true or false",
+        { ...CARRY, fabric: { ...CARRY.fabric, admitsUnscreened: "yes" } },
+        "`fabric.admitsUnscreened`",
       ],
       [
         "a pattern index that is not a URL",
