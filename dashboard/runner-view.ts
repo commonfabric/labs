@@ -24,13 +24,13 @@ import {
   type PageMessage,
   type RunnersMessage,
   runTitle,
-  RunPalette,
   type Slot,
   steadyBoard,
   type Token,
   type Trouble,
 } from "./runner-board.ts";
 import { BallRenderer } from "./runner-gl.ts";
+import { RUN_PALETTES, type RunColor, RunColors } from "./run-colors.ts";
 import { JobTracker, type Outcome } from "./runner-jobs.ts";
 import {
   BOARD_INSET,
@@ -128,8 +128,8 @@ interface Ball {
 interface Gone {
   motion: Motion;
   leaving: Leaving;
-  color: string;
   run: string;
+  title: string;
   /** Where its job ended, for the ring a failure leaves. */
   ringX: number;
   ringY: number;
@@ -153,7 +153,12 @@ export class RunnersView {
   #layout: BoardLayout | undefined;
   #steadiness = newSteadiness();
   #largest = CIRCLE_SIZES[0];
-  #palette = new RunPalette();
+  /**
+   * The colors runs hold in each theme's palette, each claimed as though
+   * that theme had always been shown, and those of the theme shown.
+   */
+  #themes = { dark: new RunColors(RUN_PALETTES.dark), light: new RunColors(RUN_PALETTES.light) };
+  #colors = this.#themes.dark;
   #balls = new Map<number, Ball>();
   #gone: Gone[] = [];
   #heaps = new Map<string, Heap>();
@@ -248,9 +253,10 @@ export class RunnersView {
     const present = new Set(boardTokens(board).map((token) => token.id));
     const ending = [...this.#balls.values()].filter((ball) =>
       !present.has(ball.token.id) && outcome(ball.token.id) !== undefined
-    ).map((ball) => ({ id: ball.token.runId, jobs: 0 }));
-    const leaving = this.#gone.map((gone) => ({ id: gone.run, jobs: 0 }));
-    this.#palette.update([...steadied.runs, ...ending, ...leaving]);
+    ).map((ball) => ({ id: ball.token.runId, title: runTitle(ball.token) }));
+    const leaving = this.#gone.map((gone) => ({ id: gone.run, title: gone.title }));
+    for (const colors of [this.#themes.dark, this.#themes.light]) colors.update([...steadied.runs, ...ending, ...leaving]);
+    this.#colors = this.#themes[document.documentElement.dataset.theme === "light" ? "light" : "dark"];
     const measure = this.#measure();
     let layout = layoutBoard(steadied, width, height, this.#largest, measure);
     // Pools and boxes kept empty give way once they would make the circles
@@ -427,8 +433,8 @@ export class RunnersView {
           BOARD_INSET,
           Math.max(BOARD_INSET, boardWidth - BOARD_INSET),
         ),
-        color: this.#palette.color(ball.token.runId),
         run: ball.token.runId,
+        title: runTitle(ball.token),
         ringX: motion.x,
         ringY: motion.y,
       });
@@ -553,7 +559,8 @@ export class RunnersView {
         const x = heap.world.xAt(i);
         if (x < 0) continue;
         const ball = this.#balls.get(heap.world.idAt(i))!;
-        renderer.add(x0 + x, y0 + heap.world.yAt(i), r, this.#palette.color(ball.token.runId), clip);
+        const { color, generation } = this.#colors.color(ball.token.runId);
+        renderer.add(x0 + x, y0 + heap.world.yAt(i), r, color, generation, clip);
       }
     }
     for (const ball of this.#balls.values()) {
@@ -563,7 +570,8 @@ export class RunnersView {
         const part = Math.min(1, (now - ball.arrivedAt) / 0.7);
         r *= 0.1 + 0.9 * (1 - (1 - part) * (1 - part));
       }
-      renderer.add(ball.motion.x, ball.motion.y, r, this.#palette.color(ball.token.runId), null);
+      const { color, generation } = this.#colors.color(ball.token.runId);
+      renderer.add(ball.motion.x, ball.motion.y, r, color, generation, null);
     }
     const { width, height } = this.#size();
     renderer.draw(width, height, scale);
@@ -594,19 +602,25 @@ export class RunnersView {
       }
       const size = leaving.diameter * grow;
       const color = OUTCOME_COLORS[leaving.outcome];
+      const run = this.#colors.color(gone.run);
       context.globalAlpha = alpha;
+      context.fillStyle = run.color;
+      context.fill(BallRenderer.path(motion.x, motion.y, size / 2, run.generation));
       context.beginPath();
       context.arc(motion.x, motion.y, size / 2, 0, 2 * Math.PI);
-      context.fillStyle = gone.color;
-      context.fill();
       context.lineWidth = Math.max(1.5, size * 0.16);
       context.strokeStyle = color;
       context.stroke();
-      context.fillStyle = "#ffffff";
+      context.fillStyle = RunColors.ink(run.color);
       context.font = `900 ${size * 0.62}px -apple-system,Segoe UI,Roboto,sans-serif`;
       context.textAlign = "center";
       context.textBaseline = "middle";
       const mark = leaving.outcome === "passed" ? "✓" : leaving.outcome === "failed" ? "✕" : "–";
+      // Outlined in the ball's color, the mark shows over a pattern's holes.
+      context.strokeStyle = run.color;
+      context.lineWidth = size * 0.16;
+      context.lineJoin = "round";
+      context.strokeText(mark, motion.x, motion.y);
       context.fillText(mark, motion.x, motion.y);
       context.globalAlpha = 1;
       if (leaving.outcome === "failed" && t >= leaving.pause && t < LEAVE + leaving.pause) {
@@ -717,12 +731,7 @@ export class RunnersView {
    * alphabetical order, with how many of its jobs show.
    */
   #describeRuns(board: Board): void {
-    const first = new Map<string, Token>();
-    for (const token of boardTokens(board)) if (!first.has(token.runId)) first.set(token.runId, token);
-    const entries = board.runs.flatMap((run) => {
-      const token = first.get(run.id);
-      return token ? [{ id: run.id, title: runTitle(token), jobs: run.jobs, url: token.runUrl }] : [];
-    }).sort((a, b) =>
+    const entries = [...board.runs].sort((a, b) =>
       a.title.localeCompare(b.title, undefined, { numeric: true }) || (a.id < b.id ? -1 : 1)
     );
     const legend = this.#elements.legend;
@@ -740,7 +749,7 @@ export class RunnersView {
       line.setAttribute("role", "listitem");
       const dot = document.createElement("span");
       dot.className = "swatch";
-      dot.style.background = this.#palette.color(entry.id);
+      RunnersView.paintSwatch(dot, this.#colors.color(entry.id));
       // Each line links to its run on GitHub, so that a keyboard reaches every
       // run on the board.
       const title = document.createElement("a");
@@ -805,13 +814,20 @@ export class RunnersView {
   #name(): void {
     const tooltip = this.#elements.tooltip;
     const point = this.#pointer;
-    const words = point === null ? undefined : this.#words(point);
+    const token = point === null ? undefined : this.#tokenAt(point);
+    const words = point === null ? undefined : this.#words(point, token);
     if (point === null || words === undefined) {
       tooltip.hidden = true;
       this.#elements.board.style.cursor = "";
       return;
     }
     tooltip.textContent = words;
+    if (token) {
+      const swatch = document.createElement("span");
+      swatch.className = "swatch";
+      RunnersView.paintSwatch(swatch, this.#colors.color(token.runId));
+      tooltip.prepend(swatch);
+    }
     tooltip.hidden = false;
     // The tooltip is placed in the page's pixels, beside the pointer.
     const board = this.#elements.board;
@@ -821,12 +837,11 @@ export class RunnersView {
     const box = tooltip.getBoundingClientRect();
     tooltip.style.left = `${Math.min(x + 12, board.clientWidth - box.width - 4)}px`;
     tooltip.style.top = `${y + 16 + box.height > board.clientHeight ? y - box.height - 8 : y + 16}px`;
-    this.#elements.board.style.cursor = this.#tokenAt(point) ? "pointer" : "";
+    this.#elements.board.style.cursor = token ? "pointer" : "";
   }
 
-  /** Helper for `#name()`, which returns what is at `point`, in words. */
-  #words(point: { x: number; y: number }): string | undefined {
-    const token = this.#tokenAt(point);
+  /** Helper for `#name()`, which returns what is at `point`, where `token`'s ball is if any, in words. */
+  #words(point: { x: number; y: number }, token: Token | undefined): string | undefined {
     if (token) return RunnersView.describe(token, Date.now());
     const slot = this.#layout?.slots.find(({ rect }) =>
       point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
@@ -848,6 +863,23 @@ export class RunnersView {
       lines.push(token.labels.length ? `for a runner labeled ${token.labels.join(", ")}` : "for any runner");
     }
     return lines.join("\n");
+  }
+
+  /**
+   * Paints `swatch`, a round element, as a ball of `color` is drawn, as
+   * `BallRenderer.path()` describes, with the page showing through the
+   * pattern's holes.
+   */
+  static paintSwatch(swatch: HTMLElement, { color, generation }: RunColor): void {
+    swatch.style.background = [
+      color,
+      `radial-gradient(circle closest-side, transparent 50%, ${color} 50%)`,
+      `linear-gradient(to right, ${color} 50%, transparent 50%)`,
+      `conic-gradient(from 270deg, ${color} 0 25%, transparent 0 50%, ${color} 0 75%, transparent 0)`,
+    ][Math.min(generation, 3)];
+    // The ring is a tenth of the ball's width, or a pixel, and a swatch is
+    // no more than ten pixels wide.
+    swatch.style.boxShadow = generation >= 2 ? `inset 0 0 0 1px ${color}` : "";
   }
 
   /** Returns a length of time in its largest unit: 40s, 4m, 2h, 3d. */

@@ -88,7 +88,7 @@ export interface Token {
   readonly pullRequest: number | null;
   /** The first digits of the commit its run runs. */
   readonly commit: string;
-  /** The run's ID, which tells runs apart by color. */
+  /** The run's ID, which GitHub gives no other run. */
   readonly runId: string;
   readonly running: boolean;
   /** When it was queued, or started, in milliseconds. */
@@ -158,9 +158,13 @@ export interface Pool {
   queue: Token[];
 }
 
-/** A run with jobs on the board, and how many. */
+/** A run with jobs on the board, what it is, its page, and how many of its jobs show. */
 export interface BoardRun {
   readonly id: string;
+  /** What `runTitle()` returns for its jobs. */
+  readonly title: string;
+  /** The run's page on GitHub. */
+  readonly url: string;
   readonly jobs: number;
 }
 
@@ -199,9 +203,13 @@ export function compareTuples(
   return a.length - b.length;
 }
 
-/** Returns `text` with each full commit hash in it cut to seven digits. */
+/**
+ * Returns `text` with each full commit hash in it, forty or sixty-four
+ * hexadecimal digits standing alone, cut to seven digits, as git shortens
+ * them.
+ */
 export function abbreviateHashes(text: string): string {
-  return text.replace(/\b([0-9a-f]{7})[0-9a-f]{33}\b/g, "$1");
+  return text.replace(/\b([0-9a-f]{7})(?:[0-9a-f]{57}|[0-9a-f]{33})\b/g, "$1");
 }
 
 /**
@@ -634,11 +642,13 @@ export function buildBoard(
     for (const box of pool.boxes) box.jobs.sort(older);
   }
   const board: Board = { pools: sorted, runs: [] };
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { id: string; title: string; url: string; jobs: number }>();
   for (const token of boardTokens(board)) {
-    counts.set(token.runId, (counts.get(token.runId) ?? 0) + 1);
+    const run = counts.get(token.runId);
+    if (run) run.jobs++;
+    else counts.set(token.runId, { id: token.runId, title: runTitle(token), url: token.runUrl, jobs: 1 });
   }
-  const runs = [...counts].map(([id, count]) => ({ id, jobs: count }))
+  const runs = [...counts.values()]
     .sort((a, b) => compareTuples([-a.jobs, a.id], [-b.jobs, b.id]));
   return { ...board, runs };
 }
@@ -761,84 +771,4 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
   }));
   memory.places = places;
   return { ...board, pools: steadied };
-}
-
-/**
- * The colors runs are told apart by: twelve strong ones, each far from the
- * others, then a paler shade of each, taken only when the strong ones are all
- * in use.
- */
-export const RUN_COLORS = [
-  "#1f77b4",
-  "#ff7f0e",
-  "#2ca02c",
-  "#d62728",
-  "#9467bd",
-  "#8c564b",
-  "#e377c2",
-  "#bcbd22",
-  "#17becf",
-  "#393b79",
-  "#e7ba52",
-  "#7b4173",
-  "#aec7e8",
-  "#ffbb78",
-  "#98df8a",
-  "#ff9896",
-  "#c5b0d5",
-  "#c49c94",
-  "#f7b6d2",
-  "#dbdb8d",
-  "#9edae5",
-  "#9c9ede",
-  "#e7cb94",
-  "#de9ed6",
-];
-
-/** Returns a number for `text` that is the same everywhere: FNV-1a's. */
-export function stableHash(text: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
-  }
-  return hash;
-}
-
-/**
- * Says which of `RUN_COLORS` each run on the board is shown in. A run keeps
- * its color while it is on the board. One that comes onto it takes the
- * strong color its ID hashes to, or, when another run on the board has that
- * one, the next that none has, while there is one, strong ones first, those
- * with the most jobs choosing first.
- */
-export class RunPalette {
-  #colors = new Map<string, number>();
-
-  /** Forgets the runs not in `runs`, and gives each new one a color. */
-  update(runs: readonly BoardRun[]): void {
-    const present = new Set(runs.map((run) => run.id));
-    for (const id of [...this.#colors.keys()]) {
-      if (!present.has(id)) this.#colors.delete(id);
-    }
-    const strong = 12;
-    for (const run of runs) {
-      if (this.#colors.has(run.id)) continue;
-      const taken = new Set(this.#colors.values());
-      const preferred = stableHash(run.id) % strong;
-      let chosen = preferred;
-      for (let i = 0; i < RUN_COLORS.length; i++) {
-        const candidate = i < strong ? (preferred + i) % strong : i;
-        if (!taken.has(candidate)) {
-          chosen = candidate;
-          break;
-        }
-      }
-      this.#colors.set(run.id, chosen);
-    }
-  }
-
-  /** Returns the color of run `id`. */
-  color(id: string): string {
-    return RUN_COLORS[this.#colors.get(id) ?? stableHash(id) % RUN_COLORS.length];
-  }
 }

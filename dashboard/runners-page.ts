@@ -24,13 +24,11 @@ import {
   newSteadiness,
   poolTitle,
   remembersMore,
-  RUN_COLORS,
-  RunPalette,
   runTitle,
-  stableHash,
   steadyBoard,
 } from "./runner-board.ts";
 import { BallRenderer } from "./runner-gl.ts";
+import { RUN_PALETTES, RunColors } from "./run-colors.ts";
 import { JobTracker, outcomeOf } from "./runner-jobs.ts";
 import { BOARD_INSET, boxCount, CIRCLE_SIZES, counted, layoutBoard } from "./runner-layout.ts";
 import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
@@ -81,7 +79,7 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   LEAVE,
   MOST_PLACES,
   OUTCOME_COLORS,
-  RUN_COLORS,
+  RUN_PALETTES,
   RUNNER_MAXIMUMS,
   SOCKET_CHECK_MS,
 };
@@ -109,12 +107,11 @@ const DECLARATIONS: readonly { toString(): string }[] = [
   outcomeOf,
   poolTitle,
   remembersMore,
+  RunColors,
   RunnersView,
-  RunPalette,
   runTitle,
   showLatency,
   showTrouble,
-  stableHash,
   startLeaving,
   steadyBoard,
   steerStep,
@@ -198,6 +195,7 @@ ${LIVE_PAGE_STYLES}
   .status .latency{min-width:3.5em}
   .status .latency.late{color:var(--status-warn-text)}
   .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px;cursor:help}
+  .tooltip .swatch{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:-1px}
   .tooltip{position:absolute;z-index:3;pointer-events:none;white-space:pre;font-size:10px;line-height:1.35;padding:4px 6px;border-radius:5px;background:var(--surface-deep);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 </style></head><body>
   <div class="top"><a class="back" href="/">← dashboard</a><b>Runners</b>${LIVE_PAGE_BADGE}<span>every job queued or running, colored by run</span>

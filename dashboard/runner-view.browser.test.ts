@@ -8,8 +8,9 @@
  */
 
 import { expect } from "@std/expect";
-import { type Board, buildBoard, type Runner, type RunnersMessage, RunPalette } from "./runner-board.ts";
+import { type Board, buildBoard, type Runner, type RunnersMessage } from "./runner-board.ts";
 import { BallRenderer, type Clip } from "./runner-gl.ts";
+import { RUN_PALETTES, RunColors } from "./run-colors.ts";
 import type { ActiveJob, JobNews, Outcome } from "./runner-jobs.ts";
 import {
   BOARD_WIDTH,
@@ -305,6 +306,12 @@ function namesOnBoard(elements: RunnersElements): Set<string> {
   return names;
 }
 
+// The color of the first swatch in `element`, as CSS gives it, or `undefined`
+// with none.
+function swatchColor(element: HTMLElement): string | undefined {
+  return element.querySelector<HTMLElement>(".swatch")?.style.backgroundColor;
+}
+
 // The legend's lines, each its title and job count.
 function legendLines(legend: HTMLElement): string[][] {
   return [...legend.querySelectorAll(".run")].map((line) => [
@@ -516,14 +523,16 @@ test("RunnersView draws a running job's ball in its run's color, names the job t
     expect(center.x).toBeLessThan(rect.right);
     expect(center.y).toBeGreaterThan(rect.top);
     expect(center.y).toBeLessThan(rect.bottom);
-    const palette = new RunPalette();
-    palette.update(board.runs);
-    expect(colorAt(elements.balls, center.x, center.y)).toEqual([...rgb(palette.color("7")), 255]);
+    const colors = new RunColors(RUN_PALETTES.dark);
+    colors.update(board.runs);
+    const color = colors.color("7").color;
+    expect(colorAt(elements.balls, center.x, center.y)).toEqual([...rgb(color), 255]);
 
     const description = "labs · CI on main @ aaaaaaa\nbuild\nRunning on ci-mac-01-1";
     pointAt(elements.board, center.x, center.y);
     expect(elements.tooltip.hidden).toBe(false);
     expect(elements.tooltip.textContent).toBe(description);
+    expect(swatchColor(elements.tooltip)).toBe(`rgb(${rgb(color).join(", ")})`);
     expect(elements.board.style.cursor).toBe("pointer");
 
     const names = namesOnBoard(elements);
@@ -536,6 +545,127 @@ test("RunnersView draws a running job's ball in its run's color, names the job t
   } finally {
     remove();
   }
+});
+
+test("RunnersView draws balls and swatches from the light palette while the page's theme is light, and from the dark palette otherwise", async () => {
+  const { elements, remove } = mount();
+  const theme = document.documentElement.dataset.theme;
+  try {
+    const view = new RunnersView(elements, undefined, () => true);
+    const board = boardOf([job(1, 7, { runner: "ci-mac-01-1" })]);
+    const color = (palette: readonly string[]) => {
+      const colors = new RunColors(palette);
+      colors.update(board.runs);
+      return colors.color("7").color;
+    };
+    view.show(board, noOutcome, true);
+    await nextFrame();
+    const center = ballCenter(elements);
+    expect(colorAt(elements.balls, center.x, center.y)).toEqual([...rgb(color(RUN_PALETTES.dark)), 255]);
+
+    document.documentElement.dataset.theme = "light";
+    view.show(board, noOutcome, false);
+    await nextFrame();
+    expect(colorAt(elements.balls, center.x, center.y)).toEqual([...rgb(color(RUN_PALETTES.light)), 255]);
+    expect(swatchColor(elements.legend)).toBe(`rgb(${rgb(color(RUN_PALETTES.light)).join(", ")})`);
+    expect(color(RUN_PALETTES.light)).not.toBe(color(RUN_PALETTES.dark));
+
+    document.documentElement.dataset.theme = "dark";
+    view.show(board, noOutcome, false);
+    await nextFrame();
+    expect(colorAt(elements.balls, center.x, center.y)).toEqual([...rgb(color(RUN_PALETTES.dark)), 255]);
+  } finally {
+    if (theme === undefined) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    remove();
+  }
+});
+
+test("RunnersView gives a run back the color it had in a theme when the page changes to another theme and back", async () => {
+  const { elements, remove } = mount();
+  const theme = document.documentElement.dataset.theme;
+  try {
+    const view = new RunnersView(elements, undefined, () => true);
+    const cfs = { repository: "cfs", workflow: "Tests (fast)" };
+    const seven = job(1, 7, { ...cfs, sha: `5a0a73c${"0".repeat(33)}` });
+    const eight = job(2, 8, { ...cfs, sha: `62fd498${"0".repeat(33)}` });
+    const [first, both, second] = [boardOf([seven]), boardOf([seven, eight]), boardOf([eight])];
+    const colors = new RunColors(RUN_PALETTES.dark);
+    colors.update(both.runs);
+    const alone = new RunColors(RUN_PALETTES.dark);
+    alone.update(second.runs);
+    const css = (color: string) => `rgb(${rgb(color).join(", ")})`;
+    document.documentElement.dataset.theme = "dark";
+    view.show(first, noOutcome, true);
+    view.show(both, noOutcome, false);
+    view.show(second, noOutcome, false);
+    expect(swatchColor(elements.legend)).toBe(css(colors.color("8").color));
+
+    document.documentElement.dataset.theme = "light";
+    view.show(second, noOutcome, false);
+    const light = new RunColors(RUN_PALETTES.light);
+    light.update(both.runs);
+    expect(swatchColor(elements.legend)).toBe(css(light.color("8").color));
+    document.documentElement.dataset.theme = "dark";
+    view.show(second, noOutcome, false);
+    expect(swatchColor(elements.legend)).toBe(css(colors.color("8").color));
+    expect(colors.color("8")).not.toEqual(alone.color("8"));
+    await nextFrame();
+  } finally {
+    if (theme === undefined) delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = theme;
+    remove();
+  }
+});
+
+test("RunnersView gives the legend's swatch of a run in generation 1 a ring, and the others plain color, once every color is held", async () => {
+  const { elements, remove } = mount();
+  try {
+    const view = new RunnersView(elements);
+    const count = RUN_PALETTES.dark.length + 1;
+    const board = boardOf(
+      Array.from({ length: count }, (_, i) => job(i + 1, i + 1, { repository: `repo${i}`, running: false })),
+    );
+    view.show(board, noOutcome, true);
+    await nextFrame();
+
+    const colors = new RunColors(RUN_PALETTES.dark);
+    colors.update(board.runs);
+    const ringed = board.runs.filter((run) => colors.color(run.id).generation === 1).map((run) => run.title);
+    const swatches = new Map(
+      [...elements.legend.querySelectorAll(".run")].map((line) => [
+        line.querySelector(".title")?.textContent ?? "",
+        line.querySelector<HTMLElement>(".swatch")!.style.background,
+      ]),
+    );
+    expect(ringed.length).toBe(1);
+    expect(swatches.size).toBe(count);
+    expect(swatches.get(ringed[0])).toContain("radial-gradient");
+    expect([...swatches].filter(([, image]) => image.includes("gradient")).map(([title]) => title)).toEqual(ringed);
+  } finally {
+    remove();
+  }
+});
+
+test("RunnersView.paintSwatch() paints a plain color for generation 0, and the pattern of each later generation, with the page showing through", () => {
+  const swatch = document.createElement("span");
+  const painted = (generation: number) => {
+    RunnersView.paintSwatch(swatch, { color: "#ff0000", generation });
+    return [swatch.style.background.replaceAll(" none repeat scroll 0% 0%", ""), swatch.style.boxShadow];
+  };
+
+  expect(painted(0)).toEqual(["rgb(255, 0, 0)", ""]);
+  expect(painted(1)).toEqual(["radial-gradient(circle closest-side, transparent 50%, rgb(255, 0, 0) 50%)", ""]);
+  expect(painted(2)).toEqual([
+    "linear-gradient(to right, rgb(255, 0, 0) 50%, transparent 50%)",
+    "rgb(255, 0, 0) 0px 0px 0px 1px inset",
+  ]);
+  expect(painted(3)).toEqual([
+    "conic-gradient(from 270deg, rgb(255, 0, 0) 0deg, rgb(255, 0, 0) 25%, transparent 0deg, transparent 50%, " +
+    "rgb(255, 0, 0) 0deg, rgb(255, 0, 0) 75%, transparent 0deg)",
+    "rgb(255, 0, 0) 0px 0px 0px 1px inset",
+  ]);
+  expect(painted(4)).toEqual(painted(3));
 });
 
 test("RunnersView sets the pointer cursor over a job's ball and not over an empty slot", async () => {
@@ -559,6 +689,7 @@ test("RunnersView sets the pointer cursor over a job's ball and not over an empt
     }
     expect(idle).toBeDefined();
     expect(elements.board.style.cursor).toBe("");
+    expect(swatchColor(elements.tooltip)).toBeUndefined();
   } finally {
     remove();
   }
@@ -1557,8 +1688,8 @@ for (const [kind, accelerated] of [["WebGL", true], ["2D", false]] as const) {
 
   test(`BallRenderer (${kind}) draws each circle in its color, and nothing around it`, () => {
     const { canvas, renderer: balls } = renderer();
-    balls.add(30, 40, 15, RED, null);
-    balls.add(70, 40, 10, BLUE, null);
+    balls.add(30, 40, 15, RED, 0, null);
+    balls.add(70, 40, 10, BLUE, 0, null);
     balls.draw(100, 80, 1);
     expect([canvas.width, canvas.height]).toEqual([100, 80]);
     const image = pixels(canvas);
@@ -1574,7 +1705,7 @@ for (const [kind, accelerated] of [["WebGL", true], ["2D", false]] as const) {
   test(`BallRenderer (${kind}) draws nothing of a clipped circle outside its rounded box`, () => {
     const { canvas, renderer: balls } = renderer();
     const clip: Clip = { x: 20, y: 20, width: 60, height: 40, radius: 15 };
-    balls.add(50, 40, 100, RED, clip);
+    balls.add(50, 40, 100, RED, 0, clip);
     balls.draw(100, 80, 1);
     const image = pixels(canvas);
     expect(rgba(image, 50, 40)).toEqual([255, 0, 0, 255]);
@@ -1589,9 +1720,9 @@ for (const [kind, accelerated] of [["WebGL", true], ["2D", false]] as const) {
 
   test(`BallRenderer (${kind}) clears what it drew before, drawing only what was added since`, () => {
     const { canvas, renderer: balls } = renderer();
-    balls.add(30, 40, 15, RED, null);
+    balls.add(30, 40, 15, RED, 0, null);
     balls.draw(100, 80, 1);
-    balls.add(70, 40, 10, BLUE, null);
+    balls.add(70, 40, 10, BLUE, 0, null);
     balls.draw(100, 80, 1);
     let image = pixels(canvas);
     expect(rgba(image, 30, 40)).toEqual(CLEAR);
@@ -1603,7 +1734,7 @@ for (const [kind, accelerated] of [["WebGL", true], ["2D", false]] as const) {
 
   test(`BallRenderer (${kind}) draws at the scale it is given, on a canvas sized to match, with edges a device pixel sharp`, () => {
     const { canvas, renderer: balls } = renderer();
-    balls.add(30, 20, 5, RED, null);
+    balls.add(30, 20, 5, RED, 0, null);
     balls.draw(50, 40, 2);
     expect([canvas.width, canvas.height]).toEqual([100, 80]);
     const image = pixels(canvas);
@@ -1620,10 +1751,46 @@ for (const [kind, accelerated] of [["WebGL", true], ["2D", false]] as const) {
     expect(rgba(image, 70, 40)[3]).toBeLessThanOrEqual(16);
   });
 
+  test(`BallRenderer (${kind}) cuts each generation's pattern out of a ball, and nothing out of generation 0`, () => {
+    // A ball of radius 20, tested at points well clear of every edge: one in
+    // each quarter between 10 and 16 pixels from the center, one in the
+    // top-left and one in the bottom-right quarter near the center, one on the
+    // thin ring round the edge, and one outside the ball.
+
+    const drawn = (generation: number) => {
+      const { canvas, renderer: balls } = renderer();
+      balls.add(50, 40, 20, RED, generation, null);
+      balls.draw(100, 80, 1);
+      const image = pixels(canvas);
+      return [[-9, -9], [7, -9], [7, 7], [-9, 7], [-3, -3], [2, 2], [17, -2], [25, 0]]
+        .map(([dx, dy]) => rgba(image, 50 + dx, 40 + dy)[3] === 255 ? "ink" : rgba(image, 50 + dx, 40 + dy)[3] === 0 ? "hole" : "edge")
+        .join(" ");
+    };
+
+    expect(drawn(0)).toBe("ink ink ink ink ink ink ink hole");
+    expect(drawn(1)).toBe("ink ink ink ink hole hole ink hole");
+    expect(drawn(2)).toBe("ink hole hole ink ink hole ink hole");
+    expect(drawn(3)).toBe("ink hole ink hole ink ink ink hole");
+    expect(drawn(4)).toBe(drawn(3));
+  });
+
+  test(`BallRenderer (${kind}) draws the pattern of a ball two pixels across with a ring half its radius`, () => {
+    // Drawn four device pixels a pixel, each ball's center is at a corner of
+    // a device pixel; the one just right of and below it is near the center,
+    // and the one two further right is on the ring.
+
+    const { canvas, renderer: balls } = renderer();
+    for (const generation of [1, 2, 3]) balls.add(20 * generation, 40, 1, RED, generation, null);
+    balls.draw(100, 80, 4);
+    const image = pixels(canvas);
+    const alpha = (dx: number) => [1, 2, 3].map((generation) => rgba(image, 80 * generation + dx, 160)[3]);
+    expect([alpha(0), alpha(2)]).toEqual([[0, 0, 255], [255, 255, 255]]);
+  });
+
   test(`BallRenderer (${kind}) draws every circle of a frame with more than a few hundred`, () => {
     const { canvas, renderer: balls } = renderer();
     const centers = Array.from({ length: 600 }, (_, i) => [5 + (i % 30) * 10, 5 + Math.floor(i / 30) * 10]);
-    for (const [x, y] of centers) balls.add(x, y, 3, RED, null);
+    for (const [x, y] of centers) balls.add(x, y, 3, RED, 0, null);
     balls.draw(300, 200, 1);
     const image = pixels(canvas);
     expect(centers.filter(([x, y]) => rgba(image, x, y)[3] !== 255)).toEqual([]);
@@ -1645,7 +1812,7 @@ test("BallRenderer draws with WebGL again once the browser restores a context it
   const restored = once(canvas, "webglcontextrestored");
   losing.restoreContext();
   await restored;
-  balls.add(30, 40, 15, "#ff0000", null);
+  balls.add(30, 40, 15, "#ff0000", 0, null);
   balls.draw(100, 80, 1);
   expect(rgba(pixels(canvas), 30, 40)).toEqual([255, 0, 0, 255]);
   expect(rgba(pixels(canvas), 5, 5)).toEqual([0, 0, 0, 0]);
@@ -1664,14 +1831,14 @@ test("BallRenderer made on a lost WebGL context draws nothing until the context 
 
   const balls = new BallRenderer(canvas);
   expect(balls.accelerated).toBe(true);
-  balls.add(30, 40, 15, "#ff0000", null);
+  balls.add(30, 40, 15, "#ff0000", 0, null);
   balls.draw(100, 80, 1);
   expect(rgba(pixels(canvas), 30, 40)).toEqual([0, 0, 0, 0]);
 
   const restored = once(canvas, "webglcontextrestored");
   losing.restoreContext();
   await restored;
-  balls.add(30, 40, 15, "#ff0000", null);
+  balls.add(30, 40, 15, "#ff0000", 0, null);
   balls.draw(100, 80, 1);
   expect(rgba(pixels(canvas), 30, 40)).toEqual([255, 0, 0, 255]);
 });
@@ -1735,7 +1902,7 @@ test("BallRenderer whose WebGL cannot be set up draws with the 2D context, on a 
     expect(holder.children).toHaveLength(1);
     expect([fresh.id, fresh.className, fresh.style.opacity]).toEqual(["refused", "layer", "0.9"]);
 
-    balls.add(30, 40, 15, "#ff0000", null);
+    balls.add(30, 40, 15, "#ff0000", 0, null);
     balls.draw(100, 80, 1);
     expect([fresh.width, fresh.height]).toEqual([100, 80]);
     expect(rgba(pixels(fresh), 30, 40)).toEqual([255, 0, 0, 255]);
@@ -1792,7 +1959,7 @@ test("BallRenderer whose WebGL cannot be set up again once restored draws with t
   try {
     const balls = new BallRenderer(canvas);
     expect(balls.accelerated).toBe(true);
-    balls.add(30, 40, 15, "#ff0000", null);
+    balls.add(30, 40, 15, "#ff0000", 0, null);
     balls.draw(100, 80, 1);
     expect(rgba(pixels(canvas), 30, 40)).toEqual([255, 0, 0, 255]);
 
@@ -1803,7 +1970,7 @@ test("BallRenderer whose WebGL cannot be set up again once restored draws with t
     expect(fresh).not.toBe(canvas);
     expect(holder.children).toHaveLength(1);
     expect([fresh.id, fresh.className, fresh.style.opacity]).toEqual(["refused", "layer", "0.9"]);
-    balls.add(30, 40, 15, "#ff0000", null);
+    balls.add(30, 40, 15, "#ff0000", 0, null);
     balls.draw(100, 80, 1);
     expect(rgba(pixels(fresh), 30, 40)).toEqual([255, 0, 0, 255]);
     expect(rgba(pixels(fresh), 5, 5)).toEqual([0, 0, 0, 0]);
