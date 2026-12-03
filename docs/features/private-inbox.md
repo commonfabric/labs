@@ -947,6 +947,34 @@ nothing it does follows from a navigation, which a pattern can cause. The
 panel takes its runtime only from the shell's root, so a copy a pattern mounts
 does nothing.
 
+### Joining with an invitation link in the shell
+
+A page of the labs shell opened on an invitation link, `/join?…#code=…` as
+the panel makes one, takes the link out of the address before anything else
+runs, and, once its user is signed in, offers the invitation in a dialog: what
+its preview says (the space's title and kind, who sent it, the access it
+admits), read without redeeming it (`RuntimeClient.previewSpaceInvite()`).
+Nothing is redeemed until the user presses Join, since anyone can send a
+person to an address, a pattern's navigation and an agent's open among them.
+A page opened on the link inside a frame offers nothing. An invitation the
+service refuses is said in words: one addressed to another profile's
+principal as `not-addressee`, one no longer usable as `invite-unavailable`,
+and one of another service than the shell's as `invite-foreign-host`.
+
+Join (`RuntimeClient.joinSpaceInvite()`) redeems the invitation on the open of
+a memory session on its space, unless the user holds access there already, in
+which case the dialog offers the space to open and redeems nothing. It then
+joins the space by the path the share intake takes for an offered space of the
+kind the preview names, or as a Loom's where it names none
+(`joinSocialSpaceOf()` in `runtime/piece/src/ops/join-social-space.ts`): it
+vets the space as that kind, has Home register it with its title and the
+profile joined with, has Home's chat manager accept a room Home newly
+registered, or one whose registration's outcome the worker cannot read yet,
+and adds the profile joined with to the space's roster. That profile is the
+one the invitation is addressed to, or else the one Home's `#profile` puts
+first. A link has no sender to write the roster, as an offer's sender does, so
+the join writes it. The shell then opens the space.
+
 ## Reading them
 
 The owner reads `offers`. Nothing marks an offer as read or removes it, so a

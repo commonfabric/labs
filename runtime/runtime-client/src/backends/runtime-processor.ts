@@ -50,6 +50,8 @@ import {
   type UnresolvedEventAttention,
 } from "@commonfabric/memory/v2";
 import {
+  joinSocialSpaceOf,
+  LOOM_SPACE_KIND,
   offerSocialSpaceToProfile,
   PieceController,
   PiecesController,
@@ -151,8 +153,10 @@ import { readHttpOrigin } from "@commonfabric/runner/space-host";
 import {
   buildInviteLink,
   type InviteAddressee,
+  type InvitePreview,
   isInvitePreviewName,
   normalizeInviteHost,
+  parseInviteLink,
   SPACE_INVITE_CAPABILITY,
   SpaceInviteClient,
   SpaceInviteError,
@@ -351,6 +355,10 @@ import {
   type SpaceHistoryListResponse,
   type SpaceHistoryWatchRequest,
   type SpaceHostRegistrationResponse,
+  type SpaceInviteJoinRequest,
+  type SpaceInviteJoinResponse,
+  type SpaceInvitePreviewRequest,
+  type SpaceInvitePreviewResponse,
   type SpaceRemoveAclEntryRequest,
   type SpaceResponse,
   type SpaceRestoreRequest,
@@ -440,6 +448,17 @@ const HISTORY_PAGE_COMMITS = 500;
  * in seconds: a week.
  */
 const SOCIAL_SPACE_INVITE_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/**
+ * Returns the credentials `invite`, an invitation a link carries, presents to
+ * the invitation service, and nothing else of it, since the service refuses a
+ * request carrying a field it does not take.
+ */
+function credentialsOf(
+  invite: { inviteId: string; code: string },
+): { inviteId: string; code: string } {
+  return { inviteId: invite.inviteId, code: invite.code };
+}
 
 /**
  * Returns `value`, a DID a request names as its `field`.
@@ -4408,6 +4427,119 @@ export class RuntimeProcessor {
   }
 
   /**
+   * Returns what the invitation the requested link carries shows before it is
+   * redeemed, read as this runtime's principal, which an invitation addressed
+   * to a profile admits only that profile's principal to, and whether the
+   * principal holds access to its space already. Redeems nothing.
+   *
+   * @throws When the invitation service fails other than by refusing.
+   */
+  async handleSpaceInvitePreview(
+    request: SpaceInvitePreviewRequest,
+  ): Promise<SpaceInvitePreviewResponse> {
+    const opened = this.#invitationIn(request.link);
+    if ("refused" in opened) return opened;
+    const { invite, client } = opened;
+    try {
+      return {
+        space: invite.space,
+        preview: await client.preview(credentialsOf(invite)),
+        member: await this.#holdsAccess(invite.space),
+      };
+    } catch (error) {
+      if (error instanceof SpaceInviteError) return { refused: error.code };
+      throw error;
+    }
+  }
+
+  /**
+   * Redeems the invitation the requested link carries as this runtime's
+   * principal, on the open of a memory session on its space, unless the
+   * principal holds access there already, and then joins the principal's
+   * Home to the space by the kind the invitation's preview names, or as a
+   * Loom's where it names none, as `joinSocialSpaceOf()` does, with the
+   * profile the invitation is addressed to, if it is addressed to one. A
+   * user with no Home is joined to nothing beyond the redemption.
+   *
+   * @throws When the invitation service fails other than by refusing, or
+   *   what `joinSocialSpaceOf()` throws.
+   */
+  async handleSpaceInviteJoin(
+    request: SpaceInviteJoinRequest,
+  ): Promise<SpaceInviteJoinResponse> {
+    const opened = this.#invitationIn(request.link);
+    if ("refused" in opened) return opened;
+    const { invite, client } = opened;
+    const space = invite.space;
+    let preview: InvitePreview;
+    try {
+      preview = await client.preview(credentialsOf(invite));
+      if (!await this.#holdsAccess(space)) {
+        await client.redeem(credentialsOf(invite));
+        await this.#runtime.retrySpaceAccess(space);
+      }
+    } catch (error) {
+      if (error instanceof SpaceInviteError) return { refused: error.code };
+      throw error;
+    }
+    if (!(await this.#homeExists())) return { space };
+    const home = await this.#ensureHomePattern();
+    return {
+      space,
+      joined: await joinSocialSpaceOf(
+        this.#runtime,
+        home,
+        this.#identity.did(),
+        space,
+        preview.spaceKind ?? LOOM_SPACE_KIND,
+        preview.addressee?.profile as DID | undefined,
+      ),
+    };
+  }
+
+  /**
+   * Helper for the invitation requests, which returns the invitation `link`
+   * carries and a client for it, or why there is none: `invalid-link` for a
+   * link that carries no invitation or a malformed one, and
+   * `invite-foreign-host` for an invitation of a service other than this
+   * runtime's.
+   */
+  #invitationIn(
+    link: unknown,
+  ):
+    | {
+      invite: { space: DID; inviteId: string; code: string };
+      client: SpaceInviteClient;
+    }
+    | { refused: string } {
+    let invite;
+    try {
+      invite = typeof link === "string" ? parseInviteLink(link) : undefined;
+    } catch (error) {
+      if (error instanceof SpaceInviteError) return { refused: error.code };
+      throw error;
+    }
+    if (invite === undefined) return { refused: "invalid-link" };
+    const host = normalizeInviteHost(this.#runtime.apiUrl.toString());
+    if (invite.host !== host) return { refused: "invite-foreign-host" };
+    return { invite, client: this.#inviteClient(invite.space, host) };
+  }
+
+  /**
+   * Helper for the invitation requests, which returns whether this runtime's
+   * principal holds an entry of its own in the access list of `space`. A
+   * space that refuses it holds none.
+   */
+  async #holdsAccess(space: DID): Promise<boolean> {
+    try {
+      const acl = await new ACLManager(this.#runtime, space).get();
+      return acl?.[this.#identity.did()] !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Helper for the social-space requests, which returns the title the root of
    * `space` shows, or `""` where it shows none or cannot be read.
    */
@@ -5097,6 +5229,10 @@ export class RuntimeProcessor {
         return await this.handleSocialSpaceRemove(request);
       case RequestType.SocialSpaceInvite:
         return await this.handleSocialSpaceInvite(request);
+      case RequestType.SpaceInvitePreview:
+        return await this.handleSpaceInvitePreview(request);
+      case RequestType.SpaceInviteJoin:
+        return await this.handleSpaceInviteJoin(request);
       case RequestType.SpaceRemoveAclEntry:
         return await this.handleSpaceRemoveAclEntry(request);
       case RequestType.PieceSynced:

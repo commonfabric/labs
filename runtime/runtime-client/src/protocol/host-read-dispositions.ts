@@ -276,6 +276,16 @@ export const REQUEST_DISPOSITIONS = {
     kind: "no-cell-value",
     why: "an invitation link the worker made, or why it made none",
   },
+  [RequestType.SpaceInvitePreview]: {
+    kind: "no-cell-value",
+    why: "what an invitation's issuer says of it, which the invitation " +
+      "service holds outside every space",
+  },
+  [RequestType.SpaceInviteJoin]: {
+    kind: "no-cell-value",
+    why: "the space an invitation admitted the user to, and what joining it " +
+      "decided",
+  },
   [RequestType.VDomMount]: { kind: "rendered" },
   [RequestType.VDomUnmount]: { kind: "rendered" },
 } as const satisfies Record<RequestType, HostReadDisposition>;

@@ -125,6 +125,10 @@ export {
   startShareIntakeOf,
 } from "./share-intake.ts";
 export {
+  joinSocialSpaceOf,
+  type SocialSpaceJoin,
+} from "./join-social-space.ts";
+export {
   CHAT_ROOM_SPACE_KIND,
   LOOM_SPACE_KIND,
   type SpaceRefusal,

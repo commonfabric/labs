@@ -14,6 +14,7 @@ import type { Program } from "@commonfabric/js-compiler/interface";
 import type {
   JoinVisitDecision,
   ProfileAddresseeRefusal,
+  SocialSpaceJoin,
   SocialSpaceKind,
   SocialSpaceOfferError,
   SocialSpaceRemoval,
@@ -54,6 +55,7 @@ import type {
   WriteStackTraceMatcher,
 } from "@commonfabric/runner/shared";
 import type { SpaceHostRegistration } from "@commonfabric/runner/space-host";
+import type { InvitePreview } from "@commonfabric/runner/space-invites";
 export type { HistoryStep, JSONObject, JSONSchema, JSONValue, Program };
 
 export type { CfcLabelView };
@@ -626,6 +628,20 @@ export enum RequestType {
    * profile, as the worker's principal, an `OWNER` of the space.
    */
   SocialSpaceInvite = "space:inviteToSocial",
+
+  /**
+   * Reads what an invitation link's invitation shows before it is redeemed,
+   * and whether the worker's principal already holds access to its space.
+   * Redeems nothing.
+   */
+  SpaceInvitePreview = "space:previewInvite",
+
+  /**
+   * Redeems an invitation link as the worker's principal, unless it holds
+   * access to the space already, and joins it to the space by the kind the
+   * invitation names.
+   */
+  SpaceInviteJoin = "space:joinInvite",
 
   // VDOM operations (main -> worker)
 
@@ -3757,6 +3773,42 @@ export type SocialSpaceInviteResponse =
   | { link: string }
   | { refused: string };
 
+/** The {@link RequestType.SpaceInvitePreview} request. */
+export type SpaceInvitePreviewRequest = BaseRequest & {
+  type: RequestType.SpaceInvitePreview;
+
+  /** The invitation link, secret included, as the page was opened on it. */
+  link: string;
+};
+
+/**
+ * What a {@link RequestType.SpaceInvitePreview} request found: the space the
+ * invitation is for, what the invitation shows, and whether the worker's
+ * principal holds access there already; or why it cannot be read, as the
+ * invitation service's code, or `invite-foreign-host` for an invitation of a
+ * service other than the worker's.
+ */
+export type SpaceInvitePreviewResponse =
+  | { space: DID; preview: InvitePreview; member: boolean }
+  | { refused: string };
+
+/** The {@link RequestType.SpaceInviteJoin} request. */
+export type SpaceInviteJoinRequest = BaseRequest & {
+  type: RequestType.SpaceInviteJoin;
+
+  /** The invitation link, secret included, as the page was opened on it. */
+  link: string;
+};
+
+/**
+ * What came of a {@link RequestType.SpaceInviteJoin} request: the space
+ * joined, and what `joinSocialSpaceOf()` returned, absent for a user with no
+ * Home; or why it was refused, as for a preview.
+ */
+export type SpaceInviteJoinResponse =
+  | { space: DID; joined?: SocialSpaceJoin }
+  | { refused: string };
+
 /** Common shape for one-way main -> worker notifications. */
 export type BaseClientNotification = {
   /**
@@ -3952,6 +4004,8 @@ export type IPCClientRequest =
   | SocialSpaceOfferRequest
   | SocialSpaceRemoveRequest
   | SocialSpaceInviteRequest
+  | SpaceInvitePreviewRequest
+  | SpaceInviteJoinRequest
   | RuntimeSyncedRequest
   | CreateSpaceRequest
   | RegisterSpaceHostRequest
@@ -4933,6 +4987,8 @@ export type RemoteResponse =
   | SocialSpaceOfferResponse
   | SocialSpaceRemoveResponse
   | SocialSpaceInviteResponse
+  | SpaceInvitePreviewResponse
+  | SpaceInviteJoinResponse
   | SlugResponse
   | SpaceResponse
   | VDomMountResponse
@@ -5348,6 +5404,14 @@ export type Commands = {
   [RequestType.SocialSpaceInvite]: {
     request: SocialSpaceInviteRequest;
     response: SocialSpaceInviteResponse;
+  };
+  [RequestType.SpaceInvitePreview]: {
+    request: SpaceInvitePreviewRequest;
+    response: SpaceInvitePreviewResponse;
+  };
+  [RequestType.SpaceInviteJoin]: {
+    request: SpaceInviteJoinRequest;
+    response: SpaceInviteJoinResponse;
   };
   [RequestType.GetSpaceRootPattern]: {
     request: GetSpaceRootPatternRequest;
