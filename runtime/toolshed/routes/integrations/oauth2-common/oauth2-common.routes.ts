@@ -1,5 +1,6 @@
 import { createRoute } from "@hono/zod-openapi";
 import * as HttpStatusCodes from "stoker/http-status-codes";
+import { jsonContent } from "stoker/openapi/helpers";
 import { z } from "zod";
 
 /**
@@ -13,6 +14,14 @@ export function createOAuth2Routes(providerName: string) {
     } OAuth Integration`,
   ];
   const basePath = `/api/integrations/${providerName}-oauth`;
+  const noProof = jsonContent(
+    z.object({ error: z.string() }),
+    "The request carries no valid first-party proof",
+  );
+  const notWriter = jsonContent(
+    z.object({ error: z.string() }),
+    "The caller may not write the auth cell's space",
+  );
 
   const login = createRoute({
     path: `${basePath}/login`,
@@ -60,6 +69,8 @@ export function createOAuth2Routes(providerName: string) {
         },
         description: "Invalid request parameters",
       },
+      [HttpStatusCodes.UNAUTHORIZED]: noProof,
+      [HttpStatusCodes.FORBIDDEN]: notWriter,
     },
   });
 
@@ -71,7 +82,7 @@ export function createOAuth2Routes(providerName: string) {
       query: z.object({
         code: z.string().optional().describe("Authorization code"),
         state: z.string().optional().describe(
-          "State parameter containing the authCellId",
+          "The sealed state the login issued",
         ),
         scope: z.string().optional().describe("Granted scopes"),
         error: z.string().optional().describe(
@@ -122,12 +133,15 @@ export function createOAuth2Routes(providerName: string) {
           "application/json": {
             schema: z
               .object({
-                refreshToken: z.string().describe(
-                  "The refresh token to use for obtaining new access tokens",
+                authCellId: z.string().describe(
+                  "The authentication cell whose tokens to refresh",
                 ),
               })
               .openapi({
-                example: { refreshToken: "1//0abc123..." },
+                example: {
+                  authCellId:
+                    '{"/" : {"link@1" : {"id" : "of:bafe...", "space" : "did:key:bafe...", "path" : ["path", "to", "value"]}}}',
+                },
               }),
           },
         },
@@ -138,16 +152,7 @@ export function createOAuth2Routes(providerName: string) {
         content: {
           "application/json": {
             schema: z.union([
-              z.object({
-                success: z.boolean(),
-                message: z.string(),
-                tokenInfo: z
-                  .object({
-                    expiresAt: z.number(),
-                    hasRefreshToken: z.boolean(),
-                  })
-                  .optional(),
-              }),
+              z.object({ success: z.boolean(), message: z.string() }),
               z.object({ error: z.string() }),
             ]),
           },
@@ -162,14 +167,8 @@ export function createOAuth2Routes(providerName: string) {
         },
         description: "Invalid request parameters or refresh token not found",
       },
-      [HttpStatusCodes.UNAUTHORIZED]: {
-        content: {
-          "application/json": {
-            schema: z.object({ error: z.string() }),
-          },
-        },
-        description: "Refresh token is invalid or expired",
-      },
+      [HttpStatusCodes.UNAUTHORIZED]: noProof,
+      [HttpStatusCodes.FORBIDDEN]: notWriter,
     },
   });
 
@@ -225,6 +224,8 @@ export function createOAuth2Routes(providerName: string) {
         },
         description: "Failed to clear authentication data",
       },
+      [HttpStatusCodes.UNAUTHORIZED]: noProof,
+      [HttpStatusCodes.FORBIDDEN]: notWriter,
     },
   });
 

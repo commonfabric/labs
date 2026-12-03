@@ -9,10 +9,12 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { createTestApp } from "@/lib/create-app.ts";
 import {
   type FakeOAuth2Provider,
   startFakeOAuth2Provider,
 } from "@/test/support/fake-oauth2-provider.ts";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 import { AirtableDescriptor } from "./airtable-oauth/airtable.descriptor.ts";
 import { DiscordDescriptor } from "./discord-oauth/discord.descriptor.ts";
 import { GitHubDescriptor } from "./github-oauth/github.descriptor.ts";
@@ -22,6 +24,7 @@ import type {
   ProviderDescriptor,
   UserInfo,
 } from "./oauth2-common/oauth2-common.types.ts";
+import { oauthStateKey } from "./oauth2-common/oauth2-state.ts";
 import { createProviderRouters } from "./provider-routers.ts";
 import { SpotifyDescriptor } from "./spotify-oauth/spotify.descriptor.ts";
 import { StravaDescriptor } from "./strava-oauth/strava.descriptor.ts";
@@ -63,8 +66,31 @@ describe("provider-routers", () => {
     await storageManager.close();
   });
 
-  function build(descriptors: ProviderDescriptor[]) {
-    return createProviderRouters(descriptors, { runtime: () => runtime });
+  async function build(descriptors: ProviderDescriptor[]) {
+    const routers = await createProviderRouters(descriptors, {
+      authority: () => ({
+        runtime,
+        operatorDid: "did:key:z6MkOperatorForProviderRouterTests",
+        serviceDids: [],
+        readAcl: () => Promise.resolve({ [signer.did()]: "OWNER" }),
+      }),
+      stateKey: await oauthStateKey(signer),
+    });
+    return routers.map((router) => createTestApp(router));
+  }
+
+  /** Sends `router` a POST of `body` to `path`, signed by the space's owner. */
+  function post(
+    router: Awaited<ReturnType<typeof build>>[number],
+    path: string,
+    body: unknown,
+  ) {
+    return firstPartyRequest(router, path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      by: signer,
+    });
   }
 
   // Returns `descriptor` with credentials set and its token and user-info
@@ -87,10 +113,8 @@ describe("provider-routers", () => {
     name: string,
     authCellId: string,
   ) {
-    return router.request(`/api/integrations/${name}-oauth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ authCellId }),
+    return post(router, `/api/integrations/${name}-oauth/login`, {
+      authCellId,
     });
   }
 
@@ -104,23 +128,32 @@ describe("provider-routers", () => {
       `provider-auth-${causeCount++}`,
     );
     const authCellId = JSON.stringify(cell.getAsNormalizedFullLink());
-    const { url } = await (await login(router, descriptor.name, authCellId))
-      .json();
-    const authorizationUrl = new URL(url);
+    const loggedIn = await login(router, descriptor.name, authCellId);
+    const cookie = loggedIn.headers.get("Set-Cookie")!.split(";")[0];
+    const authorizationUrl = new URL((await loggedIn.json()).url);
     const state = authorizationUrl.searchParams.get("state")!;
     const result = await callbackResult(
       await router.request(
         `/api/integrations/${descriptor.name}-oauth/callback?${new URLSearchParams(
           { code: "code", state },
         )}`,
+        { headers: { Cookie: cookie } },
       ),
     );
     await runtime.storageManager.synced();
     return { result, stored: cell.get(), authorizationUrl, router, authCellId };
   }
 
+  /** A serialized link to a fresh cell in the owner's space. */
+  function authCellId() {
+    return JSON.stringify(
+      runtime.getCell(signer.did(), `provider-auth-${causeCount++}`)
+        .getAsNormalizedFullLink(),
+    );
+  }
+
   describe("createProviderRouters()", () => {
-    it("returns a router for each descriptor with credentials and none for one without", async () => {
+    it("returns a router for each descriptor with credentials and none for one without, answering with no CORS headers", async () => {
       await using provider = startFakeOAuth2Provider({});
       const routers = await build([
         { ...GitHubDescriptor, clientId: "", clientSecret: "" },
@@ -128,9 +161,11 @@ describe("provider-routers", () => {
       ]);
 
       expect(routers.length).toBe(1);
-      const response = await login(routers[0], "discord", "{}");
+      const response = await login(routers[0], "discord", authCellId());
       expect(response.status).toBe(200);
-      expect((await login(routers[0], "github", "{}")).status).toBe(404);
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe(null);
+      expect((await login(routers[0], "github", authCellId())).status)
+        .toBe(404);
     });
 
     it("returns no router for a descriptor whose endpoints cannot be resolved", async () => {
@@ -151,7 +186,8 @@ describe("provider-routers", () => {
       ]);
 
       expect(routers.length).toBe(1);
-      expect((await login(routers[0], "discord", "{}")).status).toBe(200);
+      expect((await login(routers[0], "discord", authCellId())).status)
+        .toBe(200);
     });
 
     it("uses the endpoints the metadata document names for those the descriptor omits", async () => {
@@ -181,48 +217,28 @@ describe("provider-routers", () => {
       ]);
     });
 
-    it("returns CORS headers allowing any origin on the provider's routes", async () => {
-      await using provider = startFakeOAuth2Provider({});
-      const [router] = await build([local(DiscordDescriptor, provider)]);
+    for (const action of ["login", "refresh", "logout"]) {
+      it(`refuses the preflight of a cross-origin POST to \`${action}\`, with no CORS headers`, async () => {
+        await using provider = startFakeOAuth2Provider({});
+        const [router] = await build([local(DiscordDescriptor, provider)]);
 
-      const response = await router.request(
-        "/api/integrations/discord-oauth/login",
-        {
-          method: "OPTIONS",
-          headers: {
-            Origin: "https://app.example.com",
-            "Access-Control-Request-Method": "POST",
+        const response = await router.request(
+          `/api/integrations/discord-oauth/${action}`,
+          {
+            method: "OPTIONS",
+            headers: {
+              Origin: "https://app.example.com",
+              "Access-Control-Request-Method": "POST",
+              "Access-Control-Request-Headers": "CF-Request-Proof",
+            },
           },
-        },
-      );
+        );
+        await response.text();
 
-      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-      expect(response.headers.get("Access-Control-Allow-Methods")).toContain(
-        "POST",
-      );
-    });
-
-    it("returns the CORS origin header on a route's own response, and not on another provider's path", async () => {
-      await using provider = startFakeOAuth2Provider({});
-      const [router] = await build([local(DiscordDescriptor, provider)]);
-      const post = (name: string) =>
-        router.request(`/api/integrations/${name}-oauth/login`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Origin: "https://app.example.com",
-          },
-          body: JSON.stringify({ authCellId: "{}" }),
-        });
-
-      const response = await post("discord");
-      expect(response.status).toBe(200);
-      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-
-      const unmounted = await post("github");
-      expect(unmounted.status).toBe(404);
-      expect(unmounted.headers.get("Access-Control-Allow-Origin")).toBe(null);
-    });
+        expect(response.status).toBe(401);
+        expect(response.headers.get("Access-Control-Allow-Origin")).toBe(null);
+      });
+    }
   });
 
   describe("descriptors", () => {
@@ -382,10 +398,8 @@ describe("provider-routers", () => {
       expect(stored.accessToken).toBeUndefined();
       expect(stored.expiresAt).toBeGreaterThan(Date.now());
 
-      await router.request("/api/integrations/google-oauth/logout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ authCellId }),
+      await post(router, "/api/integrations/google-oauth/logout", {
+        authCellId,
       });
       await runtime.storageManager.synced();
       const cleared = runtime.getCellFromLink(JSON.parse(authCellId)).get();

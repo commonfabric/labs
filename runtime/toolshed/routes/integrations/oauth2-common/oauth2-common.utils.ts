@@ -1,6 +1,12 @@
 import { OAuth2Client, type Tokens } from "@cmd-johnson/oauth2-client";
-import type { JSONSchema, Runtime } from "@commonfabric/runner";
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { getLogger } from "@commonfabric/logger";
+import type {
+  Cell,
+  JSONSchema,
+  NormalizedFullLink,
+  Runtime,
+} from "@commonfabric/runner";
 import type { Context } from "@hono/hono";
 
 import type {
@@ -133,24 +139,19 @@ export async function fetchUserInfo(
 //
 
 /**
- * The auth cell named by a serialized link, read under `schema` when the link
- * carries no schema of its own.
+ * The auth cell `link` names, read under `schema` when the link carries no
+ * schema of its own, once its document has been loaded.
  */
 export async function getAuthCell(
   runtime: Runtime,
-  docLink: string,
+  link: NormalizedFullLink | Cell<unknown>,
   schema: JSONSchema,
 ) {
-  try {
-    const parsedDocLink = JSON.parse(docLink);
-    let authCell = runtime.getCellFromLink(parsedDocLink);
-    if (!authCell.schema) authCell = authCell.asSchema(schema);
-    await authCell.sync();
-    await runtime.storageManager.synced();
-    return authCell;
-  } catch (error) {
-    throw new Error(`Failed to get auth cell: ${error}`);
-  }
+  let authCell = runtime.getCellFromLink<Record<string, unknown>>(link);
+  if (!authCell.schema) authCell = authCell.asSchema(schema);
+  await authCell.sync();
+  await runtime.storageManager.synced();
+  return authCell;
 }
 
 // Build the vouched-ingest channel for an OAuth auth cell. Pre-grant-infra the
@@ -170,11 +171,11 @@ function oauthIngestChannel(
 export async function persistTokens(
   runtime: Runtime,
   tokenData: Record<string, unknown>,
-  authCellDocLink: string,
+  link: NormalizedFullLink,
   schema: JSONSchema,
 ) {
   try {
-    const authCell = await getAuthCell(runtime, authCellDocLink, schema);
+    const authCell = await getAuthCell(runtime, link, schema);
 
     // Tokens arrive from the OAuth provider — external bytes deposited into the
     // fabric — so this is a vouched ingest: custodyIngest mints the
@@ -187,18 +188,18 @@ export async function persistTokens(
     return tokenData;
   } catch (error) {
     logger.error("Error persisting tokens:", error);
-    throw new Error(`Error persisting tokens: ${error}`);
+    throw new Error(`Error persisting tokens: ${describeFailure(error)}`);
   }
 }
 
 export async function clearAuthData(
   runtime: Runtime,
-  authCellDocLink: string,
+  link: NormalizedFullLink,
   schema: JSONSchema,
   emptyData: Record<string, unknown>,
 ) {
   try {
-    const authCell = await getAuthCell(runtime, authCellDocLink, schema);
+    const authCell = await getAuthCell(runtime, link, schema);
 
     // Clearing tokens on logout is an operator/user action, NOT external
     // ingest — a governed durable write, but no provenance mark.
@@ -206,7 +207,7 @@ export async function clearAuthData(
     return emptyData;
   } catch (error) {
     logger.error("Error clearing auth data:", error);
-    throw new Error(`Error clearing auth data: ${error}`);
+    throw new Error(`Error clearing auth data: ${describeFailure(error)}`);
   }
 }
 
@@ -234,15 +235,15 @@ export function tokenToGenericAuthData(
 //
 
 export function createCallbackResponse(
+  c: Context,
   result: Record<string, unknown>,
 ): Response {
-  return new Response(generateCallbackHtml(result), {
-    headers: {
-      "Content-Type": "text/html",
-      "Content-Security-Policy":
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
-      "X-Content-Type-Options": "nosniff",
-    },
+  return c.body(generateCallbackHtml(result), 200, {
+    "Content-Type": "text/html",
+    "Content-Security-Policy":
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
   });
 }
 
@@ -250,22 +251,22 @@ export function createLoginSuccessResponse(c: Context, url: string) {
   return c.json({ url }, 200);
 }
 
-export function createLoginErrorResponse(c: Context, errorMessage: string) {
-  return c.json({ error: errorMessage }, 400);
+export function createLoginErrorResponse(
+  c: Context,
+  errorMessage: string,
+  status: 400 | 403 = 400,
+) {
+  return c.json({ error: errorMessage }, status);
 }
 
-export function createRefreshSuccessResponse(
-  c: Context,
-  message: string,
-  tokenInfo: Record<string, unknown>,
-) {
-  return c.json({ success: true, message, tokenInfo }, 200);
+export function createRefreshSuccessResponse(c: Context, message: string) {
+  return c.json({ success: true, message }, 200);
 }
 
 export function createRefreshErrorResponse(
   c: Context,
   errorMessage: string,
-  status: 400 | 401 | 500 = 400,
+  status: 400 | 403 = 400,
 ) {
   return c.json({ error: errorMessage }, status);
 }
@@ -277,7 +278,7 @@ export function createLogoutSuccessResponse(c: Context, message: string) {
 export function createLogoutErrorResponse(
   c: Context,
   errorMessage: string,
-  status: 400 | 500 = 400,
+  status: 400 | 403 | 500 = 400,
 ) {
   return c.json({ success: false, error: errorMessage }, status);
 }
