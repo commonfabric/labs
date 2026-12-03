@@ -2428,7 +2428,8 @@ const newestFirst = <T extends ChatIndexEntry>(entries: readonly T[]): T[] =>
  * other, and a membership recorded later than another for the same room in
  * its place. A direct room's counterpart is the one its membership recorded,
  * or else the one `direct` holds it under, its counterpart's profile is the
- * one recorded with that counterpart, and its title is the one its
+ * one its membership recorded, or else the one `direct` holds with the same
+ * room, and its title is the one its
  * membership recorded, or else, for a standalone room, the title its catalog
  * entry holds. Nothing here reads a room.
  */
@@ -2451,18 +2452,16 @@ const listedEntries = (
     )
   );
   return newestFirst(latest.map((membership): ChatIndexEntry => {
-    const stored = membership.kind === "direct" &&
-        membership.counterpart === undefined
-      ? storedCounterpartOf(direct, membership.room)
-      : undefined;
     const counterpart = membership.kind === "direct"
-      ? membership.counterpart ?? stored
+      ? membership.counterpart ?? storedCounterpartOf(direct, membership.room)
       : undefined;
+    const held = counterpart === undefined ? undefined : direct[counterpart];
     const counterpartProfile = membership.kind !== "direct"
       ? undefined
-      : stored === undefined
-      ? membership.counterpartProfile
-      : direct[stored]?.counterpartProfile;
+      : membership.counterpartProfile ??
+        (held !== undefined && sameRoom(held.room, membership.room)
+          ? held.counterpartProfile
+          : undefined);
     const standalone = catalog[spaceOfLink(membership.room) ?? ""];
     const title = membership.title ?? (
       membership.container === undefined &&
