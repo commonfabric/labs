@@ -82,8 +82,10 @@ second wish, never over the one another session of the user reads (see
 
 Each saved membership lists its room, with what its handler recorded: the
 room's kind, from its `about`, a direct room's counterpart, verified as the
-room's labeled creator, its `since` and opaque `revision`, and its title as the
-handler last read it. A standalone room's catalog membership remains
+room's labeled creator, and that person's profile when the handler knew one
+(the profile a start named, or the creator's first profile on the room's
+roster), its `since` and opaque `revision`, and its title as the handler last
+read it. A standalone room's catalog membership remains
 authoritative: its current catalog state and revision govern listing and
 forgetting, as `effectiveMemberships()` applies them, even when a container
 declares it. Catalog restoration supersedes an older room tombstone; catalog

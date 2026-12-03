@@ -14,6 +14,9 @@ interface ChatIndexEntry {
   /** A direct room's other member, by principal. */
   counterpart?: string;
 
+  /** A direct room's other member, by profile, as a handle; absent for none. */
+  counterpartProfile?: Cell<unknown>;
+
   /** When first listed for this user. */
   since: FabricEpochNsec;
 
@@ -51,6 +54,21 @@ interface ChatIndexEntry {
   profile, because a person can have several profiles, and one conversation with
   a person must not split along them. The manager records the one it verified
   when it created or accepted the room.
+- **`counterpartProfile`** is set only for a direct room, and only when the
+  manager knew a profile of the counterpart's when it recorded the entry: the
+  profile a start named, which it checked is the counterpart's own
+  (`profileOwnerOf()`), for a room this user created; and for a room this user
+  accepted or joined, the first profile the room's roster lists that is the
+  creator's own. It is the profile itself, not the link a request reached it
+  by, so a client can name the room by the person's profile, and compare it
+  with the profile links it holds, without reading the room. It is a handle
+  that declares nothing of the profile, as `room` is: a read of an entry keeps
+  the link and loads nothing in the profile's space, and a client subscribing
+  to entries declares it `{ type: "unknown", asCell: ["cell"] }` as it does
+  `room`. An entry recorded with no profile known, such as one started with a
+  principal alone, has none, and a reader treats it as naming the
+  counterpart by `counterpart` alone. `direct` stays keyed by `counterpart`,
+  so a person's two profiles share one conversation with them.
 - **`since`** is the room's listing time for this user, recorded with its
   membership and preserved across forgetting and restoration: for a room the
   catalog lists when the membership is recorded, the catalog entry's admission
