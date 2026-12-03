@@ -1,7 +1,6 @@
 /** Tests the three line-count policies used by the diff jump list. */
 
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import {
   commentOnlyFiles,
@@ -18,7 +17,9 @@ import {
   languageForFile,
   prepareLanguages,
 } from "../lib/view/languages/language.ts";
+import { plainTextLanguage } from "../lib/view/languages/plain-text/language.ts";
 import { rustLanguage } from "../lib/view/languages/rust/language.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 function contextLines(path: string, lines: readonly string[]) {
   return languageForFile(path).highlightLines(lines.join("\n"), path);
@@ -140,6 +141,49 @@ describe("diffcounts", () => {
     expect(counts.comments.totals).toEqual({ adds: 1, dels: 1 });
   });
 
+  it("discounts Python docstrings, and counts the strings that are not docstrings", async () => {
+    await prepareLanguages([languageForFile("tool.py")]);
+    const diff = [
+      "diff --git a/tool.py b/tool.py",
+      "--- a/tool.py",
+      "+++ b/tool.py",
+      "@@ -1,4 +1,7 @@",
+      " def run(x):",
+      '-    """Old."""',
+      '-    y = """Old."""',
+      '+    """New.',
+      "+",
+      "+    Details, with \\n.",
+      '+    """',
+      '+    y = """New."""',
+      "     return y",
+      "",
+    ].join("\n");
+
+    expect(countsFor(diff).comments.totals).toEqual({ adds: 1, dels: 1 });
+  });
+
+  it("discounts a Python module's docstring, and counts the code that a hunk partway through a file shows after a docstring's end", async () => {
+    await prepareLanguages([languageForFile("tool.py")]);
+    const diff = (start: number) =>
+      [
+        "diff --git a/tool.py b/tool.py",
+        "--- a/tool.py",
+        "+++ b/tool.py",
+        `@@ -${start},5 +${start},5 @@`,
+        ' """',
+        "-old",
+        "+new",
+        " ",
+        " def run(x):",
+        '     """',
+        "",
+      ].join("\n");
+
+    expect(countsFor(diff(1)).comments.totals).toEqual({ adds: 0, dels: 0 });
+    expect(countsFor(diff(12)).comments.totals).toEqual({ adds: 1, dels: 1 });
+  });
+
   it("counts Markdown headings even though they share a display style", () => {
     const diff = [
       "diff --git a/readme.md b/readme.md",
@@ -176,6 +220,35 @@ describe("diffcounts", () => {
     const counts = countsFor(diff);
 
     expect(counts.comments.totals).toEqual({ adds: 0, dels: 0 });
+  });
+
+  it("discounts a SQL block comment that spans hunks, and counts SQL code, in a .sql file read as plain text", () => {
+    const diff = [
+      "diff --git a/query.sql b/query.sql",
+      "--- a/query.sql",
+      "+++ b/query.sql",
+      "@@ -1 +1 @@",
+      "-/* old",
+      "+/* new",
+      "@@ -9 +9 @@",
+      "-old */",
+      "+new */",
+      "@@ -20 +20 @@",
+      "-select 1;",
+      "+select 2;",
+      "",
+    ].join("\n");
+    const plain = {
+      languages: {
+        oldLanguage: plainTextLanguage,
+        newLanguage: plainTextLanguage,
+      },
+    };
+
+    expect(countsFor(diff, [plain]).comments.totals).toEqual({
+      adds: 1,
+      dels: 1,
+    });
   });
 
   it("recognizes fallback comment syntax across supported file families", () => {
@@ -1212,6 +1285,203 @@ describe("diffcounts", () => {
       ).toEqual([false, false, true]);
     });
 
+    it("returns true for a Python docstring that is edited, added, or removed", async () => {
+      const header = ["def run(x):"];
+      const body = ["    return x"];
+      expect(
+        await commentOnly(
+          {
+            path: "edited.py",
+            before: ['"""Old."""', ...header, "    'Old.'", ...body],
+            after: ['"""New."""', ...header, '    """New."""', ...body],
+          },
+          {
+            path: "added.py",
+            before: [...header, ...body],
+            after: [...header, '    """Runs.', "", '    Twice."""', ...body],
+          },
+          {
+            path: "removed.py",
+            before: [...header, '    """Runs.', "", '    Twice."""', ...body],
+            after: [...header, ...body],
+          },
+          {
+            path: "crlf.py",
+            before: ['"""Old."""\r', "x = 1\r"],
+            after: ['"""Old.\r', "\r", '\\x41"""\r', "x = 1\r"],
+          },
+          {
+            path: "inline.py",
+            before: ['def run(): "Old."'],
+            after: ['def run(): "New."'],
+          },
+          {
+            path: "rules.bzl",
+            before: [...header, '    """Old."""', ...body],
+            after: [...header, '    """New."""', ...body],
+          },
+        ),
+      ).toEqual([true, true, true, true, true, true]);
+    });
+
+    it("returns false when a Python string that is not a docstring changes, or code beside a docstring does", async () => {
+      expect(
+        await commentOnly(
+          {
+            path: "value.py",
+            before: ['x = """Old."""'],
+            after: ['x = """New."""'],
+          },
+          {
+            path: "lines.py",
+            before: ['x = """a', 'b"""'],
+            after: ['x = """a', "", 'b"""'],
+          },
+          {
+            path: "bytes.py",
+            before: ["def run():", '    b"Old."'],
+            after: ["def run():", '    b"New."'],
+          },
+          {
+            path: "assigned.py",
+            before: ['"""Doc."""'],
+            after: ['x = """Doc."""'],
+          },
+          {
+            path: "beside.py",
+            before: ['def run(): """Old."""; go(1)'],
+            after: ['def run(): """New."""; go(2)'],
+          },
+          {
+            path: "swallowed.py",
+            before: ['"""Doc."""', "go()"],
+            after: ['"""Doc.', 'go()"""'],
+          },
+        ),
+      ).toEqual(Array(6).fill(false));
+    });
+
+    it("returns true when a Python docstring that is the whole of a body is edited, and false when it is removed or replaced", async () => {
+      const exception = ["class Gone(Exception):", '    """Gone."""'];
+      const nested = [
+        "class Store:",
+        "    def get(self):  # note",
+        '        """Get.',
+        "",
+        '        Again."""',
+        "",
+        "    def put(self):",
+        '        """Put."""',
+        "        go()",
+      ];
+      const without = (lines: readonly string[], ...dropped: number[]) =>
+        lines.filter((_, index) => !dropped.includes(index));
+      expect(
+        await commentOnly(
+          {
+            path: "edited.py",
+            before: exception,
+            after: [exception[0], '    """Gone', "", '    now."""'],
+          },
+          {
+            path: "nested.py",
+            before: nested,
+            after: nested.with(2, "        '''Get one.").with(
+              4,
+              "        Twice.'''",
+            ),
+          },
+          { path: "other.py", before: nested, after: without(nested, 7) },
+          { path: "gone.py", before: exception, after: without(exception, 1) },
+          { path: "inner.py", before: nested, after: without(nested, 2, 3, 4) },
+          {
+            path: "replaced.py",
+            before: [...exception, "x = 1"],
+            after: [exception[0], "    # Gone.", "x = 1"],
+          },
+          {
+            path: "rules.bzl",
+            before: ["def rule():  # note", '    """Makes."""'],
+            after: ["def rule():  # note"],
+          },
+        ),
+      ).toEqual([true, true, true, false, false, false, false]);
+    });
+
+    it("returns true for an empty line added inside a block comment, and false for one added between comments", async () => {
+      expect(
+        await commentOnly(
+          {
+            path: "inside.kt",
+            before: ["/* a", "b */", "val x = 1"],
+            after: ["/* a", "", "b */", "val x = 1"],
+          },
+          {
+            path: "inside.ts",
+            before: ["/** a", "b */", "run();"],
+            after: ["/** a", "", "", "b */", "run();"],
+          },
+          {
+            path: "inside.jsonc",
+            before: ["/* a", "b */", "{}"],
+            after: ["/* a", "", "b */", "{}"],
+          },
+          {
+            path: "inside.html",
+            before: ["<script>", "/* a", "c", "b */", "run();", "</script>"],
+            after: ["<script>", "/* a", "", "b */", "run();", "</script>"],
+          },
+          {
+            path: "between.ts",
+            before: ["// a", "// b", "run();"],
+            after: ["// a", "", "// b", "run();"],
+          },
+          {
+            path: "between.jsonc",
+            before: ["/* a */", "/* b */", "{}"],
+            after: ["/* a */", "", "/* b */", "{}"],
+          },
+          {
+            path: "between.kt",
+            before: ["// a", "// b", "val x = 1"],
+            after: ["// a", "", "// b", "val x = 1"],
+          },
+          {
+            path: "documentation.rs",
+            before: ["/** a", "b */", "fn run() {}"],
+            after: ["/** a", "", "b */", "fn run() {}"],
+          },
+        ),
+      ).toEqual([true, true, true, true, false, false, false, false]);
+    });
+
+    it("returns true for comment lines added to or removed from JSONC, and false for one added to strict JSON or for a changed JSONC value", async () => {
+      expect(
+        await commentOnly(
+          {
+            path: "deno.jsonc",
+            before: ["{", "  // a", '  "x": 1', "}"],
+            after: ["{", "  // b", "  /* c */", '  "x": 1', "}"],
+          },
+          {
+            path: "deno.json",
+            before: ["{", "  // a", '  "x": 1', "}"],
+            after: ["{", '  "x": 1', "}"],
+          },
+          {
+            path: "package.json",
+            before: ["{", '  "x": 1', "}"],
+            after: ["{", "  // a", '  "x": 1', "}"],
+          },
+          {
+            path: "settings.jsonc",
+            before: ["{", "  // a", '  "x": 1', "}"],
+            after: ["{", "  // a", '  "x": 2', "}"],
+          },
+        ),
+      ).toEqual([true, true, false, false]);
+    });
+
     it("returns false for a Rust change inside a raw string that holds comment markers", async () => {
       expect(
         await commentOnly({
@@ -1407,13 +1677,179 @@ describe("diffcounts", () => {
             before: ["{", '  "a": 1', "}"],
             after: ["{", "  // note", '  "a": 1', "}"],
           },
-          {
-            path: "edited.yaml",
-            before: ["# a", "k: 1"],
-            after: ["# b", "k: 1"],
-          },
         ),
-      ).toEqual([false, false, true]);
+      ).toEqual([false, false]);
+    });
+
+    it("returns true for YAML comment lines that are edited, or added or removed between values", async () => {
+      // Every line that starts with `#` is a comment.
+      const sources = [
+        ["# a", "#", "k: 1", "  # indented", "j: 2", "# end"],
+        ["k:", "# a", "  - x", "  # b", "  - y: z", "    # c", "    w: v"],
+        ["- plain", "# a", "- - nested", "  # b", "  - entry"],
+        ["run: |", "  go", "# a", "next: |+", "  text", "# b", "last: 1"],
+        ["run: |+", "  text", "", " # a", "# b"],
+        ["run: >-", "  go", "", "# a", "", "# b", "next: 1"],
+        ["k: a", "", "# a", "", "j: b"],
+        ["k: a # why", "# a", "j: b"],
+        ["k: [", "  # a", "  x,", "  # b", "  y", "  # c", "]"],
+        ["k: {a: b", "# a", ", c: d", "# b", "}"],
+        ["? a", "# a", ": b"],
+        ["a", "# a", "---", "b", "# b", "..."],
+        ["k: &x !t", "  # a", "  value"],
+        ["k: 'one", "  two'", "# a", "j: 1"],
+        ["%YAML 1.2", "# a", "---", "# b", "k: 1"],
+        ["k: one", "  two", "# a", "j: 1"],
+        ["k: one", "  two # why", "# a", "j: 1"],
+        ["a: 1", "b:", "  # a", "  d: 2"],
+        ["k: a", "# a", "  # b", "j: 1"],
+        ["run: |\r", "  go\r", "# a\r", "next: 1\r"],
+      ];
+      const files = sources.flatMap((lines): Side[] => {
+        const without = lines.filter((line) => !/^\s*#/.test(line));
+        return [
+          { path: "added.yaml", before: without, after: lines },
+          { path: "removed.yaml", before: lines, after: without },
+        ];
+      });
+      files.push(
+        {
+          path: "edited.yaml",
+          before: ["# a", "k: 1"],
+          after: ["# b", "k: 1"],
+        },
+        {
+          path: "moved.yml",
+          before: ["steps:", "  # a", "  # b", "  - run: x"],
+          after: ["steps:", "  # c", "  - run: x", "  # d"],
+        },
+        {
+          path: "second.yml",
+          before: ["k: |+", "  a", "# c", "", "j: 1"],
+          after: ["k: |+", "  a", "# c", "# d", "", "# e", "j: 1"],
+        },
+      );
+      const decided = await commentOnly(...files);
+
+      expect(files.filter((_, index) => !decided[index])).toEqual([]);
+    });
+
+    it("returns false for a YAML comment line that ends a scalar early, and for a line that starts with `#` inside a scalar", async () => {
+      // `at` is the index of the line that is added or removed.
+      const sources = [
+        { lines: ["k: a", "  # c", "  b"], at: 1 },
+        { lines: ["k: a", "", "# c", "", "  b"], at: 2 },
+        { lines: ["k: a", "  b", "  # c", "  d"], at: 2 },
+        { lines: ["- a", "# c", "  b"], at: 1 },
+        { lines: ["a", "# c", "b"], at: 1 },
+        { lines: ["? a", "  # c", "  b", ": d"], at: 1 },
+        { lines: ["k: [a", "# c", "b]"], at: 1 },
+        { lines: ["k: [a", "b", "# c", "d]"], at: 2 },
+        { lines: ["k: |", "    a", "  # c", "    b"], at: 2 },
+        { lines: ["k: |", "# c", "  a"], at: 1 },
+        { lines: ["k: |+", "  a", "# c", "", "j: 1"], at: 2 },
+        { lines: ["k: |+", "  a", "# c", "", ""], at: 2 },
+        { lines: ["k: >2+ # why", "  a", "# c", "", "j: 1"], at: 2 },
+        { lines: ["k: |", "  a", "# c", "    ", "j: 1"], at: 2 },
+        { lines: ["run: |", "  a", "  # c", "  b"], at: 2 },
+        { lines: ["run: |", "  # c", "  a"], at: 1 },
+        { lines: ["k: 'a", "  # c", "  b'"], at: 1 },
+      ];
+      const files = sources.flatMap(({ lines, at }): Side[] => {
+        const without = lines.toSpliced(at, 1);
+        return [
+          { path: "added.yaml", before: without, after: lines },
+          { path: "removed.yaml", before: lines, after: without },
+        ];
+      });
+      files.push(
+        {
+          path: "script.yml",
+          before: ["run: |", "  # a", "  go"],
+          after: ["run: |", "  # b", "  go"],
+        },
+        {
+          path: "value.yml",
+          before: ["# a", "k: 1"],
+          after: ["# b", "k: 2"],
+        },
+      );
+      const decided = await commentOnly(...files);
+
+      expect(files.filter((_, index) => decided[index])).toEqual([]);
+    });
+
+    it("returns false for a change to a YAML comment that cloud-init or Helm acts on, and true for one beside it", async () => {
+      const acting: Side[] = [
+        {
+          path: "removed.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["k: 1"],
+        },
+        {
+          path: "displaced.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["# a", "#cloud-config", "k: 1"],
+        },
+        {
+          path: "kind.yaml",
+          before: ["#cloud-config", "k: 1"],
+          after: ["#cloud-config-archive", "k: 1"],
+        },
+        {
+          path: "added.yaml",
+          before: ["k: 1"],
+          after: ["# {{ fail .x }}", "k: 1"],
+        },
+        {
+          path: "edited.yaml",
+          before: ["k: 1 # {{ .x }}"],
+          after: ["k: 1 # {{ .y }}"],
+        },
+      ];
+      const inert: Side[] = [
+        {
+          path: "beside.yaml",
+          before: ["#cloud-config", "# a {{ .x }}", "k: 1"],
+          after: ["#cloud-config", "# b {{ .x }}", "# c", "k: 1"],
+        },
+        {
+          path: "workflow.yml",
+          before: ["k: 1"],
+          after: ["# ${{ github.ref }}", "k: 1"],
+        },
+      ];
+
+      expect(await commentOnly(...acting, ...inert)).toEqual(
+        [...acting.map(() => false), ...inert.map(() => true)],
+      );
+    });
+
+    it("returns false for a comment that gives a YAML block scalar's last line its line break", () => {
+      const decide = (before: string, after: string) =>
+        commentOnlyFiles(
+          [
+            "diff --git a/a.yml b/a.yml",
+            `index ${gitBlobName(before)}..${gitBlobName(after)}`,
+            "--- a/a.yml",
+            "+++ b/a.yml",
+            "@@ -1 +1 @@",
+            "-before",
+            "+after",
+            "",
+          ].join("\n"),
+          [{
+            languages: sideLanguages("a.yml"),
+            oldLines: () => contextLines("a.yml", before.split("\n")),
+            newLines: () => contextLines("a.yml", after.split("\n")),
+          }],
+        );
+
+      expect(decide("k: |\n  a", "k: |\n  a\n# c")).toEqual([false]);
+      expect(decide("k: |\n  a\n", "k: |\n  a\n# c\n")).toEqual([true]);
+      expect(decide("k: |+\n  a", "k: |+\n  a\n# c")).toEqual([false]);
+      expect(decide("k: |-\n  a", "k: |-\n  a\n# c")).toEqual([true]);
+      expect(decide("k: a", "k: a\n# c")).toEqual([true]);
     });
 
     it("returns false for languages whose highlighting marks no comments", async () => {

@@ -5,15 +5,22 @@
  * dispatches them.
  */
 
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { RealmEncodedValue } from "@commonfabric/data-model/codec-realm";
 import { fabricFromRealmValue } from "@commonfabric/data-model/codecs";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
+import { Identity } from "@commonfabric/identity";
 import { getLogger, getLoggerCountsByKey } from "@commonfabric/logger";
 import { RuntimeTelemetry } from "@commonfabric/runner";
+import { verifyFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
+import { describe, it } from "@commonfabric/test-support/test";
 
-import { type CellRef, NotificationType, RequestType } from "@/protocol/mod.ts";
+import {
+  type CellRef,
+  type FetchToolshedRequest,
+  NotificationType,
+  RequestType,
+} from "@/protocol/mod.ts";
 import type { ProcessorRequest } from "@/backends/runtime-processor.ts";
 import { buildProcessor } from "./build-processor.ts";
 
@@ -429,6 +436,106 @@ describe("runtime-processor-delegation", () => {
         processor.handleRequest({ ...upload, body: [1] as never }),
       ).rejects.toThrow("uploadBlob requires bytes as its body");
       expect(edits).toBe(0);
+    });
+  });
+
+  describe("toolshed requests", () => {
+    const apiUrl = new URL("http://toolshed.test/base/");
+
+    /** A processor over a toolshed, and the requests the toolshed received. */
+    async function toolshed(respond: () => Response) {
+      const identity = await Identity.fromPassphrase("fetch-toolshed");
+      const received: Request[] = [];
+      const processor = buildProcessor({
+        identity,
+        runtime: {
+          apiUrl,
+          fetch: (input: URL, init: RequestInit) => {
+            received.push(new Request(input, init));
+            return Promise.resolve(respond());
+          },
+        },
+      });
+      const send = (request: Partial<FetchToolshedRequest>) =>
+        processor.handleFetchToolshed({
+          type: RequestType.FetchToolshed,
+          path: "/api/link-preview/https%3A%2F%2Fa.example",
+          method: "GET",
+          ...request,
+        });
+      return { identity, processor, received, send };
+    }
+
+    it("sends a request the user signed, and returns the response whether or not it succeeded", async () => {
+      const { identity, received, send } = await toolshed(() =>
+        new Response("no", { status: 502 })
+      );
+
+      const { status, body } = await send({
+        path: "/api/ai/voice/transcribe",
+        method: "POST",
+        content: {
+          type: "audio/wav",
+          body: new FabricBytes(new Uint8Array([1, 2])),
+        },
+      });
+
+      expect(status).toBe(502);
+      expect(new TextDecoder().decode(body.slice())).toBe("no");
+      expect(received.map(({ url }) => url)).toEqual([
+        "http://toolshed.test/api/ai/voice/transcribe",
+      ]);
+      expect(received[0].headers.get("Content-Type")).toBe("audio/wav");
+      const { userDid } = await verifyFirstPartyHttpRequest({
+        request: received[0],
+      });
+      expect(userDid).toBe(identity.did());
+      expect(await received[0].bytes()).toEqual(new Uint8Array([1, 2]));
+    });
+
+    it("signs a request with no body", async () => {
+      const { identity, processor, received } = await toolshed(() =>
+        Response.json({})
+      );
+
+      expect(
+        await processor.handleRequest({
+          type: RequestType.FetchToolshed,
+          path: "/api/link-preview/https%3A%2F%2Fa.example",
+          method: "GET",
+        }),
+      ).toMatchObject({ status: 200 });
+      const { userDid } = await verifyFirstPartyHttpRequest({
+        request: received[0],
+      });
+      expect(userDid).toBe(identity.did());
+    });
+
+    it("throws, sending nothing, for a malformed request and for anything but a protected route on the toolshed", async () => {
+      const { received, send } = await toolshed(() => Response.json({}));
+
+      for (const bad of [{ path: 1 }, { method: undefined }]) {
+        await expect(send(bad as never)).rejects.toThrow(
+          "fetchToolshed requires a path and a method",
+        );
+      }
+      await expect(
+        send({ content: { type: "audio/wav", body: [1] as never } }),
+      ).rejects.toThrow("fetchToolshed requires bytes as its body");
+      for (
+        const refused of [
+          { path: "/api/ai/llm", method: "POST" },
+          { path: "/api/ai/voice/transcribe", method: "GET" },
+          { path: "/api/link-preview/../ai/llm" },
+          { path: "https://elsewhere.test/api/link-preview/x" },
+          { path: "//elsewhere.test/api/link-preview/x" },
+        ]
+      ) {
+        await expect(send(refused)).rejects.toThrow(
+          "fetchToolshed admits no such route",
+        );
+      }
+      expect(received).toEqual([]);
     });
   });
 });

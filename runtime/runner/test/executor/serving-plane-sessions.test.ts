@@ -1,7 +1,7 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import type { SessionViewInterest } from "@commonfabric/memory/v2";
+import { describe, it } from "@commonfabric/test-support/test";
 import {
   ServingPlane,
   servingPlaneEndpoint,
@@ -165,6 +165,86 @@ describe("serving-plane-sessions", () => {
           excludePrincipal: service,
         }),
       ).toBe(true);
+    } finally {
+      await plane.close();
+      bridge.close();
+      channel.port1.close();
+      channel.port2.close();
+    }
+  });
+
+  it("counts no session its client closed as live, and reads no demand share for it, before its expiry", async () => {
+    // The server keeps such a session resumable until its expiry, but no
+    // longer as demand, and the detach it reports says so.
+
+    const channel = new MessageChannel();
+    const endpoint = servingPlaneEndpoint(channel.port1);
+    const plane = new ServingPlane(endpoint);
+    const bridge = new PortEndpoint<
+      BridgeRequests,
+      BridgeNotices,
+      PlaneRequests,
+      PlaneNotices
+    >(channel.port2, () => {});
+    const now = Date.now();
+    using _now = stub(Date, "now", () => now);
+    endpoint.onRequest("host.stats", emptyServingLoopStats);
+    const service = "did:key:z6MkPlaneSessionService";
+    const read: string[][] = [];
+    bridge.onRequest("server.demandForSessions", ({ sessionIds }) => {
+      read.push(sessionIds);
+      return [];
+    });
+    try {
+      for (const sessionId of ["closed", "dropped"]) {
+        bridge.notify("observer.sessionChanged", {
+          event: {
+            kind: "opened",
+            space,
+            sessionId,
+            principal: "did:key:z6MkPlaneSessionClient",
+          },
+        });
+      }
+      // The session whose connection dropped is the control: detached with no
+      // close, it stays live and demand until its expiry.
+      bridge.notify("observer.sessionChanged", {
+        event: {
+          kind: "detached",
+          space,
+          sessionId: "closed",
+          expiresAt: now + 30_000,
+          closed: true,
+        },
+      });
+      bridge.notify("observer.sessionChanged", {
+        event: {
+          kind: "detached",
+          space,
+          sessionId: "dropped",
+          expiresAt: now + 30_000,
+        },
+      });
+      await bridge.request("host.stats", null);
+
+      await plane.server.demandForSpace(space, { excludePrincipal: service });
+      expect(read).toEqual([["dropped"]]);
+      expect(
+        plane.server.hasLiveSessionsForSpace(space, {
+          excludePrincipal: service,
+        }),
+      ).toBe(true);
+
+      bridge.notify("observer.sessionChanged", {
+        event: { kind: "removed", space, sessionId: "dropped" },
+      });
+      await bridge.request("host.stats", null);
+
+      expect(
+        plane.server.hasLiveSessionsForSpace(space, {
+          excludePrincipal: service,
+        }),
+      ).toBe(false);
     } finally {
       await plane.close();
       bridge.close();

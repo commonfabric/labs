@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import {
@@ -12,6 +11,7 @@ import {
 } from "@commonfabric/pattern-index/client";
 import type { PatternIndexFetch } from "@commonfabric/pattern-index/http-fetch";
 import { MAX_PROOF_CHAIN_LENGTH } from "@commonfabric/memory/v2/session-open-auth";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const signer = await Identity.fromPassphrase("cf-harness pattern-index client");
 
@@ -628,6 +628,26 @@ describe("PatternIndexClient", () => {
     expect(JSON.parse(requests[1].body)).toEqual({ text: "expenses" });
   });
 
+  it("asks for standalone patterns only when the caller does", async () => {
+    const { client, requests } = createClient([
+      jsonResponse({ results: [] }),
+      jsonResponse({ results: [] }),
+      jsonResponse({ results: [] }),
+    ]);
+    await client.searchPatterns({ text: "notes", standalone: true });
+    await client.searchPatterns({ text: "notes", standalone: false });
+    await client.searchPatterns({ text: "notes" });
+    expect(JSON.parse(requests[0].body)).toEqual({
+      text: "notes",
+      standalone: true,
+    });
+    expect(JSON.parse(requests[1].body)).toEqual({
+      text: "notes",
+      standalone: false,
+    });
+    expect(JSON.parse(requests[2].body)).toEqual({ text: "notes" });
+  });
+
   it("sends only the listPatterns filters the caller supplied", async () => {
     const { client, requests } = createClient([
       jsonResponse({ patterns: [], eventTypes: {} }),
@@ -940,6 +960,17 @@ describe("PatternIndexClient", () => {
         body: { did: "did:key:z6Mk" },
       },
       { fn: "whoami", call: (c) => c.whoami(), body: {} },
+      { fn: "listEmailAccess", call: (c) => c.listEmailAccess(), body: {} },
+      {
+        fn: "listEmailAccess",
+        call: (c) => c.listEmailAccess({ status: "allowed" }),
+        body: { status: "allowed" },
+      },
+      {
+        fn: "decideEmail",
+        call: (c) => c.decideEmail({ email: "a@example.com", allow: true }),
+        body: { email: "a@example.com", allow: true },
+      },
       {
         fn: "setPatternHidden",
         call: (c) =>

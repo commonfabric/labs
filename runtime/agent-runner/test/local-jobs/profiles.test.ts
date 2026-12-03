@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import {
   type LocalJobNarrowing,
@@ -7,6 +6,7 @@ import {
   narrowLocalJobProfile,
   readLocalJobProfiles,
 } from "../../src/local-jobs/profiles.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 /** A profile as a host file states it. */
 const ASK = {
@@ -80,6 +80,17 @@ describe("local-jobs/profiles", () => {
         taskRole: "context",
         retry: "never",
       });
+    });
+
+    it("retains file delivery only on profiles that select it", async () => {
+      const profiles = await read({
+        normal: ASK,
+        build: { ...ASK, taskDelivery: "file" },
+      });
+      expect(profiles.get("normal")).not.toHaveProperty("taskDelivery");
+      expect(profiles.get("build")?.taskDelivery).toBe("file");
+      await expect(read({ bad: { ...ASK, taskDelivery: "/some/path" } }))
+        .rejects.toThrow("taskDelivery");
     });
 
     it("reads a command endpoint that names no relevant commands as naming none", async () => {
@@ -191,6 +202,24 @@ describe("local-jobs/profiles", () => {
 
     it("reads a fabric session, a pattern index and subagent profiles", async () => {
       expect((await read({ carry: CARRY })).get("carry")).toEqual(CARRY);
+    });
+
+    it("reads a fabric session whose observation policy admits the owner's unscreened data", async () => {
+      const admitting = {
+        ...CARRY,
+        fabric: { ...CARRY.fabric, admitsUnscreened: true },
+      };
+      expect((await read({ carry: admitting })).get("carry")).toEqual(
+        admitting,
+      );
+      expect(
+        (await read({
+          carry: {
+            ...CARRY,
+            fabric: { ...CARRY.fabric, admitsUnscreened: false },
+          },
+        })).get("carry"),
+      ).toEqual(CARRY);
     });
 
     it("publishes to the pattern index unless the file says not to", async () => {
@@ -338,6 +367,11 @@ describe("local-jobs/profiles", () => {
         "a relative identity key",
         { ...CARRY, fabric: { ...CARRY.fabric, identityKeyPath: "id.key" } },
         "`fabric.identityKeyPath`",
+      ],
+      [
+        "a grant of unscreened data that is not true or false",
+        { ...CARRY, fabric: { ...CARRY.fabric, admitsUnscreened: "yes" } },
+        "`fabric.admitsUnscreened`",
       ],
       [
         "a pattern index that is not a URL",

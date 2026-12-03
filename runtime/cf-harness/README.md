@@ -174,8 +174,14 @@ What works today:
   - `browser` (structured browser control for the browser subagent profile only,
     executed by a browser host attached to the run or else through the Browser
     Access lease; see [A browser host](#a-browser-host))
+    - `browser_sessions`, `browser_act`, `ask_agent`, and `loom_search_released`
+      (the main agent's, in a run with browser sessions), and `browse`, `page`,
+      and `answer` (its browsing subagents'); see
+      [Browser sessions](#browser-sessions)
   - `read_file`
   - `view_image`
+  - `pattern_preview` (explicit root-job grant with a native service observation
+    and prepared preview mounts)
   - `web_fetch` (explicit parent allowlist or `web_fetch` subagent profile only)
   - `read_skill_resource`
   - `run_skill_script` (a registry skill's script, or an acquired skill's, named
@@ -1360,6 +1366,15 @@ executes. With no policy named, it uses the one at
 the only default of a named `runsc`; the store's own `policy.json` is a default
 of the runtime macOS defaults to and of no other.
 
+A pattern author granted `pattern_preview` gets an offline Toolshed and two
+browsers for the lifetime of its root job. Its input and artifact transfers run
+in the author's normal enforcing sandbox. The host can release a complete worker
+reply only after a live observation from its dedicated sentry confirms that the
+guest has remained public. Compatible source updates retain the piece's state.
+Deploying again opens a fresh piece in the same space. The model can read saved
+screenshots with `view_image`. The worker requires the prepared pattern-build
+package cache and a native runtime with `state --cfc-service-observation`.
+
 `bash` takes an optional `session`, in a run whose CFC enforcement mode allows
 one and whose network is not `pasta`'s, which Linux's default network is
 (above). A call that names a session executes in a container the harness keeps
@@ -1753,14 +1768,12 @@ That reduction is what makes the fabric-side read safe to allow. The schema a
 piece declares was authored by someone other than this run — quite possibly a
 person — and prose, values, and definition names do not cross the line at all.
 
-**Property names are the residual channel, accepted deliberately.** They are
-author-chosen text, and after the reduction above they are the only such text in
-the output. They cross because they have to: an agent handed a reference cannot
-write a line of code over the data without the names of its fields, which is the
-entire purpose of this tool. So the honest statement is not that no authored
-text crosses, but that exactly one kind does — the kind that carries structure —
-and that a reader of a reported schema should treat property names as coming
-from whoever wrote the schema.
+**Property names are the residual channel.** They are author-chosen text, and
+after the reduction above they are the only such text in the output. An agent
+needs the names of the fields to write code over the data, and nothing stops the
+author of a schema from putting other text in a name. That is an open problem. A
+reader of a reported schema should treat property names as coming from whoever
+wrote the schema.
 
 Being the one channel that crosses, they are also the one channel that is
 bounded. At most 200 properties of a single object are named, a property name
@@ -2047,7 +2060,7 @@ The corpus has two kinds of entry, with different purposes and evidence:
 | Entry                 | What to build                                                                                                                                                                                                                            | How to seed and evaluate it                                                                                                                                                                                                                          |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Raw composable reader | One deliberately plain reader per connector store, described by the table and columns it reads. Return reusable rows, readiness and errors; keep the reader independent of a particular person's question. These readers fill the index. | Verify the table and column contract against the connected store, check a settled read, and publish the reusable source with an accurate description and hashtags. Use the curated primitive seeder for readers under `patterns/product/primitives`. |
-| Human-facing piece    | Start from a question a person actually has. Ben guides the question and the useful result; compose indexed readers where they fit.                                                                                                      | Build through a guided harness run, open the resulting piece, verify its settled output answers that question, and have a human rate the published pattern. A model's own vote is not human review.                                                  |
+| Human-facing piece    | Start from a question a person actually has. A human guides the question and the useful result; compose indexed readers where they fit.                                                                                                  | Build through a guided harness run, open the resulting piece, verify its settled output answers that question, and have a human rate the published pattern. A model's own vote is not human review.                                                  |
 
 Run the primitive seeder from `runtime/cf-harness` with the Fabric and index
 settings configured. `deno task seed-pattern-index --dry-run --only <name>`
@@ -2657,6 +2670,25 @@ declares it to the space server, whose runtime reads under it for every run
 served as that session — a server too old to record a session's ceiling is
 refused rather than trusted to bound anything.
 
+Beside the ceiling, a run may carry an observation policy that admits caveat
+kinds (CFC §18.3): `--admit-caveat-kinds`, a JSON array of caveat kind URIs,
+given only with `--max-confidentiality`. A Loom retrieval row or a command's
+answer reaches the model when each of its clauses fits the ceiling or is made up
+of caveats alone, one of them of a listed kind, whatever that caveat's source. A
+clause that also offers a principal answers to the ceiling alone, and one
+bearing the read-failed marker stays withheld. The caveat stays on the label:
+admission is not discharge. The harness's other measurements against the ceiling
+(a browser host's page, `view_image`, an image review's parent context, a
+child's return referent) apply the ceiling alone. The policy changes nothing the
+session's runtime reads, since cells and queries are bounded by the ceiling
+alone. A run manifest's ceiling and a loom read-ceiling record admit no kind, so
+meeting either leaves none admitted. The kinds are recorded in
+`fabricSessionCfc` as `readCaveatKinds`, a resume under other kinds is refused
+like one under another ceiling, and a delegated child runs under its parent's
+policy. What a tool call may do does not depend on the policy: its effect and
+the task's prompt-slot binding decide that, so writes, external deliveries and
+unknown effects still need a direct command under the enforce modes.
+
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an
 optional `resultSchema`. An `inputs` string value that is a whole-string
@@ -3141,14 +3173,30 @@ pending user message continues the run instead. A later valid submission
 replaces the earlier result. A turn with neither words nor a tool call gets one
 host notice asking for the submission when a turn that still offers tools
 follows it; a second such turn, or one with no such turn after it, fails the
-run. This is the way that works under every enforcement mode and prompt-slot
-role — under `enforce-strict`, a run whose prompt is bound as `context` or
-`quote` is refused `bash`, `edit_file`, and `write_file`, and so cannot write
-the file itself. A run that does hold such a tool may still write the file
-directly; both ways end at the same path. With `--allow-tool`, name
-`submit_result` alongside the run's other tools. The schema and host path are
-retained in run state, so a resumed root run keeps the same result contract
-without repeating the command-line flags; a conflicting restatement is refused.
+run. A turn with words and no tool call, in a run that offers `submit_result`
+and holds no result (no file at the path, where an accepted submission is
+written), gets one host notice of its own when a turn that still offers tools
+follows it: it says a structured result is required and none has been accepted,
+and asks the model to submit its last message if that is its answer and
+otherwise to finish the task and then submit. A run that still owes an
+`assign_slug` gets the piece-output notice for that turn instead, and that turn
+does not end it. A pending `takeMessages` message answers the turn in place of
+the notice. Otherwise that turn ends the run, as does a second such turn after
+the notice, and the post-run validation then reads no structured result. The
+blank-turn and result notices are each given at most once per prompt-loop
+invocation, independently of each other, so the two add at most two turns, and
+both count against the run's model-turn budget. A notice is fixed host text that
+repeats nothing the run read and records no observation, so it leaves the run's
+CFC labels as they were; it is turn-local, so a continuation's history leaves it
+out. A child run is never offered `submit_result` and never gets this notice.
+This is the way that works under every enforcement mode and prompt-slot role —
+under `enforce-strict`, a run whose prompt is bound as `context` or `quote` is
+refused `bash`, `edit_file`, and `write_file`, and so cannot write the file
+itself. A run that does hold such a tool may still write the file directly; both
+ways end at the same path. With `--allow-tool`, name `submit_result` alongside
+the run's other tools. The schema and host path are retained in run state, so a
+resumed root run keeps the same result contract without repeating the
+command-line flags; a conflicting restatement is refused.
 
 The system prompt includes the complete result schema for both batch and
 operator runs, whether the result is submitted through the tool or written to
@@ -3181,6 +3229,18 @@ The `delegate_task` descriptor a run offers lists only the profiles the run
 allows. A delegation to another profile is refused, and recorded among the run's
 failures as `subagent_profile_not_allowed`; the model reads the refusal and the
 run goes on, so that kind is never the run's `primaryFailure`.
+
+The `image-review` profile takes an ordered list of `imageOutputIds` from
+earlier `view_image` calls in the same run. Each ID names the exact pixels
+released by the sandbox and attached to the author's turn. Give the child a goal
+describing those frames and optional author-visible supporting text in
+`context`. It receives them on its first turn, has no tools and returns prose in
+`subagent.summary`. The harness checks the child's confidentiality against the
+author's prior observations and configured read ceiling before releasing the
+reply. An opaque or truncated image read supplies no frame. An image shown
+without a CFC receipt in observe or disabled mode is ineligible. The default
+profile still accepts a caller's `returnSchema` for closed choices such as focus
+and frame.
 
 The browser profile is the only path to the `browser` tool. The tool drives the
 host `agent-browser` CLI one structured action per call, while the parent still
@@ -3280,13 +3340,15 @@ deno task run -- \
 ### A browser host
 
 A run may instead have a browser host attached: a trusted component, such as the
-Weaver, that owns a web engine, shows its page to the owner, and executes the
-`browser` tool's operations in the one session it holds for the run. The
-protocol is `src/contracts/browser-host.ts` (`HarnessBrowserHost`), and the
-tool's host backend is `src/tools/browser-host-backend.ts`. The interactive chat
-service takes a host per turn (`startTurn`'s `attached.browserHost`), which is
-how the console's [browser host routes](console/README.md#browser-hosts) reach
-it.
+Weaver, that owns a web engine, shows its pages to the owner, and executes the
+`browser` tool's operations in the run's unnamed session. The protocol also lets
+a run open further sessions, each either read-only or locked to one site.
+Operations on different sessions run concurrently, and operations on one session
+run in order. The protocol is `src/contracts/browser-host.ts`
+(`HarnessBrowserHost`), and the tool's host backend is
+`src/tools/browser-host-backend.ts`. The interactive chat service takes a host
+per turn (`startTurn`'s `attached.browserHost`), which is how the console's
+[browser host routes](console/README.md#browser-hosts) reach it.
 
 With a host, the tool offers more than a lease does, and the model is offered
 the host's descriptor rather than the lease's: `back`, `forward`, `reload`,
@@ -3705,6 +3767,312 @@ Current caveat:
     the checkout default; a run that resolves neither refuses the flag
   - skill preload is not supported with `--resume-run`
   - dynamic `load_skill` activation is still planned
+
+### Browser sessions
+
+A job whose browser host keeps sessions browses in those instead of through
+browser children. Such a host, such as the Weaver, declares
+`browserHost: {"sessions": true}` and holds any number of browser sessions for
+the run, each a web view with storage of its own. The agent runner chooses once,
+as a job starts, and for a host that declares no sessions, or a job whose
+command host does not name the person, a job runs as
+[A browser host](#a-browser-host) describes. Operations on different sessions
+run concurrently, and operations on one session run in order. The protocol is
+`src/contracts/browser-host.ts` (`HarnessBrowserHost`). A job that browses in no
+session, since it is not plainly on the web or holds no consent, has no browser.
+A console turn never browses in sessions.
+
+A session is of one of two kinds:
+
+- A **read-only** session keeps nothing: no cookie is stored or sent, and no
+  page can read what an earlier page stored. It may visit any site.
+- A **locked-down** session is bound to one https site, a scheme and registrable
+  domain such as `https://shop.example`, when it opens, and may hold the
+  person's sign-in there. The host refuses to open an address on another site.
+  When the page itself goes to another site, the session is **away** until it
+  comes back, and while away it reports no address, no title and no text.
+
+The host computes every site; the harness only compares the strings it reports.
+
+The agents of such a run have fixed roles, and each role's tools are decided in
+code (`src/browsing/`, and the tools named below):
+
+- The **main agent** never sees a page. It opens, lists, locates, closes and
+  signs in sessions, and hands their pages to the person, with
+  `browser_sessions`; asks agents questions with `ask_agent`; acts on a
+  locked-down session with `browser_act`; and searches the person's data for a
+  value to enter on a site with `loom_search_released`. It holds no tool that
+  reads a page, none that reaches the web outside a session, and none that reads
+  the person's data: a run that browses offers only the tools
+  `BROWSING_RUN_TOOL_IDS` (`src/contracts/tool-descriptor.ts`) lists. So it has
+  no shell, script or file tool, since a sandbox with no network still reaches a
+  host's mounted directories and the file queue of its data broker. Of the
+  host's data, it reads only what `loom_search_released` releases. It delegates
+  to no other subagent. A tool result outside the browsing tools that carries
+  the unscreened prompt-injection caveat is withheld from it as
+  `observation_refused`. Among the browsing tools' results, that caveat reaches
+  it only beside a site: one a typed answer names, or behind a URL reference, or
+  where a session is.
+- A **research agent** reads the web with `browse`, which has every operation
+  except `handoff`, including `evaluate` (a script in the page), on the one
+  read-only session the main agent handed it. It opens no session and closes
+  none.
+- A **logged-in agent** reads one locked-down session with `page`, which can
+  `snapshot`, `get`, `screenshot`, `scroll`, `wait` and `describe`, and nothing
+  that changes the page. It learns the session's address only as a URL
+  reference, waits for a ref or a load state but never for an address, and
+  scrolls, which sends the site what it holds, only once the page on the site
+  loaded over verified TLS.
+- A **reader** is a logged-in agent whose question holds something released to
+  its session's site, as any question does once the main agent has searched. It
+  cannot scroll, since the page observes a scroll.
+- A **checker** is a logged-in agent, started fresh, that judges one proposed
+  action on its session. The **consent checker** has no session; it judges
+  whether a goal falls within the person's consent.
+
+`locate` asks the host where a session's page is, after waiting for a load state
+if the main agent names one: whether a locked-down session is away, on which
+site, and the address the session committed, as a URL reference, under the
+session's label and within the main agent's ceiling. A reference a locked-down
+session minted opens only in that session; one a read-only session minted opens
+in any session, a new one included. An address on a host with no site goes
+nowhere. `open` names a session's site under the label of how it was chosen:
+nothing for an address the main agent wrote, and a reference's label for a site
+the reference chose. `list` names each session that the scope's main agents
+opened and did not close, from the harness's own record, since what became of
+one depends on its page: it carries the task's words and the caveats of the main
+agent's context at each opening and closing. Sessions open and close only while
+that context holds no account data and nothing released to a site, and `close`
+only when what it holds may go to a locked-down session's site, or, for a
+read-only session, to any site.
+
+Every subagent finishes only by calling `answer` with a value that matches the
+schema its asker gave (`src/browsing/typed-answer.ts`): a boolean, a number, a
+calendar date, one string of a list the asker supplied, a site, a URL reference,
+or a node reference, or a record of these, or a list of at most 50. One answer
+holds at most 50 sites, URL references among them. Free text is never an answer.
+A value that does not match is refused and the agent tries again; an agent that
+ends in words is told once to answer, and then counts as having given no answer.
+A site must be one a result reported to the agent. A URL reference is a token
+the agent's own `get url` gave it, which reaches the asker as the same token,
+whose holder sees the site and never the address. A node reference is accepted
+only from a logged-in agent, only after the host describes the element on that
+agent's session, and reaches the asker as a token bound to that session. A
+string from the asker's list comes back as the asker spelled it.
+
+A research agent is asked nothing while the main agent's context holds anything
+of the person's accounts or data, and a logged-in agent nothing that holds
+another site's, nor anything of the person's before its page on its site loaded
+over verified TLS. No agent starts when what its question tells is above its
+ceiling. A subagent starts with the main agent's context, and a reader, checker
+or consent checker with the labels of the hits or values its question shows as
+well, so its answer carries them whether or not it reads a page.
+
+An action on a locked-down session (`src/browsing/actions.ts`) is performed only
+after each of these steps passes, in order, and the main agent is told which
+step refused and never why a checker did:
+
+1. **Code checks.** The session is locked-down, and, but for an `open`, not
+   away. The node reference names an element of that session. What the action
+   sends the site may go there: the main agent's context, joined with the labels
+   of the value and the node reference, holds nothing but page caveats, the
+   task's words, and the person's account data, released values or addresses for
+   that site. Sending the person's data needs the session's page on its site to
+   have loaded over verified TLS. A value is a number, a calendar date, text the
+   main agent composed, or a value reference released to that site.
+2. **Consent.** The consent checker finds the goal and the whole action within
+   the person's consent, each request of theirs counting by its own words, so
+   that a reply of "yes" covers nothing: it is shown the operation, the site,
+   the address or a URL reference's site, and the value.
+3. **Describe.** The host describes the target, and code picks the checkers: the
+   goal checker always, and for an elevated action the scam and side-effect
+   checkers too, on different model families where the provider offers more than
+   one. Every action is elevated except a number or date typed into a plain text
+   field, outside any form that has a password, one-time-code or card field, by
+   a main agent that holds nothing released to a site.
+4. **Checkers.** The checkers run at once. The goal checker passes the action by
+   answering true, and the scam and side-effect checkers by answering false.
+
+Each action's receipt holds the digests of what the consent checker judged and
+of what the checkers judged, with an identifier no other action shares. No
+action a checker judges is taken on a page no checker may read. A refusal
+carries the label of what decided it: the session's page, or what the checkers
+read. So does an action, sign-in or hand-off that happened, which reports
+nothing of the cookies a sign-in copied. Both are told in words the harness
+fixes, so they drop the injection caveat and are marked `InjectionSafe`. What
+the main agent may not observe it does not learn, not even which step refused:
+it is told only that its ceiling does not admit why, under the label of what it
+may not. An agent that may not observe a session learns nothing else of it, the
+host's refusals included, and the host is not asked.
+
+An `open` on the session's site needs the first two steps, and every checker
+when what it sends holds something released to the site, and then not while the
+session is away. Opening a locked-down session needs the code checks and the
+consent checker, which is shown its site or address and its purpose; opening a
+read-only one needs the main agent's context to hold nothing of the person's,
+since the session sends its sites everything the agent knows. A sign-in has no
+target, so it skips the third step and is always elevated; it copies the
+person's cookies and local storage for the site from their own Weaver profile
+(`weaver-profile`), or first asks them to sign in there (`owner`). A hand-off is
+checked as a sign-in is, before the person is asked to act on the page themself,
+for one of the host's reasons (`sign-in`, `one-time-code`, `challenge`,
+`choice`); it ends when they say they are done or decline, or with the run. The
+host asks in its own words. No agent of the run uses the session until they
+answer, and once they decline, they are not asked for a hand-off on that site
+again in the run. A sign-in from `owner` is asked for in the same way. It is how
+a run gets past what it never does itself, such as paying in another site's
+frame, and it is asked for while the page is still on the session's site and
+shows no frame of a site where the person's state may be.
+
+The person's consent, an intent over their own words and the standing grant of
+the want the job runs, comes from the job, never from a dialog. The runner reads
+it only for a job whose host keeps sessions and whose `context` names the
+person, and any other job's `context` is as it was before sessions. The agent
+runner mints the intent. When the command host vouches that a job's task is
+exactly what the person typed or accepted, with
+`context.directCommand:
+{ person }`, the runner records an intent
+`{ id, person, promptDigest,
+mintedAt }`, the digest being the SHA-256 of the
+task, and gives the run its id as `authorizedBy`. It reads the standing grant
+and the person's DID from the job's `context` (`standingGrants`, `person`),
+refuses a context that names an intent itself, and shows the model none of them.
+A run without consent does not browse. A follow-up the person sends is a gesture
+as their first prompt is: a message carrying
+`context:
+{ directCommand: { person } }` gets an intent minted over its words,
+and the runner refuses a message `context` of any other shape. A message
+delivered to a running job adds its intent to the run's consent from the turn it
+arrives, and one that opens a follow-up job is that job's intent. The follow-up
+job inherits neither the earlier job's intent nor its grant. The consent checker
+is shown each request, in order, and the grant's text.
+
+Whether a run browses is decided once, before it starts, from the person's words
+and nothing else of theirs (`isBrowsingTask` in `src/browsing/browsing-task.ts`,
+a strict rule apart from the ones that orient a run). A run with a browser host
+browses when the person consented to its words, the words hold a sign that they
+ask for the web (an address, a domain, a site's name, a word such as "online",
+or a request that opens with an act such as "buy"), and they hold no sign of the
+person's own: themself, their data on this device, or what others told them.
+What a site they name keeps for them, such as their orders, is not such a sign.
+When the rule is unsure, the run is ordinary: it holds no browsing tool, and is
+as a run without a host. A job that browses is given its task and the harness's
+own instructions, and none of the job's instructions, context, pieces,
+attachments, result schema, tags, domains or depth, nor an ordinary run's
+transcript, since nothing labels them. Its tools are the same for every job, its
+result is its final answer's text, and its workspace is shared with no job that
+does not browse. A message to it is delivered only when the person consented to
+it and the rule lets it follow; otherwise it waits and opens a follow-up job.
+
+A follow-up to a job that browsed inherits its sign of the web. When its words
+would not browse without that, it holds the job's transcript and labels, if the
+two are for the same person in the same browsing scope and the transcript is all
+labeled. Otherwise it starts with the earlier prompts of the conversation's jobs
+that browsed in the scope. An ordinary job after one that browsed goes on from
+the nearest ordinary job before it. The run state records whose browsing a run
+does and in which scope (`browses`), and the harness refuses to continue a run
+across that, or to resume one that browsed. A browsing job's report keeps the
+label of all its run read, as `resultLabel`.
+
+The words the person gives a run are theirs: the run's model context holds each
+prompt and message, from before the model reads it, as `User(<person>)` with the
+alternative
+`Resource{class="browser-task", subject=<person>, scope.browsingScope}`, which
+every site a session of that browsing scope contacts may receive. The browsing
+scope is the want the job runs, or else its conversation's first job, and every
+agent of the run may observe the task's words.
+
+Every result carries CFC labels (`src/cfc-browsing.ts`), pending rulings in the
+CFC specification's §13.13.19. For each site of the page, a result carries the
+unscreened prompt-injection caveat and the prompt-influence caveat, sourced to
+`WebPage(<site>)`. A result also carries its session's label, which only grows:
+the task's words and the caveats of everything sent to the session, and, for a
+locked-down one, from the moment it may hold the person's state,
+`Resource{class="web-account-data", subject=<person>, scope.site=<bound site>}`.
+That moment is the start of a sign-in or a hand-off, of an operation that sends
+account data or a released value, of an input that enters a value or is aimed at
+a form with a password, one-time-code or card field, or of the person's own
+input or a credential request in the session, which the host reports as
+`account`; or a later job's finding the session left open. Until then the
+session shows what a stranger would see. Page content with a frame of another
+site where the person's state may be, by the host's report, carries that site's
+account data too, so no agent of the session's site reads it. The agent runner
+keeps the record of a browsing scope, its open locked-down sessions and their
+labels, for the scope's later jobs. It keeps 100 of a person's records, and any
+more that jobs hold, those with an open session first and then those last
+written, each up to 2^20 characters of JSON; a later job of a scope whose record
+was dropped starts with no session. A typed answer carries the label of
+everything its agent read; an answer whose every path is inert, which is every
+answer without a site or a URL reference (whose holder learns its site), drops
+the injection caveat and is marked `InjectionSafe`, and keeps the influence
+caveat. Beyond page caveats, which answer to what an agent may read rather than
+to its ceiling, each agent's ceiling admits the task's words, and the person's
+account data and released values on its own sites, and nothing else of the
+person's. The main agent's sites, for both, are all sites; a logged-in agent's
+are its own session's, for account data; a reader's, a checker's and a consent
+checker's are their own, for both; and a research agent has none. A result the
+agent may not observe is reported as having run, with nothing of the page.
+
+`loom_search_released` searches the person's data for something to enter on one
+locked-down session's site. `loom search` returns each hit with its label and
+the facts the command host vouches for, and never learns the site. The harness
+then runs the declassifiers in `src/browsing/declassifiers.ts` over those facts,
+as trusted code, under that consent:
+
+- `my-identity` releases one of the person's own email addresses or phone
+  numbers.
+- `site-correspondence` releases mail from the site itself, which passed DMARC
+  aligned with a sender's domain on that site and is not from a free mail
+  provider or a shared platform; or, when the mail names one number as a code
+  and holds no other that may be it, the code alone. It also releases a one-time
+  code from a text message the person received, when the message binds the code
+  to the site in the form WebOTP defines.
+- `called-for` releases the person's own postal address when an intent's words
+  plainly ask for delivery. A standing grant's words call for nothing.
+
+A sender's site comes only from the browser host's `site-of`, asked only about
+hits that could be released. When the host cannot answer, those hits are
+withheld. A released hit keeps each clause that is the person's alone with
+released-to-site as one more alternative, and keeps its caveats. Text another
+party wrote also gains both page caveats. Its integrity holds `ReleaseDecided`,
+which names the declassifier, the site, a digest of what was released, and the
+consent: an intent, or `want:<id>` for a standing grant. A hit with any other
+clause, with no label, or with no clause of the person's data is withheld.
+Withheld hits leave no trace in the result, except that they can take places
+among the hundred hits search gives. A hit's value is entered, or handed to a
+reader, only in a run that holds that consent. Only a reader reads a hit's text.
+Each hit reaches the main agent as a value reference, with its kind and
+declassifier, which are words the harness fixes. The harness reports as missing
+each source a declassifier reads that the search's per-source status does not
+show as answering. That status never reaches the main agent, nor do the command
+host's words when a search fails. Every answer, a failure included, carries a
+clause released to the site for what it tells, and every clause of the hits
+searched that is not the person's alone, so a main agent that has searched for a
+site acts only on that site from then on, and an answer with someone else's data
+in it, or an unlabeled hit, is withheld whole.
+
+The run records receipts (`src/contracts/browsing-receipt.ts`) through the
+embedder's callback: each subagent it starts, with its role, session, question
+(unless that quotes a released value) and schema; each answer, with its value
+when the main agent's ceiling admits it; and each proposed action, sign-in,
+hand-off and session opening, with every verdict and the outcome. The agent
+runner keeps each in the job's `receipts`, and reports it as a `receipt` event
+of the job.
+
+No operation names this device, its network, or an address written as an IP
+literal: an address and a `urlPattern` naming a host are refused here, and the
+host refuses such a load whatever starts it. A host is judged as a URL parser
+reads it, so `http://0x7f.1/` names 127.0.0.1, and a `urlPattern` may put a glob
+in its host only as the labels leading a name on the open web, as in
+`https://*.shop.example/**`. An operation waits for a ref, a load state, or a
+URL, never for a time, as long as the page or the person takes; it ends when the
+host answers, when the host's stream or the turn ends, or when the run's abort
+signal fires. A screenshot's pixels reach the agent's next turn as an image, and
+a page title longer than 200 characters is cut.
+
+The main agent is guided on its sessions, and each subagent on its role
+(`src/browsing/guidance.ts`). A turn in which a browsing agent answered may end
+with a Markdown answer rather than a named piece.
 
 ## The CFC audit
 

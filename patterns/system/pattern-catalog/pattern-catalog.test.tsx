@@ -21,6 +21,7 @@ import {
   assert,
   currentPrincipal,
   handler,
+  NAME,
   pattern,
   principalOf,
   TESTS,
@@ -109,6 +110,8 @@ export default pattern(() => {
 
   const searched = new Writable<CatalogPage | null>(null);
   const listed = new Writable<CatalogPage | null>(null);
+  const narrowed = new Writable<CatalogPage | null>(null);
+  const narrowedSearch = new Writable<CatalogPage | null>(null);
   const refused = new Writable<CatalogPage | null>(null);
 
   const split = GetItButton({
@@ -215,6 +218,8 @@ export default pattern(() => {
   const action_page = action(() => {
     catalog.page.send({ text: " MONEY ", result: searched });
     catalog.page.send({ text: "  ", result: listed });
+    catalog.page.send({ text: "", standalone: true, result: narrowed });
+    catalog.page.send({ text: "r", standalone: true, result: narrowedSearch });
   });
   const assert_entries_say_which_stand_alone = assert(() =>
     listed.get()?.entries.map((e) => `${e.patternId}:${e.standalone}`)
@@ -224,6 +229,11 @@ export default pattern(() => {
     searched.get()?.entries.map((e) => e.patternId).join() === "split-1" &&
     searched.get()?.status.state === "ready" &&
     listed.get()?.entries.length === 2
+  );
+  // Asked for standalone entries only, the listing leaves out the part.
+  const assert_standalone_page_leaves_out_parts = assert(() =>
+    narrowed.get()?.entries.map((e) => e.patternId).join() === "split-1" &&
+    narrowedSearch.get()?.entries.map((e) => e.patternId).join() === "split-1"
   );
 
   const assert_button_names_catalog_title_and_destination = assert(() => {
@@ -303,6 +313,10 @@ export default pattern(() => {
 
   const assert_untapped_shows_nothing = assert(() =>
     split.answer === null && !hasText(split[UI], "Getting it")
+  );
+  // The button is named for its action, the same whichever pattern it gets.
+  const assert_button_named_for_its_action = assert(() =>
+    split[NAME] === "Get it" && missing[NAME] === "Get it"
   );
 
   const assert_tap_appends_one_request = assert(() =>
@@ -416,6 +430,7 @@ export default pattern(() => {
     [TESTS]: [
       { action: action_page },
       { assertion: assert_page_answers_in_callers_cell },
+      { assertion: assert_standalone_page_leaves_out_parts },
       { assertion: assert_entries_say_which_stand_alone },
       { assertion: assert_button_names_catalog_title_and_destination },
       { assertion: assert_anonymous_shows_pseudonym_only },
@@ -430,6 +445,7 @@ export default pattern(() => {
       { action: action_forge },
       { assertion: assert_forged_and_untrusted_writes_refused },
       { assertion: assert_untapped_shows_nothing },
+      { assertion: assert_button_named_for_its_action },
       { action: split.getIt, trustedUi: TRUSTED_TAP },
       { action: missing.getIt, trustedUi: TRUSTED_TAP },
       { assertion: assert_tap_appends_one_request },

@@ -8,10 +8,15 @@
 import { getLogger } from "@commonfabric/logger";
 import type {
   CurrencyMarked,
+  CurrencyPathCounts,
   CurrencyRecord,
   CurrencyUpstreamRead,
 } from "@commonfabric/memory/v2/currency-index";
-import { ANY_INSTANCE } from "@commonfabric/memory/v2/currency-keys";
+import {
+  ANY_INSTANCE,
+  cutCurrencyPaths,
+  cutCurrencyReadPaths,
+} from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
@@ -39,9 +44,9 @@ export const CURRENCY_INDEX_MODES = [
  *   every root. A piece that runs and is stale only through what is upstream
  *   of it has the pieces upstream started.
  * - `skip` leaves unloaded each root the judgment says the store can serve,
- *   parks without a load each root the judgment says nothing derives, and
- *   does nothing else on the judgment: a root that is stale only through
- *   what is upstream of it is loaded as a refused one is, so its piece
+ *   parks without a load each root the judgment says a load starts no piece
+ *   from, and does nothing else on the judgment: a root that is stale only
+ *   through what is upstream of it is loaded as a refused one is, so its piece
  *   derives from what the store holds of the pieces upstream, and nothing
  *   upstream is started for it or for a piece that runs. It carries no
  *   demand, into another space or its own, as a loop that keeps no index
@@ -385,7 +390,6 @@ export class StoreCurrency {
     const released: string[] = [];
     for (const [key, held] of this.#held) {
       const readers = held.readers.filter((piece) => piece !== reader);
-      if (readers.length === held.readers.length) continue;
       if (readers.length > 0) {
         this.#held.set(key, { piece: held.piece, readers });
       } else {
@@ -495,7 +499,11 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(this.#space, piece);
+      const taken = runtime.scheduler.pieceCurrencySnapshot(
+        this.#space,
+        piece,
+        "store",
+      );
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
@@ -545,15 +553,29 @@ export class StoreCurrency {
         vouched: reasons.length === 0,
         writes: taken.writes,
         owned: facts?.owned ?? [],
+        ...(facts !== undefined && facts.absentAsDefault.length > 0 &&
+          { absentAsDefault: facts.absentAsDefault }),
         // The loop follows a recorded origin before it leaves a root that
         // rests on the piece unstarted (serving-loop.md §3e).
         ...(facts?.followsOrigin === true && taken.rootScope === "space" &&
           { followsOrigin: true }),
+        // The index holds paths of `CURRENCY_PATH_DEPTH` components, so
+        // nothing deeper is sent to it.
         slices: taken.slices.map((slice) => ({
           key: slice.key,
           vouched: slice.unvouched.length === 0,
-          reads: slice.reads,
+          reads: slice.reads.map((read) => ({
+            ...read,
+            paths: cutCurrencyReadPaths(read.paths),
+          })),
           vouches: slice.vouches,
+          ...(Object.keys(slice.vouchPaths).length > 0 && {
+            vouchPaths: Object.fromEntries(
+              Object.entries(slice.vouchPaths).map((
+                [id, paths],
+              ) => [id, cutCurrencyPaths(paths)]),
+            ),
+          }),
           ...(slice.decides.length > 0 && { decides: slice.decides }),
           ...(slice.superseded.length > 0 &&
             { superseded: slice.superseded }),
@@ -602,6 +624,9 @@ export class StoreCurrency {
         });
         this.#stats.currency.recordsStored += records.length;
         this.#stats.currency.falseClean += stored.falseClean.length;
+        this.#stats.currency.falseCleanUndecided +=
+          stored.falseCleanUndecided.length;
+        this.#countPaths(stored.paths);
         if (stored.falseClean.length > 0) {
           logger.warn("currency-false-clean", () => [
             `space ${this.#space}: ${stored.falseClean.length} piece(s) the ` +
@@ -693,9 +718,8 @@ export class StoreCurrency {
    * @returns The keys the store can serve, which the caller leaves unloaded
    * where the loop skips (`skips`) and loads anyway under `record`, with the
    * pieces each rests on that record a source origin (`origins`), which the
-   * caller follows first; the keys whose stored document leads to no piece
-   * and that nothing derives, which the caller parks without a load where
-   * the loop skips; the keys held because what the store holds of them is
+   * caller follows first; the keys a structure load starts no piece from,
+   * which the caller parks without a load where the loop skips; the keys held because what the store holds of them is
    * stale only upstream, which the caller leaves unloaded while the
    * pieces upstream are started (`upstreamReads`), and which only a
    * `start-upstream` loop returns any of; and the keys a judgment had left
@@ -711,7 +735,7 @@ export class StoreCurrency {
     {
       servable: string[];
       origins: ReadonlyMap<string, readonly string[]>;
-      underived: string[];
+      plain: string[];
       held: string[];
       rearm: CurrencyRearm[];
     }
@@ -753,7 +777,7 @@ export class StoreCurrency {
       return {
         servable,
         origins: this.#originsOf(servable),
-        underived: [],
+        plain: [],
         held: [...candidates.keys()].filter((key) => this.#held.has(key)),
         rearm: [],
       };
@@ -782,6 +806,7 @@ export class StoreCurrency {
       this.#judging -= 1;
     });
     this.#nextExpiry = judged.nextExpiry;
+    this.#countPaths(judged.paths);
     for (const [reason, count] of Object.entries(judged.refused)) {
       const counts = this.#stats.currency.refused;
       counts[reason] = (counts[reason] ?? 0) + count;
@@ -811,20 +836,20 @@ export class StoreCurrency {
     const holding = new Map(
       judged.held.map(({ root, piece, readers }) => [root, { piece, readers }]),
     );
-    const plain = new Set(judged.underived);
+    const plainRoots = new Set(judged.plain);
     const servable: string[] = [];
-    const underived: string[] = [];
+    const plain: string[] = [];
     const held: string[] = [];
     const rearm: CurrencyRearm[] = [];
     for (const [key, root] of candidates) {
-      // A document nothing derives rests on no piece, so no mark reaches it.
-      // The caller parks it as a load that finds no piece would, and a
-      // commit to it brings the load.
-      if (plain.has(root)) {
+      // A document a load starts no piece from rests on no piece, so no mark
+      // reaches it. The caller parks it as that load would, and a commit to
+      // it brings the load.
+      if (plainRoots.has(root)) {
         this.#served.delete(key);
         this.#held.delete(key);
-        underived.push(key);
-        this.#stats.currency.underived += 1;
+        plain.push(key);
+        this.#stats.currency.plainRoots += 1;
         continue;
       }
       const piece = pieces.get(root);
@@ -885,10 +910,31 @@ export class StoreCurrency {
     return {
       servable,
       origins: this.#originsOf(servable),
-      underived,
+      plain,
       held,
       rearm,
     };
+  }
+
+  /**
+   * Helper for `store()`, `judge()` and `advance()`, which adds `paths`, what
+   * the space's index did with paths since the memory server last returned
+   * it, to the loop's counts.
+   */
+  #countPaths(paths: CurrencyPathCounts | undefined): void {
+    if (paths === undefined) return;
+    const counts = this.#stats.currency;
+    counts.pathSpared += paths.spared;
+    for (const [reason, count] of Object.entries(paths.whole)) {
+      counts.pathWhole[reason] = (counts.pathWhole[reason] ?? 0) + count;
+    }
+    for (const [reason, count] of Object.entries(paths.rowsWhole)) {
+      counts.pathRowsWhole[reason] = (counts.pathRowsWhole[reason] ?? 0) +
+        count;
+    }
+    counts.pathRowsShortened += paths.rowsShortened;
+    counts.pathBytes += paths.bytes;
+    counts.advancePathMicros += paths.advanceMicros;
   }
 
   /**
@@ -1007,7 +1053,8 @@ export class StoreCurrency {
   async advance(head: number): Promise<CurrencyRearm[]> {
     if (!this.followsMarks || head <= this.#advancedThrough) return [];
     this.#advancedThrough = head;
-    const marked = await this.#server.advanceCurrency(this.#space);
+    const { marked, paths } = await this.#server.advanceCurrency(this.#space);
+    this.#countPaths(paths);
     if (marked.length === 0) return [];
     this.#judgmentOwed = true;
     this.#noteStale(upstreamMarked(marked));

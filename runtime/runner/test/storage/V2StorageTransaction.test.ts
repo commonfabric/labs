@@ -1,8 +1,13 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { FabricValue } from "@commonfabric/data-model";
 import { Identity } from "@commonfabric/identity";
 import { codeMirrorTextChangesPayload } from "@commonfabric/memory/v2";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type { CellScope } from "../../src/builder/types.ts";
 import {
@@ -170,6 +175,80 @@ describe("V2StorageTransaction", () => {
         closed.abort("closed");
         expect(thrownBy(() => closed.markCreateOnly({ space, id: "of:x" })))
           .toMatchObject({ name: "StorageTransactionAborted" });
+      });
+    });
+
+    describe("markImmutableDocument()", () => {
+      // Each case writes, in an authoritative transaction, the value a
+      // document already shows, and reads back which of its writes the
+      // transaction recorded.
+
+      /** An authoritative transaction with `marked` marked immutable. */
+      const authoritative = (...marked: URI[]) => {
+        const tx = edit();
+        tx.markAuthoritativeWrites();
+        for (const id of marked) tx.markImmutableDocument({ space, id });
+        return tx;
+      };
+
+      /** The documents `tx` recorded a write to, in order. */
+      const writtenIn = (tx: V2StorageTransaction) =>
+        [...tx.getWriteDetails(space)].map(({ address }) => address.id);
+
+      it("elides an equal write to a marked document whose value the store holds, and records one to an unmarked document", async () => {
+        await seed("of:marked", { a: 1 });
+        await seed("of:unmarked", { a: 1 });
+        const tx = authoritative("of:marked");
+
+        expect(tx.write(at("of:marked", ["value", "a"]), 1).error)
+          .toBeUndefined();
+        expect(tx.write(at("of:unmarked", ["value", "a"]), 1).error)
+          .toBeUndefined();
+
+        expect(writtenIn(tx)).toEqual(["of:unmarked"]);
+        expect(
+          tx.getNativeCommit(space)?.operations.map(({ id }) => id),
+        ).toEqual(["of:unmarked"]);
+      });
+
+      it("elides equal writes to a marked document in a batch", async () => {
+        await seed("of:marked", { a: 1, b: 2 });
+        const tx = authoritative("of:marked");
+
+        expect(
+          tx.writeBatch([
+            { address: at("of:marked", ["value", "a"]), value: 1 },
+            { address: at("of:marked", ["value", "b"]), value: 2 },
+          ]).error,
+        ).toBeUndefined();
+
+        expect(writtenIn(tx)).toEqual([]);
+      });
+
+      it("records an equal write to a marked document its own pending write lies over", async () => {
+        // The store holds `a` at the value the transaction writes, so what
+        // records the write is the pending layer alone.
+
+        await seed("of:marked", { a: 1 });
+        const committed = pendingWrite("of:marked", { a: 1, b: 2 });
+        const tx = authoritative("of:marked");
+
+        expect(tx.write(at("of:marked", ["value", "a"]), 1).error)
+          .toBeUndefined();
+
+        expect(writtenIn(tx)).toEqual(["of:marked"]);
+        tx.abort("done");
+        expect((await committed).error).toBeUndefined();
+      });
+
+      it("records a write to a marked document that differs from its value", async () => {
+        await seed("of:marked", { a: 1 });
+        const tx = authoritative("of:marked");
+
+        expect(tx.write(at("of:marked", ["value", "a"]), 2).error)
+          .toBeUndefined();
+
+        expect(writtenIn(tx)).toEqual(["of:marked"]);
       });
     });
 

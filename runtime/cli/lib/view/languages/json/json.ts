@@ -24,7 +24,7 @@ import type {
   StructureNode,
   TokenClass,
 } from "../../model.ts";
-import { flattenStructure } from "../../model.ts";
+import { flattenStructure, isCommentClass } from "../../model.ts";
 import type { Highlighter } from "../language.ts";
 import { cpLen } from "../../ansi.ts";
 import {
@@ -209,7 +209,10 @@ function highlightLines(text: string, isolateLines: boolean): Line[] {
         ? lineStarts[li + 1] - 1
         : text.length;
       const segEnd = Math.min(tok.end, lineEnd);
-      if (segEnd > pos) {
+      if (
+        segEnd > pos ||
+        (lineStarts[li] === lineEnd && isCommentClass(tok.cls))
+      ) {
         const segText = text.slice(pos, segEnd);
         spans[li].push(
           tok.depth !== undefined

@@ -1684,6 +1684,9 @@ const SELECTION_IFC_KEYS: {
   exactCopyOf: "dropped",
   projection: "dropped",
   collection: "dropped",
+  // A release the position's own computation makes for its piece's creator.
+  // The selection is not that computation, so its copy releases nothing.
+  reclassify: "dropped",
   // What the writer claimed about the precision of its own flow.
   flowPrecisionClaim: "dropped",
 };
@@ -3397,15 +3400,22 @@ async function selectFromRead(
  * `sourceCell` in a space other than the one its reader is working in.
  *
  * The filter uses the runner's list builtin, so predicate observations taint
- * collection membership exactly as they do in authored patterns. Array
- * projection uses the map builtin for pointwise labels. Object/scalar
- * projection uses a lift. Projection nodes construct the caller-requested
- * shape from source-schema-selected reads, preventing an identity alias from
- * widening back to a broader linked target. Caller schemas describe output
- * shape only; source schemas remain authoritative for CFC and other Fabric
- * metadata. The graph's own cells state the source's labels and none of the
- * claims the source makes about its writer, as {@link schemaForSelection}
- * rewrites them: the source is read here and never written.
+ * collection membership exactly as they do in authored patterns. A filtered
+ * array is projected by the map builtin, element by element, for pointwise
+ * labels. An unfiltered array is projected whole by one lift, which runs no
+ * instance per element and labels the array as one value: every element of
+ * the output carries the join of all the elements' labels. The output is the
+ * session-scoped document this read renders from, which nothing else reads,
+ * and a write of it that CFC refuses fails the read whole, as a refused
+ * per-element write does, since any runtime error fails a selection.
+ * Object/scalar projection uses a lift too. Projection nodes construct the
+ * caller-requested shape from source-schema-selected reads, preventing an
+ * identity alias from widening back to a broader linked target. Caller
+ * schemas describe output shape only; source schemas remain authoritative for
+ * CFC and other Fabric metadata. The graph's own cells state the source's
+ * labels and none of the claims the source makes about its writer, as
+ * {@link schemaForSelection} rewrites them: the source is read here and never
+ * written.
  *
  * A marker is answered beside that graph rather than through it: the marked
  * position contributes the rejecting selector to the read, so nothing behind
@@ -3616,8 +3626,15 @@ export async function deriveSelectedValue(
     );
   }
 
+  // An array projected with no filter is projected whole, by one lift: the
+  // map builtin runs a pattern instance for each element, and a listing of a
+  // few thousand rows is that many instances to set up, start and store for
+  // one read. The filter keeps the per-element graph, since what it keeps is
+  // decided element by element.
+  const projectsWholeArray = projection?.projectsArrayItems === true &&
+    selection.filter === undefined;
   let itemProjectionPattern: ReturnType<typeof pattern> | undefined;
-  if (projection?.projectsArrayItems) {
+  if (projection?.projectsArrayItems && !projectsWholeArray) {
     const itemOutputSchema = projection.itemOutputSchema!;
     const itemProjectionSchema = projection.itemProjectionSchema!;
     const elementSchema = selectSourceSchema(
@@ -3668,6 +3685,21 @@ export async function deriveSelectedValue(
     )
     : undefined;
 
+  const wholeArrayProjectionModule = projectsWholeArray
+    ? lift(
+      ({ value }: { value: unknown[] }) =>
+        value.map((element) =>
+          projectValue(
+            element,
+            projection!.itemProjectionSchema!,
+            projection!.implicitArrayTraversal,
+          )
+        ),
+      directProjectionArgumentSchema,
+      projection!.outputSchema,
+    )
+    : undefined;
+
   const outputSchema: JSONSchema = projection?.outputSchema ??
     filteredOutputSchema(sourceSchema, sourceItemSchema);
   const mainArgumentSchema = wrapUnder("value", sourceReadSchema);
@@ -3682,6 +3714,8 @@ export async function deriveSelectedValue(
       }
       if (itemProjectionPattern !== undefined) {
         result = result.mapWithPattern(itemProjectionPattern as any, {});
+      } else if (wholeArrayProjectionModule !== undefined) {
+        result = wholeArrayProjectionModule({ value: result });
       } else if (directProjectionModule !== undefined) {
         result = directProjectionModule({ value: result });
       }
@@ -3785,7 +3819,23 @@ export async function deriveSelectedValue(
     // cold and stale session-scoped integration reads are what stand behind
     // one pull sufficing.
     await timeSelectionPhase("output.pull", () => outputCell.pull());
-    const outputValue = outputCell.get();
+    let outputValue = outputCell.get();
+    if (projectsWholeArray && outputValue === undefined) {
+      // The lift's argument is the source read as an array, so over a source
+      // holding anything else its function does not run and the node's result
+      // is `undefined`, on a repeat read as on the first, whatever an earlier
+      // read projected into the cell this one reuses. The map builtin decides
+      // those two cases itself, and the stored value says which one this is:
+      // an unset declared array is the empty array, and anything else is the
+      // mismatch the builtin reports.
+      const walked = sourceValueCell.asSchema(false);
+      await walked.pull();
+      const stored = await storedContainer(sourcePosition(walked, space));
+      if (stored !== undefined && !Array.isArray(stored)) {
+        throw arrayItemProjectionError(selection.projection!.flag);
+      }
+      if (stored === undefined) outputValue = [];
+    }
     // Runtime materialization can expose object children in arrival order.
     // Apply the resolved projection to the value in hand so declared fields
     // instead follow schema order, closed and open projections alike; the

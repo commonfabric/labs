@@ -12,7 +12,7 @@ const router = createRouter();
 const cache = StaticCache.fromFileSystem();
 
 router.use(
-  "*",
+  "/static/*",
   // These assets are the same for every caller and carry nothing about the
   // user, so the route serves them to any origin.
   cors({
@@ -23,6 +23,9 @@ router.use(
 
 router.get("/static/*", async (c) => {
   const reqPath = c.req.path.substring("/static/".length);
+  if (!cache.has(reqPath)) {
+    return c.notFound();
+  }
   const ifNoneMatch = c.req.header("If-None-Match");
 
   // Get the asset with its ETag

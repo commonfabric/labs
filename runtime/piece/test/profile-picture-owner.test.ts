@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { type FabricValue, hashOf } from "@commonfabric/data-model";
@@ -25,6 +24,12 @@ import { cfcLabelViewForResolvedTarget } from "@commonfabric/runner/cfc";
 import { representsPrincipalSubjects } from "@commonfabric/runner/cfc/represents-principal";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { createCompileByteCache } from "@commonfabric/test-support/compile-byte-cache";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { EmulatedStorageManager } from "../../runner/src/storage/v2-emulate.ts";
 import { newSharedServer } from "../../runner/test/memory-v2-test-utils.ts";
 
@@ -132,7 +137,7 @@ describe("profile picture ownership", () => {
    */
   const open = (
     identity: Identity,
-    options: Pick<RuntimeOptions, "cfcEnforcementMode"> = {},
+    options: Pick<RuntimeOptions, "cfcEnforcementMode" | "experimental"> = {},
   ): Runtime => {
     const runtime = new Runtime({
       ...options,
@@ -167,9 +172,10 @@ describe("profile picture ownership", () => {
     identity: Identity,
     space: MemorySpace,
     source: string,
+    options: Parameters<typeof open>[1] = {},
   ) => {
     await serve(source);
-    const runtime = open(identity);
+    const runtime = open(identity, options);
     const tx = runtime.edit();
     const pattern = await runtime.patternManager.compilePattern({
       main: route,
@@ -186,9 +192,20 @@ describe("profile picture ownership", () => {
     return { runtime, profile };
   };
 
-  /** Creates the owner's profile from `source`, as the served source. */
-  const createProfile = async (source: string) => {
-    ({ runtime, profile } = await startProfile(owner, profileSpace, source));
+  /**
+   * Creates the owner's profile from `source`, as the served source, with a
+   * runtime given `options`.
+   */
+  const createProfile = async (
+    source: string,
+    options: Parameters<typeof open>[1] = {},
+  ) => {
+    ({ runtime, profile } = await startProfile(
+      owner,
+      profileSpace,
+      source,
+      options,
+    ));
   };
 
   /** Moves the profile to `source`, as a release does. */
@@ -404,7 +421,11 @@ describe("profile picture ownership", () => {
 
   describe("on a profile created before the field existed", () => {
     beforeEach(async () => {
-      await createProfile(previous);
+      // A profile from before the runtime recorded creators, which records
+      // none, so the field the update adds binds no one.
+      await createProfile(previous, {
+        experimental: { pieceCreatorRecord: false },
+      });
       await updateSource(current);
     });
 
@@ -424,6 +445,19 @@ describe("profile picture ownership", () => {
       );
       expect(await picture()).toEqual([]);
       expect(await faceShown()).toEqual({});
+    });
+  });
+
+  describe("on a profile that records its creator, created before the field existed", () => {
+    beforeEach(async () => {
+      await createProfile(previous);
+      await updateSource(current);
+    });
+
+    it("holds no picture, credited to its creator, after the update", async () => {
+      // The field the update adds binds the creator the profile records.
+      expect(await picture()).toEqual([]);
+      expect(await pictureBy()).toEqual([owner.did()]);
     });
   });
 

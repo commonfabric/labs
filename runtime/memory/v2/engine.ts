@@ -35,6 +35,10 @@ import {
   parseOwnerReleaseByIntentRecord,
   type VerifiedOwnerReleaseByIntent,
 } from "./cfc-owner-release-by-intent.ts";
+import {
+  CREATOR_RECORD_MEMBER,
+  creatorRecordRefusal,
+} from "./cfc-creator-record.ts";
 import { broaderCellScopes } from "./cfc-scoped-instance-labels.ts";
 import { isCfcLabelDocumentContent } from "./cfc-stored-envelope.ts";
 import {
@@ -91,6 +95,7 @@ import {
 import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
+import { prefixRange } from "./prefix-range.ts";
 import {
   type ApplyOpOperation,
   type ApplyOpResolution,
@@ -552,7 +557,11 @@ CREATE INDEX IF NOT EXISTS idx_currency_under_root
 -- at. entity_scope_key = '*' is a read whose instance the recording loop
 -- could not name, which a change to any instance of the document is ahead
 -- of. derived = 1 names a document some computation writes, which a slice is
--- only as current as.
+-- only as current as. paths is the JSON of the paths the slice read in the
+-- instance, cut to their first component, and NULL for a read of the whole
+-- document: a revision is ahead of the row only where it wrote one of them
+-- (currency-index.ts). A store whose table predates the column gains it when
+-- it is opened (migrateCurrencyRowPaths), and its rows read as NULL.
 CREATE TABLE IF NOT EXISTS currency_read (
   branch           TEXT    NOT NULL,
   slice            TEXT    NOT NULL,
@@ -562,13 +571,15 @@ CREATE TABLE IF NOT EXISTS currency_read (
   entity_scope_key TEXT    NOT NULL,
   derived          INTEGER NOT NULL,
   seq              INTEGER NOT NULL,
+  paths            TEXT,
   PRIMARY KEY (branch, slice, piece, entity_space, entity, entity_scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_read_entity
   ON currency_read (branch, entity_space, entity, entity_scope_key);
 -- What a piece writes, whoever it runs for: the declared write surface of
 -- every computation registered under it (owned = 0), and the cells it owns
--- (owned = 1), which are state a write to is no staleness of.
+-- (owned > 0), which are state a write to is no staleness of. owned = 2 is
+-- an owned cell an absent instance of which reads as its default.
 CREATE TABLE IF NOT EXISTS currency_write (
   branch TEXT    NOT NULL,
   piece  TEXT    NOT NULL,
@@ -583,7 +594,9 @@ CREATE INDEX IF NOT EXISTS idx_currency_write_id
 -- wrote it, and seq is where the instance stood then. held = 0 is a row the
 -- slice's latest record no longer vouches for, kept for its seq: the piece
 -- last answered for the instance there, which says whether a later head is
--- an overwrite.
+-- an overwrite. paths is the JSON of the paths the slice's computations
+-- declare they write in the document, as currency_read.paths holds a read's,
+-- and NULL for the whole document.
 CREATE TABLE IF NOT EXISTS currency_vouch (
   branch TEXT    NOT NULL,
   slice  TEXT    NOT NULL,
@@ -591,6 +604,7 @@ CREATE TABLE IF NOT EXISTS currency_vouch (
   id     TEXT    NOT NULL,
   seq    INTEGER NOT NULL,
   held   INTEGER NOT NULL,
+  paths  TEXT,
   PRIMARY KEY (branch, slice, piece, id)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_vouch_id
@@ -623,10 +637,14 @@ CREATE TABLE IF NOT EXISTS currency_origin (
   piece  TEXT NOT NULL,
   PRIMARY KEY (branch, piece)
 );
--- The seq the marks are complete through.
+-- The seq the marks are complete through, and the seq the seqs of the
+-- reader rows that hold paths are complete through (readers_seq), which an
+-- earlier build that serves the same store leaves behind seq. NULL where no
+-- build that keeps it has advanced.
 CREATE TABLE IF NOT EXISTS currency_cursor (
-  branch TEXT    NOT NULL PRIMARY KEY,
-  seq    INTEGER NOT NULL
+  branch      TEXT    NOT NULL PRIMARY KEY,
+  seq         INTEGER NOT NULL,
+  readers_seq INTEGER
 );
 -- The other spaces a slice read, one row for each, so that a judgment finds
 -- the spaces to ask about a slice without reading its read rows.
@@ -660,12 +678,21 @@ CREATE TABLE IF NOT EXISTS currency_source (
   PRIMARY KEY (branch, source)
 );
 -- The other spaces whose slices read an instance of this store, each
--- registered when one of them recorded the read.
+-- registered when one of them recorded the read. paths is the JSON of the
+-- paths the reader's slices read in the instance, taken together, as
+-- currency_read.paths holds them, and NULL for a read of the whole document;
+-- seq is the seq of the newest revision that wrote one of them, which is the
+-- head the reader is told, and position the position at which seq last
+-- moved. A row with no paths has neither, and is told the instance's head
+-- at the position currency_export holds.
 CREATE TABLE IF NOT EXISTS currency_reader (
   branch    TEXT NOT NULL,
   reader    TEXT NOT NULL,
   id        TEXT NOT NULL,
   scope_key TEXT NOT NULL,
+  paths     TEXT,
+  seq       INTEGER,
+  position  INTEGER,
   PRIMARY KEY (branch, reader, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
@@ -674,14 +701,20 @@ CREATE INDEX IF NOT EXISTS idx_currency_reader_instance
 -- head seq, whether it is stale upstream, and the position at which either
 -- last changed, 0 for a row that has not changed since its instance was
 -- first registered. A position is a counter of this store's own, which a
--- reading space pulls from.
+-- reading space pulls from. stale_position is the position at which stale
+-- last changed, which a reader row that holds paths is told at, and
+-- known_position the position the last write that kept stale_position gave
+-- the row: a row whose position differs was moved by a build that does not
+-- keep it, and is told at its position.
 CREATE TABLE IF NOT EXISTS currency_export (
-  branch    TEXT    NOT NULL,
-  id        TEXT    NOT NULL,
-  scope_key TEXT    NOT NULL,
-  head      INTEGER NOT NULL,
-  stale     INTEGER NOT NULL,
-  position  INTEGER NOT NULL,
+  branch         TEXT    NOT NULL,
+  id             TEXT    NOT NULL,
+  scope_key      TEXT    NOT NULL,
+  head           INTEGER NOT NULL,
+  stale          INTEGER NOT NULL,
+  position       INTEGER NOT NULL,
+  stale_position INTEGER,
+  known_position INTEGER,
   PRIMARY KEY (branch, id, scope_key)
 );
 CREATE INDEX IF NOT EXISTS idx_currency_export_position
@@ -1351,10 +1384,15 @@ export type DocumentCacheEntry = {
  * replay a rebuild pays where the cache did not shorten it. */
 export type DocumentCacheStats = {
   /** Reads served from the cache. A read that resolved to a stored revision
-   * lands in this or in `misses`. A read of an entity that has no revision
-   * at all moves neither. */
+   * lands in this, in `heldHits` or in `misses`. A read of an entity that
+   * has no revision at all moves none of them. */
   hits: number;
 
+  /** Reads the cache did not serve that took the copy a reader still holds
+   * ({@link Engine.heldDocuments}), decoding and rebuilding nothing. */
+  heldHits: number;
+
+  /** Reads that decoded or rebuilt the revision. */
   misses: number;
   evictions: number;
 
@@ -1455,10 +1493,11 @@ export type Engine = {
 
   /**
    * The decoded copy of each durable revision that a reader still holds,
-   * whether or not {@link Engine.documentCache} still caches it. A read that
-   * decodes a revision again takes the held copy instead of its own, so
-   * readers that hold the same revision, such as the memory server's
-   * sessions watching the same documents, hold one copy between them.
+   * whether or not {@link Engine.documentCache} still caches it. A read the
+   * cache does not serve takes the held copy in place of decoding the
+   * revision, so readers that hold the same revision, such as the memory
+   * server's sessions watching the same documents, hold one copy between
+   * them, and a walk over documents a session holds decodes none of them.
    */
   heldDocuments: HeldDocuments<EntityDocument>;
 
@@ -1792,6 +1831,13 @@ export type ApplyCommitOptions = {
      *  refused too — the declaration names a chain with NO actor. */
     sessionlessSpaceScope?: boolean;
   };
+
+  /**
+   * The root issuer of the proof chain the committing session presented,
+   * whose capability the session acts under: a creator record may name it as
+   * well as the session's own principal.
+   */
+  capabilityPrincipal?: string;
 
   /** Server-owned OW54 Retry admission. The commit retains a distinct
    *  server transaction identity while the new event is attributed to the
@@ -2652,6 +2698,38 @@ const dropCurrencyRecordsBeforeDecides = (database: Database): void => {
 };
 
 /**
+ * Gives the tables of a currency index laid out before its rows held paths
+ * the columns for them: the paths of a read and of a vouch row, and for a
+ * reading space's registration its paths, its own seq and position, the
+ * position of an instance's staleness and the readers' second cursor. A row
+ * without them covers the whole document, or is told as a registration of
+ * the whole document is, which is what every row of such an index means, so
+ * no record is dropped. One guard per column, as
+ * `migrateCommitWaveCarriage()` keeps one.
+ */
+const migrateCurrencyRowPaths = (database: Database): void => {
+  const columns: Array<[table: string, column: string, type: string]> = [
+    ["currency_read", "paths", "TEXT"],
+    ["currency_vouch", "paths", "TEXT"],
+    ["currency_reader", "paths", "TEXT"],
+    ["currency_reader", "seq", "INTEGER"],
+    ["currency_reader", "position", "INTEGER"],
+    ["currency_export", "stale_position", "INTEGER"],
+    ["currency_export", "known_position", "INTEGER"],
+    ["currency_cursor", "readers_seq", "INTEGER"],
+  ];
+  for (const [table, column, type] of columns) {
+    if (!hasColumn(database, table, column)) {
+      database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type};`);
+    }
+  }
+  database.exec(`
+CREATE INDEX IF NOT EXISTS idx_currency_reader_position
+  ON currency_reader (branch, position);
+`);
+};
+
+/**
  * Brings a store's tables to the current schema: drops the layouts the schema
  * replaces, creates whatever it lacks, and migrates what remains.
  */
@@ -2670,6 +2748,7 @@ const prepareSchema = (database: Database): void => {
   migrateExecutionOutboxPayloadEncoding(database);
   migrateSchedulerObservationTablesToBasis(database);
   migrateIntegratedOperationIds(database);
+  migrateCurrencyRowPaths(database);
 };
 
 /**
@@ -2751,6 +2830,7 @@ export const open = async (
     documentCacheMaxEntries,
     documentCacheStats: {
       hits: 0,
+      heldHits: 0,
       misses: 0,
       evictions: 0,
       patchReplays: 0,
@@ -3302,9 +3382,18 @@ const readStateForScopeKey = (
   );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
+  // A copy is recorded only of a durable revision
+  // (`cacheDocumentForRevision()`), so a row a commit or an external
+  // transaction has yet to make durable finds none here.
+  const held = cached === undefined
+    ? engine.heldDocuments.get(cacheKey)
+    : undefined;
   if (cached !== undefined) {
     engine.documentCacheStats.hits++;
     document = cached.document;
+  } else if (held !== undefined) {
+    engine.documentCacheStats.heldHits++;
+    document = held;
   } else {
     engine.documentCacheStats.misses++;
     let weight = storedByteLength(row.data);
@@ -3361,17 +3450,17 @@ export type PendingStreamEventDoc = {
   eventWatermark: number;
 };
 
+/** The ids of the stream sidecar docs, as a range of the `head` table's key. */
+const STREAM_ENTRIES_DOC_ID_RANGE = prefixRange(STREAM_ENTRIES_DOC_PREFIX);
+
 /**
  * Scan the space's stream sidecar docs for undelivered events (Phase 3;
- * serving-loop.md §6 step 4). Cost, stated honestly (review 2026-08-11,
- * n1): the head query is a branch-wide scan filtered by the
- * `of:stream-events:` prefix — under SQLite's default collation a LIKE
- * prefix does NOT use the (branch, id, scope_key) primary key — so the
- * scan is bounded by the branch's HEAD COUNT, with a per-sidecar state
- * read on top. And it is not activation-only: the SpaceServer calls it
- * at activation, per drain, at park evaluation, and at wave-close. If
- * head counts make this hot, the fix is an indexed sidecar registry (or
- * `GLOB`/range bounds that can use the PK), not a comment. Entries at
+ * serving-loop.md §6 step 4). The head query reads the range of ids the
+ * `of:stream-events:` prefix selects off the `(branch, id, scope_key)`
+ * primary key, so its cost is bounded by the number of sidecar heads, with
+ * a state read per sidecar on top, and not by the branch's head count. That
+ * matters because it is not activation-only: the SpaceServer calls it at
+ * activation, per drain, at park evaluation, and at wave-close. Entries at
  * or below the watermark — and consequenced entries above it, which a
  * budget-exhausted wave left durable but processed — are excluded by
  * the idempotency rule (events.md §4).
@@ -3384,10 +3473,10 @@ export const selectPendingStreamEventDocs = (
   const heads = engine.prepare(`
 SELECT id, scope_key
 FROM head
-WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
+WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
 `).all({
       branch,
-      prefix: `${STREAM_ENTRIES_DOC_PREFIX}%`,
+      ...STREAM_ENTRIES_DOC_ID_RANGE,
     }) as Array<{ id: string; scope_key: string }>;
   const pending: PendingStreamEventDoc[] = [];
   for (const head of heads) {
@@ -3396,32 +3485,39 @@ WHERE branch = :branch AND id LIKE :prefix AND op != 'delete'
       branch,
       scopeKey: head.scope_key,
     });
-    const value = state?.document?.value as StreamEventsDocValue | undefined;
-    // A sidecar holding no log object (an authored creation may store
-    // `null`) holds no pending events.
-    if (!isObjectOrArray(value)) continue;
-    const eventWatermark = typeof value.eventWatermark === "number"
-      ? value.eventWatermark
-      : 0;
-    // Defensive (M1/m4, review 2026-08-11): admission refuses authored
-    // non-array logs, but a derived writer is trusted — a malformed log
-    // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
-    const storedEntries = Array.isArray(value.entries) ? value.entries : [];
-    const entries = storedEntries.filter((entry) =>
-      isObjectOrArray(entry) &&
-      typeof entry.eventId === "string" &&
-      entry.consequenced !== true &&
-      (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
-    );
-    if (entries.length === 0) continue;
-    pending.push({
-      id: head.id,
-      scopeKey: head.scope_key,
-      entries,
-      eventWatermark,
-    });
+    const undelivered = undeliveredStreamEntries(state?.document?.value);
+    if (undelivered.entries.length === 0) continue;
+    pending.push({ id: head.id, scopeKey: head.scope_key, ...undelivered });
   }
   return pending;
+};
+
+/**
+ * The undelivered entries of the stream sidecar doc value `value`, in the
+ * order the log holds them, with the stream's `eventWatermark`: entries
+ * above the watermark, or seq-less, and not yet consequenced (events.md §4).
+ * A value that holds no log object, as an authored creation storing `null`
+ * does, holds none.
+ */
+export const undeliveredStreamEntries = (
+  value: unknown,
+): { entries: StreamEventEntry[]; eventWatermark: number } => {
+  if (!isObjectOrArray(value)) return { entries: [], eventWatermark: 0 };
+  const log = value as StreamEventsDocValue;
+  const eventWatermark = typeof log.eventWatermark === "number"
+    ? log.eventWatermark
+    : 0;
+  // Defensive (M1/m4, review 2026-08-11): admission refuses authored
+  // non-array logs, but a derived writer is trusted — a malformed log
+  // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
+  const storedEntries = Array.isArray(log.entries) ? log.entries : [];
+  const entries = storedEntries.filter((entry) =>
+    isObjectOrArray(entry) &&
+    typeof entry.eventId === "string" &&
+    entry.consequenced !== true &&
+    (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
+  );
+  return { entries, eventWatermark };
 };
 
 /** One retirable effects instance (server-execution v2 Phase 4;
@@ -3617,14 +3713,9 @@ export const dataVersion = (engine: Engine): number =>
 // where producer and admitter are one trust environment and only the
 // entry's stream `seq` needs stamping.
 
-/** Where one declared appended entry sits inside the commit's operations,
- * plus the `firedAt` admission resolved for it. The stamp step clones the
- * op (the caller's operation objects are shared with replica overlays —
- * wave batches hold the sealed commits' own arrays) and writes `seq` +
- * `firedAt` into the clone only. */
+/** Where one declared appended entry sits inside its operation, plus the
+ * `firedAt` admission resolved for it. */
 type EventAppendStamp = {
-  opIndex: number;
-
   /** Index into the op's `patches` array; absent for a whole-doc `set`. */
   patchIndex?: number;
 
@@ -3633,6 +3724,16 @@ type EventAppendStamp = {
   valueIndex: number;
 
   firedAt: StreamEventFiredAt;
+};
+
+/** One operation's stamp plan: the `set` or `patch` of a stream sidecar doc
+ * and where each of its declared appended entries sits. The stamp step
+ * copies the operation (the caller's operation objects are shared with
+ * replica overlays — wave batches hold the sealed commits' own arrays) and
+ * writes `seq` + `firedAt` into the copy only. */
+export type EventAppendPlan = {
+  operation: SetOperation | PatchOperation;
+  stamps: EventAppendStamp[];
 };
 
 const isStreamEntriesDocId = (id: string): boolean =>
@@ -3826,7 +3927,7 @@ const validateEventAppends = (
      * dedupe read of scoped sidecars. */
     scopeKeyByOpIndex: ReadonlyMap<number, string>;
   },
-): Map<number, EventAppendStamp[]> => {
+): Map<number, EventAppendPlan> => {
   const {
     commit,
     commitClass,
@@ -3837,7 +3938,7 @@ const validateEventAppends = (
     systemEventActor,
   } = args;
   const decls = commit.eventAppends ?? [];
-  const plan = new Map<number, EventAppendStamp[]>();
+  const plan = new Map<number, EventAppendPlan>();
   const flagOn = getServerExecutionConfig();
   if (decls.length > 0 && !flagOn) {
     throw new ProtocolError(
@@ -4006,7 +4107,7 @@ const validateEventAppends = (
       for (const [valueIndex, entry] of entries.entries()) {
         located.push({
           entry: entry as StreamEventEntry,
-          stamp: { opIndex, valueIndex },
+          stamp: { valueIndex },
         });
       }
     } else {
@@ -4036,7 +4137,7 @@ const validateEventAppends = (
         for (const [valueIndex, entry] of appended.values.entries()) {
           located.push({
             entry: entry as StreamEventEntry,
-            stamp: { opIndex, patchIndex, valueIndex },
+            stamp: { patchIndex, valueIndex },
           });
         }
       }
@@ -4301,9 +4402,9 @@ const validateEventAppends = (
         );
       }
 
-      const stamps = plan.get(stamp.opIndex) ?? [];
-      stamps.push({ ...stamp, firedAt });
-      plan.set(stamp.opIndex, stamps);
+      const planned = plan.get(opIndex) ?? { operation, stamps: [] };
+      planned.stamps.push({ ...stamp, firedAt });
+      plan.set(opIndex, planned);
     }
   }
 
@@ -4317,107 +4418,87 @@ const validateEventAppends = (
   return plan;
 };
 
-/** A fresh entry list whose OBJECT entries are shallow-copied — the
- * stamping writes (seq, firedAt) land on the copies; every deeper value
- * (payload included) stays SHARED by reference. */
-const spineCloneEntryList = (entries: readonly unknown[]): unknown[] =>
-  entries.map((entry) =>
-    isObjectNotArray(entry) ? { ...(entry as Record<string, unknown>) } : entry
+/** A copy of the planned operation whose declared appended entries carry
+ * this commit's `seq` and their admitted `firedAt`. The input operation is
+ * shared with replica overlays and is never mutated. The copy is fresh
+ * along the spine the stamping writes: the operation object, the
+ * containers down to `/value/entries`, the entry lists, and each entry
+ * object. Every deeper value, payloads included, is shared with the input
+ * by reference, never `structuredClone`d: the co-hosted wave sink hands
+ * this path the runner's own op objects, whose FabricValue payloads can
+ * carry registry symbols that `structuredClone` cannot copy. Throws when a
+ * stamp names an entry the operation does not hold, since its entry would
+ * otherwise be stored without a `seq`. */
+export const stampEventAppendOperation = (
+  { operation, stamps }: EventAppendPlan,
+  seq: number,
+): SetOperation | PatchOperation => {
+  const positionOf = (valueIndex: number, patchIndex?: number) =>
+    `${patchIndex ?? "set"}/${valueIndex}`;
+  const unclaimed = new Map(
+    stamps.map((stamp) => [
+      positionOf(stamp.valueIndex, stamp.patchIndex),
+      stamp.firedAt,
+    ]),
   );
+  const stampEntries = (
+    entries: readonly unknown[],
+    patchIndex?: number,
+  ): never[] =>
+    entries.map((entry, valueIndex) => {
+      const position = positionOf(valueIndex, patchIndex);
+      const firedAt = unclaimed.get(position);
+      unclaimed.delete(position);
+      return {
+        ...(entry as StreamEventEntry),
+        ...(firedAt === undefined ? {} : { seq, firedAt }),
+      } as never;
+    });
+  const stamped = stampPlannedEntries(operation, stampEntries);
+  if (unclaimed.size > 0) {
+    throw new ProtocolError(
+      "event-append stamp plan does not match the operation shape " +
+        `(engine bug — no entry at ${[...unclaimed.keys()].join(", ")})`,
+    );
+  }
+  return stamped;
+};
 
-/** Clone exactly the SPINE the stamping mutates: the operation object,
- * the containers down to `/value/entries`, and the entry objects
- * themselves. NEVER `structuredClone` (verdict blocker, 2026-08-12):
- * the co-hosted wave sink hands this path the runner's own op objects,
- * whose FabricValue payloads can carry registry symbols —
- * `structuredClone` throws `DataCloneError` on those and demotes
- * fabric classes it can copy. Payload values are never mutated here,
- * so sharing them is sound. */
-const spineCloneSidecarOperation = <
-  Op extends Exclude<Operation, SqliteOperation>,
->(operation: Op): Op => {
+/** A copy of `operation` with each entry list it writes at `/value/entries`
+ * replaced by `stampEntries`'s copy of it. */
+const stampPlannedEntries = (
+  operation: SetOperation | PatchOperation,
+  stampEntries: (entries: readonly unknown[], patchIndex?: number) => never[],
+): SetOperation | PatchOperation => {
   if (operation.op === "set") {
-    const outer = (operation.value ?? undefined) as
-      | Record<string, unknown>
-      | undefined;
-    const inner = (outer?.value ?? undefined) as
-      | Record<string, unknown>
-      | undefined;
-    if (inner === undefined || !Array.isArray(inner.entries)) {
-      return { ...operation };
-    }
+    const value = operation.value.value as StreamEventsDocValue;
     return {
       ...operation,
       value: {
-        ...outer,
-        value: { ...inner, entries: spineCloneEntryList(inner.entries) },
+        ...operation.value,
+        value: { ...value, entries: stampEntries(value.entries ?? []) },
       },
-    } as Op;
+    };
   }
-  if (operation.op === "patch") {
-    return {
-      ...operation,
-      patches: operation.patches.map((patch) => {
-        if (
-          (patch.op === "append" || patch.op === "add-unique") &&
-          patch.path === STREAM_ENTRIES_POINTER
-        ) {
-          return {
-            ...patch,
-            values: spineCloneEntryList(patch.values as unknown[]) as never,
-          };
-        }
-        if (
-          (patch.op === "add" || patch.op === "replace") &&
-          patch.path === STREAM_ENTRIES_POINTER &&
-          Array.isArray((patch as unknown as { value?: unknown }).value)
-        ) {
-          return {
-            ...patch,
-            value: spineCloneEntryList(
-              (patch as unknown as { value: unknown[] }).value,
-            ) as never,
-          };
-        }
-        return patch;
-      }),
-    } as Op;
-  }
-  return { ...operation };
-};
-
-/** Apply one op's stamp plan onto a CLONE (the input operation object is
- * shared with replica overlays and must never be mutated). */
-const stampEventAppendOperation = <
-  Op extends Exclude<Operation, SqliteOperation>,
->(
-  operation: Op,
-  stamps: readonly EventAppendStamp[],
-  seq: number,
-): Op => {
-  const cloned = spineCloneSidecarOperation(operation);
-  for (const stamp of stamps) {
-    let entry: StreamEventEntry | undefined;
-    if (cloned.op === "set") {
-      const value = (cloned.value?.value ?? {}) as StreamEventsDocValue;
-      entry = value.entries?.[stamp.valueIndex];
-    } else if (cloned.op === "patch" && stamp.patchIndex !== undefined) {
-      const patch = cloned.patches[stamp.patchIndex];
-      const appended = appendedEntriesOfPatch(patch);
-      entry = appended?.values[stamp.valueIndex] as
-        | StreamEventEntry
-        | undefined;
-    }
-    if (entry === undefined) {
-      throw new ProtocolError(
-        "event-append stamp plan does not match the operation shape " +
-          "(engine bug — the plan and the clone diverged)",
-      );
-    }
-    entry.seq = seq;
-    entry.firedAt = stamp.firedAt;
-  }
-  return cloned;
+  return {
+    ...operation,
+    patches: operation.patches.map((patch, patchIndex) => {
+      if (
+        (patch.op === "append" || patch.op === "add-unique") &&
+        patch.path === STREAM_ENTRIES_POINTER
+      ) {
+        return { ...patch, values: stampEntries(patch.values, patchIndex) };
+      }
+      if (
+        (patch.op === "add" || patch.op === "replace") &&
+        patch.path === STREAM_ENTRIES_POINTER &&
+        Array.isArray(patch.value)
+      ) {
+        return { ...patch, value: stampEntries(patch.value, patchIndex) };
+      }
+      return patch;
+    }),
+  };
 };
 
 /** An effect-intent-shaped entry (protocol.md §5's `{nonce, kind, args,
@@ -4449,7 +4530,7 @@ const isUnstampedEffectIntent = (
  *   by the WELL-KNOWN doc id (the id is the declaration — a producer
  *   cannot forget it); derived-class only — an authored write carrying
  *   the sentinel (a client authoring into its own instance,
- *   protocol.md §1's accepted intrusion class) is stored as-is.
+ *   protocol.md §1's intrusion class) is stored as-is.
  *
  * - **nonce dedupe on APPEND-shaped patches** — an appended intent whose
  *   nonce already exists in the STORED instance value is dropped from
@@ -5495,6 +5576,34 @@ LIMIT 1
       holder: options.holder ?? null,
     }) !== undefined;
 
+/** The revisions a handler read must check, newest first. */
+const handlerRevisions = (
+  engine: Engine,
+  options: {
+    id: EntityId;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    branch?: BranchName;
+    holder?: string;
+  },
+) =>
+  engine.prepare(`
+SELECT r.seq, r.op, r.data
+FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
+WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
+  AND r.seq > :after_seq AND r.seq <= :through_seq
+  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
+ORDER BY r.seq DESC, r.op_index DESC
+`).all({
+      branch: options.branch ?? DEFAULT_BRANCH,
+      id: options.id,
+      scope_key: options.scopeKey,
+      after_seq: options.afterSeq,
+      through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+      holder: options.holder ?? null,
+    }) as Array<{ seq: number; op: string; data: string | null }>;
+
 /**
  * Returns the `seq` of the newest write after `afterSeq` that a read at `path`
  * of this document instance conflicts with, or `null` when none does: the
@@ -5522,20 +5631,7 @@ export const findStaleReadSeq = (
     commutes?: (patch: PatchOp) => boolean;
   },
 ): number | null => {
-  const rows = engine.prepare(`
-SELECT r.seq, r.op, r.data
-FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
-WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
-  AND r.seq > :after_seq
-  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
-ORDER BY r.seq DESC, r.op_index DESC
-`).all({
-      branch: options.branch ?? DEFAULT_BRANCH,
-      id: options.id,
-      scope_key: options.scopeKey,
-      after_seq: options.afterSeq,
-      holder: options.holder ?? null,
-    }) as Array<{ seq: number; op: string; data: string | null }>;
+  const rows = handlerRevisions(engine, options);
   for (const row of rows) {
     if (row.op !== "patch") return row.seq;
     const patches = decodeStoredPatchList(row.data).filter((patch) =>
@@ -5612,51 +5708,108 @@ const sidecarHeldEntryAt = (
 };
 
 /**
- * Like `findStaleReadSeq()`, for a served handler's read, with `holder`'s
- * own derived commits exempt and one write excepted: a tail append to a
- * stream sidecar's entries, for a read of an entry the sidecar held at the
- * read's seq. The append creates only new indices, so it changed nothing
- * that read observed. A read of an index the sidecar did not hold then
- * observed an absence the append may have filled, and is held to it like
- * any other read. A document whose head has not passed the read's seq has
- * no revision after it, and is answered from the head alone; `heads` holds
- * the heads read so far for a caller checking many reads while nothing
- * writes the store under it, so one document's head is read once per pass.
+ * Checks a pass of handler reads against a fixed store view. A document's
+ * reads share its head and the revisions after their basis. Kept entries
+ * and reads of absent stream entries differ only on tail appends, which
+ * are indexed apart. The next pass, including the one inside the wave
+ * transaction, opens its own view.
  */
+export const createHandlerReadCheck = (
+  engine: Engine,
+  holder?: string,
+  branch?: BranchName,
+  heads?: Map<string, number>,
+): (read: WaveHandlerRead) => number | null => {
+  const cachedHeads = heads ?? new Map<string, number>();
+  const scans = new Map<string, {
+    basis: number;
+    index: TouchedPathIndex;
+    tails: TouchedPathIndex;
+    whole: number;
+    rows: ReturnType<typeof handlerRevisions>;
+  }>();
+  return (read) => {
+    const key = JSON.stringify([read.id, read.scopeKey]);
+    // A caller-supplied map uses the document and scope separated by a space.
+    const headKey = heads === undefined ? key : `${read.id} ${read.scopeKey}`;
+    let head = cachedHeads.get(headKey);
+    if (head === undefined) {
+      head = selectDocHead(engine, {
+        branch,
+        id: read.id,
+        scopeKey: read.scopeKey,
+      });
+      cachedHeads.set(headKey, head);
+    }
+    if (head <= read.seq) return null;
+    let scan = scans.get(key);
+    if (scan === undefined) {
+      scan = {
+        basis: head,
+        index: new TouchedPathIndex(),
+        tails: new TouchedPathIndex(),
+        whole: -1,
+        rows: [],
+      };
+      scans.set(key, scan);
+    }
+    const shallow = read.nonRecursive === true;
+    let exemptsTail: boolean | undefined;
+    for (;;) {
+      let newest = Math.max(
+        scan.whole,
+        scan.index.newestMatching(read.path, shallow) ?? -1,
+      );
+      const tail = scan.tails.newestMatching(read.path, shallow);
+      if (tail !== undefined && tail > newest && tail > read.seq) {
+        if (exemptsTail === undefined) {
+          const entry = streamEntryIndexOf(read);
+          exemptsTail = entry !== undefined &&
+            sidecarHeldEntryAt(engine, read, entry, branch);
+        }
+        if (!exemptsTail) newest = tail;
+      }
+      if (newest > read.seq) return newest;
+      // Rows are consumed newest first. An earlier basis opens only the
+      // unscanned interval once the current interval has been exhausted.
+      if (scan.rows.length === 0 && read.seq < scan.basis && scan.whole < 0) {
+        scan.rows = handlerRevisions(engine, {
+          branch,
+          holder,
+          id: read.id,
+          scopeKey: read.scopeKey,
+          afterSeq: read.seq,
+          throughSeq: scan.basis,
+        }).reverse();
+        scan.basis = read.seq;
+      }
+      const row = scan.rows.at(-1);
+      if (row === undefined || row.seq <= read.seq) return null;
+      scan.rows.pop();
+      if (row.op !== "patch") {
+        scan.whole = row.seq;
+        scan.rows = [];
+        continue;
+      }
+      for (const patch of decodeStoredPatchList(row.data)) {
+        const index = isStreamTailAppend(patch) ? scan.tails : scan.index;
+        const changesKeys = patchOpChangesParentKeySet(patch);
+        for (const path of touchedPointerPaths(patch)) {
+          index.add(path, row.seq, changesKeys);
+        }
+      }
+    }
+  };
+};
+
+/** Returns the newest revision that stales one handler read. */
 export const findHandlerStaleReadSeq = (
   engine: Engine,
   read: WaveHandlerRead,
   holder: string | undefined,
   branch?: BranchName,
   heads?: Map<string, number>,
-): number | null => {
-  const key = `${read.id} ${read.scopeKey}`;
-  let head = heads?.get(key);
-  if (head === undefined) {
-    head = selectDocHead(engine, {
-      branch,
-      id: read.id,
-      scopeKey: read.scopeKey,
-    });
-    heads?.set(key, head);
-  }
-  if (head <= read.seq) return null;
-  const entryIndex = streamEntryIndexOf(read);
-  const readHeldEntry = entryIndex !== undefined &&
-    sidecarHeldEntryAt(engine, read, entryIndex, branch);
-  return findStaleReadSeq(engine, {
-    ...(branch === undefined ? {} : { branch }),
-    id: read.id,
-    scopeKey: read.scopeKey,
-    afterSeq: read.seq,
-    path: read.path,
-    ...(read.nonRecursive === undefined
-      ? {}
-      : { nonRecursive: read.nonRecursive }),
-    ...(holder === undefined ? {} : { holder }),
-    commutes: (patch) => readHeldEntry && isStreamTailAppend(patch),
-  });
-};
+): number | null => createHandlerReadCheck(engine, holder, branch, heads)(read);
 
 /**
  * One admitted commit as the serving loop's subscription sees it
@@ -5957,16 +6110,14 @@ export const applyWaveCommit = (
       const staleReads: Array<
         { contribution: number; read: number; seq: number }
       > = [];
-      const readHeads = new Map<string, number>();
+      const checkRead = createHandlerReadCheck(
+        txEngine,
+        applyOptions.holder,
+        applyOptions.commit.branch,
+      );
       for (const { contribution, reads } of waveBasis.handlerReads ?? []) {
         for (const [index, read] of reads.entries()) {
-          const seq = findHandlerStaleReadSeq(
-            txEngine,
-            read,
-            applyOptions.holder,
-            applyOptions.commit.branch,
-            readHeads,
-          );
+          const seq = checkRead(read);
           if (seq !== null) staleReads.push({ contribution, read: index, seq });
         }
       }
@@ -7384,6 +7535,7 @@ const applyCommitTransaction = (
     consequenceOf,
     derivedThrough,
     delegated,
+    capabilityPrincipal,
     systemEventActor,
     scopeKeys,
     releasesOperationFields = false,
@@ -8029,6 +8181,17 @@ const applyCommitTransaction = (
       metadataPointer(patch.path) ||
       metadataPointer("from" in patch ? patch.from : undefined)
     );
+  // A patch can land a piece's creator record the same ways, and the record
+  // is judged on the document the patch leaves (`creatorRecordRefusal()`).
+  const creatorPointer = (pointer: string | undefined): boolean =>
+    pointer !== undefined &&
+    (pointer === `/${CREATOR_RECORD_MEMBER}` ||
+      pointer.startsWith(`/${CREATOR_RECORD_MEMBER}/`));
+  const patchTouchesCreator = (patches: PatchOp[] | undefined): boolean =>
+    (patches ?? []).some((patch) =>
+      creatorPointer(patch.path) ||
+      creatorPointer("from" in patch ? patch.from : undefined)
+    );
   // Scoped rows key exactly as the write loop below keys them: a
   // delegated commit's scoped writes carry the validated acting identity,
   // and a derived commit's annotation supplies the row key outright.
@@ -8051,7 +8214,10 @@ const applyCommitTransaction = (
   const metadataPatchDocKeys = new Set<string>();
   for (const [opIndex, operation] of commit.operations.entries()) {
     if (operation.op !== "patch" || operation.id.startsWith("cid:")) continue;
-    if (patchTouchesMetadata(operation.patches)) {
+    if (
+      patchTouchesMetadata(operation.patches) ||
+      patchTouchesCreator(operation.patches)
+    ) {
       metadataPatchDocKeys.add(opDocKey(opIndex, operation));
     }
   }
@@ -8087,6 +8253,7 @@ const applyCommitTransaction = (
       readonly operation: { id: string; scope?: unknown };
       lastOpIndex: number;
       cfc: unknown;
+      creator: unknown;
       deleted: boolean;
     }
   >();
@@ -8098,6 +8265,8 @@ const applyCommitTransaction = (
   ): void => {
     const docKey = opDocKey(opIndex, operation);
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
+    const creator = (document as Record<string, unknown> | null | undefined)
+      ?.[CREATOR_RECORD_MEMBER];
     const known = envelopeWrites.get(docKey);
     if (known === undefined) {
       envelopeWrites.set(docKey, {
@@ -8105,11 +8274,13 @@ const applyCommitTransaction = (
         operation,
         lastOpIndex: opIndex,
         cfc,
+        creator,
         deleted,
       });
     } else {
       known.lastOpIndex = opIndex;
       known.cfc = cfc;
+      known.creator = creator;
       known.deleted = deleted;
     }
   };
@@ -8146,8 +8317,9 @@ const applyCommitTransaction = (
       }
     }
     if (!operation.id.startsWith("cid:")) {
-      // A patch that touches no metadata leaves the `cfc` member as it
-      // found it, which after a delete in this commit is no member at all.
+      // A patch that touches no metadata leaves the `cfc` and `creator`
+      // members as it found them, which after a delete in this commit is no
+      // member at all.
       if (operation.op === "patch") {
         const known = envelopeWrites.get(opDocKey(opIndex, operation));
         if (
@@ -8156,6 +8328,7 @@ const applyCommitTransaction = (
         ) {
           known.lastOpIndex = opIndex;
           known.cfc = undefined;
+          known.creator = undefined;
           known.deleted = false;
         }
       }
@@ -8664,20 +8837,28 @@ const applyCommitTransaction = (
       ? undefined
       : document.value;
   };
-  const storedCfcOf = (
+  // The document a write's address holds before the commit, at the scope
+  // instance the write lands in.
+  const storedDocumentOf = (
     write: {
       readonly opIndex: number;
       readonly operation: { id: string; scope?: unknown };
     },
-  ): unknown =>
-    (readState(engine, {
+  ): Record<string, unknown> | null | undefined =>
+    readState(engine, {
       id: write.operation.id,
       branch,
       scope: write.operation.scope as Parameters<typeof readState>[1]["scope"],
       principal: scanPrincipal,
       sessionId: scanSession,
       scopeKey: scopeKeyByOpIndex.get(write.opIndex),
-    })?.document as { cfc?: unknown } | null | undefined)?.cfc;
+    })?.document as Record<string, unknown> | null | undefined;
+  const storedCfcOf = (
+    write: {
+      readonly opIndex: number;
+      readonly operation: { id: string; scope?: unknown };
+    },
+  ): unknown => storedDocumentOf(write)?.cfc;
   const releasesByIntent = verifyOwnerReleasesByIntent({
     engine,
     branch,
@@ -8721,6 +8902,47 @@ const applyCommitTransaction = (
           dropped.map((drop) => JSON.stringify(drop.path)).join(", ")
         }, where it stores one; only the space's owner, releasing clauses that are theirs alone, may drop a declared label`,
       );
+    }
+  }
+
+  // A session's commit may record a piece's creator only as the principal
+  // the session authenticated, and may not change or remove a stored record
+  // (`cfc-creator-record.ts`). A `derived`, `system` or delegated commit is
+  // not judged: the server makes each itself, and a serving runtime's writes
+  // reach the store as `derived` commits. A content-addressed document is never a
+  // piece, so a session's commit writes no record on one.
+  if (commitClass === "authored" && delegated === undefined) {
+    const recorders = [principal, capabilityPrincipal].filter(
+      (each): each is string => each !== undefined,
+    );
+    // A session's stale whole-document `set` that omits a record stored
+    // since it read the document is refused with the rest, as a forged
+    // removal would be; only a legacy record a serving runtime writes lands
+    // on a document that already exists, so the race is narrow.
+    for (const write of envelopeWrites.values()) {
+      if (write.deleted || elidedOpIndexes.has(write.lastOpIndex)) continue;
+      const stored = storedDocumentOf(write)?.[CREATOR_RECORD_MEMBER];
+      const refusal = creatorRecordRefusal(stored, write.creator, recorders);
+      if (refusal !== undefined) {
+        throw new ProtocolError(
+          `memory v2 commit writes the creator record of document ${write.operation.id}: ${refusal}`,
+        );
+      }
+    }
+    for (const [opIndex, operation] of commit.operations.entries()) {
+      if (
+        operation.op !== "set" || !operation.id.startsWith("cid:") ||
+        elidedOpIndexes.has(opIndex)
+      ) continue;
+      if (
+        (operation.value as Record<string, unknown> | null | undefined)?.[
+          CREATOR_RECORD_MEMBER
+        ] !== undefined
+      ) {
+        throw new ProtocolError(
+          `memory v2 commit writes a creator record on content-addressed document ${operation.id}, which is never a piece`,
+        );
+      }
     }
   }
 
@@ -8904,10 +9126,10 @@ const applyCommitTransaction = (
     // shared with replica overlays and stay pristine; `original` (encoded
     // above, pre-stamp) records the as-received payload so replay
     // comparison stays stable.
-    const stamps = eventAppendPlan.get(opIndex);
-    const appendStamped = stamps === undefined
+    const planned = eventAppendPlan.get(opIndex);
+    const appendStamped = planned === undefined
       ? operation
-      : stampEventAppendOperation(operation, stamps, seq);
+      : stampEventAppendOperation(planned, seq);
     // The effects-doc transform (Phase 4, protocol.md §5): a
     // derived-class write of the well-known effects doc gets its intent
     // entries' `issuedIn` sentinels stamped with this commit's seq and
@@ -8970,10 +9192,9 @@ const applyCommitTransaction = (
   // rides the consequenced flag alone. The STORED value is the floor,
   // exactly as in the model (`commitWave`'s `let wm =
   // st.eventWatermark`): the recompute never lowers it, so a derived
-  // producer that wrote a too-high watermark is trusted — the accepted
-  // single-deriver threat posture (only the lease holder commits
-  // derived; watermark forgery is protocol.md §1's accepted authored
-  // intrusion, and this is its derived twin).
+  // producer that wrote a too-high watermark is trusted. This is the derived
+  // twin of the watermark forgery that protocol.md §1's threat model records
+  // as an open problem.
   if (commitClass === "derived") {
     maintainStreamEventWatermarks(engine, branch, seq, sessionId, revisions);
   }
@@ -9769,15 +9990,6 @@ type ConflictExclusion = {
   readonly namedLocalSeqs: readonly number[];
 };
 
-/** The patches after one basis, read to the last of them and indexed. */
-type PatchIndexes = {
-  /** Each patch op's leaf paths, tagged with its patch's `seq`. */
-  readonly leaves: TouchedPathIndex;
-
-  /** Each patch op's shape paths, tagged with its patch's `seq`. */
-  readonly shapes: TouchedPathIndex;
-};
-
 /**
  * The row {@link SELECT_SET_DELETE_CONFLICT} returns: the newest `set` or
  * `delete` after a basis, or `null` when there is none, and whether a patch
@@ -9800,7 +10012,7 @@ type DocumentConflicts = {
    * newer than its basis. A read at an earlier basis replaces it with the
    * patches after its own.
    */
-  patches?: { readonly basis: number; readonly indexes: PatchIndexes };
+  patches?: { readonly basis: number; readonly index: TouchedPathIndex };
 };
 
 /**
@@ -9837,19 +10049,6 @@ const conflictScanKey = (
         : [...new Set(exclude.namedLocalSeqs)].sort((a, b) => a - b),
     ])
     : undefined;
-
-/**
- * Helper for `findConflictSeq()`, which returns the newest `seq` among the
- * patches in `indexes` that a read at `readPath` conflicts with, or `null`.
- */
-const newestPatchConflict = (
-  indexes: PatchIndexes,
-  readPath: readonly string[],
-  nonRecursive: boolean,
-): number | null =>
-  (nonRecursive
-    ? indexes.shapes.newestPrefixOf(readPath)
-    : indexes.leaves.newestOverlapping(readPath)) ?? null;
 
 /**
  * Returns the `seq` of the write a read at `readPath` on one document
@@ -9958,7 +10157,6 @@ const hasSetOrDelete = (
       through_seq: throughSeq,
     }) as SetDeleteConflictRow;
     if (row.seq !== null) return true;
-    if (from === DEFAULT_BRANCH) return false;
     const lineage = requireLineage(engine, from);
     throughSeq = Math.min(throughSeq, lineage.forkSeq ?? 0);
     from = lineage.parentBranch;
@@ -10025,14 +10223,11 @@ const findConflictSeqOnBranch = (
   // `applyCommitTransaction()` refuses in any other form.
   const kept = document?.patches;
   if (kept !== undefined && kept.basis <= afterSeq) {
-    const seq = newestPatchConflict(kept.indexes, readPath, nonRecursive);
-    return seq !== null && seq > afterSeq ? seq : null;
+    const seq = kept.index.newestMatching(readPath, nonRecursive);
+    return seq !== undefined && seq > afterSeq ? seq : null;
   }
 
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   let exhausted = false;
   // `using` retains both errors in a `SuppressedError` if the scan and its
   // cleanup fail, rather than replacing the scan error with the cleanup error.
@@ -10060,19 +10255,17 @@ const findConflictSeqOnBranch = (
   ) {
     for (const patch of decodeStoredPatchList(conflict.data)) {
       const leaves = touchedLeafPathsForPatch(patch);
-      for (const path of leaves) indexes.leaves.add(path, conflict.seq);
-      for (const path of touchedPathsForPatch(patch, leaves)) {
-        indexes.shapes.add(path, conflict.seq);
-      }
-      const seq = newestPatchConflict(indexes, readPath, nonRecursive);
-      if (seq !== null) {
+      const changesKeys = patchOpChangesParentKeySet(patch);
+      for (const path of leaves) index.add(path, conflict.seq, changesKeys);
+      const seq = index.newestMatching(readPath, nonRecursive);
+      if (seq !== undefined) {
         return seq;
       }
     }
   }
   exhausted = true;
   if (document !== undefined) {
-    document.patches = { basis: afterSeq, indexes };
+    document.patches = { basis: afterSeq, index };
   }
   return null;
 };
@@ -10128,6 +10321,195 @@ export const patchOverlapsNonRecursiveRead = (
   return patches.some((patch) =>
     touchedPathsForPatch(patch).some((path) => isPrefixPath(path, readPath))
   );
+};
+
+/** Why the revisions of one instance above a seq touched every path. */
+export type RevisionsTouchedWholeReason =
+  /** One of them is a `set`, which replaced the document. */
+  | "set"
+  /** One of them is a `delete`. */
+  | "delete"
+  /** The instance did not exist at the seq, so one of them made it. */
+  | "first"
+  /** One of them holds an operation whose paths cannot be read. */
+  | "unreadable"
+  /** They pass the bound on the revisions or the bytes of patch data read. */
+  | "revisions";
+
+/** What the revisions of one instance above a seq wrote. */
+export type RevisionsTouched =
+  /** One of them touched every path. `seq` is the newest such revision. */
+  | { whole: true; seq: number; reason: RevisionsTouchedWholeReason }
+  | {
+    whole: false;
+
+    /**
+     * The first component of each path touched, `""` for the document's
+     * root, each with the seq of the newest revision that touched a path
+     * that begins with it.
+     */
+    roots: ReadonlyMap<string, number>;
+
+    /**
+     * Returns the seq of the newest revision that touched a path matching
+     * `path`, read deep or `shallow`, or `undefined` when none did. The
+     * match is the one that decides whether a commit's read of `path`
+     * conflicts with a stored patch (`findConflictSeq()`).
+     */
+    newestMatching(
+      path: readonly string[],
+      shallow: boolean,
+    ): number | undefined;
+  };
+
+/**
+ * The newest seqs of the revisions {@link revisionsTouchedSince} is asked
+ * about, newest first, at most `:revisions`: one more than its bound, so
+ * that a long history is not read to find that it passes the bound.
+ */
+const SELECT_REVISIONS_TOUCHED_SEQS = `
+SELECT DISTINCT seq
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC
+LIMIT :revisions
+`;
+
+/**
+ * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound.
+ */
+const SELECT_REVISIONS_TOUCHED_BYTES = `
+SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+  AND op = 'patch'
+`;
+
+/** The revisions {@link revisionsTouchedSince} reads, newest first. */
+const SELECT_REVISIONS_TOUCHED = `
+SELECT seq, op, CASE WHEN op = 'patch' THEN data END AS data
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq > :after_seq
+  AND seq <= :through_seq
+ORDER BY seq DESC, op_index DESC
+`;
+
+/** The operation of the newest revision of an instance at or below a seq. */
+const SELECT_OP_AT_OR_BELOW = `
+SELECT op
+FROM revision
+WHERE branch = :branch
+  AND id = :id
+  AND scope_key = :scope_key
+  AND seq <= :seq
+ORDER BY seq DESC, op_index DESC
+LIMIT 1
+`;
+
+/**
+ * Returns what the revisions of the instance `(id, scopeKey)` on the default
+ * branch above `afterSeq`, and at or below `throughSeq` where it is given,
+ * wrote, or `undefined` when there are none. A `set`, a `delete`, a revision
+ * of an instance that did not exist at `afterSeq`, and an operation whose
+ * paths cannot be read each touch every path. `limit` bounds the revisions
+ * and the bytes of patch data read, past which every path is returned as
+ * touched.
+ *
+ * The paths are indexed as `findConflictSeq()` indexes a commit's: a patch's
+ * leaf paths for a deep read, and those with the parent of a key an operation
+ * adds or removes for a shallow one. A stored patch at an array index is
+ * matched as that function matches it (08-conflict-granularity.md).
+ */
+export const revisionsTouchedSince = (
+  engine: Engine,
+  options: {
+    id: string;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    limit: { revisions: number; bytes: number };
+  },
+): RevisionsTouched | undefined => {
+  const params = {
+    branch: DEFAULT_BRANCH,
+    id: options.id,
+    scope_key: options.scopeKey,
+    after_seq: options.afterSeq,
+    through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+  };
+  const seqs = engine.prepare(SELECT_REVISIONS_TOUCHED_SEQS).all({
+    ...params,
+    revisions: options.limit.revisions + 1,
+  }) as Array<{ seq: number }>;
+  if (seqs.length === 0) return undefined;
+  const newest = seqs[0].seq;
+  if (seqs.length > options.limit.revisions) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
+    params,
+  ) as { bytes: number };
+  if (bytes > options.limit.bytes) {
+    return { whole: true, seq: newest, reason: "revisions" };
+  }
+  const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
+    { seq: number; op: string; data: string | null }
+  >;
+  const index = new TouchedPathIndex();
+  const roots = new Map<string, number>();
+  for (const { seq, op, data } of rows) {
+    if (op === "set" || op === "delete") {
+      return { whole: true, seq, reason: op };
+    }
+    if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
+    let patches: PatchOp[];
+    let touched: Array<{ leaves: string[][]; changesKeys: boolean }>;
+    // A revision whose operations do not decode, or name a kind or a path
+    // this build does not read, says nothing of where it wrote, which is an
+    // answer here: it touched every path.
+    try {
+      patches = decodeStoredPatchList(data);
+      touched = patches.map((patch) => {
+        const leaves = touchedLeafPathsForPatch(patch);
+        return { leaves, changesKeys: patchOpChangesParentKeySet(patch) };
+      });
+    } catch {
+      return { whole: true, seq, reason: "unreadable" };
+    }
+    for (const { leaves, changesKeys } of touched) {
+      for (const path of leaves) {
+        index.add(path, seq, changesKeys);
+        const root = path[0] ?? "";
+        if (!roots.has(root)) roots.set(root, seq);
+      }
+    }
+  }
+  const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
+    branch: params.branch,
+    id: params.id,
+    scope_key: params.scope_key,
+    seq: params.after_seq,
+  }) as { op: string } | undefined;
+  if (before === undefined || before.op === "delete") {
+    return { whole: true, seq: rows[rows.length - 1].seq, reason: "first" };
+  }
+  return {
+    whole: false,
+    roots,
+    newestMatching: (path, shallow) => index.newestMatching(path, shallow),
+  };
 };
 
 const touchedPathsForPatch = (
@@ -11135,8 +11517,12 @@ const toBranchState = (row: BranchRow): BranchState => ({
  * what one decodes to does not change while the process runs. The shape in the
  * key covers the part of that which is cheap to cover — a row replaced by
  * something of a different size — and so keeps the engine's validate-on-decode
- * meaningful against it (`v2-engine-validation.test.ts`). A database that was
- * already wrong when it was opened is caught by the first decode either way.
+ * meaningful against it (`v2-engine-validation.test.ts`). A row replaced in
+ * place by something of the same op and size is not decoded, and so not
+ * validated, while the cache holds its revision or a reader holds the copy
+ * of it (`Engine.heldDocuments`), which the same key names. A database that
+ * was already wrong when it was opened is caught by the first decode either
+ * way.
  */
 const documentCacheKey = (
   branch: BranchName,

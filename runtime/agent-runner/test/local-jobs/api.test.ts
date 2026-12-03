@@ -1,6 +1,5 @@
 import { expect } from "@std/expect";
 import { spy } from "@std/testing/mock";
-import { describe, it } from "@std/testing/bdd";
 
 import {
   createLocalJobApi,
@@ -9,6 +8,7 @@ import {
 import { LocalJobBrowserHost } from "../../src/local-jobs/browser-host.ts";
 import type { LocalJobProfile } from "../../src/local-jobs/profiles.ts";
 import { LocalJobStore } from "../../src/local-jobs/store.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const TOKEN = "t0ken";
 
@@ -19,6 +19,12 @@ const ASK: LocalJobProfile = {
   taskRole: "direct-command",
   retry: "never",
 };
+
+/** What a job whose browser host keeps sessions declares. */
+const SESSIONS = { browserHost: { sessions: true } };
+
+/** The profiles, with one that admits a browser host. */
+const HOSTED = new Map([["ask", { ...ASK, browserHost: true }]]);
 
 /** A valid enqueue body. */
 const BODY = {
@@ -43,7 +49,8 @@ const apiWith = (
     store?: LocalJobStore;
   } = {},
 ) => {
-  const store = options.store ?? LocalJobStore.open(":memory:");
+  const store = options.store ??
+    LocalJobStore.open(":memory:");
   const kicked: string[] = [];
   const cancelled: string[] = [];
   const stopping = new AbortController();
@@ -545,6 +552,201 @@ describe("local-jobs/api", () => {
       idempotencyKey: "message-1",
       message: "Use April.",
     };
+
+    it("refuses a message whose attachments are malformed, recording nothing under its key", async () => {
+      const { post, store } = apiWith();
+      try {
+        const { job } = await (await post("/jobs", BODY)).json();
+        store.claimNext();
+        const refused = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          inputs: { notes: 7 },
+        });
+        const accepted = await post(`/jobs/${job.id}/messages`, MESSAGE);
+
+        expect(refused.status).toBe(400);
+        expect((await refused.json()).error).toBe(
+          "`inputs` must map names to piece addresses.",
+        );
+        expect(accepted.status).toBe(201);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("reads no consent of a job's or a message's context whose host keeps no sessions, as before sessions", async () => {
+      const { post, store } = apiWith();
+      try {
+        const context = {
+          authorizedBy: "intent_1",
+          directCommand: "anything",
+          person: 7,
+        };
+        const enqueued = await post("/jobs", { ...BODY, context });
+        const { job } = await enqueued.json();
+        const sent = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          context,
+        });
+
+        expect(enqueued.status).toBe(201);
+        expect(sent.status).toBe(201);
+        expect(store.get(job.id)?.request.context).toEqual(context);
+        expect(store.get(job.id)?.authorizedBy).toBeUndefined();
+      } finally {
+        store.close();
+      }
+    });
+
+    it("mints an intent over a message the host says the person typed, and refuses a context of any other shape, recording nothing under its key", async () => {
+      const { post, store } = apiWith({ profiles: HOSTED });
+      try {
+        const { job } = await (await post("/jobs", {
+          ...BODY,
+          ...SESSIONS,
+          context: { person: "did:key:zPerson" },
+        })).json();
+        store.claimNext();
+        const refused = await Promise.all([
+          post(`/jobs/${job.id}/messages`, {
+            ...MESSAGE,
+            context: { directCommand: { person: "alice" } },
+          }),
+          post(`/jobs/${job.id}/messages`, { ...MESSAGE, context: "screen" }),
+          post(`/jobs/${job.id}/messages`, {
+            ...MESSAGE,
+            context: {
+              authorizedBy: "intent_0123456789abcdef01234567",
+              person: "did:key:zPerson",
+            },
+          }),
+          post(`/jobs/${job.id}/messages`, {
+            ...MESSAGE,
+            context: {
+              directCommand: { person: "did:key:zPerson" },
+              standingGrants: [{ want: "want-1", text: "anything" }],
+            },
+          }),
+        ]);
+        const accepted = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          context: { directCommand: { person: "did:key:zPerson" } },
+        });
+        const empty = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          idempotencyKey: "empty",
+          context: {},
+        });
+        const someoneElse = await post(`/jobs/${job.id}/messages`, {
+          ...MESSAGE,
+          idempotencyKey: "someone-else",
+          context: { directCommand: { person: "did:key:zSomeoneElse" } },
+        });
+
+        for (const response of refused) {
+          expect(response.status).toBe(400);
+          expect((await response.json()).error).toBe(
+            "`context` must be an object holding only `directCommand: { person }`, a DID.",
+          );
+        }
+        expect(accepted.status).toBe(201);
+        expect(empty.status).toBe(201);
+        expect(someoneElse.status).toBe(403);
+        expect((await someoneElse.json()).code).toBe("another_person");
+        const [taken] = store.takeMessages(job.id, 2, () => true);
+        expect(taken).toEqual({
+          content: MESSAGE.message,
+          authorizedBy: expect.stringMatching(/^intent_[0-9a-f]{24}$/),
+        });
+        const intent = typeof taken === "string"
+          ? undefined
+          : taken.authorizedBy;
+        expect(store.intent(intent ?? "")?.person).toBe("did:key:zPerson");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("stores the context of a job whose host keeps sessions but whose context names nobody as it is, reading no consent in it", async () => {
+      const { post, store } = apiWith({ profiles: HOSTED });
+      try {
+        for (
+          const [key, context] of [
+            ["k-1", { authorizedBy: "intent_0123456789abcdef01234567" }],
+            ["k-2", { directCommand: "anything" }],
+            ["k-3", { directCommand: { person: "alice" } }],
+          ] as const
+        ) {
+          const response = await post("/jobs", {
+            ...BODY,
+            ...SESSIONS,
+            idempotencyKey: key,
+            context,
+          });
+          const { job } = await response.json();
+
+          expect(response.status).toBe(201);
+          expect(store.get(job.id)?.request.context).toEqual(context);
+          expect(store.get(job.id)).not.toHaveProperty("authorizedBy");
+          expect(store.get(job.id)).not.toHaveProperty("readsConsent");
+        }
+      } finally {
+        store.close();
+      }
+    });
+
+    it("refuses a job whose context names an intent or a malformed direct command, and mints one for a well-formed command", async () => {
+      const { post, store } = apiWith({ profiles: HOSTED });
+      try {
+        const refused = await Promise.all([
+          post("/jobs", {
+            ...BODY,
+            ...SESSIONS,
+            ...SESSIONS,
+            idempotencyKey: "k-1",
+            context: {
+              authorizedBy: "intent_0123456789abcdef01234567",
+              person: "did:key:zPerson",
+            },
+          }),
+          post("/jobs", {
+            ...BODY,
+            ...SESSIONS,
+            ...SESSIONS,
+            idempotencyKey: "k-2",
+            context: {
+              directCommand: { person: "did:key:zPerson", extra: 1 },
+              person: "did:key:zPerson",
+            },
+          }),
+          post("/jobs", {
+            ...BODY,
+            ...SESSIONS,
+            ...SESSIONS,
+            idempotencyKey: "k-4",
+            context: {
+              directCommand: { person: "did:key:zPerson" },
+              person: "did:key:zSomeoneElse",
+            },
+          }),
+        ]);
+        const accepted = await post("/jobs", {
+          ...BODY,
+          ...SESSIONS,
+          idempotencyKey: "k-3",
+          context: { directCommand: { person: "did:key:zPerson" } },
+        });
+
+        for (const response of refused) {
+          expect(response.status).toBe(400);
+        }
+        expect(accepted.status).toBe(201);
+        const { job } = await accepted.json();
+        expect(job.authorizedBy).toMatch(/^intent_[0-9a-f]{24}$/);
+      } finally {
+        store.close();
+      }
+    });
 
     it("returns a pending record and streams delivery at the run's turn", async () => {
       const { post, store, call } = apiWith();
@@ -1394,10 +1596,47 @@ describe("local-jobs/api", () => {
       }
     });
 
+    it("takes a detach, ending every operation as session-ended, and takes it again", async () => {
+      const { call, post, declare } = browsing();
+      const { id, host } = await declare();
+      const opened = host.perform({
+        session: "a",
+        operation: { action: "open", url: "https://a.test" },
+      });
+      await frames(await call(`/jobs/${id}/browser/stream`), 1);
+
+      const detached = await post(`/jobs/${id}/browser/detach`, {});
+      const again = await post(`/jobs/${id}/browser/detach`, {});
+
+      expect(detached.status).toBe(200);
+      expect(await detached.json()).toEqual({ ok: true });
+      expect(again.status).toBe(200);
+      expect(await opened).toEqual({
+        status: "session-ended",
+        message: "the browser host detached",
+      });
+      expect((await (await call(`/jobs/${id}`)).json()).job.browser)
+        .toMatchObject({ state: "closed", outstanding: 0 });
+    });
+
+    it("takes a detach for a job that declared no host, and changes nothing", async () => {
+      const { post, call } = browsing();
+      const { job } = await (await post("/jobs", BODY)).json();
+
+      const detached = await post(`/jobs/${job.id}/browser/detach`, {});
+
+      expect(detached.status).toBe(200);
+      expect(await detached.json()).toEqual({ ok: true });
+      expect((await (await call(`/jobs/${job.id}`)).json()).job.browser)
+        .toBeUndefined();
+    });
+
     it("streams operations, takes their answers, and shows the host on the job", async () => {
       const { call, post, declare } = browsing();
       const { id, host } = await declare();
-      const opened = host.perform({ action: "open", url: "https://a.test" });
+      const opened = host.perform({
+        operation: { action: "open", url: "https://a.test" },
+      });
       const read = frames(await call(`/jobs/${id}/browser/stream`), 1);
       expect(await read).toEqual([
         'event: request\ndata: {"id":"1","operation":{"action":"open","url":"https://a.test"}}',
@@ -1430,7 +1669,9 @@ describe("local-jobs/api", () => {
     it("refuses an unknown operation, a non-result, a body that is not an object, and an oversized result", async () => {
       const { call, post, declare } = browsing();
       const { id, host } = await declare();
-      const snapshot = host.perform({ action: "snapshot", interactive: true });
+      const snapshot = host.perform({
+        operation: { action: "snapshot", interactive: true },
+      });
       await frames(await call(`/jobs/${id}/browser/stream`), 1);
 
       const unknown = await post(`/jobs/${id}/browser/result`, {

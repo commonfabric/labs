@@ -2176,7 +2176,8 @@ function buildHunk(hunk: DiffHunk, ctx: HunkCtx): StructureNode {
     ctx.newLanguage,
     ctx.newFileName,
     ctx.viewMode,
-    verified || hunk.newStart <= 1,
+    hunk.newStart > 1,
+    verified,
   );
   if (newParsed) {
     newFragment.forEach((fragment, index) => {
@@ -2193,7 +2194,8 @@ function buildHunk(hunk: DiffHunk, ctx: HunkCtx): StructureNode {
       ctx.oldLanguage,
       ctx.oldFileName,
       ctx.viewMode,
-      ctx.oldFileLines !== null || hunk.oldStart <= 1,
+      hunk.oldStart > 1,
+      ctx.oldFileLines !== null,
     );
   }
   if (oldParsed) {
@@ -2471,17 +2473,18 @@ function applyFragmentSpans(
   language: Language,
   fileName: string | undefined,
   viewMode: ViewMode,
-  completeFileContext: boolean,
+  midFile: boolean,
+  completeFile: boolean,
 ): Document | null {
   if (fragment.length === 0) return null;
   const text = fragment.map((f) => f.code).join("\n");
-  const parsed = language.parseDocument(text, fileName);
+  const parsed = language.parseDocument(text, fileName, midFile);
   const sourceLines = language.renderLineTopology === "independent"
-    ? language.highlightLines(text, fileName)
+    ? language.highlightLines(text, fileName, midFile)
     : parsed.lines;
   const rendered = viewMode === "rendered" &&
     canRenderDiffLines(language) &&
-    (!language.renderNeedsCompleteFile || completeFileContext);
+    (!language.renderNeedsCompleteFile || completeFile || !midFile);
   const displayed = rendered
     ? renderedLinesFor(language, text, fileName) ?? sourceLines
     : sourceLines;

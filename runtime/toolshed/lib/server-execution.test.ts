@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { toFileUrl } from "@std/path";
@@ -34,6 +33,7 @@ import type {
 } from "@commonfabric/piece/ops";
 import { DEFAULT_CURRENCY_EPOCH } from "@commonfabric/runner/executor/space-server";
 import type { CurrencyIndexMode } from "@commonfabric/runner/executor/store-currency";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const envOf = (values: Record<string, string | undefined>) => (name: string) =>
   values[name];
@@ -1056,6 +1056,27 @@ describe("startServerExecutionHost's report of its policy knobs", () => {
           "currency index OFF by SERVER_EXECUTION_CURRENCY_INDEX=off",
         ),
       ]);
+  });
+
+  it("reports the currency epoch only when the environment names one other than the default", async () => {
+    const epochLines = async (knobs: Record<string, string>) =>
+      (await reportFor(knobs)).logged.filter((line) =>
+        line.includes("currency index trusts the records of epoch")
+      );
+
+    expect(
+      await epochLines({ SERVER_EXECUTION_CURRENCY_EPOCH: "release-7" }),
+    ).toEqual([
+      "Server-execution v2: currency index trusts the records of epoch " +
+      '"release-7" alone, by SERVER_EXECUTION_CURRENCY_EPOCH (default is ' +
+      `"${DEFAULT_CURRENCY_EPOCH}")`,
+    ]);
+    expect(await epochLines({})).toEqual([]);
+    expect(
+      await epochLines({
+        SERVER_EXECUTION_CURRENCY_EPOCH: DEFAULT_CURRENCY_EPOCH,
+      }),
+    ).toEqual([]);
   });
 
   it("reports the overlapped wave commit only when it is on", async () => {

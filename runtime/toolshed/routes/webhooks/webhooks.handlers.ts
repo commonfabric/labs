@@ -1,10 +1,12 @@
 /**
  * Design spec: docs/specs/webhook-ingress/README.md
  *
- * Auth note: The list and create endpoints are intentionally unauthed,
- * consistent with all other toolshed admin endpoints (google-oauth, plaid,
- * patterns, etc.). When the platform adds HTTP-level auth
- * infrastructure, these endpoints should adopt it.
+ * The endpoints that create, list, and delete webhooks are unauthenticated, as
+ * are the OAuth integration endpoints other than the OAuth callbacks.
+ * That is an open security problem. The "Deferred Routes" section of
+ * docs/specs/toolshed-access-control.md covers the webhook endpoints and says
+ * what they should adopt; the ingest-channel, agent-tool, sandbox, image,
+ * voice, and link-preview endpoints already require request proofs.
  */
 
 import { bodyLimit } from "@hono/hono/body-limit";
@@ -218,8 +220,8 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
       }
 
       // Soft ownership check: `space` is caller-provided, not cryptographically
-      // verified. Sufficient for now since all admin endpoints are unauthed;
-      // will be replaced by DID-based auth when platform adds it.
+      // verified, so anyone who can name it passes. DID-based auth would close
+      // this open problem.
       if (registration.createdBy !== space) {
         return c.json({ error: "Webhook not found" }, 404);
       }

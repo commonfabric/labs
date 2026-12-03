@@ -30,10 +30,7 @@ import {
   slots,
   todayBadges,
 } from "./view-walk.ts";
-import WeeklyCalendar, {
-  addDays,
-  formatDateHeader,
-} from "./weekly-calendar.tsx";
+import WeeklyCalendar, { addDays, formatDateHeader } from "./main.tsx";
 
 // The header of the day `days` after `monday`, or undefined until the Monday
 // is noted, since an assertion also runs before its step and `addDays` throws

@@ -1,6 +1,8 @@
 import { isKeyableObjectOrArray } from "@commonfabric/data-model";
 import { getLogger } from "@commonfabric/logger";
+import type { JSONSchema } from "./builder/types.ts";
 import type { Cell } from "./cell.ts";
+import { ContextualFlowControl } from "./cfc.ts";
 import {
   areNormalizedLinksSame,
   getMetaLink,
@@ -18,6 +20,7 @@ import type { Runtime } from "./runtime.ts";
 import { PieceStateMovedError } from "./stored-setup-build.ts";
 import type { IExtendedStorageTransaction } from "./storage/interface.ts";
 import { ignoreReadForScheduling } from "./storage/reactivity-log.ts";
+import { isUnknownValueSchema } from "./traverse.ts";
 
 const logger = getLogger("ensure-piece-running", {
   enabled: false,
@@ -60,8 +63,9 @@ async function eachAtOnce<T, R>(
  * owns the chain, naming each document before its metadata is read: the
  * store delivers a backlink as data on the document that carries it, never
  * its target, so a replica reaches the next hop — and the pattern pointer
- * at the end — only by syncing it. Returns `undefined` on a cycle or past
- * `MAX_RESULT_LINK_DEPTH`.
+ * at the end — only by syncing it. Each hop past `rootCell` is loaded as its
+ * document alone, whatever schema the backlink naming it carries. Returns
+ * `undefined` on a cycle or past `MAX_RESULT_LINK_DEPTH`.
  */
 async function followResultCellChain(
   runtime: Runtime,
@@ -100,7 +104,16 @@ async function followResultCellChain(
       return undefined;
     }
 
-    currentCell = runtime.getCellFromLink(resultLink, undefined, tx);
+    // A backlink can carry the schema of the result it names, and a cell
+    // loads through its schema, which would read everything that result
+    // links to. The walk reads a document's metadata only, so the next hop
+    // is addressed without one and loads as that document alone.
+    const { space, id, scope, path } = resultLink;
+    currentCell = runtime.getCellFromLink(
+      { space, id, scope, path },
+      undefined,
+      tx,
+    );
     depth++;
   }
 }
@@ -167,6 +180,8 @@ async function startInputSources(
             { originFollowed: options.originFollowed }),
           ...(options?.forEvent !== undefined &&
             { forEvent: options.forEvent }),
+          ...(options?.forRead !== undefined &&
+            { forRead: options.forRead }),
           ...(options?.enclosingSourcesOnly !== undefined &&
             { enclosingSourcesOnly: options.enclosingSourcesOnly }),
           ...(required && { sourcesRequired: true, propagateErrors: true }),
@@ -209,9 +224,10 @@ async function startInputSources(
  * however many links name it. With `internalOnly`, a linked document that is
  * its own owning root, another piece's result root, is left out, and the
  * pieces each chain passes through on the way to its owning root are
- * included beside it. A linked document whose `result` chain cycles or runs
- * too deep names no source: it is no evidence of a piece the owner's inputs
- * come from.
+ * included beside it, and a link at a position the argument's schema types
+ * `unknown` is not followed (`linksIn()` says why). A linked document whose
+ * `result` chain cycles or runs too deep names no source: it is no evidence
+ * of a piece the owner's inputs come from.
  */
 async function inputSourcesOf(
   runtime: Runtime,
@@ -227,13 +243,30 @@ async function inputSourcesOf(
       "argument",
     );
     if (argumentLink === undefined) return [];
-    const argument = runtime.getCellFromLink(argumentLink, undefined, tx);
+    // The document alone: the walk below reads it raw, and the schema the
+    // meta link carries is the pattern's authored one, under which a load
+    // reads everything the argument's type reaches.
+    const argument = runtime.getCellFromLink(
+      { ...argumentLink, schema: undefined },
+      undefined,
+      tx,
+    );
     await argument.sync();
     signal?.throwIfAborted();
     const ownerKey = rootKey(owner);
     const followed = new Set([ownerKey, rootKey(argumentLink)]);
     const documents: { link: NormalizedFullLink; document: string }[] = [];
-    for (const link of linksIn(argument.getRaw(), argument)) {
+    // Only the search for an enclosing piece leaves out the references the
+    // argument holds unread. The walk that starts the pieces the inputs come
+    // from follows them all: a reference handed on to something that reads
+    // it names a piece whose output that reader depends on.
+    const links = linksIn(
+      argument.getRaw(),
+      argument,
+      internalOnly ? argumentLink.schema : undefined,
+      [],
+    );
+    for (const link of links) {
       if (link.space !== owner.space) continue;
       const document = rootKey(link);
       if (followed.has(document)) continue;
@@ -413,14 +446,55 @@ async function enclosesAsNested(
 }
 
 /**
- * Every link `value` holds, at any depth. A link is taken whole rather than
- * walked into, since what it names is another document.
+ * Every link `value` holds, at any depth, that `schema` does not declare an
+ * unread reference. A link is taken whole rather than walked into, since what
+ * it names is another document. `path` is where `value` sits under `schema`,
+ * and with no `schema` every link is returned.
+ *
+ * A link at a position `schema` types `unknown` and nothing else, or
+ * declares an opaque cell, is one the piece holds without reading through it. A piece that encloses another sets it up by
+ * linking the inputs the nested one reads into its own documents, so a
+ * reference the nested one does not read is no evidence of a piece enclosing
+ * it. A map of references a handler fills is the case this leaves out: it
+ * holds one link for each entry, and following them would load a document
+ * for each.
  */
-function linksIn(value: unknown, base: Cell<any>): NormalizedFullLink[] {
+function linksIn(
+  value: unknown,
+  base: Cell<any>,
+  schema: JSONSchema | undefined,
+  path: readonly string[],
+): NormalizedFullLink[] {
   const link = parseLink(value, base);
-  if (link !== undefined) return [link];
+  if (link !== undefined) {
+    return isUnreadReference(schema, path) ? [] : [link];
+  }
   if (!isKeyableObjectOrArray(value)) return [];
-  return Object.values(value).flatMap((member) => linksIn(member, base));
+  return Object.entries(value).flatMap(([key, member]) =>
+    linksIn(member, base, schema, [...path, key])
+  );
+}
+
+/**
+ * Helper for {@link linksIn}, which says whether `schema` declares the
+ * position at `path` a reference nothing reads through: it types the position
+ * `unknown` and nothing else, or declares it an opaque cell, which names the
+ * type of what the reference is to and still hands its holder no value.
+ *
+ * Every other position is one whose link is followed, which is the direction
+ * that cannot miss an enclosing piece. That covers a position `schema` says
+ * nothing of, one it refuses outright, and a union naming `unknown` beside
+ * another type, which hands its holder a value where the other type matches.
+ */
+function isUnreadReference(
+  schema: JSONSchema | undefined,
+  path: readonly string[],
+): boolean {
+  const at = ContextualFlowControl.getSchemaAtPath(schema, [...path]);
+  if (at === undefined) return false;
+  const outer = ContextualFlowControl.getAsCellValues(at).at(0);
+  return ContextualFlowControl.getAsCellKind(outer) === "opaque" ||
+    isUnknownValueSchema(at);
 }
 
 /**
@@ -689,6 +763,13 @@ export type EnsurePieceOptions = {
    * (`RunnerStartOptions.forEvent`).
    */
   forEvent?: boolean;
+
+  /**
+   * The walk answers a read of a value the owning piece has not written, so
+   * each piece it starts, the pieces its inputs come from included, is started
+   * as one (`RunnerStartOptions.forRead`).
+   */
+  forRead?: boolean;
 };
 
 /**
@@ -890,7 +971,10 @@ async function ensureVerdict(
 
       // Start the existing piece - this registers event handlers without
       // re-running setup and potentially allocating different metadata cells.
-      await runtime.start(resultCell, { forEvent: options?.forEvent });
+      await runtime.start(resultCell, {
+        forEvent: options?.forEvent,
+        forRead: options?.forRead,
+      });
 
       logger.debug("ensure-piece", () => [
         `Piece started successfully`,
@@ -980,11 +1064,11 @@ export type StartWithInputSourcesOptions = {
  * done.
  *
  * Starting what encloses `piece` is best effort. An enclosing piece that
- * cannot start, one whose origin's follow cannot be settled, and an argument
- * whose links cannot be read each leave `piece` to start without it, so an
- * open fails only where the piece's own start does; each is logged as a
- * warning naming the opened piece. Where `runtime`'s runs echo the served
- * ones, or `piece` runs already, this only starts `piece`.
+ * cannot start and an argument whose links cannot be read each leave `piece`
+ * to start without it, so an open fails only where the piece's own start
+ * does; each is logged as a warning naming the opened piece. Where
+ * `runtime`'s runs echo the served ones, or `piece` runs already, this only
+ * starts `piece`.
  *
  * @returns What `Runtime.start()` returns, or `Runtime.startWithCommit()` with
  *   `awaitSetupCommit`.
@@ -1032,7 +1116,7 @@ async function startEnclosingFollowingOrigins(
   root: OwningRootAddress,
   { followOrigins = false }: StartWithInputSourcesOptions,
 ): Promise<void> {
-  const followed = new Map<string, OwningRootAddress>();
+  const followed = new Set<string>();
   let owed: OwningRootAddress[] = [];
   const originFollowed = followOrigins
     ? (source: OwningRootAddress) => {
@@ -1066,18 +1150,11 @@ async function startEnclosingFollowingOrigins(
         `handlers read what ${source.id} derived last.`,
       ]);
     }
+    // Only a piece whose origin the walk was told is not followed yet holds
+    // the walk back, and `owed` names it.
     if (pending === undefined) return;
-    const toFollow = owed.filter((source) => !followed.has(rootKey(source)));
-    if (toFollow.length === 0) {
-      openLogger.warn("input-sources", () => [
-        `Opened ${root.id} without ${pending.root?.id ?? "a piece"} that ` +
-        `encloses it, whose origin's follow could not be settled; its ` +
-        `handlers read what that piece derived last.`,
-      ]);
-      return;
-    }
-    for (const source of toFollow) {
-      followed.set(rootKey(source), source);
+    for (const source of owed) {
+      followed.add(rootKey(source));
       // The reconciler reads the piece's pattern pointer and origin off the
       // loaded document, as the serving loop's follow does.
       const cell = runtime.getCellFromLink({ ...source, path: [] });

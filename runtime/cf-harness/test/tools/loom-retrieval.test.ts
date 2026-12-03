@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import { createCfHarnessCliCapabilities } from "../../src/cli.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
@@ -89,6 +90,7 @@ const contextWith = (
     stdout?: string;
     exitCode?: number;
     ceiling?: readonly unknown[];
+    caveatKinds?: readonly string[];
     config?: HarnessLoomRetrievalConfig;
     configured?: boolean;
     aborted?: boolean;
@@ -122,6 +124,9 @@ const contextWith = (
         cfcReadMaxConfidentiality: options
           .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
       }
+      : {}),
+    ...(options.caveatKinds !== undefined
+      ? { cfcReadCaveatKinds: options.caveatKinds }
       : {}),
     ...(options.queryLabel !== undefined
       ? {
@@ -567,6 +572,52 @@ describe("loom-retrieval tools", () => {
           "admitted",
           "withheld",
           "withheld",
+        ]);
+      } finally {
+        await Deno.remove(path);
+      }
+    });
+
+    it("admits a caveat of a kind the observation policy admits, and none once a read-ceiling record is met in", async () => {
+      const unscreened = cfcAtom.caveat(
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+        { type: "https://cfc.test/atom/store", store: "google.gmail" },
+      );
+      const stdout = searchPayload([
+        hit("m-1", { confidentiality: [OWNER, unscreened] }),
+      ]);
+      const caveatKinds = [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened];
+      const bare = ok(
+        await loomSearchTool.invoke(
+          contextWith({ ceiling, caveatKinds, stdout }).context,
+          { query: "donuts" },
+        ),
+      );
+      expect(bare.entries.map((entry) => entry.status)).toEqual(["admitted"]);
+
+      const path = await Deno.makeTempFile({ suffix: ".json" });
+      try {
+        await Deno.writeTextFile(
+          path,
+          JSON.stringify({
+            loomReadCeiling: [OWNER, HEALTH],
+            facets: ["health"],
+            facetSource: "wish",
+          }),
+        );
+        const recorded = ok(
+          await loomSearchTool.invoke(
+            contextWith({
+              ceiling,
+              caveatKinds,
+              config: { ...config, readCeilingFile: path, facets: ["health"] },
+              stdout,
+            }).context,
+            { query: "donuts" },
+          ),
+        );
+        expect(recorded.entries).toEqual([
+          { status: "withheld", reasonCode: "cfc_ceiling_exceeded" },
         ]);
       } finally {
         await Deno.remove(path);

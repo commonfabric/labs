@@ -9,18 +9,15 @@
  * - topics created by either user propagate to the other, with structured
  *   authorship snapshots taken at write time.
  *
- * Concurrent comment appends — both landing, mergeable `push`, no clobbering —
- * are exercised on a topic the setup holds DIRECTLY, not on one reached
- * through the board. That is not a convenience: the board's demand carries
- * neither the thread nor the verbs that write it, so a comment cannot be
- * appended through the board's projection at all. What this file asserts of
- * the board is therefore topic propagation and authorship, never a thread.
+ * Concurrent comment appends, where both land through a mergeable `push`
+ * and neither replaces the other, are exercised on a topic the setup holds
+ * directly. A row of the board's `topics` carries a topic's scalars and a
+ * reference to it, and no thread, so what this file asserts of the board is
+ * that a topic filed by either user reaches the other with the author its
+ * create stored.
  *
- * That leaves one thing no assertion here can make: that a real append raises
- * the `commentCount` the board's index publishes. Proving it needs a topic
- * resolved to its own piece from a board that created it, which is
- * `patterns/integration/topic-board-child-contract.test.ts` — it
- * reads `index[0].commentCount`, appends, and reads it again.
+ * That a comment raises the `commentCount` in the topic's row is asserted in
+ * `listing.test.tsx`, in one runtime.
  *
  * Cross-runtime reads use INLINE literal accesses (topics[0].comments[0]) —
  * `.map()`, loop-variable indexing, and helper calls over another runtime's
@@ -38,11 +35,8 @@ interface Setup {
 
 export const setup = pattern(() => ({
   board: Topics({}),
-  // The shared thread both participants append to, held directly rather than
-  // reached through `board.topics[0]`. The board demands a projection that
-  // carries no verbs, so a participant who found this topic through the board
-  // could not comment on it — in production the equivalent move is surveying
-  // `index` for the topic's own address and calling the topic there.
+  // The shared thread both participants append to, held directly so that
+  // each participant reads its comments by a literal path.
   thread: Topic({ title: "First topic" }),
 }));
 
@@ -62,8 +56,8 @@ export const gideon = pattern<{ setup: Setup }>(({ setup }) => {
   const assert_topic_created = assert(() =>
     (board.topics ?? []).length === 1 &&
     board.topics?.[0]?.title === "First topic" &&
-    board.topics?.[0]?.createdBy?.kind === "agent" &&
-    board.topics?.[0]?.createdBy?.name === "Sol"
+    board.topics?.[0]?.authorKind === "agent" &&
+    board.topics?.[0]?.authorName === "Sol"
   );
 
   const assert_own_comment = assert(() =>
@@ -80,7 +74,7 @@ export const gideon = pattern<{ setup: Setup }>(({ setup }) => {
     setup.thread.comments?.[1]?.author?.name === "Fable"
   );
   const assert_fable_topic_authorship = assert(() =>
-    board.topics?.[1]?.createdBy?.name === "Fable"
+    board.topics?.[1]?.authorName === "Fable"
   );
 
   return {
@@ -129,7 +123,7 @@ export const fable = pattern<{ setup: Setup }>(({ setup }) => {
   const assert_second_topic = assert(() =>
     (board.topics ?? []).length === 2 &&
     board.topics?.[1]?.title === "Second topic" &&
-    board.topics?.[1]?.createdBy?.name === "Fable"
+    board.topics?.[1]?.authorName === "Fable"
   );
 
   return {

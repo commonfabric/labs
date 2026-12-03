@@ -33,6 +33,7 @@ import {
   type PatternIndexStore,
   patternIndexStoreRoot,
 } from "@commonfabric/pattern-index/store";
+import type { UnservedReason } from "@commonfabric/memory/v2";
 import {
   ownerReleaseByIntentRequest,
   ownerReleaseByIntentSignature,
@@ -95,15 +96,17 @@ import {
   NAME,
   type NormalizedFullLink,
   parseExternalSchemaRef,
-  pullFromServer,
   recomposeSchema,
+  registerServedRead,
   resolveLink,
   resolveLinkTracingDereferences,
   Runtime,
   runtimePresets,
   RuntimeProgram,
+  type ServedRead,
   settingsForDeployedClient,
   SpaceNotFoundError,
+  SpaceUnservedError,
   UI,
   UnreportedAuthoredBoundaryError,
   VNode,
@@ -141,6 +144,7 @@ import {
   isPlainObject,
 } from "@commonfabric/js-values/types";
 import { encodeDataFile } from "@commonfabric/text/data-file";
+import { backtickQuote } from "@commonfabric/text/markdown";
 import { caseFold } from "unicode-case-folding";
 
 import { isHandlerCell } from "../../fuse/callables.ts";
@@ -161,7 +165,6 @@ import {
   detectCallableKind,
   executeResolvedCallable,
   type InvocationOutcome,
-  runtimeErrorLog,
   VerbInputValidationError,
 } from "./callable.ts";
 import {
@@ -178,6 +181,7 @@ import {
   renderPieceCallHelp,
 } from "./exec-schema.ts";
 import { pinProgramFabricImports, renderPinRewrite } from "./fabric-deps.ts";
+import { holdRuntime } from "./held-runtimes.ts";
 import { loadIdentity } from "./identity.ts";
 import { stderrConsoleHandler } from "./json-output.ts";
 import { validateEmbeddedSpaces } from "./llm-friendly-ref.ts";
@@ -623,13 +627,6 @@ interface PieceOperationDependencies extends PieceResolutionDeps {
   /** Where creation's phases report; the process-wide trace by default. */
   phaseTrace?: PhaseTrace;
 
-  /**
-   * Resolves when a created piece has had as long as it gets to start, and
-   * stops counting once `settled` aborts; {@link pieceStartDeadline} by
-   * default.
-   */
-  startDeadline?: (settled: AbortSignal) => Promise<void>;
-
   reportSearchError?: (
     pieceId: string,
     source: "input data" | "result data" | "metadata",
@@ -720,8 +717,9 @@ async function makeSession(config: SpaceConfig): Promise<Session> {
 export interface ConnectionOutput {
   /**
    * Takes each line the connection writes for itself: the navigate callback's
-   * three, the two warnings a failed connect's own cleanup writes, and the
-   * warning that the profile delegations Home records could not be loaded.
+   * three, the two warnings a failed connect's own cleanup writes, the
+   * warning that the profile delegations Home records could not be loaded,
+   * and the report that the directory of compiled modules failed.
    */
   readonly report?: (message: string) => void;
 
@@ -820,12 +818,18 @@ export async function loadPieces(
   // both stand for.
   await validateEmbeddedSpaces(config.embeddedSpaces, session);
   const runtimeErrors: CliRuntimeErrorRecord[] = [];
+  // Only a connection reads compiled modules, and the cache reaches the
+  // runner's shared compile cache, so a command that never connects should not
+  // load it.
+  // deno-lint-ignore cf-imports/no-inline-module-import
+  const { connectionCompileCache } = await import("./compile-byte-cache.ts");
+  const compileCache = connectionCompileCache().reportingTo(navigateFailure);
   const runtime = await timeCliPhase(
     "loadPieces.runtime",
     () =>
       // Shared first-party posture for client runtimes against a deployed
-      // API (CT-1814); collectors and the navigate hook are this CLI's
-      // declared deltas.
+      // API (CT-1814); collectors, the navigate hook, and the compile cache
+      // are this CLI's declared deltas.
       new Runtime({
         ...runtimePresets.remoteClient({
           apiUrl: new URL(config.apiUrl),
@@ -849,13 +853,18 @@ export async function loadPieces(
             },
           ],
           navigateCallback: navigateReporter(navigateLine, navigateFailure),
+          moduleByteCache: compileCache,
         }),
+        compileTurns: compileCache,
         ...(consoleHandler === undefined ? {} : { consoleHandler }),
       }),
   );
   (runtime as Runtime & { [CF_RUNTIME_ERROR_LOG]?: CliRuntimeErrorRecord[] })[
     CF_RUNTIME_ERROR_LOG
   ] = runtimeErrors;
+  // Disposed as the process exits unless its command disposes it first, which
+  // ends its memory sessions on the server; most commands leave it open.
+  holdRuntime(runtime);
 
   return await withRuntimeCleanupOnFailure(runtime, async () => {
     // The server's commit rides the health response the check below already
@@ -1213,9 +1222,7 @@ async function resolveRegisteredDocumentOwner(
     const key = cellDocumentTraversalKey(current);
     if (visited.has(key)) {
       throw new Error(
-        `Cycle found while resolving piece ownership for ${
-          pieceId(cell) ?? "an unknown Cell"
-        }`,
+        `Cycle found while resolving piece ownership for ${pieceId(cell)}`,
       );
     }
     if (ownerCache.documents.has(key)) {
@@ -1224,7 +1231,6 @@ async function resolveRegisteredDocumentOwner(
     visited.add(key);
     traversed.push(key);
 
-    const currentId = pieceId(current);
     // Nested piece results can point to a parent result. Stop at the nearest
     // registered result before following its parent metadata.
     const currentDocument = pieceDocumentIdentity(current);
@@ -1235,9 +1241,8 @@ async function resolveRegisteredDocumentOwner(
     await current.sync();
     const argumentLink = getMetaLink(current, "argument");
     if (
-      currentId !== undefined &&
-      (getPatternIdentityRef(current) !== undefined ||
-        argumentLink !== undefined)
+      getPatternIdentityRef(current) !== undefined ||
+      argumentLink !== undefined
     ) {
       return finish(currentDocument);
     }
@@ -1941,7 +1946,6 @@ function servedScope(
  * deployment executes the transaction remotely; an ordinary client executes
  * the same operation locally. Registration retains its delivery identity, so
  * an uncertain response can be retried without reinitializing the document.
- * `boundStart` bounds only the local start, after creation and registration.
  *
  * With phase tracing on, each step reports as `newPiece.create.<step>`, and
  * a served creation reports the steps the serving side timed as
@@ -1960,7 +1964,6 @@ async function createWithReceipt(
     requestKey?: string;
   } | undefined,
   deps: PieceOperationDependencies,
-  boundStart: <T>(start: Promise<T>) => Promise<T>,
 ): Promise<string> {
   const requestKey = options?.requestKey ?? crypto.randomUUID();
   const trace = deps.phaseTrace ?? cliPhaseTrace;
@@ -2043,25 +2046,11 @@ async function createWithReceipt(
     );
     await timeCliPhase(
       "newPiece.create.start",
-      () => boundStart(pieces.startPiece(cell)),
+      () => pieces.startPiece(cell),
       trace,
     );
   }
   return receipt.pieceId;
-}
-
-/** How long `cf piece new` waits for a created piece to start. */
-const PIECE_START_TIMEOUT_MS = 60_000;
-
-/**
- * Resolves once {@link PIECE_START_TIMEOUT_MS} has passed, unless `settled`
- * aborts first, in which case it never resolves and holds no timer.
- */
-function pieceStartDeadline(settled: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, PIECE_START_TIMEOUT_MS);
-    settled.addEventListener("abort", () => clearTimeout(timer));
-  });
 }
 
 /**
@@ -2095,6 +2084,10 @@ export interface NewPieceReceipt {
  * leaves nothing behind. Otherwise the refusal arrives after the piece exists,
  * so it names the piece as well as the flag: an operator who meant to repoint
  * has an id to name, and one who did not has a piece to find.
+ *
+ * When this client starts the piece, this returns once the start has finished,
+ * however long that takes. A pattern that fails to compile, or that throws
+ * while it is set up, makes this reject with the pattern's own error.
  */
 export async function newPieceWithReceipt(
   config: SpaceConfig,
@@ -2225,31 +2218,6 @@ export async function newPieceWithReceipt(
   const named = indexed?.name === undefined ? {} : { name: indexed.name };
   // A published pattern carries no repository locator of its own.
   const repository = "patternId" in entry ? undefined : entry.repository;
-  // A piece whose pattern never settles leaves `pieces.create` awaiting a
-  // scheduler `idle()` that never resolves, and the runtime surfaces no
-  // event that a start has definitively failed (a thrown pattern reports its
-  // error and still resolves; a stuck async load reports nothing). The
-  // start's deadline is the only thing that turns that hang into a message.
-  // When it passes, report the actual runtime error the pattern recorded
-  // while starting rather than only pointing at the server logs.
-  const runtimeErrors = runtimeErrorLog(pieces.runtime);
-  const errorCountBefore = runtimeErrors.length;
-  const startDeadline = deps.startDeadline ?? pieceStartDeadline;
-  const boundStart = <T>(starting: Promise<T>): Promise<T> => {
-    const settled = new AbortController();
-    const expired = startDeadline(settled.signal).then((): never => {
-      const recorded = runtimeErrors.slice(errorCountBefore).at(-1)?.message;
-      const detail = recorded !== undefined
-        ? `A runtime error was reported while it started: ${recorded}`
-        : `Check toolshed logs for runtime errors.`;
-      throw new Error(
-        `Piece created but failed to start within ${
-          PIECE_START_TIMEOUT_MS / 1000
-        }s. ${detail}`,
-      );
-    });
-    return Promise.race([starting, expired]).finally(() => settled.abort());
-  };
   // Receipt-backed creation returns after both setup and registration commit.
   // Only a request key replays a receipt, so a creation with no program to
   // hand on (`indexed` absent) always takes this path.
@@ -2264,7 +2232,6 @@ export async function newPieceWithReceipt(
           repository,
           options,
           deps,
-          boundStart,
         ),
     ).catch(async (error) => {
       // The serving side refuses a space with no history as `forbidden`,
@@ -2295,11 +2262,11 @@ export async function newPieceWithReceipt(
   const piece = await timeCliPhase(
     "newPiece.create",
     () =>
-      boundStart(pieces.create(program, {
+      pieces.create(program, {
         repository,
         start: options?.start,
         ...(options?.input === undefined ? {} : { input: options.input }),
-      })),
+      }),
   );
   // Here rather than after the registry add below: the piece now exists in
   // the space, and a slug or registry step that throws afterwards leaves a
@@ -2378,7 +2345,13 @@ export async function setPieceSlug(
     options?.sourceScope,
     deps,
   );
-  await timeCliPhase("setPieceSlug.source.sync", () => source.sync());
+  // The source's document alone: binding a name reads where the source is,
+  // and a load under the schema of the position it names reads what the
+  // position holds, which for a collection is every member.
+  await timeCliPhase(
+    "setPieceSlug.source.sync",
+    () => source.asSchema(false).sync(),
+  );
   try {
     await timeCliPhase(
       "setPieceSlug.setSlugLink",
@@ -3243,6 +3216,9 @@ async function loadPieceForCallables(
       resolvedConfig.pieceScope,
     )
     : prepareDispatch && pieces.runtime?.experimental?.serverExecution !== true
+    // The piece is taken as the start leaves it: the start has loaded what
+    // the piece's run reads, and resolving the callable reads the callable's
+    // own cell.
     ? pieces.get(
       resolvedConfig.piece,
       true,
@@ -3374,8 +3350,7 @@ async function resolveLinkedPiece(
   // A piece is the document its pattern identity is written on.
   const piece = pieceId(resolved);
   if (
-    link.path.length > 0 || piece === undefined ||
-    getPatternIdentityRef(resolved) === undefined
+    link.path.length > 0 || getPatternIdentityRef(resolved) === undefined
   ) {
     const ending = `\`cf piece call\` takes a piece, or a path that links ` +
       `to one.`;
@@ -4724,7 +4699,8 @@ export async function linkPieces(
         ),
     );
     const sourceHasPattern =
-      getPatternIdentityRef(sourcePiece.getCell()) !== undefined;
+      getPatternIdentityRef(sourcePiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!sourceHasPattern) {
       errors.push(
         `Source piece ${resolvedSourcePieceId} does not have pattern`,
@@ -4768,7 +4744,8 @@ export async function linkPieces(
         ),
     );
     const targetHasPattern =
-      getPatternIdentityRef(targetPiece.getCell()) !== undefined;
+      getPatternIdentityRef(targetPiece.getCell().asSchema(undefined)) !==
+        undefined;
     if (!targetHasPattern) {
       errors.push(
         `Target piece ${resolvedTargetPieceId} does not have pattern`,
@@ -6080,24 +6057,47 @@ async function loadPieceForRead(
  * the serving runtime has reacted to every authored commit at or below the
  * server's head as of now, so a read that follows a send, from this process or
  * another, reads what the serving runtime stored for it. Resolves at once
- * against a server that advertises no serving loop. Against one that serves
+ * against a server that advertises no serving loop, and once `unserved`
+ * aborts, since no serving runtime will react then. Against one that serves
  * without reporting authored commit boundaries, the read goes ahead without
  * the wait, and says so on stderr.
  */
-async function waitForServedHead(pieces: PiecesController): Promise<void> {
+async function waitForServedHead(
+  pieces: PiecesController,
+  unserved: AbortSignal | undefined,
+): Promise<void> {
   const space = pieces.getSpace();
   const head = await pieces.runtime.storageManager.open(space)
     .serverHeadSeq?.();
   if (head === undefined) return;
   try {
-    await waitForSettledThroughHead(pieces.runtime, space, head);
+    await waitForSettledThroughHead(pieces.runtime, space, head, unserved);
   } catch (error) {
+    if (error instanceof SpaceUnservedError) return;
     if (!(error instanceof UnreportedAuthoredBoundaryError)) throw error;
     console.warn(
       `${error.message}; reading without waiting for the serving runtime, ` +
         "so a run a send just started may not show yet.",
     );
   }
+}
+
+/** What a read says on stderr of a space unserved for each known reason. */
+const UNSERVED_WARNINGS = {
+  "heap-limit": "This space is not being served: its serving worker was " +
+    "stopped after its heap reached its limit, and the space is served " +
+    "again only when a commit or a pattern-lifecycle verb names it.",
+} satisfies Record<UnservedReason, string>;
+
+/**
+ * What a read says on stderr of a space no serving loop serves for `reason`,
+ * which a newer server may name without this client knowing it.
+ */
+function unservedWarning(reason: string): string {
+  const known = Object.hasOwn(UNSERVED_WARNINGS, reason)
+    ? UNSERVED_WARNINGS[reason as UnservedReason]
+    : `This space is not being served (${backtickQuote(reason)}).`;
+  return `${known} Reading what the server has stored, which may be stale.`;
 }
 
 /** Whether the serving runtime runs the pieces `pieces` reaches. */
@@ -6109,24 +6109,40 @@ function servedPieces(pieces: PiecesController): boolean {
  * Under server execution, asks the server for `cell` and waits until it holds
  * what the server derives for it, having covered every send at or below the
  * server's head as of now. Does nothing in the OFF arm, where this runtime runs
- * what it reads. Against a server that cannot be asked, it says so on stderr,
- * and a read that follows gets what the server has stored.
+ * what it reads. Against a server that cannot be asked, or one that says no
+ * serving loop serves the space, it stops waiting and says so on stderr, and a
+ * read that follows gets what the server has stored. The read's view is
+ * registered before the wait for the server's head, so that it hears the
+ * server say the space is unserved during that wait too.
  */
 export async function pullServed(
   pieces: PiecesController,
   cell: Cell<unknown>,
 ): Promise<void> {
   if (!servedPieces(pieces)) return;
-  await timeCliPhase("served.head", () => waitForServedHead(pieces));
-  const pulled = await timeCliPhase(
-    "served.pull",
-    () => pullFromServer(pieces.runtime, cell),
+  const view = await timeCliPhase(
+    "served.register",
+    () => registerServedRead(pieces.runtime, cell),
   );
-  if (!pulled) {
+  let read: ServedRead;
+  try {
+    await timeCliPhase(
+      "served.head",
+      () => waitForServedHead(pieces, view?.unserved),
+    );
+    read = view === undefined
+      ? { outcome: "unasked" }
+      : await timeCliPhase("served.pull", () => view.outcome());
+  } finally {
+    view?.release();
+  }
+  if (read.outcome === "unasked") {
     console.warn(
       "This server accepts no read views, so it was not asked to recompute " +
         "this value; reading what it has stored, which may be stale.",
     );
+  } else if (read.outcome === "unserved") {
+    console.warn(unservedWarning(read.reason));
   }
 }
 

@@ -365,6 +365,71 @@ export function encodeSyncParts(
   return ready;
 }
 
+/** How many entries the first part `encodeSyncPartsLazily()` cuts tries. */
+const FIRST_LAZY_PART_ENTRIES = 64;
+
+/**
+ * Like `encodeSyncParts()`, except that it yields the parts one at a time,
+ * each cut, prepared by `prepare` and encoded by `encode` when it is asked
+ * for, and neither encodes nor prepares `message` whole. A caller with other
+ * work waiting can therefore do some of it between two parts.
+ *
+ * A part is cut by a count of entries, not by their measure: as many as the
+ * UTF-8 bytes each entry of the part before took say fit three quarters of
+ * `limits.bytes`. A part whose encoding still exceeds `limits` is cut again
+ * at half the count, so an entry is encoded once except in a part that was
+ * cut again. An entry larger than the bounds goes alone. A sync with fewer
+ * than two entries is yielded whole.
+ */
+export function* encodeSyncPartsLazily(
+  message: ServerMessage,
+  session: SyncPartSession,
+  limits: PartLimits,
+  prepare: (message: ServerMessage) => ServerMessage,
+  encode: (message: ServerMessage) => string = (value) =>
+    encodeMemoryBoundary(value as never),
+): Generator<[ServerMessage, string], void, void> {
+  const sync = serverMessageSync(message);
+  const entries = sync === undefined ? [] : entriesOf(sync, SYNC_LISTS);
+  if (sync === undefined || entries.length < 2) {
+    const prepared = prepare(message);
+    yield [prepared, encode(prepared)];
+    return;
+  }
+  let count = FIRST_LAZY_PART_ENTRIES;
+  for (let index = 0; index < entries.length;) {
+    const group = entries.slice(index, index + count);
+    const last = index + group.length === entries.length;
+    const prepared = prepare(
+      inEnvelope(
+        message,
+        partOf(
+          sync,
+          SYNC_LISTS,
+          group,
+          !last || sync.more === true,
+          index === 0,
+        ) as SessionSync,
+        session,
+        index === 0,
+      ),
+    );
+    const payload = encode(prepared);
+    if (group.length > 1 && !payloadFits(payload, limits)) {
+      count = Math.floor(group.length / 2);
+      continue;
+    }
+    yield [prepared, payload];
+    index += group.length;
+    count = Math.max(
+      1,
+      Math.floor(
+        limits.bytes * 0.75 * group.length / utf8ByteLength(payload),
+      ),
+    );
+  }
+}
+
 /**
  * Collects the parts of the syncs split across a connection's messages, by
  * session, and hands back each sync whole once its last part arrives. A

@@ -799,7 +799,7 @@ function requiredValueProperties(
 /**
  * Whether the property `name` of `resolved` declares a default, read the way
  * the object traversal reads it when it fills an absent property: through
- * the property's `$ref`.
+ * the property's `$ref` (`getPropertyDefaultSchema()`).
  */
 function propertyDeclaresDefault(
   resolved: JSONSchemaObj,
@@ -810,10 +810,7 @@ function propertyDeclaresDefault(
     : undefined;
   if (!isObjectNotArray(property)) return false;
   if (!("$ref" in property)) return property.default != undefined;
-  const atPath = ContextualFlowControl.getSchemaAtPath(resolved, [name]);
-  if (!isObjectOrArray(atPath)) return false;
-  const target = ContextualFlowControl.resolveSchemaRefs(atPath);
-  return isObjectOrArray(target) && target.default != undefined;
+  return getPropertyDefaultSchema(resolved, name) !== undefined;
 }
 
 /**
@@ -3036,6 +3033,20 @@ export abstract class BaseObjectTraverser {
   }
 
   /**
+   * Has every `traverseDAG()` position that takes a traversal of its own
+   * hand it over rather than run it in place, as one `NATIVE_DEPTH` positions
+   * deep does, until `endHandingOverDAG()`.
+   */
+  protected beginHandingOverDAG(): void {
+    this.#dagDepth += NATIVE_DEPTH;
+  }
+
+  /** Ends what `beginHandingOverDAG()` began. */
+  protected endHandingOverDAG(): void {
+    this.#dagDepth -= NATIVE_DEPTH;
+  }
+
+  /**
    * The value memoized under `key` that stands for traversing `position`, if
    * any. Memoize by cell address + itemLink to avoid exponential path
    * explosion in DAGs. When multiple parents share children, every unique
@@ -3778,7 +3789,9 @@ function followPointerOnce(
       // only the root doc, so a link can point at a doc no selector ever
       // walked); the receiver decides whether a fetch is actually needed —
       // Runtime.ensureLinkedDocLoaded kicks same-space targets only when
-      // the replica has never seen the doc, and at most once, so reads of
+      // `shouldPullDoc()` reserves the load, which for an absent doc it
+      // does once until the doc is dropped or the kicked sync rejects (one
+      // that resolves carrying an error keeps the reservation), so reads of
       // genuinely absent optional values do not turn into repeated server
       // queries. The reported link carries the selector's target-rooted
       // path (minus its "value" prefix) and schema so the fetch covers the
@@ -4990,6 +5003,13 @@ type Branch = {
  */
 const NATIVE_DEPTH = 64;
 
+/**
+ * Whether a traversal run in slices is to pause where it stands
+ * (`SchemaObjectTraverser.traverseInSlices()`), asked each time the
+ * traversal hands a position over.
+ */
+export type TraversalPause = () => boolean;
+
 /** Schema memo cache shared across SchemaObjectTraverser instances within a query */
 export type SchemaMemo = Map<string, TraverseResult<FabricValue>>;
 
@@ -5478,6 +5498,147 @@ export class SchemaObjectTraverser<V extends FabricValue>
         this.#nativeDepthHandoffs++;
         current = step.value;
         resumeWith = undefined;
+      }
+    }
+  }
+
+  /**
+   * Like `traverse()`, except that it runs the traversal in slices: it yields
+   * wherever `pause()` returns `true` as the traversal hands a position
+   * over, and continues from there when resumed.
+   *
+   * Every position that takes a traversal of its own is handed over, as one
+   * `NATIVE_DEPTH` positions deep is in `traverse()`, so `pause()` is asked
+   * at each of them and `nativeDepthHandoffs` counts them all. What the
+   * traversal records and returns is what `traverse()` records and returns.
+   * A position `traverse()` would run under a plain schema plan is traversed
+   * in general instead.
+   *
+   * Between slices the traversal holds its place in this instance, in its
+   * context, and in its transaction, so nothing else may use any of them
+   * until it has run to its end. A traversal given up part way leaves the
+   * positions it had begun open and the schema tracker holding records whose
+   * reach it did not walk, so its caller discards all of them with it.
+   */
+  *traverseInSlices(
+    doc: IMemorySpaceValueAttestation,
+    pause: TraversalPause,
+    link?: NormalizedFullLink,
+  ): Generator<void, TraverseResult<FabricValue>, void> {
+    recordTraverseInvocation(
+      doc,
+      this.selector,
+      link,
+      this.context,
+      this.#sharedSchemaMemo,
+    );
+    this.traverseWithSchemaCalls = 0;
+    this.traversePointerCalls = 0;
+    this.traverseArrayCalls = 0;
+    this.traverseObjectCalls = 0;
+    this.traverseDAGCalls = 0;
+    this.anyOfBranches = 0;
+    this.anyOfFastRejects = 0;
+    this.anyOfPropertyMerges = 0;
+    this.getDocAtPathCalls = 0;
+    this.#nativeDepthHandoffs = 0;
+    this.#docVisits.clear();
+    this.#uniquePaths.clear();
+    this.#diagnostics = traverseDiagnosticsEnabled();
+    this.#maxDepth = 0;
+    this.schemaMemoHits = 0;
+    this.#schemaMemo.clear();
+    const selectorCollected = loadExternalSchemaDocs(
+      this.tx,
+      doc.address,
+      this.selector.schema,
+      this.context,
+    );
+    this.schemaTracker.deepEqualCalls = 0;
+    this.schemaTracker.deepEqualMs = 0;
+
+    const key = getTrackerKey(doc.address, this.context.scopeKeyIdentity);
+    const interned = internPathSelector(this.selector);
+    this.schemaTracker.add(key, interned);
+    this.context.onTrackedDoc?.(
+      key,
+      interned,
+      this.context.trackedReferrer,
+      "walked",
+    );
+    this.tx.readOrThrow(doc.address, READ_NON_RECURSIVE_FOR_SCHEDULING);
+    if (!selectorCollected) {
+      return fail<FabricValue>(TRAVERSE_FAILURES.schemaRefResolution);
+    }
+
+    // Counting from `NATIVE_DEPTH` is what has every position hand over.
+    this.#currentDepth = NATIVE_DEPTH;
+    this.beginHandingOverDAG();
+    const clock = { startedAt: performance.now(), paused: 0 };
+    let rv: TraverseResult<FabricValue>;
+    try {
+      const position = this.#traverseSelectorPosition(doc, this.selector, link);
+      rv = "steps" in position
+        ? yield* this.#runTraversalInSlices(position.steps, pause, clock)
+        : position;
+    } finally {
+      this.endHandingOverDAG();
+      this.#currentDepth = 0;
+      this.#maxDepth = Math.max(0, this.#maxDepth - NATIVE_DEPTH);
+    }
+    this.maybeReportSlowTraverse(
+      performance.now() - clock.startedAt - clock.paused,
+      doc,
+    );
+    return rv;
+  }
+
+  /**
+   * Like `#runTraversal()`, except that it yields wherever `pause()` returns
+   * `true` as `traversal` hands a position over, adding the time until it is
+   * resumed to `clock.paused`.
+   */
+  *#runTraversalInSlices(
+    traversal: Traversal,
+    pause: TraversalPause,
+    clock: { paused: number },
+  ): Generator<void, TraverseResult<FabricValue>, void> {
+    const waiting: Traversal[] = [];
+    let current = traversal;
+    let resumeWith: TraverseResult<FabricValue> | undefined;
+    let thrown: { error: unknown } | undefined;
+    for (;;) {
+      let step: IteratorResult<Traversal, TraverseResult<FabricValue>>;
+      try {
+        step = thrown !== undefined
+          ? current.throw(thrown.error)
+          : resumeWith === undefined
+          ? current.next()
+          : current.next(resumeWith);
+      } catch (error) {
+        const caller = waiting.pop();
+        if (caller === undefined) throw error;
+        current = caller;
+        resumeWith = undefined;
+        thrown = { error };
+        continue;
+      }
+      thrown = undefined;
+      if (step.done) {
+        const caller = waiting.pop();
+        if (caller === undefined) return step.value;
+        current = caller;
+        resumeWith = step.value;
+      } else {
+        waiting.push(current);
+        this.#nativeDepthHandoffs++;
+        current = step.value;
+        resumeWith = undefined;
+        if (pause()) {
+          const pausedAt = performance.now();
+          yield;
+          clock.paused += performance.now() - pausedAt;
+        }
       }
     }
   }
@@ -6326,13 +6487,10 @@ export class SchemaObjectTraverser<V extends FabricValue>
     prepared: PreparedAnyOfBranch | undefined,
   ): boolean {
     if (!this.#narrowsReachedValues) return true;
-    if (prepared === undefined) {
-      if (typeof merged === "boolean") return merged;
-      if (
-        SchemaObjectTraverser.hasAsCell(merged) &&
-        !(this.#holdsCellsToShape && followsThroughCell(merged))
-      ) return true;
-    }
+    if (
+      prepared === undefined && SchemaObjectTraverser.hasAsCell(merged) &&
+      !(this.#holdsCellsToShape && followsThroughCell(merged))
+    ) return true;
     if (
       prepared?.capsFollowScope ?? isCellScope(schemaFollowScopeCap(merged))
     ) return true;
@@ -8234,7 +8392,7 @@ function schemaWithRefsResolved(
  * Whether `schema`, its references resolved, types its position `unknown` and
  * nothing else: a union naming `unknown` beside other types decides by them.
  */
-function isUnknownValueSchema(schema: JSONSchema | undefined): boolean {
+export function isUnknownValueSchema(schema: JSONSchema | undefined): boolean {
   const resolved = schemaWithRefsResolved(schema);
   return isObjectOrArray(resolved) && resolved.type === "unknown";
 }

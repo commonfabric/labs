@@ -1896,6 +1896,34 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
   }
 
   /**
+   * Sends a request, signed as the user, to one of the toolshed's routes that
+   * take a request proof, and returns the response's status and body.
+   *
+   * @throws Error for any other route, or when the request cannot be sent.
+   */
+  async fetchToolshed(
+    path: string,
+    options: { method?: string; content?: Blob } = {},
+  ): Promise<Response> {
+    const { method = "GET", content } = options;
+    const { status, body } = await this.#conn.request<
+      RequestType.FetchToolshed
+    >({
+      type: RequestType.FetchToolshed,
+      path,
+      method,
+      ...(content === undefined ? {} : {
+        content: {
+          type: content.type,
+          body: new FabricBytes(await content.arrayBuffer()),
+        },
+      }),
+    });
+    // A status that admits no body refuses even an empty one.
+    return new Response(body.length === 0 ? null : body.slice(), { status });
+  }
+
+  /**
    * Returns a stretch of the history of `options.space`, newest first: its
    * steps that began below `options.before`, or its newest ones, and the
    * seq to pass as `before` for the stretch older than this one.

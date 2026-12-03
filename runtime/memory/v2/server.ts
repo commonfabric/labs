@@ -28,6 +28,7 @@ import {
   isCapable,
   isDeletionTombstone,
 } from "../acl.ts";
+import { asPatternIdentityRef } from "../../runner/src/meta-seam.ts";
 import { lookupSchemaDocument } from "../../runner/src/schema-registry.ts";
 import {
   type BranchCreateRequest,
@@ -135,6 +136,7 @@ import {
   type StreamLinkRef,
   type SyncCrossing,
   type TransactRequest,
+  type UnservedReason,
   type V2Error,
   type ViewInterest,
   type ViewPlan,
@@ -170,13 +172,15 @@ import {
   type CurrencyBatch,
   type CurrencyInstance,
   type CurrencyMarked,
+  type CurrencyPathCounts,
+  type CurrencyRead,
   type CurrencyRefusal,
+  currencyRegistrationsOf,
   type CurrencyStored,
   type CurrencyUpstreamRead,
   dropUnreadCurrencyImports,
   forgetCurrencyImports,
   forgetCurrencySource,
-  isUnderivedDocument,
   judgeCurrencyRoots,
   pullCurrencyExports,
   registerCurrencyReads,
@@ -190,6 +194,7 @@ import {
   selectCurrencySources,
   selectCurrencyWriters,
   storeCurrencyRecords,
+  takeCurrencyPathCounts,
   unregisterCurrencyReads,
 } from "./currency-index.ts";
 import { sliceChain, SPACE_SLICE } from "./currency-keys.ts";
@@ -228,6 +233,7 @@ import {
   cloneTrackedGraphState,
   createQueryEvaluationCache,
   extendTrackedGraph,
+  extendTrackedGraphInSlices,
   fromDirtyKey,
   fromDocKey,
   partitionGraphQuery,
@@ -247,6 +253,8 @@ import {
   toDirtyKey,
   type TrackedGraphState,
   trackGraph,
+  trackGraphInSlices,
+  type TrackGraphOptions,
 } from "./query.ts";
 import {
   buildDiffSync,
@@ -297,6 +305,7 @@ import { ReadConnectionPool } from "./sqlite/read-pool.ts";
 import type { TableSchema } from "./sqlite/schema.ts";
 import { cellDatabaseFileName, resolveSpaceStoreUrl } from "./storage-path.ts";
 import { compressServerMessageLabels } from "./sync-label-table.ts";
+import { expandCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressServerMessageCommitLabels,
   expandClientMessageLabels,
@@ -307,6 +316,7 @@ import { compressServerMessageSchemas } from "./sync-schema-table.ts";
 import {
   appendWatchSetPart,
   encodeSyncParts,
+  encodeSyncPartsLazily,
   encodeUnlessTooLong,
   type PartLimits,
   payloadFits,
@@ -315,6 +325,7 @@ import {
   type SyncPartSession,
   wholeLimits,
 } from "./message-parts.ts";
+import { yieldToEventLoop } from "@commonfabric/async/sleep";
 import { type ArmedTurn, armTurn } from "@commonfabric/async/turn";
 import {
   parseViewInterests,
@@ -424,12 +435,18 @@ const CURRENCY_ROOT_HOPS_MAX = 10;
 const isComputedId = (id: string): boolean => id.startsWith("computed:");
 
 /**
- * Whether `document`, a stored document, is one a structure load starts no
- * piece from: it carries neither a `result` back-link nor a pattern pointer.
+ * Whether `document`, the stored space instance of a document, is one a
+ * structure load of it starts no piece from and finishes reading at: it is
+ * absent, or it carries no `result` field and no pattern pointer. The
+ * pattern pointer is tested with `asPatternIdentityRef()`, the test the
+ * load itself applies. A `result` field counts whatever it holds, so a
+ * document whose `result` holds no link is not plain, though a load of it
+ * may start nothing.
  */
 const isPlainDocument = (document: EntityDocument | null): boolean =>
-  document !== null && !("result" in document) &&
-  !("patternIdentity" in document);
+  document === null ||
+  (!("result" in document) &&
+    asPatternIdentityRef(document.patternIdentity) === undefined);
 
 /**
  * How many times the change behind a trigger may come back to a space before
@@ -835,6 +852,83 @@ export type WatchEvaluationRecord = {
   part: "demand" | "support" | "selection";
   views?: number;
 };
+
+/**
+ * How a watch set's walk gives up the thread part way (`Server`'s
+ * `watchWalkYield` option).
+ */
+export type WatchWalkYield = {
+  /**
+   * How long a walk runs before it gives up the thread, in milliseconds. The
+   * walk gives it up at the first position it hands over once that long has
+   * passed, so a slice runs over by what one position takes: a document's
+   * read, at most.
+   */
+  sliceMs: number;
+
+  /**
+   * Gives up the thread, and resolves once the walk is to go on. Without
+   * one, a walk waits for the tasks already queued on the event loop
+   * (`yieldToEventLoop()`).
+   */
+  turn?: () => Promise<void>;
+
+  /**
+   * Most UTF-8 bytes of a part, where the response to a watch request goes
+   * in parts with the thread given up between them
+   * (`Connection.#sendSyncInParts()`). Without one,
+   * `DEFAULT_YIELDED_SYNC_PART_BYTES`. A part is never larger than the
+   * transport's own bound.
+   */
+  syncPartBytes?: number;
+};
+
+/** The slice a deployment that turns `watchWalkYield` on walks in. */
+export const DEFAULT_WATCH_WALK_SLICE_MS = 16;
+
+/**
+ * The part a response's sync is sent in where the thread is given up between
+ * parts: what a routed host cuts a sync to, which a client takes already.
+ */
+export const DEFAULT_YIELDED_SYNC_PART_BYTES = 1024 * 1024;
+
+/**
+ * The walks of one watch set request run in slices
+ * (`Server.#trackGraphInSlices()`), from the first of them to the last.
+ */
+type SlicedWalk = {
+  /** How long a slice is and how the walks give up the thread. */
+  readonly yield: WatchWalkYield;
+
+  /** When the slice being run began. */
+  sliceStart: number;
+
+  /** How long the walks have waited to go on, in milliseconds. */
+  waitedMs: number;
+
+  /** How often the walks have given up the thread. */
+  turns: number;
+
+  /**
+   * The engine the walks read, with its sequence as the first of them
+   * began, once one has.
+   */
+  began?: { engine: Engine.Engine; seq: number };
+
+  /**
+   * Throws once the request is not to go on: its session was replaced or
+   * closed, or lost its authority, while a walk waited.
+   */
+  assertWanted(): void;
+};
+
+/** A refusal that ends a watch set request part way through its walk. */
+class WalkGivenUp extends Error {
+  /** Constructs an instance which answers the request with `refusal`. */
+  constructor(readonly refusal: V2Error) {
+    super(refusal.message);
+  }
+}
 
 /** The operation and cause a caller files a session's watch evaluations under. */
 type WatchEvaluationContext = Pick<
@@ -1615,6 +1709,16 @@ export type DemandedInstanceRow = {
   piece?: true;
 
   /**
+   * True when the row is marked `piece` and the document the session was
+   * sent for it holds no value: the piece has not written one, or derived
+   * `undefined`. A serving loop starts a stopped piece from such a
+   * `computed:` document until the piece has derived it, where it otherwise
+   * leaves the document to the store (serving-loop.md §1, "A computed
+   * document a demand names").
+   */
+  valueless?: true;
+
+  /**
    * For a row another space carried here (`Server.setCarriedDemand()`),
    * the client session it is carried for and the space that session is
    * of. A serving loop that carries the row's pair on names this origin
@@ -1778,6 +1882,7 @@ class Connection {
   #syncSchemaTable = false;
   #syncLabelTable = false;
   #commitLabelTable = false;
+  #groupedCommitReads = false;
 
   /** Whether both peers advertised `syncCidReferencesV1`. */
   #syncCidReferences = false;
@@ -1790,6 +1895,18 @@ class Connection {
   #stableExpressionResultIds = false;
   #admissionNotice = false;
   #elidedVerdicts = false;
+
+  /**
+   * By session, the effects that were to be sent while a response's sync
+   * was going out to the session in parts across turns
+   * (`#sendSyncInParts()`), in order. They go once the last of those parts
+   * has, so that the session's syncs reach the wire in the order they were
+   * recorded as delivered (04-protocol.md, section 4.3.6). A session has an
+   * entry only while such parts are still to go. No response carrying a sync
+   * for the session arises meanwhile: the session's own requests wait for
+   * the handling of the one whose sync is going out.
+   */
+  #heldEffects = new Map<string, SessionEffectMessage[]>();
   #sessions = new Map<string, SessionHandle>();
   /** The keys of this connection's sessions that their space's deletion
    *  revoked. A deleted space opens no session again, so a key enters once
@@ -1885,9 +2002,20 @@ class Connection {
    * in parts and its encoding exceeds the transport's bounds. A response's
    * `session` names the session its later parts go to; an effect names its
    * own, and a response without one is sent whole.
+   *
+   * With `yielding`, a sync of more than one part goes out with the thread
+   * given up between its parts: the first part is sent before this returns,
+   * and the promise returned settles once the last has gone, or rejects with
+   * the `DeliveryError` of the part that failed. An effect for a session
+   * whose sync is still going out that way is held until it has.
    */
-  #send(message: ServerMessage, session?: SyncPartSession): void {
+  #send(
+    message: ServerMessage,
+    session?: SyncPartSession,
+    yielding?: WatchWalkYield,
+  ): Promise<void> | void {
     if (message.type === "response") this.#answered.add(message.requestId);
+    if (this.#heldEffects.size > 0 && this.#hold(message)) return;
     try {
       const limits = this.#syncPartBounds;
       const target = message.type === "session/effect"
@@ -1899,6 +2027,9 @@ class Connection {
       ) {
         this.#transmit(this.#prepare(message));
         return;
+      }
+      if (yielding !== undefined) {
+        return this.#sendSyncInParts(message, target, limits, yielding);
       }
       const prepared = this.#prepare(message);
       const encodeStart = performance.now();
@@ -1932,6 +2063,121 @@ class Connection {
     } catch (cause) {
       throw new DeliveryError(cause);
     }
+  }
+
+  /**
+   * Helper for `#send()`, which holds `message` where it is an effect for a
+   * session whose sync is still going out in parts, and returns whether it
+   * did.
+   */
+  #hold(message: ServerMessage): boolean {
+    if (message.type !== "session/effect") return false;
+    const held = this.#heldEffects.get(
+      sessionKey(message.space, message.sessionId),
+    );
+    held?.push(message);
+    return held !== undefined;
+  }
+
+  /**
+   * Helper for `#send()`, which sends the sync `message` carries in parts of
+   * at most `yielding.syncPartBytes`, each cut, prepared and encoded as it
+   * goes (`encodeSyncPartsLazily()`). The first part is sent here. Where
+   * more follow, the session's effects are held from here on, and the
+   * promise returned settles once the rest have gone.
+   */
+  #sendSyncInParts(
+    message: ServerMessage,
+    target: SyncPartSession,
+    limits: PartLimits,
+    yielding: WatchWalkYield,
+  ): Promise<void> | void {
+    const parts = encodeSyncPartsLazily(
+      message,
+      target,
+      {
+        bytes: Math.min(
+          limits.bytes,
+          yielding.syncPartBytes ?? DEFAULT_YIELDED_SYNC_PART_BYTES,
+        ),
+        values: limits.values,
+      },
+      (part) => this.#prepare(part),
+    );
+    const [prepared, payload] = parts.next().value!;
+    this.#transmit(prepared, payload);
+    if (serverMessageSync(prepared)?.more !== true) return;
+    const key = sessionKey(target.space, target.sessionId);
+    this.#heldEffects.set(key, []);
+    return this.#sendLaterParts(parts, target, key, yielding);
+  }
+
+  /**
+   * Helper for `#sendSyncInParts()`, which sends the parts after the first,
+   * giving up the thread before each, and then the session's effects held
+   * meanwhile. It stops once the connection has closed or no longer serves
+   * the session, whose client then has a sync it never completes and drops
+   * with the connection. An effect follows only a sync whose last part has
+   * gone: after one that stopped or failed part way, a client would take the
+   * effect for its next part, so the effects held are not sent.
+   */
+  async #sendLaterParts(
+    parts: Generator<[ServerMessage, string], void, void>,
+    { space, sessionId }: SyncPartSession,
+    key: string,
+    { turn = yieldToEventLoop }: WatchWalkYield,
+  ): Promise<void> {
+    let complete = false;
+    try {
+      for (;;) {
+        await turn();
+        if (this.#closed || this.#shouldSuppressSessionSend(space, sessionId)) {
+          return;
+        }
+        try {
+          const [prepared, payload] = parts.next().value!;
+          this.#transmit(prepared, payload);
+          if (serverMessageSync(prepared)?.more !== true) {
+            complete = true;
+            return;
+          }
+        } catch (cause) {
+          throw new DeliveryError(cause);
+        }
+      }
+    } finally {
+      const held = this.#heldEffects.get(key)!;
+      this.#heldEffects.delete(key);
+      for (const effect of held) this.#releaseHeldEffect(effect, complete);
+    }
+  }
+
+  /**
+   * Helper for `#sendLaterParts()`, which lets go of an effect it held as the
+   * fan-out that built it would have: with `send`, it goes to a session the
+   * connection still serves, and one that cannot go, or is not to, is rolled
+   * back, so that a later pass builds it again. One for a session the
+   * connection no longer serves is dropped.
+   */
+  #releaseHeldEffect(effect: SessionEffectMessage, send: boolean): void {
+    const { space, sessionId } = effect;
+    if (this.#closed) {
+      this.#server.rollbackUndeliveredSync(space, sessionId, effect);
+      return;
+    }
+    if (this.#shouldSuppressSessionSend(space, sessionId)) return;
+    if (send) {
+      try {
+        this.#send(effect);
+        return;
+      } catch (error) {
+        console.warn(
+          "memory v2: sync send failed; delivery state rolled back for recomputation",
+          error,
+        );
+      }
+    }
+    this.#server.rollbackUndeliveredSync(space, sessionId, effect);
   }
 
   /** Helper for `#send()`, which applies the negotiated table encodings. */
@@ -1998,13 +2244,19 @@ class Connection {
   /**
    * Ends a session this connection holds: its handle and presence memberships
    * leave the connection, and the registry detaches it for its resume grace
-   * period. Routed sessions release their retained interests immediately.
+   * period. `closed` says its client asked for the end with `session.close`,
+   * which also ends its client demand at once (`SessionRegistry.close()`).
+   * Routed sessions release their retained interests immediately.
    */
-  closeSession(space: string, sessionId: string): void {
+  closeSession(
+    space: string,
+    sessionId: string,
+    { closed = false }: { closed?: boolean } = {},
+  ): void {
     this.#sessions.delete(sessionKey(space, sessionId));
     this.#endStagedWatchSet(sessionKey(space, sessionId));
     this.#server.endPresenceForSession(space, sessionId, this.id);
-    this.#server.detachSession(space, sessionId, this.id);
+    this.#server.detachSession(space, sessionId, this.id, { closed });
   }
 
   #shouldSuppressSessionSend(
@@ -2025,7 +2277,8 @@ class Connection {
     sessionId: string,
     requestId: string,
     response: ServerMessage,
-  ): void {
+    yielding?: WatchWalkYield,
+  ): Promise<void> | void {
     if (this.#shouldSuppressSessionSend(space, sessionId)) {
       // session/revoked is a lifecycle notification; it does not settle the
       // generic request promise. Always pair suppression of an in-flight RPC
@@ -2040,7 +2293,7 @@ class Connection {
       });
       return;
     }
-    this.#send(response, { space, sessionId });
+    return this.#send(response, { space, sessionId }, yielding);
   }
 
   /**
@@ -2404,6 +2657,7 @@ class Connection {
   async receive(payload: string): Promise<void> {
     const parsed = parseClientMessage(payload, {
       commitLabelTableV1: this.#commitLabelTable,
+      groupedCommitReadsV1: this.#groupedCommitReads,
       slotLimit: this.#slotLimit,
     });
     // A presence message or a session report is handled as it is handed
@@ -2800,24 +3054,38 @@ class Connection {
    * records it when `run` publishes it, and once `run` has finished otherwise.
    * A failure to send is thrown from here rather than into `run`, whose own
    * failures it answers as a refused request, since this request's response
-   * has gone or is lost.
+   * has gone or is lost. `send` is told how the server gives up the thread,
+   * where it does (`watchWalkYield`), and where it then returns a promise,
+   * for a sync going out in parts across turns, the request's handling ends
+   * once that settles.
    */
   async #answerOnPublication<M extends ServerMessage>(
-    send: (response: M) => void,
+    send: (response: M, yielding?: WatchWalkYield) => Promise<void> | void,
     run: (publish: PublishFrame<M>) => Promise<M>,
   ): Promise<void> {
+    // A routed host takes the parts of a split sync back to back and closes
+    // its socket on any other message between them, another session's among
+    // them, so a routed connection's response goes out in one pass.
+    const yielding = this.#routedOwns === undefined
+      ? this.#server.options.watchWalkYield
+      : undefined;
     let published = false;
+    let laterParts: Promise<void> | void = undefined;
     const sendFailures: unknown[] = [];
     const response = await run((message) => {
       published = true;
       try {
-        send(message);
+        laterParts = send(message, yielding);
       } catch (error) {
         sendFailures.push(error);
       }
     });
     if (sendFailures.length > 0) throw sendFailures[0];
-    if (!published) send(response);
+    if (!published) laterParts = send(response, yielding);
+    // A response going out in parts across turns ends the request's handling
+    // once its last part has gone, so that a part that fails to send is this
+    // request's failure, and the session's next request waits for the sync.
+    if (laterParts !== undefined) await laterParts;
   }
 
   async #receiveOrdered(
@@ -2829,6 +3097,14 @@ class Connection {
       : this.#server.withSessionBranch(received);
     const characters = payload.length;
     if (this.#closed) {
+      // A connection closes with its server too, and a client over an
+      // in-process transport does not hear of that, so a `session.close`
+      // reaching a closed connection is answered rather than dropped, which
+      // would leave that client waiting for the answer for good. Closing the
+      // connection detached the session already, and nothing is left to end.
+      if (parsed?.type === "session.close") {
+        this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
+      }
       return;
     }
 
@@ -2894,6 +3170,8 @@ class Connection {
         serverFlags?.syncSchemaTableV2 === true;
       this.#syncLabelTable = clientFlags?.syncLabelTableV1 === true &&
         serverFlags?.syncLabelTableV1 === true;
+      this.#groupedCommitReads = clientFlags?.groupedCommitReadsV1 === true &&
+        serverFlags?.groupedCommitReadsV1 === true;
       this.#commitLabelTable = clientFlags?.commitLabelTableV1 === true &&
         serverFlags?.commitLabelTableV1 === true;
       this.#syncPartBounds = clientFlags?.syncPartsV1 === true &&
@@ -3175,12 +3453,13 @@ class Connection {
           const held = this.#endStagedWatchSet(key);
           if (parsed.part === undefined) {
             await this.#answerOnPublication(
-              (response) =>
+              (response, yielding) =>
                 this.#sendSessionResponse(
                   parsed.space,
                   parsed.sessionId,
                   parsed.requestId,
                   response,
+                  yielding,
                 ),
               (publish) => this.#server.watchSet(parsed, publish),
             );
@@ -3238,12 +3517,13 @@ class Connection {
           // The joined set is checked as one set: a view named in two parts
           // is refused as one named twice in one set is.
           await this.#answerOnPublication(
-            (response) =>
+            (response, yielding) =>
               this.#sendSessionResponse(
                 parsed.space,
                 parsed.sessionId,
                 parsed.requestId,
                 response,
+                yielding,
               ),
             (publish) =>
               this.#server.watchSet({
@@ -3268,12 +3548,13 @@ class Connection {
         // last part itself.
         this.#endStagedWatchSet(sessionKey(parsed.space, parsed.sessionId));
         await this.#answerOnPublication(
-          (response) =>
+          (response, yielding) =>
             this.#sendSessionResponse(
               parsed.space,
               parsed.sessionId,
               parsed.requestId,
               response,
+              yielding,
             ),
           (publish) => this.#server.watchAdd(parsed, publish),
         );
@@ -3293,12 +3574,13 @@ class Connection {
         // last part itself.
         this.#endStagedWatchSet(sessionKey(parsed.space, parsed.sessionId));
         await this.#answerOnPublication(
-          (response) =>
+          (response, yielding) =>
             this.#sendSessionResponse(
               parsed.space,
               parsed.sessionId,
               parsed.requestId,
               response,
+              yielding,
             ),
           (publish) => this.#server.watchRemove(parsed, publish),
         );
@@ -3333,7 +3615,7 @@ class Connection {
         ) {
           return;
         }
-        this.closeSession(parsed.space, parsed.sessionId);
+        this.closeSession(parsed.space, parsed.sessionId, { closed: true });
         this.#send({ type: "response", requestId: parsed.requestId, ok: {} });
         return;
       case "event.attention.resolve":
@@ -3762,11 +4044,14 @@ export type ServedRequestHandler = (
  * The engine opener a test supplies in place of `Server`'s own step, which
  * opens the engine for a space or hands back the one already open. It
  * receives that step as `open`, so it can pause before it or fail in its
- * stead, and returns what that step returns.
+ * stead, and returns what that step returns. `purpose` is `"sqlite-read"` for
+ * the open `sqliteQuery()` makes after its access check to find a cell
+ * database's file, and is absent for every other open.
  */
 export type EngineOpener = (
   space: string,
   open: (space: string) => Promise<Engine.Engine>,
+  purpose?: "sqlite-read",
 ) => Promise<Engine.Engine>;
 
 /** Whether every member of `subset` is in `superset`. */
@@ -3834,6 +4119,18 @@ function deliveryToResolve(
     if (roots.length > 0) added.push({ ...query, roots });
   }
   return added;
+}
+
+/**
+ * The readers armed on one space, each with the position its pull returned
+ * and the time until which it may rest on hearing nothing, and the position
+ * of the space through which they were told of what moved.
+ */
+class ArmedCurrencyReaders
+  extends Map<string, { position: number; until?: number }> {
+  constructor(public toldThrough: number) {
+    super();
+  }
 }
 
 /**
@@ -3941,6 +4238,12 @@ export class Server {
   #serverExecutionObserver: ServerExecutionObserver | undefined;
 
   /**
+   * The spaces no serving loop serves, each with why, as the process's
+   * serving loop last said (`setSpaceUnserved()`).
+   */
+  readonly #unservedSpaces = new Map<string, UnservedReason>();
+
+  /**
    * The spaces each space has told nothing since they last pulled from it
    * (serving-loop.md §3b): the readers it tells of the next change to an
    * instance they registered. Each is held with the position its pull
@@ -3950,10 +4253,7 @@ export class Server {
    * memory, so after a restart every reader pulls from a source before it
    * rests on it.
    */
-  readonly #currencyArmed = new Map<
-    string,
-    Map<string, { position: number; until?: number }>
-  >();
+  readonly #currencyArmed = new Map<string, ArmedCurrencyReaders>();
 
   /**
    * The demand carried into each space, by the reading space that carries
@@ -3975,12 +4275,6 @@ export class Server {
     string,
     Map<string, Map<string, CarriedSession>>
   >();
-
-  /**
-   * The position of each space through which its armed readers were told
-   * of what moved.
-   */
-  readonly #currencyToldThrough = new Map<string, number>();
 
   /**
    * What each space holds of the change behind the latest trigger it was
@@ -4250,6 +4544,15 @@ export class Server {
       retireBareDidLabels?: boolean;
 
       /**
+       * Experimental: has the walk of a `session.watch.set` give up the
+       * thread between slices, so that one large walk does not hold every
+       * other session of this server up until it ends
+       * (`docs/specs/memory-v2/04-protocol.md`, section 4.11.2). Off unless
+       * given.
+       */
+      watchWalkYield?: WatchWalkYield;
+
+      /**
        * Whether this server's posture names instances (INV-16): the
        * deployment's value of the `instanceNames` experimental flag. Asked at
        * every `session.open` that declares `instanceNames: true` of a space
@@ -4375,7 +4678,12 @@ export class Server {
     this.#sessions = options.sessions ?? new SessionRegistry();
     this.#sessions.setObserver((event) => {
       this.#notifySessionChanged(event);
-      if (event.kind === "removed") {
+      // A session its client closed is no longer demand, and neither is
+      // what it carried into other spaces.
+      if (
+        event.kind === "removed" ||
+        (event.kind === "detached" && event.closed === true)
+      ) {
         this.#dropCarriedDemandOf(event.space, event.sessionId);
       }
     });
@@ -5715,10 +6023,18 @@ export class Server {
     }
   }
 
+  /**
+   * Detaches the session `ownerConnectionId` holds for its resume grace, or
+   * removes a routed one at once. `closed` says the session's client closed
+   * it, which ends its client demand now as well
+   * (`SessionRegistry.close()`); without it the session stays demand for the
+   * grace, as one whose connection dropped and may come back.
+   */
   detachSession(
     space: string,
     sessionId: string,
     ownerConnectionId: string,
+    { closed = false }: { closed?: boolean } = {},
   ): void {
     const session = this.#sessions.get(space, sessionId);
     if (
@@ -5728,6 +6044,8 @@ export class Server {
       // Mode A context loss revokes its sessions and frees retained resource
       // interests immediately. A fresh proof can reopen with a full restore.
       this.#sessions.remove(space, sessionId);
+    } else if (closed) {
+      this.#sessions.close(space, sessionId, ownerConnectionId);
     } else this.#sessions.detach(space, sessionId, ownerConnectionId);
     this.reapAdmissionWaits();
   }
@@ -6182,7 +6500,7 @@ export class Server {
     // multi-statement) is refused even against a never-written cell-db rather
     // than silently returning [].
     assertReadOnly(sql);
-    const engine = await this.#openEngine(space);
+    const engine = await this.#openEngine(space, "sqlite-read");
     const path = this.#cellDbPath(engine, space, db.id, scopeKey);
     // A never-written cell-db has no file yet (its schema is created on the
     // first write, via the attach path). Treat a missing file as an empty
@@ -6232,9 +6550,10 @@ export class Server {
    * internal cell-db file — otherwise a caller could point a handle at another
    * space's (or a cell-derived) `.sqlite` file and read it cross-tenant.
    * (Confining injected sources to an operator allowlist, and gating the verb to
-   * an operator capability rather than any session, awaits CFC labels —
-   * 08-open-questions Q18. Mode A already admits only service DIDs, since any
-   * client there can create and own a space; see `sqliteRegisterDiskSource`.)
+   * an operator capability, awaits CFC labels — 08-open-questions Q18. It needs
+   * OWNER on the space where ACLs are on, and any session where they are off.
+   * Mode A also admits only service DIDs, since any client there can create and
+   * own a space; see `sqliteRegisterDiskSource`.)
    */
   async registerDiskSource(
     space: string,
@@ -6579,9 +6898,9 @@ export class Server {
     const engine = await this.#openEngine(entry.targetSpace);
     // Read-check-append runs synchronously from here (no await), so the
     // horizon check and the commit are atomic on the single-threaded
-    // co-hosted engine. The engine's event-append admission re-runs the
-    // same check inside the apply transaction (the atomic backstop);
-    // this pre-check exists for the deduped-without-error fast path.
+    // co-hosted engine: a duplicate is acked here, without a commit, and
+    // the engine's event-append admission, which re-runs the same check
+    // inside the apply transaction, never finds one.
     const doc = Engine.read(engine, { id: entry.targetStream });
     const value = (doc?.value ?? {}) as StreamEventsDocValue;
     const entries = Array.isArray(value.entries) ? value.entries : [];
@@ -6637,53 +6956,43 @@ export class Server {
         session: entry.actingSession ?? "server",
       },
     };
-    let applied: Engine.AppliedCommit;
-    try {
-      applied = Engine.applyCommit(engine, {
-        sessionId: entry.sessionId,
-        space: entry.targetSpace,
-        commit: {
-          localSeq: entry.localSeq,
-          reads: { confirmed: [], pending: [] },
-          operations: [{
-            op: "patch",
-            id: entry.targetStream as never,
-            patches: [{
-              // The tail-relative merge op (v2.ts's PatchOp): concurrent
-              // appends merge against durable state, and the array (and
-              // path) create if absent — no whole-doc set, so the
-              // engine's authored-shape guard (events.md §1) admits it.
-              op: "append",
-              path: "/value/entries",
-              values: [streamEntry as never],
-            }],
+    const applied = Engine.applyCommit(engine, {
+      sessionId: entry.sessionId,
+      space: entry.targetSpace,
+      commit: {
+        localSeq: entry.localSeq,
+        reads: { confirmed: [], pending: [] },
+        operations: [{
+          op: "patch",
+          id: entry.targetStream as never,
+          patches: [{
+            // The tail-relative merge op (v2.ts's PatchOp): concurrent
+            // appends merge against durable state, and the array (and
+            // path) create if absent — no whole-doc set, so the
+            // engine's authored-shape guard (events.md §1) admits it.
+            op: "append",
+            path: "/value/entries",
+            values: [streamEntry as never],
           }],
-          eventAppends: [{ id: entry.targetStream, eventId: entry.eventId }],
-        },
-        commitClass: "authored",
-        delegated: {
-          // OW15: the acting principal passes through as carried —
-          // ABSENT for a declared sessionless-space-scope chain (the
-          // engine's floor carve-out admits it; the old `?? ""` mapping
-          // deterministically destroyed such entries at delivery).
-          actingPrincipal: entry.actingPrincipal ?? "",
-          ...(entry.actingSession === undefined
-            ? {}
-            : { actingSession: entry.actingSession }),
-          ...(entry.sessionlessSpaceScope === true
-            ? { sessionlessSpaceScope: true }
-            : {}),
-          capabilityRef: entry.capabilityRef,
-        },
-      });
-    } catch (error) {
-      if (error instanceof EventAppendDuplicateError) {
-        // The engine's atomic horizon check caught a duplicate the
-        // fast-path pre-check raced past: delivered, ack the row.
-        return { deduped: true };
-      }
-      throw error;
-    }
+        }],
+        eventAppends: [{ id: entry.targetStream, eventId: entry.eventId }],
+      },
+      commitClass: "authored",
+      delegated: {
+        // OW15: the acting principal passes through as carried —
+        // ABSENT for a declared sessionless-space-scope chain (the
+        // engine's floor carve-out admits it; the old `?? ""` mapping
+        // deterministically destroyed such entries at delivery).
+        actingPrincipal: entry.actingPrincipal ?? "",
+        ...(entry.actingSession === undefined
+          ? {}
+          : { actingSession: entry.actingSession }),
+        ...(entry.sessionlessSpaceScope === true
+          ? { sessionlessSpaceScope: true }
+          : {}),
+        capabilityRef: entry.capabilityRef,
+      },
+    });
     // The delivered append is an ordinary authored admission for every
     // observer: push dirtiness (M4 instance keys — the stream doc is
     // space-scoped) and the plane-(b) hook fire exactly as a transact
@@ -7672,6 +7981,9 @@ export class Server {
             ...(session.resumed === true ? { resumed: true } : {}),
             ...(catchup ? { sync: catchup.effect } : {}),
             ...(spaceKind !== undefined ? { spaceKind } : {}),
+            ...(this.#aclMode() === "enforce"
+              ? { accessListsEnforced: true as const }
+              : {}),
             sessionOpen: nextSessionOpen,
             ...(this.options.serverBuild
               ? { serverBuild: this.options.serverBuild }
@@ -8606,6 +8918,9 @@ export class Server {
                       // admission path — never read from the client payload
                       // (protocol.md §1).
                       commitClass: "authored",
+                      ...(session.capabilityPrincipal === undefined ? {} : {
+                        capabilityPrincipal: session.capabilityPrincipal,
+                      }),
                     });
                     // No commit other than an admitted deletion leaves a
                     // deletion tombstone, a patch in `off` mode included.
@@ -9559,27 +9874,59 @@ export class Server {
           isSubset(previousKeys, deliveryKeys);
       };
       const installed = session!.viewSelections.get(handle.viewId);
+      let resolved: Awaited<ReturnType<Server["evaluateWatchSet"]>> | undefined;
       if (!sameDelivery(installed)) {
-        await this.evaluateWatchSet(
-          space,
-          deliveryToResolve(
-            selection.delivery,
-            installed?.revision === handle.revision ? installed : undefined,
-          ).map((query, index) => ({
-            id: `selection:${index}`,
-            kind: "graph" as const,
-            query,
-          })),
-          engine,
-          { principal: session!.principal, sessionId: session!.id },
-          {
-            operation: "view.selection",
-            cause: "selection",
-            part: "selection",
-            views: session!.views.length,
-          },
-        );
+        // The selection holds the space's publication lock, so where the
+        // server walks in slices its resolution gives up the thread between
+        // them, and is given up once its session is gone, as a watch
+        // request's walk is, or the selection is no longer current.
+        const sliced = this.#beginSlicedWalk(session!, () => {
+          if (!current()) {
+            throw new WalkGivenUp(
+              toError("SessionError", "View selection is no longer current"),
+            );
+          }
+        });
+        try {
+          resolved = await this.evaluateWatchSet(
+            space,
+            deliveryToResolve(
+              selection.delivery,
+              installed?.revision === handle.revision ? installed : undefined,
+            ).map((query, index) => ({
+              id: `selection:${index}`,
+              kind: "graph" as const,
+              query,
+            })),
+            engine,
+            this.#sessionScopeIdentity(session!),
+            {
+              operation: "view.selection",
+              cause: "selection",
+              part: "selection",
+              views: session!.views.length,
+            },
+            sliced,
+          );
+        } catch (error) {
+          if (error instanceof WalkGivenUp) return false;
+          throw error;
+        }
         if (!current()) return false;
+        if (sliced?.began !== undefined && sliced.turns > 0) {
+          // The session was admitted before the walk first gave up the
+          // thread, and the selection is installed only while it still is.
+          if (
+            this.#authorizeCurrentSessionWithEngine(
+              engine,
+              space,
+              handle.sessionId,
+              session!,
+              "READ",
+            )
+          ) return false;
+          this.#catchUpSlicedWalk(session!, resolved, sliced.began);
+        }
       }
       this.#assertRoutedAuthority(session!);
       const previous = session!.viewSelections.get(handle.viewId);
@@ -9597,15 +9944,21 @@ export class Server {
         revision: handle.revision,
       });
       // A delivery that only grew extends the view's support graph on the
-      // next pass; one that dropped a root rebuilds the support graphs over
-      // the demand graphs the session holds, and diffs the departed
-      // documents out. A view's first selection evaluates everything.
+      // next pass, and a view's first selection grows it from nothing, by
+      // the graphs its resolution above walked while the space stands
+      // where it stood then. A delivery that dropped a root rebuilds the
+      // support graphs over the demand graphs the session holds, and diffs
+      // the departed documents out, as does one that replaces a selection
+      // of another revision, whose roots the support graphs may still hold.
+      session!.viewSupportResolved = undefined;
       if (sameDelivery(previous)) {
         session!.viewPlansPending = true;
-      } else if (
-        previous !== undefined && previous.revision === handle.revision
-      ) {
-        if (
+      } else {
+        if (previous === undefined) {
+          session!.viewSupportGrown = true;
+          session!.viewSupportResolved = resolved;
+        } else if (
+          previous.revision === handle.revision &&
           isSubset(deliveryRootKeys(previous.delivery), deliveryKeys)
         ) {
           session!.viewSupportGrown = true;
@@ -9613,8 +9966,6 @@ export class Server {
           session!.viewSupportReplaced = true;
         }
         session!.viewPlansPending = true;
-      } else {
-        session!.forceFullResync = "first-selection";
       }
       this.markSpaceDirty(space, []);
       return true;
@@ -9623,10 +9974,12 @@ export class Server {
 
   /**
    * Publishes eligibility only with the document frame that supplies its
-   * inputs; the frame carries the plans a changed selection owed.
+   * inputs; the frame carries the plans a changed selection, or a change of
+   * whether a serving loop serves the space (`setSpaceUnserved()`), owed.
    */
   #attachViewPlans(session: SessionState, sync: SessionSync): void {
     session.viewPlansPending = false;
+    const unserved = this.#unservedSpaces.get(session.space);
     sync.viewPlans = session.views.map((view) => {
       const selection = session.viewSelections.get(view.id);
       return {
@@ -9634,6 +9987,7 @@ export class Server {
         revision: view.revision,
         generation: selection?.generation ?? 0,
         ...(selection?.settled === true ? { settled: true as const } : {}),
+        ...(unserved === undefined ? {} : { unserved }),
         eligibleActions: [...(selection?.eligibleActions ?? [])],
         pieces: [...(selection?.pieces ?? [])],
         inputs: [...(selection?.inputs ?? [])],
@@ -9646,7 +10000,8 @@ export class Server {
   /**
    * Evaluates demand independently from delivery-only supporting roots.
    * `context` names the operation and cause each evaluation's slow-query
-   * entry records.
+   * entry records. With `sliced`, both evaluations walk in slices, as
+   * `evaluateWatchSet()` does.
    */
   async #evaluateViewWatchSet(
     session: SessionState,
@@ -9654,6 +10009,7 @@ export class Server {
     views: readonly ViewInterest[],
     context: WatchEvaluationContext,
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
@@ -9671,6 +10027,7 @@ export class Server {
       engine,
       identity,
       { ...context, part: "demand", views: views.length },
+      sliced,
     );
     const selected = this.#viewSupportWatches(session, views);
     const delivery = selected.length === 0
@@ -9681,6 +10038,7 @@ export class Server {
         engine,
         identity,
         { ...context, part: "support", views: views.length },
+        sliced,
       );
     const graphs = new Map([...demand.graphs].map(([key, graph]) => [
       views.length === 0 ? key : `view-demand:${key}`,
@@ -9773,6 +10131,23 @@ export class Server {
   }
 
   /**
+   * The graphs the resolution of a view's first selection left on `session`
+   * (`SessionState.viewSupportResolved`), by graph key, or none once
+   * anything has been committed to the space since they were walked. A
+   * graph returned is the caller's to install or to move.
+   */
+  #resolvedViewSupport(
+    session: SessionState,
+    engine: Engine.Engine,
+  ): ReadonlyMap<string, TrackedGraphState> {
+    const resolved = session.viewSupportResolved;
+    return resolved !== undefined &&
+        resolved.serverSeq === Engine.serverSeq(engine)
+      ? resolved.graphs
+      : new Map();
+  }
+
+  /**
    * Replaces the watches and views of a session that already holds view
    * graphs, by moving its demand graphs to the replacement's ordinary and
    * rendered roots and its support graphs to the planner's selections for
@@ -9780,6 +10155,7 @@ export class Server {
    * `#evaluateViewWatchSet()` returns for the same request, and only the
    * roots the replacement adds and documents awaiting refresh are walked.
    * `context` names the operation and cause its slow-query entries record.
+   * `sliced` reaches the whole evaluation it falls back to, and nothing else.
    */
   async #replaceViewWatchSet(
     session: SessionState,
@@ -9787,6 +10163,7 @@ export class Server {
     views: readonly ViewInterest[],
     context: WatchEvaluationContext,
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
@@ -9799,6 +10176,7 @@ export class Server {
         views,
         context,
         engine,
+        sliced,
       );
     }
     const startedAt = performance.now();
@@ -9809,6 +10187,11 @@ export class Server {
       if (key.startsWith("view-support:")) {
         previousSupport.set(key.slice("view-support:".length), graph);
       }
+    }
+    // A first selection's support the session has yet to install moves
+    // like a graph it holds: to the roots the request's views keep.
+    for (const [key, graph] of this.#resolvedViewSupport(session, engine)) {
+      if (!previousSupport.has(key)) previousSupport.set(key, graph);
     }
     const identity = { principal: session.principal, sessionId: session.id };
     const demandAttribution = createRootAttribution();
@@ -9869,25 +10252,89 @@ export class Server {
     };
   }
 
-  /** Extends ordinary demand while retaining the view's rendered and support graphs. */
+  /**
+   * Extends ordinary demand while retaining the view's rendered and support
+   * graphs. A support growth a planner selection owes the session
+   * (`SessionState.viewSupportGrown`) is made here too, so that the plans the
+   * answer carries come with the documents they select. With `sliced`, the
+   * walks of the added roots and of the growth give up the thread between
+   * slices, as `evaluateWatchSet()`'s do.
+   */
   async #extendViewWatchSet(
     session: SessionState,
     watches: readonly WatchSpec[],
     engine?: Engine.Engine,
+    sliced?: SlicedWalk,
   ) {
     this.#assertRoutedAuthority(session);
     engine ??= await this.#openEngine(session.space);
     this.#assertRoutedAuthority(session);
     const existing = new Set(session.watches.map((watch) => watch.id));
-    const { graphs: demandGraphs } = this.#extendWatchGraphs(
-      session,
-      engine,
-      watches.filter((watch) => !existing.has(watch.id)),
-      session.viewDemandGraphs,
-    );
-    const graphs = new Map(session.graphs);
+    const added = watches.filter((watch) => !existing.has(watch.id));
+    if (sliced !== undefined) {
+      sliced.began ??= { engine, seq: Engine.serverSeq(engine) };
+    }
+    const { graphs: demandGraphs } = sliced === undefined
+      ? this.#extendWatchGraphs(
+        session,
+        engine,
+        added,
+        session.viewDemandGraphs,
+      )
+      : await this.#extendWatchGraphsInSlices(
+        session,
+        engine,
+        added,
+        session.viewDemandGraphs,
+        sliced,
+      );
+    let graphs = new Map(session.graphs);
     for (const [key, graph] of demandGraphs) {
       graphs.set(`view-demand:${key}`, graph);
+    }
+    // The plans describe the selections as they stand, so an answer that
+    // carries a growth first brings the session's graphs to the documents
+    // awaiting the next pass, as a replacement does: what a changed document
+    // now reaches comes with the plans. The batch stays for the pass and
+    // for the other sessions. A batch that names no documents cannot be
+    // applied here, and the pass that evaluates the session whole delivers
+    // what it changed.
+    const dirtyIds = this.#dirtyDocsBySpace.get(session.space);
+    if (
+      session.viewSupportGrown && dirtyIds !== undefined && dirtyIds.size > 0
+    ) {
+      for (const [key, graph] of demandGraphs) {
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        demandGraphs.set(key, refreshed);
+        graphs.set(`view-demand:${key}`, refreshed);
+      }
+      for (const [key, graph] of graphs) {
+        if (!key.startsWith("view-support:")) continue;
+        const refreshed = cloneTrackedGraphState(engine, graph);
+        refreshTrackedGraph(session.space, engine, refreshed, dirtyIds);
+        graphs.set(key, refreshed);
+      }
+    }
+    if (session.viewSupportGrown) {
+      graphs = sliced === undefined
+        ? this.#extendWatchGraphs(
+          session,
+          engine,
+          this.#viewSupportWatches(session, session.views),
+          graphs,
+          (groupKey) => `view-support:${groupKey}`,
+          this.#resolvedViewSupport(session, engine),
+        ).graphs
+        : (await this.#extendWatchGraphsInSlices(
+          session,
+          engine,
+          this.#viewSupportWatches(session, session.views),
+          graphs,
+          sliced,
+          (groupKey) => `view-support:${groupKey}`,
+          this.#resolvedViewSupport(session, engine),
+        )).graphs;
     }
     const identity = this.#sessionScopeIdentity(session);
     return {
@@ -9910,6 +10357,7 @@ export class Server {
   ): Promise<ResponseMessage<WatchSetResult>> {
     if (
       message.views !== undefined ||
+      this.options.watchWalkYield !== undefined ||
       (this.#sessions.get(message.space, message.sessionId)?.views.length ??
           0) > 0
     ) {
@@ -9971,7 +10419,14 @@ export class Server {
       );
     }
     if (session === null || session.forceFullResync) {
-      return await this.#watchSet(remaining(), "remove", publish);
+      // The request evaluates the watches that remain whole, in slices where
+      // the server walks in slices, which it does under the lock.
+      return this.options.watchWalkYield === undefined
+        ? await this.#watchSet(remaining(), "remove", publish)
+        : await this.#withSpacePublicationLock(
+          message.space,
+          () => this.#watchSet(remaining(), "remove", publish),
+        );
     }
     return await this.#removeWatchesByRelease(message, session, publish);
   }
@@ -10382,6 +10837,9 @@ export class Server {
         operation: `session.watch.${mode === "replace" ? "set" : mode}`,
         cause: session.forceFullResync || "request",
       };
+      // Every caller holds the space's publication lock where the server
+      // walks in slices, which is what lets a walk give up the thread.
+      const sliced = this.#beginSlicedWalk(session);
       const evaluated: Awaited<ReturnType<Server["evaluateWatchSet"]>> & {
         demandGraphs?: typeof session.graphs;
         demandEntities?: typeof session.entities;
@@ -10395,9 +10853,15 @@ export class Server {
             sessionId: message.sessionId,
           },
           { ...context, part: "demand", views: 0 },
+          sliced,
         )
         : extended
-        ? await this.#extendViewWatchSet(session, message.watches, aclEngine)
+        ? await this.#extendViewWatchSet(
+          session,
+          message.watches,
+          aclEngine,
+          sliced,
+        )
         : moved
         ? await this.#replaceViewWatchSet(
           session,
@@ -10405,6 +10869,7 @@ export class Server {
           views,
           context,
           aclEngine,
+          sliced,
         )
         : await this.#evaluateViewWatchSet(
           session,
@@ -10412,8 +10877,25 @@ export class Server {
           views,
           context,
           aclEngine,
+          sliced,
         );
       this.#assertRoutedAuthority(session);
+      if (sliced?.began !== undefined && sliced.turns > 0) {
+        // The session was admitted before the walk first gave up the
+        // thread, and is installed on only while it still is.
+        sliced.assertWanted();
+        const deny = aclEngine === undefined
+          ? null
+          : this.#authorizeCurrentSessionWithEngine(
+            aclEngine,
+            message.space,
+            message.sessionId,
+            session,
+            "READ",
+          );
+        if (deny) throw new WalkGivenUp(deny);
+        this.#catchUpSlicedWalk(session, evaluated, sliced.began);
+      }
       const { serverSeq, graphs, entities } = evaluated;
       const demandGraphs = evaluated.demandGraphs ?? graphs;
       const demandEntities = evaluated.demandEntities ?? entities;
@@ -10513,11 +10995,11 @@ export class Server {
       session.forceFullResync = false;
       // A full evaluation installed every view's whole support graph, so a
       // growth or a rebuild an earlier selection owed is already in it; an
-      // extension leaves both owed to the next pass.
-      if (!extended) {
-        session.viewSupportGrown = false;
-        session.viewSupportReplaced = false;
-      }
+      // extension made the growth and leaves a rebuild owed to the next
+      // pass.
+      session.viewSupportGrown = false;
+      session.viewSupportResolved = undefined;
+      if (!extended) session.viewSupportReplaced = false;
       session.viewDemandGraphs = demandGraphs;
       session.viewDemandEntities = demandEntities;
       session.watches = [...message.watches];
@@ -10581,6 +11063,12 @@ export class Server {
       publish?.(response);
       return response;
     } catch (error) {
+      if (error instanceof WalkGivenUp) {
+        return respondTypedError<WatchSetResult>(
+          message.requestId,
+          error.refusal,
+        );
+      }
       // Evaluation state is staged (the session's graphs and watches are
       // assigned only on success), so a failure answers the requester —
       // a malformed or unevaluable query is the caller's diagnostic, not
@@ -10595,13 +11083,55 @@ export class Server {
     }
   }
 
-  /** Stages additions without re-evaluating roots already covered by a graph. */
+  /**
+   * Begins the walks of a request for `session` that run in slices, where
+   * the server walks in slices (`watchWalkYield`), and returns `undefined`
+   * where it does not. A walk that is to go on is given up once the session
+   * was replaced or closed or lost its routed authority, and, with
+   * `alsoWanted`, once that throws.
+   */
+  #beginSlicedWalk(
+    session: SessionState,
+    alsoWanted?: () => void,
+  ): SlicedWalk | undefined {
+    const { watchWalkYield } = this.options;
+    if (watchWalkYield === undefined) return undefined;
+    return {
+      yield: watchWalkYield,
+      sliceStart: performance.now(),
+      waitedMs: 0,
+      turns: 0,
+      assertWanted: () => {
+        if (this.#sessions.get(session.space, session.id) !== session) {
+          throw new WalkGivenUp(
+            toError("SessionError", "Session was replaced during evaluation"),
+          );
+        }
+        if (session.ownerConnectionId === null) {
+          throw new WalkGivenUp(
+            toError("SessionError", "Session was closed during evaluation"),
+          );
+        }
+        this.#assertRoutedAuthority(session);
+        alsoWanted?.();
+      },
+    };
+  }
+
+  /**
+   * Stages additions without re-evaluating roots already covered by a graph.
+   * `resolved` holds graphs already walked for some of the roots `watches`
+   * name, by graph key: a graph `previous` lacks starts from the one
+   * `resolved` holds for it, where every root of that one is among the
+   * graph's, and walks only the roots it adds.
+   */
   #extendWatchGraphs(
     session: SessionState,
     engine: Engine.Engine,
     watches: readonly WatchSpec[],
     previous: SessionState["graphs"],
     keyOf: (groupKey: string) => string = (groupKey) => groupKey,
+    resolved: ReadonlyMap<string, TrackedGraphState> = new Map(),
   ) {
     const graphs = new Map(previous);
     const identity = this.#sessionScopeIdentity(session);
@@ -10619,6 +11149,38 @@ export class Server {
     for (const group of watchGraphGroups(watches, identity).values()) {
       const key = keyOf(group.key);
       const existing = graphs.get(key);
+      const walked = existing === undefined
+        ? resolved.get(group.key)
+        : undefined;
+      if (walked !== undefined) {
+        const referrers = rootReferrersOf(
+          session.space,
+          group.query.roots,
+          identity,
+        );
+        const wanted = new Set(referrers);
+        if ([...walked.roots.keys()].every((root) => wanted.has(root))) {
+          const added = group.query.roots.filter((_, index) =>
+            !walked.roots.has(referrers[index])
+          );
+          // `resolved` keeps its graph until the caller installs this one.
+          const staged = added.length > 0
+            ? cloneTrackedGraphState(engine, walked)
+            : walked;
+          if (added.length > 0) {
+            const extended = extendTrackedGraph(session.space, engine, staged, {
+              branch: group.branch,
+              roots: added,
+            });
+            foldRootAttribution(attribution, extended.stats);
+          }
+          graphs.set(key, staged);
+          for (const [docKey, entity] of staged.entities) {
+            recordUpdate(docKey, entity);
+          }
+          continue;
+        }
+      }
       if (existing === undefined) {
         const tracked = trackGraph(
           session.space,
@@ -10658,6 +11220,87 @@ export class Server {
     }
 
     return { graphs, updates, attribution };
+  }
+
+  /**
+   * Like `#extendWatchGraphs()`, except that the walks give up the thread
+   * between slices (`#runInSlices()`), and it returns the graphs alone. The
+   * caller holds the space's publication lock, and brings the graphs up to
+   * date afterward where a commit landed while a walk waited
+   * (`#catchUpSlicedWalk()`).
+   */
+  async #extendWatchGraphsInSlices(
+    session: SessionState,
+    engine: Engine.Engine,
+    watches: readonly WatchSpec[],
+    previous: SessionState["graphs"],
+    sliced: SlicedWalk,
+    keyOf: (groupKey: string) => string = (groupKey) => groupKey,
+    resolved: ReadonlyMap<string, TrackedGraphState> = new Map(),
+  ) {
+    const graphs = new Map(previous);
+    const identity = this.#sessionScopeIdentity(session);
+    const extend = (staged: TrackedGraphState, query: GraphQuery) =>
+      this.#runInSlices(
+        extendTrackedGraphInSlices(
+          session.space,
+          engine,
+          staged,
+          query,
+          this.#sliceSpent(sliced),
+        ),
+        sliced,
+      );
+    for (const group of watchGraphGroups(watches, identity).values()) {
+      const key = keyOf(group.key);
+      const existing = graphs.get(key);
+      const walked = existing === undefined
+        ? resolved.get(group.key)
+        : undefined;
+      if (walked !== undefined) {
+        const referrers = rootReferrersOf(
+          session.space,
+          group.query.roots,
+          identity,
+        );
+        const wanted = new Set(referrers);
+        if ([...walked.roots.keys()].every((root) => wanted.has(root))) {
+          const added = group.query.roots.filter((_, index) =>
+            !walked.roots.has(referrers[index])
+          );
+          // `resolved` keeps its graph until the caller installs this one.
+          const staged = added.length > 0
+            ? cloneTrackedGraphState(engine, walked)
+            : walked;
+          if (added.length > 0) {
+            await extend(staged, { branch: group.branch, roots: added });
+          }
+          graphs.set(key, staged);
+          continue;
+        }
+      }
+      if (existing === undefined) {
+        const tracked = await this.#trackGraphInSlices(
+          session.space,
+          engine,
+          group.query,
+          undefined,
+          {
+            principal: group.identity.principal,
+            sessionId: group.identity.sessionId,
+            ...this.#evaluationCacheOption(session.space, group.instance),
+          },
+          sliced,
+        );
+        this.#enforceEvaluationCacheBudget();
+        graphs.set(key, tracked.state);
+        continue;
+      }
+      const staged = cloneTrackedGraphState(engine, existing);
+      graphs.set(key, staged);
+      await extend(staged, group.query);
+    }
+    return { graphs };
   }
 
   /**
@@ -11278,6 +11921,16 @@ export class Server {
     }
   }
 
+  /**
+   * Evaluates `watches` whole, under the identity `scopeContext` names, and
+   * returns the graphs tracking what they reach with the documents those
+   * hold. `record` is what its slow-query entry is filed under.
+   *
+   * With `sliced`, the walks give up the thread between slices
+   * (`#trackGraphInSlices()`), so the caller holds `space`'s publication
+   * lock, and brings the graphs up to date afterward where a commit landed
+   * while a walk waited (`#catchUpSlicedWalk()`).
+   */
   async evaluateWatchSet(
     space: string,
     watches: readonly WatchSpec[],
@@ -11288,48 +11941,171 @@ export class Server {
       cause: "request",
       part: "demand",
     },
+    sliced?: SlicedWalk,
   ): Promise<{
     serverSeq: number;
     graphs: Map<string, TrackedGraphState>;
     entities: Map<string, SessionCacheEntry>;
   }> {
     const startedAt = performance.now();
+    const waitedBefore = sliced?.waitedMs ?? 0;
     const resolvedEngine = engine ?? await this.#openEngine(space);
     const reuse: QueryGraphReuseContext = {
       managers: new Map(),
     };
     const graphs = new Map<string, TrackedGraphState>();
     let serverSeq = Engine.serverSeq(resolvedEngine);
+    if (sliced !== undefined) {
+      sliced.began ??= { engine: resolvedEngine, seq: serverSeq };
+    }
 
     const attribution = createRootAttribution();
     for (const group of watchGraphGroups(watches, scopeContext).values()) {
-      const result = trackGraph(
-        space,
-        resolvedEngine,
-        group.query,
-        reuse,
-        {
-          principal: group.identity.principal,
-          sessionId: group.identity.sessionId,
-          ...this.#evaluationCacheOption(space, group.instance),
-        },
-      );
+      const options = {
+        principal: group.identity.principal,
+        sessionId: group.identity.sessionId,
+        ...this.#evaluationCacheOption(space, group.instance),
+      };
+      const result = sliced === undefined
+        ? trackGraph(space, resolvedEngine, group.query, reuse, options)
+        : await this.#trackGraphInSlices(
+          space,
+          resolvedEngine,
+          group.query,
+          reuse,
+          options,
+          sliced,
+        );
       foldRootAttribution(attribution, result.stats);
       serverSeq = result.serverSeq;
       this.#enforceEvaluationCacheBudget();
       graphs.set(group.key, result.state);
     }
 
-    recordSlowQueryDuration(record.operation, space, startedAt, {
-      watches: watches.length,
-      ...watchEvaluationDetails(scopeContext, record),
-      ...attribution,
-    });
+    // What the evaluation took, without what its walks waited to go on.
+    recordSlowQueryDuration(
+      record.operation,
+      space,
+      startedAt + (sliced?.waitedMs ?? 0) - waitedBefore,
+      {
+        watches: watches.length,
+        ...watchEvaluationDetails(scopeContext, record),
+        ...attribution,
+      },
+    );
     return {
       serverSeq,
       graphs,
       entities: this.#entriesFromGraphs(graphs.values(), scopeContext),
     };
+  }
+
+  /**
+   * Helper for the evaluations that walk in slices, which walks `query`'s
+   * roots as `trackGraph()` does, giving up the thread each time a slice is
+   * spent (`#runInSlices()`).
+   */
+  #trackGraphInSlices(
+    space: string,
+    engine: Engine.Engine,
+    query: GraphQuery,
+    reuse: QueryGraphReuseContext | undefined,
+    options: TrackGraphOptions,
+    sliced: SlicedWalk,
+  ): Promise<ReturnType<typeof trackGraph>> {
+    return this.#runInSlices(
+      trackGraphInSlices(
+        space,
+        engine,
+        query,
+        this.#sliceSpent(sliced),
+        reuse,
+        options,
+      ),
+      sliced,
+    );
+  }
+
+  /** Whether the slice `sliced` is running is spent, as a walk asks it. */
+  #sliceSpent(sliced: SlicedWalk): () => boolean {
+    const { sliceMs } = sliced.yield;
+    return () => performance.now() - sliced.sliceStart >= sliceMs;
+  }
+
+  /**
+   * Runs `steps`, a walk in slices, to its result, giving up the thread
+   * each time it yields. Each time the walk is to go on it asks `sliced`
+   * whether the request still is, and throws what that throws.
+   */
+  async #runInSlices<Result>(
+    steps: Generator<void, Result, void>,
+    sliced: SlicedWalk,
+  ): Promise<Result> {
+    const { turn = yieldToEventLoop } = sliced.yield;
+    for (let step = steps.next();; step = steps.next()) {
+      if (step.done) return step.value;
+      sliced.turns++;
+      const yieldedAt = performance.now();
+      await turn();
+      sliced.sliceStart = performance.now();
+      sliced.waitedMs += sliced.sliceStart - yieldedAt;
+      sliced.assertWanted();
+    }
+  }
+
+  /**
+   * Brings the graphs `evaluated` holds up to date with the commits that
+   * landed while the walks that `began` waited, and `evaluated` with them. A walk
+   * reads each document as it stands when the walk reaches it, so such a
+   * commit leaves the graphs holding documents read on both sides of it.
+   *
+   * A session's transaction waits for the space's publication lock, which
+   * the request holds, and so lands after it. A commit that takes no turn
+   * for the space, as a serving loop's does, marks what it wrote dirty for
+   * the next fan-out, which waits for the lock too; the graphs are refreshed
+   * by those marks here, as that fan-out will refresh the session's. A
+   * commit whose marks come later is delivered by the fan-out they schedule.
+   */
+  #catchUpSlicedWalk(
+    session: SessionState,
+    evaluated: {
+      serverSeq: number;
+      graphs: Map<string, TrackedGraphState>;
+      entities: Map<string, SessionCacheEntry>;
+      demandGraphs?: Map<string, TrackedGraphState>;
+      demandEntities?: Map<string, SessionCacheEntry>;
+    },
+    { engine, seq }: NonNullable<SlicedWalk["began"]>,
+  ): void {
+    if (Engine.serverSeq(engine) === seq) return;
+    // A space dirtied without a batch has every session evaluated whole at
+    // the next fan-out, this one included.
+    const dirtyIds = this.#dirtyDocsBySpace.get(session.space);
+    if (dirtyIds === undefined || dirtyIds.size === 0) return;
+    const graphs = new Set([
+      ...evaluated.graphs.values(),
+      ...(evaluated.demandGraphs?.values() ?? []),
+    ]);
+    // A graph the session holds already is one the request did not walk,
+    // and is the fan-out's to refresh: refreshed here, what changed in it
+    // would be lost with a request that then failed.
+    for (const held of session.graphs.values()) graphs.delete(held);
+    for (const held of session.viewDemandGraphs.values()) graphs.delete(held);
+    for (const graph of graphs) {
+      refreshTrackedGraph(session.space, engine, graph, dirtyIds);
+    }
+    const identity = { principal: session.principal, sessionId: session.id };
+    evaluated.entities = this.#entriesFromGraphs(
+      evaluated.graphs.values(),
+      identity,
+    );
+    if (evaluated.demandGraphs !== undefined) {
+      evaluated.demandEntities = this.#entriesFromGraphs(
+        evaluated.demandGraphs.values(),
+        identity,
+      );
+    }
+    evaluated.serverSeq = Engine.serverSeq(engine);
   }
 
   /** Merges document snapshots without merging demand and delivery provenance. */
@@ -11408,12 +12184,15 @@ export class Server {
     // wake the push loop, but they are not graph execution demand. Rebuild
     // the graph-only provenance from delivered entries plus traversal misses
     // before producing demand rows.
-    const { tracked: graphTrackedIds, pieces: pieceKeys } =
-      trackedAndPieceKeysFromEntries(
-        (session.views.length === 0
-          ? session.entities
-          : session.viewDemandEntities).values(),
-      );
+    const {
+      tracked: graphTrackedIds,
+      pieces: pieceKeys,
+      valueless: valuelessKeys,
+    } = trackedAndPieceKeysFromEntries(
+      (session.views.length === 0
+        ? session.entities
+        : session.viewDemandEntities).values(),
+    );
     this.#addMissedToTrackedIds(
       graphTrackedIds,
       (session.views.length === 0 ? session.graphs : session.viewDemandGraphs)
@@ -11434,6 +12213,7 @@ export class Server {
         root,
       };
       if (pieceKeys.has(dirtyKey)) row.piece = true;
+      if (valuelessKeys.has(dirtyKey)) row.valueless = true;
       rows.set(dirtyKey, row);
     };
     for (const dirtyKey of session.trackedIds) {
@@ -12047,6 +12827,7 @@ export class Server {
                   this.#viewSupportWatches(session, session.views),
                   session.graphs,
                   (groupKey) => `view-support:${groupKey}`,
+                  this.#resolvedViewSupport(session, engine),
                 );
                 grownGraphs = grown.graphs;
                 for (const [key, entry] of grown.updates) {
@@ -12154,6 +12935,7 @@ export class Server {
                       grownGraphs.values(),
                     );
                     session.viewSupportGrown = false;
+                    session.viewSupportResolved = undefined;
                   }
                   // A new delivered entity adds a key to the session's
                   // demand, and a changed snapshot of a held one changes it
@@ -12450,6 +13232,7 @@ export class Server {
             // The full evaluation built the whole support graph, so a growth
             // an earlier selection owed is already in it.
             session.viewSupportGrown = false;
+            session.viewSupportResolved = undefined;
             session.entities = entities;
             this.#markCrossingsDelivered(session, newCrossings.keys);
             session.trackedIds = evaluatedTrackedIds;
@@ -12940,14 +13723,21 @@ export class Server {
    * Brings the marks of `space`'s currency index up to its store's head
    * (serving-loop.md §3b), and returns the slices marked since `space`'s
    * serving loop last asked: the ones this advance marked, and the ones an
-   * advance made on another request did. Server-internal machinery and tests
-   * only, as `engineForSpace()` is.
+   * advance made on another request did. `paths` is what `space`'s index did
+   * with paths since the last call that returned it, where it did anything.
+   * Server-internal machinery and tests only, as `engineForSpace()` is.
    */
-  async advanceCurrency(space: string): Promise<CurrencyMarked[]> {
+  async advanceCurrency(
+    space: string,
+  ): Promise<{ marked: CurrencyMarked[]; paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
     const marked = advanceCurrencyCursor(engine, { space });
     this.#tellCurrencyReaders(space, engine);
-    return this.#takeCurrencyMarks(space, marked);
+    const paths = takeCurrencyPathCounts(engine);
+    return {
+      marked: this.#takeCurrencyMarks(space, marked),
+      ...(paths !== undefined && { paths }),
+    };
   }
 
   /**
@@ -13126,9 +13916,9 @@ export class Server {
     if (armed === undefined || armed.size === 0) return;
     const moved = selectCurrencyReadersMoved(engine, {
       space,
-      since: this.#currencyToldThrough.get(space) ?? 0,
+      since: armed.toldThrough,
     });
-    this.#currencyToldThrough.set(space, moved.position);
+    armed.toldThrough = moved.position;
     let step: CurrencyTrailStep | undefined;
     for (const { reader, position } of moved.readers) {
       const pulledAt = armed.get(reader)?.position;
@@ -13441,13 +14231,11 @@ export class Server {
     this.#oweCurrencyMarks(source, pulled.marked);
     armed = this.#currencyArmed.get(source);
     if (armed === undefined) {
-      armed = new Map();
+      armed = new ArmedCurrencyReaders(pulled.position);
       this.#currencyArmed.set(source, armed);
     }
     // With no reader armed, nothing below this position is owed to anyone.
-    if (armed.size === 0) {
-      this.#currencyToldThrough.set(source, pulled.position);
-    }
+    if (armed.size === 0) armed.toldThrough = pulled.position;
     const until = this.#currencyRestsUntil(source, sourceEngine);
     armed.set(space, {
       position: pulled.position,
@@ -13471,23 +14259,27 @@ export class Server {
    * first, where this server holds its store and the space is not held, so
    * the record is stored against what that space reports of it.
    * Server-internal machinery and tests only.
+   *
+   * @returns What storing the batch found, and what `space`'s index did with
+   * paths since the last call that returned it (`paths`), where it did
+   * anything.
    */
   async storeCurrencyRecords(
     space: string,
     batch: Omit<CurrencyBatch, "space">,
-  ): Promise<CurrencyStored> {
+  ): Promise<CurrencyStored & { paths?: CurrencyPathCounts }> {
     const engine = await this.#openEngine(space);
-    const reads = new Map<string, Map<string, CurrencyInstance>>();
+    const reads = new Map<string, CurrencyRead[]>();
     for (const record of batch.records) {
       for (const slice of record.slices) {
-        for (const { space: source, id, scopeKey } of slice.reads) {
-          if (source === space) continue;
-          let instances = reads.get(source);
+        for (const read of slice.reads) {
+          if (read.space === space) continue;
+          let instances = reads.get(read.space);
           if (instances === undefined) {
-            instances = new Map();
-            reads.set(source, instances);
+            instances = [];
+            reads.set(read.space, instances);
           }
-          instances.set(`${scopeKey}\0${id}`, { id, scopeKey });
+          instances.push(read);
         }
       }
     }
@@ -13504,7 +14296,11 @@ export class Server {
       // of it is forgotten, which leaves its slice marked too.
       this.#forgetUngrantedCurrencyReads(engine, space, source, sourceEngine);
       const mayBeTold = this.#currencyGrantCheck(sourceEngine, source);
-      const admitted = [...instances.values()].filter(mayBeTold);
+      const admitted = currencyRegistrationsOf(engine, {
+        space,
+        source,
+        reads: instances,
+      }).filter(mayBeTold);
       const registered = registerCurrencyReads(sourceEngine, {
         space: source,
         reader: space,
@@ -13533,7 +14329,12 @@ export class Server {
     // registration returned, and a later change there reaches nobody here.
     // So no reader goes on resting on hearing nothing from `space`.
     if (unheard) this.#disarmCurrencyReaders(space);
-    return { ...stored, marked: this.#takeCurrencyMarks(space, stored.marked) };
+    const paths = takeCurrencyPathCounts(engine);
+    return {
+      ...stored,
+      marked: this.#takeCurrencyMarks(space, stored.marked),
+      ...(paths !== undefined && { paths }),
+    };
   }
 
   /**
@@ -13548,13 +14349,10 @@ export class Server {
    * being read, so one a session names at an instance narrower than the
    * space, which the space may hold no instance of, is judged too.
    *
-   * A root whose stored document carries neither a back-link nor a pattern
-   * pointer is one a structure load starts no piece from. One that one
-   * recorded piece writes is judged as that piece, with the root's own
-   * instance among the ones the piece is to answer for. One that nothing
-   * derives (`isUnderivedDocument()`) is judged as no piece and returned in
-   * `underived`: the store holds what clients wrote to it, and a load of it
-   * would find no piece to start.
+   * A root that is no `computed:` document and whose stored space instance
+   * is absent or carries neither a `result` field nor a pattern pointer
+   * (`isPlainDocument()`) is one a structure load starts no piece from,
+   * whatever writes it. It is judged as no piece and returned in `plain`.
    *
    * A root may rest on a slice that read another space. Each space read by
    * a slice the demand rows are resolved under is followed first: one that
@@ -13567,13 +14365,14 @@ export class Server {
    * upstream of them alone.
    *
    * @returns The roots that pass, each with the piece it was judged as, the
-   * roots that nothing derives, the roots that are held, the reads that keep
-   * a held root or a running piece stale upstream, each with the piece to
-   * start for it, how many roots each reason refused, the slices marked
-   * since `space`'s serving loop last asked, and the earliest time a slice
-   * of `space` expires at or its arming with a space it reads runs out,
-   * where either does: the roots are to be judged again then, since no
-   * commit reports it.
+   * roots a load starts no piece from, the roots that are held, the reads
+   * that keep a held root or a running piece stale upstream, each with the
+   * piece to start for it, how many roots each reason refused, the slices
+   * marked since `space`'s serving loop last asked, and the earliest time a
+   * slice of `space` expires at or its arming with a space it reads runs
+   * out, where either does: the roots are to be judged again then, since no
+   * commit reports it. `paths` is what `space`'s index did with paths since
+   * the last call that returned it, where it did anything.
    */
   async judgeCurrencyRoots(
     space: string,
@@ -13592,17 +14391,17 @@ export class Server {
     servable: Array<{ root: string; piece: string; origins: string[] }>;
 
     /**
-     * The roots whose stored document leads to no piece and that nothing
-     * derives, absent where there is none. A structure load of one would
-     * find no piece to start.
+     * The roots a structure load starts no piece from (`isPlainDocument()`),
+     * absent where there is none.
      */
-    underived?: string[];
+    plain?: string[];
 
     held: Array<{ root: string; piece: string; readers: string[] }>;
     upstream: CurrencyUpstreamRead[];
     refused: Partial<Record<CurrencyRefusal, number>>;
     marked: CurrencyMarked[];
     nextExpiry?: number;
+    paths?: CurrencyPathCounts;
   }> {
     const engine = await this.#openEngine(space);
     const advanced = advanceCurrencyCursor(engine, { space });
@@ -13612,10 +14411,12 @@ export class Server {
     /** What every return carries besides the roots that pass. */
     const found = () => {
       const nextExpiry = this.#currencyRestsUntil(space, engine);
+      const paths = takeCurrencyPathCounts(engine);
       return {
         refused,
         marked,
         ...(nextExpiry !== undefined && { nextExpiry }),
+        ...(paths !== undefined && { paths }),
       };
     };
     const running = options.running ?? [];
@@ -13623,31 +14424,19 @@ export class Server {
       return { servable: [], held: [], upstream: [], ...found() };
     }
 
-    /**
-     * The roots whose shared instance is a document that leads to no piece
-     * and that nothing derives (`isUnderivedDocument()`).
-     */
-    const underived = new Set<string>();
-
-    /**
-     * The roots judged as the one piece recorded as writing them, and not
-     * as a piece their back-links reach. A load of such a root starts no
-     * piece, so its own instance is among the ones that piece answers for.
-     */
-    const written = new Set<string>();
+    /** The roots a structure load starts no piece from. */
+    const plain = new Set<string>();
 
     /**
      * The recorded piece `root` leads to: the one piece recorded as deriving
      * it where it is a computed document, or else the piece its back-links
-     * reach, if they reach one. A document that carries neither a back-link
-     * nor a pattern pointer leads to the one piece recorded as writing it,
-     * or, where nothing derives it, to none and is noted in `underived`.
+     * reach, if they reach one. A root that is no computed document and
+     * whose stored space instance is plain leads to none, and is noted in
+     * `plain`.
      */
     const pieceOf = (root: string): string | undefined => {
-      if (isComputedId(root)) {
-        const deriver = selectCurrencyDeriver(engine, { space, id: root });
-        if (deriver !== undefined) return deriver;
-      }
+      const deriver = selectCurrencyDeriver(engine, { space, id: root });
+      if (deriver !== undefined) return deriver;
       let id = root;
       for (let hops = 0; hops <= CURRENCY_ROOT_HOPS_MAX; hops++) {
         if (selectCurrencyPiece(engine, { piece: id }) !== undefined) {
@@ -13657,13 +14446,8 @@ export class Server {
           id,
           scopeKey: "space",
         });
-        if (id === root && isPlainDocument(document)) {
-          const writer = selectCurrencyDeriver(engine, { space, id });
-          if (writer !== undefined) {
-            written.add(root);
-            return writer;
-          }
-          if (isUnderivedDocument(engine, { space, id })) underived.add(root);
+        if (id === root && !isComputedId(root) && isPlainDocument(document)) {
+          plain.add(root);
           return undefined;
         }
         const link = document === null
@@ -13680,13 +14464,13 @@ export class Server {
     for (const root of roots) {
       const piece = pieceOf(root);
       if (piece !== undefined) pieces.set(root, piece);
-      else if (!underived.has(root)) {
+      else if (!plain.has(root)) {
         refused["no-record"] = (refused["no-record"] ?? 0) + 1;
       }
     }
     /** What every return carries besides what the index judged. */
     const unjudged = () => ({
-      ...(underived.size > 0 && { underived: [...underived] }),
+      ...(plain.size > 0 && { plain: [...plain] }),
       ...found(),
     });
     if (pieces.size === 0 && running.length === 0) {
@@ -13717,9 +14501,6 @@ export class Server {
           };
         }
       }
-      // A root judged as the piece recorded as writing it is answered for by
-      // that piece, whether or not a session's row names its instance.
-      for (const root of written) yield { id: root, scopeKey: SPACE_SLICE };
     };
     const slices = new Set<string>([SPACE_SLICE]);
     for (const { scopeKey } of rows()) {
@@ -13836,6 +14617,30 @@ export class Server {
         }
       }
     }
+  }
+
+  /**
+   * Records that no serving loop serves `space`, and why, or with `undefined`
+   * that one may again. Every view on the space carries the reason in its
+   * plan while the record stands (`ViewPlan.unserved`), a view registered
+   * meanwhile in the plan its registration returns, and each session holding
+   * a view on the space is sent its plans again when the record changes. It
+   * places, starts and parks nothing: what serves the space is the serving
+   * loop's to decide, and this only reports what it decided.
+   */
+  setSpaceUnserved(space: string, reason: UnservedReason | undefined): void {
+    if (this.#unservedSpaces.get(space) === reason) return;
+    if (reason === undefined) this.#unservedSpaces.delete(space);
+    else this.#unservedSpaces.set(space, reason);
+    let viewing = false;
+    for (const session of this.#sessions.sessionsForSpace(space)) {
+      if (session.views.length === 0) continue;
+      session.viewPlansPending = true;
+      viewing = true;
+    }
+    // A pass in which the space's documents count as untouched sends each
+    // viewing session a frame of its plans alone.
+    if (viewing) this.markSpaceDirty(space, []);
   }
 
   /**
@@ -14021,10 +14826,10 @@ export class Server {
 
   /**
    * Queues a pull by `reader` from `source`, which has just disarmed it,
-   * where `reader` offers demand there (`#followForCarriedDemand()`).
+   * made where `reader` offers demand there when the pull runs
+   * (`#followForCarriedDemand()`).
    */
   #queueFollowForCarriedDemand(reader: string, source: string): void {
-    if (this.#carriedOffered.get(source)?.has(reader) !== true) return;
     const following = Promise.resolve().then(() =>
       this.#followForCarriedDemand(reader, source)
     ).catch((error) => {
@@ -15309,10 +16114,13 @@ export class Server {
    * Opens the engine for `space`, or hands back the one already open or
    * opening. An opener a test supplied wraps the whole step.
    */
-  #openEngine(space: string): Promise<Engine.Engine> {
+  #openEngine(
+    space: string,
+    purpose?: "sqlite-read",
+  ): Promise<Engine.Engine> {
     const opener = this.#engineOpener;
     if (opener !== undefined) {
-      return opener(space, (space) => this.#openEngineInner(space));
+      return opener(space, (space) => this.#openEngineInner(space), purpose);
     }
     return this.#openEngineInner(space);
   }
@@ -15464,7 +16272,11 @@ export const deleteInapplicableEntries = (
  */
 export const parseClientMessage = (
   payload: string,
-  options: { commitLabelTableV1?: boolean; slotLimit?: number } = {},
+  options: {
+    commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
+    slotLimit?: number;
+  } = {},
 ): ClientMessage | RejectedClientMessage | null => {
   let parsed: FabricValue;
   try {
@@ -15483,12 +16295,23 @@ export const parseClientMessage = (
     ? { type: "invalid", requestId }
     : null;
   try {
+    if (isFabricPlainObject(parsed) && Object.hasOwn(parsed, "groupedReads")) {
+      if (options.groupedCommitReadsV1 !== true) return rejected;
+      parsed = expandCommitReads(
+        parsed,
+        payload,
+        options.slotLimit ?? MAX_UNTRUSTED_MESSAGE_SLOTS,
+      );
+    }
     if (options.commitLabelTableV1 === true) {
       parsed = expandClientMessageLabels(parsed);
     } else if (hasClientMessageLabelMetadata(parsed)) {
       return rejected;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof SlotLimitError && rejected !== null) {
+      return { type: "oversized", requestId: rejected.requestId };
+    }
     return rejected;
   }
   return parseDecodedClientMessage(parsed) ?? rejected;

@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
 import { Identity } from "@commonfabric/identity";
@@ -15,6 +14,13 @@ import {
 } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import type * as MemoryServer from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
 
 import {
   SpaceServer,
@@ -24,11 +30,13 @@ import { emptyServingLoopStats } from "../../src/executor/stats.ts";
 import { sourceDocKey } from "../../src/compilation-cache/cell-cache.ts";
 import {
   stampWaveRunContext,
+  WaveAccumulator,
   waveRunContextOf,
 } from "../../src/executor/wave.ts";
 import { Runtime } from "../../src/runtime.ts";
 import { EmulatedStorageManager } from "../../src/storage/v2-emulate.ts";
 import { createTransactionCommitReceipt } from "../../src/storage/commit-receipt.ts";
+import { StateInconsistency } from "../../src/storage/transaction/attestation.ts";
 import { newSharedServer } from "../memory-v2-test-utils.ts";
 
 const owner = await Identity.fromPassphrase("event drain owner");
@@ -224,7 +232,11 @@ describe("SpaceServer", () => {
           if (withdraw?.()) {
             // What the runner and link resolution record for such a run.
             tx.dispatchedHandlerNotRun = { reason: "argument did not resolve" };
-            tx.tx.unproducedScopedInstance = `${space}/user/${awaitedId}`;
+            tx.tx.unproducedScopedInstance = {
+              space,
+              id: awaitedId,
+              scope: "user",
+            };
             return;
           }
           const cell = log.withTx(tx);
@@ -334,6 +346,7 @@ describe("SpaceServer", () => {
         true,
         true,
       ]);
+      expect(fixture.stats.events.streamOrderRequeues).toBe(0);
     });
   });
 
@@ -452,6 +465,34 @@ describe("SpaceServer", () => {
       expect(fixture.called).toEqual(["W", "W"]);
       expect(fixture.entries()[0].consequenced).toBe(true);
       expect(fixture.storedLog()).toEqual(["W"]);
+    });
+
+    it("cancels its watch of the awaited document when the tenure parks", async () => {
+      let cancelled = 0;
+      const fixture = await serve({
+        prepare: (runtime) => {
+          stub(
+            runtime.scheduler,
+            "comingOwedScopedInstance",
+            () => awaitedKey,
+          );
+          stub(
+            runtime.scheduler,
+            "watchProducedDocument",
+            () => () => cancelled++,
+          );
+        },
+        withdraw: () => true,
+      });
+      await admit("waiting", { name: "W" });
+      await fixture.activate();
+      expect(fixture.stats.events.handlerNotRunWaits).toBe(1);
+      expect(cancelled).toBe(0);
+
+      await settle(fixture.serving.park("test-park"));
+
+      expect(cancelled).toBe(1);
+      expect(fixture.called).toEqual(["W"]);
     });
 
     it("drops the event through the deferral budget when no writer that owes the document will run", async () => {
@@ -1056,6 +1097,113 @@ describe("SpaceServer", () => {
         expect(warnings("event-catch-up-load-failed")).toBe(before.load);
       });
     }
+  });
+
+  describe("the order of a stream's events", () => {
+    // events.md §2: the events of one stream take effect in the order they
+    // were appended, whatever happens to the earlier one's first run.
+
+    it("commits a later event drained beside an earlier one only after the earlier one, whose first seal a stale read refused", async () => {
+      // Both events are pending when the tenure begins, so one drain pass
+      // queues them together. The first run of the first event is refused at
+      // its seal, as a run whose read a commit replaced while it ran is.
+
+      const refused: string[] = [];
+      const seal = WaveAccumulator.prototype.seal;
+      using _seal = stub(
+        WaveAccumulator.prototype,
+        "seal",
+        function (this: WaveAccumulator, tx) {
+          const context = waveRunContextOf(tx);
+          if (
+            context?.eventId === "first" && context.streamEntry !== undefined &&
+            refused.length === 0
+          ) {
+            refused.push(context.eventId);
+            return Promise.resolve({
+              error: StateInconsistency({
+                address: { id: logId, type: "application/json", path: [] },
+                expected: [],
+                actual: ["rival"],
+                space,
+              }),
+            });
+          }
+          return seal.call(this, tx);
+        },
+      );
+      await admit("first", { name: "A" });
+      await admit("second", { name: "B" });
+      const fixture = await serve();
+      await fixture.activate();
+
+      expect(refused).toEqual(["first"]);
+      expect(fixture.storedLog()).toEqual(["A", "B"]);
+      expect(fixture.entries().map((entry) => entry.consequenced)).toEqual([
+        true,
+        true,
+      ]);
+      expect(fixture.stats.events.streamOrderRequeues).toBe(1);
+    });
+
+    it("seals the needs-attention notice of a later event only once an earlier one has its consequence", async () => {
+      // The earlier event's queued copy is held in the scheduler, so it stays
+      // in flight. The later event's delivery failure is durable, and its
+      // failed-state budget runs out while the earlier event is in flight.
+
+      let now = 1_000;
+      const held: Parameters<Runtime["scheduler"]["queueEvent"]>[] = [];
+      let queueEvent: Runtime["scheduler"]["queueEvent"] | undefined;
+      const fixture = await serve({
+        policy: { deliveryFailureNow: () => now },
+        prepare: (runtime) => {
+          queueEvent = runtime.scheduler.queueEvent.bind(runtime.scheduler);
+          runtime.scheduler.queueEvent = (...args) => {
+            held.push(args);
+          };
+        },
+      });
+      await admit("earlier", { name: "E" });
+      await admit("waiting", { name: "W" });
+      await patchEntries([
+        {
+          op: "add",
+          path: "/value/entries/1/deliveryDeferral",
+          value: {
+            phase: "dispatch-load",
+            failureClass: "timeout",
+            firstFailureAt: 1_000,
+            lastFailureAt: 1_000,
+            accumulatedFailureMs: 0,
+            failureCount: 2,
+            activeFailureStartedAt: 1_000,
+            state: "failed",
+            recoveryEpoch: "test:timeout",
+          },
+        },
+        { op: "add", path: "/value/eventWatermark", value: 0 },
+      ]);
+      await fixture.activate();
+      expect(held.map((copy) => copy[5]?.eventId)).toEqual(["earlier"]);
+
+      // A third event's arrival has the drain pass over the entries again.
+      now += 60_000;
+      await admit("later", { name: "L" });
+      await fixture.feed();
+      expect(fixture.entries()[1].status).toBeUndefined();
+      expect(fixture.stats.events.needsAttention.total).toBe(0);
+
+      // Nothing else arrives once the earlier event has run, so the pass its
+      // consequence starts is the one that has to seal the notice.
+      queueEvent!(...held[0]);
+      await clock.settle();
+      expect(fixture.storedLog()).toEqual(["E"]);
+      expect(fixture.entries()[1]).toMatchObject({
+        consequenced: true,
+        status: "needs-attention",
+      });
+      expect(fixture.stats.events.needsAttention.total).toBe(1);
+    });
   });
 
   describe("the drain's read of a sidecar", () => {

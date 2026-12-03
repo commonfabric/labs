@@ -34,7 +34,7 @@ escape them:
    structure entries — wrong path, wrong class, never consumed. Recorded as
    the SC-7 implementation note's residual.
 
-Both were accepted because the spec-conforming fix — per-slot `shape`
+Both stayed open because the spec-conforming fix — per-slot `shape`
 entries (§8.5.6.1: "child paths like `/items/0` carry `shape`
 (membership/domain) and `value` (member payload)") — was priced as the
 per-row entry-count cost (#3998) and parked.

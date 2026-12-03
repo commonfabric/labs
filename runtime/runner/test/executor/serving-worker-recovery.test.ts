@@ -6,7 +6,6 @@
  */
 
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { toFileUrl } from "@std/path";
 import { stub } from "@std/testing/mock";
 import { defer } from "@commonfabric/async/defer";
@@ -19,6 +18,17 @@ import {
 } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import { executionLeaseHolder } from "@commonfabric/memory/v2/execution-lease";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
+import {
+  collectedMemory,
+  exposeGarbageCollector,
+} from "../../src/collected-memory.ts";
 import { EngineWaveCommitSink } from "../../src/executor/engine-wave-sink.ts";
 import { SpaceNotServedError } from "../../src/executor/host.ts";
 import {
@@ -37,6 +47,9 @@ import {
   type FakeServingWorker,
   fakeServingWorkers,
 } from "../support/fake-serving-workers.ts";
+
+// A case collects garbage while a stand-in worker's run holds its thread.
+exposeGarbageCollector();
 
 const identity = await Identity.fromPassphrase("serving-worker-recovery");
 const space = "did:key:z6MkServingWorkerRecovery" as MemorySpace;
@@ -741,6 +754,121 @@ describe("serving-worker-recovery", () => {
       expect(workers()).toHaveLength(2);
     });
 
+    describe("the mark on the memory server that no serving loop serves its space", () => {
+      it("is set for the one space it served as it is ended", async () => {
+        startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        expect(server.unserved).toEqual(new Map());
+
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.settle();
+
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+      });
+
+      it("stays while its space is unplaced, whatever session opens on it", async () => {
+        startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.tick(60_000);
+
+        server.openSession(space, "session-2");
+        await clock.settle();
+
+        expect(workers()).toHaveLength(1);
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+      });
+
+      it("is cleared when a commit admitted after the wait places its space again", async () => {
+        startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.tick(60_000);
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+
+        server.admit(admittedNotice(space, { seq: 2 }));
+        await clock.settle();
+
+        expect(workers()).toHaveLength(2);
+        expect(server.unserved).toEqual(new Map());
+      });
+
+      it("is cleared when a commit admitted during the wait owes its space a placement", async () => {
+        startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.settle();
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+
+        server.admit(admittedNotice(space, { seq: 2 }));
+
+        expect(workers()).toHaveLength(1);
+        expect(server.unserved).toEqual(new Map());
+      });
+
+      it("is cleared when a lifecycle verb places its space again", async () => {
+        fakes[Symbol.dispose]();
+        fakes = fakeServingWorkers((worker) => {
+          worker.host.onRequest(
+            "host.runLifecycleVerb",
+            ({ space }) => Promise.resolve({ receipt: space, timings: [] }),
+          );
+          worker.serve();
+        });
+        const started = startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.tick(10);
+        await clock.settle();
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+
+        await started.runLifecycleVerb(space, { name: "upload", request: {} });
+
+        expect(server.unserved).toEqual(new Map());
+      });
+
+      it("is set for none of the spaces that shared it", async () => {
+        startLimited({ maxWorkers: 1 });
+        server.openSession(space, "session-1");
+        server.openSession(other, "session-2");
+        await clock.settle();
+
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.settle();
+
+        expect(server.unserved).toEqual(new Map());
+      });
+
+      it("is set for no space whose worker failed short of its heap limit", async () => {
+        startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+
+        workers()[0].fail();
+        await clock.settle();
+
+        expect(server.unserved).toEqual(new Map());
+      });
+
+      it("is cleared when the pool closes", async () => {
+        const started = startLimited();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        workers()[0].beat(MB, { heapLimitReached: true });
+        await clock.settle();
+        expect(server.unserved).toEqual(new Map([[space, "heap-limit"]]));
+
+        await started.close();
+
+        expect(server.unserved).toEqual(new Map());
+      });
+    });
+
     it("paces a commit admitted while it backs off, and widens across the space's kills whatever waves its workers commit", async () => {
       using _commit = stub(
         EngineWaveCommitSink.prototype,
@@ -1130,6 +1258,29 @@ describe("serving-worker-recovery", () => {
         worker.endRun();
         await pass(1);
         expect(started.stats().workers.running).toEqual([]);
+      });
+
+      it("names the run that holds a worker's thread in the kill, whatever the garbage collector does while it runs", async () => {
+        using reported = stub(console, "error", () => {});
+        const started = start();
+        server.openSession(space, "session-1");
+        await clock.settle();
+        const [worker] = workers();
+        worker.startRun(space, "slow-derivation");
+        collectedMemory();
+        await clock.settle();
+
+        await pass(2);
+        expect(started.stats().workers.running.map(({ action }) => action))
+          .toEqual(["slow-derivation"]);
+        await pass(5);
+        expect(worker.terminated).toBe(true);
+        expect(logged(reported.calls, "in a run of `slow-derivation`")).toBe(
+          true,
+        );
+        expect(logged(reported.calls, "which the worker had not named")).toBe(
+          false,
+        );
       });
 
       it("forgets what a number stands for once the worker's realm has collected the action it named", async () => {

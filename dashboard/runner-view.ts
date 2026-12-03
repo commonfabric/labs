@@ -39,6 +39,7 @@ import {
   type Rect,
   type TextStyle,
 } from "./runner-layout.ts";
+import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   heapDiameter,
@@ -527,8 +528,7 @@ export class RunnersView {
       for (let i = 0; i < heap.world.count; i++) {
         const x = heap.world.xAt(i);
         if (x < 0) continue;
-        const ball = this.#balls.get(heap.world.idAt(i));
-        if (ball === undefined) continue;
+        const ball = this.#balls.get(heap.world.idAt(i))!;
         renderer.add(x0 + x, y0 + heap.world.yAt(i), r, this.#palette.color(ball.token.runId), clip);
       }
     }
@@ -943,6 +943,7 @@ export function followRunners(
       tracker.jobs.values(),
       runners,
       larger,
+      RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
       problems,
     );

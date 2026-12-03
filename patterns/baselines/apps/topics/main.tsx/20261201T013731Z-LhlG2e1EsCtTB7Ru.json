@@ -1,0 +1,572 @@
+{
+  "argumentSchema": {
+    "$defs": {
+      "TopicAuthor": {
+        "properties": {
+          "avatar": {
+            "description": "Avatar text, snapshotted instead when the author's profile has no\npicture.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Open for the same reason `TopicLinkKind` is: this is provided data, so a\nclosed set here could never gain `\"service\"` or whatever acts next.\nWell-known values are `\"person\"` and `\"agent\"`, the latter marking an\nagent acting with its human user's key. `\"legacy\"` records a display name\nwhose author kind is unknown.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "picture": {
+            "description": "The bytes of the author's profile picture, when their profile holds it\nas bytes.",
+            "type": "FabricBytes"
+          },
+          "pictureBlob": {
+            "description": "The blob holding the author's profile picture, when they have one. Its\ntype is spelled out, not named, because `TOPIC_UPGRADE_SCHEMA` embeds\nthis type's schema where a reference to a named type does not resolve.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "space": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "space",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "TopicNames": {
+        "additionalProperties": {
+          "$ref": "#/$defs/TopicSummary",
+          "asCell": [
+            "opaque"
+          ]
+        },
+        "properties": {},
+        "type": "object"
+      },
+      "TopicSummary": {
+        "properties": {
+          "commentCount": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "createdAt": {
+            "description": "When the topic was filed (epoch milliseconds), stamped at create.",
+            "type": "number"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TopicAuthor"
+              },
+              {
+                "type": "undefined"
+              }
+            ],
+            "default": {
+              "kind": "person",
+              "name": ""
+            }
+          },
+          "lastActivityAt": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "title": {
+            "default": "",
+            "description": "The topic's title. Defaulted rather than required, like every other\nfield a board card renders: the card list is a mapped sub-pattern, so\nthis type reaches a piece holding topics written before the field\nexisted as the argument schema its update is checked against, and a\nrequired property those topics lack refuses that update outright.\n`deno task pattern-vintage` is what catches it, by replaying a real\ndeployed board.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt"
+        ],
+        "type": "object"
+      }
+    },
+    "properties": {
+      "lastNumber": {
+        "asCell": [
+          "cell"
+        ],
+        "default": 0,
+        "description": "The last number the board gave a topic, and 0 on a board that has filed\nnone. `addTopic` and the composer's submit each read it, add one, write\nit back and give the new topic that number, in the transaction that\ncreates the topic. Two creates at once both read it, so the second to\ncommit runs again against the first one's write and takes the next\nnumber.",
+        "type": "number"
+      },
+      "names": {
+        "$ref": "#/$defs/TopicNames",
+        "asCell": [
+          "cell"
+        ],
+        "default": {},
+        "description": "Each number to the topic it names, held as an unread reference. A slug\nbound to this map is what makes a topic addressable as\n`<collection>/<number>`, which resolves a name by reading the map at that\nkey. Each create writes its own key and reads none, so nothing on the\nboard reads the map; a number is otherwise looked up in the collection."
+      },
+      "topicCount": {
+        "asCell": [
+          "cell"
+        ],
+        "default": 0,
+        "description": "How many topics the board has filed, and 0 on a board that has filed\nnone. Each create adds one in the transaction that files its topic, so\nthe stored value is the count for any reader. It is kept by the creates\nand not derived from the collection because a derived value is stored\nonly when a client that runs the board reads it: with no such client, a\nreader would be given the count as of the last one.",
+        "type": "number"
+      }
+    },
+    "type": "object"
+  },
+  "pattern": "apps/topics/main.tsx",
+  "resultSchema": {
+    "$defs": {
+      "AddTopicEvent": {
+        "properties": {
+          "agentName": {
+            "description": "The agent making this mutation. The authenticated principal remains the\nhuman whose identity key invoked the stream; this is the agent's explicit\ncontent-level signature under that shared principal.\n\nRequired, for the reason given on `AgentAuthoredEvent`: acceptance widens\ncompatibly and narrows only through a break, so tolerating an unsigned\ncreate is a tolerance that could never be withdrawn.",
+            "type": "string"
+          },
+          "body": {
+            "description": "The topic's initial living-document body. A topic born with a body\nappears with it atomically — no reader observes the title-only halfway\nstate, and no follow-up `setBody` call is needed to finish a create\n(verb contract: the atomic-unit rule).",
+            "type": "string"
+          },
+          "title": {
+            "description": "The topic's title, trimmed before it is stored. Must be non-empty.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "agentName"
+        ],
+        "type": "object"
+      },
+      "NamingDeclaration": {
+        "properties": {
+          "compact": {
+            "description": "Whether the collection offers the compact spelling that joins its name to\na member's with a hyphen. Only a collection whose member names cannot\ncontain a hyphen may say so.",
+            "type": "boolean"
+          },
+          "name": {
+            "description": "The collection's own name, which a binding uses to reach it. Absent when\nthe collection makes no claim about what it is bound as.",
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/$defs/NamingPolicy",
+            "description": "The policy the names are held to."
+          }
+        },
+        "required": [
+          "policy",
+          "compact"
+        ],
+        "type": "object"
+      },
+      "NamingPolicy": {
+        "properties": {
+          "allocator": {
+            "description": "What a name is made of: a monotonic sequence, a random code, a string a\nperson chose, or a derivation from the member's own content.",
+            "enum": [
+              "sequence",
+              "random",
+              "human",
+              "derived"
+            ]
+          },
+          "permanent": {
+            "description": "Whether a name, once assigned, is never retired or reassigned.",
+            "type": "boolean"
+          },
+          "reuse": {
+            "description": "Whether a retired name may be given to another member.",
+            "type": "boolean"
+          },
+          "unique": {
+            "description": "Whether a name is unique across the collection's whole history, or only\namong its current members.",
+            "enum": [
+              "history",
+              "current"
+            ]
+          }
+        },
+        "required": [
+          "unique",
+          "permanent",
+          "reuse",
+          "allocator"
+        ],
+        "type": "object"
+      },
+      "PublishedTopicNames": {
+        "additionalProperties": {
+          "asCell": [
+            "opaque"
+          ],
+          "type": "unknown"
+        },
+        "properties": {},
+        "type": "object"
+      },
+      "SqliteDatabase": {
+        "additionalProperties": true,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "number"
+          },
+          "tables": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "TopicAuthor": {
+        "properties": {
+          "avatar": {
+            "description": "Avatar text, snapshotted instead when the author's profile has no\npicture.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Open for the same reason `TopicLinkKind` is: this is provided data, so a\nclosed set here could never gain `\"service\"` or whatever acts next.\nWell-known values are `\"person\"` and `\"agent\"`, the latter marking an\nagent acting with its human user's key. `\"legacy\"` records a display name\nwhose author kind is unknown.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "picture": {
+            "description": "The bytes of the author's profile picture, when their profile holds it\nas bytes.",
+            "type": "FabricBytes"
+          },
+          "pictureBlob": {
+            "description": "The blob holding the author's profile picture, when they have one. Its\ntype is spelled out, not named, because `TOPIC_UPGRADE_SCHEMA` embeds\nthis type's schema where a reference to a named type does not resolve.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "space": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "space",
+              "id"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "kind",
+          "name"
+        ],
+        "type": "object"
+      },
+      "TopicDemand": {
+        "properties": {
+          "$NAME": {
+            "default": "",
+            "description": "The topic's display name.",
+            "type": [
+              "string",
+              "undefined"
+            ]
+          },
+          "body": {
+            "default": "",
+            "type": "string"
+          },
+          "commentCount": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "createdAt": {
+            "description": "When the topic was filed (epoch milliseconds), stamped at create.",
+            "type": "number"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TopicAuthor"
+              },
+              {
+                "type": "undefined"
+              }
+            ],
+            "default": {
+              "kind": "person",
+              "name": ""
+            }
+          },
+          "lastActivityAt": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "mentions": {
+            "default": [],
+            "items": {
+              "type": "unknown"
+            },
+            "type": "array"
+          },
+          "shortName": {
+            "description": "The board's number for the topic, as the topic publishes it. Absent for\na topic that stores none, such as one filed before its board numbered\nanything.",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "description": "The topic's title. Defaulted rather than required, like every other\nfield a board card renders: the card list is a mapped sub-pattern, so\nthis type reaches a piece holding topics written before the field\nexisted as the argument schema its update is checked against, and a\nrequired property those topics lack refuses that update outright.\n`deno task pattern-vintage` is what catches it, by replaying a real\ndeployed board.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "body",
+          "mentions",
+          "$NAME",
+          "title",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt"
+        ],
+        "type": "object"
+      },
+      "TopicListing": {
+        "properties": {
+          "$NAME": {
+            "description": "The topic's display name: its title, or `(untitled topic)`.",
+            "type": "string"
+          },
+          "authorKind": {
+            "description": "Who filed the topic, as the create stored it: `person`, `agent` or\n`legacy`, and the name. A topic that stores no author reads as a person\nwith the empty name, which `topicAuthorLabel()` renders as `someone`.",
+            "type": "string"
+          },
+          "authorName": {
+            "type": "string"
+          },
+          "commentCount": {
+            "type": "number"
+          },
+          "createdAt": {
+            "type": "number"
+          },
+          "lastActivityAt": {
+            "description": "When the topic was last active, or 0 where it stores no such time.",
+            "type": "number"
+          },
+          "piece": {
+            "$ref": "#/$defs/TopicDemand",
+            "asCell": [
+              "opaque"
+            ],
+            "description": "The topic again, under the name a mention universe row carries its\nmember by."
+          },
+          "shortName": {
+            "description": "The board's number for the topic, or the empty string for a topic the\ncollection holds no number for.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "$ref": "#/$defs/TopicDemand",
+            "asCell": [
+              "opaque"
+            ],
+            "description": "The topic, as a reference: its address is the one to pass as the piece\nfor the topic's own reads and verbs."
+          }
+        },
+        "required": [
+          "topic",
+          "piece",
+          "title",
+          "shortName",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt",
+          "authorKind",
+          "authorName",
+          "$NAME"
+        ],
+        "type": "object"
+      },
+      "TopicMentionableRow": {
+        "properties": {
+          "$NAME": {
+            "type": "string"
+          },
+          "piece": {
+            "$ref": "#/$defs/TopicSummary",
+            "asCell": [
+              "opaque"
+            ],
+            "description": "The topic, written as a reference and never read through here: the\neditor resolves it when a completion is picked."
+          },
+          "shortName": {
+            "default": "",
+            "type": "string"
+          },
+          "title": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "shortName",
+          "piece",
+          "$NAME"
+        ],
+        "type": "object"
+      },
+      "TopicSummary": {
+        "properties": {
+          "commentCount": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "createdAt": {
+            "description": "When the topic was filed (epoch milliseconds), stamped at create.",
+            "type": "number"
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TopicAuthor"
+              },
+              {
+                "type": "undefined"
+              }
+            ],
+            "default": {
+              "kind": "person",
+              "name": ""
+            }
+          },
+          "lastActivityAt": {
+            "default": 0,
+            "type": [
+              "number",
+              "undefined"
+            ]
+          },
+          "title": {
+            "default": "",
+            "description": "The topic's title. Defaulted rather than required, like every other\nfield a board card renders: the card list is a mapped sub-pattern, so\nthis type reaches a piece holding topics written before the field\nexisted as the argument schema its update is checked against, and a\nrequired property those topics lack refuses that update outright.\n`deno task pattern-vintage` is what catches it, by replaying a real\ndeployed board.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "createdAt",
+          "commentCount",
+          "lastActivityAt"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "Topics — a tracker over #topic pieces: durable units of shared attention\n(CT-1878). Deliberately minimal: no statuses, labels, or assignees; topics\nsort by last activity. Replaces Linear / GitHub issues / loose process docs\nfor the team; PR workflows stay in GitHub and arrive here as links.\n\nHeadless use: survey the whole board with one bounded read of `index` — a\nrow carries its Topic as the reference `topic`, so select `topic@`\nalongside `title` and use that address as the piece for the Topic's reads\nand verbs.\nFile with `addTopic`, title and optional initial body in one call, then work\non the Topic directly: the body is its living document, the thread its\nappend-only deliberation. Sign every authored-content mutation with\n`agentName`; Fabric records the human principal behind the key, and the name\nsays which agent acted under it. Reference-only `mention` and `unmention`\ncalls carry no content signature.",
+    "properties": {
+      "$NAME": {
+        "type": "string"
+      },
+      "$UI": {
+        "$ref": "https://commonfabric.org/schemas/vnode.json"
+      },
+      "addTopic": {
+        "$ref": "#/$defs/AddTopicEvent",
+        "asCell": [
+          "stream"
+        ],
+        "description": "File a topic. The atomic unit takes the initial body with the title, so\nno reader observes a title-only halfway state and no follow-up `setBody`\nfinishes a create. Returns the created topic as its survey row — the\nreference plus the write-time facts the pattern resolved."
+      },
+      "board": {
+        "$ref": "#/$defs/SqliteDatabase",
+        "asCell": [
+          "sqlite"
+        ],
+        "description": "The board's topics as a collection: what `addTopic` adds to, and what a\ntopic asks which topics mention it. Published so a topic composed outside\n`addTopic` can be wired to the collection the board's own children ask,\nand so a caller can put its own question to the tables `TopicBoard`\nnames."
+      },
+      "index": {
+        "default": [],
+        "description": "The full-board survey surface: one row per topic, in filing order,\ncarrying the scalars a survey reads and the topic as a reference. The\nrows are copies the board's collection holds, so reading them reads no\ntopic; `--select topic@,title` reads each topic's address beside its\ntitle.",
+        "items": {
+          "$ref": "#/$defs/TopicListing"
+        },
+        "type": "array"
+      },
+      "mentionable": {
+        "default": [],
+        "description": "The board's mention universe, under the name the topic pattern's editor\nautocompletes over — what `addTopic` wires into each child. One row per\ntopic, read out of the board's collection: the topic as an unread\nreference, its title, and its number, or the empty string where it has\nnone. A reader of the universe expands no topic, and a `#42` query finds\na member without expanding one; `TopicMentionableRow` says how its\ndeclaration differs from the shared `MentionableRow`.",
+        "items": {
+          "$ref": "#/$defs/TopicMentionableRow"
+        },
+        "type": "array"
+      },
+      "names": {
+        "$ref": "#/$defs/PublishedTopicNames",
+        "default": {},
+        "description": "Each number to the topic it names: what a slug is bound to so that a\ntopic is addressable as `<collection>/<number>`. Published under the\ndefault its input carries."
+      },
+      "naming": {
+        "$ref": "#/$defs/NamingDeclaration",
+        "description": "What the board declares about its names, for a consumer deciding whether\na name may be held rather than an identity."
+      },
+      "newTitle": {
+        "description": "Session-local draft for the footer composer (exposed for embedding and\nheadless driving, like the chat exemplar's drafts).",
+        "type": "string"
+      },
+      "submitTopic": {
+        "asCell": [
+          "stream",
+          "opaque"
+        ],
+        "description": "Submit the footer composer as the current viewer's canonical Profile.",
+        "tier": "wrapper"
+      },
+      "topicCount": {
+        "description": "How many topics the board has filed. Each create adds one in its own\ntransaction, so the stored value is current for a reader whether or not\nany client is running the board.",
+        "type": "number"
+      },
+      "topics": {
+        "default": [],
+        "description": "The board's topics, in filing order: one row per topic, read out of the\nboard's collection, carrying the topic as a reference beside the scalars\na listing shows. The same rows as `index`. A caller that means to read or\nmutate a topic addresses the topic itself, by the row's `topic`.",
+        "items": {
+          "$ref": "#/$defs/TopicListing"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "board",
+      "names",
+      "naming",
+      "topicCount",
+      "addTopic",
+      "submitTopic",
+      "$NAME",
+      "$UI"
+    ],
+    "type": "object"
+  }
+}

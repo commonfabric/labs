@@ -29,7 +29,7 @@ import {
   slots,
   weekdayOf,
 } from "./view-walk.ts";
-import WeeklyCalendar, { addDays } from "./weekly-calendar.tsx";
+import WeeklyCalendar, { addDays } from "./main.tsx";
 
 // The day after `date`, or undefined while there is no date to read: an
 // assertion also runs before its step, and `addDays` throws on "".

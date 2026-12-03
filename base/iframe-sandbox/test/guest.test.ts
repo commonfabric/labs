@@ -4,8 +4,8 @@ import {
   realmFromFabricValue,
 } from "@commonfabric/data-model/codecs";
 import { defer } from "@commonfabric/async/defer";
+import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 
 import { ASSETS_ATTRIBUTE } from "../src/assets.ts";
@@ -1509,6 +1509,24 @@ describe("guest", () => {
       it("returns the bytes read as UTF-8 as its text", async () => {
         await withClient({ label: LABEL }, (fabric) => {
           expect(fabric.asset("label").text()).toBe("<svg>✓</svg>");
+        });
+      });
+
+      it("decodes the bytes into a bitmap of the image's dimensions", async () => {
+        /** A PNG two pixels wide and one high. */
+        const STRIP = "data:image/png;base64," +
+          "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+        await withClient({ strip: STRIP }, async (fabric) => {
+          const bitmap = await fabric.asset("strip").bitmap();
+          expect([bitmap.width, bitmap.height]).toEqual([2, 1]);
+        });
+      });
+
+      it("rejects a bitmap of bytes that are not a whole image", async () => {
+        await withClient({ glaze: GLAZE }, async (fabric) => {
+          await expect(fabric.asset("glaze").bitmap()).rejects.toThrow(
+            "Cannot decode image",
+          );
         });
       });
 

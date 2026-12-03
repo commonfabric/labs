@@ -1,9 +1,10 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { Identity } from "@commonfabric/identity";
 import {
   getServerExecutionConfig,
+  resolveScopeKey,
   type ScopeKeyIdentity,
+  SERVER_EXECUTION_EFFECTS_DOC_ID,
   setServerExecutionConfig,
 } from "@commonfabric/memory/v2";
 import * as MemoryV2Client from "@commonfabric/memory/v2/client";
@@ -12,6 +13,13 @@ import type {
   DemandedInstanceRow,
   SessionDemand,
 } from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
 
 import { namesInstancesByDefault } from "../../src/builder/instance-name.ts";
 import { SpaceServer } from "../../src/executor/space-server.ts";
@@ -57,13 +65,34 @@ const row = (
   root: false,
 });
 
+/**
+ * A demand row of `sessionId` for that session's own instance of `id`,
+ * demanded by `principal`.
+ */
+const sessionRow = (
+  id: string,
+  sessionId: string,
+  principal: string,
+): DemandedInstanceRow => ({
+  id,
+  scope: "session",
+  scopeKey: resolveScopeKey("session", {
+    principal,
+    sessionId: sessionId as never,
+  }),
+  identity: { principal, sessionId },
+  root: false,
+});
+
 /** A session's share of the demand set holding `rows`. */
 const share = (
   sessionId: string,
   rows: DemandedInstanceRow[],
 ): SessionDemand => ({
   sessionId,
-  rows: new Map(rows.map((entry) => [`space\0${entry.id}`, entry])),
+  rows: new Map(
+    rows.map((entry) => [`${entry.scopeKey}\0${entry.id}`, entry]),
+  ),
 });
 
 describe("SpaceServer", () => {
@@ -186,6 +215,7 @@ describe("SpaceServer", () => {
     expect(await settle(tenure.activate())).toBe(true);
     return {
       engine,
+      runtime,
       stats,
       serving: tenure,
       entered,
@@ -437,6 +467,86 @@ describe("SpaceServer", () => {
           { principal: alice, sessionId: "s1" },
         ]);
         expect(fixture.stats.demand.demandedPairs).toBe(1);
+      });
+
+      describe("for a pair at session depth", () => {
+        // Alice's session `s1` demands the space instance of `computed:a`
+        // throughout; what changes is whether it also demands a document at
+        // its own scope (scopes.md §2). The cases ask the run supply about a
+        // node beneath a root nothing else names.
+
+        const alicePair = { principal: alice, sessionId: "s1" as never };
+
+        /**
+         * Whether the run supply counts Alice's pair at session depth for a
+         * node writing the documents `written`.
+         */
+        const countsAtSession = (
+          runtime: Runtime,
+          written: readonly string[] = [],
+        ): boolean | undefined =>
+          runtime.serverRunSessionDemandTestFor(
+            ["computed:root"],
+            new Set(written),
+          )?.(alicePair);
+
+        it("counts a pair for no node while its session demands nothing at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+          expect(countsAtSession(fixture.runtime, ["computed:other"])).toBe(
+            false,
+          );
+        });
+
+        it("counts a pair for a node that writes a document the pair demands", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
+
+          expect(countsAtSession(fixture.runtime, ["computed:a"])).toBe(true);
+        });
+
+        it("counts a pair for every node once its session demands a document at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [row("computed:a", "s1", alice)]),
+          ]);
+
+          await fixture.pass([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow("computed:b", "s1", alice),
+            ]),
+          ]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(true);
+        });
+
+        it("counts no pair for its own instance of the effects document", async () => {
+          const fixture = await openFixture([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow(SERVER_EXECUTION_EFFECTS_DOC_ID, "s1", alice),
+            ]),
+          ]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+        });
+
+        it("counts a pair for no node once its session no longer demands a document at its own scope", async () => {
+          const fixture = await openFixture([
+            share("s1", [
+              row("computed:a", "s1", alice),
+              sessionRow("computed:b", "s1", alice),
+            ]),
+          ]);
+
+          await fixture.pass([share("s1", [row("computed:a", "s1", alice)])]);
+
+          expect(countsAtSession(fixture.runtime)).toBe(false);
+        });
       });
 
       it("enters an anonymous session's key with no demanding pair", async () => {

@@ -19,10 +19,14 @@
  * export imports, and the test file holds a check that it stayed there.
  */
 
+import { basename } from "@std/path";
+
+import { isDID } from "@commonfabric/identity/did";
 import {
   isObjectNotArray,
   isObjectOrArray,
 } from "@commonfabric/js-values/types";
+import { backtickQuote } from "@commonfabric/text/markdown";
 
 export const repoRoot = new URL("..", import.meta.url);
 
@@ -108,6 +112,40 @@ export function isAbsentPathError(error: unknown): boolean {
     /Cannot access path "[^"]*" - property "[^"]*" not found/.test(
       error.message,
     );
+}
+
+/** Whether `value` is a stored link, as a whole-document read prints one. */
+export function isStoredLink(value: unknown): boolean {
+  return isObjectNotArray(value) && isObjectNotArray(value["/"]) &&
+    Object.keys(value["/"]).some((key) => key.startsWith("link@"));
+}
+
+/**
+ * The top-level fields of a piece's input document that hold a link, read
+ * with `cf cell get --input` and the address arguments `addr`
+ * (`--piece`, `--space`, `--api-url`).
+ *
+ * The document is read whole because that is the read that shows a link as
+ * stored. A read of the field itself follows the link, and `--select
+ * <field>@` answers with the field's own address whether it holds a link or
+ * nothing at all, so neither can tell a bound field from an absent one.
+ */
+export async function linkedInputFields(
+  addr: readonly string[],
+): Promise<Set<string>> {
+  const doc = await cfJson<unknown>([
+    "cell",
+    "get",
+    "-q",
+    ...addr,
+    "--input",
+  ]);
+  const linked = new Set<string>();
+  if (!isObjectNotArray(doc)) return linked;
+  for (const [field, value] of Object.entries(doc)) {
+    if (isStoredLink(value)) linked.add(field);
+  }
+  return linked;
 }
 
 /**
@@ -234,12 +272,24 @@ export interface TopicExportRow {
   /** The argument document exactly as stored, links unresolved — the
    * forensic copy. Restore consumes `content`, never this. */
   rawArgument: unknown;
+
+  /** The fields inside `content`'s records that held a link to another
+   * record's value and are recorded as that value, such as
+   * `comments[1].author`. Absent when there were none. */
+  aliased?: string[];
 }
 
 export interface TopicsExport {
   version: 1;
   exportedAt: string;
   snapshot: string;
+
+  /**
+   * The space the snapshot is of, as {@link snapshotSpace} decided it. The
+   * export follows a link that names a space only into this one, so an export
+   * where this is `null` followed no redirect whose link names a space, and
+   * {@link exportedRedirects} refuses it.
+   */
   spaceDid: string | null;
   board: {
     fid: string;
@@ -249,8 +299,37 @@ export interface TopicsExport {
     /** Stored membership links of the board's `topics` array, in order —
      * evidence of membership and order, never a restore payload. */
     topicsLinks: unknown[];
+
+    /**
+     * The board's `names` map: each number to the stored link of the topic
+     * it names. Empty for a board whose input holds none.
+     */
+    names: Record<string, unknown>;
+
+    /**
+     * The handle document of the board's indexed collection, for a board
+     * that holds its topics in one. Each topic `addTopic` created links it
+     * from its `board` input, so the topics whose raw argument links this
+     * document are the board's.
+     */
+    collection?: string;
   } | null;
   topics: TopicExportRow[];
+
+  /**
+   * Each document a topic's `mentioned` entry or `references` destination
+   * links that is not a topic and redirects to one, to that topic. A redirect
+   * is a document whose whole value is one link, such as the document whose
+   * address `addTopic` returns; a chain of them is recorded under its first
+   * document, to the topic at its end. Absent when no entry links one.
+   */
+  redirects?: Record<string, string>;
+
+  /**
+   * The `mentioned` entries and `references` destinations whose links the
+   * export could not follow to an end. Absent when every one was followed.
+   */
+  unfollowed?: UnfollowedLink[];
 
   /** Every piece in the snapshot, so "did I select the right ones?" is
    * answerable from the export alone. */
@@ -270,11 +349,18 @@ export interface TopicsExport {
  * a retirable one is left out and reported, and any other is refused.
  * `buildRestoreDocument` makes each of these decisions.
  *
- * Four today: `mentionable` (the board's derived mention index),
- * `boardCrossrefs` (its reference pivot), `boardCrossrefIndex` (that pivot's
- * positions grouped by topic number), and `boardNames` (its names table). The
- * mention index publishes display rows with stable strings and unread member
- * references, matching the wiring the board supplies when it creates a topic.
+ * Each field and the board path it links to:
+ *
+ * - `mentionable` to `mentionable`, the board's mention universe: display
+ *   rows with stable strings and unread member references, matching the
+ *   wiring the board supplies when it creates a topic.
+ * - `board` to `board`, the board's collection of topics, which a topic asks
+ *   for the topics that mention it.
+ * - `boardCrossrefs` to `crossrefs`, the reference graph a topic read its
+ *   backlinks from before the board held a collection.
+ * - `boardCrossrefIndex` to `crossrefIndex`, that graph's rows grouped by
+ *   topic number.
+ * - `boardNames` to `namesTable`, the board's names table.
  *
  * Adding a wiring input to the topic pattern means adding it here. Leaving it
  * out is not silent: `buildRestoreDocument` throws on any link-valued field it
@@ -289,6 +375,7 @@ export interface TopicsExport {
  */
 export const STRUCTURAL_LINK_SOURCES: Record<string, string> = {
   mentionable: "mentionable",
+  board: "board",
   boardCrossrefs: "crossrefs",
   boardCrossrefIndex: "crossrefIndex",
   boardNames: "namesTable",
@@ -313,13 +400,19 @@ export const STRUCTURAL_LINK_FIELDS = Object.keys(STRUCTURAL_LINK_SOURCES);
  *
  * `myName` predates the agentName attribution and no pattern declares it.
  * `boardNames` named the board's table a topic read its number from, before a
- * topic stored its own. `boardCrossrefIndex` is declared by the generations
- * that look their backlinks up by number, and not by the ones that scan.
+ * topic stored its own. `boardCrossrefs` is declared by the generations that
+ * read their backlinks out of the board's reference graph, and
+ * `boardCrossrefIndex` by those among them that look their row up by number;
+ * a topic that asks the board's collection declares neither. `board` is
+ * declared by the generations that ask the board's collection, and by none
+ * before them.
  */
 export const RETIRABLE_LINK_FIELDS = [
   "myName",
   "boardNames",
+  "boardCrossrefs",
   "boardCrossrefIndex",
+  "board",
 ] as const;
 
 /**
@@ -334,8 +427,8 @@ export const RETIRABLE_LINK_FIELDS = [
  *
  * One today: `shortName`, the number the topic's board allocated. A number is
  * permanent and never reused, so the live value is the only right one, and a
- * restore that cleared it would leave the board's namespace pointing at a
- * topic that no longer knows its own number.
+ * restore that cleared it would leave the board listing the topic under no
+ * number.
  */
 export const PRESERVED_FIELDS = ["shortName"] as const;
 
@@ -584,6 +677,508 @@ export function buildRestoreDocument(
     }
   }
   return { doc, structural, legacy, unpublished, carried };
+}
+
+/** A link as `annotate` renders it in an export's `rawArgument`. */
+interface AnnotatedLink {
+  id: string;
+  path?: string[];
+  space?: string;
+  scope?: string;
+}
+
+/** The link `value` is, as `annotate` renders one, or `undefined`. */
+function annotatedLink(value: unknown): AnnotatedLink | undefined {
+  const link = isObjectNotArray(value) ? value.$link : undefined;
+  return isObjectNotArray(link) && typeof link.id === "string"
+    ? link as unknown as AnnotatedLink
+    : undefined;
+}
+
+/** A link an export could not follow to an end, and why. */
+export interface UnfollowedLink {
+  /** The topic whose input holds the link. */
+  topic: string;
+
+  /** The entry holding it, such as `mentioned[3]` or `references.0`. */
+  where: string;
+
+  /** The document the entry links. */
+  id: string;
+
+  /**
+   * `missing` when the document the entry links, or one a redirect on the
+   * way links, is not in the snapshot; `cycle` when the redirects lead back
+   * to a document already followed.
+   */
+  reason: "missing" | "cycle";
+}
+
+/** Where the redirects from a document end; see {@link followRedirects}. */
+export type RedirectEnd =
+  | { reached: "topic"; id: string }
+  | { reached: "other" }
+  | { reached: "missing"; id: string }
+  | { reached: "cycle"; id: string };
+
+/**
+ * Follows the redirects from the document `start` to their end. A redirect is
+ * a document whose whole value is one link to the root of a document in the
+ * same space, at the space scope. The address `addTopic` returns names such a
+ * document, which links the topic it created, and a board that stored that
+ * address holds links to it where it means the topic.
+ *
+ * `isTopic` says whether a document is one of the export's topics. `read`
+ * returns a document's value as `annotate` renders it, and `undefined` for a
+ * document the snapshot does not hold. `space` is the snapshot's space, from
+ * {@link snapshotSpace}; a link naming another space is not followed.
+ *
+ * Returns `topic` with the topic the chain ends at, which is `start` itself
+ * when that is a topic; `other` when it ends at a document that is neither a
+ * topic nor a redirect; `missing` with the first document the snapshot does
+ * not hold; and `cycle` with the first document met twice.
+ */
+export function followRedirects(
+  start: string,
+  isTopic: (id: string) => boolean,
+  read: (id: string) => { value: unknown } | undefined,
+  space: string,
+): RedirectEnd {
+  const followed = new Set<string>();
+  let id = start;
+  for (;;) {
+    if (isTopic(id)) return { reached: "topic", id };
+    if (followed.has(id)) return { reached: "cycle", id };
+    followed.add(id);
+    const document = read(id);
+    if (document === undefined) return { reached: "missing", id };
+    const link = annotatedLink(document.value);
+    if (
+      link === undefined || (link.path ?? []).length > 0 ||
+      (link.space !== undefined && link.space !== space) ||
+      (link.scope !== undefined && link.scope !== "space")
+    ) {
+      return { reached: "other" };
+    }
+    id = link.id;
+  }
+}
+
+/**
+ * The space DID the snapshot file at `path` is named for, or `undefined` where
+ * its name is anything else. The memory server names a space's store
+ * `<did>.sqlite`, with the DID written literally in directory mode and
+ * percent-encoded in single-file mode, and a copy of the store keeps that
+ * name unless someone renames it. A name that only contains a DID, such as
+ * `topics-<did>.sqlite`, names none.
+ */
+export function spaceOfSnapshotName(path: string): string | undefined {
+  const name = basename(path);
+  if (!name.endsWith(".sqlite")) return undefined;
+  let stem: string;
+  try {
+    stem = decodeURIComponent(name.slice(0, -".sqlite".length));
+  } catch {
+    // A malformed percent-escape is a name the server did not write.
+    return undefined;
+  }
+  return isDID(stem) ? stem : undefined;
+}
+
+/** What says which space a snapshot is of; see {@link snapshotSpace}. */
+export interface SnapshotSpaceSources {
+  /** The DID the export's `--space` option names, where it is given. */
+  option?: string;
+
+  /** The snapshot file's path, whose name may be its space's DID. */
+  path: string;
+
+  /**
+   * The spaces whose access-control documents the snapshot holds. A store
+   * holds its own space's, where the space has one, and no other.
+   */
+  recorded: readonly string[];
+}
+
+/** The space a snapshot is of, as {@link snapshotSpace} decided it. */
+export interface SnapshotSpace {
+  /** The space's DID. */
+  did: string;
+
+  /** Where the DID came from. */
+  source: "--space" | "file name";
+
+  /** Whether the snapshot holds that space's access-control document. */
+  confirmed: boolean;
+}
+
+/**
+ * The space a snapshot is of: the one `--space` names, or else the one the
+ * snapshot's file name names ({@link spaceOfSnapshotName}). Where the snapshot
+ * holds a space's access-control document, which is a store's record of its
+ * own space, the space decided must be that one, and is returned as
+ * confirmed. For a snapshot holding none, it is returned unconfirmed.
+ *
+ * The export follows a link that names a space only into the space this
+ * returns, so a wrong or missing space leaves every such link unfollowed, the
+ * redirects among them. Hence the throws: where nothing names a space, where
+ * `--space` is not a DID, where `--space` and the file name name different
+ * spaces (a copy of a store keeps its space's DID, so one of them is wrong),
+ * and where the snapshot holds access-control documents and not the decided
+ * space's.
+ */
+export function snapshotSpace(sources: SnapshotSpaceSources): SnapshotSpace {
+  const { option, path, recorded } = sources;
+  if (option !== undefined && !isDID(option)) {
+    throw new Error(
+      `\`--space\` names ${backtickQuote(option)}, which is not a DID`,
+    );
+  }
+  const named = spaceOfSnapshotName(path);
+  if (option !== undefined && named !== undefined && option !== named) {
+    throw new Error(
+      `\`--space\` names ${backtickQuote(option)} and the snapshot's file ` +
+        `name names ${backtickQuote(named)}; a copy of a store keeps its ` +
+        "space's DID, so one of them is wrong",
+    );
+  }
+  const did = option ?? named;
+  const held = recorded.map(backtickQuote).join(" and ");
+  if (did === undefined) {
+    throw new Error(
+      "the snapshot's file name is not a space DID, so the export cannot " +
+        "tell which space it is of; name it with `--space <did>`" +
+        (recorded.length > 0
+          ? `; the snapshot holds the access-control document of ${held}`
+          : ""),
+    );
+  }
+  if (recorded.length > 0 && !recorded.includes(did)) {
+    throw new Error(
+      `the snapshot holds the access-control document of ${held} and not of ` +
+        `${backtickQuote(did)}, which ` +
+        (option !== undefined ? "`--space`" : "its file name") +
+        " names",
+    );
+  }
+  return {
+    did,
+    source: option !== undefined ? "--space" : "file name",
+    confirmed: recorded.includes(did),
+  };
+}
+
+/** A link in the form the store writes, which a cell write takes as a link. */
+export function storedLink(
+  id: string,
+  path: readonly string[] = [],
+  linkSpace?: string,
+): Record<string, unknown> {
+  return {
+    "/": {
+      "link@1": {
+        id,
+        path: [...path],
+        ...(linkSpace ? { space: linkSpace } : {}),
+      },
+    },
+  };
+}
+
+/**
+ * `entry`, a link as an export renders it, as a stored link: to the topic
+ * recreated from the topic it names or redirects to, or as it was when it
+ * names anything else. `redirects` is the export's, each redirect document to
+ * the topic it reaches. `what` names the entry in the error thrown for a
+ * value that is not a link.
+ */
+function recreatedLink(
+  entry: unknown,
+  recreated: ReadonlyMap<string, string>,
+  redirects: ReadonlyMap<string, string>,
+  what: string,
+): Record<string, unknown> {
+  const link = annotatedLink(entry);
+  if (link === undefined) throw new Error(`${what} is not a link`);
+  const { id, path, space } = link;
+  const to = recreated.get(redirects.get(id) ?? id);
+  return to !== undefined
+    ? storedLink(to, path ?? [])
+    : storedLink(id, path ?? [], space);
+}
+
+/** Fields {@link recreatedDocument} writes itself rather than copying from
+ * the raw argument. */
+const RECREATED_FIELDS = new Set<string>([
+  ...SCALAR_CONTENT_FIELDS,
+  ...LINKED_ARRAY_FIELDS,
+  ...STRUCTURAL_LINK_FIELDS,
+  ...RETIRABLE_LINK_FIELDS,
+  "mentioned",
+  "references",
+  "shortName",
+  "topicStateVersion",
+]);
+
+/**
+ * The input fields `topics-recreate.ts` writes into the topic recreated from
+ * `topic`, numbered `name`. `recreated` maps each topic of the exported board
+ * to the topic recreated from it, and every link to one of them is pointed at
+ * that topic: in `mentioned`, and in the destination of each `references`
+ * entry, the `[Label][key]` mentions in the body. So is a link to a document
+ * `redirects` maps to one of them, the export's record of the redirect
+ * documents its topics link. A link to anything else is kept as it was. The structural links and the inputs only an earlier topic
+ * pattern declared are left out; a plain field no list names is copied, and
+ * one that holds a link throws.
+ *
+ * `createdBy` is always written. The create stored the run's agent as the
+ * topic's author, so a topic exported with no author of its own gets
+ * `undefined` there, which a reader takes for no author, as it did on the
+ * exported board.
+ *
+ * `topicStateVersion` is always written too, as the version the topic was
+ * exported at, and zero for a topic exported before it had one. The create
+ * stamped the current version, which would mark the topic's state upgrades
+ * done: those rebuild a topic's authors and its activity scalars from its
+ * comments and links, so they run when the recreated topic first runs.
+ */
+export function recreatedDocument(
+  topic: TopicExportRow,
+  name: string,
+  recreated: ReadonlyMap<string, string>,
+  redirects: ReadonlyMap<string, string> = new Map(),
+): Record<string, unknown> {
+  const raw = topic.rawArgument as Record<string, unknown>;
+  const doc: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(raw)) {
+    if (RECREATED_FIELDS.has(field) || value === undefined) continue;
+    const at = findLink(value);
+    if (at) {
+      throw new Error(`${topic.fid} ${field} holds a link at ${at}`);
+    }
+    doc[field] = value;
+  }
+  for (const field of SCALAR_CONTENT_FIELDS) {
+    if (topic.content[field] !== undefined) doc[field] = topic.content[field];
+  }
+  doc.createdBy = topic.content.createdBy;
+  doc.comments = topic.content.comments;
+  doc.links = topic.content.links;
+  doc.shortName = name;
+  doc.topicStateVersion = typeof raw.topicStateVersion === "number"
+    ? raw.topicStateVersion
+    : 0;
+  const references = isObjectNotArray(raw.references) ? raw.references : {};
+  if (Object.hasOwn(references, "$link")) {
+    throw new Error(`${topic.fid} references holds a link at $`);
+  }
+  doc.references = Object.fromEntries(
+    Object.entries(references).map(([key, ref]) => {
+      const what = `${topic.fid} references.${key}`;
+      if (!isObjectNotArray(ref)) throw new Error(`${what} is not a reference`);
+      const { destination, ...rest } = ref;
+      const at = findLink(rest);
+      if (at) throw new Error(`${what} holds a link at ${at}`);
+      return [key, {
+        ...rest,
+        destination: recreatedLink(destination, recreated, redirects, what),
+      }];
+    }),
+  );
+  doc.mentioned = (Array.isArray(raw.mentioned) ? raw.mentioned : []).map(
+    (entry, at) =>
+      recreatedLink(
+        entry,
+        recreated,
+        redirects,
+        `${topic.fid} mentioned[${at}]`,
+      ),
+  );
+  return doc;
+}
+
+/** One line of a `topics-recreate.ts` progress file. */
+export interface ProgressLine {
+  /** The exported topic's number, which the recreated topic has as well. */
+  name: string;
+
+  /** The exported topic. */
+  from: string;
+
+  /**
+   * The topic recreated from it: the topic piece itself, which is what the
+   * board's collection holds, and not the redirect document whose address
+   * `addTopic` returns.
+   */
+  to: string;
+}
+
+/** What {@link recreateTopics} does to the board and the progress file. */
+export interface RecreateSteps {
+  /**
+   * Files `topic` through the board's `addTopic`, which numbers it `name`,
+   * and returns the topic piece it created.
+   */
+  create(name: string, topic: TopicExportRow): Promise<string>;
+
+  /**
+   * Makes the board's `lastNumber` counter at least `highest`, the highest
+   * number among the topics the board holds, so that the next topic filed
+   * takes the number after it.
+   */
+  confirmLastNumber(highest: number): Promise<void>;
+
+  /** Appends `line` to the progress file. */
+  record(line: ProgressLine): Promise<void>;
+
+  /** Writes `fields` into the input document of the topic `id`. */
+  write(id: string, fields: Record<string, unknown>): Promise<void>;
+}
+
+/** What one {@link recreateTopics} run did. */
+export interface RecreateCounts {
+  /** Topics the board held that the progress file did not record. */
+  reconciled: number;
+
+  /** Topics created through the board's `addTopic`. */
+  created: number;
+
+  /** Topics whose input document was written. */
+  written: number;
+}
+
+/**
+ * The progress lines a recreate run is missing: one for each topic the board
+ * holds that `recorded` does not, which is a topic a run created and stopped
+ * before recording. `topics` is the export's topics as number and row, in
+ * number order; `recorded` maps each exported topic to the topic recreated
+ * from it; `held` maps each number the board's collection holds to the topic
+ * piece it holds under that number.
+ *
+ * The board numbers the topics it creates densely from 1, and a run creates
+ * them in number order, so the topic the board holds under a number is the
+ * one created from the exported topic with that number. Throws where the
+ * board and the progress file cannot both describe this run: a number the
+ * export does not have, or a recorded topic the board holds under no number
+ * or under another topic's.
+ */
+export function unrecordedCreates(
+  topics: readonly (readonly [string, TopicExportRow])[],
+  recorded: ReadonlyMap<string, string>,
+  held: ReadonlyMap<string, string>,
+): ProgressLine[] {
+  const exported = new Map(topics);
+  for (const name of held.keys()) {
+    if (!exported.has(name)) {
+      throw new Error(
+        `the board holds a topic numbered ${name}, which the export does not ` +
+          "have; the board is not the fresh board this run was started on",
+      );
+    }
+  }
+  const missing: ProgressLine[] = [];
+  for (const [name, topic] of topics) {
+    const to = recorded.get(topic.fid);
+    const holds = held.get(name);
+    if (to !== undefined && to !== holds) {
+      throw new Error(
+        `the progress file records ${topic.fid} as ${to}, and the board ` +
+          `holds ${holds ?? "no topic"} under its number ${name}; the ` +
+          "progress file is not this board's",
+      );
+    }
+    if (to === undefined && holds !== undefined) {
+      missing.push({ name, from: topic.fid, to: holds });
+    }
+  }
+  return missing;
+}
+
+/**
+ * The export's `redirects`, each redirect document its topics link to the
+ * topic it reaches, as {@link recreateTopics} takes them.
+ *
+ * Throws for an export that records no space. Such an export followed no
+ * redirect whose link names a space, so its `redirects` can be missing every
+ * one of them, and a recreate from it would point the mentions that link them
+ * at documents the new board does not hold, with nothing to say so.
+ */
+export function exportedRedirects(
+  exported: Pick<TopicsExport, "spaceDid" | "redirects">,
+): Map<string, string> {
+  if (!isDID(exported.spaceDid)) {
+    throw new Error(
+      "the export records no space (`spaceDid` is " +
+        `${backtickQuote(JSON.stringify(exported.spaceDid ?? null))}), so ` +
+        "it followed no redirect document whose link names a space, and a " +
+        "recreate from it would leave the mentions that link one pointing " +
+        "at documents the new board does not hold. Export the snapshot " +
+        "again, naming its space with `--space <did>` where its file name " +
+        "is not that DID",
+    );
+  }
+  return new Map(Object.entries(exported.redirects ?? {}));
+}
+
+/**
+ * Recreates `topics`, the export's topics as number and row in number order,
+ * on a fresh board through `steps`, in the two passes `topics-recreate.ts`
+ * describes. `recorded` is the progress file, each exported topic to the
+ * topic recreated from it, and `held` is the board's collection, each number
+ * to the topic it holds under it; a topic the board holds and the progress
+ * file does not is recorded first, as {@link unrecordedCreates} finds it,
+ * rather than created again. `redirects` is the export's, each redirect
+ * document its topics link to the topic it reaches.
+ *
+ * The board's counter is confirmed twice, against the highest number among
+ * the topics created so far: before pass 1, so that a run going on from a
+ * stopped one continues the numbering, and after it, so that the board
+ * numbers the next topic filed after the last one recreated.
+ *
+ * Both passes cover the topics numbered 1 to `limit`, so a run stopped at any
+ * point is finished by running it again with the same limit, and a run with a
+ * larger one goes on from there. Pass 2 writes each of those documents again
+ * on every run, which also points their mentions at topics created since.
+ */
+export async function recreateTopics(
+  topics: readonly (readonly [string, TopicExportRow])[],
+  recorded: ReadonlyMap<string, string>,
+  held: ReadonlyMap<string, string>,
+  limit: number,
+  steps: RecreateSteps,
+  redirects: ReadonlyMap<string, string> = new Map(),
+): Promise<RecreateCounts> {
+  const created = new Map(recorded);
+  const counts: RecreateCounts = { reconciled: 0, created: 0, written: 0 };
+  for (const line of unrecordedCreates(topics, recorded, held)) {
+    await steps.record(line);
+    created.set(line.from, line.to);
+    counts.reconciled++;
+  }
+  const highest = () =>
+    topics.reduce(
+      (most, [name, topic]) =>
+        created.has(topic.fid) ? Math.max(most, Number(name)) : most,
+      0,
+    );
+  await steps.confirmLastNumber(highest());
+  const selected = topics.slice(0, limit);
+  for (const [name, topic] of selected) {
+    if (created.has(topic.fid)) continue;
+    const to = await steps.create(name, topic);
+    await steps.record({ name, from: topic.fid, to });
+    created.set(topic.fid, to);
+    counts.created++;
+  }
+  await steps.confirmLastNumber(highest());
+  for (const [name, topic] of selected) {
+    await steps.write(
+      created.get(topic.fid)!,
+      recreatedDocument(topic, name, created, redirects),
+    );
+    counts.written++;
+  }
+  return counts;
 }
 
 /** The path below any node where a `$link` marker appears, or null. Used to

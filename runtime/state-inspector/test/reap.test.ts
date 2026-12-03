@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 import { Database } from "@db/sqlite";
 
 import { applyCommit, close, open } from "@commonfabric/memory/v2/engine";
 import { reapStore } from "@commonfabric/memory/v2/reap";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { openSpace } from "../db.ts";
 import { summarizeSpace } from "../queries.ts";
@@ -93,6 +98,49 @@ describe("reap", () => {
 
     it("passes a result the reap wrote", () => {
       const verification = verifyReap({ result: out, against: store });
+      expect(
+        verification.checks.filter((check) => !check.passed),
+      ).toEqual([]);
+      expect(verification.ok).toBe(true);
+    });
+
+    it("passes a result reaped from a store that also holds a document whose id is the ACL document's in other letter case", async () => {
+      const variantStore = `${dir}/variant.sqlite`;
+      const variantOut = `${dir}/variant.reaped.sqlite`;
+      const engine = await open({ url: toFileUrl(variantStore) });
+      let local = 1;
+      const apply = (operations: unknown[]) =>
+        applyCommit(engine, {
+          sessionId: "session:alice",
+          space: SPACE,
+          principal: ALICE,
+          commit: {
+            localSeq: local++,
+            reads: { confirmed: [], pending: [] },
+            operations,
+          },
+        } as never);
+      apply([
+        { op: "set", id: ACL, value: { value: { [ALICE]: "OWNER" } } },
+        {
+          op: "set",
+          id: `of:${SPACE.toUpperCase()}`,
+          value: { value: { n: 1 } },
+        },
+      ]);
+      apply([{
+        op: "set",
+        id: ACL,
+        value: { value: { deleted: { by: ALICE } } },
+      }]);
+      close(engine);
+      await reapStore({ store: variantStore, out: variantOut });
+
+      const verification = verifyReap({
+        result: variantOut,
+        against: variantStore,
+      });
+
       expect(
         verification.checks.filter((check) => !check.passed),
       ).toEqual([]);

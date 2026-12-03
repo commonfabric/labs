@@ -8,7 +8,13 @@
  */
 
 import { debugStr } from "@commonfabric/data-model";
-import { Browser, env, type Page } from "@commonfabric/integration";
+import {
+  Browser,
+  env,
+  type Page,
+  type ProbeApi,
+  waitForCondition,
+} from "@commonfabric/integration";
 import { login } from "@commonfabric/integration/shell-utils";
 import type { Identity } from "@commonfabric/identity";
 import {
@@ -26,6 +32,117 @@ import {
   type TopicBoardFixture,
   topicTitle,
 } from "./topic-board-fixture.ts";
+
+/**
+ * How many cards a user is shown before they ask for more, and how many each
+ * press of "Show more…" adds: the board's `CARD_PAGE`.
+ */
+export const CARD_PAGE = 50;
+
+/**
+ * In-page predicate: once the view has settled, the board shows `count`
+ * cards, each carrying the title of one of `topics` and, for a topic with a
+ * number, a badge showing that number, offers another page exactly when
+ * `more`, and offers a return to the first page exactly when `fewer`. Returns
+ * the title each card carries, in the order the cards are shown.
+ *
+ * `topics` are in the order of their activity, most recent first, as the
+ * board's cards are, so the topic on the card at each place was last active
+ * when the topic at that place in `topics` was. A page shows the cards stored for its user until the
+ * board's query for them has followed every topic filed since, so it can
+ * settle on an earlier page, whose cards do not match. Topics active at one
+ * time may be shown in any order.
+ *
+ * A card's title and its badge arrive in different waves, the badge after the
+ * title, so a card is counted only once both are there.
+ *
+ * Settling on each check is what drives the page to render the effect of its
+ * own work, such as a press of "Show more…"; a wait that only watched the DOM
+ * would not.
+ */
+const settledCards = async (
+  probe: ProbeApi,
+  count: number,
+  more: boolean,
+  fewer: boolean,
+  topics: readonly { title: string; name?: string; lastActivityAt?: number }[],
+): Promise<false | string[]> => {
+  const settle = (globalThis as typeof globalThis & {
+    commonfabric?: { viewSettled?: () => Promise<void> };
+  }).commonfabric?.viewSettled;
+  if (!settle) return false;
+  await settle();
+  const cards = probe.collect("cf-card");
+  const offersMore = probe.collect("#show-more-cards").length > 0;
+  const offersFewer = probe.collect("#show-fewer-cards").length > 0;
+  if (cards.length !== count || offersMore !== more || offersFewer !== fewer) {
+    return false;
+  }
+  // Each badge's text, by the card it sits in. The walk out of a badge
+  // crosses each shadow boundary by its host, because `closest` stops at the
+  // first one.
+  const badges = new Map<Element, string>();
+  for (const badge of probe.collect("cf-badge")) {
+    let current: Node | null = badge;
+    while (current) {
+      if (current instanceof Element && current.matches("cf-card")) {
+        badges.set(current, badge.textContent?.trim() ?? "");
+        break;
+      }
+      const root = current.getRootNode();
+      current = current.parentNode ??
+        (root instanceof ShadowRoot ? root.host : null);
+    }
+  }
+  const shown: string[] = [];
+  for (const card of cards) {
+    const text = probe.deepText(card);
+    const topic = topics.find(({ title }) => text.includes(title));
+    if (topic === undefined) return false;
+    if (topic.name !== undefined && badges.get(card) !== topic.name) {
+      return false;
+    }
+    if (topic.lastActivityAt !== topics[shown.length].lastActivityAt) {
+      return false;
+    }
+    shown.push(topic.title);
+  }
+  return shown;
+};
+
+/**
+ * Waits for the board on `page` to show `count` cards, each carrying a title
+ * `fixture` seeded and the number the board filed that topic under, to show
+ * the most recently active topics first wherever `fixture` says when they were
+ * active, to offer another page exactly when `more`, and to offer a return to
+ * the first page exactly when `fewer`. Returns the title on each card, in the
+ * order the cards are shown.
+ */
+export async function waitForBoardCards(
+  page: Page,
+  fixture: Pick<TopicBoardFixture, "topics">,
+  count: number,
+  { more, fewer }: { more: boolean; fewer: boolean },
+): Promise<string[]> {
+  const shown = await waitForCondition(page, settledCards, {
+    args: [
+      count,
+      more,
+      fewer,
+      fixture.topics
+        .map(({ title, name, lastActivityAt }) => ({
+          title,
+          name,
+          lastActivityAt,
+        }))
+        .toSorted((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0)),
+    ],
+  });
+  if (shown === undefined) {
+    throw new Error("The wait for the board's cards returned no titles.");
+  }
+  return shown;
+}
 
 export interface BoardSessionTarget {
   fixture: TopicBoardFixture;
@@ -80,9 +197,19 @@ export class BoardSession {
     await waitForRuntimeIdle(this.#page);
   }
 
-  /** Waits for the first seeded topic's title and settles the board's view. */
+  /**
+   * Waits for the board's first page of cards, which on a board of one page or
+   * fewer is a card for every seeded topic, and settles the board's view.
+   */
   async showBoard(): Promise<void> {
-    await waitForSettledText(this.#page, "body", topicTitle(0));
+    const { fixture } = this.#target;
+    const topicCount = fixture.topics.length;
+    await waitForBoardCards(
+      this.#page,
+      fixture,
+      Math.min(topicCount, CARD_PAGE),
+      { more: topicCount > CARD_PAGE, fewer: false },
+    );
     await settleView(this.#page);
   }
 

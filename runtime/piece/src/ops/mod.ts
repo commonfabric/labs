@@ -40,6 +40,7 @@ export {
   type RestoreTarget,
   selectRestoreRevision,
 } from "./piece-restore.ts";
+export type { PhaseTrace } from "./piece-phase-timing.ts";
 export {
   assertPlanRunsFixer,
   collectLinkPaths,
@@ -84,8 +85,19 @@ export {
   inboxPieceLinkSchema,
   type PrivateInboxEnsure,
   type PrivateInboxRequestOutcome,
+  profileInboxOf,
   requestPrivateInboxOf,
 } from "./private-inbox.ts";
+export {
+  offerSocialSpace,
+  removeFromSocialSpace,
+  type SocialSpaceOffer,
+  type SocialSpaceOfferDestination,
+  type SocialSpaceOfferError,
+  type SocialSpaceOfferOutcome,
+  type SocialSpaceRefusal,
+  type SocialSpaceRemoval,
+} from "./social-space-membership.ts";
 export {
   type JoinVisitDecision,
   joinVisitedRoomOf,

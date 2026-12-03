@@ -133,6 +133,11 @@ The `scope` parameter controls where wish searches for matching pieces:
 - `"~"` - Search favorites in the [home space](HOME_SPACE.md) (global, cross-space)
 - `"."` - Search [mentionable](mentionable.md) items in the current space
 - `"profile"` - Search elements in the current user's shared profile
+- A space DID - Search mentionable items in that space
+
+With several scopes, a hashtag search orders its matches: favorites first, then
+the current space's mentionables, then profile elements, then each DID's
+mentionables in the order the DIDs are given.
 
 By default (no scope), wish searches **favorites only** for backward
 compatibility.
@@ -320,7 +325,7 @@ has no profile.
 | Storage    | Home default pattern       | Current space                   | Profile piece                    |
 | Scope      | Cross-space                | Per-space                       | Cross-space, per-user            |
 | Source     | User's favorites list      | Pattern's `mentionable` export  | User's profile element list      |
-| Tag source | Snapshotted when favorited | Computed from schema            | `userTags` first, then `tag`     |
+| Tag source | Snapshotted when favorited | Piece's result schema           | `userTags` first, then `tag`     |
 
 ### Accessing the Favorites List Itself
 

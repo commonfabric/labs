@@ -27,15 +27,46 @@ copy, reads the whole board, and `sync --rebuild` does the same over an existing
 one.
 
 Topics are assembled from those documents by following links the way the runtime
-resolves them: the board's `names` map links each Topic's piece, usually through
-a document that only links onward to it, and a piece document links its input
-document as `argument`. Where each entry leads is resolved once and kept, and
-the documents that only link onward are kept and watched for their labels. A
-piece's content is not kept, since the board's namespace never moves a number to
+resolves them: the board names a document for each Topic's number, that document
+is the Topic's piece or leads to it, and a piece document links its input
+document as `argument`. Where each named document leads is resolved once and
+kept. A piece's content is not kept, since a board never moves a number to
 another Topic, but its revision is: the server sends a piece along with the
 document that links to it, whole, unless the watch says it is held, and a piece
-is tens of kilobytes. A write names the entry rather than the piece, so it
-reaches whatever piece the entry leads to when it is made.
+is tens of kilobytes.
+
+A board names those documents in one of two ways, and the client reads both. It
+tells them apart by the board's input document, which it holds and watches
+anyway: a board whose input holds a `names` map and no `lastNumber` keeps a
+list, and any other keeps a collection.
+
+- **A board that keeps a list** holds a `names` map in its input document, from
+  each number to a document that usually only links onward to the Topic's piece.
+  The documents that only link onward are kept and watched for their labels. A
+  write names the document the map links rather than the piece, so it reaches
+  whatever piece that document leads to when it is made.
+- **A board that keeps a collection**, as `patterns/apps/topics/main.tsx` does,
+  holds its Topics in a SQLite database
+  ([indexed collections](../../../../docs/features/indexed-collections.md)). Its
+  table `topics` has a row for each Topic, with the Topic's `number` and, as
+  `member_cf_link`, the reference of its piece. The board's `board` output leads
+  to the collection's handle document, which names the database. The client
+  reads the rows with one query over its own memory session,
+  `SELECT number, member_cf_link FROM topics`, parses each reference with the
+  runtime's link parser, and keeps the rows in the copy, so `--offline` reads
+  them from there. A Topic's address is its piece, which is what a write names.
+
+The handle document is what says when to read the rows again. The board writes
+it in the commit that adds a Topic, and the maintenance that fills a row in does
+not write it. The copy holds and watches it like any other document, and records
+the revision it read the rows at, so a refresh that finds the handle where it
+was sends no query, and one that finds it moved sends one, which returns every
+row: about 200 bytes for each Topic on the board, each time a Topic is filed. A
+row holds no number until it has been filled in, and the Topic's input document
+holds the same number as `shortName`, so a Topic whose row holds none is given
+the one it stores. `new` reads the Topic it filed that way: `addTopic` answers
+with a document that leads to the new piece, which the client follows to find
+the Topic among the rows.
 
 A Topic's title and body, each comment, and each link carry what CFC says of
 them, when their document stores labels (`labels.ts`): who may learn any of a
@@ -44,9 +75,12 @@ that integrity says wrote it. The runtime's own functions read the envelope,
 resolve a label it holds by reference from its content-addressed document, which
 the copy fetches when it lacks it and which has to hash to its address, and find
 the part's label as a content read of the part resolves it, restricted further
-by the slots it was reached through, as their documents stand now: the board's
-entry for the Topic, a document that only links onward, and the link to a
-comment held in a document of its own. Every field a view shows of a part is
+by the slots it was reached through, as their documents stand now: on a board
+that keeps a list, the entry of the `names` map for the Topic and each document
+that only links onward; on a board that keeps a collection, the handle
+document's `id`, which names the database the rows were read from, since the
+rows are of columns the board declares no label for; and on either, the link to
+a comment held in a document of its own. Every field a view shows of a part is
 labeled, its timestamps and a Topic's mentions included. What vouches for a part
 is the integrity that holds of every field of it, read as the runtime's renderer
 reads a label's integrity, and who wrote it is each principal an `authored-by`
@@ -57,13 +91,19 @@ runtime writes it, is marked unreadable, which is not the same as unlabeled.
 
 Nothing runs the Topics pattern, so a read computes nothing and commits nothing.
 A board read through `cf cell get <board> index`, by contrast, runs the board in
-the CLI's runtime and writes one commit per Topic on every read. `--offline`
-reads the copy as it stands, without the refresh. A Topic whose input document
-does not hold a title, comments, and links where the Topics pattern stores them
-is named in a warning, since it reads as blank, and so is a board entry that
-leads to no Topic the copy has read. `pattern-layout.test.ts` runs this
-checkout's board and reads what its own verbs wrote through the copy, which is
-what fails when the pattern changes where it stores a Topic.
+the CLI's runtime, and on a board that keeps a list that writes one commit per
+Topic on every read. `--offline` reads the copy as it stands, without the
+refresh. A Topic whose input document does not hold a title, comments, and links
+where the Topics pattern stores them is named in a warning, since it reads as
+blank, and so is a number whose document leads to no Topic the copy has read.
+
+`pattern-layout.test.ts` runs this checkout's board, which keeps a collection,
+and reads what its own verbs wrote through the copy, which is what fails when
+the pattern changes where it stores a Topic or how its collection lists one.
+`board-fixture.ts` holds one board of each kind over the same Topics, written by
+hand: the one that keeps a list is shaped like a board whose `names` map links
+documents that link pieces, and the one that keeps a collection has a real
+database on the fixture's memory server.
 
 ## `similar` ranks Topics by the words they share with a text
 
@@ -118,24 +158,26 @@ saved; documents past that limit are watched in further watches, which the
 server answers with the documents whole. A pushed document no newer than the
 copy's is ignored, and otherwise applied, and the board assembled again, which
 reads whatever a changed document newly links as it stands and watches it from
-then on, along with wherever an entry the board names stops leading anywhere. A
-few hundred watches added that way are set again as one, so the watches stay few
-however long the view runs. `events.ts` compares one assembly with the next to
-name what happened, and `screen.ts` draws a frame from that, a row at a time, in
-`cf view`'s palette, with any character a terminal would act on drawn as the
-glyph that names it. `showBoard` in `watch.ts` is the runner both full-screen
-views share: it takes the terminal, opens the session, follows the board, and
-draws the frames a view asks for, and `watch` is the simplest view it runs.
-`prose.ts` lays out the Markdown a Topic holds with `cf view`'s own Markdown
-renderer, so the two draw it alike, and reflows it to the width at hand: a
-paragraph's lines are joined and wrapped, a list item's or a quote's further
-rows hang at its indent, a code block's lines are cut rather than reflowed, a
-table is laid out to the width as a web browser lays one out, each cell wrapped
-in its column, and a link, or a Topic cited as `top/42`, is a terminal
-hyperlink. `watch.ts` runs the terminal, the session, and the frames an
-animation needs, drawing only when something changes or is still moving, and
-writing only the rows that changed. The copy is saved after every change, so the
-next command starts from it.
+then on, along with wherever a document the board names for a Topic stops
+leading anywhere. A board that keeps a collection has its handle document among
+the documents watched, so a Topic filed while the view runs is pushed as a
+change to the handle, and the rows are read again. A few hundred watches added
+that way are set again as one, so the watches stay few however long the view
+runs. `events.ts` compares one assembly with the next to name what happened, and
+`screen.ts` draws a frame from that, a row at a time, in `cf view`'s palette,
+with any character a terminal would act on drawn as the glyph that names it.
+`showBoard` in `watch.ts` is the runner both full-screen views share: it takes
+the terminal, opens the session, follows the board, and draws the frames a view
+asks for, and `watch` is the simplest view it runs. `prose.ts` lays out the
+Markdown a Topic holds with `cf view`'s own Markdown renderer, so the two draw
+it alike, and reflows it to the width at hand: a paragraph's lines are joined
+and wrapped, a list item's or a quote's further rows hang at its indent, a code
+block's lines are cut rather than reflowed, a table is laid out to the width as
+a web browser lays one out, each cell wrapped in its column, and a link, or a
+Topic cited as `top/42`, is a terminal hyperlink. `watch.ts` runs the terminal,
+the session, and the frames an animation needs, drawing only when something
+changes or is still moving, and writing only the rows that changed. The copy is
+saved after every change, so the next command starts from it.
 
 ## `browse` lets a person read and write the board
 

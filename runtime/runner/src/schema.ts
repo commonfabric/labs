@@ -541,6 +541,58 @@ const narrowUnionByValueType = (
   return selected;
 };
 
+/**
+ * Helper for {@link resolveSchemaForValue}, which returns `resolved`, the
+ * resolved schema of a property, without a `$defs` of its own: a
+ * `#/$defs/<name>` ref names a definition of the document root
+ * (`docs/specs/json_schema.md`), so no ref reaches a map on a property,
+ * whatever it holds and whether or not the root states one. Returns
+ * `original`, the property's schema as it was, where the map is all that
+ * resolving added.
+ */
+function withoutDefinitions(
+  resolved: JSONSchema | undefined,
+  original: JSONSchema,
+): JSONSchema | undefined {
+  if (!isObjectNotArray(resolved) || resolved.$defs === undefined) {
+    return resolved;
+  }
+  const cached = withoutDefinitionsCache.get(resolved);
+  if (cached !== undefined && cached.original === original) {
+    return cached.result;
+  }
+  const { $defs: _inert, ...body } = resolved;
+  const stated: unknown = original;
+  const unchanged = isObjectNotArray(stated) &&
+    Object.keys(body).length === Object.keys(stated).length &&
+    Object.entries(body).every(([key, member]) =>
+      Object.is(member, stated[key])
+    );
+  const result: JSONSchema = unchanged ? original : body;
+  // A resolved schema is interned, so the same one comes back for the same
+  // property on every write; a schema rebuilt around its own resolved
+  // properties is not, and is stripped each time.
+  if (isDeepFrozen(resolved)) {
+    withoutDefinitionsCache.set(resolved, { original, result });
+  }
+  return result;
+}
+
+/**
+ * What {@link withoutDefinitions} returned for a deep-frozen resolved schema,
+ * with the property's schema it was asked about.
+ */
+const withoutDefinitionsCache = new WeakMap<
+  object,
+  { original: JSONSchema; result: JSONSchema }
+>();
+
+/**
+ * Returns `schema` as it describes `value`: with a reference at its root
+ * resolved, an `anyOf` or a `oneOf` narrowed to the one branch `value`
+ * matches, and each property `value` holds resolved the same way. Only the
+ * root keeps `$defs`: a property comes back with none, its own included.
+ */
 export function resolveSchemaForValue(
   schema: JSONSchema | undefined,
   value: unknown,
@@ -582,11 +634,15 @@ export function resolveSchemaForValue(
   const nextProperties: Record<string, JSONSchema> = {
     ...narrowed.properties,
   };
+  const definitions = narrowed.$defs;
   for (const [key, childSchema] of Object.entries(narrowed.properties)) {
     const childValue = value[key];
-    const resolvedChild = resolveSchemaForValue(
-      cfcSchemaWithInheritedDefs(childSchema, narrowed.$defs),
-      childValue,
+    const resolvedChild = withoutDefinitions(
+      resolveSchemaForValue(
+        cfcSchemaWithInheritedDefs(childSchema, definitions),
+        childValue,
+      ),
+      childSchema,
     );
     if (resolvedChild !== undefined && resolvedChild !== childSchema) {
       nextProperties[key] = resolvedChild;
@@ -1110,9 +1166,8 @@ function readValueAtResolvedLink(
 function entrySelectorSchema(
   readerSchema: JSONSchema | undefined,
   travelingSchema: JSONSchema,
-  storedSchema: JSONSchema | undefined,
+  storedSchema: JSONSchema,
 ): JSONSchema {
-  if (storedSchema === undefined) return travelingSchema;
   const stored = resolveSchema(storedSchema);
   const isUnknown = (schema: JSONSchema | undefined) =>
     isObjectOrArray(schema) && schema.type === "unknown";
@@ -1476,6 +1531,9 @@ export function validateAndTransform(
     // will notify the scheduler for shallow reads as they occur.
     const value = readValueAtResolvedLink(tx, resolvedValueLink, address);
     doc = { address, value: value };
+    // Resolution carries a schema whenever the link it resolves carries one,
+    // and this read's link carries `effectiveSchema`.
+    const valueLinkSchema = resolvedValueLink.schema!;
     const valueSelectedSchema = isObjectOrArray(effectiveSchema)
       ? asCellCompoundSchemaForValue(effectiveSchema, value)
       : undefined;
@@ -1484,7 +1542,7 @@ export function validateAndTransform(
     // below, and a view combines the two its own way.
     selector = {
       path: doc.address.path,
-      schema: valueSelectedSchema ?? resolvedValueLink.schema ?? link.schema!,
+      schema: valueSelectedSchema ?? valueLinkSchema,
     };
     // The schema an eager read validates the value against where the value
     // selects no handle branch of its own.
@@ -1492,7 +1550,7 @@ export function validateAndTransform(
       entrySelectorSchema(
         resolvedSchema,
         link.schema!,
-        resolvedValueLink.schema,
+        valueLinkSchema,
       );
     // A record or an array read for its truthiness alone is truthy whatever it
     // holds, so only the eager read's checks at its root decide, and nothing
@@ -1652,7 +1710,7 @@ export function validateAndTransform(
     (missing, sourceSpace) => {
       unservedHop ??= missing;
       // Absent link targets get an async load kicked (cross-space always;
-      // same-space only when the replica has never seen the doc); the
+      // same-space only when `shouldPullDoc()` reserves the load); the
       // tracked read re-runs the reader on arrival. A served per-instance
       // run's absent target loads AS that run's instance (stage A — the
       // runner's explicit-instance read).

@@ -214,13 +214,13 @@ Delta 2026-08-05 — stage F lands (the serving loop; this PR):
   rebase arm — the loop's steady-state watermark advance is a
   key-path patch), and a semantic conflict (whole-doc authored
   intrusion) DROPS the contribution whole with nothing requeued.
-  The drop arm's recorded acceptance, stated truthfully
+  The drop arm, stated truthfully
   (2026-08-05): the wave's commit metadata (`derivedThrough`) and
   the loop's in-memory W still advance when the DOC write drops —
   the doc lags until the next INPUT-driven advance (a quiet space
   stays lagged), which is conservative for clients because
-  `waitForSettled` reads the doc. Accepted under protocol §1's
-  authored-intrusion threat model; the code comments at the
+  `waitForSettled` reads the doc. The authored intrusion is protocol
+  §1's open problem; the code comments at the
   bookkeeping write and the WaveRunKind doc state the same.
 - §2's read row (LD5): the admission half is now impl-covered —
   `runtime/memory/test/v2-explicit-read.test.ts` pins
@@ -2173,8 +2173,7 @@ Delta 2026-08-11 — Phase 4 (the client-effect channel; the phase PR):
   Phase-2 gate's formula gains its subtrahend. (Counting note: the
   recognizer is any AUTHORED commit touching the effects doc — a
   client authoring garbage into its own instance inflates it; the
-  notice carries no paths to discriminate by, and the inflation is
-  the same self-poisoning class as the instance itself.)
+  notice carries no paths to discriminate by.)
 - The Phase-4 SELF-review's fix batch (2026-08-11; every finding
   addressed in the same PR): (1) requeue is now ATOMIC PER
   EVENT at the wave — an event can contribute SEVERAL transactions
@@ -2581,7 +2580,7 @@ PR):
   dispatch-only deferral, the sqlite-query LOCAL exemption, and
   drop-on-park. Pins: `executor-outbox-budget.test.ts` (cap + FIFO
   drain, local exemption, token pacing, close-drops — real-clock,
-  listed in the preload). NEW implementation surfaces below spec
+  through `useRealClock()`). NEW implementation surfaces below spec
   granularity, FLAGGED in the Phase-6 PR rather than silently
   normative: (i) the LOCAL_EFFECT_KINDS exemption set (sqlite-query
   is the one shipped non-egress effect kind); (ii) the 16-outstanding
@@ -4184,7 +4183,15 @@ Delta 2026-11-01 — stage L (the lease in memory,
   another holder left unplaced, spares, the cap on
   workers and on parked workers, the heap budget, and the counters of
   several workers taken together. `executor/serving-worker-recovery.test.ts`
-  holds a failed worker's spaces alone to the per-space backoff.
+  holds a failed worker's spaces alone to the per-space backoff, and pins
+  when the pool has the memory server record that no serving loop serves a
+  space left unplaced at a heap limit and when it clears the record; the
+  memory server's half, the `unserved` plan a view on such a space gets, is
+  `runtime/memory/test/v2-view-interest.test.ts` ("a space no serving loop
+  serves"). `serving-worker.test.ts` ("answers a read of the space a worker
+  ended at its heap limit …") reads such a space through a real worker: the
+  read ends with the stored value and the mark, and a read once a commit
+  places the space again settles.
   `serving-worker.test.ts` serves two spaces from a real worker each, under a
   holder each, closes a parked space's worker and serves its next visit from
   a fresh one, and serves both spaces from one worker under `maxWorkers: 1`.
@@ -5209,14 +5216,20 @@ supply; OW29/OW32/OW34 closed):
     `argument` link of a result document the session holds names
     (`trackedAndPieceKeysFromEntries` in `server-sync.ts`, read in
     `#buildSessionDemand`). The demand pass structure-loads a marked row
-    as it does a root (`SpaceServer`'s demand pass). A piece's result
+    as it does a root (`SpaceServer`'s demand pass), except a marked
+    `computed:` row, which it loads only while the row is also marked
+    `valueless`, the document holding no value, and no node of the serving
+    runtime writes it: a stopped piece's unwritten derivation, which starts
+    the piece until it has derived it and releases it again (serving-loop.md
+    §1, "A computed document a demand names"). A piece's result
     document is not marked, since it is what a link to the piece names: a
     read of a list of links is sent it and starts no listed piece. Nor is
     a document whose `result` names a handling's `receipt:`. Pinned by
     `patterns/integration/fabrichat-file-store-multi-runtime.test.ts` and
     `patterns/system/fabrichat/file-store.test.tsx` with server execution
     on, by `runtime/piece/test/served-handler-child.test.ts` for the list
-    reads that start nothing and the derived value that does, and by
+    reads that start nothing, the derived value that does, and the list
+    read that reaches a value each listed child left unwritten, and by
     `runtime/memory/test/v2-server-demand-set.test.ts` for the marking.
     A list read whose items are `asCell` is sent each listed piece's
     stream and derived documents as well, so it still starts each piece.
@@ -10005,10 +10018,8 @@ supply; OW29/OW32/OW34 closed):
     client-instantiation work.
 
     The write-topology explorer's two findings extend this row (explorer
-    map 2026-08-21, verified against main), ruled FOLLOW-UP not
-    flip-gating — owner: *"we're not in prod yet, so we can fix this as
-    follow-up."* — owner (Berni), 2026-08-21; both close with OW56, or
-    before it at the owner's discretion:
+    map 2026-08-21, verified against main); both close with OW56, or
+    before it:
 
     - **Finding 1 — cached transpiled code is client-writable,
       server-executed-unverified.** The compiled-cache key
@@ -10032,11 +10043,8 @@ supply; OW29/OW32/OW34 closed):
       identity); the COMPILED
       set is not — that asymmetry is the finding. Consequence: a client
       can write an entry whose key claims source X with arbitrary bytes,
-      and the SpaceServer executes those bytes IN-PROCESS. This is the
-      DOCUMENTED accepted posture (`module-loading.md` § Threat Model,
-      "self-poisoning within a space, acceptable") — but that argument
-      was written for CLIENT-ONLY execution; under ON the poisoned bytes
-      run in the shared SpaceServer. Fail-open-to-recompile softens it:
+      and under ON the shared SpaceServer executes those bytes IN-PROCESS
+      (`module-loading.md` § Threat Model). Fail-open-to-recompile softens it:
       a MISSING/invalid entry recompiles from verified source
       (`tryColdLoadByIdentity` checks entryIdentity match + SES-verifies),
       so DELETING a poisoned entry heals — OVERWRITING one does not.
@@ -10664,7 +10672,8 @@ supply; OW29/OW32/OW34 closed):
     the ONE seam a server-assigned ceiling reaches the run through as
     well — and the SpaceServer's `#stampRun` reads it for the run's
     `scopeKeyIdentity.sessionId` and carries it as
-    `WaveRunContext.readCeiling`. The sqlite builtin resolves ONE
+    `WaveRunContext.sessionReadCeiling` (and as `readCeiling` when
+    the run acts as that session, below). The sqlite builtin resolves ONE
     effective ceiling per run (`effectiveReadCeiling`: the serving
     runtime's option met with the carried one, `onExceed` meeting
     toward `fail`) and uses it where it used the runtime's option:
@@ -10696,8 +10705,17 @@ supply; OW29/OW32/OW34 closed):
     over the client runtime's fields stays true because the carried
     value is those fields. Shared query results retain the complete
     labels of their materialized rows and array shape; each cell read
-    enforces its runtime and carried session ceiling. The cell guard
-    is pinned in `runtime/runner/test/cfc-cell-read-ceiling.test.ts`,
+    enforces its runtime and carried session ceiling. The stamp
+    carries the resolved session's ceiling as `sessionReadCeiling`,
+    which session-scoped queries read under, and as `readCeiling`,
+    which cell reads meet, only when the run acts as that session (a
+    handler with a session actor, a session instance's derivation) or
+    the serving runtime's writes carry no labels (`derivedWritesCarryLabels`).
+    A shared instance's derivation that discovers session scope is
+    refused at the seal and reruns as the
+    session's instance under the ceiling. Pinned end to end in
+    `runtime/runner/test/executor-derivation-read-ceiling.test.ts`. The
+    cell guard is pinned in `runtime/runner/test/cfc-cell-read-ceiling.test.ts`,
     and shared result shape, aggregate and diagnostic protection in
     `runtime/runner/test/sqlite-shared-read-ceiling.test.ts`. One
     residual, fail-OPEN and therefore owed: the stamp reads the LIVE

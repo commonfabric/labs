@@ -10,9 +10,9 @@
 
 import { expect } from "@std/expect";
 import { fromFileUrl, toFileUrl } from "@std/path";
-import { describe, it } from "@std/testing/bdd";
 
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   applyCommit,
@@ -129,6 +129,87 @@ describe("shared decoded documents", () => {
     });
   });
 
+  it("serves a revision a session still holds without decoding it again", async () => {
+    await withEngine((engine) => {
+      const ids = ["of:held-a", "of:held-b"];
+      write(
+        engine,
+        alice,
+        1,
+        ids.map((id) => ({ id, value: { id, items: [1, 2, 3] } })),
+      );
+      const query = queryOf(ids.map((id) => ({ id })));
+
+      const forAlice = track(alice, engine, query);
+      const decoded = documentCacheDiagnostics(engine);
+      expect(decoded.misses).toBe(ids.length);
+      expect(decoded.heldHits).toBe(0);
+
+      const forBob = track(bob, engine, query);
+      const served = documentCacheDiagnostics(engine);
+      expect(served.entries).toBe(0);
+      expect(served.hits).toBe(0);
+      expect(served.misses).toBe(ids.length);
+      expect(served.heldHits).toBe(ids.length);
+      for (const id of ids) {
+        expect(forBob.documents.get(id)).toBe(forAlice.documents.get(id));
+      }
+    });
+  });
+
+  it("serves a durable revision a session still holds to a read inside an open transaction", async () => {
+    await withEngine((engine) => {
+      const id = "of:held-in-transaction";
+      write(engine, alice, 1, [{ id, value: { id } }]);
+      const query = queryOf([{ id }]);
+      const forAlice = track(alice, engine, query);
+      const before = documentCacheDiagnostics(engine);
+
+      let forBob: ReturnType<typeof track> | undefined;
+      engine.database.transaction(() => {
+        forBob = track(bob, engine, query);
+      })();
+
+      const after = documentCacheDiagnostics(engine);
+      expect(forBob?.documents.get(id)).toBe(forAlice.documents.get(id));
+      expect(after.heldHits - before.heldHits).toBe(1);
+      expect(after.misses).toBe(before.misses);
+    });
+  });
+
+  it("serves a patched revision a session still holds without replaying its patches", async () => {
+    await withEngine((engine) => {
+      const id = "of:held-patched";
+      write(engine, alice, 1, [{ id, value: { n: 0 } }]);
+      for (let n = 1; n <= 3; n++) {
+        applyCommit(engine, {
+          ...alice,
+          commit: {
+            localSeq: n + 1,
+            reads: { confirmed: [], pending: [] },
+            operations: [{
+              op: "patch",
+              id,
+              patches: [{ op: "replace", path: "/value/n", value: n }],
+            }],
+          },
+        });
+      }
+      const query = queryOf([{ id }]);
+
+      const forAlice = track(alice, engine, query);
+      expect(forAlice.documents.get(id)).toEqual({ value: { n: 3 } });
+      const rebuilt = documentCacheDiagnostics(engine);
+
+      const forBob = track(bob, engine, query);
+      const served = documentCacheDiagnostics(engine);
+      expect(forBob.documents.get(id)).toBe(forAlice.documents.get(id));
+      expect(served.heldHits - rebuilt.heldHits).toBe(1);
+      expect(served.misses).toBe(rebuilt.misses);
+      expect(served.patchReplays).toBe(rebuilt.patchReplays);
+    });
+  });
+
   it("decodes a new revision rather than serving the one before it", async () => {
     await withEngine((engine) => {
       const changing = "of:shared-changing";
@@ -141,12 +222,18 @@ describe("shared decoded documents", () => {
       const forAlice = track(alice, engine, query);
 
       write(engine, alice, 2, [{ id: changing, value: "second" }]);
+      const before = documentCacheDiagnostics(engine);
       const forBob = track(bob, engine, query);
+      const after = documentCacheDiagnostics(engine);
 
       expect(forAlice.documents.get(changing)).toEqual({ value: "first" });
       expect(forBob.documents.get(changing)).toEqual({ value: "second" });
       expect(forBob.documents.get(steady)).toBe(forAlice.documents.get(steady));
       expect(forBob.schemaRefScans).toBe(1);
+      // Bob's walk decodes the new revision, and the copy alice holds
+      // serves its read of the steady document.
+      expect(after.misses - before.misses).toBe(1);
+      expect(after.heldHits - before.heldHits).toBe(1);
     });
   });
 

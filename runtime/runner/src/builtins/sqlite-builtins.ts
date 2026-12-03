@@ -71,6 +71,7 @@ import {
 import type { CfcReadOnExceed } from "../cfc/read-ceiling.ts";
 import {
   requireWaveAcceptance,
+  type SupersededOutput,
   type WaveRunContext,
   waveRunContextOf,
   waveSettlementOf,
@@ -116,6 +117,8 @@ import {
   convertCellsToLinks,
   createCell,
   encodeSqliteParams,
+  markCellDocumentSynced,
+  startCellDocumentLoad,
 } from "../cell.ts";
 import { snapshotQueryResult } from "../query-result-proxy.ts";
 import { runtimeWritePolicyAuthorization } from "../cfc/types.ts";
@@ -143,8 +146,10 @@ export const SQLITE_UNSENT_REFUSAL =
 /**
  * The read ceiling a query issued on `tx` reads under: the runtime's own
  * `cfcReadMaxConfidentiality` met with the ceiling the run's session
- * carries (`WaveRunContext.readCeiling` — the client's declared ceiling,
- * stamped by the serving loop onto every run it serves as that session),
+ * carries (`WaveRunContext.sessionReadCeiling` — the client's declared
+ * ceiling, stamped by the serving loop onto every run it serves for that
+ * session; a session-scoped result is that session's alone, so it binds
+ * here whatever the run),
  * so a served run is bounded by the client that demanded it exactly as the
  * client's own run would be. The mode meets toward `fail`: either side
  * saying `fail` stands, else either side's `skip`; neither source can turn
@@ -159,7 +164,7 @@ export function effectiveReadCeiling(
   maxConfidentiality: readonly CfcConfClause[] | undefined;
   onExceed: CfcReadOnExceed | undefined;
 } {
-  const carried = runContext?.readCeiling;
+  const carried = runContext?.sessionReadCeiling;
   if (carried === undefined) {
     return {
       maxConfidentiality: runtime.cfcReadMaxConfidentiality,
@@ -272,6 +277,29 @@ function makeResultCell<T>(
   setResultCell(cell, parentCell);
   cell.sync();
   return cell;
+}
+
+/**
+ * Returns `cell` under `schema`, for a write of the cell's own document, where
+ * `cell` carries no schema.
+ *
+ * A write loads the document it writes, so that a retry after a conflict has
+ * it, and a cell loads through its schema. A result's schemas leave columns
+ * open, and a load through an open schema follows every link it reaches: the
+ * load a row's write started would load whatever a link column of the row
+ * names, and whatever that links to in turn, and the load the container's
+ * write started would do so for every row. The write needs the one document.
+ * `cell` carries no schema, so its load selects that document alone, and the
+ * returned cell is marked as covered by that load.
+ */
+function underSchemaForDocumentWrite(
+  cell: Cell<any>,
+  schema: Parameters<Cell<unknown>["asSchema"]>[0],
+): Cell<any> {
+  startCellDocumentLoad(cell);
+  const typed = cell.asSchema(schema);
+  markCellDocumentSynced(typed);
+  return typed;
 }
 
 /**
@@ -996,9 +1024,8 @@ export function sqliteDatabase(
       // bake nulls over a good prior value. The prior handle stays; a runtime
       // that resolves fully (the creator, at least) writes the inline form.
       if (prior === undefined || dbTablesResolved(tables)) {
-        // RAW write, not `.set()`: this first action run can execute inside
-        // the pattern's builder frame, where `set` anchors every object
-        // in an array — splitting a rule's term list into per-element entity
+        // RAW write, not `.set()`: this action run carries the builtin's run
+        // frame, under which `set` anchors every object in an array — splitting a rule's term list into per-element entity
         // docs (the very shape the materialization above exists to avoid).
         // The raw write stores the subtree verbatim; `onlyIfDifferent` keeps
         // an unchanged re-derivation write-free (no hash churn per runtime).
@@ -1020,30 +1047,45 @@ export function sqliteDatabase(
       sendResult(tx, handle);
       // The scheduler retries this same action closure after a stale-basis
       // rejection. In a serving runtime, a successful transaction commit only
-      // seals the write into its wave; the wave can still withdraw it. Advance
-      // the one-shot guard only when the handle is durable at the destination.
-      // Failed older attempts never reset it, so a later durable attempt wins.
+      // seals the write into its wave; the wave can still withdraw it, or
+      // drop some of its writes as superseded while the rest commit. So both
+      // the one-shot guard and the collection's registration wait for the
+      // destination's verdict, and each takes only what it needs from it.
+      // Failed older attempts never reset the guard, so a later durable
+      // attempt wins.
       tx.addCommitCallback((settledTx, result) => {
         if (result.error) {
           return;
         }
-        const durable = () => {
-          initialized.add(instance);
-          if (index !== undefined) {
-            runtime.indexedCollections.register(
-              handle.getAsNormalizedFullLink(),
-              id,
-            );
+        const settled = (superseded?: readonly SupersededOutput[]) => {
+          const handleLink = handle.getAsNormalizedFullLink();
+          // Registration starts maintaining the collection the handle
+          // describes, so it needs the handle durable, and no more.
+          if (
+            index !== undefined &&
+            !superseded?.some((output) =>
+              output.space === handleLink.space && output.id === handleLink.id
+            )
+          ) {
+            runtime.indexedCollections.register(handleLink, id);
+          }
+          // The guard needs every write of the run durable, the output link
+          // as much as the handle. When the commit that superseded one left
+          // its document with no value, the scheduler runs the action again
+          // to write it, and a closed guard would make that run write
+          // nothing.
+          if (superseded === undefined) {
+            initialized.add(instance);
           }
         };
         const waveSettlement = waveSettlementOf(settledTx);
         if (waveSettlement === undefined) {
-          durable();
+          settled();
           return;
         }
         void waveSettlement.then((waveResult) => {
           if (!waveResult.error) {
-            durable();
+            settled(waveResult.ok.supersededOutputs);
           }
         });
       });
@@ -1126,6 +1168,34 @@ function withMemberKeys(params: WireParams): WireParams {
   ) as WireParams;
 }
 
+/**
+ * Returns a copy of `params`, read through the view, with each parameter that
+ * reads as absent replaced by a read of the cell its links under `paramsCell`
+ * lead to. That cell carries the nearest schema a crossed link stores, default
+ * included (`Cell.resolveAsCell()`), so a parameter bound to a cell declared
+ * with a default binds that default until something writes the cell, which is
+ * what a lift reading the cell under its argument schema sees. The view takes
+ * no schema, and reads the parameter as absent. A parameter whose links
+ * declare no default stays absent, and `encodeSqliteParams()` refuses it.
+ */
+function withDeclaredDefaults(
+  params: WireParams,
+  paramsCell: Cell<any>,
+): WireParams {
+  if (params === undefined) return params;
+  const declared = (key: PropertyKey, value: FabricValue): FabricValue =>
+    value !== undefined ? value : paramsCell.key(key).resolveAsCell().get();
+  if (Array.isArray(params)) {
+    return params.map((value, index) => declared(index, value));
+  }
+  return Object.fromEntries(
+    Object.entries(params).map(([name, value]) => [
+      name,
+      declared(name, value),
+    ]),
+  );
+}
+
 /** sqliteQuery: reactive server-side read. */
 export function sqliteQuery(
   inputsCell: Cell<any>,
@@ -1138,9 +1208,15 @@ export function sqliteQuery(
   _awaitSync?: boolean,
   publicationBinding?: NormalizedFullLink,
 ): RawBuiltinResult {
-  let initialized = false;
-  let selectedResult: Cell<QueryState>;
-  let resultScope: CellScope | undefined;
+  /**
+   * The result cell an accepted transaction linked into the node's output,
+   * with the scope it was minted at. Unset until such a transaction has been
+   * accepted, so that every run until then links it again.
+   */
+  let published: { result: Cell<QueryState>; scope: CellScope } | undefined;
+
+  /** Runs that linked the result cell and whose transactions are unsettled. */
+  let publishing = 0;
 
   // One owner signal covers query work and completion writebacks. Unsent
   // endings also observe it: cancellation releases the result store's
@@ -1246,16 +1322,17 @@ export function sqliteQuery(
         "sqlite: cross-space served queries require a complete scoped reader identity",
       );
     }
-    const needsPublication = !initialized || resultScope !== scope;
+    const kept = published?.scope === scope ? published.result : undefined;
+    const needsPublication = kept === undefined;
+    const result = kept ?? makeResultCell<QueryState>(
+      runtime,
+      parentCell,
+      cause,
+      "sqliteQuery",
+      tx,
+      scope,
+    );
     if (needsPublication) {
-      selectedResult = makeResultCell<QueryState>(
-        runtime,
-        parentCell,
-        cause,
-        "sqliteQuery",
-        tx,
-        scope,
-      );
       // The control state this node keeps — `/pending`, `/requestHash`,
       // `/requestKey`, `/error` — holds what the issuing transaction read. A
       // request hash is a function of the parameters, so a parameter derived
@@ -1272,13 +1349,10 @@ export function sqliteQuery(
       // stays `makeResultCell` rather than `ownedCell` because the cause and
       // the result link it sets are this builtin's, and the cause is the
       // stored cell's identity.
-      recordRuntimeOwnedStore(tx, parentCell, selectedResult);
-      enrollRuntimeOwnedStore(tx, parentCell, selectedResult);
-      initialized = true;
-      resultScope = scope;
+      recordRuntimeOwnedStore(tx, parentCell, result);
+      enrollRuntimeOwnedStore(tx, parentCell, result);
     }
 
-    const result = selectedResult;
     const instanceKey = effectTargetKey(
       "sqliteQuery:staging",
       result,
@@ -1353,6 +1427,25 @@ export function sqliteQuery(
       sendResult(tx, result);
       recordPublication(tx);
     }
+    // The scheduler runs this same action again after a stale-basis
+    // rejection, and a serving runtime's wave can still withdraw a commit
+    // that succeeded, so a run whose link did not land leaves the next run
+    // to make it. A write equal to what this runtime already holds, its own
+    // unconfirmed writes included, is not sent. A run that starts while an
+    // earlier linking run is unsettled may therefore send no link, and if
+    // that earlier run is then refused, no accepted transaction carries one.
+    // So only the acceptance of a run that started with no linking run
+    // unsettled marks the link as made.
+    if (needsPublication) {
+      const alone = publishing === 0;
+      publishing++;
+      onAcceptance(tx, () => {
+        publishing--;
+        if (alone) published = { result, scope };
+      }, () => {
+        publishing--;
+      });
+    }
 
     if (!inputs?.db || typeof inputs.sql !== "string") return;
 
@@ -1387,9 +1480,13 @@ export function sqliteQuery(
     }) !== undefined;
     let params: WireParams;
     try {
+      const bound = withDeclaredDefaults(
+        inputs.params,
+        inputsCell.withTx(tx).key("params"),
+      );
       params = encodeSqliteParams(
         inputs.sql,
-        overCollection ? withMemberKeys(inputs.params) : inputs.params,
+        overCollection ? withMemberKeys(bound) : bound,
       );
     } catch (error) {
       result.withTx(tx).set({
@@ -2218,13 +2315,22 @@ export function sqliteQuery(
                     },
                     wtx,
                   );
-                  rowCell.asSchema(
+                  // The document's id is derived from the row and its label,
+                  // so a stored version of it holds this row. This
+                  // transaction is an effect completion, which on a serving
+                  // runtime records equal writes too; the mark is what lets
+                  // it skip a row whose document the replica knows is stored.
+                  wtx.tx.markImmutableDocument?.(
+                    rowCell.getAsNormalizedFullLink(),
+                  );
+                  underSchemaForDocumentWrite(
+                    rowCell,
                     schema as Parameters<Cell<unknown>["asSchema"]>[0],
                   ).set(row);
                   return rowCell;
                 });
                 const target = writeSchema
-                  ? result.asSchema(writeSchema).withTx(wtx)
+                  ? underSchemaForDocumentWrite(result, writeSchema).withTx(wtx)
                   : result.withTx(wtx);
                 target.set({
                   pending: false,

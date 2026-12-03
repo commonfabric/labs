@@ -32,8 +32,10 @@
  *   These are read filters on the private socket, not authority grants.
  * - `GET /jobs/<id>` — one job.
  * - `POST /jobs/<id>/messages` — accept `{caller, idempotencyKey, message,
- *   instructions?, imageAttachments?, inputs?, foreignSpaces?}` on the
- *   conversation's head; returns `{message, job}`,
+ *   instructions?, imageAttachments?, inputs?, foreignSpaces?, context?}` on
+ *   the conversation's head, where `context.directCommand.person` says that
+ *   `message` is exactly what that person typed, so a runner whose jobs may browse
+ *   in sessions mints an intent over it; returns `{message, job}`,
  *   `201` on acceptance or `200` on replay.
  * - `POST /jobs/<id>/cancel` — ask a job to stop.
  * - `GET /jobs/<id>/events?after=<seq>` — the job's events after `seq` as
@@ -45,6 +47,10 @@
  *   still owed first (`./browser-host.ts`).
  * - `POST /jobs/<id>/browser/result` — `{id, result}`, the host's answer to
  *   one operation.
+ * - `POST /jobs/<id>/browser/detach` — the host ended the job's browser on
+ *   its own: every operation, outstanding or later, ends `session-ended`. It
+ *   succeeds for a job with no browser host, or one already detached, and
+ *   changes nothing there.
  *
  * A schema-less job answers with its final assistant text. The durable event
  * stream includes whole root assistant `text {turn, text}` messages and
@@ -77,12 +83,14 @@ import type {
   LocalJobProfiles,
 } from "./profiles.ts";
 import {
+  directCommandPersonOf,
   LOCAL_JOB_TERMINAL_STATES,
   type LocalJobAttachments,
   type LocalJobEvent,
   type LocalJobMessageRequest,
   type LocalJobRequest,
   type LocalJobStore,
+  readsConsent,
 } from "./store.ts";
 
 /** Longest idempotency key, caller or profile name a request may carry. */
@@ -119,7 +127,10 @@ export interface LocalJobApiOptions {
   /** Asks a job to stop. */
   cancel: (id: string) => unknown;
 
-  /** The browser host of a job that declared one; none answers 409. */
+  /**
+   * The browser host of a job that declared one. Without one, the stream and
+   * result routes answer 409, and a detach succeeds and changes nothing.
+   */
   browserHost?: (id: string) => LocalJobBrowserHost | undefined;
 
   /** Whether the runner's Fabric lane is running, for `/health`. */
@@ -280,6 +291,24 @@ const enqueueRequestOf = (
   if (instructions !== undefined && typeof instructions !== "string") {
     return { error: "`instructions` must be a string." };
   }
+  // For a job whose consent it reads, the runner mints the job's intent
+  // itself, from the command host's word that the task is exactly the
+  // person's, so a context that names an intent, a word of the wrong shape, or
+  // a word for someone other than the job's person is refused rather than
+  // ignored.
+  if (
+    readsConsent({ browserHost, context }) && isObjectNotArray(context) &&
+    ("authorizedBy" in context ||
+      ("directCommand" in context &&
+        (directCommandPersonOf(context) === undefined ||
+          ("person" in context &&
+            context.person !== directCommandPersonOf(context)))))
+  ) {
+    return {
+      error:
+        "`context.directCommand` must be `{ person }`, a DID naming the job's `person`, and `context` may not name an intent.",
+    };
+  }
   if (
     resultSchema !== undefined && !isObjectNotArray(resultSchema) &&
     typeof resultSchema !== "boolean"
@@ -406,14 +435,13 @@ const enqueueRequestOf = (
 };
 
 /** Reads a message body, preserving absent versus supplied instructions. */
-const messageRequestOf = (value: unknown):
+const messageRequestOf = (value: unknown, reads: boolean):
   | LocalJobMessageRequest
   | { error: string } => {
   if (!isObjectNotArray(value)) return { error: "The body must be an object." };
-  const { caller, idempotencyKey, message, instructions } = value as Record<
-    string,
-    unknown
-  >;
+  const { caller, idempotencyKey, message, instructions, context: given } =
+    value as Record<string, unknown>;
+  const context = reads ? given : undefined;
   if (
     typeof caller !== "string" || caller.length === 0 ||
     caller.length > MAX_NAME_LENGTH ||
@@ -429,12 +457,29 @@ const messageRequestOf = (value: unknown):
   }
   const attachments = attachmentsOf(value);
   if ("error" in attachments) return attachments;
+  // The command host's word that the message is exactly what the person
+  // typed, over which the runner mints an intent: consent for what follows
+  // it, so a malformed one is refused, not dropped. A message's context
+  // carries nothing else, so a key it does not know is refused too.
+  const person = directCommandPersonOf(context);
+  if (
+    context !== undefined &&
+    (!isObjectNotArray(context) ||
+      Object.keys(context).some((key) => key !== "directCommand") ||
+      ("directCommand" in context && person === undefined))
+  ) {
+    return {
+      error:
+        "`context` must be an object holding only `directCommand: { person }`, a DID.",
+    };
+  }
   return {
     caller,
     idempotencyKey,
     message,
     ...attachments,
     ...(instructions !== undefined ? { instructions } : {}),
+    ...(person !== undefined ? { directCommand: { person } } : {}),
   };
 };
 
@@ -462,7 +507,11 @@ const acceptMessage = async (
   } catch {
     return refuse(400, "invalid_request", "The body must be JSON.");
   }
-  const read = messageRequestOf(body);
+  const conversation = options.store.conversation(id);
+  const read = messageRequestOf(
+    body,
+    conversation !== undefined && readsConsent(conversation.head.request),
+  );
   if ("error" in read) return refuse(400, "invalid_request", read.error);
   const accepted = options.store.acceptMessage(id, read, {
     validateFollowUp: (name, request) => {
@@ -482,7 +531,7 @@ const acceptMessage = async (
   if ("code" in accepted) {
     const status = accepted.code === "not_found"
       ? 404
-      : accepted.code === "not_callers"
+      : accepted.code === "not_callers" || accepted.code === "another_person"
       ? 403
       : accepted.code === "unknown_profile" ||
           accepted.code === "beyond_profile"
@@ -882,6 +931,10 @@ async (request: Request): Promise<Response> => {
   }
   if (parts.length === 4 && parts[2] === "browser") {
     const host = options.browserHost?.(id);
+    if (parts[3] === "detach" && request.method === "POST") {
+      host?.detach();
+      return json(200, { ok: true });
+    }
     if (host === undefined) {
       return refuse(
         409,

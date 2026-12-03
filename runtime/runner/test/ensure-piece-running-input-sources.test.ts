@@ -1,8 +1,13 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { getLogger } from "@commonfabric/logger";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type { Cell } from "../src/cell.ts";
 
@@ -342,6 +347,43 @@ const IF_ELSE_PROGRAM: RuntimeProgram = {
 
 const ARGUMENT_CAUSE = "input sources argument";
 const RESULT_CAUSE = "input sources result";
+
+// A piece holding a map of references it never reads through: its argument
+// types each entry `unknown`, as a map a handler fills with the pieces it
+// names does.
+const HOLDER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, Default, pattern } from 'commonfabric';",
+      "",
+      "export default pattern<",
+      "  { value: number; held?: Default<Record<string, unknown>, {}> },",
+      "  { doubled: number }",
+      ">(({ value }) => ({ doubled: computed(() => value * 2) }));",
+    ].join("\n"),
+  }],
+};
+
+// `HOLDER_PROGRAM` with each entry of the map typed an opaque cell, which is
+// how a pattern declares a reference it stores and names the type of.
+const OPAQUE_HOLDER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, Default, OpaqueCell, pattern } from 'commonfabric';",
+      "",
+      "type Held = Record<string, OpaqueCell<{ doubled: number }>>;",
+      "",
+      "export default pattern<",
+      "  { value: number; held?: Default<Held, {}> },",
+      "  { doubled: number }",
+      ">(({ value }) => ({ doubled: computed(() => value * 2) }));",
+    ].join("\n"),
+  }],
+};
 
 describe("ensure-piece-running", () => {
   let storageManager: ReturnType<typeof StorageManager.emulate>;
@@ -893,6 +935,30 @@ describe("ensure-piece-running", () => {
       }
     });
 
+    it("loads the piece a linked document's `result` backlink names as that document alone, through no schema", async () => {
+      // A backlink can carry the schema of the piece's result, and a load
+      // through it reads everything the result links to.
+
+      const { stream, enclosing } = await stopAfterInputChanges(PROGRAM);
+      const opener = newRuntime();
+      const owner = await nestedOwner(opener, stream);
+      const rootLoads: unknown[] = [];
+      const sync = storageManager.syncCell.bind(storageManager);
+      storageManager.syncCell = ((cell, options) => {
+        const link = cell.getAsNormalizedFullLink();
+        if (link.id === enclosing.id && link.path.length === 0) {
+          rootLoads.push(link.schema);
+        }
+        return sync(cell, options);
+      }) as typeof storageManager.syncCell;
+      opener.start = () => Promise.resolve(true);
+
+      await startWithInputSources(opener, owner);
+
+      expect(rootLoads.length).toBeGreaterThan(0);
+      expect(rootLoads.filter((schema) => schema !== undefined)).toEqual([]);
+    });
+
     it("loads every internal document of a piece the opened piece's inputs come from at once, finding it encloses nothing", async () => {
       // A piece's internal documents hold whatever its graph derives, so a
       // walk that loaded them one after another would wait for each in turn
@@ -1327,6 +1393,173 @@ describe("ensure-piece-running", () => {
       );
 
       await expect(verdict).rejects.toThrow("first refused");
+    });
+
+    describe("with a map of references the argument holds unread", () => {
+      /**
+       * Runs a piece of `program` and `count` of `PROGRAM`, stores a link to
+       * each of the others in the holder's map, and stops them all. Returns
+       * the runtime, the holder, its argument's address, and the others.
+       */
+      const stoppedHolder = async (
+        count: number,
+        program: RuntimeProgram = HOLDER_PROGRAM,
+      ) => {
+        const { first, producers: linked } = await stoppedProducers(
+          Array.from({ length: count }, (_, n) => `held${n}`),
+        );
+        const compiled = await first.patternManager.compilePattern(
+          program,
+          { space },
+        );
+        const holder = first.getCell<{ doubled: number }>(
+          space,
+          "input sources holder result",
+          compiled.resultSchema,
+        );
+        {
+          const tx = first.edit();
+          first.run(tx, compiled, { value: 1 }, holder);
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        await holder.pull();
+        const argument = getMetaLink(holder, "argument")!;
+        {
+          const tx = first.edit();
+          first.getCellFromLink(argument).withTx(tx).key("held").set(
+            Object.fromEntries(linked.map((piece, n) => [`${n + 1}`, piece])),
+          );
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        for (const piece of [holder, ...linked]) first.runner.stop(piece);
+        await first.idle();
+        await first.storageManager.synced();
+        return { first, holder, argument, linked };
+      };
+
+      /**
+       * Opens `holder` in a runtime of its own, whose `start` does nothing,
+       * and returns the address of each load made meanwhile.
+       */
+      const loadsWhileOpening = async (holder: Cell<unknown>) => {
+        const opener = newRuntime();
+        const opened = opener.getCellFromLink(holder.getAsNormalizedFullLink());
+        await opened.sync();
+        opener.start = () => Promise.resolve(true);
+        const loads: NormalizedFullLink[] = [];
+        const sync = storageManager.syncCell.bind(storageManager);
+        storageManager.syncCell = ((cell, options) => {
+          loads.push(cell.getAsNormalizedFullLink());
+          return sync(cell, options);
+        }) as typeof storageManager.syncCell;
+
+        await startWithInputSources(opener, opened);
+
+        return loads;
+      };
+
+      it("stores the argument's schema on the link the search reads it by", async () => {
+        // The other two tests mean nothing where the link carries no schema.
+
+        const { argument } = await stoppedHolder(1);
+
+        expect(argument.schema).toBeDefined();
+      });
+
+      it("loads none of the documents a map of `unknown` entries links to", async () => {
+        // The piece holds each entry without reading through it, so the
+        // document an entry names says nothing of a piece enclosing this one,
+        // and a map a handler fills holds one for each thing it names.
+
+        const { holder, linked } = await stoppedHolder(3);
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads none of the documents a map of opaque cells links to", async () => {
+        // An entry typed an opaque cell is held unread as one typed `unknown`
+        // is, and it is the declaration that names what the entry refers to.
+
+        const { holder, linked } = await stoppedHolder(
+          3,
+          OPAQUE_HOLDER_PROGRAM,
+        );
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads the documents a map of entries typed `unknown` or a string links to", async () => {
+        // A union naming `unknown` beside another type hands its holder a
+        // value where the other type matches, so the position is one the
+        // piece may read through. No pattern type lowers to such a union,
+        // so the link to the argument is rewritten to carry one.
+
+        const { first, holder, argument, linked } = await stoppedHolder(3);
+        {
+          const tx = first.edit();
+          holder.withTx(tx).setMetaRaw(
+            "argument",
+            {
+              "/": {
+                "link@1": {
+                  id: argument.id,
+                  overwrite: "redirect",
+                  path: [],
+                  schema: {
+                    type: "object",
+                    properties: {
+                      value: { type: "number" },
+                      held: {
+                        type: "object",
+                        additionalProperties: { type: ["unknown", "string"] },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            rawMetaWriteAuthorization,
+          );
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        await first.storageManager.synced();
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        const loaded = new Set(
+          loads.map(({ id }) => id).filter((id) => linkedIds.includes(id)),
+        );
+        expect([...loaded].sort()).toEqual([...linkedIds].sort());
+      });
+
+      it("loads the argument document through no schema", async () => {
+        // The link to the argument carries the pattern's authored schema, and
+        // a load through it reads everything the argument's type reaches.
+
+        const { holder, argument } = await stoppedHolder(1);
+
+        const loads = await loadsWhileOpening(holder);
+
+        const ofArgument = loads.filter(({ id, path }) =>
+          id === argument.id && path.length === 0
+        );
+        expect(ofArgument.length).toBeGreaterThan(0);
+        expect(ofArgument.filter(({ schema }) => schema !== undefined))
+          .toEqual([]);
+      });
     });
 
     for (const recordsOrigin of [false, true]) {

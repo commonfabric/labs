@@ -1,6 +1,6 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { JSONSchema } from "@commonfabric/runner";
+import { describe, it } from "@commonfabric/test-support/test";
 import {
   normalizeAbsentVerbPayload,
   undeclaredVerbFieldError,
@@ -42,6 +42,13 @@ describe("verb-input", () => {
         .toBeUndefined();
       expect(normalizeAbsentVerbPayload(undefined, { $ref: "#/$defs/None" }))
         .toBeUndefined();
+    });
+
+    it("returns an absent payload as absent where a reference names a boolean schema", () => {
+      expect(normalizeAbsentVerbPayload(undefined, {
+        $ref: "#/$defs/Anything",
+        $defs: { Anything: true },
+      })).toBeUndefined();
     });
   });
 

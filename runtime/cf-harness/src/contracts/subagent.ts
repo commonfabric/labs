@@ -15,10 +15,13 @@ import type {
 import type { HarnessCredentialOwnerRef } from "./run-manifest.ts";
 import type {
   HarnessAllowedSkillScript,
+  HarnessReviewedSkillEvidence,
   HarnessSkillScriptExecutionTarget,
 } from "./skill.ts";
+import type { BrowsingAgentRole } from "./browsing-receipt.ts";
 import type { BuiltinToolId } from "./tool-descriptor.ts";
 
+export const IMAGE_REVIEW_SUBAGENT_PROFILE = "image-review" as const;
 export const DEFAULT_SUBAGENT_PROFILE = "default" as const;
 export const BROWSER_SUBAGENT_PROFILE = "browser" as const;
 export const WEB_FETCH_SUBAGENT_PROFILE = "web_fetch" as const;
@@ -320,11 +323,18 @@ export const HARNESS_SUBAGENT_PROFILES = [
   WEB_FETCH_SUBAGENT_PROFILE,
   WEB_SEARCH_SUBAGENT_PROFILE,
   PATTERN_AUTHOR_SUBAGENT_PROFILE,
+  IMAGE_REVIEW_SUBAGENT_PROFILE,
 ] as const;
 
 export type HarnessDelegableSubagentProfile =
   typeof HARNESS_SUBAGENT_PROFILES[number];
-export type HarnessSubagentProfile = HarnessDelegableSubagentProfile;
+/**
+ * Every profile a child run can have: the ones a delegation names, and the
+ * browsing roles, which only the harness starts.
+ */
+export type HarnessSubagentProfile =
+  | HarnessDelegableSubagentProfile
+  | BrowsingAgentRole;
 export type HarnessSubagentModelSource = "parent" | "profile";
 export type { HarnessNativeModelToolId } from "./native-model-tool.ts";
 export type HarnessSubagentRunStatus = "completed" | "failed" | "canceled";
@@ -394,6 +404,21 @@ export interface HarnessSubagentProfileConfig {
   returnPolicy: HarnessSubagentReturnPolicy;
 }
 
+/** Helper for {@link BROWSING_AGENT_PROFILE_CONFIGS}. */
+function browsingProfileConfig(
+  profile: BrowsingAgentRole,
+  allowedToolIds: readonly BuiltinToolId[],
+): HarnessSubagentProfileConfig {
+  return {
+    type: "cf-harness.subagent-profile-config",
+    profile,
+    allowedToolIds,
+    hostToolIds: NO_HOST_TOOL_IDS,
+    maxModelTurns: DEFAULT_SUBAGENT_MAX_MODEL_TURNS,
+    returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
+  };
+}
+
 export const DEFAULT_SUBAGENT_RETURN_POLICY: HarnessSubagentReturnPolicy = {
   type: "cf-harness.subagent-return-policy",
   channel: DEFAULT_SUBAGENT_RETURN_CHANNEL,
@@ -441,6 +466,23 @@ export const BROWSER_HOST_SUBAGENT_PROFILE_CONFIG:
     returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
   };
 
+/**
+ * The browsing subagents' profiles. Each finishes only through `answer`; a
+ * research agent reads the web with `browse`; a logged-in agent, a reader,
+ * and a checker read their one locked-down session with `page`; and the
+ * consent checker reads nothing but its question. None runs anything on this
+ * machine.
+ */
+export const BROWSING_AGENT_PROFILE_CONFIGS: Readonly<
+  Record<BrowsingAgentRole, HarnessSubagentProfileConfig>
+> = {
+  research: browsingProfileConfig("research", ["browse", "answer"]),
+  "logged-in": browsingProfileConfig("logged-in", ["page", "answer"]),
+  reader: browsingProfileConfig("reader", ["page", "answer"]),
+  checker: browsingProfileConfig("checker", ["page", "answer"]),
+  "consent-checker": browsingProfileConfig("consent-checker", ["answer"]),
+};
+
 export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
   type: "cf-harness.subagent-profile-config",
   profile: WEB_FETCH_SUBAGENT_PROFILE,
@@ -486,6 +528,13 @@ export const getHarnessSubagentProfileConfig = (
   provider: HarnessModelProviderId = "openai-compatible-gateway",
 ): HarnessSubagentProfileConfig => {
   switch (profile) {
+    case IMAGE_REVIEW_SUBAGENT_PROFILE:
+      return {
+        ...DEFAULT_SUBAGENT_PROFILE_CONFIG,
+        profile,
+        allowedToolIds: [],
+        maxModelTurns: 1,
+      };
     case DEFAULT_SUBAGENT_PROFILE:
       return DEFAULT_SUBAGENT_PROFILE_CONFIG;
     case BROWSER_SUBAGENT_PROFILE:
@@ -504,6 +553,8 @@ export const getHarnessSubagentProfileConfig = (
       return WEB_SEARCH_SUBAGENT_PROFILE_CONFIG;
     case PATTERN_AUTHOR_SUBAGENT_PROFILE:
       return PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG;
+    default:
+      return BROWSING_AGENT_PROFILE_CONFIGS[profile];
   }
 };
 
@@ -563,6 +614,14 @@ export interface HarnessSubagentRunManifest {
   skillScriptExecutionTarget?: HarnessSkillScriptExecutionTarget;
   maxModelTurns: number;
   returnPolicy: HarnessSubagentReturnPolicy;
+
+  /**
+   * The review that let this child keep its parent's prompt-slot binding
+   * although it holds skill text from a handle. Absent for a child given no
+   * skill through a handle, which keeps that binding without one, and for a
+   * child whose skill no review covered, which ran as `quote`.
+   */
+  reviewedSkill?: HarnessReviewedSkillEvidence;
   createdAt: string;
   inputSummary: HarnessSubagentInputSummary;
   confidentialityCeiling?: HarnessSubagentConfidentialityCeiling;
@@ -716,6 +775,9 @@ export interface DelegateTaskToolInput {
   context?: string;
   maxModelTurns?: number;
   returnSchema?: JSONSchema;
+
+  /** Ordered output IDs of frames already observed by this author. */
+  imageOutputIds?: readonly string[];
 
   /** Published patterns selected from this parent's prior search results. */
   patternRefs?: readonly DelegateTaskPatternRef[];

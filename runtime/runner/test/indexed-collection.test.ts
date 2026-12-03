@@ -5,11 +5,16 @@
  * query, so every assertion is about what the database holds.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import type { SqliteDbRef } from "@commonfabric/memory/v2";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   defineIndexedCollections,
   type IndexedCollectionDefinition,
@@ -329,6 +334,91 @@ describe("indexed-collection", () => {
     });
   });
 
+  describe("a field aliasing a derived value", () => {
+    // A piece's result holds a write redirect to the cell each of its
+    // derivations writes, and that cell holds nothing until the derivation
+    // runs. Each case stores such a redirect on the member, for `rank` and
+    // for `mentions`, and writes the cell where the derivation would.
+
+    const mentions = "SELECT s.title AS source, t.title AS target " +
+      "FROM topics_mentions e " +
+      "JOIN topics s ON s.member_cf_link = e.source_cf_link " +
+      "JOIN topics t ON t.member_cf_link = e.target_cf_link";
+
+    beforeEach(async () => {
+      await declare({
+        columns: { title: "text", rank: "integer" },
+        relations: ["mentions"],
+      });
+      await addTopic("target");
+    });
+
+    /** The cell the derivation of the field `name` writes. */
+    function derived(
+      name: "rank" | "mentions",
+      tx?: IExtendedStorageTransaction,
+    ): Cell<unknown> {
+      return runtime.getCell<unknown>(space, `derived-${name}`, undefined, tx);
+    }
+
+    /** Adds the topic `name`, whose `rank` and `mentions` are aliases. */
+    async function addAliasing(name: string): Promise<void> {
+      await commit((tx) => {
+        const cell = topic(name, tx);
+        cell.setRawUntyped({
+          title: name,
+          rank: derived("rank", tx).getAsWriteRedirectLink(),
+          mentions: derived("mentions", tx).getAsWriteRedirectLink(),
+        });
+        collection(tx).add("topics", cell);
+      });
+    }
+
+    it("stores `NULL` in a column while the aliased cell holds nothing", async () => {
+      await addAliasing("a");
+
+      expect(await rows("SELECT rank FROM topics WHERE title = 'a'")).toEqual([
+        { rank: null },
+      ]);
+    });
+
+    it("fills a column once the aliased cell holds a value", async () => {
+      await addAliasing("a");
+      await commit((tx) => derived("rank", tx).set(5));
+
+      expect(await rows("SELECT rank FROM topics WHERE title = 'a'")).toEqual([
+        { rank: 5 },
+      ]);
+    });
+
+    it("stores no relation row while the aliased cell holds nothing", async () => {
+      await addAliasing("a");
+
+      expect(await rows("SELECT target_cf_link FROM topics_mentions"))
+        .toEqual([]);
+    });
+
+    it("stores a row per reference once the aliased cell holds a list", async () => {
+      await addAliasing("a");
+      await commit((tx) => derived("mentions", tx).set([topic("target")]));
+
+      expect(await rows(mentions)).toEqual([
+        { source: "a", target: "target" },
+      ]);
+    });
+
+    it("stores one row for the reference the aliased cell holds", async () => {
+      await commit((tx) =>
+        derived("mentions", tx).setRawUntyped(topic("target").getAsLink())
+      );
+      await addAliasing("a");
+
+      expect(await rows(mentions)).toEqual([
+        { source: "a", target: "target" },
+      ]);
+    });
+  });
+
   describe("a collection with several kinds of member", () => {
     const latest = "SELECT t.title AS title, max(c.rank) AS last " +
       "FROM topics t LEFT JOIN comments_topic e " +
@@ -451,12 +541,56 @@ describe("indexed-collection", () => {
       ).toEqual([{ title: "a" }]);
     });
 
+    it("writes nothing for a declaration a second runtime reads with its keys in another order", async () => {
+      // A handle the runtime wrote enumerates its keys as written, and one
+      // loaded from the store enumerates them sorted. The paths below are
+      // written out of that order, so the runtime that declares the
+      // collection and the one that loads it read one declaration two ways.
+      const options: IndexedCollectionOptions = {
+        columns: {
+          title: "text",
+          rank: { type: "integer", path: ["rank"] },
+          body: { type: "text", path: ["body"] },
+        },
+      };
+      await declare(options);
+      await addTopic("a");
+      const before = await rev();
+      await redeclare(options);
+
+      expect(await rev()).toBe(before);
+    });
+
     it("writes nothing once the tables are up to the declaration", async () => {
       await declare({ columns: { title: "text" } });
       await addTopic("a");
       await redeclare({ columns: { title: "text", rank: "integer" } });
       const before = await rev();
       await redeclare({ columns: { title: "text", rank: "integer" } });
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("keeps the value a column stores, when a declaration gives the column another type", async () => {
+      // The column keeps the type it was created with, under which text stays
+      // text, whatever a column of the declared type would store.
+      await declare({ columns: { title: "text", rank: "blob" } });
+      await addTopic("a", { rank: "12" as unknown as number });
+      await redeclare({ columns: { title: "text", rank: "integer" } });
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+    });
+
+    it("leaves the database unwritten for an unchanged member, when a declaration gives a column another type", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addTopic("a", { rank: 12 });
+      await redeclare({ columns: { title: "text", rank: "text" } });
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
 
       expect(await rev()).toBe(before);
     });
@@ -740,6 +874,95 @@ describe("indexed-collection", () => {
       await commit((tx) => topic("a", tx).key("title").set("renamed"));
 
       expect(await rev()).not.toBe(before);
+    });
+  });
+
+  describe("a field its column stores in another form", () => {
+    /** Adds the topic `a` holding `rank`, whatever the type of `rank`. */
+    function addRanked(rank: unknown): Promise<void> {
+      return addTopic("a", { rank: rank as number });
+    }
+
+    it("leaves the database unwritten when a whole number written as text in an integer column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: 12, type: "integer" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a whole number written as text in a real column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "real" } });
+      await addRanked("12");
+      expect(await rows("SELECT typeof(rank) AS type FROM topics"))
+        .toEqual([{ type: "real" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a whole number in a text column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "text" } });
+      await addRanked(12);
+      expect(await rows("SELECT rank, typeof(rank) AS type FROM topics"))
+        .toEqual([{ rank: "12", type: "text" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when text an integer column reads as a number in another form did not change", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      const ranks = ["+12", " 12", "012", "1e3", "3.0", "1.5", "-0", ".5"];
+      for (const [at, rank] of ranks.entries()) {
+        await addTopic(`t${at}`, { rank: rank as unknown as number });
+      }
+      expect(
+        await rows("SELECT rank FROM topics WHERE typeof(rank) = 'text'"),
+      ).toEqual([]);
+      const before = await rev();
+      await commit((tx) => {
+        for (const at of ranks.keys()) {
+          topic(`t${at}`, tx).key("body").set("unmirrored");
+        }
+      });
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("leaves the database unwritten when a fraction in a text column did not change", async () => {
+      await declare({ columns: { title: "text", rank: "text" } });
+      await addRanked(1.5);
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: "1.5" }]);
+      const before = await rev();
+      await commit((tx) => topic("a", tx).key("body").set("unmirrored"));
+
+      expect(await rev()).toBe(before);
+    });
+
+    it("writes the database when such a field changed", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      await commit((tx) =>
+        (topic("a", tx).key("rank") as Cell<unknown>).set("13")
+      );
+
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: 13 }]);
+    });
+
+    it("writes the database when text that is no whole number replaces one", async () => {
+      await declare({ columns: { title: "text", rank: "integer" } });
+      await addRanked("12");
+      await commit((tx) =>
+        (topic("a", tx).key("rank") as Cell<unknown>).set("12th")
+      );
+
+      expect(await rows("SELECT rank FROM topics")).toEqual([{ rank: "12th" }]);
     });
   });
 

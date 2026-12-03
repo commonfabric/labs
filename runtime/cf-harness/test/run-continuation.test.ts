@@ -1,7 +1,12 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import type { JSONSchema } from "@commonfabric/api";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { CFC_PROMPT_SLOT_BOUND_ATOM_TYPE } from "../src/contracts/prompt-slot.ts";
 import type { HarnessTranscriptMessage } from "../src/contracts/transcript.ts";
@@ -139,6 +144,29 @@ describe("run-continuation", () => {
         },
       })).rejects.toThrow(
         "--structured-result-path requires a recorded or explicit schema",
+      );
+    });
+
+    it("refuses a run that browsed whose transcript nothing labels, and continues one whose transcript is labeled", async () => {
+      const browsed = () => {
+        const runState = completedRun();
+        runState.browses = { person: "did:key:zPerson", browsingScope: "s" };
+        return runState;
+      };
+      const labeled = browsed();
+      labeled.cfcModelContext = {
+        type: "cf-harness.cfc-model-context",
+        version: 1,
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        label: { confidentiality: [] },
+        observations: [],
+      };
+
+      await expect(continuation(browsed(), {})).rejects.toThrow(
+        "browsed, and nothing labels its transcript",
+      );
+      expect((await continuation(labeled, {})).runState.browses).toEqual(
+        labeled.browses,
       );
     });
 

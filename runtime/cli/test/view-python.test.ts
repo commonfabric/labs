@@ -12,6 +12,7 @@ import type { Line, TokenClass } from "../lib/view/model.ts";
 import { parseDiff } from "../lib/view/diff.ts";
 import { buildDiffDocument, type DiffWorkspace } from "../lib/view/diffdoc.ts";
 import { createDiffHighlighter, diffSource } from "../lib/view/diffedit.ts";
+import { test } from "@commonfabric/test-support/test";
 
 await pythonLanguage.prepare!();
 
@@ -57,7 +58,7 @@ function tempWorkspace(root: string): DiffWorkspace {
   };
 }
 
-Deno.test("python: metadata selects source, stub, and windowed files", () => {
+test("python: metadata selects source, stub, and windowed files", () => {
   for (const path of ["main.py", "types.pyi", "app.pyw", "/tmp/UPPER.PY"]) {
     assertEquals(languageForFile(path).id, "python", path);
   }
@@ -69,7 +70,7 @@ Deno.test("python: metadata selects source, stub, and windowed files", () => {
   }
 });
 
-Deno.test("python: the language registry selects Python extensions", () => {
+test("python: the language registry selects Python extensions", () => {
   const python = languageForFile("main.py");
   assertEquals(python.id, "python");
   assertEquals(languageForFile("types.pyi").id, "python");
@@ -82,7 +83,7 @@ Deno.test("python: the language registry selects Python extensions", () => {
   );
 });
 
-Deno.test("python: declarations, keywords, calls, properties, and comments color", () => {
+test("python: declarations, keywords, calls, properties, and comments color", () => {
   const source = [
     "#!/usr/bin/env python3",
     "@decorator",
@@ -115,7 +116,7 @@ Deno.test("python: declarations, keywords, calls, properties, and comments color
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: current string prefixes and escapes remain single tokens", () => {
+test("python: current string prefixes and escapes remain single tokens", () => {
   const source = [
     String.raw`plain = "a\"b\\c"`,
     String.raw`raw = r"\w+\s"`,
@@ -131,7 +132,7 @@ Deno.test("python: current string prefixes and escapes remain single tokens", ()
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: interpolated strings color their fields as code", () => {
+test("python: interpolated strings color their fields as code", () => {
   const source = [
     `formatted = f"{value!r}"`,
     `templated = t"{value}"`,
@@ -150,7 +151,7 @@ Deno.test("python: interpolated strings color their fields as code", () => {
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: formatted strings accept nested same-quote expressions", () => {
+test("python: formatted strings accept nested same-quote expressions", () => {
   const source = [
     'value = f"{items["key"]!r:>{width}}"',
     `nested = f"{f'{value=}'}"`,
@@ -165,7 +166,7 @@ Deno.test("python: formatted strings accept nested same-quote expressions", () =
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: multiline strings carry state across blank lines", () => {
+test("python: multiline strings carry state across blank lines", () => {
   const source = [
     'message = """first',
     "",
@@ -185,7 +186,128 @@ Deno.test("python: multiline strings carry state across blank lines", () => {
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: CRLF backslash continuations stay inside strings", () => {
+test("python: docstrings are doc comments", () => {
+  for (
+    const [source, docstring] of [
+      ['"""Module."""\nimport sys', '"""Module."""'],
+      ['#!/usr/bin/env python3\n# c\n\n"Module."\nx = 1', '"Module."'],
+      ["class A:\n    'Class.'\n    x = 1", "'Class.'"],
+      ["def f():\n    # c\n    r'''Raw \\d.'''\n    pass", "r'''Raw \\d.'''"],
+      ['async def f():\n    u"Old."', 'u"Old."'],
+      ["def f():\n    'Joined, ' \"in parts.\"", "'Joined, ' \"in parts.\""],
+      ['def f():\n    (("Enclosed."))', '(("Enclosed."))'],
+      ['def f(): "Inline."; g()', '"Inline."'],
+      [
+        'def f():\n    """Escaped \\n and {x}."""',
+        '"""Escaped \\n and {x}."""',
+      ],
+    ]
+  ) {
+    const lines = highlight(source);
+    assertEquals([...classesOf(lines, docstring)], ["docComment"], source);
+    assertEquals(verbatim(lines), source);
+  }
+});
+
+test("python: a docstring's every line is a doc comment, and nothing after it is", () => {
+  const source = [
+    "def f(x):",
+    '    """Adds one.',
+    "",
+    "    \\tdef g(): # no code",
+    "    ",
+    '    """',
+    "    return x",
+  ].join("\n");
+  const lines = highlight(source);
+
+  assertEquals(
+    lines.slice(1, 6).map((line) => line.spans.at(-1)?.cls),
+    ["docComment", "docComment", "docComment", "docComment", "docComment"],
+  );
+  assertEquals(
+    lines[3].spans.map((span) => span.cls),
+    ["docComment"],
+  );
+  assertEquals(classOnLine(lines, "    return x", "return"), "controlKeyword");
+  assertEquals(verbatim(lines), source);
+});
+
+test("python: strings that are not docstrings are not comments", () => {
+  for (
+    const source of [
+      'x = """Value."""',
+      'f("""Argument.""")',
+      'def f():\n    return """Result."""',
+      'def f():\n    """Text.""".strip()',
+      'def f():\n    """%s""" % x',
+      'def f():\n    b"""Bytes."""',
+      'def f():\n    f"""Formatted."""',
+      'def f():\n    "Joined, " f"formatted."',
+      'def f():\n    x = 1\n    "Second."',
+      'if x:\n    "First."',
+      '"""Tuple.""",',
+      '("""Tuple.""",)',
+      '("""Text.""").strip()',
+      "x = 1\n'''Attribute.'''",
+      // An IPython magic, and a misspelled keyword.
+      '%sql """select 1"""',
+      'def f():\n    retrun """select 1"""',
+      // Parts of files, as a diff's hunks can show them.
+      '    "a",\n    "b",\n]',
+    ]
+  ) {
+    const lines = highlight(source);
+    const classes = lines.flatMap((line) => line.spans.map(({ cls }) => cls));
+    assert(!classes.includes("docComment"), source);
+    assert(
+      classes.includes("string") || classes.includes("template"),
+      source,
+    );
+    assertEquals(verbatim(lines), source);
+  }
+});
+
+test("python: a docstring in parts holds the comments between them", () => {
+  const lines = highlight(
+    'def f():\n    (  # why\n        "Joined, "  # how\n        "in parts."\n    )\n    g()',
+  );
+  assertEquals(
+    lines.map((line) => line.spans.at(-1)?.cls),
+    ["punctuation", ...Array(4).fill("docComment"), "bracket"],
+  );
+});
+
+test("python: a string that starts part of a file is not a docstring", () => {
+  for (
+    const source of [
+      '"""\nimport a\n\n"""',
+      '    "a "\n    "b"\n)',
+      '    """\n    a = 1\n\n    """',
+    ]
+  ) {
+    for (
+      const lines of [
+        pythonLanguage.highlightLines(source, "part.py", true),
+        pythonLanguage.parseDocument(source, "part.py", true).lines,
+      ]
+    ) {
+      const classes = lines.flatMap((line) => line.spans.map(({ cls }) => cls));
+      assert(classes.includes("string"), source);
+      assert(!classes.includes("docComment"), source);
+      assertEquals(verbatim(lines), source);
+    }
+  }
+  const lines = pythonLanguage.highlightLines(
+    '"Text."\ndef f():\n    "Docstring."',
+    "part.py",
+    true,
+  );
+  assertEquals([...classesOf(lines, '"Text."')], ["string"]);
+  assertEquals([...classesOf(lines, '"Docstring."')], ["docComment"]);
+});
+
+test("python: CRLF backslash continuations stay inside strings", () => {
   const continuation = "\\\r\n";
   const source = `plain = "left${continuation}right"\r\n` +
     `formatted = f"{1${continuation}+ 2}"`;
@@ -196,7 +318,7 @@ Deno.test("python: CRLF backslash continuations stay inside strings", () => {
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: formatted replacement fields can cross physical lines", () => {
+test("python: formatted replacement fields can cross physical lines", () => {
   const source = [
     'value = f"{',
     "    first +  # comment",
@@ -213,7 +335,7 @@ Deno.test("python: formatted replacement fields can cross physical lines", () =>
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: numeric forms and ellipsis use literal classes", () => {
+test("python: numeric forms and ellipsis use literal classes", () => {
   const source =
     "values = (0, 1_000, 0b_1010, 0o755, 0xCA_FE, .5, 1., 1.5e-2, 3j, ...)";
   const lines = highlight(source);
@@ -237,7 +359,7 @@ Deno.test("python: numeric forms and ellipsis use literal classes", () => {
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: brackets retain rainbow depth and Unicode columns", () => {
+test("python: brackets retain rainbow depth and Unicode columns", () => {
   const source = 'π = call([{"😀": value}])';
   const [line] = highlight(source);
   const brackets = line.spans.filter((span) => span.cls === "bracket");
@@ -258,7 +380,7 @@ Deno.test("python: brackets retain rainbow depth and Unicode columns", () => {
   assertEquals(verbatim([line]), source);
 });
 
-Deno.test("python: soft keywords are keywords only where they open a statement", () => {
+test("python: soft keywords are keywords only where they open a statement", () => {
   const source = [
     "match subject:",
     "    case Point(x, y):",
@@ -315,7 +437,7 @@ Deno.test("python: soft keywords are keywords only where they open a statement",
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: soft keywords resolve across line continuations", () => {
+test("python: soft keywords resolve across line continuations", () => {
   // What follows a soft keyword settles it, and a line continuation can put
   // that on the next physical line.
   const assignment = "match  \\\n    = lambda x: x";
@@ -358,7 +480,7 @@ Deno.test("python: soft keywords resolve across line continuations", () => {
   }
 });
 
-Deno.test("python: incomplete formatted fields recover without dropping text", () => {
+test("python: incomplete formatted fields recover without dropping text", () => {
   const source = [
     'escaped = f"{{literal}}"',
     'line_break = f"{value',
@@ -377,7 +499,7 @@ Deno.test("python: incomplete formatted fields recover without dropping text", (
   assertEquals(verbatim(lines), source);
 });
 
-Deno.test("python: malformed and incomplete input stays lossless", () => {
+test("python: malformed and incomplete input stays lossless", () => {
   for (
     const source of [
       "value = 'unterminated\nnext = True",
@@ -398,7 +520,7 @@ Deno.test("python: malformed and incomplete input stays lossless", () => {
   assertEquals([...classesOf(unterminated, '"""')], ["string"]);
 });
 
-Deno.test("python: structure carries classes, functions, and their decorators", () => {
+test("python: structure carries classes, functions, and their decorators", () => {
   const source = [
     "import sys",
     "",
@@ -458,7 +580,7 @@ Deno.test("python: structure carries classes, functions, and their decorators", 
   assertEquals(store.astKinds, ["class_definition"]);
 });
 
-Deno.test("python: live file highlighting re-baselines multiline state", () => {
+test("python: live file highlighting re-baselines multiline state", () => {
   const before = 'value = """first\nsecond\n"""\n';
   const after = 'value = "first"\nsecond = True\n';
   const highlighter = pythonLanguage.createHighlighter(before);
@@ -470,7 +592,7 @@ Deno.test("python: live file highlighting re-baselines multiline state", () => {
   assertEquals(verbatim(updated), after);
 });
 
-Deno.test("python: an incremental update matches a complete re-highlight", () => {
+test("python: an incremental update matches a complete re-highlight", () => {
   const source = [
     "# café ☕ and an astral 😀",
     "import sys",
@@ -502,6 +624,8 @@ Deno.test("python: an incremental update matches a complete re-highlight", () =>
     ["def main(argv: list[str]) -> int:", "def main(argv) -> int:"],
     ["    store = Store()", "    store = Store(("],
     ["# café ☕ and an astral 😀", "# café ☕ and an astral 😀 and more"],
+    ["class Store:", "class Store:\n    size = 0"],
+    ["\n    size = 0", ""],
     ['    """Keeps items."""', '    """Keeps items'],
   ];
   const highlighter = pythonLanguage.createHighlighter(source);
@@ -519,7 +643,7 @@ Deno.test("python: an incremental update matches a complete re-highlight", () =>
   }
 });
 
-Deno.test("python: unavailable diff files use context for multiline strings", () => {
+test("python: unavailable diff files use context for multiline strings", () => {
   const diff = [
     "diff --git a/example.py b/example.py",
     "--- a/example.py",
@@ -543,7 +667,7 @@ Deno.test("python: unavailable diff files use context for multiline strings", ()
   assertEquals(verbatim(doc.lines), diff);
 });
 
-Deno.test("python: a seedless diff highlighter joins both hunk sides", () => {
+test("python: a seedless diff highlighter joins both hunk sides", () => {
   const diff = [
     "diff --git a/example.py b/example.py",
     "--- a/example.py",
@@ -569,7 +693,30 @@ Deno.test("python: a seedless diff highlighter joins both hunk sides", () => {
   assertEquals(verbatim(highlighter.update("not a diff")), "not a diff");
 });
 
-Deno.test("python: live diff edits retain complete-file multiline state", () => {
+test("python: a live diff edit without the file reads a hunk's first string as the built diff does", () => {
+  for (const [start, cls] of [[1, "docComment"], [9, "string"]] as const) {
+    const diff = [
+      "diff --git a/example.py b/example.py",
+      "--- a/example.py",
+      "+++ b/example.py",
+      `@@ -${start},3 +${start},3 @@`,
+      '-"""Old."""',
+      '+"""New."""',
+      " y = 3",
+      "",
+    ].join("\n");
+    const highlighter = createDiffHighlighter(diff);
+    const colors = () =>
+      ['"""Old."""', '"""New."""'].map((text) => [
+        ...classesOf(highlighter.lines, text),
+      ]);
+    assertEquals(colors(), [[cls], [cls]]);
+    highlighter.update(diff.replace(" y = 3", " y = 35"));
+    assertEquals(colors(), [[cls], [cls]]);
+  }
+});
+
+test("python: live diff edits retain complete-file multiline state", () => {
   const root = Deno.makeTempDirSync();
   try {
     const file = ['value = """', "new text", '"""', ""].join("\n");
@@ -602,7 +749,7 @@ Deno.test("python: live diff edits retain complete-file multiline state", () => 
   }
 });
 
-Deno.test("python: deferred diff parsing keeps old state across a rename", () => {
+test("python: deferred diff parsing keeps old state across a rename", () => {
   const root = Deno.makeTempDirSync();
   try {
     const file = ['value = """', "new text", '"""', ""].join("\n");
@@ -635,7 +782,7 @@ Deno.test("python: deferred diff parsing keeps old state across a rename", () =>
   }
 });
 
-Deno.test("python: live edits account for line shifts across later hunks", () => {
+test("python: live edits account for line shifts across later hunks", () => {
   const root = Deno.makeTempDirSync();
   try {
     const file = [

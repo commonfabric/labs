@@ -1,8 +1,13 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { join } from "@std/path";
 
 import type { HarnessTranscriptMessage } from "@commonfabric/cf-harness/contracts/transcript";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   answerReply,
@@ -378,6 +383,41 @@ describe("startLocalJobs()", () => {
     await next.stop();
   });
 
+  it("starts when a socket file left behind is gone before it can be probed", async () => {
+    const socketPath = join(dir, "jobs.sock");
+    const listener = Deno.listen({
+      transport: "unix",
+      path: join(dir, "old.sock"),
+    });
+    await Deno.rename(join(dir, "old.sock"), socketPath);
+    listener.close();
+    const probed: string[] = [];
+
+    const running = await startLocalJobs(
+      {
+        socketPath,
+        profilesPath: join(dir, "profiles.json"),
+        maxConcurrent: 1,
+        workRoot: join(dir, "runs"),
+      },
+      () => {},
+      {
+        connect: async (options) => {
+          probed.push(options.path);
+          await Deno.remove(options.path);
+          return await Deno.connect(options);
+        },
+      },
+    );
+    try {
+      expect(probed).toEqual([socketPath]);
+      expect((await Deno.lstat(socketPath)).isSocket).toBe(true);
+      expect((await call("/health")).status).toBe(200);
+    } finally {
+      await running.stop();
+    }
+  });
+
   it("admits only one concurrent starter reclaiming a stale socket", async () => {
     const listener = Deno.listen({
       transport: "unix",
@@ -609,6 +649,80 @@ describe("startLocalJobs()", () => {
 
     await expect(start().service).rejects.toThrow();
   });
+  for (
+    const [browserHost, sessions] of [
+      [{}, false],
+      [{ sessions: true }, true],
+    ] as const
+  ) {
+    it(
+      `${
+        sessions ? "lets" : "does not let"
+      } a job browse in sessions when its host ${
+        sessions ? "keeps them" : "says nothing of them"
+      }, and reads its consent only then`,
+      async () => {
+        await Deno.writeTextFile(
+          join(dir, "browse.json"),
+          JSON.stringify({ browse: { ...PROFILES.read, browserHost: true } }),
+        );
+        const ran = Promise.withResolvers<readonly string[]>();
+        const running = await startLocalJobs(
+          {
+            socketPath: join(dir, "jobs.sock"),
+            profilesPath: join(dir, "browse.json"),
+            maxConcurrent: 1,
+            workRoot: join(dir, "runs"),
+          },
+          () => {},
+          {
+            runJob: (spec): Promise<HarnessJobResult> => {
+              ran.resolve(spec.tools);
+              return Promise.resolve({ outcome: "cancelled" });
+            },
+          },
+        );
+        const client = Deno.createHttpClient({
+          proxy: { transport: "unix", path: join(dir, "jobs.sock") },
+        } as never);
+        try {
+          const token = await Deno.readTextFile(join(dir, "jobs.sock.token"));
+          const post = async (path: string, body: Record<string, unknown>) =>
+            await fetch(`http://runner${path}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${token}` },
+              body: JSON.stringify({ caller: "test", ...body }),
+              client,
+            } as never);
+          const { job } = await (await post("/jobs", {
+            profile: "browse",
+            idempotencyKey: "browse-1",
+            task: "Find the opening hours online.",
+            context: { directCommand: { person: "did:key:zPerson" } },
+            browserHost,
+          })).json();
+          const malformed = await post(`/jobs/${job.id}/messages`, {
+            idempotencyKey: "message-1",
+            message: "And tomorrow?",
+            context: { directCommand: "anything" },
+          });
+          await malformed.body?.cancel();
+
+          // A context that nobody reads is not malformed.
+          expect(malformed.status === 400).toBe(sessions);
+
+          expect((await ran.promise).includes("browser_sessions")).toBe(
+            sessions,
+          );
+          expect((await ran.promise).includes("delegate_task")).toBe(!sessions);
+        } finally {
+          client.close();
+          await running.stop();
+        }
+      },
+    );
+  }
+
   it("hosts a job's browser end to end: a client on the socket answers each operation, acknowledges a withdrawal, and is told the job closed", async () => {
     await Deno.writeTextFile(
       join(dir, "browse.json"),
@@ -660,18 +774,22 @@ describe("startLocalJobs()", () => {
           };
           await step("open");
           const opened = await host.perform({
-            action: "open",
-            url: "https://example.com",
+            operation: {
+              action: "open",
+              url: "https://example.com",
+            },
           }, options.signal);
           await step("snapshot");
           const snapshot = await host.perform({
-            action: "snapshot",
-            interactive: true,
+            operation: {
+              action: "snapshot",
+              interactive: true,
+            },
           }, options.signal);
           const abort = new AbortController();
           await step("click");
           const click = host.perform(
-            { action: "click", ref: "@e1" },
+            { operation: { action: "click", ref: "@e1" } },
             abort.signal,
           ).catch((error) => `rejected: ${error.message}`);
           await delivered;
@@ -681,7 +799,7 @@ describe("startLocalJobs()", () => {
           clickAnswer = await click;
           await step("get");
           const title = await host.perform(
-            { action: "get", kind: "title" },
+            { operation: { action: "get", kind: "title" } },
             options.signal,
           );
           return {

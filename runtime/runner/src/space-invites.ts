@@ -81,6 +81,7 @@ export type CreateSpaceInviteOptions =
     | "suggestedProfile"
     | "spaceName"
     | "issuerName"
+    | "spaceKind"
   >
   & { inviteId?: string; code?: string };
 
@@ -190,6 +191,9 @@ export class SpaceInviteClient {
       ...(options.issuerName === undefined
         ? {}
         : { issuerName: options.issuerName }),
+      ...(options.spaceKind === undefined
+        ? {}
+        : { spaceKind: options.spaceKind }),
     };
     try {
       const metadata = await this.issue(request);
@@ -214,6 +218,9 @@ export class SpaceInviteClient {
           ...(request.issuerName === undefined
             ? {}
             : { issuerName: request.issuerName }),
+          ...(request.spaceKind === undefined
+            ? {}
+            : { spaceKind: request.spaceKind }),
           ...credentials,
         },
       );
@@ -239,6 +246,9 @@ export class SpaceInviteClient {
         ...(request.issuerName === undefined
           ? {}
           : { issuerName: request.issuerName }),
+        ...(request.spaceKind === undefined
+          ? {}
+          : { spaceKind: request.spaceKind }),
       },
     });
   }

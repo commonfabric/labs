@@ -2,32 +2,23 @@
  * Rejection-path tests for the Topics mutating verbs (verb contract rule 4,
  * docs/plans/pattern-verb-contract.md: rejection is a value, never a silent
  * no-op). Every action here makes a verb throw, so the runtime errors are
- * required (`expectRuntimeErrors: 37` — exact count, so a rejection quietly
+ * required (`expectRuntimeErrors: 38` — exact count, so a rejection quietly
  * reverting to a silent return fails the suite); each assertion then verifies
  * the write did NOT land. Happy and legacy paths live in topics.test.tsx — including the UI
  * composer wrappers, whose silent guards are correct behavior (an empty draft
  * is a non-event in a composer, not a headless mutation).
  */
-import {
-  action,
-  assert,
-  type Default,
-  pattern,
-  TESTS,
-  Writable,
-} from "commonfabric";
-import Topics, { type TopicDemand } from "./main.tsx";
+import { action, assert, pattern, TESTS, Writable } from "commonfabric";
+import Topics from "./main.tsx";
 import Topic, { type TopicComment, type TopicLink } from "./topic.tsx";
 
 export default pattern(() => {
   const board = Topics({});
-  // Its list and namespace are held here so an UNNAMED topic can be filed
-  // straight into the list, past `addTopic`. Without one there is nothing a
-  // wrongly-running backfill could name, and the assertion that the namespace
-  // stayed empty would hold however the guard behaved.
-  const legacyTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const legacyNames = new Writable<Record<string, unknown>>({});
-  const legacyBoard = Topics({ topics: legacyTopics, names: legacyNames });
+  // A board whose counter is held here, so that a refused create can be
+  // shown to have taken no number, and so that the counter can be given a
+  // value that is not a count.
+  const lastNumber = new Writable<number>(0);
+  const numberingBoard = Topics({ lastNumber });
 
   // One valid signed topic on the board, so `addTopic`'s own rejections have a
   // board to leave unchanged.
@@ -35,10 +26,9 @@ export default pattern(() => {
     board.addTopic.send({ title: "Seed", agentName: "Sol" });
   });
 
-  // The child verbs are rejected on a direct instance, for the reason `setTitle`
-  // already is below: a verb lives on the topic's own interface, and the board
-  // demands a projection that carries none of them. A caller reaches a topic by
-  // its own address and calls it there, so that is where the rejection belongs.
+  // The child verbs are rejected on a topic this file composes: a verb lives
+  // on the topic's own interface, and a caller reaches a topic by its own
+  // address and calls it there, so that is where the rejection belongs.
   // The number cell is held so the refused `recordName` below can be shown not
   // to have written it, at the durable input rather than through the
   // publication derived from it.
@@ -58,24 +48,21 @@ export default pattern(() => {
   const action_add_unsigned_topic = action(() => {
     board.addTopic.send({ title: "Unsigned", agentName: "   " });
   });
-  const action_add_blank_legacy_agent = action(() => {
-    legacyBoard.addTopic.send({ title: "must not land", agentName: " " });
+  const action_add_unsigned_on_the_numbering_board = action(() => {
+    numberingBoard.addTopic.send({ title: "must not land", agentName: " " });
   });
 
-  // One unnumbered topic, filed straight into the list past `addTopic` — the
-  // state a board from before the namespace holds its topics in. Without it
-  // there is nothing a wrongly-running backfill could number, and the
-  // assertion that the namespace stayed empty would hold however the guard
-  // behaved.
-  const action_file_an_unnamed_topic = action(() => {
-    legacyTopics.push(Topic({ title: "Unnamed", createdAt: 1 }));
+  // addTopic: a counter that is not a non-negative integer. The create reads
+  // the counter for the topic's number, so it fails the call and files
+  // nothing, and it leaves the counter as it found it.
+  const action_set_a_negative_counter = action(() => {
+    lastNumber.set(-1);
   });
-
-  // backfillNames: blank agentName. It writes the namespace rather than a
-  // topic's content, and it is signed on the same terms — a run nobody signed
-  // is a mutation nobody is accountable for.
-  const action_backfill_unsigned = action(() => {
-    legacyBoard.backfillNames.send({ agentName: "   " });
+  const action_set_a_fractional_counter = action(() => {
+    lastNumber.set(1.5);
+  });
+  const action_add_on_a_broken_counter = action(() => {
+    numberingBoard.addTopic.send({ title: "must not land", agentName: "Sol" });
   });
 
   // One topic that already stores a number, for `recordName`'s permanence
@@ -181,10 +168,8 @@ export default pattern(() => {
     (seedTopic.setBody as any).send({ body: "unsigned body" });
   });
 
-  // setTitle: blank title; blank agentName. On a direct instance, because the
-  // verb lives on the direct interface rather than the shared projection —
-  // and unlike its elders, a MISSING agentName is as rejected as a blank one:
-  // the verb postdates the unsigned-caller era and carries no legacy path.
+  // setTitle: blank title; blank agentName, on a topic this file composes. A
+  // missing agentName is rejected as a blank one is.
   const directTopic = Topic({ title: "Keep this title" });
   // A reference is not enough: it must reference one of THIS topic's own
   // records. A cell that reads back as an object satisfies "is a reference"
@@ -413,19 +398,22 @@ export default pattern(() => {
     seedTopic.body === ""
   );
 
-  const assert_legacy_board_empty = assert(() => legacyBoard.topicCount === 0);
+  const assert_numbering_board_empty = assert(() =>
+    numberingBoard.topicCount === 0
+  );
 
-  // The refused backfill wrote no number, which is the half a throw alone does
-  // not prove: the verb rejects before it reaches the namespace. The board
-  // holds one unnumbered topic, so a backfill that ran would write `1` into
-  // the namespace and the table would name it. Removing the verb's guard reds
-  // every clause here: the count moves only if the create's rejection also
-  // stopped landing, the namespace gains the key the run wrote, and the table
-  // follows the namespace.
-  const assert_unnamed_topic_went_unnamed = assert(() =>
-    legacyBoard.topicCount === 1 &&
-    Object.keys(legacyNames.get()).length === 0 &&
-    (legacyBoard.namesTable ?? []).length === 0
+  // The unsigned create is refused before it takes a number.
+  const assert_refused_create_took_no_number = assert(() =>
+    numberingBoard.topicCount === 0 && lastNumber.get() === 0
+  );
+
+  // A create on a counter that is not a count files no topic and writes no
+  // number: the counter holds the value the test gave it.
+  const assert_negative_counter_filed_nothing = assert(() =>
+    numberingBoard.topicCount === 0 && lastNumber.get() === -1
+  );
+  const assert_fractional_counter_filed_nothing = assert(() =>
+    numberingBoard.topicCount === 0 && lastNumber.get() === 1.5
   );
 
   // Each refused `recordName` left the stored number as it was: the topic that
@@ -440,11 +428,11 @@ export default pattern(() => {
 
   return {
     // Every rejection below MUST surface as a thrown handler error —
-    // thirty-seven throwing actions, thirty-seven runtime errors. The exact count
-    // means a
-    // single verb quietly reverting to a silent early-return fails this suite;
-    // the no-write assertions then prove the throw also blocked the write.
-    expectRuntimeErrors: 37,
+    // thirty-eight throwing actions, thirty-eight runtime errors. The exact
+    // count means a single verb quietly reverting to a silent early-return
+    // fails this suite; the no-write assertions then prove the throw also
+    // blocked the write.
+    expectRuntimeErrors: 38,
     [TESTS]: [
       { action: action_seed_topic },
       { assertion: assert_seeded },
@@ -452,11 +440,15 @@ export default pattern(() => {
       { assertion: assert_board_unchanged },
       { action: action_add_unsigned_topic },
       { assertion: assert_board_unchanged },
-      { action: action_add_blank_legacy_agent },
-      { assertion: assert_legacy_board_empty },
-      { action: action_file_an_unnamed_topic },
-      { action: action_backfill_unsigned },
-      { assertion: assert_unnamed_topic_went_unnamed },
+      { action: action_add_unsigned_on_the_numbering_board },
+      { assertion: assert_numbering_board_empty },
+      { assertion: assert_refused_create_took_no_number },
+      { action: action_set_a_negative_counter },
+      { action: action_add_on_a_broken_counter },
+      { assertion: assert_negative_counter_filed_nothing },
+      { action: action_set_a_fractional_counter },
+      { action: action_add_on_a_broken_counter },
+      { assertion: assert_fractional_counter_filed_nothing },
       { action: action_record_non_name },
       { action: action_record_second_number },
       { assertion: assert_numbers_unwritten },

@@ -316,11 +316,7 @@ function replaceMaterializedCellValueAtPath(
   path: readonly (string | number)[],
   value: unknown,
 ): unknown {
-  while (isCell(current) && !isStream(current)) {
-    const next = current.get();
-    if (next === current) break;
-    current = next;
-  }
+  while (isCell(current) && !isStream(current)) current = current.get();
   if (path.length === 0) return value;
 
   const [segment, ...remaining] = path;
@@ -941,11 +937,7 @@ export function materializedValueAtPath(
 ): unknown {
   let current = root;
   const followCell = (): void => {
-    while (isCell(current) && !isStream(current)) {
-      const next = current.get();
-      if (next === current) break;
-      current = next;
-    }
+    while (isCell(current) && !isStream(current)) current = current.get();
   };
   for (const segment of path) {
     followCell();
@@ -1090,11 +1082,12 @@ export function currentValuePathContracts(
   active = new WeakSet<object>(),
 ): PathSchemaContract[] {
   const contract = resolvePathSchemaContract(unresolved);
+  const { schema, root } = contract;
+  // A boolean schema is every child's contract as it stands.
+  if (!isObjectOrArray(schema)) return [contract];
   try {
     return linkPathContracts([contract], [segment]);
   } catch (originalError) {
-    const { schema, root } = contract;
-    if (!isObjectOrArray(schema)) throw originalError;
     if (active.has(schema)) {
       throw new Error("recursive correlated write schema cannot be localized");
     }
@@ -3401,6 +3394,8 @@ function validateDurableSourceRoots(
 
   for (const group of groups) {
     const schemaView = group.cell.asSchema(group.root).get();
+    // The schema view is present, so the root itself is never reported as a
+    // missing alias.
     let candidate = omitMissingProjectionAliases(
       group.cell.asSchema(undefined).get(),
       group.cell.getRawUntyped(),
@@ -3411,7 +3406,6 @@ function validateDurableSourceRoots(
       group.paths,
       acceptOpaqueValue,
     );
-    if (candidate === MISSING_PROJECTION_ALIAS) candidate = undefined;
     for (const path of group.paths) {
       candidate = replaceMaterializedValueAtPath(candidate, path, nextValue);
     }
@@ -4109,19 +4103,11 @@ class PiecePropIo implements PieceCellIo {
             // server-derived-late sibling race the ruling closed.
             for (let depth = writePath.length - 1; depth >= 0; depth--) {
               const ancestorPath = writePath.slice(0, depth);
-              let ancestorContracts:
-                | ReturnType<typeof linkPathContracts>
-                | undefined;
-              try {
-                ancestorContracts = linkPathContracts(
-                  [{ schema, root: schema }],
-                  ancestorPath,
-                );
-              } catch {
-                // Undecomposable (correlated anyOf): the whole-result
-                // fallback branch below owns those paths.
-                continue;
-              }
+              // Every prefix of a path that decomposed decomposes too.
+              const ancestorContracts = linkPathContracts(
+                [{ schema, root: schema }],
+                ancestorPath,
+              );
               for (const contract of ancestorContracts) {
                 const ancestorSchema = contract.schema;
                 if (
@@ -4467,6 +4453,22 @@ export class PieceController<T = unknown> {
   }
 
   /**
+   * Loads the piece's result under the schema this controller reads it by.
+   * `PiecesController.get()` loads the piece's document, its name and its
+   * argument document, and none of the documents the result links to, and
+   * the operations that judge a source or an input against what the piece
+   * holds read the result, and what it links to, in place: a
+   * compatibility review reads the stored values the candidate would have to
+   * accept. Those operations load it here first.
+   */
+  async #loadResult(): Promise<void> {
+    // Through a view of its own, so that it is a load of the result and no
+    // step of the refresh an operation makes of the controller's cell after
+    // it commits.
+    await this.#cell.asSchema(this.#cell.schema).sync();
+  }
+
+  /**
    * Helper for the meta reads below, which is the piece cell with no schema.
    * A meta read registers a load of the document under the reading cell's
    * schema, and this cell's is the pattern's result schema, so a read
@@ -4515,6 +4517,7 @@ export class PieceController<T = unknown> {
   }
 
   async setInput(input: object): Promise<void> {
+    await this.#loadResult();
     const mutationVersion = ++this.#mutationVersion;
     await this.#runMutation(mutationVersion, async () => {
       while (true) {
@@ -4582,7 +4585,7 @@ export class PieceController<T = unknown> {
             // source update, retry against the durable winner instead of
             // reporting a stale contract failure.
             await this.#cell.sync();
-            const currentRef = getPatternIdentityRef(this.#cell);
+            const currentRef = getPatternIdentityRef(this.#metaView());
             if (
               currentRef !== undefined &&
               (currentRef.identity !== ref.identity ||
@@ -4888,7 +4891,7 @@ export class PieceController<T = unknown> {
     | { status: "current" }
   > {
     const previousRef = previous.ref;
-    const revisions = getPieceSourceRevisions(this.#cell);
+    const revisions = getPieceSourceRevisions(this.#metaView());
     // A piece with no source history and no origin predates both, and its
     // space may hold no source for what it runs. It takes the transition's
     // displaced-identity arm, as it does under `setPattern`. A piece that
@@ -4980,18 +4983,19 @@ export class PieceController<T = unknown> {
       }
     }
 
+    // Source the origin offers failing to compile, or exporting no pattern,
+    // is the origin's failure; retained source doing so is not.
     let candidate: Pattern;
     try {
       candidate = await compileProgram(this.#pieces, program);
     } catch (error) {
-      // Source the origin offers failing to compile is the origin's failure;
-      // retained source failing to is not.
       throw origin === null ? error : originFailure(error);
     }
     const candidateRef = this.#pieces.runtime.patternManager
       .getArtifactEntryRef(candidate);
     if (candidateRef === undefined) {
-      throw new Error("the candidate source has no pattern identity");
+      const error = new Error("the candidate source has no pattern identity");
+      throw origin === null ? error : originFailure(error);
     }
     // Only an origin says when what it serves was released; a restore
     // adopts retained source, which no deployment is serving.
@@ -5131,6 +5135,7 @@ export class PieceController<T = unknown> {
       served?: { actingUser: string };
     } = {},
   ): Promise<PieceSourceActionResult> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5504,6 +5509,7 @@ export class PieceController<T = unknown> {
       expectedRevision?: string | null;
     } = {},
   ): Promise<PieceSourcePreparation> {
+    await this.#loadResult();
     if (!isPieceSourceAction(action)) {
       throw new Error("unsupported piece source action");
     }
@@ -5541,6 +5547,7 @@ export class PieceController<T = unknown> {
   async checkPattern(
     program: RuntimeProgram,
   ): Promise<PatternCompatibilityReport> {
+    await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false });
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
@@ -5649,6 +5656,7 @@ export class PieceController<T = unknown> {
     options?: PatternUpdateOptions,
     knownCandidateIdentity?: string,
   ): Promise<PatternUpdateReceipt> {
+    await this.#loadResult();
     const origin = options?.origin === undefined ? null : acceptEnteredOrigin(
       this.#pieces.runtime,
       this.#pieces.getSpace(),
@@ -6198,6 +6206,7 @@ function systemRoute(
   try {
     classified = classifyOrigin(pieces.runtime, pieces.getSpace(), origin);
   } catch (error) {
+    // An origin classifyOrigin refuses names no route.
     if (error instanceof PieceOriginError) return undefined;
     throw error;
   }
@@ -6234,8 +6243,10 @@ function systemRoute(
  * not commits: a deployment whose patterns route served source its gate never
  * judged is trusted for it here, as the automatic update from the origin
  * trusts it.
+ *
+ * @internal Exported for focused release-gate tests.
  */
-async function isGatedReleaseStep(
+export async function isGatedReleaseStep(
   pieces: PiecesController,
   running: { identity: string; symbol: string },
   piece: Cell<unknown>,

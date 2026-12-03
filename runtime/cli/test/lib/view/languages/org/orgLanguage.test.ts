@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import {
@@ -8,6 +7,7 @@ import {
 import { orgLanguage } from "../../../../../lib/view/languages/org/language.ts";
 import { shellLanguage } from "../../../../../lib/view/languages/shell/language.ts";
 import type { Line, TokenClass } from "../../../../../lib/view/model.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 // Source blocks are colored through their languages' synchronous entry
 // points, which show plain text until the language's parser has loaded.
@@ -377,6 +377,15 @@ describe("orgLanguage", () => {
     expect(spansOf(source, 6)).toEqual([["echo plain", "string"]]);
     expect(spansOf(source, 9)).toEqual([["echo plain", "string"]]);
     expect(verbatim(lines)).toBe(source);
+
+    // An empty line inside a comment is colored as the comment.
+    const commented = "#+begin_src ts\n/* a\n\nb */\n\nc\n#+end_src";
+    expect([1, 2, 3, 4].map((line) => spansOf(commented, line))).toEqual([
+      [["/* a", "comment"]],
+      [["", "comment"]],
+      [["b */", "comment"]],
+      [],
+    ]);
 
     // A language that is not text, and a body of blank lines, stay literal.
     const binary = "#+begin_src binary\nff 00\n#+end_src";

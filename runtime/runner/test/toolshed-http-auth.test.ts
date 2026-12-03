@@ -1,8 +1,8 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { sha256 } from "@commonfabric/content-hash";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
+import { describe, it } from "@commonfabric/test-support/test";
 import {
   FIRST_PARTY_HTTP_AUTH_HEADERS,
   isProtectedToolshedFirstPartyRoute,
@@ -116,6 +116,40 @@ describe("first-party toolshed HTTP request proofs", () => {
       new URL("http://toolshed.test/api/agent-tools/not-protected"),
       "POST",
     )).toBe(false);
+    for (const method of ["GET", "POST"]) {
+      expect(isProtectedToolshedFirstPartyRoute(
+        new URL("http://toolshed.test/api/ai/img?prompt=cat"),
+        method,
+      )).toBe(true);
+    }
+    expect(isProtectedToolshedFirstPartyRoute(
+      new URL("http://toolshed.test/api/ai/img"),
+      "DELETE",
+    )).toBe(false);
+    expect(isProtectedToolshedFirstPartyRoute(
+      new URL("http://toolshed.test/api/ai/llm"),
+      "POST",
+    )).toBe(false);
+  });
+
+  it("identifies the protected routes of voice transcription and link previews", () => {
+    const admits = (path: string, method: string) =>
+      isProtectedToolshedFirstPartyRoute(
+        new URL(path, "http://toolshed.test"),
+        method,
+      );
+
+    expect(admits("/api/ai/voice/transcribe", "POST")).toBe(true);
+    expect(admits("/api/ai/voice/transcribe?response_type=text", "POST"))
+      .toBe(true);
+    expect(admits("/api/link-preview/https%3A%2F%2Fa.example", "GET"))
+      .toBe(true);
+
+    expect(admits("/api/ai/voice/transcribe", "GET")).toBe(false);
+    expect(admits("/api/ai/voice/transcribe/more", "POST")).toBe(false);
+    expect(admits("/api/link-preview/", "GET")).toBe(false);
+    expect(admits("/api/link-preview/x", "POST")).toBe(false);
+    expect(admits("/api/link-preview/../ai/llm", "GET")).toBe(false);
   });
 
   it("identifies the toolshed API origin", () => {
@@ -311,6 +345,33 @@ describe("first-party toolshed HTTP request proofs", () => {
         body: "{}",
       }),
     );
+  });
+
+  it("accepts a proof that names the server's public origin, and no other", async () => {
+    const path = "/api/agent-tools/web-search?q=1";
+    const signed = await signedRequest(`https://public.test${path}`, {
+      method: "POST",
+      body: "{}",
+    });
+    const arrived = () =>
+      new Request(`http://127.0.0.1:8007${path}`, {
+        method: "POST",
+        headers: signed.headers,
+        body: "{}",
+      });
+    const verify = (publicOrigin?: string) =>
+      verifyFirstPartyHttpRequest({
+        request: arrived(),
+        publicOrigin: publicOrigin === undefined
+          ? undefined
+          : new URL(publicOrigin),
+        nowSeconds: NOW_SECONDS,
+      });
+
+    expect((await verify("https://public.test")).userDid).toBe(signer.did());
+    await expect(verify()).rejects.toThrow();
+    await expect(verify("https://other.test")).rejects.toThrow();
+    await expect(verify("https://public.test:8443")).rejects.toThrow();
   });
 
   it("rejects a tampered path", async () => {

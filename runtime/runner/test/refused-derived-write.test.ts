@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { Identity } from "@commonfabric/identity";
@@ -8,6 +7,12 @@ import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { defer } from "@commonfabric/async/defer";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { ACLManager } from "../src/acl-manager.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
@@ -266,6 +271,25 @@ describe("refused derived write", () => {
       .toEqual({ value: 4, confirmed: false });
     expect(readConfirmed(readerRuntime, space, (tx) => source.withTx(tx).get()))
       .toMatchObject({ value: 2, confirmed: true });
+  });
+
+  it("reports a kept value as one the store never held, beside the source it was computed from as one it held", async () => {
+    const { readerRuntime, space, derived } = await readerDerives(
+      2,
+      (n: number) => n * 2,
+      { experimental: { localFold: true } },
+    );
+    const source = readerRuntime.getCell<number>(space, "source");
+    await source.sync();
+    const { replica } = readerRuntime.storageManager.open(space);
+
+    expect(derived.get()).toBe(4);
+    expect(
+      replica.holdsStoredValue?.(derived.getAsNormalizedFullLink().id),
+    ).toBe(false);
+    expect(
+      replica.holdsStoredValue?.(source.getAsNormalizedFullLink().id),
+    ).toBe(true);
   });
 
   it("stores the whole document written over a kept value once the principal may write", async () => {

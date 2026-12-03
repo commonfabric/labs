@@ -1,10 +1,10 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { fromFileUrl, toFileUrl } from "@std/path";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { Identity } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
+import { describe, it } from "@commonfabric/test-support/test";
 import { type ACL, aclDocId } from "../acl.ts";
 import {
   createInviteCredentials,
@@ -62,6 +62,7 @@ async function fixture() {
       suggestedProfile?: InviteProfileSuggestion;
       spaceName?: string;
       issuerName?: string;
+      spaceKind?: string;
     } = {},
   ) => {
     const credentials = createInviteCredentials();
@@ -1111,6 +1112,110 @@ describe("invites", () => {
           "invite-id-unavailable",
         );
       }
+    } finally {
+      await f.close();
+    }
+  });
+  it("shows the kind its issuer names the space as, beside the names", async () => {
+    const f = await fixture();
+    try {
+      const invite = f.create({
+        spaceName: "Garden plans",
+        spaceKind: "fabrichat-room",
+      });
+      const preview = { inviteId: invite.inviteId, code: invite.code };
+      expect(f.run({ operation: "preview", body: preview }, f.guest)).toEqual({
+        access: "READ",
+        spaceName: "Garden plans",
+        spaceKind: "fabrichat-room",
+      });
+      // Its redeemer reads the kind once the invitation is used up, as the
+      // names are read.
+      f.run({ operation: "redeem", body: invite }, f.guest);
+      expect(f.run({ operation: "preview", body: preview }, f.guest))
+        .toMatchObject({ spaceKind: "fabrichat-room" });
+    } finally {
+      await f.close();
+    }
+  });
+  it("refuses a malformed or oversized space kind", async () => {
+    const f = await fixture();
+    try {
+      const { maxKindLength } = SPACE_INVITE_CAPABILITY.preview;
+      expect(maxKindLength).toBe(32);
+      for (
+        const kind of [
+          "",
+          "Room",
+          "fabrichat_room",
+          "-room",
+          "room-",
+          "a".repeat(maxKindLength + 1),
+        ]
+      ) {
+        expect(() => f.create({ spaceKind: kind })).toThrow("invalid-request");
+      }
+      f.create({ spaceKind: "a".repeat(maxKindLength) });
+      expect(f.run({ operation: "list", body: {} })).toHaveLength(1);
+      const body = {
+        inviteId: "A".repeat(22),
+        codeVerifier: "B".repeat(43),
+        access: "READ",
+        ttlSeconds: 60,
+      };
+      expect(parseInviteOperation("create", { ...body, spaceKind: "loom" }))
+        .toEqual({ operation: "create", body: { ...body, spaceKind: "loom" } });
+      expect(parseInviteOperation("create", { ...body, spaceKind: 7 }))
+        .toBeNull();
+    } finally {
+      await f.close();
+    }
+  });
+  it("treats an identical issuance retry with its kind as the same invitation and refuses a changed kind", async () => {
+    const f = await fixture();
+    try {
+      const invite = f.create({ spaceKind: "loom" });
+      expect(f.run({ operation: "create", body: invite.request })).toEqual(
+        invite.result,
+      );
+      const { spaceKind: _, ...withoutKind } = invite.request;
+      for (
+        const request of [
+          withoutKind,
+          { ...invite.request, spaceKind: "fabrichat-room" },
+        ]
+      ) {
+        expect(() => f.run({ operation: "create", body: request })).toThrow(
+          "invite-id-unavailable",
+        );
+      }
+    } finally {
+      await f.close();
+    }
+  });
+  it("previews an invitation kept before previews named a kind as naming none, and keeps kinds after", async () => {
+    const f = await fixture();
+    try {
+      const earlier = f.create({ spaceName: "Garden plans" });
+      // The table as a store made before the kind holds it.
+      f.engine.database.exec(
+        "ALTER TABLE space_invite_previews DROP COLUMN spaceKind",
+      );
+      await f.reopen();
+      const later = f.create({ spaceKind: "fabrichat-room" });
+      const look = (invite: { inviteId: string; code: string }) =>
+        f.run({
+          operation: "preview",
+          body: { inviteId: invite.inviteId, code: invite.code },
+        }, f.guest);
+      expect(look(earlier)).toEqual({
+        access: "READ",
+        spaceName: "Garden plans",
+      });
+      expect(look(later)).toEqual({
+        access: "READ",
+        spaceKind: "fabrichat-room",
+      });
     } finally {
       await f.close();
     }

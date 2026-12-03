@@ -39,8 +39,16 @@ export type BuiltinToolId =
   | "loom_profile"
   | "list_commands"
   | "run_command"
+  | "pattern_preview"
   | "report_progress"
-  | "submit_result";
+  | "submit_result"
+  | "browser_sessions"
+  | "browser_act"
+  | "ask_agent"
+  | "loom_search_released"
+  | "browse"
+  | "page"
+  | "answer";
 
 export const DEFAULT_PARENT_TOOL_IDS = [
   "bash",
@@ -79,6 +87,44 @@ const PIECE_SOURCE_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
 );
 
 /**
+ * The tools of the browsing subagents: the research agent's browser, the
+ * logged-in agent's view of its page, and the answer every one finishes with.
+ * A page reaches only a subagent, so no parent surface offers them.
+ */
+export const BROWSING_SUBAGENT_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
+  ["browse", "page", "answer"] as const,
+);
+
+/**
+ * The main agent's browsing tools, which exist only in a run that has a
+ * browser host's sessions to manage. None of them reads a page.
+ * `loom_search_released` needs a command host as well.
+ */
+export const BROWSING_MAIN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
+  [
+    "browser_sessions",
+    "browser_act",
+    "ask_agent",
+    "loom_search_released",
+  ] as const,
+);
+
+/**
+ * The only tools a run with browser sessions may hold. None reaches the web
+ * outside a session, and none reads the person's data but
+ * `loom_search_released`. So none runs in the sandbox or touches its files,
+ * through which a run reaches a host's mounted directories and the queue of
+ * its data broker, with or without a network.
+ */
+export const BROWSING_RUN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
+  ...BROWSING_MAIN_TOOL_IDS,
+  ...BROWSING_SUBAGENT_TOOL_IDS,
+  "finish_task",
+  "report_progress",
+  "submit_result",
+]);
+
+/**
  * Tools no parent surface may offer, whatever its backing and whoever asks.
  *
  * Source enters the context that revises a piece and no other: a parent that
@@ -92,8 +138,10 @@ const PIECE_SOURCE_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
  * parent: a tool added here is refused by name at each of those surfaces
  * rather than silently absent from one of them.
  */
-export const SUBAGENT_ONLY_TOOL_IDS: ReadonlySet<BuiltinToolId> =
-  PIECE_SOURCE_TOOL_IDS;
+export const SUBAGENT_ONLY_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set([
+  ...PIECE_SOURCE_TOOL_IDS,
+  ...BROWSING_SUBAGENT_TOOL_IDS,
+]);
 
 /** Whether `toolId` is one a parent surface may never offer. */
 export const isSubagentOnlyToolId = (toolId: string): boolean =>
@@ -232,11 +280,17 @@ export interface HarnessToolBackingAvailability {
   /** Whether the run was configured with a structured-result schema. */
   structuredResultAvailable?: boolean;
 
+  /** Whether this root job owns a pattern preview. */
+  previewAvailable?: boolean;
+
   /** Whether the host supplied a milestone return channel. */
   progressAvailable?: boolean;
 
   /** Whether the host opted this run in to asking the client to act. */
   clientActionsAvailable?: boolean;
+
+  /** Whether the run manages a browser host's sessions as the main agent. */
+  browsingAvailable?: boolean;
 }
 
 /** The gated tools this run cannot back, and so does not offer. */
@@ -265,8 +319,13 @@ export const withheldToolIds = (
     ...(availability.structuredResultAvailable
       ? []
       : STRUCTURED_RESULT_TOOL_IDS),
+    ...(availability.previewAvailable ? [] : ["pattern_preview" as const]),
     ...(availability.progressAvailable ? [] : ["report_progress" as const]),
     ...(availability.clientActionsAvailable ? [] : CLIENT_ACTION_TOOL_IDS),
+    ...(availability.browsingAvailable ? [] : BROWSING_MAIN_TOOL_IDS),
+    ...(availability.browsingAvailable && availability.loomCommandsAvailable
+      ? []
+      : ["loom_search_released" as const]),
   ]);
 
 /**
@@ -302,6 +361,7 @@ export const parentToolIdsForBacking = (
       : []),
     ...(availability.progressAvailable ? ["report_progress" as const] : []),
     ...(availability.clientActionsAvailable ? CLIENT_ACTION_TOOL_IDS : []),
+    ...(availability.browsingAvailable ? BROWSING_MAIN_TOOL_IDS : []),
   ].filter((toolId, index, ids) =>
     !withheld.has(toolId) && ids.indexOf(toolId) === index
   );

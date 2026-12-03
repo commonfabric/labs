@@ -204,11 +204,11 @@ Design notes: the "hi-fi → lo-fi pump" in the enricher-ecosystem PRD
   explicit JSON schema in the strict form (no extra properties, every property
   required), which strict providers such as OpenAI's structured outputs take.
 
-**Layout.** `lofi-inductor.tsx` holds the state, the verbs, and the judgements
-(`rows`, `summary`, `heldOutF1`, `rewrite`, `poolOffer`, and each item's
-wording, `verdictsOf`), and lays out five sub-patterns in sibling files, in the
-order a person works through them. Each takes the values it shows and the
-streams it sends:
+**Layout.** `main.tsx` holds the state, the verbs, and the judgements (`rows`,
+`summary`, `heldOutF1`, `rewrite`, `poolOffer`, and each item's wording,
+`verdictsOf`), and lays out five sub-patterns in sibling files, in the order a
+person works through them. Each takes the values it shows and the streams it
+sends:
 
 - `items-card.tsx`: the add-an-item box, whose draft is per session, then each
   item with its labels, a surprise in the error tone, a "held out" badge, and a
@@ -326,7 +326,7 @@ store of its own first can publish them later, since what a handler writes from
 its event does not carry the event's label. The test asserts both as they stand,
 to flip when top/3175 is fixed.
 
-**Cuts** (both approved by Alex, 2026-11-16):
+**Cuts:**
 
 1. _Distinct people._ The trusted function counts distinct contributor
    principals, as the pool's one writer stamped them from the runtime, not

@@ -84,6 +84,33 @@ function walkOnce(
   }, schema);
 }
 
+/**
+ * Walks the root document of `docs` under `schema` once in slices, as a
+ * query whose walk gives up the thread does, pausing where `pause` says.
+ */
+function walkOnceInSlices(
+  store: Map<string, Revision<State>>,
+  docs: Record<string, FabricValue>,
+  schema: JSONSchema,
+  pause: () => boolean,
+): void {
+  const traverser = new SchemaObjectTraverser(
+    new ExtendedStorageTransaction(
+      new ManagedStorageTransaction(new StoreObjectManager(store)),
+    ),
+    { path: ["value"], schema },
+    createDefaultTraversalContext(
+      { principal: "did:test:alice", sessionId: "session-1" },
+      true,
+    ),
+  );
+  const slices = traverser.traverseInSlices({
+    address: { space: SPACE, id: ROOT, type: TYPE, path: ["value"] },
+    value: docs[ROOT],
+  }, pause);
+  while (!slices.next().done);
+}
+
 /** A list of `rows` rows, each a document holding three child documents. */
 function listDocs(rows: number): Record<string, FabricValue> {
   const docs: Record<string, FabricValue> = {};
@@ -124,6 +151,29 @@ function linkedPropDocs(count: number): Record<string, FabricValue> {
     "anyOf links: VDOM list of 200 rows, 800 linked children (query walk)",
     { group: "anyOf links" },
     () => walkOnce(store, docs, rendererVDOMSchema, true),
+  );
+  Deno.bench(
+    "anyOf links: VDOM list of 200 rows, 800 linked children (query walk in slices, never pausing)",
+    { group: "anyOf links" },
+    () => walkOnceInSlices(store, docs, rendererVDOMSchema, () => false),
+  );
+  Deno.bench(
+    "anyOf links: VDOM list of 200 rows, 800 linked children (query walk in slices of 16 ms)",
+    { group: "anyOf links" },
+    () => {
+      let sliceStart = performance.now();
+      walkOnceInSlices(store, docs, rendererVDOMSchema, () => {
+        const now = performance.now();
+        if (now - sliceStart < 16) return false;
+        sliceStart = now;
+        return true;
+      });
+    },
+  );
+  Deno.bench(
+    "anyOf links: VDOM list of 200 rows, 800 linked children (query walk in slices, pausing at every position)",
+    { group: "anyOf links" },
+    () => walkOnceInSlices(store, docs, rendererVDOMSchema, () => true),
   );
 }
 

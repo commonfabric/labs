@@ -823,6 +823,26 @@ class Client {
     assert(response.ok !== undefined, JSON.stringify(response));
     return statement;
   }
+  /**
+   * Opens a session as `signer` and returns the router's reply, signing for
+   * `seconds` each time the router holds the open for another signature.
+   */
+  async open(space: string, signer: Identity, seconds = 60) {
+    const id = this.send({
+      type: "session.open",
+      space,
+      principal: signer.did(),
+      session: {},
+    });
+    for (;;) {
+      const message = await this.take((m) =>
+        m.requestId === id ||
+        m.type === "connection/challenge" && m.principal === signer.did()
+      );
+      if (message.requestId === id) return message;
+      await this.authenticate(signer, seconds, false, message);
+    }
+  }
   close() {
     this.ws.terminate();
   }
@@ -1929,15 +1949,10 @@ finally:
   });
   assert(short.ok);
   await expiring.take((m) => m.type === "session/revoked");
-  const held = expiring.send({
-    type: "session.open",
-    space: spaces[0],
-    principal: alice.did(),
-    session: {},
-  });
-  const pushed = await expiring.take((m) => m.type === "connection/challenge");
-  await expiring.authenticate(alice, 60, false, pushed);
-  assert((await expiring.take((m) => m.requestId === held)).ok);
+  const beforeRenewal = expiring.sequence;
+  expect(await expiring.open(spaces[0], alice)).toHaveProperty("ok.sessionId");
+  // The open and one `connection.auth`.
+  assertEquals(expiring.sequence - beforeRenewal, 2);
   pass(
     "lease expiry revokes sessions and pushed challenge renewal releases a held open",
   );
@@ -2184,12 +2199,7 @@ finally:
       try {
         await c.start();
         await c.authenticate(signerFor(index), 300, true);
-        const r = await c.request({
-          type: "session.open",
-          space: spaces[index],
-          principal: signerFor(index).did(),
-          session: {},
-        });
+        const r = await c.open(spaces[index], signerFor(index), 300);
         if (r.ok !== undefined) {
           return {
             client: c,
@@ -2464,20 +2474,12 @@ finally:
     })).ok !== undefined,
   );
   // Bob signed before toolshed 1 relinked, so he signs again before opening there.
-  const heldOpen = otherShed.send({
-    type: "session.open",
-    space: spaces[1],
-    principal: bob.did(),
-    session: {},
-  });
-  const pushedChallenge = await otherShed.take(
-    (m) => m.type === "connection/challenge",
+  const beforeOpen = otherShed.sequence;
+  expect(await otherShed.open(spaces[1], bob, 300)).toHaveProperty(
+    "ok.sessionId",
   );
-  await otherShed.authenticate(bob, 300, false, pushedChallenge);
-  assert(
-    (await otherShed.take((m) => m.requestId === heldOpen)).ok !==
-      undefined,
-  );
+  // The open and one `connection.auth`.
+  assertEquals(otherShed.sequence - beforeOpen, 2);
   pass(
     "other clients stay connected and sign again before opening on the relinked toolshed",
   );

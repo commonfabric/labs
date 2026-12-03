@@ -1,3 +1,8 @@
+import type { PreviewService } from "./sandbox/preview-service.ts";
+import type {
+  PatternPreviewInput,
+  PatternPreviewOutput,
+} from "./tools/pattern-preview.ts";
 import type {
   LoomAuthoringToolOutput,
   LoomComposeToolInput,
@@ -32,6 +37,26 @@ import type {
   SubmitResultInput,
   SubmitResultOutput,
 } from "./tools/submit-result.ts";
+import type { AnswerToolInput, AnswerToolOutput } from "./tools/answer.ts";
+import type {
+  AskAgentToolInput,
+  AskAgentToolOutput,
+} from "./tools/ask-agent.ts";
+import type { BrowseToolInput } from "./tools/browse.ts";
+import type {
+  BrowserActToolInput,
+  BrowserActToolOutput,
+} from "./tools/browser-act.ts";
+import type { BrowsingToolOutput } from "./tools/browsing-backend.ts";
+import type {
+  BrowserSessionsToolInput,
+  BrowserSessionsToolOutput,
+} from "./tools/browser-sessions.ts";
+import type {
+  LoomSearchReleasedToolInput,
+  LoomSearchReleasedToolOutput,
+} from "./tools/loom-search-released.ts";
+import type { PageToolInput } from "./tools/page.ts";
 import {
   dirname,
   join as joinHostPath,
@@ -75,6 +100,12 @@ import {
 import type { HarnessResearchRunner } from "./research/runner.ts";
 import type { HarnessToolContext } from "./tools/types.ts";
 import type { HarnessBrowserHost } from "./contracts/browser-host.ts";
+import type { BrowsingAccess } from "./browsing/access.ts";
+import type {
+  BrowsingAgentOutcome,
+  BrowsingAgentSpec,
+} from "./browsing/agents.ts";
+import { browsingCheckerFamilies } from "./browsing/checkers.ts";
 import type { HarnessDocsCorpusRecord } from "./contracts/docs-corpus.ts";
 import {
   type HarnessResearchHandleValue,
@@ -231,6 +262,7 @@ import {
 import type { HarnessTaskClassification } from "./task-classification.ts";
 import {
   assertRunscCfcPolicyForMode,
+  canonicalHostPath,
   resolveRunscSandboxConfig,
   type RunscNetworkMode,
   type RunscSandboxConfig,
@@ -258,6 +290,10 @@ import {
   ACQUIRED_SKILL_MOUNT_PATH,
   AcquiredSkillDirectoryReadableError,
 } from "./skills/acquired-skill-mount.ts";
+import {
+  sandboxPathsUnderMounts,
+  sealedSkillScriptRunscConfig,
+} from "./skills/sealed-script-sandbox.ts";
 import type { BashToolInput, BashToolOutput } from "./tools/bash.ts";
 import type {
   AcquireSkillToolInput,
@@ -298,7 +334,11 @@ import type {
   RecordFeedbackToolInput,
   RecordFeedbackToolOutput,
 } from "./tools/record-feedback.ts";
-import { getBuiltinTool, getTypedBuiltinTool } from "./tools/registry.ts";
+import {
+  getBrowsingTool,
+  getBuiltinTool,
+  getTypedBuiltinTool,
+} from "./tools/registry.ts";
 import type {
   ReadPieceSourceToolInput,
   ReadPieceSourceToolOutput,
@@ -346,6 +386,7 @@ export interface BuiltinToolInputMap {
   bash: BashToolInput;
   browser: BrowserToolInput;
   read_file: ReadFileToolInput;
+  pattern_preview: PatternPreviewInput;
   view_image: ViewImageToolInput;
   web_fetch: WebFetchToolInput;
   read_skill_resource: ReadSkillResourceToolInput;
@@ -383,12 +424,20 @@ export interface BuiltinToolInputMap {
   run_command: RunCommandInput;
   report_progress: ReportProgressInput;
   submit_result: SubmitResultInput;
+  browser_sessions: BrowserSessionsToolInput;
+  browser_act: BrowserActToolInput;
+  ask_agent: AskAgentToolInput;
+  loom_search_released: LoomSearchReleasedToolInput;
+  browse: BrowseToolInput;
+  page: PageToolInput;
+  answer: AnswerToolInput;
 }
 
 export interface BuiltinToolOutputMap {
   bash: BashToolOutput;
   browser: BrowserToolOutput;
   read_file: ReadFileToolOutput;
+  pattern_preview: PatternPreviewOutput;
   view_image: ViewImageToolOutput;
   web_fetch: WebFetchToolOutput;
   read_skill_resource: ReadSkillResourceToolOutput;
@@ -426,6 +475,13 @@ export interface BuiltinToolOutputMap {
   run_command: RunCommandOutput;
   report_progress: ReportProgressOutput;
   submit_result: SubmitResultOutput;
+  browser_sessions: BrowserSessionsToolOutput;
+  browser_act: BrowserActToolOutput;
+  ask_agent: AskAgentToolOutput;
+  loom_search_released: LoomSearchReleasedToolOutput;
+  browse: BrowsingToolOutput;
+  page: BrowsingToolOutput;
+  answer: AnswerToolOutput;
 }
 
 /** A structured-result schema and the host path its JSON file is kept at. */
@@ -433,6 +489,16 @@ export interface HarnessStructuredResultTarget {
   schema: JSONSchema;
   path: string;
 }
+
+/**
+ * Starts a browsing subagent for the main agent's tool call
+ * `parentToolCallId`, and settles when it finishes.
+ */
+export type BrowsingAgentRunner = (
+  spec: BrowsingAgentSpec,
+  signal: AbortSignal | undefined,
+  parentToolCallId: string | undefined,
+) => Promise<BrowsingAgentOutcome>;
 
 export interface CreateHarnessEngineOptions
   extends ResolveHarnessConfigOptions {
@@ -499,6 +565,19 @@ export interface CreateHarnessEngineOptions
    * sessions too. A runtime the engine builds itself is always its own.
    */
   ownsSandboxRuntime?: boolean;
+
+  /**
+   * Builds the runtime of one sealed skill-script call (see
+   * `skills/sealed-script-sandbox.ts`). Defaults, where the engine built its
+   * own runsc runtime, to one built from that runtime's configuration with
+   * every channel out off; absent otherwise, and a run without one runs no
+   * script sealed.
+   */
+  sealedSandboxRuntime?: () => SandboxRuntime;
+
+  /** Start the worker only for a root job with its own native runtime. */
+  patternPreview?: boolean;
+
   artifactStore?: HarnessArtifactStore;
   processRunner?: ProcessRunner;
 
@@ -572,6 +651,13 @@ export interface CreateHarnessEngineOptions
    * config, when there is one.
    */
   browserHost?: HarnessBrowserHost;
+
+  /**
+   * What the run may do in a browser host's sessions: a root run with a host
+   * attached manages them as the main agent, and a browsing subagent reads
+   * the ones its role allows. A run has this or {@link browserHost}, never both.
+   */
+  browsing?: BrowsingAccess;
 
   /**
    * Injection seam for skills.sh discovery. When absent, a factory is built
@@ -712,6 +798,11 @@ type HostSandboxMount = {
 export class CfHarnessEngine {
   readonly config: ResolvedHarnessConfig;
   readonly sandbox: SandboxRuntime;
+  #previewService?: Promise<PreviewService>;
+
+  get previewService(): Promise<PreviewService> | undefined {
+    return this.#previewService;
+  }
   readonly artifactStore?: HarnessArtifactStore;
   readonly hostProcessRunner: ProcessRunner;
   readonly workspaceHostPath?: string;
@@ -735,6 +826,8 @@ export class CfHarnessEngine {
   readonly #openProbeRuntime?: HarnessToolContext["openProbeRuntime"];
   readonly #patternIndexClientFactory?: HarnessPatternIndexClientFactory;
   readonly #browserHost?: HarnessBrowserHost;
+  readonly #browsing?: BrowsingAccess;
+  #browsingAgentRunner?: BrowsingAgentRunner;
   readonly #skillsShSearchClientFactory?: HarnessSkillsShSearchClientFactory;
   readonly #requestClientActions?: HarnessClientActionRequester;
   readonly #skillsShAcquisitionClientFactory?:
@@ -756,6 +849,8 @@ export class CfHarnessEngine {
   readonly #hostMounts: readonly HostSandboxMount[];
   /** The runsc configuration this engine built, when it built one. */
   readonly #ownedNativeConfig?: RunscSandboxConfig;
+  /** Builds a sealed skill-script call's runtime, where this run can. */
+  readonly #sealedSandboxRuntime?: () => SandboxRuntime;
   readonly #sandboxRuntimeChoice?: SandboxRuntimeChoice;
   #sandboxClosed = false;
   readonly #ownsSandbox: boolean;
@@ -767,6 +862,17 @@ export class CfHarnessEngine {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#resumedRun = options.runState !== undefined;
     this.#runModelBound = this.#resumedRun;
+    // What a run that browses holds stays under its rules, for its person and
+    // in its browsing scope, so a run goes on only from one of its own kind.
+    const browsingTask = options.browsing?.sessions.task;
+    if (
+      options.runState !== undefined &&
+      !deepEqual(options.runState.browses, browsingTask)
+    ) {
+      throw harnessResumeRefusal(
+        "a run that browses goes on only from another for the same person and browsing scope, and no other run does",
+      );
+    }
     const resumedLineage = options.runState?.lineage;
     if (resumedLineage?.role === "subagent") {
       const resumeContext = options.subagentResumeContext;
@@ -957,7 +1063,13 @@ export class CfHarnessEngine {
         )
         : undefined);
     this.#openProbeRuntime = options.openProbeRuntime;
+    if (options.browserHost !== undefined && options.browsing !== undefined) {
+      throw new Error(
+        "a run has a browser host or browser sessions, never both",
+      );
+    }
     this.#browserHost = options.browserHost;
+    this.#browsing = options.browsing;
     this.#patternIndexClientFactory = patternIndexClientFactory === undefined
       ? undefined
       : cacheHarnessPatternIndexClientFactory(patternIndexClientFactory);
@@ -1053,6 +1165,40 @@ export class CfHarnessEngine {
       this.sandbox = options.sandboxRuntime;
     }
     this.#ownedNativeConfig = runscConfig;
+    this.#sealedSandboxRuntime = options.sealedSandboxRuntime ??
+      (runscConfig === undefined ? undefined : () =>
+        new RunscSandboxRuntime(
+          sealedSkillScriptRunscConfig(
+            runscConfig,
+            crypto.randomUUID(),
+            // Resolved as the mounts are, so a link on either side cannot
+            // make the artifact root look outside them; a root that cannot be
+            // resolved fails the call rather than running it unmasked.
+            this.artifactStore?.artifactRoot === undefined
+              ? []
+              : sandboxPathsUnderMounts(
+                [
+                  {
+                    hostPath: runscConfig.workspaceHostPath,
+                    sandboxPath: runscConfig.workspaceMountPath,
+                  },
+                  ...runscConfig.additionalMounts.flatMap((mount) =>
+                    mount.kind === "host-bind" ? [mount] : []
+                  ),
+                ].map((mount) => ({
+                  hostPath: canonicalHostPath("sandbox mount", mount.hostPath),
+                  sandboxPath: mount.sandboxPath,
+                })),
+                [
+                  canonicalHostPath(
+                    "artifact root",
+                    this.artifactStore.artifactRoot,
+                  ),
+                ],
+              ),
+          ),
+          options.processRunner,
+        ));
     this.#sandboxRuntimeChoice = options.sandboxRuntimeChoice;
     this.#ownsSandbox = options.sandboxRuntime === undefined ||
       options.ownsSandboxRuntime === true;
@@ -1158,6 +1304,9 @@ export class CfHarnessEngine {
               this.config.fabricSession.readCeilingSource,
           }
           : {}),
+        ...(this.config.fabricSession.cfcReadCaveatKinds !== undefined
+          ? { readCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
+          : {}),
         ...(sessionRecord !== undefined ? { record: sessionRecord } : {}),
       }
       : undefined;
@@ -1190,6 +1339,10 @@ export class CfHarnessEngine {
           clauses === undefined
             ? "none"
             : `${clauses.length} clause${clauses.length === 1 ? "" : "s"}`;
+        const kindCount = (kinds?: readonly string[]) =>
+          kinds === undefined
+            ? "none"
+            : `${kinds.length} kind${kinds.length === 1 ? "" : "s"}`;
         const differences = [
           ...([
             [
@@ -1224,6 +1377,17 @@ export class CfHarnessEngine {
               } against ${
                 clauseCount(fabricSessionCfc.readMaxConfidentiality)
               })`,
+            ]
+            : []),
+          // And what the observation policy admits beside the ceiling.
+          ...(JSON.stringify([...recorded.readCaveatKinds ?? []].sort()) !==
+              JSON.stringify(
+                [...fabricSessionCfc.readCaveatKinds ?? []].sort(),
+              )
+            ? [
+              `admitted caveat kinds (${
+                kindCount(recorded.readCaveatKinds)
+              } against ${kindCount(fabricSessionCfc.readCaveatKinds)})`,
             ]
             : []),
         ];
@@ -1294,6 +1458,7 @@ export class CfHarnessEngine {
         runManifestPath: this.config.runManifestPath,
         docsCorpus: this.config.docsCorpus,
         researchGoal: options.researchGoal ?? options.taskText,
+        ...(browsingTask !== undefined ? { browses: browsingTask } : {}),
         ...(options.inheritedResearchRuns !== undefined
           ? { researchRuns: [...options.inheritedResearchRuns] }
           : {}),
@@ -1311,10 +1476,37 @@ export class CfHarnessEngine {
         now: this.#now(),
       });
     this.#outputSequence = this.#runState.toolOutputs.length;
+    if (
+      options.patternPreview && options.sandboxRuntime === undefined &&
+      options.lineage?.role !== "subagent" &&
+      options.runState?.lineage?.role !== "subagent" &&
+      this.sandbox instanceof RunscSandboxRuntime
+    ) {
+      this.#previewService = this.sandbox.startPatternPreview().then(
+        async (service) => {
+          if (await service.ready) return service;
+          await service.close();
+          throw new Error("preview unavailable");
+        },
+      );
+      this.#previewService.catch(() => {
+        this.#previewService = undefined;
+      });
+    }
   }
 
   getRunState(): HarnessRunState {
     return structuredClone(this.#runState);
+  }
+
+  /** `CfHarnessEngine.#isHostPathWithinWorkspace`, for a test to ask directly. */
+  get accessForTestingOnly(): {
+    isHostPathWithinWorkspace(path: string): Promise<boolean>;
+  } {
+    return {
+      isHostPathWithinWorkspace: (path) =>
+        this.#isHostPathWithinWorkspace(path),
+    };
   }
 
   /**
@@ -1444,6 +1636,23 @@ export class CfHarnessEngine {
    */
   get browserHost(): HarnessBrowserHost | undefined {
     return this.#browserHost;
+  }
+
+  /**
+   * What the run may do in a browser host's sessions, or `undefined` when it
+   * has none.
+   */
+  get browsing(): BrowsingAccess | undefined {
+    return this.#browsing;
+  }
+
+  /**
+   * Gives this run a way to start browsing subagents. The model belongs to
+   * the prompt loop, so the loop supplies the runner and the engine carries
+   * it to the tools.
+   */
+  setBrowsingAgentRunner(runner: BrowsingAgentRunner): void {
+    this.#browsingAgentRunner = runner;
   }
 
   /**
@@ -1814,12 +2023,22 @@ export class CfHarnessEngine {
 
   async recordCfcModelContextObservations(
     observations: readonly HarnessCfcModelContextObservationInput[],
+    frames?: HarnessRunState["observedImageFrames"],
   ): Promise<HarnessRunState> {
     this.#runState = appendHarnessCfcModelContextObservations(
       this.#runState,
       observations,
       this.#now(),
     );
+    if (frames !== undefined) {
+      this.#runState = {
+        ...this.#runState,
+        observedImageFrames: {
+          ...this.#runState.observedImageFrames,
+          ...frames,
+        },
+      };
+    }
     await this.persistRunState();
     return this.getRunState();
   }
@@ -1895,6 +2114,13 @@ export class CfHarnessEngine {
     return minted.token;
   }
 
+  /** Release the root job worker even when setup stops before its prompt loop runs. */
+  async closePatternPreview() {
+    if (this.sandbox instanceof RunscSandboxRuntime) {
+      await this.sandbox.closePatternPreview();
+    }
+  }
+
   /** Whether this run can return interim milestones. */
   get progressAvailable(): boolean {
     return this.#reportProgress !== undefined;
@@ -1903,6 +2129,22 @@ export class CfHarnessEngine {
   /** Whether this run was configured with a structured-result schema. */
   get structuredResultAvailable(): boolean {
     return this.#structuredResult !== undefined;
+  }
+
+  /**
+   * Whether this run takes a structured result and is known to hold none: no
+   * file is at the configured path, which is where an accepted submission is
+   * written and where the post-run validation looks. A path that cannot be
+   * checked is not known to be empty, so it reads as not owed.
+   */
+  async structuredResultOwed(): Promise<boolean> {
+    if (this.#structuredResult === undefined) return false;
+    try {
+      await Deno.stat(this.#structuredResult.path);
+      return false;
+    } catch (error) {
+      return error instanceof Deno.errors.NotFound;
+    }
   }
 
   /**
@@ -2607,10 +2849,14 @@ export class CfHarnessEngine {
     toolId: BuiltinToolId,
     input: Record<string, unknown>,
     signal?: AbortSignal,
+    sideEffectsAuthorized?: boolean,
   ) {
-    const tool = getBuiltinTool(toolId);
+    const tool = getBuiltinTool(toolId) ?? getBrowsingTool(toolId);
     if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
-    return await tool.effectClassOf?.(input, this.#createToolContext(signal)) ??
+    return await tool.effectClassOf?.(
+      input,
+      this.#createToolContext(signal, sideEffectsAuthorized),
+    ) ??
       tool.descriptor.effectClass;
   }
 
@@ -2627,7 +2873,13 @@ export class CfHarnessEngine {
   async invokeBuiltinTool<TToolId extends BuiltinToolId>(
     toolId: TToolId,
     input: BuiltinToolInputMap[TToolId],
-    options: { signal?: AbortSignal; sideEffectsAuthorized?: boolean } = {},
+    options: {
+      signal?: AbortSignal;
+      sideEffectsAuthorized?: boolean;
+
+      /** The model's id for the call, which a browsing agent it starts names. */
+      toolCallId?: string;
+    } = {},
   ): Promise<BuiltinToolInvocationResult<TToolId>> {
     const tool = getTypedBuiltinTool(toolId);
     if (tool === undefined) {
@@ -2640,6 +2892,7 @@ export class CfHarnessEngine {
         this.#createToolContext(
           options.signal,
           options.sideEffectsAuthorized,
+          options.toolCallId,
         ),
         input,
       );
@@ -2954,8 +3207,13 @@ export class CfHarnessEngine {
     );
   }
 
-  #createToolContext(signal?: AbortSignal, sideEffectsAuthorized?: boolean) {
+  #createToolContext(
+    signal?: AbortSignal,
+    sideEffectsAuthorized?: boolean,
+    toolCallId?: string,
+  ) {
     const researchTaskCfcLabel = this.#researchTaskCfcLabel();
+    const browsingAgentRunner = this.#browsingAgentRunner;
     return {
       runId: this.#runState.runId,
       cfcEnforcementMode: this.#runState.cfcEnforcementMode,
@@ -2974,6 +3232,23 @@ export class CfHarnessEngine {
       browserAccess: this.config.browserAccess,
       ...(this.#browserHost !== undefined
         ? { browserHost: this.#browserHost }
+        : {}),
+      ...(this.#browsing !== undefined
+        ? {
+          browsing: this.#browsing,
+          browsingCheckerModels: browsingCheckerFamilies(
+            this.#runState.model,
+            this.config.modelProvider,
+          ),
+          ...(browsingAgentRunner !== undefined
+            ? {
+              runBrowsingAgent: (
+                spec: BrowsingAgentSpec,
+                runSignal?: AbortSignal,
+              ) => browsingAgentRunner(spec, runSignal, toolCallId),
+            }
+            : {}),
+        }
         : {}),
       handleValueOrigins: this.config.handleValueOrigins,
       ...(this.#reportProgress === undefined ? {} : {
@@ -3054,7 +3329,11 @@ export class CfHarnessEngine {
         acquisition: HarnessSkillAcquisition,
       ) => this.mintSkillContextHandle(ref, acquisition),
       ...(this.#taskText !== undefined ? { taskText: this.#taskText } : {}),
+      previewService: this.previewService,
       sandbox: this.sandbox,
+      ...(this.#sealedSandboxRuntime !== undefined
+        ? { sealedSandboxRuntime: this.#sealedSandboxRuntime }
+        : {}),
       hostProcessRunner: this.hostProcessRunner,
       loomAuthoring: this.config.loomAuthoring,
       loomRetrieval: this.config.loomRetrieval,
@@ -3084,6 +3363,9 @@ export class CfHarnessEngine {
           cfcReadMaxConfidentiality:
             this.config.fabricSession.cfcReadMaxConfidentiality,
         }
+        : {}),
+      ...(this.config.fabricSession?.cfcReadCaveatKinds !== undefined
+        ? { cfcReadCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
         : {}),
       resolvePath: (path: string) =>
         this.sandbox.resolvePath(path, this.#runState.currentDir),

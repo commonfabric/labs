@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 import {
@@ -11,6 +10,12 @@ import {
 } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import type { ServerExecutionObserver } from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import type { HostOccupancy } from "../../src/executor/host.ts";
 import {
   ServingPlane,
@@ -271,13 +276,14 @@ describe("serving-port-plane", () => {
       const asked: unknown[] = [];
       bridge.onRequest("server.advanceCurrency", (params) => {
         asked.push(params);
-        return marked;
+        return { marked };
       });
       bridge.onRequest("server.storeCurrencyRecords", (params) => {
         asked.push(params);
         return {
           marked,
           falseClean: ["of:piece"],
+          falseCleanUndecided: [],
           blocked: [],
           blockedBy: [],
           behind: ["of:piece"],
@@ -309,10 +315,11 @@ describe("serving-port-plane", () => {
         };
       });
 
-      expect(await plane.server.advanceCurrency(space)).toEqual(marked);
+      expect(await plane.server.advanceCurrency(space)).toEqual({ marked });
       expect(await plane.server.storeCurrencyRecords(space, batch)).toEqual({
         marked,
         falseClean: ["of:piece"],
+        falseCleanUndecided: [],
         blocked: [],
         blockedBy: [],
         behind: ["of:piece"],
@@ -488,6 +495,23 @@ describe("serving-port-plane", () => {
       bridge.notify("observer.viewsChanged", { space, sessionId: "a" });
       await handled();
       expect(changes).toHaveLength(1);
+    });
+
+    it("reports a currency change to the installed observer, and to none once it is removed", async () => {
+      const other = "did:key:z6MkServingPortPlaneOther";
+      const changes: string[] = [];
+      plane.server.setServerExecutionObserver({
+        currencyChanged: (space) => changes.push(space),
+      });
+      bridge.notify("observer.currencyChanged", { space });
+      bridge.notify("observer.currencyChanged", { space: other });
+      await handled();
+      expect(changes).toEqual([space, other]);
+
+      plane.server.setServerExecutionObserver(undefined);
+      bridge.notify("observer.currencyChanged", { space });
+      await handled();
+      expect(changes).toEqual([space, other]);
     });
   });
 

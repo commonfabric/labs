@@ -1,8 +1,9 @@
 // First, so that the document it installs is there when Lit loads.
 import { mount } from "../../test-utils/dom.ts";
 
+import type { RuntimeClient } from "@commonfabric/runtime-client";
+import { ContextProvider } from "@lit/context";
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
@@ -12,8 +13,15 @@ import {
   pushUpdate,
   writesSent,
 } from "../../test-utils/mock-cell-handle.ts";
+import { runtimeContext } from "../../runtime-context.ts";
 import { StandInAudioContext } from "../../test-utils/audio-context.ts";
 import { CFVoiceInput, type TranscriptionData } from "./index.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 /** A microphone track, which records whether it was stopped. */
 class StandInTrack {
@@ -84,10 +92,9 @@ class StandInRecorder {
 
 /** What a request to the transcription endpoint carried. */
 interface TranscriptionRequest {
-  readonly url: string;
+  readonly path: string;
   readonly method: string | undefined;
-  readonly contentType: string | null;
-  readonly body: Blob;
+  readonly content: Blob | undefined;
 }
 
 /** How the stand-in microphone and transcription endpoint answer. */
@@ -104,11 +111,24 @@ const world: {
 };
 
 let time: FakeTime;
-let fetchStub: { restore(): void };
+
+/** A runtime whose responses are those `world` holds. */
+const runtime = {
+  fetchToolshed(
+    path: string,
+    { method, content }: { method?: string; content?: Blob } = {},
+  ) {
+    world.requests.push({ path, method, content });
+    return world.respond();
+  },
+} as unknown as RuntimeClient;
 
 /** A voice input mounted with `properties`, and every event it fires. */
 async function voiceInputWith(properties: Partial<CFVoiceInput> = {}) {
-  const element = Object.assign(new CFVoiceInput(), properties);
+  const element = Object.assign(new CFVoiceInput(), {
+    runtime,
+    ...properties,
+  });
   const events: { type: string; detail: unknown }[] = [];
   for (
     const type of [
@@ -221,29 +241,28 @@ describe("CFVoiceInput", () => {
       configurable: true,
       value: StandInAudioContext,
     });
-    fetchStub = stub(
-      globalThis,
-      "fetch",
-      async (input: string | URL | Request, init?: RequestInit) => {
-        const body = init?.body;
-        world.requests.push({
-          url: String(input),
-          method: init?.method,
-          contentType: new Headers(init?.headers).get("Content-Type"),
-          body: body instanceof Blob ? body : new Blob(),
-        });
-        return await world.respond();
-      },
-    );
   });
 
   afterEach(() => {
     document.body.replaceChildren();
-    fetchStub.restore();
     Reflect.deleteProperty(navigator, "mediaDevices");
     Reflect.deleteProperty(globalThis, "MediaRecorder");
     Reflect.deleteProperty(globalThis, "AudioContext");
     time.restore();
+  });
+
+  it("takes the runtime the host provides", async () => {
+    const element = new CFVoiceInput();
+    const host = document.createElement("div");
+    new ContextProvider(host, {
+      context: runtimeContext,
+      initialValue: runtime,
+    });
+    document.body.append(host);
+    host.append(element);
+    await element.updateComplete;
+
+    expect(element.runtime).toBe(runtime);
   });
 
   it("is registered as `cf-voice-input`", () => {
@@ -710,12 +729,11 @@ describe("CFVoiceInput", () => {
 
       expect(world.requests.length).toBe(1);
       const [request] = world.requests;
-      expect(request.url).toBe("/api/ai/voice/transcribe");
+      expect(request.path).toBe("/api/ai/voice/transcribe");
       expect(request.method).toBe("POST");
-      expect(request.contentType).toBe("audio/wav");
-      expect(request.body.type).toBe("audio/wav");
+      expect(request.content!.type).toBe("audio/wav");
       // A 44-byte header and four 16-bit samples, one per byte recorded.
-      expect(request.body.size).toBe(44 + 4 * 2);
+      expect(request.content!.size).toBe(44 + 4 * 2);
 
       const id = member(events[2].detail, "id");
       expect(id).toMatch(/^voice-\d+-[a-z0-9]+$/);
@@ -749,8 +767,8 @@ describe("CFVoiceInput", () => {
       recorder().record("abcd");
       await stopByClick(element);
 
-      expect(world.requests[0].contentType).toBe("audio/webm;codecs=opus");
-      expect(await world.requests[0].body.text()).toBe("abcd");
+      expect(world.requests[0].content!.type).toBe("audio/webm;codecs=opus");
+      expect(await world.requests[0].content!.text()).toBe("abcd");
       expect(warn.calls.length).toBe(1);
       expect(warn.calls[0].args).toContain(failure);
     });
@@ -794,7 +812,7 @@ describe("CFVoiceInput", () => {
     it("shows and fires `cf-transcription-error` where the endpoint answers with a failure", async () => {
       world.respond = () =>
         Promise.resolve(
-          new Response("nope", { status: 503, statusText: "Unavailable" }),
+          new Response("nope", { status: 503 }),
         );
       const { element, events } = await voiceInputWith({
         recordingMode: "toggle",
@@ -804,15 +822,36 @@ describe("CFVoiceInput", () => {
 
       const failure = events.find((e) => e.type === "cf-transcription-error");
       expect(member(failure?.detail, "message")).toBe(
-        "Transcription failed: Unavailable",
+        "The server returned status 503",
       );
       expect(member(failure?.detail, "error")).toBeInstanceOf(Error);
       expect(shown(element, ".error")).toBe(
-        "Transcription failed: Transcription failed: Unavailable",
+        "Transcription failed: The server returned status 503",
       );
       expect(events.some((e) => e.type === "cf-transcription-complete"))
         .toBe(false);
       expect(button(element).disabled).toBe(false);
+    });
+
+    it("fires `cf-transcription-error`, converting nothing, without a runtime to send the recording", async () => {
+      let decoded = 0;
+      StandInAudioContext.decode = () => {
+        decoded++;
+        throw new Error("decoded a recording it could not send");
+      };
+      const { element, events } = await voiceInputWith({
+        recordingMode: "toggle",
+        runtime: undefined,
+      });
+      await startByClick(element);
+      await stopByClick(element);
+
+      const failure = events.find((e) => e.type === "cf-transcription-error");
+      expect(member(failure?.detail, "message")).toBe(
+        "No runtime to transcribe with",
+      );
+      expect(world.requests).toEqual([]);
+      expect(decoded).toBe(0);
     });
 
     it("does not transcribe where `autoTranscribe` is off", async () => {

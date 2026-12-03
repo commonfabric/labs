@@ -1,4 +1,3 @@
-import { beforeAll, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { parseDiff } from "../../../../../lib/view/diff.ts";
@@ -9,6 +8,7 @@ import {
 import { languageForFile } from "../../../../../lib/view/languages/language.ts";
 import { starlarkLanguage } from "../../../../../lib/view/languages/starlark/language.ts";
 import type { Line, TokenClass } from "../../../../../lib/view/model.ts";
+import { beforeAll, describe, it } from "@commonfabric/test-support/test";
 
 /** The source each colored line reconstructs. */
 function verbatim(lines: readonly Line[]): string {
@@ -94,6 +94,22 @@ describe("starlarkLanguage", () => {
       const lines = highlight("load = 1\nx = native.load");
 
       expect(classesOf(lines, "load")).toEqual(["identifier", "propertyName"]);
+    });
+
+    it("colors docstrings as doc comments, except one that may not start its file", () => {
+      const source = '"""Rules."""\n\ndef rule():\n    """Makes."""\n';
+      const colors = (lines: readonly Line[]) =>
+        ['"""Rules."""', '"""Makes."""'].map((text) => classesOf(lines, text));
+      expect(colors(highlight(source)))
+        .toEqual([["docComment"], ["docComment"]]);
+      for (
+        const lines of [
+          starlarkLanguage.highlightLines(source, "a.bzl", true),
+          starlarkLanguage.parseDocument(source, "a.bzl", true).lines,
+        ]
+      ) {
+        expect(colors(lines)).toEqual([["string"], ["docComment"]]);
+      }
     });
 
     it("colors definitions, parameters, and control flow", () => {

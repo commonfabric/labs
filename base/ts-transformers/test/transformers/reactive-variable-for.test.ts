@@ -1,10 +1,10 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import ts from "typescript";
 
 import { COMMONFABRIC_TYPES } from "../commonfabric-test-types.ts";
 import { callsNamed, collect, parseModule } from "../transformed-ast.ts";
 import { transformSource } from "../utils.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const HEAD = `/// <cts-enable />
 import { pattern, Writable } from "commonfabric";
@@ -63,6 +63,24 @@ export default pattern<Record<string, never>>(() => {
 });`);
 
       expect(forCauseTexts(initializerOf(output, "obj"))).toEqual(["obj.a"]);
+    });
+  });
+
+  describe("authored causes", () => {
+    it("adds no `.for()` to a call of `Writable.for` under another name", async () => {
+      // `make` is `Writable.for` itself, so `keyed` already carries the
+      // author's cause even though its chain spells no `.for`; `plain` is
+      // the cell that does take one.
+      const output = await compile(`
+export default pattern<Record<string, never>>(() => {
+  const make = Writable.for;
+  const keyed = make("authored");
+  const plain = Writable.of(1);
+  return { keyed, plain };
+});`);
+
+      expect(forCauseTexts(initializerOf(output, "keyed"))).toEqual([]);
+      expect(forCauseTexts(initializerOf(output, "plain"))).toEqual(["plain"]);
     });
   });
 

@@ -11,7 +11,13 @@ runs and in one the serving loop runs. The implementation is
 `writeAcl()` in `runtime/runner/src/acl-manager.ts`, the same write
 `ACLManager` and `cf acl` go through, and a served change ends in the memory
 server's `commitServedAclChange()`. Both apply the staged changes to the list
-through `applyAccessListChanges()`, beside `writeAcl()`.
+through `applyAccessListChanges()`, beside `writeAcl()`, and so does
+`ACLManager.change()`, which makes the same changes from host code with no
+handler and no gesture, held to every rule below that the list decides or that
+names the actor, the space or the principal. A refusal there throws an
+`AccessChangeRefusedError`, whose `code` names it: `home-space`,
+`principal-invalid`, `space-entry`, `actor-entry`, `not-owner` or
+`no-concrete-owner`.
 
 `target` names the space the way it does for `spaceAccess(target)`, described
 in [`space-access.md`](space-access.md): a cell, or a value read through one,
@@ -42,9 +48,9 @@ for that call, and the handler's other writes commit as usual.
 | A call anywhere but a handler: a pattern body, a `computed()`, a `lift()` | the call |
 | An event that is not a trusted gesture | the call |
 | A `target` that is not a cell | the call |
-| A `target` in the actor's own Home space | the call |
-| A `principal` that is not a DID in DID Core syntax, `"*"` among them | the call |
-| The space's own DID, or the actor, as `principal` | the call |
+| A `target` in the actor's own Home space | the call, and the commit, which a served run's seal decides too |
+| A `principal` that is not a DID in DID Core syntax, `"*"` among them | the call, and the commit, which a served run's seal decides too |
+| The space's own DID, or the actor, as `principal` | the call, and the commit, which a served run's seal decides too |
 | An actor without `OWNER` in the space | the call when the runtime holds the list, and always the commit, which a served run's seal decides too |
 | A change leaving the list with no concrete `OWNER` | the call when the runtime holds the list, and always the commit, which a served run's seal decides too |
 | A served change for an event its actor did not fire, or by a run delivering no durable stream entry | the seal |

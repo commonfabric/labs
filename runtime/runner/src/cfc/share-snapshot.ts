@@ -7,7 +7,7 @@
  */
 
 import type { JSONValue } from "@commonfabric/api";
-import { type CfcAtom, cfcAtom } from "@commonfabric/api/cfc";
+import { CFC_ATOM_TYPE, type CfcAtom, cfcAtom } from "@commonfabric/api/cfc";
 import { hashStringOf } from "@commonfabric/data-model";
 import { isDID } from "@commonfabric/identity/did";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
@@ -15,6 +15,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   type CfcConfClause,
   clauseAlternatives,
+  clauseHasActorUserAlternative,
 } from "@commonfabric/memory/v2/cfc-release-authority";
 
 import { type Cell, cellRuntime } from "../cell.ts";
@@ -27,10 +28,15 @@ import {
   isTrustedGestureOn,
   readEvidence,
 } from "./host-review.ts";
+import {
+  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES,
+  normalizeClause,
+} from "./clause.ts";
 import { cfcLabelViewFromMetadata } from "./label-view-state.ts";
 import { readStoredCfcMetadata } from "./metadata.ts";
 import { cfcObservationFitsCeiling } from "./observation.ts";
 import { collectConsumedLabel } from "./prepare.ts";
+import { PROMPT_CAVEAT_FAMILY_KINDS } from "./prompt-caveat-kinds.ts";
 import { representsPrincipalSubject } from "./represents-principal.ts";
 import { snapshotJsonValue } from "./share-snapshot-value.ts";
 import { setCfcImplementationIdentity } from "../storage/extended-storage-transaction.ts";
@@ -154,6 +160,86 @@ function resolveAudience(
   return { audience: cfcAtom.user([...subjects][0]), destination };
 }
 
+/** Whether `atom` is an object atom whose type is one of `types`. */
+const isAtomOfType = (atom: unknown, types: ReadonlySet<string>) =>
+  isObjectNotArray(atom) && typeof atom.type === "string" &&
+  types.has(atom.type);
+
+/**
+ * Whether every alternative of `clause` is a `Caveat` whose kind `admits`: a
+ * risk obligation that names no reader.
+ */
+const isCaveatClause = (
+  clause: CfcConfClause,
+  admits: (kind: unknown) => boolean = () => true,
+) => {
+  const alternatives = clauseAlternatives(clause);
+  return alternatives.length > 0 &&
+    alternatives.every((atom) =>
+      isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Caveat &&
+      admits(atom.kind)
+    );
+};
+
+/** Whether a display admits a caveat of `kind`, as §8.10.6's ceiling does. */
+const isDisplayedCaveatKind = (kind: unknown) =>
+  typeof kind === "string" &&
+  PROMPT_CAVEAT_FAMILY_KINDS.includes(kind);
+
+/**
+ * The source clauses a shared copy keeps, deciding each clause on its own
+ * after normalization:
+ *
+ * - a clause whose every alternative is a `Caveat` is kept, since it names no
+ *   reader and keeping it only narrows the copy;
+ * - a clause with the actor's `User` as an alternative, and no `Caveat` or
+ *   `Expires` alternative, is released, and its other alternatives are not
+ *   carried;
+ * - a clause that already admits `audience` is kept;
+ * - any other clause refuses the whole share.
+ *
+ * The second case takes the actor's release path for that clause, specs
+ * §3.1.8 requirement 3 (03-core-concepts.md): "Each alternative of an
+ * OR-clause is an independent release path *for that clause only*." It
+ * releases into a new value and leaves the source's label as it is, and it
+ * discharges no other clause (invariant 11). An `Expires` or `Caveat`
+ * alternative is malformed under requirement 2, so such a clause is refused.
+ * `docs/specs/cfc-persisted-declassification.md` §3.1 says how this sits
+ * beside §8.12.7.
+ */
+export function shareCopyRetainedClauses(
+  confidentiality: readonly CfcConfClause[],
+  actor: string,
+  audience: CfcAtom,
+): CfcConfClause[] {
+  const retained: CfcConfClause[] = [];
+  for (const source of confidentiality) {
+    const clause = normalizeClause(source);
+    const alternatives = clauseAlternatives(clause);
+    if (isCaveatClause(clause)) {
+      retained.push(clause);
+      continue;
+    }
+    if (
+      alternatives.some((atom) =>
+        isAtomOfType(atom, FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES)
+      )
+    ) {
+      throw new Error(
+        "Sharing refuses a clause with a Caveat or Expires alternative",
+      );
+    }
+    if (clauseHasActorUserAlternative(clause, actor)) continue;
+    if (!alternatives.some((atom) => deepEqual(atom, audience))) {
+      throw new Error(
+        "Sharing may release only clauses that name the authenticated actor's User as an alternative; other clauses must already admit the recipient",
+      );
+    }
+    retained.push(clause);
+  }
+  return retained;
+}
+
 /** Reads the exact snapshot and verifies ownership of every released clause. */
 function inspect(source: Cell<unknown>, requested: SnapshotShareAudience) {
   const runtime = cellRuntime(source);
@@ -174,7 +260,15 @@ function inspect(source: Cell<unknown>, requested: SnapshotShareAudience) {
     const actorAtom = cfcAtom.user(actor);
     if (
       runtime.cfcReadMaxConfidentiality === undefined &&
-      !cfcObservationFitsCeiling(consumed.confidentiality, [actorAtom])
+      // A display admits a prompt caveat without discharging it (§8.10.6),
+      // and the preview is a display to the actor; the caveat travels on to
+      // the copy. Any other caveat must fit as any other clause does.
+      !cfcObservationFitsCeiling(
+        consumed.confidentiality.filter((clause) =>
+          !isCaveatClause(clause, isDisplayedCaveatKind)
+        ),
+        [actorAtom],
+      )
     ) {
       throw new Error(
         "Snapshot source exceeds the authenticated actor's read ceiling",
@@ -183,18 +277,11 @@ function inspect(source: Cell<unknown>, requested: SnapshotShareAudience) {
     const value = snapshotJsonValue(sourceValue);
     const resolved = resolveAudience(requested, tx);
     const audience = snapshotJsonValue(resolved.audience) as CfcAtom;
-    const retained: CfcConfClause[] = [];
-    for (const clause of consumed.confidentiality) {
-      if (deepEqual(clause, actorAtom)) continue;
-      if (
-        !clauseAlternatives(clause).some((atom) => deepEqual(atom, audience))
-      ) {
-        throw new Error(
-          "Snapshot sharing may release only the authenticated actor's own User clauses; other clauses must already admit the recipient",
-        );
-      }
-      retained.push(clause);
-    }
+    const retained = shareCopyRetainedClauses(
+      consumed.confidentiality,
+      actor,
+      audience,
+    );
     const evidence = readEvidence(tx, "Snapshot sharing");
     return {
       actor,

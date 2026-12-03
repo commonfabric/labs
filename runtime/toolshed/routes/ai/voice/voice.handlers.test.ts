@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import type { TranscriptionClient } from "./voice.handlers.ts";
 import { createVoiceRouter } from "./voice.index.ts";
 import { createTestApp } from "@/lib/create-app.ts";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 const AUDIO = new Uint8Array([0x52, 0x49, 0x46, 0x46, 9, 8, 7]);
 const AUDIO_URL = "https://fal.example/audio.wav";
@@ -44,7 +50,7 @@ describe("voice.handlers", () => {
       },
       cacheDir,
     }));
-    return app.request(`/api/ai/voice/transcribe${query}`, {
+    return firstPartyRequest(app, `/api/ai/voice/transcribe${query}`, {
       method: "POST",
       headers: {
         ...(init.contentType === undefined
@@ -69,14 +75,14 @@ describe("voice.handlers", () => {
     await Deno.remove(tempDir, { recursive: true });
   });
 
-  it("returns the CORS origin header on the transcription response", async () => {
+  it("returns a transcription that another origin may not read", async () => {
     const response = await transcribeRequest("", {
       contentType: "audio/mpeg",
       origin: "https://app.example.com",
     });
 
     expect(response.status).toBe(200);
-    expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(response.headers.get("Access-Control-Allow-Origin")).toBe(null);
   });
 
   it("uploads the audio, transcribes it, and returns the text with its chunks", async () => {

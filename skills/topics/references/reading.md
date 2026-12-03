@@ -5,9 +5,13 @@ reading a Topic through `cf` directly. `deno task -q topics show` gives every
 field a reader usually wants without it, from the client's local copy.
 
 Survey the board with `deno task -q topics search`, not with a `cf cell get` of
-the board's `index`. The index is computed: reading it runs the board in the
-CLI's runtime, which reads every Topic and leaves one commit per Topic behind,
-on every read.
+the board's `index`. Reading it runs the board in the CLI's runtime. On a board
+that keeps a list the index is computed from the Topics, so that run reads every
+Topic and leaves one commit per Topic behind, on every read. On a board that
+keeps a collection the index is the rows of the board's listing query, and a row
+holds a `topic` reference beside the listing's scalars, so the Topic's address
+is read with `--step --select topic@,title` (`references/naming.md`): the rows
+are a query's result, which `--step` waits for.
 
 Take a Topic's address from `deno task -q topics show` unchanged as `TOPIC`;
 canonical references compose directly into later commands. The space prefix

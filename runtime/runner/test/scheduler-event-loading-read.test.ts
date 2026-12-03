@@ -1,8 +1,15 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
+import { isDeletedSpaceError } from "@commonfabric/memory/v2/client";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
 
 import { makeFrame, runInFrame } from "../src/builder/pattern.ts";
 import type { Cell, JSONSchema } from "../src/builder/types.ts";
@@ -783,6 +790,55 @@ describe("scheduler-event-loading-read", () => {
       expect(log.get()).toBeUndefined();
     });
 
+    it("runs a handler once when it resolves a cell through a document in a deleted space", async () => {
+      // A deletion is final, so the document's load has nothing to wait for.
+
+      const { holder, log, eventCell } = await standUp(
+        "client-resolve-deleted",
+        undefined,
+        { hop: false },
+      );
+      await reader.getCell(foreignSpace, "client-resolve-deleted-opener")
+        .sync();
+      refuse(foreignSpace, "deleted");
+      await clock.settle();
+      expect(
+        isDeletedSpaceError(readerStorage.spaceAccessError?.(foreignSpace)),
+      )
+        .toBe(true);
+      const { reads } = addAppendingHandler(holder, log, eventCell);
+
+      expect(await send(eventCell)).toBe("done");
+      expect(reads).toEqual([[]]);
+      expect(log.get()).toEqual([""]);
+    });
+
+    it("runs a one-shot handler that resolves a cell through a document in a deleted space", async () => {
+      // A deletion is final, so the document's load has nothing to wait for.
+
+      const { holder, log, eventCell } = await standUp(
+        "client-one-shot-resolve-deleted",
+        undefined,
+        { hop: false },
+      );
+      await reader.getCell(
+        foreignSpace,
+        "client-one-shot-resolve-deleted-opener",
+      )
+        .sync();
+      refuse(foreignSpace, "deleted");
+      await clock.settle();
+      expect(
+        isDeletedSpaceError(readerStorage.spaceAccessError?.(foreignSpace)),
+      )
+        .toBe(true);
+      const { reads } = addAppendingHandler(holder, log, eventCell);
+
+      expect(await send(eventCell, undefined, { oneShot: true })).toBe("done");
+      expect(reads).toEqual([[]]);
+      expect(log.get()).toEqual([""]);
+    });
+
     it("commits only the stored value of a document it read while loading in a space it wrote", async () => {
       // The commit carries the run's reads in the space it wrote, and the
       // store refuses the one of a document it has a later value of, so the
@@ -1013,8 +1069,8 @@ describe("scheduler-event-loading-read", () => {
     });
 
     it("withdraws a run whose send resolves a cell through a document in a space the server refuses, as the read-time check always has", async () => {
-      // A recorded loss of a space's access counts as a known state only for
-      // the check made after the run. `resolveAsCell()`'s own check, made as
+      // A refusal other than a deletion counts as a known state only for the
+      // check made after the run. `resolveAsCell()`'s own check, made as
       // the run reads, still finds the document loading with nothing of it
       // in the replica, and withdraws the run rather than letting its send
       // try a write into the refused space.
@@ -1061,6 +1117,71 @@ describe("scheduler-event-loading-read", () => {
           cause: "handler-not-run",
         }),
       ]);
+    });
+
+    it("runs a handler that resolves a cell through a document in a deleted space", async () => {
+      // A deletion is final, so the document's load has nothing to wait for.
+
+      const { holder, log, eventCell } = await standUp(
+        "served-resolve-deleted",
+        undefined,
+        { hop: false },
+      );
+      await reader.getCell(foreignSpace, "served-resolve-deleted-opener")
+        .sync();
+      refuse(foreignSpace, "deleted");
+      await clock.settle();
+      expect(
+        isDeletedSpaceError(readerStorage.spaceAccessError?.(foreignSpace)),
+      )
+        .toBe(true);
+      const { reads } = addAppendingHandler(holder, log, eventCell);
+
+      const outcomes: ServedEventFailureOutcome[] = [];
+      expect(await send(eventCell, outcomes)).toBe("done");
+      expect(reads).toEqual([[]]);
+      expect(log.get()).toEqual([""]);
+      expect(outcomes).toEqual([]);
+    });
+
+    it("withdraws a run that sends through a home link into a deleted space, leaving the link as stored", async () => {
+      const { holder, eventCell } = await standUp(
+        "served-send-deleted",
+        undefined,
+        { hop: false },
+      );
+      await reader.getCell(foreignSpace, "served-send-deleted-opener").sync();
+      refuse(foreignSpace, "deleted");
+      await clock.settle();
+      const stored = JSON.stringify(holder.key("inbox").getRaw());
+      reader.scheduler.addEventHandler(
+        (tx: IExtendedStorageTransaction) => {
+          const frame = makeFrame({
+            frameKind: "handler",
+            runtime: reader,
+            tx,
+            space,
+          });
+          runInFrame(
+            frame,
+            () => holder.withTx(tx).key("inbox").send({ title: "hello" }),
+          );
+        },
+        eventCell.getAsNormalizedFullLink(),
+        (depTx) => {
+          holder.withTx(depTx).get();
+        },
+      );
+      const outcomes: ServedEventFailureOutcome[] = [];
+
+      expect(await send(eventCell, outcomes)).not.toBe("done");
+      expect(outcomes).toEqual([
+        expect.objectContaining({
+          kind: "deferred",
+          cause: "handler-not-run",
+        }),
+      ]);
+      expect(JSON.stringify(holder.key("inbox").getRaw())).toBe(stored);
     });
 
     it("defers the event when the load its run read fails by authorization with no evidence that the refusal is lasting", async () => {

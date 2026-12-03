@@ -410,10 +410,9 @@ The required security property is about the surviving exported graph, not about
 forbidding every transient effect that can happen while snapshotting it.
 Trusted graph construction during active builder execution is allowed as part of
 pattern assembly, and the current implementation may also trigger effects caused
-by proxy traps/getters during `__cfHelpers.__cf_data(...)` snapshotting. This is accepted in
-the current baseline, especially while ambient `fetch()` remains temporarily
-available. The exported value that survives module load must still be copied and
-inert.
+by proxy traps/getters during `__cfHelpers.__cf_data(...)` snapshotting. Those
+effects are an open problem. The exported value that survives module load must
+still be copied and inert.
 
 For `Map` and `Set`, the checker/freezer must not rely on `harden()` alone.
 The surviving value must have immutable collection semantics: mutators such as
@@ -421,10 +420,9 @@ The surviving value must have immutable collection semantics: mutators such as
 survives module load.
 
 `__cfHelpers.__cf_data(...)` validates the result that survives module load, not the full
-semantics of the computation that produced it. This is acceptable under the
-current threat model because the sandboxing contract for this path is about the
-surviving copied value rather than forbidding all transient effects during
-snapshot evaluation.
+semantics of the computation that produced it. The sandboxing contract for this
+path covers the surviving copied value and does not forbid transient effects
+during snapshot evaluation.
 
 #### 4.2.4 Type-Only Syntax
 
@@ -980,15 +978,12 @@ write only canonical NaNs, but a typed-array element store is not a method and
 nothing can intercept it, so endowing the constructors would reopen the channel
 the repair closes.
 
-That channel is SES's threat model rather than this one: a NaN mantissa moves
-bits between two views of one buffer inside a single compartment, which is not a
-boundary this specification defends. The constructors stay out because doing so
-matches the upstream default, is reversible, and costs nothing — no pattern uses
-them — not because it denies an attacker anything today. What the roll does
-change is honesty: the compiler stops offering constructors the sandbox will not
-supply. Modules compiled before the roll still carry `Float32Array` and throw at
-runtime regardless of what the type libraries say; stripping the declarations
-only fixes what compiles from here.
+In that channel a NaN mantissa moves bits between two views of one buffer inside
+a single compartment. The constructors stay out, which matches the upstream
+default; no pattern uses them. The compiler stops offering constructors the
+sandbox will not supply. Modules compiled before the roll still carry
+`Float32Array` and throw at runtime regardless of what the type libraries say;
+stripping the declarations only fixes what compiles from here.
 
 When host constructors or functions from that compatibility surface are
 forwarded into a Compartment, the runtime MUST freeze the actual forwarded
@@ -1135,8 +1130,8 @@ materialize a fresh function object/closure before it is called. Creator caching
 is allowed; closure-state reuse across invocations is not.
 
 A standalone `evaluateStringSync()` utility may still exist for trusted
-internal tooling or diagnostics, but it is outside this threat model and MUST
-NOT be used as a general authored-module execution path.
+internal tooling or diagnostics, but it MUST NOT be used as a general
+authored-module execution path.
 
 ---
 
@@ -2111,9 +2106,9 @@ converting the surviving collection object to immutable semantics rather than
 relying on `harden()` alone, and ensure that the value which escapes module
 load is recursively inert. Shape-level cases such as cycles, symbol keys,
 sparse arrays, reserved property names, non-finite numbers, and extra own data
-properties are not sandbox failures by themselves. Accessors and proxies are
-acceptable if they are only observed as part of constructing the final inert
-snapshot that escapes module load.
+properties are not sandbox failures by themselves. Accessors and proxies
+may be observed only as part of constructing the final inert snapshot that
+escapes module load. The effects of observing them there are an open problem.
 
 **Likely files:**
 - new `runtime/runner/src/sandbox/plain-data.ts`
@@ -2612,7 +2607,7 @@ await runner.start(resultCell);
 | Host authority through runtime cells | Cells keep their runtime and transaction private, are frozen, and are recognized by a private brand ([§5.3.3](#533-runtime-cells)) |
 | Closure-based data leakage | No surviving mutable module bindings; direct-function-only top-level forms plus function hardening |
 | State leakage via modules | Verified immutable top-level bindings, hardened shared runtime-module exports, write-once module exports sealed when the module body returns, and dynamic imports rejected in v1 |
-| Resource exhaustion | Future: Add CPU/memory limits (not in this spec) |
+| Resource exhaustion | Open: no CPU or memory limits |
 | Ambient network/time/random authority at module load | Narrow Compartment globals: no `fetch` or adjacent web request globals, no `Temporal`, `secureRandom`, or `randomUUID` |
 
 ### 11.2 Known Limitations
@@ -2673,9 +2668,9 @@ in review or incident work should be added here with a class and a status.
 
 | Channel | Reveals | Class | Status |
 |---------|---------|-------|--------|
-| Untamed non-locale `Date` surface: `toString()`/`toTimeString()` (zone name in words), `getTimezoneOffset()`, local getters | Host timezone outright; the exact IANA zone via historical-offset probing (zones differ in DST history) → coarse user location | user-level | Accepted for now — patterns legitimately build local-day logic on the getters. Closure path: introduce viewer timezone as an explicit data input (CT-1881), then pin the ambient surface to UTC |
-| tzdata / ICU version probing: which zone names validate (newer-tzdata-only zones), formatting quirks (e.g. ICU 72's U+202F separators) | Engine / ICU / tzdata version | environment-level | Accepted; inherent to exposing real ICU formatting |
-| Supported-locale-set probing through the sanitized `toLocale*` methods | Full-ICU vs small-ICU build; available locale data | environment-level | Accepted |
+| Untamed non-locale `Date` surface: `toString()`/`toTimeString()` (zone name in words), `getTimezoneOffset()`, local getters | Host timezone outright; the exact IANA zone via historical-offset probing (zones differ in DST history) → coarse user location | user-level | Open. Patterns build local-day logic on the getters. Closure path: introduce viewer timezone as an explicit data input (CT-1881), then pin the ambient surface to UTC |
+| tzdata / ICU version probing: which zone names validate (newer-tzdata-only zones), formatting quirks (e.g. ICU 72's U+202F separators) | Engine / ICU / tzdata version | environment-level | Open; inherent to exposing real ICU formatting |
+| Supported-locale-set probing through the sanitized `toLocale*` methods | Full-ICU vs small-ICU build; available locale data | environment-level | Open |
 | Egress to an arbitrary host | User IP (→ geolocation, typically more precise than timezone) to any contacted server; general exfiltration and latency probing | user-level | Open, but named. The ambient route is gone — `fetch`, `Headers`, `Request`, and `Response` are withheld from compartments and from the type libraries — so egress goes through the fetch graph constructors, which record each request as a CFC sink request and take either an absolute URL or a relative one resolved against the executing space's host. What a deployment's sink ceilings do not gate still reaches the host the pattern names |
 | Host default locale via `toLocale*` defaults or the ECMA-402 unsupported-tag fallback | User language/region | user-level | **Closed** by `locale-taming.ts`: omitted locales and the resolution fallback both pin to `"en-US"` |
 | Host timezone via `toLocale*` `timeZone` defaults | User timezone | user-level | **Closed** by `locale-taming.ts`: omitted `timeZone` pins to `"UTC"`; invalid values throw (ECMA-402 has no fallback-to-host-zone path) |

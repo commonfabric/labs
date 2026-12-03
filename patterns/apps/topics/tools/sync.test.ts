@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 
@@ -6,14 +5,23 @@ import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import { taggedHashStringOf } from "@commonfabric/data-model";
 import { ROUTED_HOLDINGS_LIMIT } from "@commonfabric/memory/v2/routed-limits";
 import { cfcLabelDocumentHash } from "@commonfabric/runner/cfc";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import type { MirrorData } from "./mirror.ts";
 import {
   applyDocs,
   boardFile,
+  copySource,
+  type DocSource,
   fetchedFrom,
   identityDid,
   loadMirror,
   openDocSource,
+  queryMembers,
   refreshMirror,
   saveMirror,
   sessionDocSource,
@@ -24,6 +32,8 @@ import {
   BOARD_DOCS,
   type BoardServer,
   boardServer,
+  COLLECTION_BOARD,
+  COLLECTION_INPUT,
   INPUT_1,
   link,
   SPACE,
@@ -57,6 +67,321 @@ describe("sync", () => {
       await source.close();
     }
   }
+
+  describe("refreshMirror() of a board that keeps a collection", () => {
+    /**
+     * Refreshes `data` from the board that keeps a collection, through a
+     * source of its own, and returns with what was read how many times the
+     * source was asked for the collection's rows.
+     */
+    async function refreshCollection(data: MirrorData) {
+      const source = await board.open();
+      let asked = 0;
+      const counting: DocSource = {
+        ...source,
+        members(db) {
+          asked++;
+          return source.members!(db);
+        },
+      };
+      try {
+        const read = await refreshMirror(data, COLLECTION_BOARD, counting);
+        return { ...read, asked };
+      } finally {
+        await source.close();
+      }
+    }
+
+    /** Writes Topic 3: a piece and the input document it links. */
+    async function writeTopic3() {
+      await board.write({
+        "of:fid1:topic-piece-3": {
+          value: {},
+          argument: link("of:fid1:input-3"),
+        },
+        "of:fid1:input-3": {
+          value: {
+            title: "Sprinkles",
+            body: "",
+            shortName: "3",
+            comments: [],
+            links: [],
+          },
+        },
+      });
+    }
+
+    it("returns the Topic each row of the collection names, addressed by its piece", async () => {
+      const data = empty();
+      const { topics, unreached } = await refreshCollection(data);
+
+      expect(topics.map((t) => [t.number, t.address, t.piece, t.title]))
+        .toEqual([
+          [
+            "1",
+            "of:fid1:topic-piece-1",
+            "of:fid1:topic-piece-1",
+            "Flaky fryer test",
+          ],
+          [
+            "2",
+            "of:fid1:topic-piece-2",
+            "of:fid1:topic-piece-2",
+            "Donut glaze",
+          ],
+        ]);
+      expect(unreached).toEqual([]);
+      expect(data.boardInput).toBe(COLLECTION_INPUT);
+      expect(data.handle).toBe("of:fid1:collection-output");
+      expect(data.collection?.members).toEqual({
+        "of:fid1:topic-piece-1": "1",
+        "of:fid1:topic-piece-2": "2",
+      });
+      expect(data.pieces["of:fid1:topic-piece-1"]).toEqual({
+        piece: "of:fid1:topic-piece-1",
+        input: "of:fid1:input-1",
+        via: [],
+      });
+    });
+
+    it("asks for the rows again once the handle document has moved, and not before", async () => {
+      const data = empty();
+      const first = await refreshCollection(data);
+      const second = await refreshCollection(data);
+      await writeTopic3();
+      await board.collection.add("of:fid1:topic-piece-3", 3);
+      const third = await refreshCollection(data);
+
+      expect([first.asked, second.asked, third.asked]).toEqual([1, 0, 1]);
+      expect(second.topics.map((t) => t.number)).toEqual(["1", "2"]);
+      expect(third.topics.map((t) => [t.number, t.title])).toEqual([
+        ["1", "Flaky fryer test"],
+        ["2", "Donut glaze"],
+        ["3", "Sprinkles"],
+      ]);
+    });
+
+    it("gives a Topic whose row holds no number the one the Topic stores, without asking again once the row is filled", async () => {
+      await writeTopic3();
+      await board.collection.add("of:fid1:topic-piece-3", null);
+      const data = empty();
+      const unfilled = await refreshCollection(data);
+      await board.collection.fill("of:fid1:topic-piece-3", 3);
+      const filled = await refreshCollection(data);
+
+      expect(unfilled.topics.map((t) => t.number)).toEqual(["1", "2", "3"]);
+      expect(data.collection?.members["of:fid1:topic-piece-3"]).toBeNull();
+      expect(filled.asked).toBe(0);
+      expect(filled.topics.map((t) => t.number)).toEqual(["1", "2", "3"]);
+    });
+
+    it("leaves out a member with no number in its row or its Topic, and names one that reaches no piece", async () => {
+      await board.write({
+        "of:fid1:topic-piece-4": {
+          value: {},
+          argument: link("of:fid1:input-4"),
+        },
+        "of:fid1:input-4": {
+          value: { title: "Unnumbered", comments: [], links: [] },
+        },
+      });
+      await board.collection.add("of:fid1:topic-piece-4", null);
+      await board.collection.add("of:fid1:no-such-piece", 9);
+      const { topics, unreached } = await refreshCollection(empty());
+
+      expect(topics.map((t) => t.number)).toEqual(["1", "2"]);
+      expect(unreached).toEqual(["9"]);
+    });
+
+    it("reads the rows the copy holds when the source cannot ask for them", async () => {
+      const data = empty();
+      await refreshCollection(data);
+      const { topics } = await refreshMirror(
+        structuredClone(data),
+        COLLECTION_BOARD,
+        copySource(SPACE),
+      );
+
+      expect(topics.map((t) => [t.number, t.title])).toEqual([
+        ["1", "Flaky fryer test"],
+        ["2", "Donut glaze"],
+      ]);
+    });
+
+    it("reads the collection of a board whose input holds a `names` map beside `lastNumber`", async () => {
+      await board.write({
+        [COLLECTION_INPUT]: {
+          value: {
+            lastNumber: 2,
+            names: { "1": link("of:fid1:topic-piece-2") },
+          },
+        },
+      });
+      const { topics } = await refreshCollection(empty());
+
+      expect(topics.map((t) => [t.number, t.piece])).toEqual([
+        ["1", "of:fid1:topic-piece-1"],
+        ["2", "of:fid1:topic-piece-2"],
+      ]);
+    });
+
+    it("reads the board's piece again for a copy that holds its input document and not its handle", async () => {
+      const data = empty();
+      await refreshCollection(data);
+      delete data.handle;
+      delete data.collection;
+      const { topics } = await refreshCollection(data);
+
+      expect(data.handle).toBe("of:fid1:collection-output");
+      expect(topics.map((t) => t.number)).toEqual(["1", "2"]);
+    });
+
+    it("returns no Topic for a board with neither a `names` map nor a `board` output", async () => {
+      await board.write({ "of:fid1:board-input": { value: {} } });
+      const data = empty();
+      const { topics } = await refresh(data);
+
+      expect(topics).toEqual([]);
+      expect(data.handle).toBeNull();
+    });
+
+    it("restricts a Topic by what the handle document says of the database's id", async () => {
+      const USER = "https://commonfabric.org/cfc/atom/User";
+      const source = await board.open();
+      const data = empty();
+      try {
+        await refreshMirror(data, COLLECTION_BOARD, source);
+        const handle = data.docs[board.collection.handle];
+        await board.write({
+          [board.collection.handle]: {
+            value: handle.value!,
+            cfc: {
+              version: 2,
+              schemaHash: taggedHashStringOf(true),
+              labelMap: {
+                version: 1,
+                entries: [{
+                  path: ["id"],
+                  origin: "declared",
+                  label: {
+                    confidentiality: [{ type: USER, subject: "did:key:zBd" }],
+                  },
+                }],
+              },
+            },
+          },
+          [`cid:${taggedHashStringOf(true)}`]: { value: true },
+        });
+        const { topics } = await refreshMirror(data, COLLECTION_BOARD, source);
+
+        expect(topics.map((t) => t.labels?.confidentiality)).toEqual([
+          [["User(did:key:zBd)"]],
+          [["User(did:key:zBd)"]],
+        ]);
+      } finally {
+        await source.close();
+      }
+    });
+  });
+
+  describe("queryMembers()", () => {
+    it("returns a row for each member whose reference names a whole document of the session's space", async () => {
+      const { session } = await board.mount();
+      const db = board.collection.handle.slice("of:".length);
+      const asked: string[] = [];
+      const rows = (members: unknown[]) =>
+        queryMembers(
+          {
+            space: SPACE,
+            sqliteQuery(_db: unknown, sql: string) {
+              asked.push(sql);
+              return Promise.resolve({
+                rows: members.map((member_cf_link, index) => ({
+                  member_cf_link,
+                  number: index,
+                })),
+              });
+            },
+          } as unknown as typeof session,
+          db,
+        );
+      const reference = (payload: Record<string, unknown>) =>
+        JSON.stringify({ "/": { "link@1": payload } });
+
+      expect(await queryMembers(session, db)).toEqual([
+        { member: "of:fid1:topic-piece-1", number: "1" },
+        { member: "of:fid1:topic-piece-2", number: "2" },
+      ]);
+      expect(
+        await rows([
+          reference({ id: "of:fid1:here", path: [], space: SPACE }),
+          reference({ id: "of:fid1:no-space", path: [] }),
+          reference({ id: "of:fid1:inside", path: ["title"], space: SPACE }),
+          reference({ id: "of:fid1:elsewhere", path: [], space: "did:key:z" }),
+          "not JSON",
+          JSON.stringify({ id: "of:fid1:no-link" }),
+          null,
+        ]),
+      ).toEqual([
+        { member: "of:fid1:here", number: "0" },
+        { member: "of:fid1:no-space", number: "1" },
+      ]);
+      expect(asked).toEqual(["SELECT number, member_cf_link FROM topics"]);
+    });
+
+    it("returns no row for a member reference at a scope narrower than the space", async () => {
+      const { session } = await board.mount();
+      const reference = (payload: Record<string, unknown>) =>
+        JSON.stringify({ "/": { "link@1": payload } });
+      const members = [
+        reference({ id: "of:fid1:same", path: [], space: SPACE }),
+        reference({
+          id: "of:fid1:same",
+          path: [],
+          space: SPACE,
+          scope: "user",
+        }),
+        reference({
+          id: "of:fid1:session",
+          path: [],
+          space: SPACE,
+          scope: "session",
+        }),
+        reference({
+          id: "of:fid1:space",
+          path: [],
+          space: SPACE,
+          scope: "space",
+        }),
+      ];
+
+      expect(
+        await queryMembers(
+          {
+            space: SPACE,
+            sqliteQuery: () =>
+              Promise.resolve({
+                rows: members.map((member_cf_link, index) => ({
+                  member_cf_link,
+                  number: index,
+                })),
+              }),
+          } as unknown as typeof session,
+          board.collection.handle.slice("of:".length),
+        ),
+      ).toEqual([
+        { member: "of:fid1:same", number: "0" },
+        { member: "of:fid1:space", number: "3" },
+      ]);
+    });
+
+    it("returns no row for a database holding no table `topics`", async () => {
+      const { session } = await board.mount();
+
+      expect(await queryMembers(session, `fid1:${crypto.randomUUID()}`))
+        .toEqual([]);
+    });
+  });
 
   describe("refreshMirror()", () => {
     it("reads a label held by reference, fetched or sent along, on every refresh", async () => {

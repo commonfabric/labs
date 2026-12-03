@@ -143,19 +143,24 @@ takes one, with `VACUUM INTO`, one file per space.
 
 Each profile is then inspected live, through an ordinary connection as the
 signing identity, which needs no privilege: a profile space grants every
-principal `WRITE`. The command prints JSON with one row per profile, a tally by
-status, and an `inspection` receipt for the whole run:
+principal `WRITE`. A profile whose space owns itself, as the create pattern
+makes every profile's, is recognized as one only through the delegation its
+space issued to the person it represents, which that person's Home records and
+the signing identity's Home does not. An operator's run therefore reports it as
+`not-a-profile`, and leaves it to the person's own run below, or to their
+runtime's next bring-up of Home. The command prints JSON with one row per
+profile, a tally by status, and an `inspection` receipt for the whole run:
 
-| Status          | Meaning                                                                                                                                                                                                    | Applying it                  |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `root`          | the space's root already is the profile                                                                                                                                                                    | nothing                      |
-| `unrooted`      | the space has no root                                                                                                                                                                                      | links the profile            |
-| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it | replaces it with the profile |
-| `occupied`      | any other root                                                                                                                                                                                             | nothing                      |
-| `not-a-profile` | the piece's label names no single owner of its space that it represents                                                                                                                                    | nothing                      |
-| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                           | nothing                      |
-| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                      | nothing                      |
-| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                      | nothing                      |
+| Status          | Meaning                                                                                                                                                                                                               | Applying it                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `root`          | the space's root already is the profile                                                                                                                                                                               | nothing                      |
+| `unrooted`      | the space has no root                                                                                                                                                                                                 | links the profile            |
+| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it            | replaces it with the profile |
+| `occupied`      | any other root                                                                                                                                                                                                        | nothing                      |
+| `not-a-profile` | the piece's label names no single principal it represents, or that principal neither owns the space nor holds a delegation the space issued over itself that the signing identity's Home records; `reason` says which | nothing                      |
+| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                                      | nothing                      |
+| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                                 | nothing                      |
+| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                                 | nothing                      |
 
 Two ensures create the roots reported as `junk-root`. A client's open of a
 profile space creates one only when its signing identity holds `OWNER` there;
@@ -192,10 +197,12 @@ repaired profile as `root` and writes nothing.
 
 Rehearse it before running it against a store with real data. The live part of a
 repair reads and writes the profile's own space and nothing else, so a rehearsal
-clones one real profile space, as
+clones one real profile space whose access list names its creator as owner, as
 [the space clone procedure](../../docs/development/space-clone-rehearsal.md)
 does, and repairs that profile alone against the clone's server, naming it with
-`--cell` and taking the profile list from the snapshot:
+`--cell` and taking the profile list from the snapshot. A profile whose space
+owns itself is no subject for this rehearsal: the operator's run reports it as
+`not-a-profile`, as above, and writes nothing.
 
 ```bash
 deno task cf space clone <profile-space> --from <snapshot>/<profile-space>.sqlite \
@@ -220,7 +227,8 @@ it; any other changed entity means stop.
 ### A person's own profiles
 
 Without `--from-snapshot`, the command repairs the profiles the identity's own
-Home lists, read live as that identity, which owns them:
+Home lists, read live as that identity, which owns them or, for a profile whose
+space owns itself, holds the delegation its space issued:
 
 ```bash
 deno task cf profile repair-root -i <keyfile> -a <url>
@@ -878,25 +886,28 @@ first, lets go of the button without activating it. Printable keys enter text
 while a filter is active.
 
 Some dialogs also hold check boxes, radio buttons, and input lines, drawn as
-Turbo Vision draws them. On a screen too short for all of a dialog's fields, its
-buttons stay in view and its fields scroll to show the focused one. Tab and
-Shift-Tab, like the navigation keys, move the focus through those first and then
-through the buttons. Space toggles the focused check box, and so does a click on
-it. Moving the focus to an input line selects its text, so that typing replaces
-it. While an input line is focused, every key but Tab, Shift-Tab, Enter, Escape,
-and Alt with a shortcut letter goes to it: typed text goes in, Backspace and
-Delete (or Ctrl-D) delete a character, Alt-Backspace deletes the word before the
-cursor, and Left, Right, Home, and End (or Ctrl-B, Ctrl-F, Ctrl-A, and Ctrl-E)
-move its cursor. A click on an input line puts its cursor where the click lands,
-and a click on its label selects its text. An arrow at either end of the line
-says that its text runs on past that end. A check box's highlighted letter
-toggles it, an input line's moves the focus to it, a radio button's selects it
-and moves the focus to its set, and a button's activates it. Alt with the letter
-does the same wherever the focus is, including on an input line or among radio
-buttons. Alt with a letter that is no control's shortcut types into a focused
-input line the character the terminal says it typed, if any, and otherwise does
-nothing. Enter activates the default button wherever the focus is, unless it is
-on another button.
+Turbo Vision draws them, and sliders. On a screen too short for all of a
+dialog's fields, its buttons stay in view and its fields scroll to show the
+focused one. Tab and Shift-Tab, like the navigation keys, move the focus through
+those first and then through the buttons. Space toggles the focused check box,
+and so does a click on it. Moving the focus to an input line selects its text,
+so that typing replaces it. While an input line is focused, every key but Tab,
+Shift-Tab, Enter, Escape, and Alt with a shortcut letter goes to it: typed text
+goes in, Backspace and Delete (or Ctrl-D) delete a character, Alt-Backspace
+deletes the word before the cursor, and Left, Right, Home, and End (or Ctrl-B,
+Ctrl-F, Ctrl-A, and Ctrl-E) move its cursor. A click on an input line puts its
+cursor where the click lands, and a click on its label selects its text. An
+arrow at either end of the line says that its text runs on past that end. While
+a slider is focused, the arrow keys move its thumb to the stop before or after
+the one it is at, and Home and End move it to its ends. A click on a slider's
+track moves it to the stop nearest the click. A check box's highlighted letter
+toggles it, an input line's or a slider's moves the focus to it, a radio
+button's selects it and moves the focus to its set, and a button's activates it.
+Alt with the letter does the same wherever the focus is, including on an input
+line or among radio buttons. Alt with a letter that is no control's shortcut
+types into a focused input line the character the terminal says it typed, if
+any, and otherwise does nothing. Enter activates the default button wherever the
+focus is, unless it is on another button.
 
 While a dialog is up, the viewer asks the terminal to report every key in full,
 as the kitty keyboard protocol defines. In that mode, iTerm2 reports Option with
@@ -916,10 +927,20 @@ reports its total added and removed lines under the selected count policy. The
 list's summary reports added and removed lines for the complete diff and for the
 files that are currently shown.
 
-Use `<` and `>` to move to the preceding or following commit header in the main
-view or the index list. From within a commit, `<` returns to that commit's
-header. These keys follow the order of commits in the input, including separate
-commits piped from `git show` or `git log -p`.
+Use `<` and `>` to move to the preceding or following commit header, and `,` and
+`.` to move to the preceding or following file header, in the main view or the
+index list. From within a commit in the main view, `<` returns to that commit's
+header, and from within a file, `,` returns to that file's header. The file keys
+stop at hidden files too, and pass between the files of one commit and those of
+the next. In the main view, these keys follow the order of the commits and files
+in the input, including separate commits piped from `git show` or `git log -p`.
+In the index list, they follow the order of the list, moving to the preceding or
+following commit or file row.
+
+Moving to a commit or a file with these keys, or from the index list, can bring
+the last one to the top of the screen. Scrolling stops once the end of the diff
+is at the bottom of the top quarter of the screen, and goes no further past that
+point when one of these moves has already passed it.
 
 Press `D` in that list to cycle its line-count policy. Normal counts include
 every added and removed line. The second policy removes pairs within one file
@@ -940,20 +961,31 @@ selected count policy, and the policy line in the summary says when the list is
 sorted.
 
 Press `C` in a diff or in its list to hide the files whose changes touch only
-comments, and press it again to show them. `C` compares the complete file before
-and after the change, using the comments that syntax highlighting finds. It
-therefore selects only files in a language whose highlighting marks comments, in
-a diff whose `index` line names both versions of the file (as `git diff` does),
-and only when the versions the viewer rebuilds from the repository or the
-working tree are the ones named. Editing a comment's text, or adding or removing
-a line that holds only comments and whitespace, leaves the code as it was. Where
-such a line can be content, an error, or an attribute, as in XML text, a YAML
-scalar, JSON, or a Rust doc comment, adding, removing, or editing it changes the
-file too. A line that follows code ending with a backslash continues that code,
-and a first line that starts with `#!` names the program that runs the file, so
-both are read exactly as written. Adding or removing a comment on a line that
-holds anything else changes the code, and so does a change to blank lines or
-other whitespace. Each side is read on its own, so a comment marker that turns
+comments, and press it again to show them. A Python or Starlark docstring is a
+comment, and syntax highlighting colors it as it colors other languages' doc
+comments. `C` compares the complete file before and after the change, using the
+comments that syntax highlighting finds. It therefore selects only files in a
+language whose highlighting marks comments, in a diff whose `index` line names
+both versions of the file (as `git diff` does), and only when the versions the
+viewer rebuilds from the repository or the working tree are the ones named.
+Editing a comment's text, or adding or removing a line that holds only comments
+and whitespace, leaves the code as it was. Where such a line can be content, an
+error, or an attribute, as in XML text, JSON, or a Rust doc comment, adding,
+removing, or editing it changes the file too. In YAML, adding or removing a
+comment line changes the file only where the comment ends a scalar before lines
+that would otherwise belong to it, or gives the last line of a block scalar a
+line break that it lacked. A line that starts with `#` inside a YAML block
+scalar, such as a shell comment in a workflow's `run: |` script, is part of the
+scalar's text. A `#cloud-config` or `## template:` header at the start of a YAML
+file, and the rest of a comment's line from a Helm or Jinja tag such as
+`{{ x }}`, are colored as keywords and are not comments, because cloud-init and
+template processors can act on them. A line that follows code ending with a
+backslash continues that code, and a first line that starts with `#!` names the
+program that runs the file, so both are read exactly as written. Adding or
+removing a docstring that is all that the body of a class or function holds
+changes the code. Adding or removing a comment on a line that holds anything
+else changes the code, and so does a change to blank lines or other whitespace
+outside comments. Each side is read on its own, so a comment marker that turns
 unchanged lines into a comment changes the code. `C` never selects a renamed or
 new file, a file whose mode changes, or a file whose byte order mark is added or
 removed.
@@ -1009,10 +1041,12 @@ the checkout does not have, or leave it as it is. In a shallow checkout, whose
 history git cannot count to the end, it says so in place of the counts. It also
 gives the number and address of the pull request open from the branch, which it
 looks for as `L` does, below, or says that there is none, or why it could not
-look; Abort stops that search, and the dialog asks without it. Push (`u`) then
-pushes, its output following the question, and Cancel takes the dialog down. No
-button is the default, so Enter does nothing until a button has the focus, and
-pressing `P` again does not push.
+look. It looks for the pull request while it asks `origin`'s server for its
+default branch, and asks whether to push once both are done. Once the server has
+answered, Abort stops the search, and the dialog asks without it; before then,
+Abort stops the push. Push (`u`) then pushes, its output following the question,
+and Cancel takes the dialog down. No button is the default, so Enter does
+nothing until a button has the focus, and pressing `P` again does not push.
 
 When git fails to push or is aborted, as it can when the network is unreliable,
 or does not learn which branch is `origin`'s default, a Retry push button (`P`)
@@ -1030,11 +1064,16 @@ request. The second and the fourth create the pull request after any push that
 succeeds, including one that had nothing new to push, unless the branch already
 has an open pull request, which they look for as `L` does, below. The pull
 request goes to the GitHub repository of the remote named `upstream`, `github`,
-or `origin`, whichever is the first to name one, and merges into that remote's
-default branch, as its server names it then, from the branch on `origin`. Its
-title and description are the subject and the rest of the message of the
-branch's oldest commit that the default branch, as last fetched, does not have,
-leaving out merges and commits whose changes that branch already has.
+or `origin`, whichever is the first to name one, and merges into that
+repository's default branch from the branch on `origin`. When that remote is
+`origin`, its default branch is the one the push already asked `origin`'s server
+for. Otherwise, when the viewer has to ask GitHub for the open pull request, it
+asks GitHub for the repository's default branch at the same time, which makes no
+git connection to the remote. Create PR, after a creation fails, keeps to that
+default branch once it has learned it. The created pull request's title and
+description are the subject and the rest of the message of the branch's oldest
+commit that the default branch, as last fetched, does not have, leaving out
+merges and commits whose changes that branch already has.
 
 - "Just push, and link to them": the summary gives the page's address, which the
   status line makes a link for terminals that open links.
@@ -1046,15 +1085,23 @@ leaving out merges and commits whose changes that branch already has.
 - "Use touch-gate and a security key": the viewer asks a touch-gate server to
   create the pull request with the token the settings name. The dialog asks for
   the named security key to be touched, as "Touch the “carthusian” security key
-  to create a PR.", and the server acts only once it is. As soon as the security
-  key is touched, that step is done, and the dialog shows a step that sends the
-  server the approval. When a security key fails, the summary says what
-  libfido2's error means, as "the security key stopped answering", followed by
-  the tool and the error's name, or else gives what the tool printed. The
-  server's address, its certificate, the secret its clients share, and the
-  registered security keys come from `~/.config/touch-gate`, as the touch-gate
-  project's client keeps them, and the viewer talks to the security key through
-  libfido2's `fido2-token` and `fido2-assert` tools.
+  to create a PR.", and the server acts only once it is. While it asks, a
+  drawing of a security key with a yellow touch pad comes in from past the right
+  edge of the screen and plugs into the dialog's right side, speeding up as it
+  goes and taking 350 milliseconds, and then the green light along the key's top
+  and bottom edges blinks. On a terminal too narrow for the plugged-in key
+  beside the centered dialog, the dialog moves left, and narrows if it must, to
+  make room. A dialog too short to hold the key draws none. As soon as the
+  security key is touched, the light stops blinking and stays lit in blue, that
+  step is done, and the dialog shows a step that sends the server the approval.
+  If the step fails instead, the key is shown plugged in with its light out.
+  When a security key fails, the summary says what libfido2's error means, as
+  "the security key stopped answering", followed by the tool and the error's
+  name, or else gives what the tool printed. The server's address, its
+  certificate, the secret its clients share, and the registered security keys
+  come from `~/.config/touch-gate`, as the touch-gate project's client keeps
+  them, and the viewer talks to the security key through libfido2's
+  `fido2-token` and `fido2-assert` tools.
 
 When creating the pull request with the GitHub API or touch-gate fails, or is
 aborted, the dialog says what went wrong, and a Create PR button (`P`) tries
@@ -1115,28 +1162,42 @@ page once it has connected or failed to. While it connects, Abort, or an
 interrupt, gives up on the connection. When a delivery reports that a pull
 request was opened from the pushed branch, at the pushed commit, in the GitHub
 repository that `origin` names, or that the pull request `L` found merged, the
-dialog gives the pull request's address and says it is quitting, and two seconds
-later the viewer closes the dialog and quits as Quit does, unless the dialog was
-closed meanwhile. Pressing Quit in that moment quits at once, for the pull
-request all the same. Quitting once the viewer creates or merges the pull
-request works the same way. Once the screen is restored, it prints the pull
-request's address on the terminal. The address is printed only when the viewer
-quit for it, so a quit after cancelling the save prompt it raised prints
-nothing. When the viewer would watch the relay, in the cases above where it
-connects to it, the dialog shows, under how the task ended, a step that connects
-to the relay and then one that waits for the pull request, or says why it is not
-watching: no relay is set, `origin` is not on GitHub, or the connection failed
-or ended. Closing the dialog stops the watch.
+dialog gives the pull request's address, unless how the task ended already gave
+it, and says it is quitting, and once the delay that the "Delay before quitting"
+slider below sets has passed the viewer closes the dialog and quits as Quit
+does, unless the dialog was closed meanwhile. Pressing Quit in that moment quits
+at once, for the pull request all the same. With no delay, the viewer quits at
+once, without giving the address in the dialog. Quitting once the viewer creates
+or merges the pull request works the same way. Once the screen is restored, it
+prints the pull request's address on the terminal. The address is printed only
+when the viewer quit for it, so a quit after cancelling the save prompt it
+raised prints nothing. When the viewer would watch the relay, in the cases above
+where it connects to it, the dialog shows, under how the task ended, a step that
+connects to the relay and then one that waits for the pull request, or says why
+it is not watching: no relay is set, `origin` is not on GitHub, or the
+connection failed or ended. Closing the dialog stops the watch.
+
+Under the check box, the "Delay before quitting" slider sets how long the dialog
+says it is quitting before the viewer quits, from none to 10 seconds on a
+logarithmic scale, and two seconds unless it is set. Its stops are ten to each
+power of ten from 16 milliseconds up, rounded to two significant digits. The
+first, 16 milliseconds, counts as no delay: the dialog shows it as `none`, and
+the viewer quits at once. It shows the others as `20 ms`, `25 ms`, `32 ms`, and
+so on up to `7.9 s` and `10 s`.
 
 The viewer keeps these settings in git's configuration, as the strings
 `cf-view.pullRequestTool` (`link`, `api`, `browser`, or `touch-gate`) and
-`cf-view.touchGateToken`, the boolean `cf-view.quitOnPullRequest`, and the
-string `cf-view.webhookRelay`, so the `git config` command can set them too. OK
-saves each setting that differs from what the dialog opened showing. It saves it
-in the configuration file that git read the setting's value from, which may be a
-file another one includes, so that git then reads the new value. A value read
-from the machine's own configuration file, or set nowhere, is saved in the
-user's global configuration file instead.
+`cf-view.touchGateToken`, the boolean `cf-view.quitOnPullRequest`, the number of
+milliseconds `cf-view.quitDelay`, and the string `cf-view.webhookRelay`, so the
+`git config` command can set them too. A delay outside the slider's range is
+read as the nearer end of it, so that 16 or less is none, and one that git
+cannot read as a whole number as two seconds. A delay that is not one of the
+slider's stops is kept until the slider moves. OK saves each setting that
+differs from what the dialog opened showing. It saves it in the configuration
+file that git read the setting's value from, which may be a file another one
+includes, so that git then reads the new value. A value read from the machine's
+own configuration file, or set nowhere, is saved in the user's global
+configuration file instead.
 
 In the main view, `b` shows or hides the blame column in place of paging up;
 Page Up and Ctrl-B still page up there. The column takes the right 20 columns of
@@ -2061,6 +2122,21 @@ changes a piece's source in this process. The contract, including the refusals
 and their codes, is
 [`server-pattern-lifecycle.md`](../../docs/features/server-pattern-lifecycle.md).
 
+A command that compiles in this process, as `cf piece new` does against a
+deployment that does not run the serving loop, compiles through a directory of
+compiled modules at `common-fabric/compiled-modules` under `$XDG_CACHE_HOME` or
+`~/.cache`. The directory takes the form a host's toolsheds share among
+themselves (`openSharedCompileCache()`), though it is not theirs. A module that
+any earlier `cf` process compiled from the same source with the same compiler is
+read from there rather than type-checked, transformed and emitted again, and two
+processes that compile the same modules at once compile them once.
+`lib/compile-byte-cache.ts` opens the directory once per process, when the first
+compile asks it for anything, so a command that compiles nothing does not touch
+it. From the first failure of the directory, whether opening it, reading it or
+locking in it, the command keeps what it compiles in memory for the rest of the
+process, and the connection whose compile met the failure says why, through its
+caller's report where it has one and on stderr otherwise.
+
 ## Piece discovery
 
 `cf piece describe --cell <piece>` documents a piece's readable fields and
@@ -2698,6 +2774,23 @@ harness admits one level of delegation, so depth is `1`. Only a child's
 operation's arguments or page content. Other child tool steps, such as
 `submit_result`, omit `action`.
 
+A profile's fabric session reads at its identity's ceiling, that identity's own
+clause; the runner reads no space's ACL for a local job, so no space's clause is
+granted. A profile whose `fabric` sets `admitsUnscreened: true` also admits,
+beside that ceiling, a clause carrying the unscreened prompt-injection caveat
+(`prompt-injection-risk-unscreened`) from any source, which is how its jobs see
+the owner's data that came in unscreened, such as a Loom command's answer
+labeled the owner's and unscreened. Clauses of other caveat kinds and of other
+principals stay outside the run, and the jobs' acts are gated as any job's are:
+writes, external deliveries and unknown effects need a direct command under the
+enforce modes.
+
+A local job profile can set `taskDelivery: "file"` for jobs that consume a
+structured task in the workspace. On the opening run, the runner writes the
+submitted task verbatim to `.job-task` before the first turn and puts its
+location in the task's prompt slot. The workspace must have that name free.
+Follow-up messages arrive inline in the same conversation and workspace.
+
 A profile may grant `hostMounts`, a list of
 `{name, hostPath, sandboxPath, mode}` objects. Each names an existing host
 directory mounted into the job's sandbox, with `mode: "readonly"` or
@@ -2912,20 +3005,29 @@ bindings.
 A caller that can show a browser declares `browserHost: {}` on enqueue, under a
 profile that admits one, and the job browses through it: the lane adds
 `delegate_task` and the `browser` subagent profile to that job alone, as the
-console's `--allow-browser-host` does for a turn. The caller holds
-`GET /jobs/<id>/browser/stream` open, a stream of server-sent
-`request {id,
-operation}`, `withdraw {id}` and `close` events, and answers each
+console's `--allow-browser-host` does for a turn. A caller whose browser keeps
+named sessions declares `browserHost: {"sessions": true}`. Where the job's
+`context` also names the person, the runner reads the person's consent in it and
+in the messages to its conversation, and the job then browses in those sessions,
+or has no browser. A job that a runner which predates sessions added browses
+through a child. The caller holds `GET /jobs/<id>/browser/stream` open, a stream
+of server-sent `request {id, session, operation}` (with `session` absent for the
+job's unnamed session), `withdraw {id}` and `close` events, and answers each
 operation with `POST /jobs/<id>/browser/result {id, result}` (the operations and
 results are cf-harness's `contracts/browser-host.ts`). The semantics are the
 console host's: every operation is answered, one withdrawn while the host holds
-it is acknowledged by its answer before the next is sent, and the job's end says
-`close` and settles anything outstanding as `session-ended`. Unlike the
-console's, the stream is resumable, since the caller is usually a relay: a
-dropped stream leaves the host open, a new attach replaces the old and is sent
-every operation still unanswered and every withdrawal still unacknowledged
-first, and a repeated answer reads as a duplicate. `GET /jobs/<id>` shows the
-host as `browser {state, attached, outstanding, withdrawn}`.
+it is acknowledged by its answer before the next operation for the same session
+is sent, other sessions and every `session-list` and `site-of` carry on, and the
+job's end says `close` and settles anything outstanding as `session-ended`.
+Unlike the console's, the stream is resumable, since the caller is usually a
+relay: a dropped stream leaves the host open, a new attach replaces the old and
+is sent every operation still unanswered and every withdrawal still
+unacknowledged first, and a repeated answer reads as a duplicate. A host that
+ends the job's browser on its own says so with `POST /jobs/<id>/browser/detach`,
+after which every outstanding and later operation, in every session, settles as
+`session-ended`; a detach for a job with no browser host, or one already
+detached, succeeds and changes nothing. `GET /jobs/<id>` shows the host as
+`browser {state, attached, outstanding, withdrawn}`.
 
 `resultSchema` is optional. With a schema, a job ends `completed` with its
 validated JSON result once the harness accepts the model's `submit_result` and
@@ -3036,22 +3138,30 @@ pattern graph and no commit.
 
 `cf cell get`, `cf piece inspect`, `cf piece view`, `cf piece step`, and
 `cf piece
-render` pull what they read from the server. A pull first waits until
-the serving runtime has reacted to every authored commit at or below the
-server's head as it stands when the read begins. A `cf cell set` that sends an
-event returns with the event committed and that run still ahead, and a
-`cf piece call` returns that way under `--no-wait`, so this is what makes a read
-that follows one, from the same process or another, see what the run stored. A
-server that does not report which commits are authored gets no such wait, and
-the command says so on stderr, since the read may not show a run a send just
-started.
+render` pull what they read from the server. A pull waits until the
+serving runtime has reacted to every authored commit at or below the server's
+head as it stands when the read begins. A `cf cell set` that sends an event
+returns with the event committed and that run still ahead, and a `cf piece call`
+returns that way under `--no-wait`, so this is what makes a read that follows
+one, from the same process or another, see what the run stored. A server that
+does not report which commits are authored gets no such wait, and the command
+says so on stderr, since the read may not show a run a send just started.
 
-A pull then asks the server for the value, as a client rendering it would, and
+A pull also asks the server for the value, as a client rendering it would, and
 waits until the serving loop has settled with that demand included
-(`pullFromServer()`, `docs/features/view-scoped-client-replication.md`), so a
-derived value nothing else was demanding is current when it is read. A server
-with no view protocol, or one that predates `read` views, gets no such request:
-the command says so on stderr and reads what the server has stored.
+(`registerServedRead()`, `docs/features/view-scoped-client-replication.md`), so
+a derived value nothing else was demanding is current when it is read. It
+registers that request before the wait for the head. A server with no view
+protocol, or one that predates `read` views, gets no such request: the command
+says so on stderr and reads what the server has stored.
+
+A space can have no serving loop that will start for the read: one whose serving
+worker was stopped after its heap reached its limit is served again only when a
+commit or a pattern-lifecycle verb names it. The server says so in answer to the
+request, at once or when the worker stops during the wait, and the command stops
+waiting for either step, warns on stderr that the space is not being served and
+that the value may be stale, and reads what the server has stored. The command
+still succeeds.
 
 `cf piece step` is therefore only a pull, and writes nothing, and `--step` on
 `cf
@@ -3758,8 +3868,22 @@ under a name, though a shared pattern opened by its id, as an import or
 `--from-index` does, still works. `--self-built` says whether that covers the
 patterns they build themselves in `cf` and Claude Code.
 
-`cf index whoami` says which member the index sees the identity as. An admin
-admits a key without an invite with `cf index admit <did>`.
+`cf index whoami` says which member the index sees the identity as, and how many
+keys of its own it has (`keys` in `--json`, absent from an index that does not
+count them): its root, a linked key for each further key the person enrolled by
+signing in on the index's enroll page, and any legacy keys. A linked key signs
+only for itself and always acts as `user`. An admin admits a key without an
+invite with `cf index admit <did>`.
+
+Anyone may sign in on the enroll page. An address in the index's own domain
+enrolls its keys at once; any other enrolls them only once an admin allows it.
+One nobody has decided on waits in a queue with the keys it presented.
+`cf index email-queue` lists the queue (`--status allowed` or
+`--status rejected` lists the decisions instead). An admin lets an address in
+with `cf index allow-email`, which enrolls the keys it was waiting with so the
+person has nothing more to do, and turns one away with `cf index reject-email`;
+both take the address. An address can be allowed before its person signs in. All
+three are for admins.
 
 ### Private versions
 

@@ -6,6 +6,7 @@ import {
 import { isCanonicalEd25519DID } from "@commonfabric/identity";
 import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import { cloneIfNecessary, debugStr } from "@commonfabric/data-model";
+import { SlotLimitError } from "@commonfabric/data-model/codec-json";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { getLogger } from "@commonfabric/logger";
 import { maxOf } from "@commonfabric/collections/math";
@@ -93,6 +94,7 @@ import {
   type WatchSpec,
 } from "../v2.ts";
 import type { RedeemReceipt } from "../space-invites.ts";
+import { encodeGroupedCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressClientMessageLabels,
   expandServerMessageCommitLabels,
@@ -915,6 +917,8 @@ export class Client {
    * else the default.
    */
   #requestLimits: PartLimits | undefined;
+  /** The endpoint charges this limit after expanding grouped commit reads. */
+  #messageSlots?: number;
   /** The split syncs whose last part has not arrived, by session. */
   #syncPartAssembler = new SyncPartAssembler();
   /**
@@ -1265,11 +1269,8 @@ export class Client {
           signal,
         })),
       ));
-      if (signal?.aborted) {
-        throw signal.reason instanceof Error
-          ? signal.reason
-          : new Error("memory session mount cancelled");
-      }
+      // The caller may have cancelled just as the open was answered.
+      if (signal?.aborted) throw mountCancelled(signal);
     } catch (error) {
       // A cancelled mount hands out no session, so one the server opened for
       // it has no holder to close it.
@@ -1301,6 +1302,7 @@ export class Client {
       result.serverBuild,
       options.branch,
       options.forkBranch,
+      result.accessListsEnforced === true,
     );
     this.#spaces.add(session);
     // The server answered the open on a connection the client has since
@@ -1388,6 +1390,7 @@ export class Client {
       whileConnected?: boolean;
       epoch?: number;
       encoded?: string;
+      checkNewCommitSlots?: boolean;
       onResponse?: (response: ResponseMessage<Result>) => void;
       beforeSend?: (encoded: string) => void;
     } = {},
@@ -1421,7 +1424,7 @@ export class Client {
     const requestId = message.requestId as string;
     const encoded = options.encoded !== undefined && options.epoch === epoch
       ? options.encoded
-      : this.#encodeRequest(message);
+      : this.#encodeRequest(message, options.checkNewCommitSlots);
     options.beforeSend?.(encoded);
     const { onResponse } = options;
     // Set as the response arrives, which on some transports is before the
@@ -1539,21 +1542,18 @@ export class Client {
    * part that does not follow the parts it holds, and with it the rest, so
    * the set is applied whole or not at all; the first refusal is the set's.
    *
+   * The split reads the bounds of the connection the call is made on, so a
+   * session calls this only while the client is connected. The parts go out
+   * without an await, in the order the caller's other requests would be
+   * issued, and a part that finds the connection replaced fails as lost with
+   * it.
+   *
    * @internal For `SpaceSession`.
    */
   async requestWatchSet(
     message: WatchSetRequest,
-    options: { whileConnected?: boolean; onResponse?: () => void } = {},
+    options: { onResponse?: () => void } = {},
   ): Promise<WatchSetResult> {
-    // The split reads the connection's bounds, so it waits for the
-    // connection. A connected client issues the parts without an await, in
-    // the order the caller's other requests would be issued.
-    if (!this.#connected && options.whileConnected !== true) {
-      await this.#ensureConnected();
-    }
-    if (!this.#connected) {
-      return await this.request<WatchSetResult>(message, options);
-    }
     const epoch = this.#connectionEpoch;
     const encoded = this.#encodeRequest(message);
     const limits = this.#requestLimits;
@@ -1572,7 +1572,6 @@ export class Client {
     // The last part's response is the set's.
     const answers = parts.map((part, index) =>
       this.request<WatchSetResult>(part, {
-        whileConnected: options.whileConnected,
         epoch,
         ...(index === parts.length - 1
           ? { onResponse: options.onResponse }
@@ -1591,10 +1590,31 @@ export class Client {
    * Retained requests stay inline so replay uses the next connection's
    * negotiation; only the value handed to the transport encoder is compacted.
    */
-  #encodeRequest(message: FabricPlainObject): string {
-    return encodeMemoryBoundary(
-      this.#commitLabelTable ? compressClientMessageLabels(message) : message,
-    );
+  #encodeRequest(
+    message: FabricPlainObject,
+    checkNewCommitSlots = false,
+  ): string {
+    const inline = this.#commitLabelTable
+      ? compressClientMessageLabels(message)
+      : message;
+    if (this.#serverFlags?.groupedCommitReadsV1 === true) {
+      try {
+        const packed = encodeGroupedCommitReads(
+          inline,
+          checkNewCommitSlots ? this.#messageSlots : undefined,
+        );
+        if (packed !== undefined && this.fitsOneRequest(packed)) return packed;
+      } catch (error) {
+        if (!(error instanceof SlotLimitError)) throw error;
+        throw Object.assign(
+          new Error(
+            `memory v2 commit not sent: expanded reads exceed the ${this.#messageSlots}-slot limit`,
+          ),
+          { name: "MessageTooLargeError" },
+        );
+      }
+    }
+    return encodeMemoryBoundary(inline);
   }
 
   /**
@@ -2361,11 +2381,11 @@ export class Client {
   ): void {
     if (!this.#routedSigners.has(principal.did)) return;
     this.#cancelRenewal(principal.did);
+    // A close, a failure for good and the next hello cancel the timer. A
+    // drop does not: a renewal that falls due while the connection is down
+    // finds it down in `#authenticate()`, which sends nothing then.
     const timer = setTimeout(() => {
       this.#renewals.delete(principal.did);
-      if (this.#closed || !this.#connected || epoch !== this.#connectionEpoch) {
-        return;
-      }
       // A first attempt replaces the authentication whose lease is running
       // out. A retry has nothing to replace. The refused attempt's entry is
       // gone, and an authentication admitted since then armed its own
@@ -2791,6 +2811,10 @@ export class Client {
           helloOk.flags.syncPartsV1;
         this.#syncCidReferences = this.#offersCidReferences &&
           helloOk.flags.syncCidReferencesV1;
+        // A router advertises its frame limit. The endpoint behind it can
+        // have a higher slot limit than the direct protocol default.
+        const directSlots = helloOk.messageSlots ?? MAX_UNTRUSTED_MESSAGE_SLOTS;
+        this.#messageSlots = routed ? helloOk.messageSlots : directSlots;
         this.#requestLimits = routed
           ? {
             bytes: ROUTED_PART_BYTES,
@@ -2801,7 +2825,7 @@ export class Client {
           }
           : this.#transport.messageLimits ?? {
             bytes: Number.MAX_SAFE_INTEGER,
-            values: helloOk.messageSlots ?? MAX_UNTRUSTED_MESSAGE_SLOTS,
+            values: directSlots,
           };
         this.#helloPending.resolve();
         return;
@@ -3459,6 +3483,9 @@ export class Client {
       // notification covering it, and that rule is what lets the write
       // sites be checked rather than reasoned about one by one.
       this.#noteStateChange();
+      // A failed client authenticates nothing again, so no renewal timer
+      // outlives it, as none outlives a close.
+      this.#cancelRenewals();
       this.#endHeldMounts(err);
       this.#rejectPending(err);
       for (const session of [...this.#spaces]) {
@@ -3620,6 +3647,13 @@ export class SpaceSession {
   #closed = false;
   #terminated = false;
   #closeError: Error | null = null;
+
+  /**
+   * The answer to the `session.close` this session sent, settled whether the
+   * server answered or the request failed; absent until one is sent.
+   */
+  #ended: Promise<void> | undefined;
+
   #readyOnConnection = true;
   #restoring = false;
   /** Counts `restore()` calls, so only the latest one ends the restoring state. */
@@ -3689,6 +3723,7 @@ export class SpaceSession {
   readonly #genesisRoot?: GenesisRoot;
   readonly #spaceKindIntent?: string;
   #declaredSpaceKind?: DeclaredSpaceKind;
+  #accessListsEnforced: boolean;
   /** See the wire `SessionDescriptor.resumeKey`. */
   readonly #resumeKey: string;
   /** The `resumeAttempt` of this session's latest open. */
@@ -3712,8 +3747,10 @@ export class SpaceSession {
     serverBuild?: string,
     branch?: BranchName,
     forkBranch?: true,
+    accessListsEnforced = false,
   ) {
     this.#client = client;
+    this.#accessListsEnforced = accessListsEnforced;
     this.#branch = branch;
     this.#forkBranch = forkBranch;
     this.#resumeKey = resumeKey;
@@ -3778,6 +3815,15 @@ export class SpaceSession {
    */
   get declaredSpaceKind(): DeclaredSpaceKind | undefined {
     return this.#declaredSpaceKind;
+  }
+
+  /**
+   * Whether this session's latest open reported that the server enforces the
+   * space's access list (`SessionOpenResult.accessListsEnforced`). Kept while
+   * the connection is down, and replaced by each reopen's answer.
+   */
+  get accessListsEnforced(): boolean {
+    return this.#accessListsEnforced;
   }
 
   /** The error this session was terminated with, or undefined while it is open.
@@ -5084,6 +5130,40 @@ export class SpaceSession {
     this.#client.noteHoldEnded();
   }
 
+  /**
+   * Asks the server to end this session with `session.close`, where the
+   * server advertises `sessionClose` and the session is open on the
+   * connection that is up, and resolves once the server has answered or the
+   * request has failed. The server ends the session's presence memberships
+   * and keeps it resumable for its detach grace, and a server that ends a
+   * closed session's demand (04-protocol.md §4.3.7) counts it as client
+   * demand no longer; a session whose connection only closes stays demand
+   * for that grace, since its client may come back. Asks once: a later call
+   * resolves with the first, and `close()` sends nothing more.
+   *
+   * The session serves no request once the server has ended it, so its
+   * holder closes it next. A holder that closes the session's connection
+   * too calls this first and waits for it, since `close()` does not wait for
+   * the answer, and a connection closed meanwhile can drop the request
+   * unsent.
+   */
+  endOnServer(): Promise<void> {
+    if (this.#ended !== undefined) return this.#ended;
+    if (
+      this.#client.serverFlags?.sessionClose !== true ||
+      !this.#client.isConnected() || !this.#readyOnConnection
+    ) {
+      return Promise.resolve();
+    }
+    this.#ended = this.#client.request({
+      type: "session.close",
+      requestId: crypto.randomUUID(),
+      space: this.space,
+      sessionId: this.#sessionId,
+    }, { whileConnected: true }).then(() => undefined, () => undefined);
+    return this.#ended;
+  }
+
   async close(): Promise<void> {
     if (this.#closed) {
       return;
@@ -5091,22 +5171,14 @@ export class SpaceSession {
     this.#closed = true;
     this.#closeError = new Error("memory session closed");
     this.#endHold();
-    if (
-      this.#client.serverFlags?.sessionClose === true &&
-      this.#client.isConnected() && this.#readyOnConnection
-    ) {
-      // The server ends the session, and with it the session's presence
-      // memberships. The response is not waited for.
-      void this.#client.request({
-        type: "session.close",
-        requestId: crypto.randomUUID(),
-        space: this.space,
-        sessionId: this.#sessionId,
-      }).catch(() => undefined);
-    } else {
-      // The relay keeps a membership until it hears otherwise, and a closed
-      // session sends nothing further on its own, so each room is left now;
-      // the leave is not waited for.
+    // The server ends the session, and with it the session's presence
+    // memberships. The answer is not waited for here; a caller that closes
+    // the connection next waits for it through `endOnServer()` first.
+    void this.endOnServer();
+    if (this.#ended === undefined) {
+      // No `session.close` was sent. The relay keeps a membership until it
+      // hears otherwise, and a closed session sends nothing further on its
+      // own, so each room is left now; the leave is not waited for.
       for (const state of this.#presenceRooms.values()) {
         void this.#client.request({
           type: "presence.leave",
@@ -5317,13 +5389,21 @@ export class SpaceSession {
         facets: publication.facets,
       });
     };
-    void send().catch((error) => {
+    void send().catch(this.#presenceFailure(state));
+  }
+
+  /**
+   * What tells `state`'s observers that a presence request failed, unless
+   * the connection went away or the client closed, which say so themselves.
+   */
+  #presenceFailure(state: PresenceRoomState): (error: unknown) => void {
+    return (error) => {
       if (isConnectionError(error) || this.#closed) return;
       this.#deliverPresence(state, {
         kind: "failure",
         error: error instanceof Error ? error : new Error(String(error)),
       });
-    });
+    };
   }
 
   /**
@@ -5346,13 +5426,7 @@ export class SpaceSession {
           state.revision += 1;
           this.#publishPresence(state, state.revision, state.publication);
         }
-      }).catch((error) => {
-        if (isConnectionError(error) || this.#closed) return;
-        this.#deliverPresence(state, {
-          kind: "failure",
-          error: error instanceof Error ? error : new Error(String(error)),
-        });
-      });
+      }).catch(this.#presenceFailure(state));
     }
   }
 
@@ -5981,6 +6055,7 @@ export class SpaceSession {
     this.#sessionId = restored.sessionId;
     this.#sessionToken = restored.sessionToken ?? this.#sessionToken;
     this.#declaredSpaceKind = declaredSpaceKindOf(restored);
+    this.#accessListsEnforced = restored.accessListsEnforced === true;
     this.#serverBuild = normalizeBuildMarker(restored.serverBuild);
     logger.debug("peer-build", () => [this.space, this.buildDiagnostics]);
     this.#noteResult(restored.serverSeq);
@@ -6065,6 +6140,7 @@ export class SpaceSession {
           onResponse: (response) => {
             if (response.ok !== undefined) pendingCommit.applied = response.ok;
           },
+          checkNewCommitSlots: pendingCommit.sent !== true,
           beforeSend: (encoded) => {
             if (pendingCommit.sent === true) return;
             // A connection refuses a request past its bounds by closing, and
@@ -6457,11 +6533,11 @@ export const queuedFrameTransport = (
       deliveryWaiters.shift()!.resolve();
     }
   };
-  // `end()` cancels the turn, so a turn that runs finds the transport open.
+  // A turn is armed only while a frame is queued, and `end()` cancels it, so
+  // a turn that runs finds the transport open and a frame to hand over.
   const drainOne = () => {
     turn = null;
-    const frame = queue.shift();
-    if (frame === undefined) return;
+    const frame = queue.shift()!;
     handedOver++;
     receiver(frame);
     if (queue.length > 0) schedule();
