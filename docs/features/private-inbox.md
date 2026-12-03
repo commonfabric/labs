@@ -836,13 +836,17 @@ space, and nothing in pattern code reaches either. They are for a host that
 manages a space's members on its user's behalf, outside every pattern.
 
 Both refuse the acting principal's own Home space (`home-space`), and a space
-that is not a social one (`space-not-social`): one declaring a kind other than
-`fabrichat-room` or `loom`, the kinds the share intake admits, or declaring
-none with a root that is not a Loom's. The space is vetted as the share intake
-vets an offered one, as the acting principal, so a refusal vetting gives, such
-as `space-root-missing` for a room without its root, is returned as it is.
-They refuse an entry that is not a principal's DID, the space's own, or the
-acting principal's. A runtime acting as a person holds `OWNER` in spaces that
+declaring a kind other than `fabrichat-room` or `loom`, the kinds the share
+intake admits (`space-not-social`), and a space this runtime is refused
+(`recipient-access-refused`). They refuse an entry that is not a principal's
+DID, the space's own, or the acting principal's. An offer also
+vets the space as the share intake vets an offered one, as the acting
+principal, so it refuses a space declaring no kind whose root is not a Loom's
+as `space-not-social` too, and returns a refusal vetting gives, such as
+`space-root-missing` for a room without its root, as it is. A removal reads
+the kind from the space's genesis commit and nothing of its root, so an owner
+can take someone's access away from a social space whatever state its root is
+in, one whose root fails the checks an offer makes among them. A runtime acting as a person holds `OWNER` in spaces that
 are theirs alone, their Home, their profiles and their inbox among them, where
 a grant would expose everything they hold, so these refusals are in the
 functions themselves rather than left to their callers.
@@ -868,7 +872,10 @@ that fails:
    the acting principal holds no `OWNER`, whether or not the list needs a
    change);
 4. adds the profile to the roster through the space root's `addParticipant`
-   (`roster` when that fails);
+   (`roster` when that fails, or when its outcome is withheld, which leaves
+   whether the profile was listed unknown though `listed` reads `false`), or,
+   for a root that has no `addParticipant`, leaves the profile unlisted
+   (`listed: false`) and goes on;
 5. sends the offer to the inbox's `receive`, with the space's social kind, the
    one it declares or `loom` for a Loom space declaring none, this host's
    origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
