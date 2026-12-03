@@ -474,10 +474,10 @@ test("CfHarnessEngine refuses to start a run whose input confidentiality falls o
       .getRunState().cfcModelContext?.label,
   ).toEqual({ confidentiality: [unscreened] });
   expect(() => engineWith([alice, bob])).toThrow(
-    "The input confidentiality holds clauses the run's read ceiling and observation policy do not admit",
+    "The input confidentiality holds 1 clause the run's read ceiling and observation policy do not admit",
   );
   expect(() => engineWith([unscreened])).toThrow(
-    "The input confidentiality holds clauses",
+    "The input confidentiality holds 1 clause the run's",
   );
 });
 
@@ -505,10 +505,10 @@ test("CfHarnessEngine starts a run whose input confidentiality is the person's o
   expect(engineWith([own], person).getRunState().cfcModelContext?.label)
     .toEqual({ confidentiality: [own] });
   expect(() => engineWith([others], person)).toThrow(
-    "The input confidentiality holds clauses the run's read ceiling and observation policy do not admit",
+    "The input confidentiality holds 1 clause the run's read ceiling and observation policy do not admit",
   );
   expect(() => engineWith([own])).toThrow(
-    "The input confidentiality holds clauses",
+    "The input confidentiality holds 1 clause the run's",
   );
 });
 

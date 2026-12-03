@@ -2739,7 +2739,7 @@ report keeps the run's label beside its result as `resultLabel`. The integrity
 is given to no run: it is the caller's own claim, and the model's work keeps no
 input's integrity. A job whose label holds a clause its profile's read ceiling
 and observation policy do not admit fails as it starts, `CFC_REFUSED` with an
-`errorDetail` naming the clauses, and runs nothing. A job with a label never
+`errorDetail` giving their count, and runs nothing. A job with a label never
 browses in sessions: it is ordinary, as a job whose task is not the person's
 words alone is. A request without `label` runs as one did before the field.
 
@@ -3001,7 +3001,7 @@ Every refusal is `{ok: false, code, error}`:
 
 | Status | Code                   | Condition                                                                                      |
 | ------ | ---------------------- | ---------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request`      | Invalid JSON, missing or mistyped fields, or an empty message.                                 |
+| 400    | `invalid_request`      | Invalid JSON, missing or mistyped fields, an empty message, or a `label`.                      |
 | 413    | `too_large`            | The body exceeds 1 MiB.                                                                        |
 | 404    | `not_found`            | The target job does not exist.                                                                 |
 | 403    | `not_callers`          | The body names another caller.                                                                 |

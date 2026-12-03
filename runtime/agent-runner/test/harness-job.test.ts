@@ -1048,7 +1048,7 @@ describe("runHarnessJob()", () => {
           outcome: "failed",
           errorCode: "CFC_REFUSED",
           errorDetail: expect.stringContaining(
-            "The input's label holds clauses the job's read ceiling and observation policy do not admit",
+            "The input's label holds 1 clause the job's read ceiling and observation policy do not admit",
           ),
         });
         expect(seen.loopOptions).toBeUndefined();
@@ -1120,7 +1120,7 @@ describe("runHarnessJob()", () => {
           outcome: "failed",
           errorCode: "CFC_REFUSED",
           errorDetail: expect.stringContaining(
-            "The input's label holds clauses the job's read ceiling and observation policy do not admit",
+            "The input's label holds 1 clause the job's read ceiling and observation policy do not admit",
           ),
         });
         expect(seen.loopOptions).toBeUndefined();

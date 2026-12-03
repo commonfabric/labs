@@ -65,7 +65,7 @@ import {
 } from "@std/path";
 import { normalize as normalizeSandboxPath } from "@std/path/posix";
 
-import { debugStr, type FabricValue } from "@commonfabric/data-model";
+import type { FabricValue } from "@commonfabric/data-model";
 import {
   type CfcConfClause,
   type CfcLabelView,
@@ -1514,9 +1514,14 @@ export class CfHarnessEngine {
         this.config.fabricSession?.cfcReadMaxConfidentiality,
         this.config.fabricSession,
       );
+      // Stated by count, as the resume refusal states a ceiling: a clause
+      // names spaces and carries field commitments, and this message leaves
+      // the harness.
       if (outside.length > 0) {
         throw new Error(
-          debugStr`The input confidentiality holds clauses the run's read ceiling and observation policy do not admit: $quote,long${outside}`,
+          `The input confidentiality holds ${outside.length} clause${
+            outside.length === 1 ? "" : "s"
+          } the run's read ceiling and observation policy do not admit`,
         );
       }
       const now = this.#now();

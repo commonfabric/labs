@@ -3995,12 +3995,12 @@ When the rule is unsure, the run is ordinary: it holds no browsing tool, and is
 as a run without a host. A job that browses is given its task and the harness's
 own instructions, and none of the job's instructions, context, pieces,
 attachments, result schema, tags, domains or depth, nor an ordinary run's
-transcript, since nothing labels them. A job whose request carries a `label` is
-ordinary: its task is not the person's words alone. Its tools are the same for
-every job, its result is its final answer's text, and its workspace is shared
-with no job that does not browse. A message to it is delivered only when the
-person consented to it and the rule lets it follow; otherwise it waits and opens
-a follow-up job.
+transcript, since nothing labels them. Its tools are the same for every job, its
+result is its final answer's text, and its workspace is shared with no job that
+does not browse. A message to it is delivered only when the person consented to
+it and the rule lets it follow; otherwise it waits and opens a follow-up job. A
+job whose request carries a `label` never browses: its task is not the person's
+words alone, so it runs as an ordinary job in a session.
 
 A follow-up to a job that browsed inherits its sign of the web. When its words
 would not browse without that, it holds the job's transcript and labels, if the

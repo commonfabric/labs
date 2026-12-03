@@ -74,7 +74,6 @@ import {
   CfcReadCeilingError,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
-import { debugStr } from "@commonfabric/data-model";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
@@ -657,12 +656,15 @@ export const runHarnessJob = async (
         cfcReadAccountDataOf: spec.fabric?.accountDataOf,
       },
     );
+  // The clauses are stated by count, as the harness states them: a clause
+  // names spaces and carries field commitments.
   if (outside.length > 0) {
     return {
       outcome: "failed",
       errorCode: CFC_REFUSED,
-      errorDetail:
-        debugStr`The input's label holds clauses the job's read ceiling and observation policy do not admit: $quote,long${outside}`,
+      errorDetail: `The input's label holds ${outside.length} clause${
+        outside.length === 1 ? "" : "s"
+      } the job's read ceiling and observation policy do not admit`,
     };
   }
   const workspace = options.workspace ?? join(options.runRoot, "workspace");
