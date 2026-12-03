@@ -88,8 +88,7 @@ during that implementation are archived at
   Deferred; automatic system-source updates continue to track one exact source
   path and do not attempt to infer user fork relationships.
 - **CFC provenance of fetched source.** Pattern source can carry private data;
-  labeling fetched/replicated source is follow-up work (README § Security),
-  not built here.
+  labeling fetched/replicated source is an open problem (README § Security).
 - **Cross-host published refs + persisted space→host discovery.** v1 system
   updates only ever read a space's *own* toolshed.
 - **Semver / version ranges.** An update tracks a mutable pointer's *current

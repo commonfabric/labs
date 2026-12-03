@@ -343,6 +343,52 @@ export function indexedCollectionDescriptorOf(
 }
 
 /**
+ * Returns the text a collection's database records the declaration
+ * `descriptor` as, which is what two declarations are compared by: its JSON
+ * with the keys of every object in sorted order. The order a stored object
+ * enumerates its keys in is not part of its value. A handle the runtime
+ * itself wrote enumerates them as written, and one loaded from the store
+ * enumerates them sorted, so the plain JSON of one declaration differs
+ * between two runtimes, and between two starts of one.
+ */
+export function indexedCollectionDeclaration(
+  descriptor: IndexedCollectionDescriptor,
+): string {
+  return sortedJson(descriptor);
+}
+
+/**
+ * Returns the declaration a collection's database recorded as `recorded`, in
+ * the form `indexedCollectionDeclaration()` returns, so that a record written
+ * with its keys in another order compares equal to the declaration it is of.
+ * Returns `undefined` for a record that is not text, and text that is not
+ * JSON as it is.
+ */
+export function recordedIndexedCollectionDeclaration(
+  recorded: unknown,
+): string | undefined {
+  if (typeof recorded !== "string") return undefined;
+  try {
+    return sortedJson(JSON.parse(recorded));
+  } catch {
+    return recorded;
+  }
+}
+
+/** Helper for the declaration functions, which sorts every object's keys. */
+function sortedJson(value: unknown): string {
+  return JSON.stringify(
+    value,
+    (_key, entry: unknown) =>
+      isPlainObject(entry)
+        ? Object.fromEntries(
+          Object.keys(entry).sort().map((key) => [key, entry[key]]),
+        )
+        : entry,
+  );
+}
+
+/**
  * Returns the descriptor of the kind named `kind`. Throws on a kind the
  * collection does not declare.
  */

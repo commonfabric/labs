@@ -59,12 +59,13 @@ export class FakeRelay {
    * Writes a delivery of `event` carrying `payload` to the connection open,
    * and resolves once the subscriber has handed it to its listeners. With
    * `form`, the body is form-encoded, as a webhook set to that content type
-   * sends it.
+   * sends it. With `id`, the delivery carries it as its delivery ID.
    */
   deliver(
     event: string,
     payload: unknown,
     form = false,
+    id?: string,
   ): Promise<GitHubDelivery> {
     const json = JSON.stringify(payload);
     const body = form
@@ -76,6 +77,7 @@ export class FakeRelay {
     return this.write(ENCODER.encode(
       "POST /webhook HTTP/1.1\r\n" +
         `x-github-event: ${event}\r\n` +
+        (id === undefined ? "" : `X-GitHub-Delivery: ${id}\r\n`) +
         `Content-Type: ${type}\r\n` +
         `Content-Length: ${ENCODER.encode(body).length}\r\n\r\n` +
         body,
@@ -167,4 +169,14 @@ export function pushPayload(repo: string, ref: string, after = "a".repeat(40)) {
     after,
     repository: { full_name: repo, default_branch: "main" },
   };
+}
+
+/**
+ * The delivery ID GitHub gives a delivery it makes at `ms`, in milliseconds
+ * since the epoch: a time-based UUID.
+ */
+export function deliveryIdAt(ms: number): string {
+  const ticks = (BigInt(ms) + 12_219_292_800_000n) * 10_000n;
+  const hex = ticks.toString(16).padStart(15, "0");
+  return `${hex.slice(7)}-${hex.slice(3, 7)}-1${hex.slice(0, 3)}-8000-000000000000`;
 }

@@ -684,16 +684,18 @@ describe("space-invites", () => {
       });
       expect(capability.headers.get("access-control-allow-origin")).toBe("*");
       // `access` names what this service can issue, `suggestedProfile`
-      // bounds the profile an invitation may suggest, and `preview` the names
-      // a holder reads before redeeming. A service without one of these
-      // fields predates it and refuses a create that uses it.
+      // bounds the profile an invitation may suggest, `preview` the names a
+      // holder reads before redeeming, and `addressee` says an invitation may
+      // be addressed to one profile. A service without one of these fields
+      // predates it and refuses a create that uses it.
       expect(await capability.json()).toEqual({
         version: 1,
         maxUses: 1000,
         maxTtlSeconds: 2592000,
         access: ["READ", "WRITE", "OWNER"],
         suggestedProfile: { maxNameLength: 128, maxPictureBytes: 65536 },
-        preview: { maxNameLength: 128 },
+        preview: { maxNameLength: 128, maxKindLength: 32 },
+        addressee: true,
       });
       const preflight = await fetch(
         `${f.host}/api/spaces/${f.space}/invites/redeem`,
@@ -806,6 +808,70 @@ describe("space-invites", () => {
         outcome: "redeemed",
         suggestedProfile,
       });
+    } finally {
+      await f.close();
+    }
+  });
+  it("previews the kind an invitation names its space as over HTTP", async () => {
+    const f = await fixture();
+    try {
+      const invite = await f.client(f.owner).create({
+        access: "WRITE",
+        ttlSeconds: 60,
+        spaceKind: "fabrichat-room",
+      });
+      expect(
+        await f.client(f.guest).preview({
+          inviteId: invite.inviteId,
+          code: invite.code,
+        }),
+      ).toEqual({ access: "WRITE", spaceKind: "fabrichat-room" });
+    } finally {
+      await f.close();
+    }
+  });
+  it("refuses an invitation addressed to a profile, with `not-addressee` and 403, to every identity but its principal, granting nothing, and admits that principal", async () => {
+    const f = await fixture();
+    try {
+      const stranger = await Identity.generate({ implementation: "noble" });
+      const addressee = {
+        principal: f.guest.did(),
+        profile: (await Identity.generate({ implementation: "noble" })).did(),
+      };
+      const invite = await f.client(f.owner).create({
+        access: "WRITE",
+        ttlSeconds: 60,
+        addressee,
+      });
+      const body = { inviteId: invite.inviteId, code: invite.code };
+
+      for (const operation of ["preview", "redeem"]) {
+        const response = await f.raw(operation, body, stranger);
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual({ code: "not-addressee" });
+      }
+      expect((await f.server.readDocument(f.space, aclDocId(f.space)))?.value)
+        .toEqual({ [f.owner.did()]: "OWNER" });
+      await expect(f.memory(stranger)).rejects.toThrow();
+      expect(await f.client(f.owner).receipts()).toEqual([]);
+      expect(await f.client(f.owner).list()).toMatchObject([{
+        usedCount: 0,
+        addressee,
+      }]);
+
+      expect(await f.client(f.guest).preview(body)).toEqual({
+        access: "WRITE",
+        addressee,
+      });
+      expect(await f.client(f.guest).redeem(body)).toEqual({
+        outcome: "redeemed",
+        redemption: { inviteId: invite.inviteId, did: f.guest.did() },
+        currentAccess: "WRITE",
+        addressee,
+      });
+      const { client } = await f.memory(f.guest);
+      await client.close();
+      await expect(f.memory(stranger)).rejects.toThrow();
     } finally {
       await f.close();
     }

@@ -133,8 +133,9 @@ type MirroredSession = {
  * The server's sessions, kept current by its lifecycle events, answering
  * the questions the loop asks without waiting. A detached session counts as
  * live until the expiry the server gave it, as it does in the server's own
- * registry. `expired` hears of each session that lapses without an event,
- * and `emptied` of each space whose last session leaves.
+ * registry, and one its client closed is not demand from the close on.
+ * `expired` hears of each session that lapses without an event, and
+ * `emptied` of each space whose last session leaves.
  */
 class SessionMirror {
   readonly #spaces = new Map<string, Map<string, MirroredSession>>();
@@ -164,7 +165,9 @@ class SessionMirror {
         return;
       case "detached": {
         const session = sessions.get(event.sessionId);
-        if (session !== undefined) session.expiresAt = event.expiresAt;
+        if (session === undefined) return;
+        session.expiresAt = event.expiresAt;
+        if (event.closed === true) session.notDemand = true;
         return;
       }
       case "removed":
@@ -729,7 +732,12 @@ export class ServingPlane {
     endpoint.onNotice("observer.sessionChanged", ({ event }) => {
       this.#sessions.apply(event);
       this.#viewInterests.noteChanged(event.space);
-      if (event.kind === "removed") {
+      // A session its client closed is demand no longer, though the server
+      // keeps it resumable until it expires.
+      if (
+        event.kind === "removed" ||
+        (event.kind === "detached" && event.closed === true)
+      ) {
         this.#demandShares.forget(event.space, event.sessionId);
       }
       this.#observer?.sessionChanged?.(event);

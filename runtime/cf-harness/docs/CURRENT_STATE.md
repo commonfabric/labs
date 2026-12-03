@@ -824,6 +824,13 @@ The current package provides:
   registry digest fields, and the invocation is labeled with confidentiality
   alone, because a non-empty `integrity` array in `cfcInputLabels` makes the
   sandbox fail to start (CT-2302);
+- sealed skill-script runs: in a run whose engine built its own runsc runtime, a
+  sandbox-target call the run would not admit as a side effect, naming no `cwd`,
+  runs on a runtime built for the one call with network mode `none`, no fabric
+  mount, every mount read-only and the artifact root hidden, and is classed
+  `read`, so a `quote`-bound child runs it under `enforce-explicit`. A call the
+  run admits runs unsealed, as before. The record says `sealed` and names the
+  root filesystem path, not a measured image digest;
 - recoverable rejection of a malformed tool call: a name no tool answers to,
   arguments that are not a JSON object, or a `delegate_task` argument of the
   wrong shape comes back as a `cf-harness.invalid-tool-call` tool result naming
@@ -1112,7 +1119,19 @@ The current package provides:
   space server, whose runtime reads under it); it is refused without a fabric
   session, recorded with its source as `readMaxConfidentiality` in
   `fabricSessionCfc`, printed in the operator summary, and inherited unchanged
-  by a delegated child;
+  by a delegated child; beside it, `--admit-caveat-kinds` names the caveat kinds
+  the run's observation policy admits from any source (CFC §18.3) when the
+  harness measures a host's answer, a Loom retrieval row or a command's answer,
+  a browser host's page, a `view_image` frame, an image review's parent context
+  and reply, or a child's return referent (the session runtime's cell and query
+  reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
+  dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
+  neither of which admits a kind; `--admit-account-data-of <did>` has the same
+  policy admit, at those same measurements, a clause of that person's
+  `web-account-data` resources from any site, never another person's and never
+  beside a principal, another person's data, or a caveat, given only with a
+  ceiling the person's `User` clause fits, recorded as `readAccountDataOf` and
+  dropped by the same meets;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity

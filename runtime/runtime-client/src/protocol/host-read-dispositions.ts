@@ -211,6 +211,10 @@ export const REQUEST_DISPOSITIONS = {
     kind: "no-cell-value",
     why: "the URL a space's host serves a blob at",
   },
+  [RequestType.FetchToolshed]: {
+    kind: "no-cell-value",
+    why: "what a toolshed service returned for what the host sent it",
+  },
   [RequestType.SpaceHistoryList]: {
     kind: "no-cell-value",
     why: "a space's commit log: seqs, times and counts, and no document",

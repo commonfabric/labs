@@ -12,6 +12,7 @@ import { materializeImageAttachmentContentPart } from "@commonfabric/cf-harness/
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { FileHarnessProviderSettingsStore } from "@commonfabric/cf-harness/auth/provider-settings";
 import { HarnessControlError } from "@commonfabric/cf-harness/control-errors";
+import { cfcAtom } from "@commonfabric/api/cfc";
 import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
 import { renderCellReference } from "@commonfabric/runner/shared";
 import {
@@ -23,6 +24,7 @@ import {
 
 import {
   HARNESS_JOB_GRANT_ENV_KEYS,
+  type HarnessJobOptions,
   type HarnessJobSpec,
   runHarnessJob,
   selectHarnessJobSandboxRuntime,
@@ -123,6 +125,7 @@ describe("runHarnessJob()", () => {
       onEvent?: (event: HarnessTranscriptEvent) => void;
       report?: (message: string) => void;
       browserHost?: LocalJobBrowserHost;
+      browsing?: HarnessJobOptions["browsing"];
 
       /** Leaves the harness to read the process's environment. */
       processEnv?: boolean;
@@ -140,6 +143,7 @@ describe("runHarnessJob()", () => {
       ...(options.browserHost !== undefined
         ? { browserHost: options.browserHost }
         : {}),
+      ...(options.browsing !== undefined ? { browsing: options.browsing } : {}),
       harnessDeps: {
         ...(options.processEnv === true ? {} : { env: SCRIPTED_ENV }),
         fabricSessionFactory: () =>
@@ -488,6 +492,43 @@ describe("runHarnessJob()", () => {
     ]);
   });
 
+  it("hands a browser host's sessions to the run's main agent, with the subagent profiles the spec allows", async () => {
+    const host = new LocalJobBrowserHost();
+    const { result, seen } = await runScripted(
+      plainSpec({
+        tools: ["web_fetch", "delegate_task"],
+        subagentProfiles: ["browser"],
+      }),
+      answering("Titan"),
+      {
+        browserHost: host,
+        browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+      },
+    );
+    expect(result.outcome).toBe("completed");
+    expect(seen.loopOptions?.engine?.browsing?.role).toBe("main");
+    expect(seen.loopOptions?.allowedSubagentProfiles).toEqual(["browser"]);
+    expect(seen.loopOptions?.allowedToolIds).toEqual([
+      "web_fetch",
+      "delegate_task",
+      "submit_result",
+    ]);
+  });
+
+  it("fails a run handed a browser host without the person's consent to its task", async () => {
+    const { result, seen } = await runScripted(
+      plainSpec({}),
+      answering("Titan"),
+      {
+        browserHost: new LocalJobBrowserHost(),
+        browsing: { person: "did:key:zPerson" },
+      },
+    );
+
+    expect(result).toMatchObject({ outcome: "failed" });
+    expect(seen.loopOptions).toBeUndefined();
+  });
+
   it("takes no grant from the runner's environment, and keeps its model settings", async () => {
     const set = {
       ...SCRIPTED_ENV,
@@ -554,6 +595,7 @@ describe("runHarnessJob()", () => {
         usageCoverage: "direct",
         modelTurns: 2,
         toolCalls: 1,
+        reads: [],
         runRef: join(runRoot, "artifacts"),
       });
       expect(seen.prompt).toBe("Name a moon of Saturn.");
@@ -617,7 +659,71 @@ describe("runHarnessJob()", () => {
         usageCoverage: "including-descendants",
         modelTurns: 2,
         toolCalls: 1,
+        reads: [],
       });
+    });
+
+    it("reports the reads the run's observations declared, in sequence order", async () => {
+      const outputId = (n: number) => `job-run:run_command:${n}`;
+      const owner = { type: "https://cfc.test/atom/owner" };
+      const read = (ref: string) => ({
+        ref,
+        revision: `rev-${ref}`,
+        coverage: { kind: "body" },
+        ifc: { confidentiality: [owner] },
+      });
+      const observation = (sequence: number, reads?: unknown[]) => ({
+        type: "cf-harness.cfc-model-context-observation",
+        sequence,
+        at: "2026-10-05T12:00:00.500Z",
+        toolCallId: `call-${sequence}`,
+        toolId: "run_command",
+        outputId: outputId(sequence),
+        channels: ["output"],
+        policy: "observed",
+        label: { confidentiality: [owner] },
+        ...(reads !== undefined ? { reads } : {}),
+      });
+      const { result } = await runScripted(plainSpec(), async (context) => {
+        await answering("Titan")(context);
+        const done = loopResult(runRoot);
+        return {
+          ...done,
+          runState: {
+            ...done.runState,
+            toolOutputs: [1, 2, 3, 4].map((n) => ({ outputId: outputId(n) })),
+            cfcModelContext: {
+              type: "cf-harness.cfc-model-context",
+              version: 1,
+              updatedAt: "2026-10-05T12:00:00.500Z",
+              label: { confidentiality: [owner] },
+              observations: [
+                observation(1, [read("a"), read("b")]),
+                observation(2),
+                observation(3, [read("c")]),
+                observation(4, []),
+              ],
+            },
+          } as unknown as HarnessPromptLoopResult["runState"],
+        };
+      });
+
+      expect(result.report?.reads).toEqual([
+        {
+          sequence: 1,
+          toolCallId: "call-1",
+          outputId: outputId(1),
+          label: { confidentiality: [owner] },
+          reads: [read("a"), read("b")],
+        },
+        {
+          sequence: 3,
+          toolCallId: "call-3",
+          outputId: outputId(3),
+          label: { confidentiality: [owner] },
+          reads: [read("c")],
+        },
+      ]);
     });
 
     it("gives the harness the spec's instructions and turn cap, and neither when the spec names none", async () => {
@@ -838,6 +944,63 @@ describe("runHarnessJob()", () => {
       ).toEqual(["book"]);
     });
 
+    it("configures the observation policy the spec's fabric part admits beside its ceiling", async () => {
+      const ceiling = [{ type: "https://cfc.test/atom/user", subject: "me" }];
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: ceiling as never,
+        inputs: {},
+      };
+      const kinds = [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ];
+      const admitting = await runScripted(
+        plainSpec({ fabric: { ...fabric, caveatKinds: kinds } }),
+        answering("Titan"),
+      );
+      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
+        cfcReadMaxConfidentiality: ceiling,
+        cfcReadCaveatKinds: kinds,
+      });
+
+      const plain = await runScripted(
+        plainSpec({ fabric }),
+        answering("Titan"),
+      );
+      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
+        "cfcReadCaveatKinds",
+      );
+    });
+
+    it("configures the account data the spec's fabric part admits beside a ceiling for that person", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: [cfcAtom.user(person)],
+        inputs: {},
+      };
+      const admitting = await runScripted(
+        plainSpec({ fabric: { ...fabric, accountDataOf: person } }),
+        answering("Titan"),
+      );
+      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
+        cfcReadMaxConfidentiality: [cfcAtom.user(person)],
+        cfcReadAccountDataOf: person,
+      });
+
+      const plain = await runScripted(
+        plainSpec({ fabric }),
+        answering("Titan"),
+      );
+      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
+        "cfcReadAccountDataOf",
+      );
+    });
+
     it("admits the spec's foreign spaces to the fabric session", async () => {
       // A piece handed in from another space is reached in that space.
       const other = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
@@ -998,6 +1161,7 @@ describe("runHarnessJob()", () => {
         report: {
           modelTurns: 2,
           toolCalls: 1,
+          reads: [],
           usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 },
           usageCoverage: "direct",
           runRef: join(runRoot, "artifacts"),

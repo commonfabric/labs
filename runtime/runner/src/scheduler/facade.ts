@@ -133,7 +133,12 @@ import {
   type SettlingTracker,
   summarizeNonSettlingWindow,
 } from "./execution.ts";
-import { dirtyFanOutKey, fanOutInstances, keyAtRatchet } from "./fan-out.ts";
+import {
+  dirtyFanOutKey,
+  fanOutInstances,
+  instanceKeyFor,
+  keyAtRatchet,
+} from "./fan-out.ts";
 import { SchedulerGates } from "./gates.ts";
 import {
   buildSchedulerGraphSnapshot,
@@ -1414,25 +1419,81 @@ export class Scheduler {
    * whether it narrows for the arriving principal. A node that never ran
    * has no fan-out record either and is left alone: whether it runs is the
    * pull scheduler's demand decision, and its first run is that probe
-   * whenever it comes. Returns the number of nodes re-armed.
+   * whenever it comes.
+   *
+   * Given `arriving`, the pairs that arrived, each with whether it counts
+   * for the per-session instances of a node (scopes.md §2), a narrowed node
+   * is re-armed only where one of them has an instance on it that is not
+   * current: a pair that does not count has none at a principal the node
+   * runs per session for, and a second session of a principal the node runs
+   * once for finds that principal's instance current. Returns the number of
+   * nodes re-armed.
    */
-  invalidateActionsForDemandRoots(rootIds: readonly string[]): number {
+  invalidateActionsForDemandRoots(
+    rootIds: readonly string[],
+    arriving?: ReadonlyArray<
+      { readonly identity: ScopeKeyIdentity; readonly session: boolean }
+    >,
+  ): number {
     let rearmed = 0;
     // Read from the registry's index by demand root rather than by walking
     // every node: the space server calls this once for each demand key it
     // maps to a piece, and a session on a large space brings thousands.
     for (const record of this.#nodes.nodesUnderDemandRoots(rootIds)) {
-      if (record.fanOut === undefined) {
-        if (record.status === "never-ran") continue;
-      } else if (!record.fanOut.narrowed) continue;
-      this.#markActionInvalid(record.action, undefined, {
-        fanOutInstances: "keep",
-      });
-      this.#pending.add(record.action);
-      rearmed += 1;
+      const fanOut = record.fanOut;
+      if (
+        arriving !== undefined && fanOut?.narrowed === true &&
+        !arriving.some(({ identity, session }) => {
+          const key = instanceKeyFor(fanOut, identity, session);
+          return key !== undefined && !fanOut.clean.has(key);
+        })
+      ) continue;
+      if (this.#rearmForNewDemanders(record)) rearmed += 1;
     }
     if (rearmed > 0) this.queueExecution();
     return rearmed;
+  }
+
+  /**
+   * Takes up `gained`, demand roots that the actions of the active nodes
+   * beneath `rootId` gained after those nodes joined. Files each node under
+   * the roots its action names now, so that a demand arriving at one of them
+   * later re-arms it (`invalidateActionsForDemandRoots()`). Where one of
+   * `gained` has a demander already, re-arms each node as that arrival does,
+   * since the node has not run for that demander. A runtime that resolves no
+   * demanders re-arms none. The runner calls this when a piece that may
+   * already run is started beneath another piece. Returns the number of
+   * nodes re-armed.
+   */
+  noteDemandRootsExtended(rootId: string, gained: readonly string[]): number {
+    const demanded =
+      (this.runtime.serverRunDemandersFor(gained) ?? []).length > 0;
+    let rearmed = 0;
+    for (const record of this.#nodes.nodesUnderDemandRoots([rootId])) {
+      this.#nodes.noteDemandRootsExtended(record.action);
+      if (demanded && this.#rearmForNewDemanders(record)) rearmed += 1;
+    }
+    if (rearmed > 0) this.queueExecution();
+    return rearmed;
+  }
+
+  /**
+   * Helper for `invalidateActionsForDemandRoots()` and
+   * `noteDemandRootsExtended()`, which re-arms `record` where a demander it
+   * has not run for can change what it runs, and returns whether it did. That
+   * is a node that ran with no demander to run for, or that narrowed. A node
+   * that never ran, or one that fanned out and read nothing scoped, is left
+   * as it is.
+   */
+  #rearmForNewDemanders(record: SchedulerNode): boolean {
+    if (record.fanOut === undefined) {
+      if (record.status === "never-ran") return false;
+    } else if (!record.fanOut.narrowed) return false;
+    this.#markActionInvalid(record.action, undefined, {
+      fanOutInstances: "keep",
+    });
+    this.#pending.add(record.action);
+    return true;
   }
 
   /**
@@ -1745,6 +1806,7 @@ export class Scheduler {
   pieceCurrencySnapshot(
     space: MemorySpace,
     pieceRootId: string,
+    paths: "full" | "store" = "full",
   ): PieceCurrencySnapshot | undefined {
     return snapshotPieceCurrency(
       {
@@ -1770,6 +1832,7 @@ export class Scheduler {
       },
       space,
       pieceRootId,
+      paths,
     );
   }
 
@@ -1809,8 +1872,10 @@ export class Scheduler {
    * applied to a demanding pair. A writer with NO fan-out record is
    * current iff clean (it never ran under the serving posture with a
    * principal-bearing demander, or ran unnarrowed); a dirty/never-ran one
-   * is already a runnable seed once live (enter made it live). Returns
-   * the number of writers re-armed. */
+   * is already a runnable seed once live (enter made it live). The
+   * demander demands what each writer writes, which counts it for the
+   * writer's per-session instances (scopes.md §2). Returns the number of
+   * writers re-armed. */
   rearmNotCurrentForDemander(
     address: { space: MemorySpace; id: string; scope: CellScope },
     demander: ScopeKeyIdentity,
@@ -2422,9 +2487,16 @@ export class Scheduler {
         : undefined);
     if (roots === undefined) return false;
     const demanders = this.runtime.serverRunDemandersFor(roots) ?? [];
-    return fanOutInstances(fanOut, demanders).some((candidate) =>
-      candidate.key === instance
+    const writtenIds = new Set(
+      (this.#writeIndex.getSchedulingWrites(action) ?? []).map((write) =>
+        write.id
+      ),
     );
+    return fanOutInstances(
+      fanOut,
+      demanders,
+      this.runtime.serverRunSessionDemandTestFor(roots, writtenIds),
+    ).some((candidate) => candidate.key === instance);
   }
 
   /**

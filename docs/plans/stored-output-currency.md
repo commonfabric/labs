@@ -7,7 +7,11 @@ says otherwise; stage 5 runs only under `start-upstream` and `record`
 synthetic Topics board and a counter in the browser
 ([the record](../history/development/performance/2026-11-19-currency-index-topics-board.md));
 a deployed space and the production board are not measured, and stage 5 is
-not measured at all. Stages 6 to 8 are not started.
+not measured at all. Stages 6 to 8 are not started. Of stage 9, marking by
+path, parts 9a and 9b are built: a revision marks a slice only where it
+wrote a root field of the document that the slice's row names, in the
+slice's own space and across spaces, as "Marking by path" says; parts 9c
+and 9d are not built.
 [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
 continues this plan for a piece that reads another space or a wish, and its
 steps 1 to 3 come before stage 5.
@@ -83,7 +87,16 @@ derives it. "Known limits" says what that leaves.
 A piece is identified by the raw id of its result document, the
 `pieceRootId` every action of the piece carries
 (`schedulerObservationIdentity`). A nested instance is a piece of its own, and
-its record names the pieces that enclose it (its `demandRootIds`).
+its record names the pieces whose start instantiated it in the recording
+runtime, or found it running there (its `demandRootIds`). The index keeps
+each piece a record named as one that encloses the nested piece, and a later
+record adds to them and removes none: a runtime that started the nested piece
+alone, because a load of its root found no piece that encloses it, and
+started no piece that encloses it afterward, names none, and the piece is
+still beneath the ones an earlier record named. A piece that no longer
+encloses another therefore stays recorded above it, which costs a start of
+that piece where the nested one is stale and demanded, and serves nothing
+stale.
 
 A piece is recorded in **slices**, one for each scope key its computations
 ran at. A computation that reads nothing narrower than the space runs once,
@@ -669,6 +682,563 @@ wrong. `record` starts what is upstream of a running piece that is stale, as
 Under `skip`, `currency.refused["stale-upstream"]` counts the roots
 `start-upstream` would have held.
 
+## Marking by path
+
+Parts 9a and 9b are built, with paths of one component, in one space and
+across spaces; parts 9c and 9d are not. This section is the design, and
+stage 9 and acceptance tests 30 to 41 are how it is built.
+
+A follow that finds the same source at a later release time moves
+`confirmed.releasedAt` in the `pieceReconciliation` field of the piece's
+result document (`piece-source-lifecycle.md`). Every deploy states a later
+release time, and a serving loop follows a piece's origin before its first
+start of the piece in a tenure and before it first leaves unstarted a
+demanded root that rests on the piece (`serving-loop.md` §3e). So each
+followed piece gets one such revision after each deploy, at its first start
+or its first demand, and none while nothing demands it. Were a mark decided
+per document instance, with any revision of an instance a slice read
+marking the slice, that one revision, which changes nothing a computation
+read, would:
+
+1. mark every slice of the followed piece, through the read of its own
+   result document that every slice holds;
+2. mark every slice in the same space that read any part of that result
+   document;
+3. move the head the space reports of the result document to each space
+   that registered it, which marks each slice there that read it, and
+   through the first mark report every registered instance the followed
+   piece writes as stale upstream.
+
+A Topics board whose slice for each viewer reads that viewer's profile
+through the Home piece's result document would be started once per deploy
+for each viewer, once that viewer's home space has been served and its Home
+piece followed. Such a piece stays unstarted only once all three marks are
+removed: removing the second and third alone leaves the reader marked `1`
+through the first.
+
+The rule this section adds: a revision is ahead of a row only where it
+wrote a path the row's slice read, or a path its computations write for a
+vouch row. Where the index cannot tell, the revision is ahead of the row.
+With 9a built, the first two marks are not made, and with 9b the third is
+not made for a reader that registered paths
+([`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md),
+"A read registered with its paths").
+
+### What a row holds
+
+A read row holds the paths its slice read in the instance, in one nullable
+column of the row it already is (`currency_read.paths`). A row that holds
+none is a read of the whole document, as every row stored by a build from
+before the column is.
+
+The paths are the ones the scheduler holds for the computation: the
+addresses of its read log after the scheduler's own compaction
+(`setSchedulerDependencies()`), with the two kinds it keeps apart. A
+**deep** path was read with everything beneath it. A **shallow** path was
+read for its own value and its keys, which is how a key enumeration and a
+test for presence are logged. The index adds no mapping of its own from a
+schema to paths, because that set is what a running scheduler runs the
+computation again for:
+
+- a read that traverses under a schema is logged at each path it visits,
+  and compaction drops a path that a deep path above it covers;
+- a read that follows a link is logged as a read of the slot that holds
+  the link, in the document that holds it, and as reads in the target
+  document, which are rows for the target;
+- a read of an array's length or of one element is a path beneath the
+  array;
+- a read of a path the document does not hold is logged at that path.
+
+A path starts at the document's root, so a read of a cell's content starts
+with `value`, and a read of a meta field with the field's name.
+`CurrencyReadPaths` in `runtime/memory/v2/currency-index.ts` is the type,
+and `CurrencyRead.paths` carries it from the snapshot to the index. The
+snapshot (`snapshotPieceCurrency()`) names each instance's paths at their
+full depth, deep and shallow apart, by default. The serving loop asks for a
+store snapshot, which collects paths only to the depth the index keeps.
+`StoreCurrency.snapshot()` projects those reads to the index's deep and shallow
+sets before sending the record across the worker port. The index applies
+the same cut (`cutCurrencyReadPaths()` in
+`runtime/memory/v2/currency-keys.ts`), and the bounds below, when it stores
+the row (`storedPathsOf()`).
+
+As built in 9a and 9b, the bound on a path's length is one component, the
+name of a root field. A path cut to one component is deep, as any shortened
+path is, and so is a shallow read of a path of one component or more,
+which a deep read of its first component covers.
+
+*(RULED 2026-11-29.)* A shallow read of the document's root, which reads
+its keys and not their values, is stored as one: a shallow path `[]`
+beside the row's other paths, decided by the match of a shallow read. A
+write at the root, and a root field added or removed, is ahead of it; a
+write inside a root field the document holds is not. Read logs hold one
+wherever a computation tests whether a document is there
+(`requireDocument()` in `runtime/runner/src/document-readiness.ts`), and
+wherever one tests whether the root holds a field, as the link resolver's
+probe does for a link to a document's whole value
+(`runtime/runner/src/schema.ts`). Every read a wish makes of the viewer's
+home space is one, beside the paths beneath `value`. A deep read of the
+root covers the whole document, and its row holds no paths.
+
+The match of a shallow read sees a root field added only where the write
+says it adds one (`docs/specs/memory-v2/08-conflict-granularity.md` §2). A
+writer whose base still holds a field since removed writes it back as a
+replacement (INV-2 in `docs/specs/memory-v2/09-invariants.md`, Topic 544),
+and an addition beneath a field the document does not hold creates the
+field on its way; neither says so. So a revision that wrote beneath a root
+field the instance did not hold before the revisions is ahead of a shallow
+read of the root as well. The index reads which fields the instance held
+at the seq it reads the revisions above, once for each instance, and only
+where the revisions wrote beneath a field such a row does not read deep.
+
+A row holds at most 8 paths and 256 bytes of them encoded. A slice whose
+reads of one instance exceed either bound has its longest paths shortened
+by one component, compacted again, and so on until they fit. A shortened
+path is deep, whichever kind it was: a deep read of a path above covers
+every write a shallow or a deep read beneath it is sensitive to. A deep
+path shortened to the document's root makes a row of no paths. So the
+bound costs precision and never a mark. *(RULED 2026-11-26.)* Both numbers
+are placeholders until `pathRowsShortened` and `pathBytes` are measured on
+a real space.
+`pathRowsShortened` counts the rows these two bounds shortened, and not
+the cut to the length bound, which 9a applies to nearly every row.
+
+Rejected:
+
+- **One row per path.** The index would hold several times the rows, the
+  table's key would change, which drops every stored record, and nothing
+  looks a row up by path: an advance finds rows by the instance that
+  changed.
+- **Exact paths with no bound.** A computation that visits each element of
+  a list of 3,000 logs thousands of paths in one document.
+- **A digest of the paths.** Overlap is a prefix test, which a digest
+  cannot decide.
+
+A vouch row holds the paths the slice's clean computations declare they
+write in the document (`currency_vouch.paths`), from the scheduling write
+surface the snapshot already reads, bounded as a read row's are. A vouch
+row that holds none covers the whole document. A decide row, for a slot a
+run at another key decides, holds none.
+
+### What a revision touched
+
+The index reads what a revision wrote from the revision itself, when it
+advances, and stores nothing new for it:
+
+- a `patch` revision touched the paths its operations name, as
+  `touchedPointerPaths()` reads them, with the parent of a path whose key
+  the operation adds or removes for a shallow read
+  (`docs/specs/memory-v2/08-conflict-granularity.md`);
+- a `set` and a `delete` touched every path;
+- the first revision of an instance touched every path, so a row that read
+  an instance the store did not hold is behind whatever creates it;
+- a revision whose operations the index cannot read paths from touched
+  every path;
+- more than 64 revisions of one instance above the cursor, or more than
+  256 KiB of their patch data, touched every path. Both numbers are
+  placeholders until `pathWhole` is measured, as the row's bounds are.
+
+*(RULED 2026-11-26.)* A `set` is not diffed against the document it
+replaced. A document is
+written whole when a transaction creates it, writes its root, or commits an
+effect's result (`getNativeCommit()` in
+`runtime/runner/src/storage/v2-transaction.ts`). The first is covered by
+the rule for a first revision. A diff for the other two costs reading and
+comparing two whole documents on the memory server's thread for each such
+revision, to spare the readers of a builtin's result document that read a
+part of it the completion left as it was. `currency.pathWhole` counts, by
+reason, the instances an advance found with revisions that touched every
+path, under the reason of the newest of them, and a diff is added if `set`
+is the most frequent reason on a measured space.
+
+Storing each revision's touched paths when the commit is admitted is
+rejected: every commit of every space would pay for it, the spaces with no
+index among them, and the revision already holds its operations.
+
+Two rules decide a write outside `value`:
+
+- **A write to a root field that is neither `value` nor a record-only
+  field touches every path.** The pattern pointer, the argument and result
+  links, the stored schema, the label field `cfc` and a root field no build
+  has classified all decide how a document is read or what its piece runs.
+  A patch at the document's root writes every root field. Each such write
+  marks every slice with a row for the instance, whatever paths the row
+  names. *(RULED 2026-11-26.)* For `cfc`
+  this is a host arrangement under
+  `docs/development/cfc-spec-correspondence.md`, and needs no change to
+  the specification: a start derives the labels of what a piece writes
+  from the labels of what it read, a write to a label marks every reader
+  of the document before this plan and after it, and so no decision of
+  Contextual Flow Control is made on other inputs or at another time than
+  it is today.
+- **A write inside a record-only field touches only a row that names a
+  path in that field.** A record-only field holds a record about the piece
+  that no start and no computation reads to decide what the piece computes
+  or writes. `pieceReconciliation` is one: the follow reads it to order
+  releases, and a follow that changes what the piece runs writes the
+  pattern pointer. The index reads the list from `CURRENCY_RECORD_ONLY_FIELDS`
+  in `runtime/memory/v2/currency-keys.ts`, and `META_FIELD_IS_RECORD_ONLY`
+  beside `META_FIELDS` in `runtime/runner/src/meta-seam.ts` classifies
+  every meta field against it. That table's type is a record over
+  `MetaField` whose value is `true` for a field of the list and `false` for
+  any other, so a field added later does not compile until it is
+  classified, and the two lists cannot disagree on a meta field.
+
+*(RULED 2026-11-26.)* `pieceReconciliation` is the only record-only field.
+Another joins when a measurement shows writes to it starting pieces, one
+field at a time, each with the argument that no start and no computation
+reads it.
+
+### When a revision is ahead of a row
+
+A revision above a row's sequence number is ahead of the row where it
+touched every path, where the row holds no paths, or where a path it
+touched matches a path of the row. The match is the one that decides
+whether a commit's read conflicts with a stored patch
+(`docs/specs/memory-v2/08-conflict-granularity.md`), from the same code:
+
+- a deep path matches a touched path that is the same path, a path above
+  it, or a path beneath it, and no sibling;
+- a shallow path matches a touched path that is the same path or above it,
+  and the path itself where an operation adds or removes one of its keys;
+- an insertion into an array, a removal from one and a move within one
+  reach the store as a `splice` or a `replace` at the array's own path, so
+  a read of any element, or of the length, is matched by the array's path
+  above it. The index is to add one guard of its own with 9c, where a row
+  can name a path beneath an array: an `add`, a `remove` or a `move` whose
+  last component is a non-negative integer is taken to touch its parent,
+  in case a writer other than the runner sends one for an array. A path of
+  one component names a field of the document's root, which is an object,
+  so no row 9a stores needs it;
+- a removal of a key touches the key's path, and a `delete` of the document
+  touches every path;
+- a write that replaces a link is a write at the slot that holds it, which
+  the read that followed the link logged, so it matches that read's row
+  for the document that holds the slot.
+
+A read row whose instance the run did not name stands for every instance
+of the document. It is decided against each instance of the document that
+changed, with the row's one set of paths, and a revision of any of them
+that is ahead of it marks the slice. The first revision of an instance
+touches every path, so an instance of the document that comes to exist
+marks such a row whatever it names. A derived document read that way is
+still stale while the store holds no instance of it at all ("How a mark is
+cleared"), which is asked of the document and not of a path.
+
+The engine exports what the commit check builds, for one instance, as
+`revisionsTouchedSince()` in `runtime/memory/v2/engine.ts`:
+
+```ts
+// Shown at module scope.
+
+type Engine = { readonly database: unknown };
+
+/** Why the revisions of one instance above a seq touched every path. */
+type RevisionsTouchedWholeReason =
+  | "set"
+  | "delete"
+  | "first"
+  | "unreadable"
+  | "revisions";
+
+/** What the revisions of one instance above a seq wrote. */
+type RevisionsTouched =
+  /** One of them touched every path. `seq` is the newest such revision. */
+  | { whole: true; seq: number; reason: RevisionsTouchedWholeReason }
+  | {
+    whole: false;
+
+    /**
+     * The first component of each path touched, `""` for the document's
+     * root, each with the seq of the newest revision that touched it.
+     */
+    roots: ReadonlyMap<string, number>;
+
+    /**
+     * Returns the seq of the newest revision that touched a path matching
+     * `path`, read deep or `shallow`, or `undefined` when none did.
+     */
+    newestMatching(
+      path: readonly string[],
+      shallow: boolean,
+    ): number | undefined;
+  };
+
+/**
+ * Returns what the revisions of the instance `(id, scopeKey)` above
+ * `afterSeq`, and at or below `throughSeq` where it is given, wrote, or
+ * `undefined` when there are none. `limit` bounds the revisions and the
+ * bytes of patch data read, past which it returns that every path was
+ * touched.
+ */
+declare function revisionsTouchedSince(
+  engine: Engine,
+  options: {
+    id: string;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    limit: { revisions: number; bytes: number };
+  },
+): RevisionsTouched | undefined;
+```
+
+The index applies the rule for root fields to `roots`: a root field outside
+`value` and the record-only fields, or the document's root, makes the
+revisions ones that touched every path, under the reason `root-field`.
+
+An advance asks once for each instance that changed above the cursor and
+has a row behind it, from the cursor: every row stands at or below the
+cursor, and each revision at or below the cursor was decided by the advance
+that passed it. A row that no revision is ahead of keeps its sequence
+number and is not written. Asking from each row's own sequence number
+instead would read, at every advance, every revision since the oldest
+untouched row was stored, and moving each untouched row up would write
+every reader of a document at each commit to it.
+
+Two more places compare a row with its instance's head, and use the same
+result. The store of a record does not move a vouch row up to a head that
+no derivation put there: the head it tests is the newest revision that is
+ahead of the vouch row, so a write inside a record-only field of a document
+the piece vouches for is no overwrite of it. *(RULED 2026-11-29.)* A head
+a derivation put there answers for the instance, as does every head of an
+instance the piece never answered for that no derivation wrote, and nothing
+is read for either. Where what the revisions since wrote is not read, the
+head is what is tested. A vouch row is decided by the paths of the record
+being stored together with those of the row it replaces. And the check
+behind `currency.falseClean` asks it, as "Checking it" below says. The
+store of a record still leaves a read row behind any commit above `as_of`
+that the record does not name as seen, whatever that commit wrote, which
+costs one further record and no start.
+
+### A slice's read of its own result document
+
+Every slice of a piece reads the piece's result document, so that a change
+to what the piece runs marks each of them. That read is a deep read of
+`value`. With the rule for root fields above, such a row is behind a write
+to the pattern pointer, to the argument and result links, to the setup
+records, to the stored schema, to `cfc`, to any root field not classified,
+and to anything under `value`, and is not behind a write inside a
+record-only field. So the reconcile write marks no slice of its piece, and
+every write that can change what a start derives marks them all.
+
+The same holds for a read row the log supplies for an instance of the
+piece's own result document, as it does for a piece whose result each
+viewer holds an instance of: the row is widened to cover a deep read of
+`value` beside the paths the log named, since a start reads that
+instance's pattern pointer by a read the log does not hold. Where the
+paths the log named hold a shallow read of the document's root, the write
+that adds the reconciliation record to a document that held none marks the
+slice, and a write inside the record after it does not.
+
+The pieces a slice reads the result of need no such widening. A change to
+another piece's pattern pointer is a write to a root field that touches
+every path, so it marks the reader.
+
+### Checking it
+
+`currency.falseClean` is what checks this rule. The check counts a slice
+that was clean and wrote an instance it answered for again, to another
+value, with no input changed. Were any revision of a document the slice
+read a changed input, every revision that marking by path leaves a slice
+clean across would count as one, and the check would count none of the
+judgments the rule can get wrong. So an input is changed where a revision
+above its row is ahead of the row by the rule above, asked from the row's
+own sequence number (`wroteAgainUnprompted()`), and a read row that names no
+one instance asks it of each instance of its document that changed. Where
+the bound on revisions is passed the check cannot decide, and counts the
+slice in `currency.falseCleanUndecided` and not in `falseClean`.
+
+A revision no derivation made of an instance the slice vouched for is one
+that prompted what the piece wrote after it only where it is ahead of the
+vouch row, and the instance is compared at the root fields its vouch row
+names and at every root field outside `value` and the record-only ones. So
+a client's write of a reconciliation record neither hides a false judgment
+nor makes one.
+
+`SERVER_EXECUTION_CURRENCY_INDEX=record` on a space whose documents take
+writes beside what its pieces read is then the check: a path the snapshot
+left out of a row shows as a piece counted false clean.
+
+### What stays per document
+
+- **A mark that travels from a producer.** A marked slice marks `1` every
+  slice that reads a document it writes, whichever paths either names. A
+  write row holds no paths.
+- **A slot a run at another key decides.** A decide row is behind any
+  revision of its slot.
+- **A `set`, a `delete`, a first revision, a write to a root field that is
+  not `value` or record-only, a row past its bound and a run of revisions
+  past theirs**, as above.
+- **A plain root.** A parked plain root is loaded by any commit to its
+  document, since the load is what tests the document for a back-link and
+  a pattern pointer.
+- **A read row behind an unseen commit when its record is stored.**
+- **A root refused for another reason.** This section removes marks. A
+  root whose demand reaches an instance nothing in the session's chain
+  vouches for, or an absent owned cell, is still refused.
+- **A document no record accounts for.** It marks its readers by path when
+  it changes, as an input. A reader of the result of a piece that is not
+  started still reads what that piece's setup last left there after the
+  piece's pattern pointer moved: the write to the pointer marks the reader,
+  and the start it causes derives from the same stored result.
+
+### The rules it leaves as they are
+
+- **A plain root** is judged on its stored document and not on any row, so
+  nothing here reaches it.
+- **A derived document no recorded piece writes** is still an input: its
+  readers are marked through their read rows when it changes, now only
+  where the change wrote a path they read. That is the direction the
+  exception at the head of this plan accepts, a reader that serves what it
+  derived from such a document in preference to a start. Whether such a
+  document may be one no computation has produced yet is still asked of
+  the whole document.
+- **An absent instance of an owned cell with a scalar default** is judged
+  from the demand rows and the write rows. The write that creates the
+  instance is its first revision, which touches every path, so a slice
+  that read the absent instance is marked by it.
+- **A piece created from its origin is recorded as following it**, so its
+  first follow writes nothing where the origin still offers that source.
+  That saves the revision; this section is what keeps a later follow's
+  revision, which each deploy causes, from marking.
+- **A vouch row** is behind an overwrite of a path its piece writes, and
+  not behind a write beside those paths.
+- **`markDownstream()` and `clearDownstream()`** walk from a slice to the
+  readers of the documents it writes, by document. Fewer slices are
+  marked `2`, so fewer walks start, and each walk reaches every reader of
+  a document its slice writes, whatever paths the reader's row names.
+
+### Rows that earlier builds stored
+
+No row changes meaning, so the epoch stays and no record is dropped. A row
+stored by a build from before the columns holds no paths, which reads as
+the whole document: it is marked at every revision, and serves nothing a
+row with paths would refuse. The columns are added to the tables where they
+stand when a store is opened (`migrateCurrencyRowPaths()` in
+`runtime/memory/v2/engine.ts`). A build from before the columns that serves
+the same store ignores them: it marks on every revision, and the rows it
+stores hold no paths.
+
+A row keeps the paths it was stored with until its slice is recorded
+again. So the first deploy of a build that stores paths still marks each
+slice through the rows an earlier build stored, and starts its piece once.
+*(RULED 2026-11-26.)* That one start is accepted, and no row is rewritten
+in place.
+
+### What it costs
+
+Stored. The row counts do not change. A read row is about 0.5 KB with its
+index entry, by the widths of its columns. The production board holds
+3,281 Topics, where the synthetic measurements above stand for one of
+3,264. A board of 3,281 Topics holds
+some 59,000 to 79,000 read rows in its `space` slices, by the 9 to 12 rows
+for each piece and two pieces for each Topic that the synthetic board
+measured, and a viewer's slice of the board is taken here as 26,000 rows,
+the number of roots such a viewer watches; no count of either is measured
+on the production board. That is 30 to 40 MB of read rows and 13 MB for
+each viewer with no paths. Stage 9a stores one path of one component in
+nearly every row, `{"deep":[["value"]]}`, 20 bytes, which adds 1.2 to 1.6
+MB and 0.5 MB for each viewer, about 4%. Stage 9c is bounded by 256 bytes a row, which is 15 to
+20 MB and 6.7 MB for each viewer, about half as much again, and is
+expected at two to four paths of about 25 bytes, 10 to 20%.
+
+At a commit. Admission does nothing new. An advance does nothing new for
+an instance with no row behind it. For one with rows behind it, it reads
+the patch data of the revisions above the cursor once, about 10 to 30 µs
+for a patch under 1 KB, and decides each row from its paths, about 2 to
+5 µs a row. A document 3,281 slices read costs some 10 ms an advance,
+where marking by document makes the same advance mark 3,281 slices and
+start their pieces. These are estimates from the sizes involved, and
+`currency.advancePathMicros` is to replace them.
+
+### Measuring it
+
+Counters, among the `currency` counters (`serving-loop.md` §7), built with
+9a:
+
+- `pathSpared`: the rows a revision was above that it was not ahead of.
+- `pathWhole`: the instances an advance found with revisions that touched
+  every path, counted where a row behind them names paths, by the reason
+  of the newest such revision: `set`, `delete`, `first`, `root-field`,
+  `unreadable`, `revisions`. *(RULED 2026-11-29.)* An instance counts once
+  an advance, however many rows stand behind it.
+- `pathRowsWhole`: the read rows stored with no paths, by reason: `root`
+  for a deep read of the document's root, a row whose deep paths the
+  bounds shortened to it among them, and `none` for a read the snapshot
+  named no paths for.
+- `pathRowsShortened`: the read rows stored with a path shortened to fit
+  the bound of 8 paths and 256 bytes.
+- `pathBytes`: the bytes of paths stored.
+- `advancePathMicros`: the time advances spent reading revisions and
+  deciding rows.
+- `falseCleanUndecided`, as above.
+
+The experiment, on a clone of a board's space and of a viewer's home space
+served on loopback (`docs/development/space-clone-rehearsal.md`):
+
+1. Serve the clones under `skip` with `TOOLSHED_RELEASED_AT` set to a time
+   T1, open the board as the viewer until it is recorded, and stop the
+   server.
+2. Serve them again with `TOOLSHED_RELEASED_AT` set to a later T2 and open
+   the board again.
+3. After that open, the Home piece's result document holds T2 in its
+   reconciliation record, and `pathSpared` counts the rows for that
+   document. No slice of the Home piece or of the board that was clean
+   before the restart is marked after it, which `cf inspect` reads from
+   the two stores. Where the board's root was served from the store with
+   the release time left at T1, it is served from the store at T2:
+   `currency.servedFromStore` counts it, and `currency.rearmed` and
+   `currency.refused` do not. A root that is refused at T1 for a reason of
+   its own, as one is whose demand reaches an instance no slice in the
+   session's chain vouches for, is refused at T2 for that reason and no
+   other, and the marks are then what the experiment reads.
+4. Repeat under `record`: `falseClean` and `falseCleanUndecided` stay at
+   zero.
+5. Change the viewer's profile name in the home space and open the board:
+   it starts, and shows the new name.
+
+### The order to build it in
+
+Stage 9 has four parts.
+
+- **9a. Paths of one component, in one space.** Built. The columns, the
+  snapshot's paths shortened to their first component, what a revision
+  touched, the two rules for a write outside `value`, the read of a
+  piece's own result document, vouch rows, the check behind `falseClean`,
+  and the counters. A path of one component names a field of the
+  document's root, which is an object, so this part needs no rule for
+  arrays. It stores every path deep but a shallow read of the document's
+  root, which the match of a shallow read decides. This removes the start
+  of a followed piece at each deploy, and of each piece in its space that
+  reads its result. Tests 30 to 36, 39 and 40. The bounds are the
+  placeholders above, and no space has been measured.
+- **9b. Across spaces**, as
+  [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
+  says under "A read registered with its paths", also with paths of one
+  component. Built, with its tests 24 to 28. This is the part that removes
+  the start of a piece that reads a followed piece's result in another
+  space, the board among them, and of a piece whose wish reads the viewer's
+  home space, and it needs 9a in the space that is read.
+- **9c. Paths at their full depth**, to the bound, with the match for deep
+  and shallow paths and the guard for arrays. Tests 37 and 38. *(RULED
+  2026-11-26.)* It is not built with 9a and 9b. It is built if
+  `pathSpared` and the starts that remain on a measured space show slices
+  marked by writes beside what they read under `value`.
+- **9d. Measure**, as above. Test 41.
+
+9a and 9b together are the smallest change that removes the start at each
+deploy, and they are the mechanism itself with the bound on a path's
+length set to one component: the columns, the rule for what a revision
+touched, the registration and the check are the ones 9c uses, and 9c
+changes the bound and adds the match beneath `value`.
+
+A smaller change is rejected: leaving a revision that wrote only inside a
+record-only field out of every comparison, with no paths stored. It is
+sound only while no recorded computation reads a record-only field or a
+document's root, which nothing enforces. With paths in the rows the index decides it for
+each row.
+
 ## What changes in the specifications
 
 - `serving-loop.md` §3b and §6: the persisted scheduler state gains the
@@ -684,6 +1254,17 @@ Under `skip`, `currency.refused["stale-upstream"]` counts the roots
 - §6 step 3: an effect whose result never landed is re-fired by a start, so a
   piece is not recorded while any effect is outstanding.
 - §8: the exception that names the basis tables names these too.
+- For marking by path, made with 9a: §3b says the index's rows hold the
+  paths read and written beside ids and sequence numbers, which are
+  addresses and no payload, and its account of the reader is the rule
+  under "When a revision is ahead of a row"; §7 holds the counters.
+  `docs/specs/memory-v2/08-conflict-granularity.md` names the index as a
+  further user of its match, and 9c adds the guard for arrays there.
+  `piece-source-lifecycle.md` says of the reconciliation record that a
+  write to it marks no stored output. `runtime/runner/src/cfc/` does not
+  change: a write to a document's `cfc` field touches every path, so a
+  change to a label marks each reader of the document, which is ruled a
+  host arrangement ("What a revision touched").
 
 ## Known limits
 
@@ -753,6 +1334,16 @@ Under `skip`, `currency.refused["stale-upstream"]` counts the roots
   its structure load alone: where a board's own piece starts, every demanded
   computation of the pieces it lists runs again, and `servedFromStore`
   counts the roots that were not loaded, not the pieces that did not run.
+- **A slice is marked by a revision of a root field it read**, whichever
+  part of the field the revision wrote: a row names root fields, so a
+  write beneath `value` marks every slice that read anything of it (9c).
+  Across spaces, the paths a reading space's slices read in an instance
+  are registered together, so a revision that wrote a path one slice read
+  marks every slice there that read the instance below it. A row whose
+  slice read the document's root shallow is marked by a revision that adds
+  or removes a root field, as the first write of a reconciliation record
+  to a document does, and so is a registration of such a read. "Marking by
+  path" lists what stays per document.
 - **A slice is marked whole.** A computation that is not live when a record
   is taken contributes no reads and no vouch, so an undemanded part of a
   piece does not keep it marked. Where that leaves a live computation at the
@@ -858,6 +1449,10 @@ Under `skip`, `currency.refused["stale-upstream"]` counts the roots
    an origin followed without a start. Reads across spaces have a plan of
    their own
    ([`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)).
+9. **Marking by path.** In four parts, as "Marking by path" says under
+   "The order to build it in": 9a, paths of one component in one space,
+   built; 9b, the same across spaces, built; 9c, paths at their full
+   depth; 9d, the measurement.
 
 ## Acceptance tests
 
@@ -983,6 +1578,67 @@ of which exist:
     holds no instance of; loads it once a client commits to it, and at once
     where that commit was admitted while the judgment ran; and loads a root
     demanded at a narrower scope (`space-server-currency.test.ts`).
+
+For marking by path. Tests 30 to 36 exist in
+`runtime/memory/test/v2-currency-index.test.ts`, under "marking by path",
+test 39 in `piece-currency.test.ts` and test 40 in
+`space-server-currency.test.ts`, with a case under `record` beside it in
+which neither piece is counted false clean; 37, 38 and 41 do not exist. In
+the index tests:
+
+30. A patch revision that writes only inside a record-only field of an
+    instance marks no slice whose read row for the instance names paths
+    outside that field, and marks a slice whose row names none.
+31. A patch revision that writes a root field other than `value` and the
+    record-only fields, the pattern pointer, the stored schema and `cfc`
+    each, marks every slice with a read row for the instance.
+32. A `set`, a `delete`, the first revision of an instance a row saw
+    absent, and a run of revisions past the bound each mark every slice
+    with a read row for the instance.
+33. Every slice of a piece is marked by a change to its result document's
+    pattern pointer and by a write under that document's `value`, and none
+    by a write of its reconciliation record, for a result document in the
+    space and for one each viewer holds an instance of.
+34. A slice that vouches for a document is marked by a client's write at a
+    path its computations declare, and not by a write inside a record-only
+    field of it; a record stored after the second is clean.
+35. An advance after a revision that is ahead of no row writes no read row,
+    and a later revision that touches a row's path marks its slice.
+36. A slice held clean across a revision that touched none of its paths,
+    which then writes an instance it vouches for to another value, is
+    counted in `falseClean`; one whose revisions pass the bound is counted
+    in `falseCleanUndecided`.
+37. With paths at their full depth: a write to a sibling of a deep path
+    marks nothing, and a write above it, at it or beneath it marks. A
+    `splice` at an array marks a slice that read one element of it and one
+    that read its length. A key added to an object marks a slice that read
+    the object shallow, and a write to the value of a key it holds does
+    not. A write that replaces a link marks a slice that followed it.
+    A read row that names no one instance is marked by a revision of any
+    instance of its document that touches one of its paths, and by none
+    that touches no path of it, where a row that names an instance is
+    marked by a revision of that instance alone.
+38. A row whose paths pass the bound is stored with paths shortened until
+    they fit, each of which covers the paths it stands for, and a deep
+    read of the document's root is stored with none.
+
+For the snapshot, in `runtime/runner/test/scheduler/piece-currency.test.ts`:
+
+39. A snapshot names, for each instance a slice read, the paths read, deep
+    and shallow apart, those taken over from a writer that names no piece
+    among them.
+
+For the serving loop, in `space-server-currency.test.ts`:
+
+40. Under `skip`, with a recorded piece that follows an origin and a
+    second piece of its space that reads its result, and the origin
+    offering the same source at a later release time: a demand for both in
+    the next tenure has the loop follow the first piece's origin before it
+    leaves that piece's root unstarted, the first piece's reconciliation
+    record then holds the later time, and neither piece is started. Both
+    start when the first piece's pattern pointer moves.
+41. The experiment under "Measuring it", run on a clone of a board's space
+    and of a viewer's home space, with its counts recorded.
 
 ## Related
 

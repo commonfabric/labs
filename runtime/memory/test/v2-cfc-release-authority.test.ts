@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   clauseAlternatives,
+  clauseHasActorUserAlternative,
   clauseReleasableBy,
   commitmentAwareEquals,
   hasExactKeys,
@@ -176,6 +177,49 @@ describe("cfc-release-authority", () => {
       expect(clauseReleasableBy({ anyOf: [ACTOR, OTHER] }, ACTOR)).toBe(
         false,
       );
+    });
+  });
+
+  describe("clauseHasActorUserAlternative()", () => {
+    const user = (subject: unknown) => ({
+      type: CFC_ATOM_TYPE.User,
+      subject,
+    });
+
+    it("returns `true` for a clause that has the actor's User among other holders, the subject plain or committed", () => {
+      expect(
+        clauseHasActorUserAlternative(
+          { anyOf: [user(ACTOR), user(OTHER)] } as never,
+          ACTOR,
+        ),
+      ).toBe(true);
+      expect(
+        clauseHasActorUserAlternative(
+          { anyOf: [user(committed(ACTOR)), user(OTHER)] } as never,
+          ACTOR,
+        ),
+      ).toBe(true);
+      expect(clauseHasActorUserAlternative(user(ACTOR) as never, ACTOR))
+        .toBe(true);
+    });
+
+    it("returns `false` for another person's User, and for the actor's forms that are not a User", () => {
+      expect(clauseHasActorUserAlternative(user(OTHER) as never, ACTOR))
+        .toBe(false);
+      expect(
+        clauseHasActorUserAlternative(
+          {
+            anyOf: [ACTOR, { type: CFC_ATOM_TYPE.Space, id: ACTOR }],
+          } as never,
+          ACTOR,
+        ),
+      ).toBe(false);
+      expect(
+        clauseHasActorUserAlternative(
+          { anyOf: [{ ...user(ACTOR), scope: "extra" }] } as never,
+          ACTOR,
+        ),
+      ).toBe(false);
     });
   });
 });

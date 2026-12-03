@@ -55,14 +55,14 @@ env:
   TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
   TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
   TEST_SELECTION_PREFIX: ${{ vars.TEST_SELECTION_PREFIX }}
-  # The image every job here runs on, named rather than `ubuntu-latest`.
-  # `runtime/fuse/platform-linux.ts` lays out libfuse 3's structs as the
-  # headers of this image's release define them, and
-  # `runtime/fuse/verify-structs.test.ts` holds it to those headers; a newer
-  # release's libfuse lays them out differently. Every job shares the one
-  # image, so a binary one job builds runs on the libraries of the job that
-  # tests it.
-  RUNNER_IMAGE: &runner ubuntu-24.04
+  # The image every job here runs on. GitHub moves the label to each later
+  # Ubuntu release, and the jobs of one run can have different releases while
+  # it does. A binary that one job builds runs on the release of any other:
+  # the runtime and the native modules that `deno compile` puts in it are
+  # prebuilt, and installing the dependencies runs no build scripts. The
+  # libfuse that the FUSE bindings load does come from the image, and
+  # `.github/workflows/fuse-linux.yml` tests them with that of later releases.
+  RUNNER_IMAGE: &runner ubuntu-latest
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
   # A lane of the full run is packed to finish inside FULL_LANE_BOUND_SECONDS

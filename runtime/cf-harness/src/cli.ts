@@ -44,6 +44,10 @@ import {
 } from "./contracts/browser-access.ts";
 import type { HarnessBrowserHost } from "./contracts/browser-host.ts";
 import {
+  mainBrowsingAccess,
+  type MainBrowsingInputs,
+} from "./browsing/access.ts";
+import {
   readHarnessRunArtifacts,
   resolveHarnessRunPaths,
 } from "./artifacts.ts";
@@ -69,6 +73,7 @@ import {
   type HarnessSubagentProfile,
 } from "./contracts/subagent.ts";
 import {
+  BROWSING_MAIN_TOOL_IDS,
   type BuiltinToolId,
   LOOM_COMMAND_TOOL_IDS,
   LOOM_RETRIEVAL_TOOL_IDS,
@@ -282,6 +287,8 @@ const CLI_STRING_FLAGS = [
   "fabric-cfc-flow-labels",
   "fabric-cfc-posture",
   "max-confidentiality",
+  "admit-caveat-kinds",
+  "admit-account-data-of",
   "space-db",
   "pattern-index-url",
   "pattern-index-origin",
@@ -464,9 +471,17 @@ export interface RunCfHarnessCliDependencies
    * The client hosting this run's browser, supplied only by an embedder that
    * holds one (the agent runner's local lane, for a job that declared one).
    * The `browser` subagent profile reaches it when the run allows that
-   * profile; the CLI itself has no flag that names a host.
+   * profile; the CLI itself has no flag that names a host. With
+   * {@link browsing}, the run's main agent manages its sessions instead.
    */
   browserHost?: HarnessBrowserHost;
+
+  /**
+   * What the embedder knows about the person for the main agent's browsing:
+   * the run's consent, the person's DID, and where receipts go. With
+   * {@link browserHost}, it gives the run the host's sessions.
+   */
+  browsing?: MainBrowsingInputs;
 
   fetchFn?: HarnessFetch;
   structuredHostFailures?: boolean;
@@ -676,7 +691,7 @@ Options:
   --workspace <path>            Workspace host path (defaults to current directory)
   --cwd <path>                  Initial working directory inside the workspace
   --focus-root <path>           Narrow exploration to a workspace subpath when possible
-  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
+  --allow-tool <tool>           Restrict available tools (repeatable: bash | read_file | view_image | pattern_preview | web_fetch | read_skill_resource | run_skill_script | edit_file | write_file | delegate_task | describe_handle | finish_task | submit_result | run_pattern | assign_slug | resolve_piece | call_verb | read_value | search_patterns | record_feedback | search_skills | acquire_skill | research | loom_compose | loom_inspect | loom_authoring_context | loom_search | loom_page_discover | loom_page_inspect | loom_page_read | loom_people | loom_calendar_list | loom_context | loom_profile | list_commands | run_command);
                                 run_pattern, assign_slug, resolve_piece, call_verb, read_value, and acquire_skill additionally require the three --fabric-* session flags,
                                 search_patterns and record_feedback require --pattern-index-url,
                                 search_skills and acquire_skill require --skills-registry-url,
@@ -802,6 +817,16 @@ Options:
                                 JSON array of confidentiality clauses every
                                 db.query the run issues is bounded by, met with
                                 any the run manifest declares (never widened)
+  --admit-caveat-kinds <json>   Caveat kinds the run observes beside its read
+                                ceiling, from any source: a JSON array of kind
+                                URIs. A host's answer whose every clause the
+                                ceiling or a listed kind admits reaches the
+                                model; needs --max-confidentiality
+  --admit-account-data-of <did> The person whose account data, from any site,
+                                the run observes beside its read ceiling: a
+                                clause of web-account-data resources with this
+                                subject is admitted; needs --max-confidentiality
+                                naming the person as a User principal
   --space-db <path>             The space database the run's per-cell label
                                 snapshot reads. Give it when this run's working
                                 directory shares no ancestor with the server's,
@@ -930,6 +955,7 @@ const CLI_PARENT_TOOL_IDS = [
   "search_skills",
   "acquire_skill",
   "research",
+  "pattern_preview",
 ] as const satisfies readonly BuiltinToolId[];
 
 const uniqueStrings = <T extends string>(
@@ -1030,11 +1056,15 @@ export const parseCfHarnessCliToolId = (
 
 const parseBuiltinToolIds = (
   values: readonly string[],
+  besides: ReadonlySet<BuiltinToolId>,
 ): readonly BuiltinToolId[] | undefined => {
   if (values.length === 0) {
     return undefined;
   }
-  const parsed = values.map((value) => parseCfHarnessCliToolId(value));
+  const parsed = values.map((value) =>
+    parseCfHarnessCliToolId(value) ??
+      [...besides].find((toolId) => toolId === value)
+  );
   if (parsed.some((value) => value === undefined)) {
     throw new Error(
       `allowed tools must be one or more of ${CLI_PARENT_TOOL_IDS.join(", ")}`,
@@ -1614,6 +1644,7 @@ export const parseCfHarnessCliArgs = async (
   argv: readonly string[],
   deps: Pick<
     RunCfHarnessCliDependencies,
+    | "browsing"
     | "cwd"
     | "env"
     | "readTextFile"
@@ -1764,6 +1795,7 @@ export const parseCfHarnessCliArgs = async (
   );
   const allowedToolIds = parseBuiltinToolIds(
     args["allow-tool"],
+    deps.browsing === undefined ? new Set() : BROWSING_MAIN_TOOL_IDS,
   );
   const allowedSubagentProfiles = resolveAllowedSubagentProfiles(
     allowedToolIds,
@@ -3723,8 +3755,15 @@ export const runCfHarnessCli = async (
   // keying its retry policy on the reported code needs to tell them apart.
   let requestAccepted = false;
   let signalCleanup: (() => void) | undefined;
+  const cancelPreview = () => {
+    void activeEngine?.closePatternPreview().catch(() => {});
+  };
   const activateEngine = (engine: CfHarnessEngine) => {
     activeEngine = engine;
+    if (deps.controlSignal?.aborted) cancelPreview();
+    else {deps.controlSignal?.addEventListener("abort", cancelPreview, {
+        once: true,
+      });}
     signalCleanup ??= installCfHarnessSignalHandlers(
       () => activeEngine,
       deps,
@@ -3801,9 +3840,28 @@ export const runCfHarnessCli = async (
         }
       }
       : undefined;
+    const browsing =
+      deps.browserHost === undefined || deps.browsing === undefined
+        ? undefined
+        : mainBrowsingAccess(
+          deps.browserHost,
+          deps.browsing,
+          parsed.promptSlotRole === "direct-command"
+            ? parsed.prompt
+            : undefined,
+        );
+    if (deps.browsing !== undefined && browsing === undefined) {
+      throw new Error(
+        "a run is given browser sessions only with the person's consent to its prompt",
+      );
+    }
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
-      ...(deps.browserHost !== undefined
+      patternPreview:
+        parsed.allowedToolIds?.includes("pattern_preview") === true,
+      ...(browsing !== undefined
+        ? { browsing }
+        : deps.browserHost !== undefined
         ? { browserHost: deps.browserHost }
         : {}),
     };
@@ -3842,6 +3900,17 @@ export const runCfHarnessCli = async (
         rethrowArtifactFailure,
       );
       assertHarnessRootSource(artifacts.runState, mode);
+      // A run that browses goes on only as another that does, and is not
+      // resumed.
+      const browsed = artifacts.runState.browses !== undefined;
+      if (
+        browsed !== (browsing !== undefined) ||
+        (browsed && mode === "resume")
+      ) {
+        throw refuse(
+          "a run that browses continues and is continued only by another, and is not resumed",
+        );
+      }
       // The engine refuses this too: a run recorded on the Docker driver, or
       // on a runtime this build does not know. It is refused here first,
       // before anything of the resume is read.
@@ -4124,6 +4193,7 @@ export const runCfHarnessCli = async (
           artifacts.runState,
           resolveStructuredResultConfig(parsed.structuredResult),
         );
+      activateEngine(engine);
       const modelClient = await createSelectedModelClient({
         provider: modelProvider,
         credentialOwner,
@@ -4131,7 +4201,6 @@ export const runCfHarnessCli = async (
         harnessHome: parsed.harnessHome,
         deps,
       });
-      activateEngine(engine);
       const loop = createPromptLoop({
         ...sessionOptions,
         engine,
@@ -4374,6 +4443,11 @@ export const runCfHarnessCli = async (
     );
     return 1;
   } finally {
-    signalCleanup?.();
+    deps.controlSignal?.removeEventListener("abort", cancelPreview);
+    try {
+      await activeEngine?.closePatternPreview();
+    } finally {
+      signalCleanup?.();
+    }
   }
 };

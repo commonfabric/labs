@@ -263,22 +263,6 @@ export const EnvSchema = z.object({
   STRAVA_CLIENT_ID: z.string().default(""),
   STRAVA_CLIENT_SECRET: z.string().default(""),
 
-  //
-  // Plaid Integration
-  //
-  //   * /routes/integrations/plaid-oauth
-  //
-
-  PLAID_CLIENT_ID: z.string().default(""),
-  PLAID_SECRET: z.string().default(""),
-  // The environments the Plaid SDK has an address for.
-  PLAID_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
-  PLAID_PRODUCTS: z.string().default("transactions"),
-  PLAID_COUNTRY_CODES: z.string().default("US"),
-  PLAID_REDIRECT_URI: z.string().optional(),
-  // Strict parse (see boolFlag); previously z.coerce.boolean() turned "false" into true.
-  PLAID_SYNC_ALL_TRANSACTIONS: boolFlag(),
-
   // The toolshed's public origin: the one clients dial, the audience every
   // signed invite and inbox request is checked against, the base of the
   // webhook and ingest URLs it returns, sandbox CF_API_URL when
@@ -362,6 +346,14 @@ export const EnvSchema = z.object({
   // back to a version that predates digest-form rows.
   MEMORY_STORE_READS_DIGEST: z.enum(["true", "1", "false", "0"]).default(
     "true",
+  ).transform((v) => v === "true" || v === "1"),
+  // Whether this deployment's memory server gives up the thread between
+  // slices of a watch set's walk, so that one large walk does not hold up
+  // every other session; off unless set to "true" or "1", and any other
+  // spelling refuses startup. See docs/development/EXPERIMENTAL_OPTIONS.md,
+  // `MEMORY_WATCH_WALK_YIELD`.
+  MEMORY_WATCH_WALK_YIELD: z.enum(["true", "1", "false", "0"]).default(
+    "false",
   ).transform((v) => v === "true" || v === "1"),
   // Client retirement is disabled; reject settings that would enable it.
   MEMORY_MINIMUM_CLIENT_GENERATION: z.literal("0", {

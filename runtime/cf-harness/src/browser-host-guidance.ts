@@ -4,6 +4,9 @@
  * each browser child, which drives the page. The guidance says what the
  * harness and the host refuse, so a model plans around it; nothing here is a
  * control in its own right.
+ *
+ * It is deleted with `./tools/browser-host-backend.ts` when no supported
+ * browser host lacks sessions and console turns browse in sessions too.
  */
 
 /**

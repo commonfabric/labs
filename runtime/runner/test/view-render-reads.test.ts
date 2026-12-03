@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 
 import { linkRefFrom } from "@commonfabric/data-model/cell-rep";
 import { Identity } from "@commonfabric/identity";
@@ -413,15 +414,29 @@ describe("view render reads", () => {
           memo,
         );
       const first = walk();
+      expect(memo.render).toBe(first);
       const walked = memo.accessForTestingOnly.walked;
       expect(walked).toBeGreaterThan(0);
 
       memo.notify({ type: "reset", space });
       expect(memo.accessForTestingOnly.size).toBe(0);
+      expect(memo.render).toBeUndefined();
       expect(walk()).toEqual(first);
       expect(memo.accessForTestingOnly.walked).toBe(2 * walked);
       expect(walk()).toEqual(first);
       expect(memo.accessForTestingOnly.walked).toBe(2 * walked);
+
+      // A reset between two cell reads leaves only the later cell indexed.
+      memo.clear();
+      const record = memo.set.bind(memo);
+      using _reset = stub(memo, "set", (key, cell) => {
+        if (memo.accessForTestingOnly.size > 0) {
+          memo.notify({ type: "reset", space });
+        }
+        record(key, cell);
+      });
+      expect(walk()).toEqual(first);
+      expect(memo.render).toBeUndefined();
     } finally {
       await runtime.storageManager.synced();
       await runtime.dispose();

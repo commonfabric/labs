@@ -1019,7 +1019,9 @@ async function servedPiece(
       },
     );
   }
-  if (getPatternIdentityRef(piece.getCell()) === undefined) {
+  if (
+    getPatternIdentityRef(piece.getCell().asSchema(undefined)) === undefined
+  ) {
     throw new ServedLifecycleRefusal(
       "piece-not-found",
       `piece ${pieceId} is not held by the space`,
@@ -1179,7 +1181,9 @@ export async function servedFollowPieceSource(
   if (result.status === "incompatible") {
     throw new ServedLifecycleRefusal("incompatible", result.message);
   }
-  const settled = getPieceSourceSnapshot(piece.getCell());
+  const settled = getPieceSourceSnapshot(
+    piece.getCell().asSchema(undefined),
+  );
   if (
     settled === undefined || settled.origin === null ||
     settled.revisionId === null

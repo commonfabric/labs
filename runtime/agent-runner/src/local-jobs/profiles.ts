@@ -132,7 +132,8 @@ export interface LocalJobProfile extends HarnessModelLimits {
   /**
    * Whether a job may declare a browser host. A job that does browses
    * through it: the lane adds `delegate_task` and the `browser` subagent
-   * profile to that job alone, so a job without a host never gains them.
+   * profile to that job alone, so a job without a host never gains them. One
+   * that browses in its host's sessions gains the session tools instead.
    * The console's operator flag, `--allow-browser-host`, is the same grant.
    */
   browserHost?: boolean;
@@ -200,6 +201,24 @@ export interface LocalJobFabric {
 
   /** The absolute path of the PKCS#8 key the job reads and writes as. */
   identityKeyPath: string;
+
+  /**
+   * `true` when a job may observe the owner's data that carries the
+   * unscreened prompt-injection caveat: the job's observation policy admits
+   * that caveat kind beside its read ceiling, whatever the caveat's source.
+   * Its acts stay gated as any job's are. Absent otherwise.
+   */
+  admitsUnscreened?: true;
+
+  /**
+   * `true` when a job may observe the person's own account data from a site
+   * they browsed signed in to: the job's observation policy admits a clause
+   * of `web-account-data` resources, on any site, whose subject is the
+   * person the job's identity is, beside its read ceiling. Never another
+   * person's. The label stays on what the job observes, and its acts stay
+   * gated as any job's are. Absent otherwise.
+   */
+  admitsAccountData?: true;
 }
 
 /** The profiles a host file names, by name. */
@@ -280,6 +299,7 @@ const toolsBackedBy = (
     loomRetrievalAvailable: true,
     loomCommandsAvailable: true,
     structuredResultAvailable: true,
+    previewAvailable: true,
     clientActionsAvailable: true,
   };
   return withheldToolIds({ ...all, [missing]: false });
@@ -568,7 +588,8 @@ const fabricOf = (
   fail: (what: string) => never,
 ): LocalJobFabric => {
   if (!isObjectNotArray(value)) fail("`fabric` must be an object");
-  const { host, space, identityKeyPath } = value as Record<string, unknown>;
+  const { host, space, identityKeyPath, admitsUnscreened, admitsAccountData } =
+    value as Record<string, unknown>;
   if (!isUrl(host)) fail("`fabric.host` must be a URL");
   if (typeof space !== "string" || space === "") {
     fail("`fabric.space` must name a space");
@@ -576,10 +597,20 @@ const fabricOf = (
   if (typeof identityKeyPath !== "string" || !isAbsolute(identityKeyPath)) {
     fail("`fabric.identityKeyPath` must be an absolute path");
   }
+  if (admitsUnscreened !== undefined && typeof admitsUnscreened !== "boolean") {
+    fail("`fabric.admitsUnscreened` must be true or false");
+  }
+  if (
+    admitsAccountData !== undefined && typeof admitsAccountData !== "boolean"
+  ) {
+    fail("`fabric.admitsAccountData` must be true or false");
+  }
   return {
     host: host as string,
     space: space as string,
     identityKeyPath: identityKeyPath as string,
+    ...(admitsUnscreened === true ? { admitsUnscreened } : {}),
+    ...(admitsAccountData === true ? { admitsAccountData } : {}),
   };
 };
 

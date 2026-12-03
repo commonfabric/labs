@@ -73,6 +73,48 @@ export const PYTHON_HIGHLIGHT_QUERY = `
 (identifier) @identifier
 `;
 
+/** The named nodes directly inside a node, other than comments. */
+function codeIn(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter((child) => child.type !== "comment");
+}
+
+/**
+ * The docstring that starts a module, or the body of a class or function: a
+ * plain string, which parentheses may enclose and which may be written in
+ * several parts, that is the whole of the first statement. The parser puts text
+ * it cannot read at the start of a body before the body.
+ */
+function docstring(body: SyntaxNode): SyntaxNode | undefined {
+  const [first] = codeIn(body);
+  let value = first?.firstChild;
+  while (value?.type === "parenthesized_expression") [value] = codeIn(value);
+  const parts = value?.type === "concatenated_string" ? codeIn(value) : [value];
+  return first?.type === "expression_statement" && first.childCount === 1 &&
+      parts.every((part) =>
+        part?.type === "string" && /^[ru]?["']/i.test(part.text)
+      ) &&
+      body.previousSibling?.type !== "ERROR"
+    ? first
+    : undefined;
+}
+
+/** The docstrings of the classes and functions in a parse. */
+function definitionDocstrings(root: SyntaxNode): SyntaxNode[] {
+  return root.descendantsOfType(["class_definition", "function_definition"])
+    .flatMap((definition) => {
+      const body = definition.childForFieldName("body");
+      return body === null ? [] : docstring(body) ?? [];
+    });
+}
+
+/**
+ * The grammar for source that starts partway through its file, where a string
+ * at the start is not the module's docstring.
+ */
+export function midFileGrammar(grammar: TreeSitterGrammar): TreeSitterGrammar {
+  return { ...grammar, docComments: definitionDocstrings };
+}
+
 /** A definition's own node, or the decorated definition that introduces it. */
 function definitionExtent(node: SyntaxNode): SyntaxNode {
   const parent = node.parent;
@@ -97,6 +139,9 @@ export const pythonGrammar: TreeSitterGrammar = {
     import.meta.resolve("tree-sitter-python/tree-sitter-python.wasm"),
 
   highlightQuery: PYTHON_HIGHLIGHT_QUERY,
+
+  docComments: (root) =>
+    [docstring(root) ?? [], definitionDocstrings(root)].flat(),
 
   structureEntry(node) {
     if (

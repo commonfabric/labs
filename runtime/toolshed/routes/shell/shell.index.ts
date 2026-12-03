@@ -169,9 +169,9 @@ router.use(
 // We deliberately serve neither isolating combination so `crossOriginIsolated`
 // stays false. This is defense-in-depth on top of the SES taming: even if that
 // taming ever regressed, a non-isolated page still hands patterns no parallel
-// counter and no fine clock. We accept forgoing browser-process isolation
-// against cross-origin Spectre because our threat is untrusted code inside our
-// own origin, not other origins attacking us.
+// counter and no fine clock. Site Isolation still gives documents from other
+// sites their own processes, but this page goes without the process keying by
+// full origin that cross-origin isolation adds.
 //
 // COOP is set to the non-isolating `same-origin-allow-popups`, and COEP is
 // pinned to `unsafe-none`. These run after the handler so they override any

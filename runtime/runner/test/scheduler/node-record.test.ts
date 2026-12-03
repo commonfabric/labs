@@ -191,6 +191,65 @@ describe("NodeRegistry", () => {
       });
     });
 
+    describe("noteDemandRootsExtended()", () => {
+      /** An action whose identity holds `roots` itself, and no copy of it. */
+      const under = (pieceRootId: string, roots: string[]): Action =>
+        Object.assign(function () {} as Action, {
+          schedulerObservationIdentity: {
+            pieceId: pieceRootId,
+            pieceRootId,
+            demandRootIds: roots,
+          },
+        });
+
+      it("files an active node under a root added to its action's demand roots in place", () => {
+        const nodes = new NodeRegistry();
+        const roots = ["box"];
+        const action = under("box", roots);
+        const record = nodes.register(action, "computation");
+
+        roots.unshift("tray");
+        expect(nodes.nodesUnderDemandRoots(["tray"])).toEqual([]);
+        nodes.noteDemandRootsExtended(action);
+
+        expect(nodes.nodesUnderDemandRoots(["tray"])).toEqual([record]);
+        expect(nodes.nodesUnderDemandRoots(["box"])).toEqual([record]);
+      });
+
+      it("records the node's piece as changed", () => {
+        const nodes = new NodeRegistry();
+        const roots = ["box"];
+        const action = under("box", roots);
+        nodes.register(action, "computation");
+        nodes.trackChangedPieces();
+        nodes.takeChangedPieces();
+
+        roots.unshift("tray");
+        nodes.noteDemandRootsExtended(action);
+
+        expect(nodes.takeChangedPieces()).toEqual(["box"]);
+      });
+
+      it("files nothing and records no piece for an action with no active node", () => {
+        const nodes = new NodeRegistry();
+        const roots = ["box"];
+        const action = under("box", roots);
+        nodes.register(action, "computation");
+        nodes.remove(action);
+        nodes.trackChangedPieces();
+        nodes.takeChangedPieces();
+
+        roots.unshift("tray");
+        nodes.noteDemandRootsExtended(action);
+        nodes.noteDemandRootsExtended(under("bag", ["bag"]));
+
+        expect(nodes.nodesUnderDemandRoots(["tray", "box", "bag"])).toEqual(
+          [],
+        );
+        expect(nodes.takeChangedPieces()).toEqual([]);
+      });
+    });
+
     describe("nodesUnderDemandRoots()", () => {
       const named = (
         name: string,

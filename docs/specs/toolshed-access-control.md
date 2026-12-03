@@ -22,13 +22,24 @@ These routes require a first-party HTTP request proof:
 - `POST /api/agent-tools/web-search`
 - `POST /api/agent-tools/web-read`
 - `POST /api/sandbox/exec`
+- `GET /api/ai/img` and `POST /api/ai/img`
+- `POST /api/ai/voice/transcribe`
+- `GET /api/link-preview/:url`
 - `POST /api/spaces/:space/ingest-channels/{mint,list,rotate,revoke}`
 - `POST /api/ingest-channels/list`
 
-The first three were selected because first-party code calls them through the
-fetch builtins, and each route spends server-held or local runtime authority.
-`web-search` uses the AI gateway. `web-read` uses the Jina key. `sandbox/exec`
-uses the sandbox service to run commands.
+Every route here but the ingest-channel ones spends server-held or local runtime
+authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
+the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
+sandbox service to run commands. Patterns call them through the fetch builtins.
+`cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
+the runtime client.
+
+A browser loading an image sends no proof headers, so an `<img>` or a CSS
+background cannot use `ai/img` or `link-preview`. A pattern shows a generated
+image by passing the bytes `fetchBinary` returns to `cf-image`. Responses of
+`ai/img` are marked `private`, so a shared cache does not serve them to a caller
+without a proof.
 
 The ingest-channel control plane is different in kind, and is the first route
 family to close the authorization half of the gap described below. It does not
@@ -44,7 +55,15 @@ that remains possible later. See
 
 The protected routes do not expose wildcard CORS. Same-origin shell calls do not
 need CORS. Cross-origin callers must not get a credentialed wildcard surface for
-these routes.
+these routes. Since a proof from any key is valid, refusing cross-origin requests
+is what stops a web page from making a key and signing its own. It also means
+that a page whose origin is not the toolshed's, such as an embedded host, cannot
+use them. `runtime/toolshed/routes/first-party-routes.test.ts` checks the refusal
+on the whole app.
+
+A proof may name the toolshed's public origin (`API_URL`) as well as the
+authority a request was sent to. The server's own runtimes sign for the public
+origin, and `API_INTERNAL_URL` sends their requests to the server's own listener.
 
 ## Request Proof Format
 
@@ -78,11 +97,14 @@ far in the future, and proofs with an excessive lifetime.
 
 ## First-Party Caller Behavior
 
-The runtime adds request proofs only to narrow fetch-builtin requests:
+The runtime adds request proofs only to narrow requests. For a fetch builtin:
 
 - the resolved URL must target the runtime API origin
-- the route path must be one of the protected local routes
-- the method must be `POST`
+- the method and path must be those of one of the protected local routes
+
+A UI component has no key. It calls `RuntimeClient.fetchToolshed()`, and the
+worker that holds the key signs and sends the request, under the same two
+conditions.
 
 The runtime replaces caller-supplied proof headers for protected routes. It does
 not add user request proofs to arbitrary external requests, even when the path
@@ -92,10 +114,10 @@ looks like a toolshed route.
 
 These routes are privileged but are not changed in this pass:
 
-- AI routes under `/api/ai/*`. They use provider keys or gateway authority.
-  They have broader caller shapes than the three local fetch-builtin tools. They
-  should get the same kind of caller authentication once their browser and
-  service caller model is written down.
+- LLM routes under `/api/ai/llm`. They use provider keys or gateway authority.
+  They have broader caller shapes than the protected routes. They should get the
+  same kind of caller authentication once their browser and service caller model
+  is written down.
 - Webhook admin routes such as create, list, and delete. They write toolshed
   service storage. External webhook ingest is separate because it authenticates
   with a webhook bearer secret and has a different caller model. The ingest
@@ -110,7 +132,7 @@ These routes are privileged but are not changed in this pass:
 
 ## Remaining Gaps
 
-- There is no replay cache. The request proof is not trying to prevent replay
+- There is no replay cache, so the request proof does not prevent replay
   of captured HTTP messages. Toolshed expects TLS to keep an attacker from
   observing and replaying a request on the wire. If a complete valid request is
   obtained some other way, it can be replayed until the proof expires. Short

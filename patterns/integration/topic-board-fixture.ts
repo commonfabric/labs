@@ -1,14 +1,14 @@
 /**
  * Builds a topic board carrying enough synthetic material that opening it
  * exercises the parts of the runtime only large boards reach: a long card list,
- * a prose corpus wide enough for the crossref join to cost something, and one
- * child piece per topic for storage to load.
+ * a wide prose corpus, references between topics for the board's collection
+ * to index, and one child piece per topic for storage to load.
  *
  * Every topic's title and body are derived from its index, so two runs of the
  * same size produce the same board and their timings are comparable.
  *
- * Seeding holds the board's index live while it writes, and the board recomputes
- * its crossref join on each write, so peak memory rises with the topic count.
+ * Seeding holds the board's index live while it writes, and the board's
+ * collection follows each write, so peak memory rises with the topic count.
  * {@link seedTopicBoardOutOfProcess} runs the seed in a child Deno with a heap
  * of its own, which is how a benchmark gets a large board without carrying that
  * peak for the rest of its run.
@@ -19,10 +19,12 @@ import { type DID, Identity } from "@commonfabric/identity";
 import { createTestSpace } from "@commonfabric/integration/test-space";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import type { Cell } from "@commonfabric/runner";
+import type { ACL } from "@commonfabric/memory/acl";
 import {
   streamEntriesDocId,
   type StreamEventsDocValue,
 } from "@commonfabric/memory/v2";
+import { pieceId } from "@commonfabric/piece";
 import { callVerb } from "@commonfabric/piece/verb-call";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
@@ -38,6 +40,16 @@ export interface SeededTopic {
   /** The topic piece's tagged hash (`fid1:…`), as pasted into prose. */
   fid: string;
   title: string;
+
+  /** The number the board filed the topic under, which its card's badge
+   * shows. */
+  name: string;
+
+  /**
+   * When the topic was last active, as the board's index lists it. Absent
+   * where the index has not been read for it.
+   */
+  lastActivityAt?: number;
 }
 
 export interface TopicBoardFixture {
@@ -60,6 +72,9 @@ export interface SeedTopicBoardOptions {
   /** Owner of the space the board is created in. */
   identity: Identity;
 
+  /** Access the board's space grants to principals other than its owner. */
+  grants?: ACL;
+
   /** How many topics the board carries. */
   topicCount: number;
 
@@ -67,8 +82,9 @@ export interface SeedTopicBoardOptions {
   demand?: TopicBoardDemand;
 
   /**
-   * How many earlier topics a citing body cites. Every citation is an edge the
-   * board's crossref join has to find, and a link its cards render.
+   * How many earlier topics a citing topic cites. Every citation is a
+   * reference the topic records with `mention`, which the board's collection
+   * keeps as a row of its relation tables.
    */
   crossrefsPerTopic?: number;
 
@@ -119,9 +135,9 @@ const durableSchemas = new WeakMap<PieceController, JSONSchema>();
 
 /**
  * The board's `index` under its durable result schema: one bounded row per
- * topic, whose address is the topic's own. The schema has to be applied at the
- * result root, where it describes the value, for `key()` to select the row
- * schema under it.
+ * topic, carrying the topic as a reference under `topic`. The schema has to be
+ * applied at the result root, where it describes the value, for `key()` to
+ * select the row schema under it.
  */
 function topicBoardIndex(board: PieceController): Cell<unknown> {
   const result = board.pieces().getResult(board.getCell());
@@ -139,15 +155,11 @@ function topicBoardIndex(board: PieceController): Cell<unknown> {
 /**
  * How many topics carry citations, counted back from the newest.
  *
- * Citations are what a board can least afford. The board recomputes its whole
- * crossref join on every write and the rows it builds carry cited siblings as
- * pieces, so each edge costs the seeding runtime far more than each topic does.
- * A thirty-topic board whose newest three topics cite two earlier ones each
- * seeds in about half a minute and peaks near two and a half gigabytes; six
- * citing topics doubles that peak, and citing from every topic exhausts an
- * eight-gigabyte heap around the twentieth topic. Keeping the citations few
- * leaves the prose corpus — the part that grows with the board — as large as
- * the board is.
+ * Each citation is a `mention` call on the citing topic, a reference the
+ * topic derives into `mentions`, and a row of each of the board's collection's
+ * relation tables, so a seed's cost grows with the citations as well as with
+ * the topics. A few citing topics give a benchmark references to follow while
+ * the topic count stays what sets the seed's cost.
  *
  * The newest topics are the ones that cite, because the board orders its cards
  * by last activity, so those are the cards a reader reaches first.
@@ -201,8 +213,8 @@ export function topicTitle(index: number): string {
  * `citingTopics` cite at all.
  *
  * The citations are spread evenly over everything earlier, so one reaches the
- * far end of the board as readily as it reaches the neighbour, and the crossref
- * join has to look at scattered entries rather than a run of adjacent ones. The
+ * far end of the board as readily as it reaches the neighbor, and a backlink
+ * query has to find scattered topics rather than a run of adjacent ones. The
  * first is always the immediate predecessor, which is the link the navigation
  * benchmark follows.
  *
@@ -262,12 +274,19 @@ function topicBody(
  * The topic piece at `index` in the board's list.
  *
  * What is read is the board's index row at `index`, whose schema bounds the
- * read to that row's scalars. Reading the `topics` key with no schema, or the
- * result as a whole, walks every topic the board holds through its links, so
- * each call costs the whole board and the seed that calls it per topic grows
- * quadratically. The read waits for the row to be present: under server
- * execution the verb that files a topic can return before its consequence
- * lands in this replica.
+ * read to that row's scalars, and the topic is the piece the row's `topic`
+ * reference resolves to, opened by its id as a caller that selected the row's
+ * `topic@` address opens it. The read waits for the row to be present: under
+ * server execution the verb that files a topic can return before its
+ * consequence lands in this replica.
+ *
+ * The board's result schema declares the row's `topic` an opaque cell, and
+ * the cell the reference resolves to keeps that schema, opaque marker
+ * included. A controller over that cell would hand the topic to a verb as a
+ * link whose schema says it is an opaque cell, and `result.set()` refuses to
+ * write such a link where the verb's event holds the topic as a value, as
+ * `mention`'s does. Opened by id, the topic's cell carries none of the row's
+ * schema.
  */
 export async function topicAt(
   board: PieceController,
@@ -280,27 +299,35 @@ export async function topicAt(
     (value: { title?: string } | undefined) => value?.title !== undefined,
     { stuckLabel: `the board's index row for topic ${index}` },
   );
-  return new PieceController(board.pieces(), row.resolveAsCell());
+  const topic = await resolveLoaded(row.key("topic"));
+  return await board.pieces().get(pieceId(topic));
 }
 
 /**
- * Waits until the board's index lists `titles`, in that order. The index is a
- * query over the board's collection, which follows a topic's fields after the
- * write that changed them, so a board seeded a moment ago can still list a
- * topic under the name it had before it was named.
+ * Waits until the board's index lists `titles`, in that order, each with the
+ * time its topic was last active, and returns those times in the same order.
+ * The index is a query over the board's collection, which follows a topic's
+ * fields after the write that changed them, so a board seeded a moment ago can
+ * still list a topic without its fields, or under the name it had before it was
+ * named.
  */
-export async function topicIndexTitles(
+export async function topicIndexActivity(
   board: PieceController,
   titles: readonly string[],
-): Promise<void> {
-  await waitForCellValue(
+): Promise<number[]> {
+  const rows = await waitForCellValue<
+    readonly ({ title?: string; lastActivityAt?: number } | undefined)[]
+  >(
     board.pieces().runtime,
     topicBoardIndex(board),
-    (rows: readonly { title?: string }[] | undefined) =>
+    (rows) =>
       rows !== undefined && rows.length === titles.length &&
-      rows.every((row, at) => row?.title === titles[at]),
+      rows.every((row, at) =>
+        row?.title === titles[at] && (row?.lastActivityAt ?? 0) > 0
+      ),
     { stuckLabel: "the board's index in filing order" },
   );
+  return rows.map((row) => row?.lastActivityAt ?? 0);
 }
 
 /** A topic read for its title and nothing else. */
@@ -406,6 +433,7 @@ export async function seedTopicBoard(
 
   const spaceDid = await createTestSpace(options.identity, {
     apiUrl: options.apiUrl,
+    grants: options.grants,
   });
   const cc = await initializePiecesController({
     space: spaceDid,
@@ -441,11 +469,11 @@ export async function seedTopicBoard(
     // Who derives what a topic publishes decides what the seed reads. With
     // client execution the seed's runtime is the only runtime running the
     // board and its topics, so what it never reads is never derived, and a
-    // board opened elsewhere would find no published summaries and an empty
-    // crossref table. Under server execution the serving runtime derives a
-    // published value when a reader demands it, so the seed sends its events
-    // and reads none of it: every read here would be demand for the serving
-    // runtime to derive, and a wait for it to do so, per topic.
+    // board opened elsewhere would find no published summaries and no
+    // references in the collection. Under server execution the serving
+    // runtime derives a published value when a reader demands it, and every
+    // read here is demand for it to derive and a wait for it to do so, per
+    // topic, so the seed reads only the two values a topic computes.
     const served = cc.runtime.experimental.serverExecution === true;
 
     const topics: SeededTopic[] = [];
@@ -517,7 +545,9 @@ export async function seedTopicBoard(
         await created.result.get();
       }
       pieces.push(created);
-      topics.push({ fid: created.id, title });
+      // The board numbers its topics in the order they are filed, from 1 on a
+      // board that holds none, and this files them one at a time.
+      topics.push({ fid: created.id, title, name: String(index + 1) });
       options.onTopic?.(index);
     }
     if (served) {
@@ -537,7 +567,7 @@ export async function seedTopicBoard(
       // of no write made before it arrived. So the collection is brought up
       // to every write above before the runtime that made them goes away.
       await cc.runtime.settled();
-      await board.result.get(["crossrefs"]);
+      await board.result.get(["index"]);
     }
 
     return {

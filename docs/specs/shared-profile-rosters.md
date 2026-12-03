@@ -5,7 +5,9 @@
 Guidance + reference demo. Tracks **CT-1649** ("Document shared-profile
 participant rosters"). Builds directly on the shared profile space work in
 **CT-1645** ([Shared Profile Space](shared-profile-space.md)) and the
-multi-profile `#profile` resolution described there and in PR #3830.
+multi-profile `#profile` resolution described in
+[`wish.md`](../common/conventions/wish.md#well-known-profile-targets) and PR
+#3830.
 
 ## The problem
 
@@ -455,7 +457,9 @@ Two deployable versions:
 ## References
 
 - [Shared Profile Space](shared-profile-space.md) — CT-1645 shared profile
-  space, `wish` profile targets, owner-protected profile writes.
+  space and owner-protected profile writes.
+- [`wish.md`](../common/conventions/wish.md#well-known-profile-targets) — `wish`
+  profile targets.
 - `runtime/runner/src/builtins/wish.ts` — `#profile` and `#profileName`
   resolution and the `WishState` result shape.
 - `patterns/system/profile-home/profile-home.tsx` — `ProfileHomeOutput`

@@ -471,6 +471,19 @@ export class PiecesController<T = unknown> {
     return this.#spaceName;
   }
 
+  /**
+   * The controller for `space` on this runtime, acting as this identity: this
+   * one for its own space. Another space's cell is not synced, since a caller
+   * that reaches its pieces by id syncs what it reads.
+   */
+  forSpace(space: MemorySpace): PiecesController<T> {
+    return space === this.#space
+      ? this
+      : new PiecesController({ as: this.#session.as, space }, this.runtime, {
+        deferSpaceCellSync: true,
+      });
+  }
+
   async synced(): Promise<void> {
     await this.ready;
     return await this.runtime.storageManager.synced();
@@ -884,12 +897,10 @@ export class PiecesController<T = unknown> {
       // The registry names pieces without loading their documents.
       const target = piece.resolveAsCell();
       const space = target.getAsNormalizedFullLink().space;
-      const controller = space === this.#space ? this : new PiecesController(
-        { as: this.#session.as, space },
-        this.runtime,
-        { deferSpaceCellSync: true },
+      return new PieceController(
+        this.forSpace(space),
+        target.asSchema(undefined),
       );
-      return new PieceController(controller, target.asSchema(undefined));
     });
   }
 
@@ -1134,8 +1145,23 @@ export class PiecesController<T = unknown> {
     schema?: JSONSchema,
     scope?: CellScope,
   ): Promise<PieceController> {
-    const cell = await (await this.getPieceCell(pieceId, runIt, schema, scope))
-      .sync();
+    const cell = await this.getPieceCell(pieceId, runIt, schema, scope);
+    // The piece's result is not loaded here. The cell carries the stored
+    // result schema, which describes each position by the shape of what it
+    // holds, so a load under it reads every document the result reaches, the
+    // ones behind a reference the pattern declares opaque among them: tens
+    // of thousands on a board of a few thousand rows. The controller's reads
+    // load what they read (`result.get()` pulls the path it is asked for),
+    // and the operations that judge a source or an input against what the
+    // piece holds load the result themselves.
+    //
+    // Two things are loaded with the piece, since a caller reads them where
+    // they sit: the display name, which `PieceController.name()` reads
+    // synchronously, and the argument document, which a caller reads raw
+    // through `input.getCell()`. The argument is the cell `getArgument()`
+    // returns, and the rejecting schema holds its load to the one document.
+    await cell.asSchema(nameSchema).sync();
+    await this.#argumentOf(cell)?.asSchema(false).sync();
     return new PieceController(this, cell);
   }
 
@@ -1267,20 +1293,11 @@ export class PiecesController<T = unknown> {
   getArgument<T = unknown>(
     piece: Cell<unknown | T>,
   ): Cell<T> {
-    // The piece is a result cell; read its argument metadata link directly.
-    // With this approach, we aren't using the argumentSchema from the pattern
-    // but that should have been written into the Result Cell's argument link.
-    const argumentLink = getMetaLink(piece, "argument", {});
-    if (argumentLink === undefined) {
+    const argument = this.#argumentOf<T>(piece);
+    if (argument === undefined) {
       throw new Error("piece missing argument cell");
     }
-    // A piece read as one principal's instance has its argument read as
-    // that principal's too.
-    return this.runtime.getCellFromLink(
-      argumentLink,
-      undefined,
-      instanceTx(piece),
-    );
+    return argument;
   }
 
   getResult<T = unknown>(
@@ -2346,10 +2363,7 @@ export class PiecesController<T = unknown> {
       this.runtime.userIdentityDID,
       // Each repair syncs what it reads, so the controller makes no first
       // sync of its own that nothing would wait for.
-      (space) =>
-        new PiecesController({ as: this.#session.as, space }, this.runtime, {
-          deferSpaceCellSync: true,
-        }),
+      (space) => this.forSpace(space),
       signal,
     );
   }
@@ -3279,6 +3293,32 @@ export class PiecesController<T = unknown> {
     const argument = this.getArgument(piece);
     await argument.sync();
     return { argument, links: linksIn(argument.getRaw()) };
+  }
+
+  /**
+   * Helper for `getArgument()` and `get()`, which returns the cell over
+   * `piece`'s argument as the argument link in the piece's metadata names it,
+   * read as the same principal's instance as `piece`, or `undefined` when the
+   * metadata names no argument.
+   */
+  #argumentOf<T>(piece: Cell<unknown>): Cell<T> | undefined {
+    // The piece is a result cell; read its argument metadata link directly.
+    // With this approach, we aren't using the argumentSchema from the pattern
+    // but that should have been written into the Result Cell's argument link.
+    //
+    // Through a view under no schema: a cell starts a load under its own
+    // schema at its first read, a read of metadata included, and `piece`
+    // carries the result schema, so reading the link through it would start
+    // a load of the whole result. Under server execution that load is
+    // demand, which starts every piece the result reaches.
+    const argumentLink = getMetaLink(piece.asSchema(undefined), "argument", {});
+    return argumentLink === undefined
+      ? undefined
+      : this.runtime.getCellFromLink(
+        argumentLink,
+        undefined,
+        instanceTx(piece),
+      );
   }
 }
 

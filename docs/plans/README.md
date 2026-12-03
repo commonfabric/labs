@@ -105,8 +105,8 @@ a record: archive it to `docs/history/plans/` following the procedure in
   for, and binds a placeholder-owner field that a source update installs to
   that record instead of to its first writer. It carries the ruling text for
   the specs pull request, scopes the attribution mark to the new piece's own
-  documents as the rapids fix, and says how pieces created before the record
-  gain one.
+  documents as the rapids fix, and says why pieces created before the record
+  gain none.
 
 - [Shuffled test order: what is left to build](test-order-shuffle.md) carries
   the piece the shuffle does not yet have: a shuffle inside the test module
@@ -143,9 +143,6 @@ a record: archive it to `docs/history/plans/` following the procedure in
   render and not the transaction. It carries what was disproved with what
   landed, and the one item still open — a session that settles at ~800 ms after
   roughly twenty clicks, which is waiting rather than compute.
-- [Topics computation cost and live upgrade](topics-computation-cost.md)
-  sequences shared backlink lookup, incremental mention maintenance, topic
-  summaries, measurement gates, and rehearsed upgrades of populated boards.
 - [One way to render Markdown](markdown-rendering.md) brings the three modules
   that render `marked` tokens — the `<cf-markdown>` component, the harness
   console, and the `cf` pager — onto one character reference decoder and one URL

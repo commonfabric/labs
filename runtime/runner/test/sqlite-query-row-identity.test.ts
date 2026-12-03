@@ -90,6 +90,7 @@ describe("sqlite-query-row-identity", () => {
       connection.receive = (payload: string) => {
         const message = MemoryV2Server.parseClientMessage(payload, {
           commitLabelTableV1,
+          groupedCommitReadsV1: true,
         });
         if (message?.type === "hello") {
           clientCommitLabelTable = message.flags.commitLabelTableV1 === true;

@@ -294,12 +294,12 @@ export function collectionSub(error: unknown): string {
 export async function collectSelectionTile(
   source: TestSelectionSource,
   metric: "flaky" | "selected",
-  render: (manifest: Manifest | undefined) => TileView,
+  render: (manifest: Manifest | undefined) => TileView | Promise<TileView>,
   publish?: (view: TileView) => void,
 ): Promise<TileView> {
   const [view, history] = await Promise.all([
-    source.latest().then(render, (error) => ({
-      ...render(undefined),
+    source.latest().then(render, async (error) => ({
+      ...await render(undefined),
       sub: collectionSub(error),
     })).then((view) => {
       publish?.(view);

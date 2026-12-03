@@ -411,13 +411,16 @@ export interface TopicInput {
 
   /** How many comments there are to read, retracted ones excluded. The verb
    * that adds or retracts a comment keeps it in the same write, so the
-   * board's index reads it without running the topic. */
+   * board's index reads it without running the topic. A writer on an older
+   * topic module does not keep it, so the stored count is current once every
+   * writer runs this one. */
   commentCount?: Writable<number | Default<0>>;
 
   /** The newest of creation, the last body save, the last rename, and every
    * comment's and link's stamps, edits and retractions included. The verb that
    * makes a stamp keeps it in the same write, so the board's index reads it
-   * without running the topic. */
+   * without running the topic. A writer on an older topic module does not
+   * keep it, so the stored time is current once every writer runs this one. */
   lastActivityAt?: Writable<number | Default<0>>;
 
   /** The board's mention universe — what the body editor autocompletes
@@ -467,15 +470,14 @@ export interface TopicInput {
 
   /**
    * The number the board calls this topic by, stored here and published as
-   * the topic's `shortName`. The board's create allocates it over the board's
-   * namespace and passes it in, in the transaction that creates the topic;
-   * `recordName` writes it onto a topic filed before the board numbered
-   * anything. A number is permanent and never reused, so this copy stays the
-   * number the board's namespace holds for the topic.
+   * the topic's `shortName`. The board's create takes the next number from
+   * the board's counter and passes it in, in the transaction that creates the
+   * topic; `recordName` writes one onto a topic created without. A number is
+   * permanent and never reused. The board's collection mirrors this field as
+   * the topic's number, so this is the only place the number is stored.
    *
-   * Absent on a topic nobody has numbered: one filed before the namespace
-   * existed and not yet recorded, and one composed with no board at all. Such
-   * a topic publishes no number and renders without failing.
+   * Absent on a topic nobody has numbered, such as one composed with no board
+   * at all. Such a topic publishes no number and renders without failing.
    *
    * Plain rather than `Writable`, because every reader of it wants the string
    * — the topic's own report of its number, a board's row demand, a mention
@@ -485,10 +487,10 @@ export interface TopicInput {
   shortName?: string;
 }
 
-/** What `recordName` takes: the number the board allocated for this topic. */
+/** What `recordName` takes: the number to store on this topic. */
 export interface RecordNameEvent {
   /**
-   * The number to store, as the board's namespace holds it. Required, and
+   * The number to store. Required, and
    * checked against the name grammar rather than stored as given: a topic has
    * no way to derive its own number, so a caller that could omit this would be
    * asking the topic to invent one.
@@ -573,7 +575,7 @@ export const MENTIONED_BY_SQL = `
     UNION
     SELECT source_cf_link FROM topics_mentions
     WHERE target_cf_link = :self_cf_link)
-  ORDER BY m.shortName IS NULL, CAST(m.shortName AS INTEGER), m.rowid
+  ORDER BY m.number IS NULL, m.number, m.rowid
   LIMIT 200`;
 
 /**
@@ -584,6 +586,18 @@ export interface MentionedByRow {
   topic: OpaqueCell<TopicSummary>;
   title: string | null;
 }
+
+/**
+ * What a query reports about its failure, or the empty string when it has
+ * not failed. The query writes its failure as a message; anything else is
+ * rendered as `String()` renders it.
+ */
+const queryErrorText = (error: unknown): string =>
+  error === undefined || error === null
+    ? ""
+    : error instanceof Error
+    ? error.message
+    : String(error);
 
 /**
  * What the body editor's `@`-mention autocomplete needs of a mention
@@ -821,12 +835,11 @@ export interface TopicOutput extends TopicPiece {
    * silently absent.
    *
    * Nothing needs that today. A board names a member by writing the piece into
-   * its namespace, and every path that does so builds the piece inside the
-   * verb (`addTopic`, the browser composer) or resolves it out of the board's
-   * collection (`backfillNames`); none of them takes a Topic as an argument, so
-   * none reads one through a state schema. Cell-wrapping these two would buy
-   * the capability at the cost of a `scope changed` break on every deployed
-   * Topic, so it waits for a verb that needs it.
+   * its names map, and every path that does so builds the piece inside the
+   * verb (`addTopic`, the browser composer); none of them takes a Topic as an
+   * argument, so none reads one through a state schema. Cell-wrapping these
+   * two would buy the capability at the cost of a `scope changed` break on
+   * every deployed Topic, so it waits for a verb that needs it.
    */
   editingBody: PerSession<boolean>;
   titleDraft: PerSession<Writable<string>>;
@@ -852,6 +865,18 @@ export interface TopicOutput extends TopicPiece {
    * this gives them one.
    */
   referencesDraft: PerSession<Writable<TopicMentionRefMap>>;
+
+  /** Why the board's collection did not say which topics mention this one, or
+   * the empty string when it did, or when no board is wired in. While it
+   * holds a message, `referencedBy` lists none because the question failed,
+   * not because nothing mentions the topic.
+   *
+   * The default is what a reader reads before the topic has derived this,
+   * and what a topic deployed before this path existed materializes against.
+   * Without one the property is required and unset in both cases, and a read
+   * of the topic through its result schema returns nothing at all: a verb
+   * given the topic as its event, as `mention` is, then refuses it. */
+  referencedByError: string | Default<"">;
 
   /** Rename the topic. Requires `agentName` and returns the persisted title
    * with its attribution. This direct-address verb stays outside the board's
@@ -891,19 +916,16 @@ export interface TopicOutput extends TopicPiece {
    *
    * Idempotent, and permanent: a call naming the stored number writes nothing
    * and reports `wrote: false`, and a call naming a different one is refused.
-   * The board's `backfillNames` sends this verb one event per topic it holds
-   * that reports no number, and an operator can send it directly.
+   * A board's own creates pass the number in, so nothing on the board sends
+   * this verb; an operator sends it to a topic created without a number.
    *
-   * THE NUMBER MUST BE THE ONE THE BOARD'S NAMESPACE HOLDS FOR THIS TOPIC, and
-   * the verb cannot check that: a topic holds no namespace to look itself up
-   * in, and giving it one is the board-derived table this design exists to
-   * remove — `shortName` above says why. So the check is the caller's, and
-   * `cf cell get --cell <board> names` is where the answer is. A number the
-   * board did not allocate is stored as readily as one it did, and a number is
-   * permanent: the step then allocates a different one, writes it into the
-   * namespace, and is refused here for as long as the disagreement stands, so
-   * `top/<n>` and the topic's own badge name different numbers and nothing in
-   * the board reconciles them. The repair is by hand.
+   * THE NUMBER MUST BE ONE NO OTHER TOPIC OF THE BOARD STORES, and the verb
+   * cannot check that: a topic reads nothing of its board to hold its number.
+   * The check is the caller's, and a query of the board's collection for the
+   * number is where the answer is. The board's collection mirrors whatever a
+   * topic stores, so two topics storing one number are both listed under it,
+   * and the board's counter does not move: a number above it is given out
+   * again by a later create. The repair is by hand.
    *
    * Outside the projection for the reason `removeComment` states: a board
    * stores `TopicPiece`, so a required verb added there would refuse every
@@ -2602,8 +2624,11 @@ export default pattern<TopicInput, TopicOutput>(
     //
     // HACK, as elsewhere in this pattern: the rows hold references, and the
     // assertion states what a consumer following one receives.
-    // A topic wired to no board has no database to ask, and its query settles
-    // with an error and no rows.
+    //
+    // A topic wired to no board has no database to ask, so its query is not
+    // run and holds neither rows nor an error: the topic shows no inbound
+    // references. A query that is run and fails holds an error and no rows,
+    // which the topic reports as a failure rather than as no references.
     const mentionedBy = (board as TopicBoard).query<MentionedByRow>(
       MENTIONED_BY_SQL,
       {
@@ -2627,6 +2652,8 @@ export default pattern<TopicInput, TopicOutput>(
       }))
     );
     const hasReferences = backlinks.length > 0;
+    const backlinksError = computed(() => queryErrorText(mentionedBy.error));
+    const backlinksFailed = backlinksError !== "";
     // Only what THIS pattern owns is offered for removal. The union `mentions`
     // also carries the editor's map and the link resolutions, and a control
     // here could not honestly retract either: a mention in the prose is removed
@@ -2982,6 +3009,19 @@ export default pattern<TopicInput, TopicOutput>(
                 </cf-card>
               )
               : null}
+            {backlinksFailed
+              ? (
+                <cf-card>
+                  <cf-vstack gap="2">
+                    <cf-heading level={5}>Referenced by</cf-heading>
+                    <cf-alert status="error">
+                      The board did not say which topics mention this one:{" "}
+                      {backlinksError}
+                    </cf-alert>
+                  </cf-vstack>
+                </cf-card>
+              )
+              : null}
 
             {/* ── References made outside the prose (the `mention` verb) ── */}
             {hasMentioned
@@ -3074,6 +3114,7 @@ export default pattern<TopicInput, TopicOutput>(
       linkLabelDraft,
       linkKindDraft,
       referencesDraft,
+      referencedByError: backlinksError,
       startEditTitle,
       saveTitle,
       cancelEditTitle,

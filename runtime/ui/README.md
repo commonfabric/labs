@@ -149,8 +149,7 @@ Useful references:
 | Element             | Element            | Element            | Element      |
 | ------------------- | ------------------ | ------------------ | ------------ |
 | `cf-cfc-authorship` | `cf-cfc-label`     | `cf-google-oauth`  | `cf-oauth`   |
-| `cf-owner-view`     |                    |                    |              |
-| `cf-plaid-link`     | `cf-profile-badge` | `cf-secret-viewer` | `cf-webhook` |
+| `cf-owner-view`     | `cf-profile-badge` | `cf-secret-viewer` | `cf-webhook` |
 
 ### Navigation And Routing
 

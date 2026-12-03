@@ -198,6 +198,7 @@ describe("scheduler facade", () => {
         scopeKey: resolveScopeKey("user", runtime.scopeKeyIdentity),
         derived: false,
         seq,
+        paths: { deep: [[]], shallow: [] },
       }]);
       expect(slice?.unvouched).not.toContain("foreign-read");
     });
@@ -212,6 +213,7 @@ describe("scheduler facade", () => {
         id: "of:foreign",
         scopeKey: "user:",
         derived: false,
+        paths: { deep: [[]], shallow: [] },
       }]);
       expect(slice?.unvouched).toContain("foreign-read");
     });

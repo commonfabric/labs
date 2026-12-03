@@ -23,8 +23,6 @@ import { trackedIdsFromEntries } from "./server-sync.ts";
 
 /**
  * Why a session owes a full watch evaluation:
- * - `first-selection`: the planner sent the first selection for a view, or
- *   the first for a new revision of one;
  * - `resume`: the session was resumed over a new connection, which replaced
  *   the delivery state its next sync diffs against;
  * - `lost-frame`: a frame that never reached the client was rolled back,
@@ -35,7 +33,6 @@ import { trackedIdsFromEntries } from "./server-sync.ts";
  *   ahead of a fresh-context restore.
  */
 export type FullResyncCause =
-  | "first-selection"
   | "resume"
   | "lost-frame"
   | "failed-pass"
@@ -134,10 +131,12 @@ export type SessionState = {
 
   /**
    * Set when a planner selection added delivery roots to a view and took
-   * none away: the next pass extends the view's support graph by the added
-   * roots, inside the incremental refresh, instead of re-evaluating the
-   * whole watch set. Cleared as that pass commits. A selection that removes
-   * a root takes `viewSupportReplaced`.
+   * none away, a view's first selection among them: the session's next pass
+   * extends the view's support graph by the added roots, inside the
+   * incremental refresh, instead of re-evaluating the whole watch set, and
+   * a watch addition that arrives ahead of that pass extends it the same
+   * way. Cleared as that pass commits, and by any watch request that
+   * succeeds. A selection that removes a root takes `viewSupportReplaced`.
    */
   viewSupportGrown: boolean;
 
@@ -150,6 +149,20 @@ export type SessionState = {
    * the demand being walked again. Cleared as that pass begins.
    */
   viewSupportReplaced: boolean;
+
+  /**
+   * The graphs the walk that resolved a view's first planner selection
+   * built, by graph key (`watchGraphGroups()`), and the sequence the space
+   * stood at when it did. While the space stands at that sequence they are
+   * the support graphs of that selection's delivery, so whatever installs
+   * the selection's support next takes them in place of walking the
+   * delivery again. Cleared by the session's next pass or watch request,
+   * whether or not it took them.
+   */
+  viewSupportResolved?: {
+    serverSeq: number;
+    graphs: Map<string, TrackedGraphState>;
+  };
 
   /** Set once this session was admitted an explicit `entity_scope_key`
    * read (protocol.md §2's read row — the space's serving session, or the
@@ -181,11 +194,14 @@ export type SessionState = {
 
   /**
    * Whether the session is not client demand: its latest open declared so
-   * (`SessionDescriptor.demand`), or it is a session of a branch, which no
-   * serving loop runs. Such a session is not client demand on any server,
-   * whoever signed it, where a serving loop's own session of another kind
-   * is left out only by the server whose loop it belongs to
-   * (`isServingSessionOf()`). Fresh per open, in every access-list mode.
+   * (`SessionDescriptor.demand`), it is a session of a branch, which no
+   * serving loop runs, or its client has closed it since that open
+   * (`session.close`, `SessionRegistry.close()`). Such a session is not
+   * client demand on any server, whoever signed it, where a serving loop's
+   * own session of another kind is left out only by the server whose loop
+   * it belongs to (`isServingSessionOf()`). Fresh per open, in every
+   * access-list mode, so a closed session that resumes is demand again if
+   * the resuming open says so.
    */
   notDemand?: true;
 
@@ -253,8 +269,9 @@ export type SessionState = {
 /**
  * A change to the sessions a {@link SessionRegistry} holds, as its observer
  * sees it. `opened` reports a session opened or resumed, with what the open
- * declared; `detached` reports its connection gone; `removed` reports the
- * session deleted, either explicitly or after its detach expiry lapses.
+ * declared; `detached` reports its connection gone, or its client having
+ * closed it; `removed` reports the session deleted, either explicitly or
+ * after its detach expiry lapses.
  */
 export type SessionLifecycleEvent =
   | {
@@ -273,6 +290,14 @@ export type SessionLifecycleEvent =
     readonly space: string;
     readonly sessionId: string;
     readonly expiresAt: number;
+
+    /**
+     * Set when the session's client closed it (`SessionRegistry.close()`),
+     * which leaves it not client demand from now on
+     * (`SessionState.notDemand`). Absent when its connection went without a
+     * close, which leaves it as it was until it expires.
+     */
+    readonly closed?: true;
   }
   | {
     readonly kind: "removed";
@@ -511,6 +536,9 @@ export class SessionRegistry {
       viewPlansPending: existing?.viewPlansPending ?? false,
       viewSupportGrown: existing?.viewSupportGrown ?? false,
       viewSupportReplaced: existing?.viewSupportReplaced ?? false,
+      ...(existing?.viewSupportResolved !== undefined
+        ? { viewSupportResolved: existing.viewSupportResolved }
+        : {}),
       ...(existing?.leaseHolderReads === true
         ? { leaseHolderReads: true }
         : {}),
@@ -658,19 +686,48 @@ export class SessionRegistry {
     session.viewPlansPending = false;
     session.viewSupportGrown = false;
     session.viewSupportReplaced = false;
+    session.viewSupportResolved = undefined;
   }
 
+  /**
+   * Detaches the session `ownerConnectionId` holds, whose connection is
+   * gone, and keeps it resumable until its detach grace runs out. It stays
+   * what it was meanwhile, client demand included, since its client may
+   * come back. Does nothing when another connection holds the session.
+   */
   detach(space: string, sessionId: string, ownerConnectionId: string): void {
+    this.#detach(space, sessionId, ownerConnectionId, false);
+  }
+
+  /**
+   * Like `detach()`, except that the session's client closed it
+   * (`session.close`), so it is not client demand from now on
+   * (`SessionState.notDemand`): no serving loop derives for it, and it keeps
+   * no space active. It stays resumable for the same grace, and keeps
+   * everything else it holds meanwhile, its read ceiling among them.
+   */
+  close(space: string, sessionId: string, ownerConnectionId: string): void {
+    this.#detach(space, sessionId, ownerConnectionId, true);
+  }
+
+  /** Helper for `detach()` and `close()`, which `closed` tells apart. */
+  #detach(
+    space: string,
+    sessionId: string,
+    ownerConnectionId: string,
+    closed: boolean,
+  ): void {
     const session = this.#sessions.get(sessionKey(space, sessionId));
-    if (session?.ownerConnectionId === ownerConnectionId) {
-      session.ownerConnectionId = null;
-      session.expiresAt = Date.now() + this.#ttlMs;
-      this.#observer?.({
-        kind: "detached",
-        space,
-        sessionId,
-        expiresAt: session.expiresAt,
-      });
-    }
+    if (session?.ownerConnectionId !== ownerConnectionId) return;
+    session.ownerConnectionId = null;
+    session.expiresAt = Date.now() + this.#ttlMs;
+    if (closed) session.notDemand = true;
+    this.#observer?.({
+      kind: "detached",
+      space,
+      sessionId,
+      expiresAt: session.expiresAt,
+      ...(closed ? { closed: true as const } : {}),
+    });
   }
 }

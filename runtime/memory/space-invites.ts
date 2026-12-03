@@ -7,6 +7,7 @@ import {
 } from "@commonfabric/bytes/base64url";
 import { isLoopbackHostname } from "@commonfabric/platform/loopback";
 import type { Capability } from "./acl.ts";
+import { SPACE_KIND_MAX_LENGTH } from "./v2/space-kind.ts";
 
 /**
  * The admission capabilities an invitation can grant, weakest first.
@@ -71,7 +72,17 @@ export type InviteLedgerRevision = { revision: number };
  * added after version one shipped, as `suggestedProfile` was: a service whose
  * response lacks the field refuses a create carrying `spaceName` or
  * `issuerName` with `invalid-request`, and has no `preview` operation, so a
- * client reads the field before it sends either.
+ * client reads the field before it sends either. `preview.maxKindLength`
+ * bounds the space kind an issuer may name the same way, and was added after
+ * the names: a service whose `preview` lacks it refuses a create carrying
+ * `spaceKind` with `invalid-request`, and shows no kind.
+ *
+ * `addressee` says the service takes an invitation addressed to one profile
+ * (see {@link InviteAddressee}), redeemable by that profile's principal alone.
+ * It was added after version one shipped, as the others were: a service whose
+ * response lacks the field refuses a create carrying an addressee with
+ * `invalid-request`, so a client reads the field before it addresses an
+ * invitation, and never falls back to an unaddressed one.
  */
 export const SPACE_INVITE_CAPABILITY = {
   version: 1,
@@ -79,7 +90,8 @@ export const SPACE_INVITE_CAPABILITY = {
   maxTtlSeconds: 30 * 24 * 60 * 60,
   access: INVITE_ACCESS,
   suggestedProfile: { maxNameLength: 128, maxPictureBytes: 64 * 1024 },
-  preview: { maxNameLength: 128 },
+  preview: { maxNameLength: 128, maxKindLength: SPACE_KIND_MAX_LENGTH },
+  addressee: true,
 } as const;
 
 /**
@@ -141,6 +153,32 @@ export function isInviteProfileSuggestion(
 }
 
 /**
+ * The one profile an invitation is addressed to: `profile`, the DID of the
+ * profile's space, whose root is the profile, and `principal`, the principal
+ * that profile represents. Only `principal` may redeem the invitation, and the
+ * service checks that against the identity that signs the redemption. That
+ * `profile` represents `principal` is the issuer's claim, which the service
+ * checks only for its form, as it checks the names; an issuer that holds a
+ * runtime reads it from the profile's label (`profileAddressee()` in
+ * `@commonfabric/piece/ops`). An invitation that carries one admits one
+ * identity, so its `maxUses` is 1.
+ */
+export type InviteAddressee = {
+  principal: string;
+  profile: string;
+};
+
+/** Whether a value is a well-formed {@link InviteAddressee}. */
+export function isInviteAddressee(value: unknown): value is InviteAddressee {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const { principal, profile, ...rest } = value as Record<string, unknown>;
+  return Object.keys(rest).length === 0 && isInviteDIDKey(principal) &&
+    isInviteDIDKey(profile);
+}
+
+/**
  * Whether `value` is a name the service stores exactly as it was given: a
  * well-formed string of between 1 and `maxLength` UTF-16 code units, with no
  * leading or trailing whitespace and no control character.
@@ -165,10 +203,12 @@ export function isInvitePreviewName(value: unknown): value is string {
 
 /**
  * Issuance parameters, signed by a current explicit space owner. An
- * invitation that carries a `suggestedProfile` is for one person, so its
- * `maxUses` is 1. `spaceName` and `issuerName` are the names the issuer gives
- * the space and themself for the person opening the invitation to read before
- * they redeem it (see {@link InvitePreview}); any invitation may carry them.
+ * invitation that carries a `suggestedProfile` or an `addressee` is for one
+ * person, so its `maxUses` is 1. `spaceName` and `issuerName` are the names the issuer gives
+ * the space and themself, and `spaceKind` the kind it says the space is, a
+ * well-formed kind as `isSpaceKind()` judges one, for the person opening the
+ * invitation to read before they redeem it (see {@link InvitePreview}); any
+ * invitation may carry them.
  */
 export type CreateInvite = {
   inviteId: string;
@@ -179,23 +219,34 @@ export type CreateInvite = {
   suggestedProfile?: InviteProfileSuggestion;
   spaceName?: string;
   issuerName?: string;
+  spaceKind?: string;
+  addressee?: InviteAddressee;
 };
 
 /**
  * What the person holding an invitation's code may read before redeeming it:
- * the access it grants, the names its issuer gave the space and themself, and
- * the profile its issuer suggests for them, each while the service holds it.
- * The names are the issuer's claims, as the suggestion is; the service checks
- * only their form. A preview consumes no use and grants nothing.
+ * the access it grants, the names its issuer gave the space and themself, the
+ * kind its issuer says the space is, and the profile its issuer suggests for
+ * them, each while the service holds it. The names and the kind are the
+ * issuer's claims, as the suggestion is; the service checks only their form.
+ * A preview of an invitation made with no kind names none, and a reader that
+ * does not know the field passes over it. An invitation addressed to a profile
+ * is previewed by its addressee alone, whose preview names the `addressee`. A
+ * preview consumes no use and grants nothing.
  */
 export type InvitePreview = {
   access: InviteAccess;
   spaceName?: string;
   issuerName?: string;
+  spaceKind?: string;
   suggestedProfile?: InviteProfileSuggestion;
+  addressee?: InviteAddressee;
 };
 
-/** Public, owner-visible metadata while an invitation remains active. */
+/**
+ * Public, owner-visible metadata while an invitation remains active, with the
+ * profile it is addressed to, when it is addressed to one.
+ */
 export type InviteMetadata = {
   inviteId: string;
   issuedBy: string;
@@ -205,6 +256,7 @@ export type InviteMetadata = {
   maxUses: number;
   usedCount: number;
   remainingUses: number;
+  addressee?: InviteAddressee;
 };
 
 /** The only durable redemption history. */
@@ -215,14 +267,16 @@ export type InviteRedemption = {
 
 /**
  * A successful admission decision and current ACL observation, with the
- * profile the issuer suggested for the redeemer, when the invitation carries
- * one and the service still holds it.
+ * profile the issuer suggested for the redeemer and the profile the invitation
+ * is addressed to, each when the invitation carries one and the service still
+ * holds it.
  */
 export type RedeemReceipt = {
   outcome: "redeemed" | "already-redeemed";
   redemption: InviteRedemption;
   currentAccess: Capability | null;
   suggestedProfile?: InviteProfileSuggestion;
+  addressee?: InviteAddressee;
 };
 
 /**

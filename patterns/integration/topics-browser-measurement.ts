@@ -1,6 +1,7 @@
 /**
- * Browser-tier measurement of one operation on a Topics board, for
- * `docs/plans/topics-computation-cost.md`: reactive-body reads for the lifts
+ * Browser-tier measurement of one operation on a Topics board, whose listings
+ * are rows of queries over its collection (`patterns/apps/topics/README.md`
+ * says what those rows cost a reader): reactive-body reads for the lifts
  * {@link TOPICS_LIFTS} names, the board's card derivation
  * (`cardRowsByActivity`) and each topic's derivation of who filed it
  * (`createdByOf`), scheduler graph size, and timing split between the main
@@ -56,9 +57,8 @@ import {
 
 /** Why no sample carries transaction-attempt reads. */
 export const ATTEMPT_READS_NOTE =
-  "Body reads only: transaction-attempt reads come from the headless tier, " +
-  "because the runtime client's read-stats request enables body accounting " +
-  "only.";
+  "Body reads only: the runtime client's read-stats request enables body " +
+  "accounting only, so no sample carries transaction-attempt reads.";
 
 /** What the timing rows measure, and what no row measures. */
 export const TIMING_NOTE =

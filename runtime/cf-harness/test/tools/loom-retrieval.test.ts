@@ -1,4 +1,9 @@
 import { expect } from "@std/expect";
+import {
+  CFC_ATOM_TYPE,
+  CFC_CONCEPT_KIND,
+  cfcAtom,
+} from "@commonfabric/api/cfc";
 import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -18,6 +23,7 @@ import {
   type HarnessLoomRetrievalConfig,
   LOOM_SEARCH_SCHEMA_VERSION,
 } from "../../src/loom-retrieval.ts";
+import { WEB_ACCOUNT_DATA_CLASS } from "../../src/cfc-browsing.ts";
 import { harnessSessionToolBacking } from "../../src/session-assembly.ts";
 import { validateStructuredResultValue } from "../../src/structured-result.ts";
 import type {
@@ -89,6 +95,8 @@ const contextWith = (
     stdout?: string;
     exitCode?: number;
     ceiling?: readonly unknown[];
+    caveatKinds?: readonly string[];
+    accountDataOf?: string;
     config?: HarnessLoomRetrievalConfig;
     configured?: boolean;
     aborted?: boolean;
@@ -122,6 +130,12 @@ const contextWith = (
         cfcReadMaxConfidentiality: options
           .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
       }
+      : {}),
+    ...(options.caveatKinds !== undefined
+      ? { cfcReadCaveatKinds: options.caveatKinds }
+      : {}),
+    ...(options.accountDataOf !== undefined
+      ? { cfcReadAccountDataOf: options.accountDataOf }
       : {}),
     ...(options.queryLabel !== undefined
       ? {
@@ -568,6 +582,150 @@ describe("loom-retrieval tools", () => {
           "withheld",
           "withheld",
         ]);
+      } finally {
+        await Deno.remove(path);
+      }
+    });
+
+    it("admits a caveat of a kind the observation policy admits, and none once a read-ceiling record is met in", async () => {
+      const unscreened = cfcAtom.caveat(
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+        { type: "https://cfc.test/atom/store", store: "google.gmail" },
+      );
+      const stdout = searchPayload([
+        hit("m-1", { confidentiality: [OWNER, unscreened] }),
+      ]);
+      const caveatKinds = [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened];
+      const bare = ok(
+        await loomSearchTool.invoke(
+          contextWith({ ceiling, caveatKinds, stdout }).context,
+          { query: "donuts" },
+        ),
+      );
+      expect(bare.entries.map((entry) => entry.status)).toEqual(["admitted"]);
+
+      const path = await Deno.makeTempFile({ suffix: ".json" });
+      try {
+        await Deno.writeTextFile(
+          path,
+          JSON.stringify({
+            loomReadCeiling: [OWNER, HEALTH],
+            facets: ["health"],
+            facetSource: "wish",
+          }),
+        );
+        const recorded = ok(
+          await loomSearchTool.invoke(
+            contextWith({
+              ceiling,
+              caveatKinds,
+              config: { ...config, readCeilingFile: path, facets: ["health"] },
+              stdout,
+            }).context,
+            { query: "donuts" },
+          ),
+        );
+        expect(recorded.entries).toEqual([
+          { status: "withheld", reasonCode: "cfc_ceiling_exceeded" },
+        ]);
+      } finally {
+        await Deno.remove(path);
+      }
+    });
+
+    it("admits the person's own account data from any site, and not another's, nor a clause naming another principal beside it", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const other = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
+      const accountData = (subject: string, site: string) =>
+        cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, subject, { site });
+      const stdout = searchPayload([
+        hit("m-1", {
+          confidentiality: [OWNER, accountData(person, "mail.example")],
+        }),
+        hit("m-2", {
+          confidentiality: [
+            OWNER,
+            {
+              anyOf: [
+                accountData(person, "mail.example"),
+                accountData(person, "shop.example"),
+              ],
+            },
+          ],
+        }),
+        hit("m-3", {
+          confidentiality: [OWNER, accountData(other, "mail.example")],
+        }),
+        hit("m-4", {
+          confidentiality: [
+            OWNER,
+            {
+              anyOf: [
+                accountData(person, "mail.example"),
+                cfcAtom.user(other),
+              ],
+            },
+          ],
+        }),
+      ]);
+      const statuses = async (
+        options: Parameters<typeof contextWith>[0],
+      ) =>
+        ok(
+          await loomSearchTool.invoke(contextWith(options).context, {
+            query: "orders",
+          }),
+        ).entries.map((entry) => entry.status);
+
+      expect(await statuses({ ceiling, accountDataOf: person, stdout }))
+        .toEqual(["admitted", "admitted", "withheld", "withheld"]);
+      expect(await statuses({ ceiling, stdout })).toEqual([
+        "withheld",
+        "withheld",
+        "withheld",
+        "withheld",
+      ]);
+      // A policy of caveat kinds alone admits no account data.
+      expect(
+        await statuses({
+          ceiling,
+          caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+          stdout,
+        }),
+      ).toEqual(["withheld", "withheld", "withheld", "withheld"]);
+
+      // The admitted row keeps its account-data clause on its label, which
+      // the entry states by atom type.
+      const admitted = ok(
+        await loomSearchTool.invoke(
+          contextWith({ ceiling, accountDataOf: person, stdout }).context,
+          { query: "orders" },
+        ),
+      ).entries[0];
+      expect(admitted).toMatchObject({
+        status: "admitted",
+        label: { confidentiality: [[OWNER], [CFC_ATOM_TYPE.Resource]] },
+      });
+
+      // A read-ceiling record admits nothing beside its ceiling.
+      const path = await Deno.makeTempFile({ suffix: ".json" });
+      try {
+        await Deno.writeTextFile(
+          path,
+          JSON.stringify({
+            loomReadCeiling: [OWNER, HEALTH],
+            facets: ["health"],
+            facetSource: "wish",
+          }),
+        );
+        expect(
+          await statuses({
+            ceiling,
+            accountDataOf: person,
+            config: { ...config, readCeilingFile: path, facets: ["health"] },
+            stdout,
+          }),
+        ).toEqual(["withheld", "withheld", "withheld", "withheld"]);
       } finally {
         await Deno.remove(path);
       }

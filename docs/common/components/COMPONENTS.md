@@ -183,7 +183,6 @@ cell means none confirmed — check the component source before assuming.
 | `cf-pattern-install` | Button that installs one pattern onto one loom and says so in its own words ("Install “title” onto loom"); its real (trusted) click carries the surface's UI integrity, and it takes no text for its button (see [cf-pattern-install](#cf-pattern-install)) | |
 | `cf-picker` | Carousel selection over cells with `[UI]` | `$items`, `$selectedIndex` |
 | `cf-piece` | Provides piece context to child components | |
-| `cf-plaid-link` | Plaid banking integration | `$auth` |
 | `cf-profile-badge` | The blessed, trusted way to render a profile identity (avatar + name + the generative verification seal — an aura ring derived from the owner's DID and, for a profile, its space, + cursor glint, no shield icon); navigable to the profile. Variants `full`/`chip`/`circle`/`hero` + `size`/`noNavigate` attrs (CT-1761). Prefer it over a bare name/avatar anywhere an identity appears. | `$profile` |
 | `cf-progress` | Progress bar, determinate or indeterminate | |
 | `cf-prompt-input` | Multiline prompt input with `@`-mentions, attachments, voice | `$mentionable`, `$model` |
@@ -1276,8 +1275,12 @@ that will receive the released cell link. In pattern JSX, set `audienceKind` to
 
 The authenticated host checks the source against its runtime read ceiling. When
 the host has no runtime-wide ceiling, the source must fit the confirming user's
-own `User` ceiling. This permits the default shell to share the user's private
-draft while refusing a source labeled only for another user.
+own `User` ceiling, leaving aside prompt-family caveat clauses, which a display
+admits without discharging. This permits the default shell to share the user's
+private draft, or a message the user holds with its other participants, while
+refusing a source labeled only for another user. The copy is readable by the user and the audience; it does not
+keep the message's other participants as readers, and it keeps the source's
+caveats.
 
 The host displays the exact snapshot and the audience verified by the runtime in
 a native modal dialog. Its sentences and styles are fixed host UI, and take no

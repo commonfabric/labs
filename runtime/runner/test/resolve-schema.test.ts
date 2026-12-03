@@ -8,6 +8,7 @@ import { expect } from "@std/expect";
 
 import {
   internSchema,
+  internSchemaAsTaggedHashString,
   isInternedSchema,
   isNontrivialSchema,
   toDeepFrozenSchema,
@@ -16,6 +17,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import type { JSONSchema, JSONSchemaObj } from "../src/builder/types.ts";
 import { resolveSchema, resolveSchemaForValue } from "../src/schema.ts";
+import { decomposeSchema } from "../src/schema-decompose.ts";
 
 /** Narrow a JSONSchema | undefined to JSONSchemaObj or fail the test. */
 function expectNontrivial(
@@ -344,6 +346,142 @@ describe("resolveSchema", () => {
           integrity: [{ kind: "authored-by", subject: "alice" }],
         },
       });
+    });
+
+    describe("given a schema that states `$defs`", () => {
+      const definitions = {
+        Profile: { type: "object", properties: { name: { type: "string" } } },
+        File: { type: "object", properties: { path: { type: "string" } } },
+      } as const;
+      const schema: JSONSchema = {
+        type: "object",
+        properties: {
+          author: { $ref: "#/$defs/Profile", description: "Who sent it." },
+          files: { type: "array", items: { $ref: "#/$defs/File" } },
+          sentAt: { type: "number" },
+        },
+        $defs: definitions,
+      };
+      const value = { author: { name: "alice" }, files: [], sentAt: 1 };
+
+      it("returns a property whose reference it resolved without a copy of the map", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.properties?.author).toEqual({
+          type: "object",
+          properties: { name: { type: "string" } },
+          description: "Who sent it.",
+        });
+      });
+
+      it("returns a property that keeps a reference below it as the schema states it", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.properties?.files).toEqual({
+          type: "array",
+          items: { $ref: "#/$defs/File" },
+        });
+      });
+
+      it("returns the map at the root", () => {
+        const narrowed = expectNontrivial(resolveSchemaForValue(schema, value));
+
+        expect(narrowed.$defs).toEqual(definitions);
+      });
+
+      it("returns a property that states the same map without it", () => {
+        // Interning returns one object for equal content, and
+        // `resolveSchemaForValue()` interns its root, so each form states a
+        // description of its own to keep the two apart.
+        const stating = (description: string): JSONSchemaObj => ({
+          type: "object",
+          description,
+          properties: {
+            files: {
+              type: "array",
+              items: { $ref: "#/$defs/File" },
+              $defs: definitions,
+            },
+          },
+          $defs: definitions,
+        });
+        const sharing = stating("shares the map");
+        const copying: JSONSchemaObj = JSON.parse(
+          JSON.stringify(stating("copies the map")),
+        );
+        const mapOfFiles = (schema: JSONSchemaObj) =>
+          expectNontrivial(schema.properties?.files).$defs;
+        const stated = { type: "array", items: { $ref: "#/$defs/File" } };
+        const withoutDescription = (schema: JSONSchemaObj): JSONSchemaObj => {
+          const { description: _description, ...rest } = schema;
+          return rest;
+        };
+        const internedSharing = internSchema(sharing);
+        const internedCopying = internSchema(copying);
+        expect(mapOfFiles(internedSharing)).toBe(internedSharing.$defs);
+        expect(mapOfFiles(internedCopying)).not.toBe(internedCopying.$defs);
+
+        const shared = expectNontrivial(
+          resolveSchemaForValue(sharing, { files: [] }),
+        );
+        const copied = expectNontrivial(
+          resolveSchemaForValue(copying, { files: [] }),
+        );
+
+        expect(shared.properties?.files).toEqual(stated);
+        expect(copied.properties?.files).toEqual(stated);
+        expect(() => decomposeSchema(shared)).not.toThrow();
+        expect(() => decomposeSchema(copied)).not.toThrow();
+        expect(internSchemaAsTaggedHashString(withoutDescription(shared)))
+          .toBe(internSchemaAsTaggedHashString(withoutDescription(copied)));
+      });
+
+      it("returns a property that states another map without it", () => {
+        const withOwnMap: JSONSchema = {
+          type: "object",
+          properties: {
+            sentAt: {
+              type: "number",
+              $defs: { Unused: { type: "string" } },
+            },
+            files: {
+              type: "array",
+              items: { $ref: "#/$defs/File" },
+              $defs: { Other: { type: "string" } },
+            },
+          },
+          $defs: definitions,
+        };
+
+        const narrowed = expectNontrivial(
+          resolveSchemaForValue(withOwnMap, { sentAt: 1, files: [] }),
+        );
+
+        expect(narrowed.properties?.sentAt).toEqual({ type: "number" });
+        expect(narrowed.properties?.files).toEqual({
+          type: "array",
+          items: { $ref: "#/$defs/File" },
+        });
+      });
+    });
+
+    it("returns a property without its `$defs` where the schema states none", () => {
+      const files = {
+        type: "array",
+        items: { $ref: "#/$defs/File" },
+        $defs: { File: { type: "object" } },
+      } as const;
+      const schema: JSONSchema = { type: "object", properties: { files } };
+
+      const narrowed = expectNontrivial(
+        resolveSchemaForValue(schema, { files: [] }),
+      );
+
+      expect(narrowed.properties?.files).toEqual({
+        type: "array",
+        items: { $ref: "#/$defs/File" },
+      });
+      expect(narrowed.$defs).toBeUndefined();
     });
 
     it("selects the one `oneOf` branch the value matches", () => {

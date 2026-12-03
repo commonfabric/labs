@@ -206,13 +206,16 @@ describe("flaky-tests-json", () => {
         runs: null,
         lastFailure: null,
         lastRun: null,
+        fix: null,
         disagreements: [],
+        mainFailures: [],
       }]);
     });
 
     it("reports no manifest and no tests for a store holding none", () => {
       expect(flakyTestsJson(undefined, NOW)).toEqual({
         generatedAt: "2026-08-20T04:00:00.000Z",
+        marking: expect.any(String),
         manifest: null,
         tests: [],
       });

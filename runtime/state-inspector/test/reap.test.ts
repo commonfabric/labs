@@ -104,6 +104,49 @@ describe("reap", () => {
       expect(verification.ok).toBe(true);
     });
 
+    it("passes a result reaped from a store that also holds a document whose id is the ACL document's in other letter case", async () => {
+      const variantStore = `${dir}/variant.sqlite`;
+      const variantOut = `${dir}/variant.reaped.sqlite`;
+      const engine = await open({ url: toFileUrl(variantStore) });
+      let local = 1;
+      const apply = (operations: unknown[]) =>
+        applyCommit(engine, {
+          sessionId: "session:alice",
+          space: SPACE,
+          principal: ALICE,
+          commit: {
+            localSeq: local++,
+            reads: { confirmed: [], pending: [] },
+            operations,
+          },
+        } as never);
+      apply([
+        { op: "set", id: ACL, value: { value: { [ALICE]: "OWNER" } } },
+        {
+          op: "set",
+          id: `of:${SPACE.toUpperCase()}`,
+          value: { value: { n: 1 } },
+        },
+      ]);
+      apply([{
+        op: "set",
+        id: ACL,
+        value: { value: { deleted: { by: ALICE } } },
+      }]);
+      close(engine);
+      await reapStore({ store: variantStore, out: variantOut });
+
+      const verification = verifyReap({
+        result: variantOut,
+        against: variantStore,
+      });
+
+      expect(
+        verification.checks.filter((check) => !check.passed),
+      ).toEqual([]);
+      expect(verification.ok).toBe(true);
+    });
+
     it("fails a result that kept a row it should have removed", () => {
       tamper(
         `INSERT INTO head (branch, id, scope_key, seq, op_index, op)

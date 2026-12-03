@@ -92,8 +92,8 @@ during design are marked **[resolved]** with the decision.
      mitigations now: the statement guard rejects schema-qualified references,
      `ATTACH`/`DETACH`/`PRAGMA`, and multiple statements; patterns may **not
      declare** a table whose name collides with the core set, and the guard
-     **rejects statements that reference a core-table identifier**. Residual,
-     documented pre-production gap: tokenizer-level reference checking has minor
+     **rejects statements that reference a core-table identifier**. Open
+     problem: tokenizer-level reference checking has minor
      false positives/negatives (e.g. a column literally named `commit`).
      *Deferred (production hardening, behind a flag):* rename the engine's core
      tables to include the space DID (e.g. `commit__<did>`), which removes
@@ -178,18 +178,19 @@ during design are marked **[resolved]** with the decision.
 ## Authorization of the SQLite verbs
 
 18. **Per-resource authz for `sqlite.query`, the folded `sqlite` write op, and
-    `sqlite.register-disk-source`.** These are gated only by "a session exists on
-    this space" — the same bar as a normal read — and the write/registration
-    paths carry no per-cell/per-row policy.
+    `sqlite.register-disk-source`.** With ACLs on, a query needs READ on the
+    space, a write needs WRITE, and registration needs OWNER. In Mode A
+    registration also needs a service DID. With ACLs off, each needs only a
+    session on the space. Registration carries no per-resource policy.
     - **Implemented defenses:** server-side DDL validation (no `sqlType`
       injection — C1); a `(space, id)`-keyed disk-source registry (no cross-space
       hijack — C2); and an injected disk path that must be absolute, must exist,
       is `realpath`-canonicalized, and is rejected if it resolves **inside** the
       engine store directory (no reading core/other-space `.sqlite` files).
-    - **Chosen v1 model:** `cf` is a **trusted operator** (operator access), so
-      `register-disk-source` is not yet gated to a distinct operator capability,
-      and an injected on-disk path is otherwise unconfined (any readable host
-      file the operator names).
+    - **Open problem:** outside Mode A, `register-disk-source` is not gated to a
+      distinct operator capability: any owner of a space can call it, and with
+      ACLs off anyone with a session can. An injected on-disk path is otherwise
+      unconfined (any readable host file the caller names).
     - **Follow-up:** observe **CFC labels** for per-resource authorization here
       (operator vs. pattern, per-row clearance), and confine on-disk sources to
       an operator allowlist directory. **TODO before relying on this in a
@@ -238,8 +239,7 @@ during design are marked **[resolved]** with the decision.
     directory; for a **memory** store there is no on-disk store dir, so the only
     guard is the internal-cell-db basename reject (`(cf-)?cell-*.sqlite`). An
     injected `sqlite:` path on a memory store may therefore name an arbitrary
-    readable host `.sqlite`. Accepted under the v1 cf-trusted-operator model
-    (Q18); close it with the operator path-allowlist when CFC authz lands.
+    readable host `.sqlite`. Open (Q18); an operator path-allowlist closes it.
 22. **[resolved]** `provider.sqliteQuery!` non-null assertion in the reactive
     builtin's flush — the missing-method case now throws a clear
     "provider does not support sqlite queries" error (caught by the flush and

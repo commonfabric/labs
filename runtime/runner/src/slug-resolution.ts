@@ -125,9 +125,17 @@ export async function resolveSlugReference<Segment extends string | number>(
   token: string,
   path: readonly Segment[],
 ): Promise<SlugReferenceTarget<Segment>> {
-  const target = await resolveSlugTargetCell(runtime, space, token);
+  // The slug's target, read as the document it sits in and nothing it links
+  // to. The redirect carries the schema of the position it names, and a load
+  // under that schema reads what the position holds: for a collection, every
+  // member. Resolution reads the redirect, one key of the map and the links
+  // on the way to a piece, all of which are in the documents themselves.
+  const target = documentOnly(await slugRedirectTarget(runtime, space, token));
+  await target.sync();
   if (isPieceRoot(runtime, target)) {
-    return { piece: target, pathAfter: [...path] };
+    // Handed on under no schema: the rejecting one is this function's way
+    // of loading, and reads nothing for a caller.
+    return { piece: target.asSchema(undefined), pathAfter: [...path] };
   }
   if (path.length === 0) {
     throw isPieceDocument(runtime, target)
@@ -160,7 +168,7 @@ export async function resolveSlugReference<Segment extends string | number>(
       "not-piece",
     );
   }
-  return { piece: reached, pathAfter: path.slice(1) };
+  return { piece: reached.asSchema(undefined), pathAfter: path.slice(1) };
 }
 
 /**
@@ -169,13 +177,14 @@ export async function resolveSlugReference<Segment extends string | number>(
  * loaded document, so following stops at the first document not yet loaded;
  * each round loads what the last one reached and follows again, until
  * following moves nowhere. A cycle of links ends in `resolveAsCell()`'s own
- * refusal.
+ * refusal. Each document is loaded alone ({@link documentOnly}), so the
+ * cell returned reads no value through a schema.
  */
 async function followAndLoad(cell: Cell<unknown>): Promise<Cell<unknown>> {
-  let current = cell;
+  let current = documentOnly(cell);
   for (;;) {
     await current.sync();
-    const next = current.resolveAsCell();
+    const next = documentOnly(current.resolveAsCell());
     if (
       areNormalizedLinksSame(
         next.getAsNormalizedFullLink(),
@@ -186,6 +195,18 @@ async function followAndLoad(cell: Cell<unknown>): Promise<Cell<unknown>> {
     }
     current = next;
   }
+}
+
+/**
+ * Helper for `resolveSlugReference()`, which returns `cell` under the
+ * rejecting schema: a view whose load is the cell's document and nothing the
+ * document links to, and whose reads of raw values and metadata start no
+ * other load. A cell starts a load under its own schema at its first read,
+ * so resolving through a cell that carries a value schema loads everything
+ * that schema reaches.
+ */
+function documentOnly(cell: Cell<unknown>): Cell<unknown> {
+  return cell.asSchema(false);
 }
 
 /**
@@ -200,6 +221,21 @@ function notPiece(token: string): SlugResolutionError {
 }
 
 export async function resolveSlugTargetCell(
+  runtime: Runtime,
+  space: MemorySpace,
+  token: string,
+): Promise<Cell<unknown>> {
+  const target = await slugRedirectTarget(runtime, space, token);
+  await target.sync();
+  return target;
+}
+
+/**
+ * Helper for `resolveSlugTargetCell()` and `resolveSlugReference()`, which
+ * returns the cell a slug's redirect names, under the schema the redirect
+ * carries, without loading it. Fails as `resolveSlugTargetCell()` does.
+ */
+async function slugRedirectTarget(
   runtime: Runtime,
   space: MemorySpace,
   token: string,
@@ -224,9 +260,7 @@ export async function resolveSlugTargetCell(
     );
   }
 
-  const target = runtime.getCellFromLink(targetLink);
-  await target.sync();
-  return target;
+  return runtime.getCellFromLink(targetLink);
 }
 
 /**

@@ -1922,7 +1922,9 @@ loaded every file and run every test.
 ## What the dashboard shows
 
 Two tiles read the newest manifest. The flake tile reports how many tests
-are too noisy to judge a change by. The selection tile reports two shares
+are too noisy to judge a change by, leaving out those an agent has marked as
+fixed that have not failed with the fix since. Such a mark is the dashboard's
+alone, and nothing here reads it. The selection tile reports two shares
 of the corpus that a change touching nothing would run: the share of its
 tests, by count, and the share of its test time. It goes amber when the
 manifest has gone stale and red when a lane's projected work is past its
@@ -1948,12 +1950,17 @@ with itself anywhere, and the last day anything ran it. The share falls only as
 the test goes on running, so these are what say how lately it failed and whether
 the tree still holds it. A failure on a pull request or a workstation counts
 toward the first only as part of a disagreement, since on its own it may be the
-change being worked on breaking the test. The JSON also gives the runs the test
-disagreed across, and the page links the newest of them. The publisher keeps
-those runs as it folds the records:
-for each test, the newest ten disagreements inside `FLAKE_WINDOW_DAYS`, each
-with its commit and order, the job of the failing run, and the job of the first
-run that passed there. A run on a workstation is named only as one. A
+change being worked on breaking the test. The publisher also keeps, for each
+test, its newest ten failures on the default branch, with their commits, which
+the dashboard reads beside the disagreements to see whether a test marked as
+fixed has failed since. A failure in a run that failed
+`MASS_FAILURE_MIN_IDENTITIES` tests or more is not kept. The JSON also gives the
+runs the test disagreed across, and the page links the newest of them. The
+publisher keeps those runs as it folds the records: for each test, the newest
+ten disagreements inside `FLAKE_WINDOW_DAYS`, each with its commit and order,
+the job of the failing run, and the job of the first run that passed there.
+A run on a workstation is named only as one. A run with uncommitted changes is
+no part of a disagreement, since it did not run the code at its commit. A
 disagreement counted before the publisher kept runs has none listed, and the
 first run that passed is unknown where it was folded before then. The
 [dashboard's README](../../dashboard/README.md#flaky-tests-as-json) defines

@@ -51,6 +51,10 @@ import {
 } from "../src/tools/call-verb.ts";
 import { describeHandleTool } from "../src/tools/describe-handle.ts";
 import {
+  readPieceSourceTool,
+  revisePieceTool,
+} from "../src/tools/piece-source.ts";
+import {
   runPatternTool,
   type RunPatternToolSuccessOutput,
 } from "../src/tools/run-pattern.ts";
@@ -1137,6 +1141,71 @@ describe("call-verb", () => {
       expect(described.hasSchema).toBe(false);
       expect(called.status).toBe("error");
       expect((called as { message: string }).message).toContain("lacks READ");
+    });
+
+    it("reads the source of a piece in another space only once that space is admitted", async () => {
+      // A job asked to change a pattern on a loom is handed a piece in the
+      // loom's space, and has to read its source to change it.
+      const timer = await foreignTimer();
+      const inputs = [{ name: "timer", ...timer }];
+
+      const refused = await readPieceSourceTool.invoke(
+        contextWith(session, held, inputs),
+        { token: timer.ref },
+      );
+      const read = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      );
+
+      expect(refused).toMatchObject({ status: "error" });
+      expect((refused as { message: string }).message).toContain(
+        "this run's own space",
+      );
+      expect(read).toMatchObject({ status: "ok" });
+      const files = (read as { files: { contents: string }[] }).files;
+      expect(files.map((file) => file.contents).join("\n")).toContain(
+        "How long the timer runs, in whole minutes.",
+      );
+    });
+
+    it("revises a piece in another space only once that space is admitted", async () => {
+      // A job asked to change a pattern on a loom revises the piece in the
+      // loom's space, where the loom's readers keep reading it.
+      const timer = await foreignTimer();
+      const inputs = [{ name: "timer", ...timer }];
+      const read = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+      const sourceText = read.files[0].contents.replace(
+        "How long the timer runs, in whole minutes.",
+        "How long the timer runs, in minutes.",
+      );
+
+      const refused = await revisePieceTool.invoke(
+        contextWith(session, held, inputs),
+        { token: timer.ref, sourceText },
+      );
+      const untouched = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+      const revised = await revisePieceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref, sourceText },
+      );
+      const after = await readPieceSourceTool.invoke(
+        contextWith(admitted, held, inputs),
+        { token: timer.ref },
+      ) as { files: { contents: string }[] };
+
+      expect(refused).toMatchObject({ status: "error" });
+      expect(untouched.files[0].contents).toBe(read.files[0].contents);
+      expect(revised).toMatchObject({ status: "ok" });
+      expect(after.files[0].contents).toContain(
+        "How long the timer runs, in minutes.",
+      );
     });
 
     it("calls a verb of a piece the run reached in another space without being handed it", async () => {

@@ -7,7 +7,10 @@ import {
   parseDocument,
   prepareGrammar,
 } from "../treesitter/adapter.ts";
+import { midFileGrammar } from "../python/python.ts";
 import { starlarkGrammar } from "./starlark.ts";
+
+const fragmentGrammar = midFileGrammar(starlarkGrammar);
 
 /**
  * The Starlark language for the pager, which covers Bazel's build files,
@@ -21,6 +24,8 @@ export const starlarkLanguage: Language = {
   id: "starlark",
 
   commentLinesAreInert: true,
+
+  docCommentsAreStatements: true,
 
   input: { kind: "text", decoder: utf8Decoder },
 
@@ -40,9 +45,11 @@ export const starlarkLanguage: Language = {
 
   prepare: () => prepareGrammar(starlarkGrammar),
 
-  parseDocument: (text) => parseDocument(starlarkGrammar, text),
+  parseDocument: (text, _fileName, midFile) =>
+    parseDocument(midFile ? fragmentGrammar : starlarkGrammar, text),
 
-  highlightLines: (text) => highlightLines(starlarkGrammar, text),
+  highlightLines: (text, _fileName, midFile) =>
+    highlightLines(midFile ? fragmentGrammar : starlarkGrammar, text),
 
   highlightFullFileOnDiffEdit: true,
 

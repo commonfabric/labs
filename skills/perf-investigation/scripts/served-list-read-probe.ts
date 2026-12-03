@@ -238,7 +238,7 @@ const wallBefore = performance.now();
 const list = (parent.key("children" as never) as Cell<unknown>).asSchema(
   (scenario === "title" ? SCHEMAS.title : SCHEMAS.derived) as never,
 ) as Cell<any>;
-if (!await pullFromServer(reader.runtime, list)) {
+if ((await pullFromServer(reader.runtime, list)).outcome !== "settled") {
   throw new Error("The server did not answer the read");
 }
 // The answer says the server has settled; the sync brings what it sent.

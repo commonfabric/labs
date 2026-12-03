@@ -8,10 +8,15 @@
 import { getLogger } from "@commonfabric/logger";
 import type {
   CurrencyMarked,
+  CurrencyPathCounts,
   CurrencyRecord,
   CurrencyUpstreamRead,
 } from "@commonfabric/memory/v2/currency-index";
-import { ANY_INSTANCE } from "@commonfabric/memory/v2/currency-keys";
+import {
+  ANY_INSTANCE,
+  cutCurrencyPaths,
+  cutCurrencyReadPaths,
+} from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
@@ -494,7 +499,11 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(this.#space, piece);
+      const taken = runtime.scheduler.pieceCurrencySnapshot(
+        this.#space,
+        piece,
+        "store",
+      );
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
@@ -550,11 +559,23 @@ export class StoreCurrency {
         // rests on the piece unstarted (serving-loop.md §3e).
         ...(facts?.followsOrigin === true && taken.rootScope === "space" &&
           { followsOrigin: true }),
+        // The index holds paths of `CURRENCY_PATH_DEPTH` components, so
+        // nothing deeper is sent to it.
         slices: taken.slices.map((slice) => ({
           key: slice.key,
           vouched: slice.unvouched.length === 0,
-          reads: slice.reads,
+          reads: slice.reads.map((read) => ({
+            ...read,
+            paths: cutCurrencyReadPaths(read.paths),
+          })),
           vouches: slice.vouches,
+          ...(Object.keys(slice.vouchPaths).length > 0 && {
+            vouchPaths: Object.fromEntries(
+              Object.entries(slice.vouchPaths).map((
+                [id, paths],
+              ) => [id, cutCurrencyPaths(paths)]),
+            ),
+          }),
           ...(slice.decides.length > 0 && { decides: slice.decides }),
           ...(slice.superseded.length > 0 &&
             { superseded: slice.superseded }),
@@ -603,6 +624,9 @@ export class StoreCurrency {
         });
         this.#stats.currency.recordsStored += records.length;
         this.#stats.currency.falseClean += stored.falseClean.length;
+        this.#stats.currency.falseCleanUndecided +=
+          stored.falseCleanUndecided.length;
+        this.#countPaths(stored.paths);
         if (stored.falseClean.length > 0) {
           logger.warn("currency-false-clean", () => [
             `space ${this.#space}: ${stored.falseClean.length} piece(s) the ` +
@@ -782,6 +806,7 @@ export class StoreCurrency {
       this.#judging -= 1;
     });
     this.#nextExpiry = judged.nextExpiry;
+    this.#countPaths(judged.paths);
     for (const [reason, count] of Object.entries(judged.refused)) {
       const counts = this.#stats.currency.refused;
       counts[reason] = (counts[reason] ?? 0) + count;
@@ -889,6 +914,27 @@ export class StoreCurrency {
       held,
       rearm,
     };
+  }
+
+  /**
+   * Helper for `store()`, `judge()` and `advance()`, which adds `paths`, what
+   * the space's index did with paths since the memory server last returned
+   * it, to the loop's counts.
+   */
+  #countPaths(paths: CurrencyPathCounts | undefined): void {
+    if (paths === undefined) return;
+    const counts = this.#stats.currency;
+    counts.pathSpared += paths.spared;
+    for (const [reason, count] of Object.entries(paths.whole)) {
+      counts.pathWhole[reason] = (counts.pathWhole[reason] ?? 0) + count;
+    }
+    for (const [reason, count] of Object.entries(paths.rowsWhole)) {
+      counts.pathRowsWhole[reason] = (counts.pathRowsWhole[reason] ?? 0) +
+        count;
+    }
+    counts.pathRowsShortened += paths.rowsShortened;
+    counts.pathBytes += paths.bytes;
+    counts.advancePathMicros += paths.advanceMicros;
   }
 
   /**
@@ -1007,7 +1053,8 @@ export class StoreCurrency {
   async advance(head: number): Promise<CurrencyRearm[]> {
     if (!this.followsMarks || head <= this.#advancedThrough) return [];
     this.#advancedThrough = head;
-    const marked = await this.#server.advanceCurrency(this.#space);
+    const { marked, paths } = await this.#server.advanceCurrency(this.#space);
+    this.#countPaths(paths);
     if (marked.length === 0) return [];
     this.#judgmentOwed = true;
     this.#noteStale(upstreamMarked(marked));

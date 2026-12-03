@@ -7,6 +7,7 @@ import { normalize } from "@std/path/posix";
 import { stub } from "@std/testing/mock";
 
 import type { CfcLabelView, CfcSandboxResult } from "@commonfabric/runner/cfc";
+import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import {
   afterEach,
   beforeEach,
@@ -2881,6 +2882,52 @@ test("view_image tool uses the sandbox observation for a workspace image", async
     sandbox.calls[0].request.cfcInvocationContext?.toolId,
     "view_image",
   );
+});
+
+test("view_image tool shows a frame whose caveat only the run's observation policy admits, labeled with it, and withholds it under no policy", async () => {
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.writeFile(join(workspace, "capture.png"), ONE_PIXEL_PNG);
+  const caveat = {
+    type: CFC_ATOM_TYPE.Caveat,
+    kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    source: {
+      type: CFC_ATOM_TYPE.Resource,
+      class: "WebPage",
+      subject: "https://shop.example",
+    },
+  };
+  const label = { confidentiality: ["did:key:zOwner", caveat] };
+  const view = (caveatKinds?: readonly string[]) => {
+    const context = createContext(
+      new FakeSandboxRuntime([observedImageRead(ONE_PIXEL_PNG, label)]),
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    );
+    context.cfcReadMaxConfidentiality = ["did:key:zOwner"];
+    if (caveatKinds !== undefined) context.cfcReadCaveatKinds = caveatKinds;
+    return viewImageTool.invoke(context, { path: "capture.png" });
+  };
+
+  const admitted = await view([CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened]);
+  const withheld = await view();
+
+  if (!("imageAttachment" in admitted)) {
+    throw new Error("expected view_image success output");
+  }
+  assertEquals(admitted.bytes, ONE_PIXEL_PNG.byteLength);
+  assertEquals(admitted.sourceLabel?.confidentiality, [
+    "did:key:zOwner",
+    caveat,
+  ]);
+  expect(withheld).toMatchObject({
+    ok: false,
+    error: { code: "permission_denied" },
+  });
 });
 
 test("view_image tool denies reserved artifact paths", async () => {

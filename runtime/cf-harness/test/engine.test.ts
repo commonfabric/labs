@@ -2392,6 +2392,191 @@ test("CfHarnessEngine records the fabric session's read ceiling in run state and
   );
 });
 
+test("CfHarnessEngine records the caveat kinds the read ceiling's observation policy admits and refuses to resume under others", () => {
+  const unscreened =
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened";
+  const admitting = {
+    apiUrl: "https://toolshed.example/",
+    identityKeyPath: "/keys/agent.pkcs8",
+    space: "my-space",
+    cfcReadMaxConfidentiality: ["did:key:zOwner"],
+    cfcReadCaveatKinds: [unscreened],
+  };
+  const runState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+  }).getRunState();
+  assertEquals(runState.fabricSessionCfc?.readCaveatKinds, [unscreened]);
+
+  new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+    runState,
+  });
+  const { cfcReadCaveatKinds: _kinds, ...bare } = admitting;
+  const refusal = assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: bare,
+        runState,
+      }),
+    HarnessControlError,
+    "admitted caveat kinds (1 kind against none)",
+  );
+  assertEquals(refusal.code, "provider-mismatch");
+
+  const bareState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: bare,
+  }).getRunState();
+  assertEquals(
+    Object.hasOwn(bareState.fabricSessionCfc ?? {}, "readCaveatKinds"),
+    false,
+  );
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: admitting,
+        runState: bareState,
+      }),
+    HarnessControlError,
+    "admitted caveat kinds (none against 1 kind)",
+  );
+});
+
+test("CfHarnessEngine records whose account data the observation policy admits and refuses to resume under another person or none", () => {
+  const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+  const admitting = {
+    apiUrl: "https://toolshed.example/",
+    identityKeyPath: "/keys/agent.pkcs8",
+    space: "my-space",
+    cfcReadMaxConfidentiality: [{
+      type: "https://commonfabric.org/cfc/atom/User",
+      subject: person,
+    }],
+    cfcReadAccountDataOf: person,
+  };
+  const runState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+  }).getRunState();
+  assertEquals(runState.fabricSessionCfc?.readAccountDataOf, person);
+
+  new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+    runState,
+  });
+  const { cfcReadAccountDataOf: _person, ...bare } = admitting;
+  const refusal = assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: bare,
+        runState,
+      }),
+    HarnessControlError,
+    "admitted account data (a person against none)",
+  );
+  assertEquals(refusal.code, "provider-mismatch");
+  assertEquals(refusal.message.includes(person), false);
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: {
+          ...admitting,
+          cfcReadAccountDataOf: "did:key:z6MkSomeoneElseWhoBrowsedSignedIn",
+        },
+        runState,
+      }),
+    HarnessControlError,
+    "admitted account data (a person against another person)",
+  );
+
+  const bareState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: bare,
+  }).getRunState();
+  assertEquals(
+    Object.hasOwn(bareState.fabricSessionCfc ?? {}, "readAccountDataOf"),
+    false,
+  );
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: admitting,
+        runState: bareState,
+      }),
+    HarnessControlError,
+    "admitted account data (none against a person)",
+  );
+});
+
+test("CfHarnessEngine admits no account data once a run manifest's read ceiling is met in", () => {
+  const owner = {
+    type: "https://commonfabric.org/cfc/atom/User",
+    subject: "did:key:zOwner",
+  };
+  const recorded = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: {
+      apiUrl: "https://toolshed.example/",
+      identityKeyPath: "/keys/agent.pkcs8",
+      space: "my-space",
+      cfcReadMaxConfidentiality: [owner],
+      cfcReadAccountDataOf: "did:key:zOwner",
+    },
+    runManifest: {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { maxConfidentiality: [owner] },
+    },
+  }).getRunState().fabricSessionCfc;
+  assertEquals(recorded?.readMaxConfidentiality, [owner]);
+  assertEquals(recorded?.readAccountDataOf, undefined);
+});
+
+test("CfHarnessEngine admits no caveat kind once a run manifest's read ceiling is met in", () => {
+  const recorded = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: {
+      apiUrl: "https://toolshed.example/",
+      identityKeyPath: "/keys/agent.pkcs8",
+      space: "my-space",
+      cfcReadMaxConfidentiality: ["did:key:zOwner"],
+      cfcReadCaveatKinds: [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ],
+    },
+    runManifest: {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { maxConfidentiality: ["did:key:zOwner"] },
+    },
+  }).getRunState().fabricSessionCfc;
+  assertEquals(recorded?.readMaxConfidentiality, ["did:key:zOwner"]);
+  assertEquals(recorded?.readCaveatKinds, undefined);
+});
+
 test("CfHarnessEngine records the same read ceiling in a delegated child as in its parent", () => {
   const runManifest = {
     type: "cf-harness.loom-run-manifest" as const,

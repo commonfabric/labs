@@ -97,6 +97,17 @@ and cannot be read refuses every call with `ceiling_unavailable` rather than
 reading as no ceiling, and so does a record whose `facets` differ from the
 configured ones. A run with neither ceiling admits every label.
 
+Beside the fabric session's ceiling, the run's observation policy may admit
+caveat kinds (`--admit-caveat-kinds`): a clause of caveats alone, one of them of
+a listed kind, is admitted whatever the caveat's source, and keeps its caveat. A
+clause bearing the read-failed marker stays withheld whatever its alternatives.
+It may also admit one person's account data (`--admit-account-data-of`): a
+clause of `web-account-data` resources alone, each with that person as its
+subject, from any site, keeping the resource. That person must be the `User`
+principal the run's `--max-confidentiality` names, so no other person's data is
+admitted. A loom read-ceiling record admits nothing beside its clauses, so a
+configuration that names one admits no kind and no account data.
+
 Loom's own filtering runs first, under the facet scope the host launched the
 broker with (`fabric_local_agent_rpc.py serve --facets`). The pinned loom CLI
 takes no `--read-ceiling-file` on `search`, `page`, `people`, `calendar`,

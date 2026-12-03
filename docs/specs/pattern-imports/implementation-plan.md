@@ -57,8 +57,8 @@ These were settled in the spec + design review. Implement as stated:
 8. **v1 limitation**: an imported subtree whose modules use root-absolute
    internal imports (`import … from "/utils.ts"`) is rejected at fetch time
    with a clear error. Relative (`./`, `../`) imports only inside subtrees.
-9. **CFC provenance of fetched source is follow-up work** (spec § Security).
-   Do not build label propagation now; do not silently strip it either —
+9. **CFC provenance of fetched source is an open problem** (spec § Security).
+   Do not silently strip labels —
    the write-back path reuses existing write machinery so labels flow (or
    fail) exactly as any cell write does today.
 10. **Subpaths use explicit public exports.** The immutable
@@ -1108,7 +1108,7 @@ identity calculation.
     `resolvedPins()` accessor.
   - cross-space (`ref.space` a DID ≠ compiling space): fetch via
     `loadVerifiedSourceClosure(runtime, refSpace, …)` — the storage session
-    routes; CFC caveat is documented follow-up (decision 9). The write-back
+    routes; CFC provenance is open (decision 9). The write-back
     then copies the docs into the compiling space (this is
     `PatternManager.#replicateClosures()`
     semantics through the normal compile path — no extra code, but ADD a test

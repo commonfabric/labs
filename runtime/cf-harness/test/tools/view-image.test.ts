@@ -209,6 +209,53 @@ describe("view-image", () => {
     });
   });
 
+  it("withholds a labeled read that fails validation, where a public one reports why", async () => {
+    await Deno.writeFile(join(workspace, "empty.png"), new Uint8Array());
+    for (
+      const { label, expected } of [
+        { label: {}, expected: { code: "unknown", detail: "path is empty" } },
+        {
+          label: { confidentiality: ["fixture"] },
+          expected: { code: "permission_denied" },
+        },
+      ]
+    ) {
+      const sandbox = new ScriptedSandbox([
+        observedImageRead(new Uint8Array(), label),
+      ]);
+      expect(errorOf(await view("empty.png", { sandbox }))).toMatchObject(
+        expected,
+      );
+    }
+  });
+
+  it("withholds a public read whose released text is not canonical base64, and attaches the canonical spelling", async () => {
+    await Deno.writeFile(join(workspace, "pixel.png"), ONE_PIXEL_PNG);
+    const signature = ONE_PIXEL_PNG.subarray(0, 8);
+    const read = (text: string) => {
+      const observed = observedImageRead(signature);
+      if (!observed.cfcResult) throw new Error("expected receipt");
+      return new ScriptedSandbox([{
+        ...observed,
+        stdout: text,
+        cfcResult: {
+          ...observed.cfcResult,
+          stdout: {
+            channel: "stdout",
+            policy: "observed",
+            label: {},
+            segments: [{ text, label: {} }],
+          },
+        },
+      }]);
+    };
+    expect(
+      errorOf(await view("pixel.png", { sandbox: read("iVBORw0KGgp=") })),
+    ).toMatchObject({ code: "permission_denied" });
+    expect(await view("pixel.png", { sandbox: read("iVBORw0KGgo=") }))
+      .toMatchObject({ bytes: signature.byteLength, mediaType: "image/png" });
+  });
+
   it("reports public file status and withholds a labeled error", async () => {
     for (
       const { label, expected } of [

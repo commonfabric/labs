@@ -220,19 +220,19 @@ const SINK_UNGATED_RATIONALE_TABLE = {
   sqliteQuery: SQLITE_QUERY_SINK_UNGATED,
 } as const satisfies Partial<Record<KnownSinkName, SinkUngatedRationale>>;
 
-/** A sink the inventory records a deliberate ungated rationale for. */
+/** A sink the inventory records an ungated rationale for. */
 export type UngatedSinkName = keyof typeof SINK_UNGATED_RATIONALE_TABLE;
 
 /**
- * Why each sink that knowingly releases without a ceiling does so.
+ * Why each sink that releases without a ceiling does so.
  *
  * A sink absent from here and absent from a deployment's ceilings is simply
  * unconfigured — a deployment that has not reached it yet. A sink named here
- * is a decision: the gap is understood, someone carries it, and something
- * would close it. That is the difference between an oversight and a published
- * deviation (AH-CFC-15), and it is why the rationale sits beside the sink
- * inventory rather than inside any one posture — the reason is a fact about
- * the sink, not about which bundle a deployment opted into.
+ * is an open gap that someone carries and something would close. That is the
+ * difference between an oversight and a published deviation (AH-CFC-15), and it
+ * is why the rationale sits beside the sink inventory rather than inside any
+ * one posture — the reason is a fact about the sink, not about which bundle a
+ * deployment opted into.
  */
 export const SINK_UNGATED_RATIONALES: Readonly<
   Partial<Record<KnownSinkName, SinkUngatedRationale>>

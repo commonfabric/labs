@@ -17,6 +17,7 @@ function observation(name: string, startedAt: string): Observation {
     commit: name,
     source: "main",
     place: "main",
+    dirty: false,
   };
 }
 

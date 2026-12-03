@@ -65,8 +65,8 @@ needs a full SQL parser:
 - **Core-table rename flag.** To remove the risk that an unqualified pattern name
   shadows/leaks a core table (`commit`, `revision`, `head`, `snapshot`,
   `branch`, `scheduler_*`, `blob_store`), rename the engine's core tables to
-  include the space DID (e.g. `commit__<did>`), behind a flag. Pre-production we
-  may ship unflagged and tolerate shadowing temporarily.
+  include the space DID (e.g. `commit__<did>`), behind a flag. Until it lands,
+  shadowing is an open problem.
 - **Tokenizer-level statement guard.** `@db/sqlite` exposes **no authorizer**
   (`sqlite3_set_authorizer` is not bound — confirmed against the library), so we
   cannot get SQLite to enumerate accessed objects for us. Instead the guard
@@ -76,7 +76,7 @@ needs a full SQL parser:
   a read-only CTE a write. Because we never rewrite identifiers, this is a
   tokenizer-level check, not full resolution. (A future hardening option: bind
   `sqlite3_set_authorizer` ourselves via Deno FFI against the `unsafeHandle`
-  pointer — defense-in-depth, not required for v1.)
+  pointer.)
 
 **Attach limit (write path only).** `@db/sqlite` exposes no `sqlite3_limit`
 binding, so `SQLITE_LIMIT_ATTACHED` stays at the compiled default (≈10). Only

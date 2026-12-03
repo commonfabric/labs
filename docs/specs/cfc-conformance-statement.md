@@ -444,16 +444,17 @@ dials.
   #49's text. This is a nonconforming semantic gap and does not satisfy the
   correspondence procedure's step 4; it needs #110's ruling and a reconciled
   pin.
-- With the default-off `cfcPatternReclassification` dial and
-  `pieceCreatorRecord` both on, commit preparation stores a value declaring
+- With the `cfcPatternReclassification` dial and `pieceCreatorRecord` both
+  on, as they are by default, commit preparation stores a value declaring
   `ifc.reclassify` with each `User` clause its piece's recorded creator may
   release widened to that clause or the declared policy
   (`reclassifiedFlowConfidentiality` in `runtime/runner/src/cfc/prepare.ts`).
   This implements [specs#111](https://github.com/commonfabric/specs/pull/111)
   (SC-58), open and unruled, which the pinned §3.1.8 and §8.12.7 do not
-  permit. At the strict default the dial is off and nothing changes; with it
-  on this is a nonconforming semantic gap that needs #111's ruling and a
-  reconciled pin.
+  permit. This is a nonconforming semantic gap at the default posture, and
+  needs #111's ruling and a reconciled pin; with either dial off nothing
+  changes. Over a store that does not report enforcing space access lists,
+  nothing is released.
   The new clause is absent on `user` and `session` stores, even when their
   scoped principal is unavailable. No foreign-space clause or unbound
   `User` clause is added. Full derived labels still persist and taint readers;
@@ -465,14 +466,38 @@ dials.
   itself, which carries a serving runtime's writes, is not judged. It runs at every posture and refuses more than
   [specs#87](https://github.com/commonfabric/specs/pull/87) does, so the store
   side is fail-closed.
-- With the default-off `pieceCreatorRecord` on, a runtime on a client records
+- With `pieceCreatorRecord` on, as it is by default, a runtime on a client records
   only its own identity, so a child it instantiates under another principal's
-  piece and a legacy piece whose evidence names another principal record
-  none, where #87 records the parent's creator or the evidence's principal.
-  This client side under-protects #87's owner binding: such a piece's
-  update-added owner fields bind their first writer, as a piece recording none
-  does under #87. For reclassification it is fail-closed. Both are a semantic
-  gap whose ruling is [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+  piece records none, where #87 records the parent's creator. This client
+  side under-protects #87's owner binding: such a piece's update-added owner
+  fields bind their first writer, as a piece recording none does under #87.
+  For reclassification it is fail-closed. It is a semantic gap whose ruling is
+  [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on #87.
+- With the same dial on, a piece created before the record gains none, on any
+  runtime: commit preparation admits a record only in the transaction that
+  brings the piece into being (`pieceCreatorRecordReasons` in
+  `runtime/runner/src/cfc/prepare.ts`). #87 as filed records one at the first
+  source transition, from the space's access-list owner for a space root and
+  from the principal its owner-declaring fields' claims unanimously name for
+  any other piece. Both are arrangeable by another writer of the space, who
+  can point the space's `defaultPattern` or a piece of their own at another
+  principal's documents. The runtime under-protects #87's owner binding there
+  in the same way, and is fail-closed for reclassification. It is a semantic
+  gap under #87's marker.
+- With both dials on, a reclassification is honored only where the access list
+  of the piece's space, and of the written document's space, lets its creator
+  and no one else write, only where the store serving each of those spaces
+  reports, when the session opens, that it enforces the space's access list
+  (`accessListsEnforced`, set under `MEMORY_ACL_MODE=enforce`), and only in a
+  run acting for no one or for the creator
+  (`reclassifiedFlowConfidentiality` in
+  `runtime/runner/src/cfc/prepare.ts`, `writableOnlyBy` in
+  `runtime/runner/src/cfc/space-membership.ts`). This approximates §3.8.4's
+  requirement that low-integrity values not choose what is released, which no
+  stored integrity can carry against a co-writer, since the store admits
+  integrity as a client states it. It refuses more than
+  [specs#111](https://github.com/commonfabric/specs/pull/111) and persists
+  nothing, so it is fail-closed; its ruling belongs with #111.
 - Under strict, an authorized runtime-owned store with a live enrollment or
   an authenticated piece-setup claim admits eligible writer-fit misfits and
   records them only in the derived component.
@@ -501,7 +526,7 @@ dials.
   `computed:` cells, stream entry documents and compilation-cache documents
   from the writer-fit refusal at every rung; the meta seam's residual, a
   runtime write of label-derived data arriving unlabeled, is `SC-55`'s
-  accepted residual, and for the others a declaration that reaches such a
+  open residual, and for the others a declaration that reaches such a
   document stays a read floor and stops being a write ceiling, as the same
   section states.
 - A served run is measured as any run is: its whole join fits a target by
@@ -1241,3 +1266,73 @@ procedure's step 4. Its two deciding sites, the recording in
   reads it re-stamps the importer's compiled record, which the next load
   erases again; a setup of the importer still commits, since it reads source
   records only.
+
+## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+
+A run of the harness may browse through a trusted browser host's sessions, as
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
+specification has no text for this arrangement: §13.13.19 is
+commonfabric/specs#113, open and unruled, and the implementation follows its head
+`2e61a4da`. The arrangement admits more in the agents' observing the person's account data
+and released values and in the main agent's acting. It is on wherever a job's
+browser host declares that it keeps sessions and the command host names the
+person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+
+Where the implementation departs from that text:
+
+- None of its evidence atoms but `ReleaseDecided` and `AnswerReleased` is minted.
+  The code enforces each guard directly, and the run's receipts record each
+  verdict, with the digests of the proposal and the action it judged.
+- The consent checker judges the whole set of the run's intents and standing
+  grants, and the receipt names no one of them.
+- Whether a node reference names an element of the current document, in a frame on
+  the bound site, is learned from the host's description of it, after consent
+  rather than in the first step. A refusal there delivers nothing.
+- A standing grant is the command host's to vouch for. The harness does not see
+  one withdrawn while its job runs; a job withdrawn stops at once.
+- An input that enters a value into a field of a form with a card field is
+  judged by the elevated checkers, and leaves the session holding account data.
+  Step 3 of §13.13.19.9 of the head has code refuse it. The browser host
+  refuses a value entered into a password field (`owner-only-field`), but
+  neither the harness nor the host refuses one entered into a card form's
+  fields. This admits more than the head. It is an open problem, which adding
+  the refusal resolves.
+- The sources a search reads are the command host's to keep to the person's own.
+  A hit with a clause that is neither the person's nor a caveat joins that clause
+  to the label of the answer, which no agent's ceiling may then admit.
+- The label of a job's result is kept with the job's report, not with the result.
+  The receipts and turn texts of a job, which are the person's record of it, carry
+  no label.
+- The record of a browsing scope outlives the want it belongs to. The runner bounds the
+  length of each record and how many it keeps, and drops a record beyond either
+  bound. A later job's list of sessions then lacks the
+  label of the openings and closings before that, and of what filled the record.
+
+`agent-browsing-sessions.md`, "Where the code departs from the CFC
+specification", lists those and the departures of the components outside this
+repository.
+
+Outside a run that browses, a harness run's observation policy may admit the
+person's account data from any site beside its read ceiling
+(`clausesOutsideObservationBound` in `runtime/cf-harness/src/cfc-observation-policy.ts`):
+a clause made up of `web-account-data` resources alone, each with that person
+as its subject, where the run is given the person (`--admit-account-data-of`)
+and its ceiling admits that person's own `User` clause. The agent runner gives
+it to a local job whose profile sets `fabric.admitsAccountData`, naming the
+identity the job's ceiling is for. §18.3 lets an observation policy admit
+caveat kinds and says nothing of resources, so this admits more than the pinned
+text: the person's account data reaches a job whose ceiling does not name it.
+The resource stays on the label, a clause naming anything beside the person's
+account data answers to the ceiling, and a run given no person admits none.
+A browsing run labels the account data it reads with the person's `User`
+alternative beside the resource, which that person's ceiling admits without
+this policy; the policy admits clauses stored in the standalone form.
+The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
+open and unruled, which adds this case and an observation fit in pseudocode to
+§18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same
+data at every site. #117 also has a delegated child name only its parent's
+person, which holds here because a child is given its parent's fabric session
+whole. Where the implementation departs from #117: a run with no read ceiling
+admits every clause, the read-failed marker's included, where #117 never
+admits that marker; §18.3 already has every agent-kernel node declare a
+ceiling, and a run given a person must have one.

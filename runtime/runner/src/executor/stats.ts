@@ -322,8 +322,10 @@ export type ServingLoopStats = {
     /** The (piece root, demanding pair) seedings of owed defaults the
      * passes completed — the arrival seed: a pattern-owned cell declaring a
      * default at a scope narrower than its result is seeded in a demanding
-     * pair's instance when the pair's demand for the piece arrives, as the
-     * piece's start seeds it for the identity the start runs under. */
+     * pair's instance when the pair's demand for the piece arrives and
+     * reaches that instance, as the piece's start seeds it for the identity
+     * the start runs under. A pair whose demand later reaches a cell an
+     * earlier seeding passed over is seeded again, and counted again. */
     ownedDefaultSeeds: number;
 
     /** Root documents the pass pulled TOGETHER before its sequential
@@ -422,9 +424,45 @@ export type ServingLoopStats = {
     /** Pieces the index held clean that wrote an instance they answered
      * for again, one a slice vouches for at its own key or decides at
      * another, to a value other than the one it held, with no input of
-     * theirs changed. Each one is a judgment that would have served a stale
-     * value. */
+     * theirs changed: no revision above a read row of theirs wrote a path
+     * the row names or touched every path. Each one is a judgment that
+     * would have served a stale value. */
     falseClean: number;
+
+    /** Pieces that would have been counted in `falseClean` but for an
+     * input whose revisions above its row were too many to read what they
+     * wrote, so the count cannot say whether one of them changed it. */
+    falseCleanUndecided: number;
+
+    /** Rows of the index that an advance of its marks found a revision
+     * above and not ahead of: the revision wrote no path the row names
+     * (serving-loop.md §3b). Each one is a mark the index did not make. */
+    pathSpared: number;
+
+    /** Instances an advance found with revisions above the cursor that
+     * touched every path, counted where a row behind them names paths, by
+     * the reason of the newest such revision: `set`, `delete`, `first` (the
+     * instance did not exist), `root-field` (a write to a root field that
+     * is neither `value` nor a record-only field, or to the document's
+     * root), `unreadable` (operations whose paths are not read) and
+     * `revisions` (past the bound on what is read). */
+    pathWhole: Record<string, number>;
+
+    /** Read rows stored with no paths, by reason: `root` for a deep read of
+     * the document's root, a row shortened to it among them, and `none` for
+     * a read the snapshot named no paths for. */
+    pathRowsWhole: Record<string, number>;
+
+    /** Read rows stored with a path shortened to fit the bound on the
+     * paths a row holds and the bytes they take. */
+    pathRowsShortened: number;
+
+    /** The bytes of paths stored in read and vouch rows. */
+    pathBytes: number;
+
+    /** The microseconds advances spent reading what revisions wrote and
+     * deciding rows by it, the marks they set included. */
+    advancePathMicros: number;
 
     /** Rows of demand the loops offer to carry into other spaces now: an
      * instance there that a run here read, with a client session whose
@@ -670,6 +708,15 @@ export type ServingLoopStats = {
      * the handler reading it.
      */
     staleReadRequeues: number;
+
+    /**
+     * Events a wave requeued because an entry ahead of theirs in the stream
+     * had its consequence neither in the store nor in a contribution the
+     * wave sealed before theirs (events.md §2). Each counted event is
+     * delivered again; the later entries a requeue takes with it are not
+     * counted.
+     */
+    streamOrderRequeues: number;
 
     /**
      * Drain deferrals that spent none of the deferral budget because an entry
@@ -1061,6 +1108,13 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     indexWakes: 0,
     expiryWakes: 0,
     falseClean: 0,
+    falseCleanUndecided: 0,
+    pathSpared: 0,
+    pathWhole: {},
+    pathRowsWhole: {},
+    pathRowsShortened: 0,
+    pathBytes: 0,
+    advancePathMicros: 0,
     carried: 0,
     carriedRefused: 0,
     heldUpstream: 0,
@@ -1087,6 +1141,7 @@ export const emptyServingLoopStats = (): ServingLoopStats => ({
     handlerNotRunDeferrals: 0,
     handlerNotRunWaits: 0,
     staleReadRequeues: 0,
+    streamOrderRequeues: 0,
     arrivalHeldDeferrals: 0,
     originPendingDeferrals: 0,
     programWaitDeferrals: 0,

@@ -1,8 +1,11 @@
 /**
  * A pattern catalog over a fixed list of entries, for tests and for building
- * callers without a host. It answers `page` by filtering its entries by
- * substring, and answers each get request that names its `host` once: placed
- * for an id it holds, failed for one it does not.
+ * callers without a host. Its `entries` are the list's standalone ones, and its
+ * `titles` name every entry in the list. It
+ * answers `page` by filtering the list by substring (its standalone entries
+ * unless the request asks for `parts`), and answers each get request that
+ * names its `host` once: placed for an id it holds, failed for one it does
+ * not.
  */
 import {
   action,
@@ -40,6 +43,7 @@ export interface FakeCatalogOutput {
   [UI]: VNode;
   status: CatalogStatus;
   entries: CatalogEntry[];
+  titles: Record<string, string>;
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   getItAnswers: Record<string, GetItAnswer>;
@@ -56,14 +60,24 @@ const matches = (entry: CatalogEntry, needle: string): boolean =>
 /** A catalog that answers from `entries`, for tests. */
 export const FakeCatalog = pattern<FakeCatalogInput, FakeCatalogOutput>(
   ({ entries, status, getItRequests, getItAnswers, host }) => {
-    const page = action(({ text, result }: CatalogPageRequest) => {
+    const standalone = computed((): CatalogEntry[] =>
+      (entries.get() ?? []).filter((entry) => entry.standalone === true)
+    );
+    const titles = computed((): Record<string, string> =>
+      Object.fromEntries(
+        (entries.get() ?? []).map((entry) => [entry.patternId, entry.title]),
+      )
+    );
+    const page = action(({ text, parts, result }: CatalogPageRequest) => {
       const current = status.get();
       if (current.state !== "ready") {
         result.set({ status: current, entries: [] });
         return;
       }
       const needle = (text ?? "").trim().toLowerCase();
-      const all = [...(entries.get() ?? [])];
+      const all = [...(entries.get() ?? [])].filter((entry) =>
+        parts === true || entry.standalone === true
+      );
       result.set({
         status: current,
         entries: needle ? all.filter((entry) => matches(entry, needle)) : all,
@@ -96,7 +110,8 @@ export const FakeCatalog = pattern<FakeCatalogInput, FakeCatalogOutput>(
         </cf-vstack>
       ),
       status,
-      entries,
+      entries: standalone,
+      titles,
       page,
       getItRequests,
       getItAnswers,

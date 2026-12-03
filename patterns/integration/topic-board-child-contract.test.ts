@@ -1,14 +1,14 @@
 /**
- * What a caller can observe about a topic it filed through the board, when the
- * board demands only what its card, its index row, its activity sort, its
- * crossref pivot, and its mention universe use, and names no verb.
+ * What a caller can observe about a topic it filed through the board, whose
+ * lists carry one row per topic: the topic's scalars as the board's
+ * collection mirrors them, and the topic as a reference.
  *
  * These cases make the move the design says a caller makes: survey the board,
- * resolve the row to the topic's own address, and read or call the topic
- * itself, where its own schema governs.
+ * follow a row's `topic` reference to the topic's own address, and read or
+ * call the topic itself, where its own schema governs.
  *
  * Each `it()` guards a property of `addTopic`'s children: that the child is
- * wired to the board's mention pivot, that a body given at create is not
+ * wired to the board's collection, that a body given at create is not
  * recorded as a body update, and that the board's index row tracks the child's
  * thread after the fact.
  */
@@ -50,7 +50,7 @@ const SERVER_EXECUTION_FROM_ENV = experimentalOptionsFromEnv(Deno.env.get)
 // loudly (its reason is printed), and only while the entry exists — the OFF
 // arm and an unlisted step always run. The registry is EMPTY: no step of
 // any file is listed today, so this guard is inert everywhere and stays
-// wired on the pivot baseline case only so a future entry binds without
+// wired on the mention baseline case only so a future entry binds without
 // re-plumbing. Note
 // the key: it is the RAW env, while the on-skips module asks callers to
 // resolve env-else-first-party-default (as runtime-client's host now
@@ -132,7 +132,7 @@ describe("topic-board-child-contract", () => {
     ).toBe("");
   });
 
-  it("wires a filed topic to the board's pivot, so a sibling's mention becomes an inbound reference", async () => {
+  it("wires a filed topic to the board's collection, so a sibling's mention becomes an inbound reference", async () => {
     const cited = await topicAt(board, 0);
     const citing = await topicAt(board, 1);
 
@@ -167,16 +167,21 @@ describe("topic-board-child-contract", () => {
       "addComment",
     ]);
 
-    // The row is built from the topic rather than copied from it, so a row
-    // already handed out has to reflect a thread that grew afterwards.
-    expect(await board.result.get(["index", 0, "commentCount"]))
-      .toBe((before as number) + 1);
+    // The row is a copy the board's collection holds. The collection reads
+    // the topic again after the comment's commit, so the count is awaited.
+    const count = await waitForCellValue<number>(
+      cc.runtime,
+      (await board.result.getCell()).key("index").key(0).key("commentCount"),
+      (value) => value === (before as number) + 1,
+      { stuckLabel: "the comment counted on the board's index row" },
+    );
+    expect(count).toBe((before as number) + 1);
   });
 });
 
 /**
- * The board's mention pivot, exercised through a board and the topics it
- * created.
+ * Mentions between topics on a board, exercised through a board and the
+ * topics it created.
  *
  * The board's collection mirrors what each topic mentions, and each topic asks
  * it which topics mention it. Testing that needs two things at the same time:
@@ -185,7 +190,7 @@ describe("topic-board-child-contract", () => {
  * hold, because a caller files through the board and then addresses the
  * created topic by its own fid.
  */
-describe("topic-board-pivot-contract", () => {
+describe("topic-board-mention-contract", () => {
   let cc: PiecesController;
   let board: PieceController;
   let releaseBoard: (() => void) | undefined;
@@ -225,8 +230,8 @@ describe("topic-board-pivot-contract", () => {
   });
 
   /** Await a derived edge count rather than reading straight after `set()`.
-   * A verb's completion says the event ran, not that the pivot has recomputed
-   * and served its consequence — under server execution those are different
+   * A verb's completion says the event ran, not that the collection and the
+   * topic's query have followed it — under server execution those are different
    * moments, and reading between them sees a transient count.
    *
    * Only ever awaited for a count the write is about to PRODUCE. An absence is
@@ -260,9 +265,9 @@ describe("topic-board-pivot-contract", () => {
 
   /** The edges as they stand, with no waiting. Read only once something the
    * same write produces has already been awaited. A path that has produced
-   * nothing yet reads as no edges: `referencedBy` is served from the
-   * board-wide pivot, and a case run on its own can read a topic before the
-   * pivot has written that path, which `PieceController.result.get()` refuses
+   * nothing yet reads as no edges: `referencedBy` is the answer of a query
+   * over the board's collection, and a case run on its own can read a topic
+   * before that query has written that path, which `PieceController.result.get()` refuses
    * as a missing property. */
   const edgesNow = async (
     t: PieceController,
@@ -278,10 +283,10 @@ describe("topic-board-pivot-contract", () => {
 
   /** Await `t`'s inbound edges being exactly the topics named, in any order.
    *
-   * Names the whole set rather than a count, because `referencedBy` is served
-   * from the board-wide pivot rather than written here: a count-wait cannot
-   * tell a number that has not arrived from one that never will, so a pivot
-   * serving the wrong number spends the stuck net's whole span before it says
+   * Names the whole set rather than a count, because `referencedBy` is the
+   * answer of a query over the board's collection rather than written here: a
+   * count-wait cannot tell a number that has not arrived from one that never
+   * will, so a query returning the wrong number spends the stuck net's whole span before it says
    * so. Naming the set covers an edge arriving, an edge going, and a row that
    * should not be there, in one wait.
    *
@@ -311,10 +316,9 @@ describe("topic-board-pivot-contract", () => {
     );
   };
 
-  /** The board's topic titles, in filing order. Asserted in place of a bare
-   * count, because a count of four says nothing: a doubled topic and a
-   * doubled pivot row over three topics are different defects, and only the
-   * titles say which one happened. */
+  /** The titles in the board's listing rows, in filing order. Asserted in
+   * place of a bare count, because only the titles say which topic a row too
+   * many repeats. */
   const topicTitles = async (): Promise<string[]> => {
     const list = ((await board.result.get(["topics"])) ?? []) as unknown[];
     return await Promise.all(list.map(async (_, index) =>
@@ -325,8 +329,8 @@ describe("topic-board-pivot-contract", () => {
     ));
   };
 
-  /** Ensure `source` mentions both `target` and `third`, and that the board's
-   * pivot serves an inbound edge for each.
+  /** Ensure `source` mentions both `target` and `third`, and that each of
+   * them lists an inbound edge from it.
    *
    * Reads the edges that are there and writes only what is missing, so the two
    * mentions the case above makes are made once however this file is run. A
@@ -358,41 +362,28 @@ describe("topic-board-pivot-contract", () => {
   };
 
   it({
-    name:
-      "builds one pivot row per topic, claiming no edges before any mention",
+    name: "lists one row per topic, claiming no edges before any mention",
     ...onArmStepSkip(
-      "builds one pivot row per topic, claiming no edges before any mention",
+      "lists one row per topic, claiming no edges before any mention",
     ),
     fn: async () => {
-      // Waits on the three topics this suite filed, which `addTopic` produces
-      // directly, rather than on the pivot's row count: the pivot is
-      // board-wide, and a count-wait on it reports nothing better than its
-      // stuck net's span if it ever serves a different number. The table is
-      // then asserted rather than awaited, so an extra row still fails.
+      // Waits for the three rows of the topics this suite filed, each with
+      // the title the collection mirrors once it has re-read the topic, then
+      // asserts the titles rather than awaiting them, so an extra row fails.
       const topics = (await board.result.getCell()).key("topics");
-      await waitForCellValue<unknown[]>(
+      await waitForCellValue<{ title?: string }[]>(
         cc.runtime,
         topics,
-        (v) => ((v ?? []) as unknown[]).length === 3,
-        { stuckLabel: "three topics on the board" },
+        (v) => (v ?? []).length === 3 && (v ?? []).every((row) => row?.title),
+        { stuckLabel: "three titled topics on the board" },
       );
       expect(await topicTitles()).toEqual([
         "Graph target",
         "Graph source",
         "Graph third",
       ]);
-      // The pivot's rows are opaque through this projection — the demand
-      // carries no title through a row's `topic` — so the row COUNT is the
-      // observable here, and the clean titles above are what pin a wrong
-      // count to the row side: four rows over exactly these three titles is
-      // a duplicated row. The titles cannot name a duplicated TOPIC — one
-      // present by the wait above leaves `topics` at four, which that wait
-      // reports as a stuck condition; only a duplicate landing after the
-      // wait matched would surface here as a doubled title.
-      expect(((await board.result.get(["crossrefs"])) as unknown[]).length)
-        .toBe(3);
-      // The pivot has served three rows, so the topics behind them have
-      // settled.
+      // No topic has mentioned another, so the target has no edge either
+      // way.
       expect((await edgesNow(target, "referencedBy")).length).toBe(0);
       expect((await edgesNow(target, "mentions")).length).toBe(0);
     },
@@ -429,8 +420,8 @@ describe("topic-board-pivot-contract", () => {
     // edge going is a change this wait observes rather than an absence.
     await awaitInbound(target);
 
-    // The pivot has served the retraction, so `third`'s row is read as it
-    // stands. The edge that was not retracted survives as a reference, not a
+    // The collection has followed the retraction, so `third`'s row is read
+    // as it stands. The edge that was not retracted survives as a reference, not a
     // flattened copy of the piece it names.
     expect(await inboundTitles(third)).toEqual(["Graph source"]);
   });

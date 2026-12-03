@@ -114,6 +114,10 @@ export const ACCEPTED_STATE_DROPS: readonly AcceptedStateDrop[] = [
       // `apps/topics/main.tsx` covering the same vintages would shadow this one
       // instead of adding to it.
       "crossrefs",
+      // --- the collection board's rework (docs/history/topics-collection-board-rework-break.md)
+      // A counter numbers every topic at its create, so the verb that
+      // numbered the topics the namespace lacked goes.
+      "backfillNames",
     ],
     // The newest Topics vintage, captured before the board moved to the
     // collection. Anything captured from here on holds a board whose topics
@@ -129,7 +133,9 @@ export const ACCEPTED_STATE_DROPS: readonly AcceptedStateDrop[] = [
       "and the unsigned caller's retirement " +
       "(docs/history/topics-crossref-identity-break.md), and the mention " +
       "universe becoming a derived index " +
-      "(docs/history/topics-mentionable-index-break.md).",
+      "(docs/history/topics-mentionable-index-break.md), and the removal of " +
+      "`backfillNames` with the counter that numbers topics " +
+      "(docs/history/topics-collection-board-rework-break.md).",
     record: "docs/history/topics-adopt-topics-removal-break.md",
   },
   {

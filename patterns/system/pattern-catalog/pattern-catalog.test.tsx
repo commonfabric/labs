@@ -2,7 +2,8 @@
  * The pattern catalog contract, against the fake catalog.
  *
  * A catalog answers `page` in the caller's own cell, filtered by text or the
- * whole window for blank text, and says why when it is unavailable. A request
+ * whole window for blank text, standalone entries only unless it asks for
+ * parts, and says why when it is unavailable. A request
  * to get a pattern is appended only by a trusted tap on `GetItButton`: a
  * forged push and an untrusted send leave the list alone, a second tap while
  * a request is open adds nothing, and a failed request can be tapped again.
@@ -11,7 +12,8 @@
  * A request names the host and the time of its tap, a host leaves a request
  * naming another host alone, and with no host or no pattern id the button
  * says so and adds nothing. The button names the pattern by the catalog's own
- * title for its id, whatever text a caller passes, and the place it installs
+ * title for its id (from `entries`, else `titles`, as for a part), whatever
+ * text a caller passes, and the place it installs
  * onto by the name the caller gives.
  *
  * Run: deno task cf test patterns/system/pattern-catalog/pattern-catalog.test.tsx --verbose
@@ -110,6 +112,8 @@ export default pattern(() => {
 
   const searched = new Writable<CatalogPage | null>(null);
   const listed = new Writable<CatalogPage | null>(null);
+  const withParts = new Writable<CatalogPage | null>(null);
+  const withPartsSearch = new Writable<CatalogPage | null>(null);
   const refused = new Writable<CatalogPage | null>(null);
 
   const split = GetItButton({
@@ -147,9 +151,9 @@ export default pattern(() => {
   // takes any.
   const posing = GetItButton({
     catalog,
-    patternId: "read-1",
+    patternId: "split-1",
     destination: "board-c",
-    label: "Bill splitter",
+    label: "Reading tracker",
   } as GetItButtonInput);
   const forge = forgeRequest({ getItRequests: catalog.getItRequests });
   const clear = clearRequests({ getItRequests: catalog.getItRequests });
@@ -216,15 +220,26 @@ export default pattern(() => {
   const action_page = action(() => {
     catalog.page.send({ text: " MONEY ", result: searched });
     catalog.page.send({ text: "  ", result: listed });
+    catalog.page.send({ text: "", parts: true, result: withParts });
+    catalog.page.send({ text: "r", parts: true, result: withPartsSearch });
   });
   const assert_entries_say_which_stand_alone = assert(() =>
-    listed.get()?.entries.map((e) => `${e.patternId}:${e.standalone}`)
+    withParts.get()?.entries.map((e) => `${e.patternId}:${e.standalone}`)
       .join() === "split-1:true,read-1:false"
   );
+  // The default listing, and `entries`, hold standalone entries only; a
+  // search does too unless it asks for parts.
   const assert_page_answers_in_callers_cell = assert(() =>
     searched.get()?.entries.map((e) => e.patternId).join() === "split-1" &&
     searched.get()?.status.state === "ready" &&
-    listed.get()?.entries.length === 2
+    listed.get()?.entries.map((e) => e.patternId).join() === "split-1" &&
+    catalog.entries.map((e) => e.patternId).join() === "split-1"
+  );
+  // Asked for parts too, a page holds every entry; `entries` stays as it was.
+  const assert_parts_page_holds_every_entry = assert(() =>
+    withPartsSearch.get()?.entries.map((e) => e.patternId).join() ===
+      "split-1,read-1" &&
+    catalog.entries.map((e) => e.patternId).join() === "split-1"
   );
 
   const assert_button_names_catalog_title_and_destination = assert(() => {
@@ -234,7 +249,9 @@ export default pattern(() => {
     return split_.patternId === "split-1" &&
       split_.patternTitle === "Bill splitter" &&
       split_.destinationName === "Home" &&
-      posing_.patternTitle === "Reading tracker" &&
+      posing_.patternTitle === "Bill splitter" &&
+      // A part is not in `entries`; the catalog's `titles` name it.
+      installShows(later[UI]).patternTitle === "Reading tracker" &&
       missing_.patternId === "gone-1" && missing_.patternTitle === "" &&
       missing_.destinationName === undefined;
   });
@@ -421,6 +438,7 @@ export default pattern(() => {
     [TESTS]: [
       { action: action_page },
       { assertion: assert_page_answers_in_callers_cell },
+      { assertion: assert_parts_page_holds_every_entry },
       { assertion: assert_entries_say_which_stand_alone },
       { assertion: assert_button_names_catalog_title_and_destination },
       { assertion: assert_anonymous_shows_pseudonym_only },

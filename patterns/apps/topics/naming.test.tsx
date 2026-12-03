@@ -1,42 +1,21 @@
 /**
- * Pattern tests for the member namespace the Topics board owns: allocation in
- * the same transaction as the create, the names table that gives a topic its
- * name by identity, the backfill over topics filed before the board numbered
- * anything, and the bound on what any of those reads expands.
+ * Pattern tests for the numbers the Topics board gives its topics, and for
+ * the number a topic stores and publishes.
  *
- * A topic publishes the number it stores, and this file holds that as well:
- * its header, the board's cards, the survey rows and the mention universe's
- * rows all carry the number the namespace and the names table hold for it. A
- * topic that stores none publishes none, and a case reading that absence
- * states what the table holds beside it, so the absence stands against a
- * namespace that has named the topic or has not.
+ * The board numbers a topic from its `lastNumber` counter in the transaction
+ * that creates the topic: the first topic is `1`, the numbers are dense in
+ * filing order through `addTopic` and the composer's submit alike, and a
+ * board deployed with a counter continues from it. The board's survey rows,
+ * its mention universe rows and its cards carry each topic's number.
  *
- * That publication is also what this file reads to ask what a topic STORES.
- * The two are one property — a topic publishes its `shortName` input — so the
- * published path is the read, including on a topic composed with no board and
- * on one composed with no number cell at all.
+ * A topic publishes the `shortName` it stores, in its output and in its
+ * header, whether or not a board holds it. `recordName` writes that store on
+ * a topic that has none, writes nothing when asked for the number already
+ * stored, and refuses a second number.
  *
- * Separate from topics.test.tsx for the reason render-shape.test.tsx is
- * separate from it: this file drives one surface end to end and keeps
- * compiling while a change to the board's other demands is in flight.
- *
- * A named topic's header and its published name are read off a topic this file
- * composes and lists, which the numbering step then names: `recordNames`, the
- * call the board's `backfillNames` makes over the board's collection. A board
- * cannot be handed such a topic, because its collection takes a topic only
- * from the board's own ways of filing one, each of which creates the topic
- * inside the verb. A verb that captured the body-held topic could not name it
- * either: a verb receives a captured topic through its own state schema,
- * which does not materialize one (`TopicOutput`'s `editingBody` says why).
- *
- * The mixed-vintage case — a topic deployed before `shortName` existed, read
- * beside one that has it — is NOT here, and deliberately. A fixture of that
- * shape was written here and measured inert: spelling `shortName` as a
- * required path on both the demand and the publication, which is the defect it
- * would guard, left every one of its clauses green. The case that does
- * discriminate is `assert_explicit_undefined_author_projection` in
- * topics.test.tsx, which stands a legacy sibling in a live universe and reds
- * under exactly that mutation.
+ * `addTopic` failing on a counter that is not a count is in
+ * `topics-rejections.test.tsx`, and what else a listing row carries is in
+ * `listing.test.tsx`.
  *
  * Some runs log `sync-load-failure` lines at teardown, and they are acceptable.
  * Each Topic's `#profile` wish finds no profile in the test space and opens its
@@ -50,9 +29,9 @@
 import {
   action,
   assert,
+  type Cell,
   Default,
   equals,
-  indexedCollections,
   NAME,
   pattern,
   TESTS,
@@ -60,20 +39,24 @@ import {
   Writable,
 } from "commonfabric";
 import {
-  nameOf,
-  type NamesMap,
-  namesTable,
-  recordNames,
-  type RecordNamesResult,
-} from "../../product/collection-naming/naming.ts";
-import {
   findNodeByProp,
   hasExactText,
   hasText,
   innermostNode,
 } from "../../tools/test-support/vnode-helpers.ts";
-import Topics, { submitProfileTopic, type TopicDemand } from "./main.tsx";
-import Topic, { TOPIC_STATE_VERSION, type TopicMirrored } from "./topic.tsx";
+import Topics, { submitProfileTopic, type TopicNames } from "./main.tsx";
+import Topic, { TOPIC_STATE_VERSION, type TopicOutput } from "./topic.tsx";
+
+/** Whether `value` is a cell, which is what a listing row's `topic` holds. */
+const isTopicCell = (value: unknown): value is Cell<TopicOutput> =>
+  typeof value === "object" && value !== null && "resolveAsCell" in value;
+
+/**
+ * The topic a listing row refers to, as the cell its verbs are sent to, or
+ * `undefined` for a row that is not there.
+ */
+const topicOf = (row?: { topic: unknown }): Cell<TopicOutput> | undefined =>
+  isTopicCell(row?.topic) ? row.topic.resolveAsCell() : undefined;
 
 /**
  * The number badge under `node`, if one is rendered. A topic's number rides in
@@ -98,13 +81,24 @@ const cardBadge = (board: unknown, title: string): unknown =>
   );
 
 export default pattern(() => {
-  const names = new Writable<NamesMap>({});
-  const board = Topics({ names });
+  //
+  // The numbers a board gives
+  //
 
-  const assert_initial = assert(() =>
+  // The counter is held here so that the test reads what each create leaves
+  // in it.
+  const lastNumber = new Writable<number>(0);
+  // The map a slug resolves a number through, held here for the same reason.
+  const names = new Writable<TopicNames>({});
+  // The count of topics filed, held here so that the composer bound below
+  // advances the board's own.
+  const topicCount = new Writable<number>(0);
+  const board = Topics({ lastNumber, names, topicCount });
+
+  const assert_board_starts_unnumbered = assert(() =>
     board.topicCount === 0 &&
-    (board.namesTable ?? []).length === 0 &&
-    Object.keys((board.names ?? {}) as NamesMap).length === 0
+    (board.index ?? []).length === 0 &&
+    lastNumber.get() === 0
   );
   // The policy the board publishes beside the names, so a consumer deciding
   // whether it may hold a name rather than an identity reads the promise
@@ -117,13 +111,11 @@ export default pattern(() => {
     board.naming?.compact === true
   );
 
-  // Allocation on create: the topic is reachable at `names["1"]` the moment it
-  // exists, and the entry names the topic itself rather than a copy of it.
   // `addTopic`'s returned `name` is not observable here: a verb's result
   // reaches its caller through the handling's receipt, and `send()` gives a
-  // pattern test nothing. The namespace keys below pin what was allocated;
-  // that the verb hands it back is asserted where a result IS observable, in
-  // `runtime/cli/integration/topics-restore-drill.sh`.
+  // pattern test nothing. The rows and the counter below show what each
+  // create took; that the verb hands the number back is asserted where a
+  // result is observable, in `runtime/cli/integration/topics-restore-drill.sh`.
   const action_add_first = action(() => {
     board.addTopic.send({
       title: "First topic",
@@ -131,46 +123,25 @@ export default pattern(() => {
       agentName: "Sol",
     });
   });
+  const assert_first_topic_is_number_one = assert(() =>
+    board.topicCount === 1 &&
+    board.index?.[0]?.title === "First topic" &&
+    board.index?.[0]?.shortName === "1" &&
+    lastNumber.get() === 1
+  );
   const action_add_second = action(() => {
     board.addTopic.send({ title: "Second topic", agentName: "Fable" });
   });
-  const assert_allocated_on_create = assert(() =>
-    board.topicCount === 2 &&
-    Object.keys((board.names ?? {}) as NamesMap).join(",") === "1,2" &&
-    equals(
-      ((board.names ?? {}) as NamesMap)["1"] as object,
-      board.topics?.[0] as object,
-    ) &&
-    equals(
-      ((board.names ?? {}) as NamesMap)["2"] as object,
-      board.topics?.[1] as object,
-    )
+  const assert_counter_holds_the_last_number = assert(() =>
+    board.topicCount === 2 && lastNumber.get() === 2
   );
-  // The table the board derives once and hands every topic it creates: one row
-  // per named member, each row addressed by the member it describes, so a
-  // topic looking itself up by identity finds one row.
-  const assert_table_names_each_topic = assert(() =>
-    (board.namesTable ?? []).length === 2 &&
-    board.namesTable?.[0]?.name === "1" &&
-    board.namesTable?.[1]?.name === "2" &&
-    equals(
-      board.namesTable?.[0]?.member as object,
-      board.topics?.[0] as object,
-    ) &&
-    equals(
-      board.namesTable?.[1]?.member as object,
-      board.topics?.[1] as object,
-    )
-  );
-  // A survey row IS its topic, so it carries what the topic publishes: the
-  // titles, and the number the table names each topic by.
+  // A survey row carries its topic's title and the number the board gave it.
   const assert_index_rows_carry_the_number = assert(() =>
     (board.index ?? []).length === 2 &&
     board.index?.[0]?.title === "First topic" &&
     board.index?.[0]?.shortName === "1" &&
-    board.index?.[1]?.shortName === "2" &&
-    board.namesTable?.[0]?.name === "1" &&
-    board.namesTable?.[1]?.name === "2"
+    board.index?.[1]?.title === "Second topic" &&
+    board.index?.[1]?.shortName === "2"
   );
   // The board's cards show the titles and each topic's own number, in the one
   // badge a card marks with `data-member-name`.
@@ -178,12 +149,10 @@ export default pattern(() => {
     hasExactText(cardBadge(board[UI], "First topic"), "1") &&
     hasExactText(cardBadge(board[UI], "Second topic"), "2") &&
     hasText(board[UI], "First topic") &&
-    hasText(board[UI], "Second topic") &&
-    board.namesTable?.[0]?.name === "1" &&
-    board.namesTable?.[1]?.name === "2"
+    hasText(board[UI], "Second topic")
   );
-  // The mention universe: one row per topic, each copying the number its topic
-  // publishes. A `#42` completion matches a row's name and a mention's pill
+  // The mention universe: one row per topic, each carrying its topic's
+  // number. A `#42` completion matches a row's name and a mention's pill
   // shows it, so the row carrying `1` is what `#1` offers and what a pill for
   // that topic reads.
   const assert_universe_rows_carry_the_number = assert(() =>
@@ -191,36 +160,85 @@ export default pattern(() => {
     board.mentionable?.[0]?.[NAME] === "First topic" &&
     board.mentionable?.[0]?.title === "First topic" &&
     board.mentionable?.[0]?.shortName === "1" &&
-    board.mentionable?.[1]?.shortName === "2" &&
-    board.namesTable?.[0]?.name === "1" &&
-    board.namesTable?.[1]?.name === "2" &&
-    equals(
-      board.mentionable?.[0]?.piece as object,
-      board.topics?.[0] as object,
-    )
+    board.mentionable?.[1]?.shortName === "2"
   );
-  // The bound: topics carry bodies and threads, and neither the namespace nor
-  // the table carries any of it. The universe carries the copied strings and
-  // nothing behind the reference beside them.
+  // The bound: topics carry bodies and threads, and the universe carries the
+  // copied strings and nothing behind the reference beside them.
   const assert_reads_expand_no_topic = assert(() => {
-    const namespace = JSON.stringify(board.names);
-    const table = JSON.stringify(board.namesTable);
     const universe = JSON.stringify(board.mentionable);
-    return !namespace.includes('"title"') &&
-      !namespace.includes('"body"') &&
-      table.includes('"name"') &&
-      !table.includes('"title"') &&
-      !table.includes('"comments"') &&
-      universe.includes('"shortName"') &&
+    return universe.includes('"shortName"') &&
       !universe.includes("The living document.") &&
       !universe.includes('"comments"') &&
       !universe.includes("vnode");
   });
 
-  // A topic wired to no board has no name, renders no badge, and does not
-  // fail: the number is the collection's, and a topic without one is whole.
-  // The lookup produces nothing, and the demand declares the property
-  // optional, so a reader sees no `shortName` at all rather than a blank one.
+  // The browser composer's submit, bound to the board's collection, its
+  // mention universe and its counter, which is what the board binds it to.
+  // Pattern tests provide no `#profile` wish result, so the profile name is
+  // bound here as a plain value.
+  const composerDraft = new Writable("Composed topic");
+  const composerSubmit = submitProfileTopic({
+    board: board.board,
+    mentionable: board.mentionable,
+    lastNumber,
+    names,
+    topicCount,
+    newTitle: composerDraft,
+    profileName: "Ada",
+  });
+  const action_compose_a_topic = action(() => {
+    composerSubmit.send();
+  });
+  const action_add_after_the_composer = action(() => {
+    board.addTopic.send({ title: "Fourth topic", agentName: "Sol" });
+  });
+  // Both ways of filing a topic take their numbers from the one counter, so
+  // the numbers are dense in filing order whichever way each topic was filed.
+  const assert_numbers_are_dense_across_both_creates = assert(() =>
+    board.topicCount === 4 &&
+    board.index?.[2]?.title === "Composed topic" &&
+    board.index?.[2]?.shortName === "3" &&
+    board.index?.[2]?.authorKind === "person" &&
+    board.index?.[2]?.authorName === "Ada" &&
+    board.index?.[3]?.title === "Fourth topic" &&
+    board.index?.[3]?.shortName === "4" &&
+    lastNumber.get() === 4 &&
+    composerDraft.get() === ""
+  );
+  // Each create also writes its topic into the map under its number, which
+  // is the key a slug bound to the map resolves `<collection>/<number>` by.
+  const assert_names_map_holds_each_topic_under_its_number = assert(() => {
+    const first = topicOf(board.index?.[0]);
+    const third = topicOf(board.index?.[2]);
+    return Object.keys(names.get()).join() === "1,2,3,4" &&
+      first !== undefined && third !== undefined &&
+      equals(names.key("1").resolveAsCell(), first) &&
+      equals(names.key("3").resolveAsCell(), third);
+  });
+
+  // A board deployed with a counter gives its next topic the number after it.
+  const laterNumber = new Writable<number>(41);
+  const later = Topics({ lastNumber: laterNumber });
+  const action_add_on_the_later_board = action(() => {
+    later.addTopic.send({ title: "Later topic", agentName: "Sol" });
+  });
+  const assert_counter_continues_from_its_start = assert(() =>
+    later.topicCount === 1 &&
+    later.index?.[0]?.title === "Later topic" &&
+    later.index?.[0]?.shortName === "42" &&
+    laterNumber.get() === 42
+  );
+
+  //
+  // What a topic stores
+  //
+  // A topic holds its own number and publishes what it holds, whether or not
+  // a board holds the topic.
+  //
+
+  // A topic composed with no number has none, renders no badge, and does not
+  // fail. Its output declares the property optional, so a reader sees no
+  // `shortName` at all and not a blank one.
   const solo = Topic({ title: "Solo topic" });
   const assert_solo_topic_has_no_name = assert(() =>
     solo.shortName === undefined &&
@@ -231,207 +249,8 @@ export default pattern(() => {
     hasText(solo[UI], "Solo topic")
   );
 
-  // A numbered topic publishes the number it stores, in its own header as well
-  // as through a board. The topic is listed here and numbered by the step,
-  // which asks it to store what the namespace holds for it; the publication
-  // is how this file reads that it did. The namespace and the table naming
-  // the topic are what that publication is checked against.
-  const heldNames = new Writable<NamesMap>({});
-  const heldTable = namesTable({ names: heldNames });
-  const heldTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const heldNumber = new Writable<string | undefined>(undefined);
-  const held = Topic({ title: "Held topic", shortName: heldNumber });
-  const action_list_the_held_topic = action(() => {
-    heldTopics.push(held);
-  });
-  const action_name_the_held_topic = action(() => {
-    recordNames(heldTopics, heldNames);
-  });
-  const assert_named_topic_publishes_its_number = assert(() =>
-    Object.keys((heldNames.get() ?? {}) as NamesMap).join(",") === "1" &&
-    heldTable?.[0]?.name === "1" &&
-    nameOf(heldTopics.key(0), heldTable ?? []) === "1" &&
-    held.shortName === "1" &&
-    hasExactText(numberBadge(held[UI]), "1") &&
-    hasText(held[UI], "Held topic")
-  );
-
-  // The numbering step, over topics filed before their board numbered
-  // anything. The topics are listed here, which is how a board from before
-  // the namespace held its members and, here, how each one's number cell
-  // stays readable: nothing wires a board table onto them, because a topic
-  // has no input for one. The step is the library call the board's
-  // `backfillNames` makes, so its report is observable: the VERB's own result
-  // is not, because `send()` hands a pattern test nothing. The board here
-  // shares the namespace, so that its creates allocate after the names the
-  // step wrote; it holds none of the listed topics.
-  const olderOne = new Writable<string | undefined>(undefined);
-  const olderTwo = new Writable<string | undefined>(undefined);
-  const olderThree = new Writable<string | undefined>(undefined);
-  const olderTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const olderNames = new Writable<NamesMap>({});
-  const olderTable = namesTable({ names: olderNames });
-  const older = Topics({ names: olderNames });
-
-  const action_file_two_unnamed = action(() => {
-    olderTopics.push(
-      Topic({ title: "Older one", createdAt: 1, shortName: olderOne }),
-    );
-    olderTopics.push(
-      Topic({ title: "Older two", createdAt: 2, shortName: olderTwo }),
-    );
-  });
-  // Before the step runs, neither topic stores a number and the table names
-  // neither.
-  const assert_unnamed_topics_carry_no_name = assert(() =>
-    (olderTopics.get() ?? [])[0]?.shortName === undefined &&
-    (olderTopics.get() ?? [])[1]?.shortName === undefined &&
-    (olderTable ?? []).length === 0
-  );
-  const runs = new Writable<RecordNamesResult[]>([]);
-  const action_backfill = action(() => {
-    runs.push(recordNames(olderTopics, olderNames));
-  });
-  // The step names both topics in the table, in filing order.
-  const assert_backfilled_in_filing_order = assert(() =>
-    Object.keys((olderNames.get() ?? {}) as NamesMap).join(",") === "1,2" &&
-    nameOf(olderTopics.key(0), olderTable ?? []) === "1" &&
-    nameOf(olderTopics.key(1), olderTable ?? []) === "2"
-  );
-  // And each asked topic stored what it was asked for, read through
-  // `TopicDemand`, the board's demand over its topics — which is the
-  // projection `recordNames` itself reads a member's name from, and so the
-  // read that decides which list the run below reports each topic under.
-  const assert_asked_topics_stored_their_numbers = assert(() =>
-    (olderTopics.get() ?? [])[0]?.shortName === "1" &&
-    (olderTopics.get() ?? [])[1]?.shortName === "2"
-  );
-  // What the first run reports, and what it cannot. `assigned` settles the
-  // namespace exactly. Neither topic stored a number when the run read it, so
-  // both were asked and both land under `pending`, which confirms nothing: a
-  // send's effect is invisible to the transaction that makes it. `named` is
-  // empty for that reason and no other, and the later run below is where these
-  // two come back under it.
-  const assert_first_run_reports_what_it_allocated = assert(() =>
-    runs.get().length === 1 &&
-    runs.get()[0]?.assigned?.join(",") === "1,2" &&
-    runs.get()[0]?.named?.length === 0 &&
-    runs.get()[0]?.pending?.join(",") === "1,2"
-  );
-
-  // A create after the backfill continues the sequence rather than restarting
-  // it. The name a create allocates is as real as a backfilled one, and a
-  // topic publishes it whichever way it got there.
-  const action_add_after_backfill = action(() => {
-    older.addTopic.send({ title: "Newer one", agentName: "Sol" });
-  });
-  const action_file_a_late_unnamed = action(() => {
-    olderTopics.push(
-      Topic({ title: "Older three", createdAt: 3, shortName: olderThree }),
-    );
-  });
-  const action_backfill_again = action(() => {
-    recordNames(olderTopics, olderNames);
-  });
-  const assert_backfill_skips_the_named = assert(() =>
-    older.topicCount === 1 &&
-    Object.keys((olderNames.get() ?? {}) as NamesMap).join(",") === "1,2,3,4" &&
-    older.index?.[0]?.title === "Newer one" &&
-    older.index?.[0]?.shortName === "3" &&
-    (olderTopics.get() ?? [])[2]?.shortName === "4" &&
-    // A create adds to the board and not to the list, so the list's third
-    // entry is the topic filed after the create.
-    nameOf(olderNames.key("3"), olderTable ?? []) === "3" &&
-    nameOf(olderTopics.key(2), olderTable ?? []) === "4"
-  );
-  // A later run over a list every topic of which publishes its number: it
-  // allocates nothing, asks nothing, and reports all three under `named` with
-  // `pending` empty. The topic the board created holds `3` and is not on the
-  // list, so the run does not report it. An empty `pending` is the report
-  // that says the list is finished, and it is the one the step can only make
-  // by reading what a topic publishes.
-  const action_backfill_a_third_time = action(() => {
-    runs.push(recordNames(olderTopics, olderNames));
-  });
-  const assert_later_run_reports_them_named = assert(() =>
-    runs.get().length === 2 &&
-    runs.get()[1]?.assigned?.length === 0 &&
-    runs.get()[1]?.named?.join(",") === "1,2,4" &&
-    runs.get()[1]?.pending?.length === 0
-  );
-  // And it stored nothing new: every topic publishes the number it held before
-  // the run, the listed ones in the filing order the list holds them in.
-  const assert_later_run_stores_nothing_new = assert(() =>
-    (olderTopics.get() ?? [])[0]?.shortName === "1" &&
-    (olderTopics.get() ?? [])[1]?.shortName === "2" &&
-    (olderTopics.get() ?? [])[2]?.shortName === "4" &&
-    older.topics?.[0]?.shortName === "3"
-  );
-  const assert_third_backfill_leaves_the_map = assert(() =>
-    Object.keys((olderNames.get() ?? {}) as NamesMap).join(",") === "1,2,3,4" &&
-    (olderTable ?? []).length === 4 &&
-    equals(
-      ((olderNames.get() ?? {}) as NamesMap)["3"] as object,
-      older.topics?.[0] as object,
-    )
-  );
-
-  // The board's own step, over its collection. Every way of filing a topic
-  // numbers it, so what the step finds to do is a namespace that lacks a topic
-  // the collection holds; here the namespace is emptied under two filed
-  // topics. The step names them again in filing order, each by the number it
-  // already stores, so it asks neither for anything: a topic asked for a
-  // number other than its own refuses it, and that refusal would be a runtime
-  // error this file does not expect.
-  const repairNames = new Writable<NamesMap>({});
-  const repair = Topics({ names: repairNames });
-  const action_file_two_on_the_repair_board = action(() => {
-    repair.addTopic.send({ title: "Repair one", agentName: "Sol" });
-    repair.addTopic.send({ title: "Repair two", agentName: "Sol" });
-  });
-  const action_empty_the_repair_namespace = action(() => {
-    repairNames.set({});
-  });
-  // The read of the board's topics is also what the step waits for: it
-  // refuses to run before the query listing them has returned, which
-  // without a reader can still be pending when the step runs.
-  const assert_repair_namespace_is_empty = assert(() =>
-    repair.topicCount === 2 &&
-    (repair.topics ?? []).length === 2 &&
-    Object.keys(repairNames.get() ?? {}).length === 0 &&
-    (repair.namesTable ?? []).length === 0
-  );
-  const action_repair_the_namespace = action(() => {
-    repair.backfillNames.send({ agentName: "Sol" });
-  });
-  const assert_repair_names_the_collection_in_filing_order = assert(() =>
-    Object.keys(repairNames.get() ?? {}).join(",") === "1,2" &&
-    equals(
-      (repairNames.get() ?? {})["1"] as object,
-      repair.topics?.[0] as object,
-    ) &&
-    equals(
-      (repairNames.get() ?? {})["2"] as object,
-      repair.topics?.[1] as object,
-    ) &&
-    repair.namesTable?.[1]?.name === "2" &&
-    repair.index?.[0]?.title === "Repair one" &&
-    repair.index?.[0]?.shortName === "1" &&
-    repair.index?.[1]?.shortName === "2"
-  );
-
-  //
-  // What a topic stores
-  //
-  // Everything above reads a topic's number through a board or a names table.
-  // These reach a topic that has none: the store is its own, and it publishes
-  // what it holds whether or not anything is listing it.
-  //
-
-  // A topic composed with a number and NO board at all: no names table, no
-  // pivot, no mention universe, and no sibling topic in existence. It
-  // publishes the number it holds anyway, which is the whole of what storing
-  // it buys — there is nothing else it could be reading — and renders it.
+  // A topic composed with a number and no board publishes that number and
+  // renders it.
   const loneNumber = new Writable<string | undefined>("7");
   const lone = Topic({ title: "Lone topic", shortName: loneNumber });
   const assert_lone_topic_publishes_its_number = assert(() =>
@@ -440,11 +259,9 @@ export default pattern(() => {
     lone[NAME] === "Lone topic" &&
     hasText(lone[UI], "Lone topic")
   );
-  // And `recordName` is what writes the store, on a topic wired to nothing.
-  // The one case reading the composed cell as well as the publication, which
-  // is what pins the two together: a topic publishes the number its durable
-  // input holds, and a publication drawn from anywhere else would satisfy
-  // every other assertion in this file.
+  // `recordName` writes the store of a topic that has no number. This reads
+  // the composed cell as well as the publication, which holds the two
+  // together: a topic publishes the number its durable input holds.
   const blankNumber = new Writable<string | undefined>(undefined);
   const blank = Topic({ title: "Blank topic", shortName: blankNumber });
   const action_record_on_a_lone_topic = action(() => {
@@ -452,336 +269,139 @@ export default pattern(() => {
   });
   const assert_record_wrote_the_store = assert(() =>
     blankNumber.get() === "5" &&
-    blank.shortName === "5"
+    blank.shortName === "5" &&
+    hasExactText(numberBadge(blank[UI]), "5")
   );
 
-  // The create passes its allocated number into the topic it creates, and the
-  // created topic publishes it — which is the read below, since no cell of
-  // this file's is that topic's input. The topic's REFUSAL of a second number
-  // stands beside it: `recordName` rejects a number disagreeing with one
-  // already stored, so a board-created topic refusing `9` is one that stores
-  // something else. That refusal is counted, not asserted — it is one of this
-  // file's five expected runtime errors, and dropping the pass-through at the
-  // create makes the call succeed and the count fall to four.
-  const madeNames = new Writable<NamesMap>({});
-  const made = Topics({ names: madeNames });
-  const action_make_one = action(() => {
-    made.addTopic.send({ title: "Made topic", agentName: "Sol" });
+  // A topic composed with no `shortName` key at all, so that its durable
+  // argument has no such path. `recordName` gives it a number, which it then
+  // publishes, and it refuses a second one. That refusal is one of the
+  // runtime errors this file expects: a topic that had stored nothing would
+  // accept `9`.
+  const keyless = Topic({ title: "Keyless topic", createdAt: 1 });
+  const action_record_on_a_keyless_topic = action(() => {
+    keyless.recordName.send({ name: "1" });
   });
+  const assert_keyless_topic_is_numbered = assert(() =>
+    keyless.shortName === "1"
+  );
+  const action_offer_the_keyless_topic_another = action(() => {
+    keyless.recordName.send({ name: "9" });
+  });
+  const assert_keyless_topic_keeps_its_number = assert(() =>
+    keyless.shortName === "1"
+  );
+
+  // A topic the board created stores the number the create gave it: it
+  // refuses another number, and its row reads the same number afterwards. The
+  // topic filed through the composer does the same. Each refusal is one of
+  // the runtime errors this file expects, so a create that passed no number
+  // into its topic makes the call succeed and the count fall.
   const action_record_a_second_number = action(() => {
-    madeNames.key("1").resolveAsCell().key("recordName").send({ name: "9" });
+    topicOf(board.topics?.[0])?.key("recordName").send({ name: "9" });
   });
-  const assert_create_allocated_into_the_namespace = assert(() =>
-    Object.keys((madeNames.get() ?? {}) as NamesMap).join(",") === "1" &&
-    nameOf(madeNames.key("1"), made.namesTable ?? []) === "1" &&
-    made.index?.[0]?.shortName === "1"
-  );
-
-  // The browser composer passes its allocated number into the topic too, and
-  // it is a SECOND create path: `submitProfileTopic` and `addTopic` hand
-  // `createNamed` separate callbacks, so a pass-through dropped from one is
-  // not dropped from the other. Read off what the composed topic publishes,
-  // because the composer builds its topic inside the handler and no cell here
-  // is that topic's input; its refusal of a second number stands beside that
-  // read the way the headless create's does.
-  const composerNames = new Writable<NamesMap>({});
-  const composerMentionable = new Writable<TopicDemand[] | Default<[]>>([]);
-  const composerBoard = indexedCollections<{ topics: TopicMirrored }>({
-    topics: {
-      columns: { shortName: "text" },
-      relations: ["mentioned", "mentions"],
-    },
-  });
-  const composerFiled = composerBoard.query<{ shortName: string }>(
-    "SELECT shortName FROM topics",
-  );
-  const composerDraft = new Writable("Composed topic");
-  const composerSubmit = submitProfileTopic({
-    board: composerBoard,
-    mentionable: composerMentionable,
-    names: composerNames,
-    newTitle: composerDraft,
-    profileName: "Ada",
-  });
-  const action_compose_a_topic = action(() => {
-    composerSubmit.send();
-  });
-  const assert_composer_allocated_into_the_namespace = assert(() =>
-    Object.keys(composerNames.get() ?? {}).join(",") === "1" &&
-    (composerFiled.result ?? []).length === 1 &&
-    composerFiled.result?.[0]?.shortName === "1"
-  );
   const action_offer_the_composed_topic_another = action(() => {
-    composerNames.key("1").resolveAsCell().key("recordName").send({
-      name: "9",
-    });
+    topicOf(board.topics?.[2])?.key("recordName").send({ name: "9" });
   });
+  const assert_created_topics_keep_their_numbers = assert(() =>
+    board.index?.[0]?.shortName === "1" &&
+    board.index?.[2]?.shortName === "3" &&
+    (board.index ?? []).length === 4
+  );
 
-  // A write that could not land on one run and lands on the next, which is the
-  // recovery a re-run exists for. The obstruction is real and removable: this
-  // topic opens at a state version no source supports, so `recordName` refuses
-  // before its write like every other verb (`upgradeTopicState`). Repairing the
-  // version is the operator's step, and the next run completes what the first
-  // could not.
+  // A write that cannot land on one call and lands on the next. This topic
+  // opens at a state version no source supports, so `recordName` refuses
+  // before its write as every verb does (`upgradeTopicState`). Once the
+  // version is one the source supports, the same call stores the number.
   const blockedNumber = new Writable<string | undefined>(undefined);
   const blockedVersion = new Writable<number | Default<0>>(99);
-  const blockedTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const blockedNames = new Writable<NamesMap>({});
-  const blockedTable = namesTable({ names: blockedNames });
-  const blockedRuns = new Writable<RecordNamesResult[]>([]);
-  const action_file_a_blocked_topic = action(() => {
-    blockedTopics.push(
-      Topic({
-        title: "Blocked",
-        createdAt: 1,
-        shortName: blockedNumber,
-        topicStateVersion: blockedVersion,
-      }),
-    );
+  const blocked = Topic({
+    title: "Blocked",
+    createdAt: 1,
+    shortName: blockedNumber,
+    topicStateVersion: blockedVersion,
   });
   const action_record_blocked = action(() => {
-    blockedRuns.push(recordNames(blockedTopics, blockedNames));
+    blocked.recordName.send({ name: "1" });
   });
   const assert_blocked_write_did_not_land = assert(() =>
-    blockedRuns.get().length === 1 &&
-    blockedRuns.get()[0]?.assigned?.join(",") === "1" &&
-    blockedTable?.[0]?.name === "1" &&
-    (blockedTopics.get() ?? [])[0]?.shortName === undefined
+    blockedNumber.get() === undefined && blocked.shortName === undefined
   );
   const action_unblock = action(() => {
     blockedVersion.set(TOPIC_STATE_VERSION);
   });
   const assert_rerun_completes_the_write = assert(() =>
-    blockedRuns.get().length === 2 &&
-    blockedRuns.get()[1]?.assigned?.length === 0 &&
-    (blockedTopics.get() ?? [])[0]?.shortName === "1"
+    blockedNumber.get() === "1" && blocked.shortName === "1"
   );
 
-  // A topic the namespace holds only under a key the grammar does not admit —
-  // what a client writing the map over the memory protocol can leave. The
-  // table gives it no row, so it has no name by the lookup every reader has,
-  // and the step numbers it like any other unnumbered topic rather than
-  // skipping it. The foreign entry is left where it is.
-  const foreignNumber = new Writable<string | undefined>(undefined);
-  const foreignNames = new Writable<NamesMap>({});
-  const foreignTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const foreignTable = namesTable({ names: foreignNames });
-  const action_hold_under_a_foreign_key = action(() => {
-    const topic = Topic({
-      title: "Foreign-keyed",
-      createdAt: 1,
-      shortName: foreignNumber,
-    });
-    foreignTopics.push(topic);
-    foreignNames.key("007").set(topic);
+  // `recordName` returns before it writes when the number asked for is the
+  // number stored. A second write of the same string leaves every value it
+  // could be compared against unchanged, so the topic is parked at a state
+  // version no source supports: `upgradeTopicState` refuses such a version,
+  // and `recordName` reaches it only by going on to write. No error
+  // therefore means no write, and this file's count of expected errors has
+  // no room for one here.
+  const settledNumber = new Writable<string | undefined>("1");
+  const settledVersion = new Writable<number | Default<0>>(99);
+  const settled = Topic({
+    title: "Settled",
+    createdAt: 1,
+    shortName: settledNumber,
+    topicStateVersion: settledVersion,
   });
-  const assert_foreign_key_is_no_name = assert(() =>
-    Object.keys(foreignNames.get() ?? {}).join(",") === "007" &&
-    (foreignTable ?? []).length === 0
-  );
-  const action_record_foreign = action(() => {
-    recordNames(foreignTopics, foreignNames);
-  });
-  const assert_foreign_keyed_topic_is_numbered = assert(() =>
-    Object.keys((foreignNames.get() ?? {}) as NamesMap).toSorted().join(",") ===
-      "007,1" &&
-    (foreignTable ?? []).length === 1 &&
-    foreignTable?.[0]?.name === "1" &&
-    (foreignTopics.get() ?? [])[0]?.shortName === "1"
-  );
-
-  // A topic filed before this change existed at all: composed with no
-  // `shortName` key, so its durable argument has no such path, which is what
-  // every topic on the deployed board holds. The step numbers it and asks it
-  // to store what it allocated.
-  //
-  // Nothing here supplies a cell for its number, and that is the case rather
-  // than an oversight — a pre-input topic is exactly one nothing was handed a
-  // cell for. It publishes what the step asked it to store all the same, which
-  // is what the assertion below reads. Its refusal of a SECOND number stands
-  // beside that: `recordName` refuses a number disagreeing with one already
-  // stored, and a topic that stored nothing would accept `9`. That refusal is
-  // one of this file's expected runtime errors, and dropping the step's send
-  // makes the call succeed and the count fall.
-  const preInputNames = new Writable<NamesMap>({});
-  const preInputTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const preInputTable = namesTable({ names: preInputNames });
-  const action_file_a_pre_input_topic = action(() => {
-    preInputTopics.push(Topic({ title: "Pre-input", createdAt: 1 }));
-  });
-  const action_number_the_pre_input_topic = action(() => {
-    recordNames(preInputTopics, preInputNames);
-  });
-  const assert_pre_input_topic_is_numbered = assert(() =>
-    Object.keys(preInputNames.get() ?? {}).join(",") === "1" &&
-    (preInputTable ?? []).length === 1 &&
-    nameOf(preInputTopics.key(0), preInputTable ?? []) === "1" &&
-    (preInputTopics.get() ?? [])[0]?.shortName === "1"
-  );
-  const action_offer_the_pre_input_topic_another = action(() => {
-    preInputTopics.key(0).resolveAsCell().key("recordName").send({ name: "9" });
-  });
-
-  // Two silences, and they belong to different pieces of code. The STEP's is
-  // that `recordNames` sends nothing to a member already publishing the name
-  // it would ask for. The VERB's is that `recordName` returns before it writes
-  // when the number asked for is the number stored. The step's silence is what
-  // stops the verb being reached at all, so a case that only re-runs the step
-  // cannot see the verb's guard; each is driven here on its own.
-  //
-  // Both are seen rather than assumed. A re-write of the same string leaves
-  // every value it could be compared against unchanged, so comparing values
-  // cannot detect one. Parking the topic at a state version no source supports
-  // is what makes a write observable: `upgradeTopicState` refuses such a
-  // version, and `recordName` reaches it only by going on to write. So no
-  // error means no write. Drop the verb's early return and the direct call
-  // below rejects, whichever guard it reaches first; drop the step's skip and
-  // `assert_later_run_reports_them_named` above reds instead.
-  const settledNumber = new Writable<string | undefined>(undefined);
-  const settledVersion = new Writable<number | Default<0>>(
-    TOPIC_STATE_VERSION,
-  );
-  //
-  // No board here: this case drives `recordNames` over the list and the
-  // namespace directly, as the cases above do. The board's own step is the
-  // `repair` board above.
-  const settledNames = new Writable<NamesMap>({});
-  const settledTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const action_file_a_settled_topic = action(() => {
-    settledTopics.push(
-      Topic({
-        title: "Settled",
-        createdAt: 1,
-        shortName: settledNumber,
-        topicStateVersion: settledVersion,
-      }),
-    );
-  });
-  const action_number_the_settled_topic = action(() => {
-    recordNames(settledTopics, settledNames);
-  });
-  const assert_settled_topic_stored_its_number = assert(() =>
-    Object.keys(settledNames.get() ?? {}).join(",") === "1" &&
-    (settledTopics.get() ?? [])[0]?.shortName === "1"
-  );
-  const action_park_the_settled_version = action(() => {
-    settledVersion.set(99);
-  });
-  // The verb asked directly for the number the topic already stores, which is
-  // the call the step no longer makes now that it can see that number. Nothing
-  // else reaches `recordName`'s same-number return: every other `recordName`
-  // in this file names a number its topic does not store.
   const action_offer_the_settled_topic_its_own_number = action(() => {
-    settledTopics.key(0).resolveAsCell().key("recordName").send({ name: "1" });
+    settled.recordName.send({ name: "1" });
   });
   const assert_second_run_wrote_nothing = assert(() =>
-    Object.keys(settledNames.get() ?? {}).join(",") === "1" &&
-    (settledTopics.get() ?? [])[0]?.shortName === "1" &&
+    settledNumber.get() === "1" &&
+    settled.shortName === "1" &&
     settledVersion.get() === 99
   );
 
-  // The number a topic holds is the topic's, not the board's reading of it.
-  // This one stores `9` and the namespace has never heard of it, so the step
-  // allocates `1`, asks for `1`, and the topic refuses: a number is permanent,
-  // and the one it holds is not the one being asked for. A topic that read a
-  // board table for its number would hold `1` here. Each run's refusal is one
-  // of the runtime errors this file expects.
-  const mislabeledNumber = new Writable<string | undefined>("9");
-  const mislabeledTopics = new Writable<TopicDemand[] | Default<[]>>([]);
-  const mislabeledNames = new Writable<NamesMap>({});
-  const mislabeledTable = namesTable({ names: mislabeledNames });
-  const action_file_a_mislabeled_topic = action(() => {
-    mislabeledTopics.push(
-      Topic({ title: "Mislabeled", createdAt: 1, shortName: mislabeledNumber }),
-    );
-  });
-  const action_record_mislabeled = action(() => {
-    recordNames(mislabeledTopics, mislabeledNames);
-  });
-  const assert_mislabeled_keeps_its_own = assert(() =>
-    Object.keys(mislabeledNames.get() ?? {}).join(",") === "1" &&
-    mislabeledTable?.[0]?.name === "1" &&
-    (mislabeledTopics.get() ?? [])[0]?.shortName === "9"
-  );
-
   return {
-    // Five refusals a topic's own verb makes, and each is a case above
-    // working: the board-created topic, the composed topic and the pre-input
-    // topic each declining a second number, the blocked topic before its state
-    // version is repaired, and the mislabeled topic keeping the number it
-    // holds. An exact count, so
-    // a guard that quietly stopped refusing fails here rather than passing on
-    // a silent overwrite — and so does a second run that writes, which the
-    // settled topic's parked version would refuse.
-    expectRuntimeErrors: 5,
+    // Four refusals a topic's own verb makes: the keyless topic, the
+    // board-created topic and the composed topic each declining a second
+    // number, and the blocked topic before its state version is one the
+    // source supports. An exact count, so a guard that stopped refusing fails
+    // here, and so does a same-number call that writes, which the settled
+    // topic's parked version would refuse.
+    expectRuntimeErrors: 4,
     [TESTS]: [
-      { assertion: assert_initial },
+      { assertion: assert_board_starts_unnumbered },
       { assertion: assert_declaration },
       { action: action_add_first },
+      { assertion: assert_first_topic_is_number_one },
       { action: action_add_second },
-      { assertion: assert_allocated_on_create },
-      { assertion: assert_table_names_each_topic },
+      { assertion: assert_counter_holds_the_last_number },
       { assertion: assert_index_rows_carry_the_number },
       { assertion: assert_cards_show_the_number },
       { assertion: assert_universe_rows_carry_the_number },
       { assertion: assert_reads_expand_no_topic },
+      { action: action_compose_a_topic },
+      { action: action_add_after_the_composer },
+      { assertion: assert_numbers_are_dense_across_both_creates },
+      { assertion: assert_names_map_holds_each_topic_under_its_number },
+      { action: action_add_on_the_later_board },
+      { assertion: assert_counter_continues_from_its_start },
       { assertion: assert_solo_topic_has_no_name },
       { assertion: assert_solo_topic_renders_no_badge },
-      { action: action_list_the_held_topic },
-      { action: action_name_the_held_topic },
-      { assertion: assert_named_topic_publishes_its_number },
-      { action: action_file_two_unnamed },
-      { assertion: assert_unnamed_topics_carry_no_name },
-      { action: action_backfill },
-      { assertion: assert_backfilled_in_filing_order },
-      { assertion: assert_asked_topics_stored_their_numbers },
-      { assertion: assert_first_run_reports_what_it_allocated },
-      { action: action_add_after_backfill },
-      { action: action_file_a_late_unnamed },
-      { action: action_backfill_again },
-      { assertion: assert_backfill_skips_the_named },
-      { action: action_backfill_a_third_time },
-      { assertion: assert_third_backfill_leaves_the_map },
-      { assertion: assert_later_run_reports_them_named },
-      { assertion: assert_later_run_stores_nothing_new },
-      { action: action_file_two_on_the_repair_board },
-      { action: action_empty_the_repair_namespace },
-      { assertion: assert_repair_namespace_is_empty },
-      { action: action_repair_the_namespace },
-      { assertion: assert_repair_names_the_collection_in_filing_order },
       { assertion: assert_lone_topic_publishes_its_number },
       { action: action_record_on_a_lone_topic },
       { assertion: assert_record_wrote_the_store },
-      { action: action_make_one },
+      { action: action_record_on_a_keyless_topic },
+      { assertion: assert_keyless_topic_is_numbered },
+      { action: action_offer_the_keyless_topic_another },
+      { assertion: assert_keyless_topic_keeps_its_number },
       { action: action_record_a_second_number },
-      { assertion: assert_create_allocated_into_the_namespace },
-      { action: action_compose_a_topic },
-      { assertion: assert_composer_allocated_into_the_namespace },
       { action: action_offer_the_composed_topic_another },
-      { action: action_file_a_blocked_topic },
+      { assertion: assert_created_topics_keep_their_numbers },
       { action: action_record_blocked },
       { assertion: assert_blocked_write_did_not_land },
       { action: action_unblock },
       { action: action_record_blocked },
       { assertion: assert_rerun_completes_the_write },
-      { action: action_hold_under_a_foreign_key },
-      { assertion: assert_foreign_key_is_no_name },
-      { action: action_record_foreign },
-      { assertion: assert_foreign_keyed_topic_is_numbered },
-      { action: action_file_a_pre_input_topic },
-      { action: action_number_the_pre_input_topic },
-      { assertion: assert_pre_input_topic_is_numbered },
-      { action: action_offer_the_pre_input_topic_another },
-      { action: action_file_a_settled_topic },
-      { action: action_number_the_settled_topic },
-      { assertion: assert_settled_topic_stored_its_number },
-      { action: action_park_the_settled_version },
-      { action: action_number_the_settled_topic },
       { action: action_offer_the_settled_topic_its_own_number },
       { assertion: assert_second_run_wrote_nothing },
-      { action: action_file_a_mislabeled_topic },
-      { action: action_record_mislabeled },
-      { assertion: assert_mislabeled_keeps_its_own },
     ],
   };
 });

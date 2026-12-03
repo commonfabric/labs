@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 
-import type { FabricPlainObject } from "@commonfabric/api";
+import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
 import { linkRefFrom } from "@commonfabric/data-model/cell-rep";
 import { isPlainObject } from "@commonfabric/js-values/types";
@@ -14,6 +14,7 @@ import {
   type MemoryProtocolFlags,
   type ServerMessage,
   type SetOperation,
+  toDocumentPath,
 } from "../../v2.ts";
 import { connect, type Transport } from "../../v2/client.ts";
 import {
@@ -36,6 +37,7 @@ class CapabilityServer extends Server {
     return {
       ...super.memoryProtocolFlags(),
       commitLabelTableV1: this.advertised === true,
+      groupedCommitReadsV1: this.advertised === true,
       syncLabelTableV1: false,
     };
   }
@@ -434,7 +436,14 @@ describe("commit-label-negotiation", () => {
         );
         const commit: ClientCommit = deepFreeze({
           localSeq: 1,
-          reads: { confirmed: [], pending: [] },
+          reads: {
+            confirmed: ["first", "second", "third"].map((field) => ({
+              id: "of:donuts",
+              seq: 0,
+              path: toDocumentPath(["value", field]),
+            })),
+            pending: [],
+          },
           operations: [
             { op: "set", id: "of:donuts", value: document(1) },
             schemaOperation(),
@@ -467,6 +476,8 @@ describe("commit-label-negotiation", () => {
           );
           expect(client.serverFlags?.commitLabelTableV1).toBe(false);
           expect(wire.commits).toHaveLength(2);
+          expect(wire.commits[0].groupedReads).toBe(true);
+          expect(Object.hasOwn(wire.commits[1], "groupedReads")).toBe(false);
           const frames = acknowledgments(wire.messages);
           expect(frames).toHaveLength(2);
           expect(Object.hasOwn(frames[0], "labelTable")).toBe(true);
@@ -580,6 +591,69 @@ describe("commit-label-negotiation", () => {
       }
     });
   }
+
+  it("preserves a commit encoding error when its reads are grouped", async () => {
+    const server = new CapabilityServer({
+      ...testSessionOpenServerOptions,
+      store: new URL("memory://grouped-read-encoding"),
+    });
+    const wire = transportFor(server);
+    const client = await connect({ transport: wire.transport });
+    try {
+      const value: FabricValue[] = [];
+      value.push(value);
+      await expect(client.request({
+        type: "transact",
+        requestId: "encoding-error",
+        commit: {
+          operations: [{ op: "set", id: "of:doc", value: { value } }],
+          reads: {
+            confirmed: ["a", "b"].map((field) => ({
+              id: "of:doc",
+              seq: 0,
+              path: [field],
+            })),
+            pending: [],
+          },
+        },
+      })).rejects.toThrow("Circular reference detected during encoding");
+      expect(wire.commits).toHaveLength(0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("refuses an oversized logical read set before sending a grouped commit", async () => {
+    const server = new CapabilityServer({
+      ...testSessionOpenServerOptions,
+      store: new URL("memory://grouped-read-limit"),
+    });
+    const wire = transportFor(server);
+    const client = await connect({ transport: wire.transport });
+    try {
+      const session = await client.mount(
+        "did:key:read-limit",
+        {},
+        testSessionOpenAuthFactory,
+      );
+      const prefix = Array<string>(62_500).fill("x");
+      const confirmed = Array.from({ length: 16 }, (_, i) => ({
+        id: "of:donuts" as const,
+        seq: 0,
+        path: toDocumentPath([...prefix, String(i)]),
+      }));
+      await expect(session.transact({
+        localSeq: 1,
+        reads: { confirmed, pending: [] },
+        operations: [],
+      })).rejects.toMatchObject({ name: "MessageTooLargeError" });
+      expect(wire.commits).toHaveLength(0);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 
   it("compacts before transport validation when inline metadata exceeds the routed node cap", async () => {
     const server = new CapabilityServer({

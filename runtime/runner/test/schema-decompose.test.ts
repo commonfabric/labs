@@ -93,6 +93,45 @@ describe("schema-decompose", () => {
     });
   });
 
+  describe("SchemaNotDecomposableError", () => {
+    describe("constructor()", () => {
+      it("says the reason in its message and holds it as `reason`", () => {
+        const error = new SchemaNotDecomposableError("a `$id` is present");
+        expect(error.message).toBe(
+          "Schema cannot be decomposed: a `$id` is present",
+        );
+        expect(error.reason).toBe("a `$id` is present");
+        expect(error.name).toBe("SchemaNotDecomposableError");
+      });
+    });
+
+    describe("instance members", () => {
+      describe("withoutStack()", () => {
+        it("returns another error of the same class, message and reason", () => {
+          const error = new SchemaNotDecomposableError("a `$id` is present");
+          const copy = error.withoutStack();
+          expect(copy).not.toBe(error);
+          expect(copy).toBeInstanceOf(SchemaNotDecomposableError);
+          expect(copy.message).toBe(error.message);
+          expect(copy.reason).toBe(error.reason);
+        });
+
+        it("returns an error whose stack names no frame", () => {
+          const copy = new SchemaNotDecomposableError("a `$id` is present")
+            .withoutStack();
+          expect(copy.stack).not.toContain("\n    at ");
+        });
+
+        it("leaves the frames later errors record as they were", () => {
+          const limit = Error.stackTraceLimit;
+          new SchemaNotDecomposableError("a `$id` is present").withoutStack();
+          expect(Error.stackTraceLimit).toBe(limit);
+          expect(new Error("later").stack).toContain("\n    at ");
+        });
+      });
+    });
+  });
+
   describe("decomposeSchema()", () => {
     it("turns a schema without `$defs` into a single document", () => {
       const schema: JSONSchemaObj = {
@@ -416,6 +455,31 @@ describe("schema-decompose", () => {
       })();
       expect(first).toBeInstanceOf(SchemaNotDecomposableError);
       expect(() => decomposeSchema(schema)).toThrow(first as Error);
+    });
+
+    it("keeps a refusal that records no frame of the call that first met it", () => {
+      const schema = internSchema({
+        type: "object",
+        properties: { y: { $id: "https://example.invalid/y", type: "string" } },
+      });
+      const thrown = () => {
+        try {
+          decomposeSchema(schema);
+        } catch (error) {
+          return error as SchemaNotDecomposableError;
+        }
+        throw new Error("the schema was decomposed");
+      };
+      const first = thrown();
+      const second = thrown();
+      // The first throw says where it was met; the one kept does not, and is
+      // the one every later call throws.
+      expect(first.stack).toContain("\n    at ");
+      expect(second).not.toBe(first);
+      expect(second.stack).not.toContain("\n    at ");
+      expect(second.message).toBe(first.message);
+      expect(second.reason).toBe(first.reason);
+      expect(thrown()).toBe(second);
     });
 
     it("throws for a pre-existing external ref with no document resolver", () => {

@@ -1,21 +1,29 @@
 /**
  * The tests held back as flaky, as JSON, for an agent or a script setting
- * out to fix one. It reports what the test selection page's flaky table
- * shows, and the runs each test disagreed across, from the newest manifest
- * the tiles are already reading, so a request costs no GitHub requests.
+ * out to fix one, and the requests by which an agent that has fixed one
+ * says so (`flaky-fixes.ts`). It reports what the test selection page's
+ * flaky table shows, and the runs each test disagreed across, from the
+ * newest manifest the tiles are already reading, and asks GitHub only about
+ * the failures of marked tests.
  *
  * Following the dashboard's values (README.md): it names tests and runs,
  * never people. A run made on a workstation is reported by where it was
  * made alone.
  */
 
+import { z } from "zod";
+
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import type {
-  CiJob,
-  Manifest,
-  SeenRun,
+import {
+  type CiJob,
+  type Manifest,
+  type SeenRun,
+  type TestFailure,
+  type TestIdentity,
+  testIdentityKey,
 } from "@commonfabric/test-support/records";
 import { REPO } from "./config.ts";
+import type { FixState, FixStates, FlakyFixes } from "./flaky-fixes.ts";
 import { collectionSub } from "./test-selection-history.ts";
 import {
   FLAKE_EXCLUSION_FALLBACK,
@@ -27,6 +35,14 @@ import {
 
 /** Where the flaky tests are served. */
 export const FLAKY_TESTS_JSON_PATH = "/test-selection/flaky.json";
+
+/** Where a test is marked as fixed, and where a mark is withdrawn. */
+export const FLAKY_FIXES_PATH = "/test-selection/flaky/fixes";
+
+/** Where a commit is opened on GitHub. */
+export function commitUrl(commit: string, repo = REPO): string {
+  return `https://github.com/${repo}/commit/${encodeURIComponent(commit)}`;
+}
 
 /** Where a job's run attempt is opened on GitHub. */
 export function runUrl(ci: CiJob, repo = REPO): string {
@@ -47,16 +63,68 @@ function runJson(run: SeenRun, repo: string) {
   };
 }
 
-/** The body for one manifest, or for a store holding none. */
+/** One failure, with the run it was seen in. */
+function failureJson(failure: TestFailure, repo: string) {
+  return {
+    day: failure.day,
+    commit: failure.commit,
+    seed: failure.seed ?? null,
+    failed: runJson(failure.failed, repo),
+  };
+}
+
+/** What became of the fix a test is marked with, or `null` for no mark. */
+function fixJson(fix: FixState | undefined, repo: string) {
+  if (fix === undefined) return null;
+  return {
+    commit: fix.commit,
+    url: commitUrl(fix.commit, repo),
+    markedAt: fix.markedAt,
+    status: fix.status,
+    failure: fix.failure === undefined ? null : failureJson(fix.failure, repo),
+  };
+}
+
+/** The four parts of a test's identity. */
+function namesJson(test: TestIdentity) {
+  return {
+    kind: test.k,
+    member: test.s,
+    name: test.n,
+    variant: test.v ?? null,
+  };
+}
+
+/**
+ * What a reader of the tests, who may hold nothing else, is told of marking
+ * the ones that have been fixed.
+ */
+const MARKING = "A test whose `fix.status` is `tentative` is already fixed. " +
+  "Once your fix of a test has merged, send a PUT to " +
+  `${FLAKY_FIXES_PATH} on this host, with the JSON body ` +
+  '{"commit": "<full hash of the commit on main>", "tests": [<entries of ' +
+  "`tests`>]}, so that the dashboard stops asking for it to be fixed. " +
+  '"Marking a flaky test as fixed" in dashboard/README.md of ' +
+  `${REPO} has the details.`;
+
+/**
+ * The body for one manifest, or for a store holding none, with the fix each
+ * test is marked with.
+ */
 export function flakyTestsJson(
   manifest: Manifest | undefined,
   now: number,
   repo = REPO,
+  fixes: FixStates = new Map(),
 ) {
   const generatedAt = new Date(now).toISOString();
-  if (manifest === undefined) return { generatedAt, manifest: null, tests: [] };
+  const marking = MARKING;
+  if (manifest === undefined) {
+    return { generatedAt, marking, manifest: null, tests: [] };
+  }
   return {
     generatedAt,
+    marking,
     manifest: {
       commit: manifest.commit,
       generatedAt: manifest.generatedAt,
@@ -72,10 +140,7 @@ export function flakyTestsJson(
       ),
     },
     tests: flakyTests(manifest).map(({ withheld, entry }) => ({
-      kind: withheld.test.k,
-      member: withheld.test.s,
-      name: withheld.test.n,
-      variant: withheld.test.v ?? null,
+      ...namesJson(withheld.test),
       suite: withheld.suite,
       unit: entry?.unit ?? null,
       flakeShare: entry?.flakeRate ?? null,
@@ -83,19 +148,20 @@ export function flakyTestsJson(
       runs: entry?.flakeEvidence?.runs ?? null,
       lastFailure: entry?.lastFailure ?? null,
       lastRun: entry?.lastRun ?? null,
+      fix: fixJson(fixes.get(testIdentityKey(withheld.test)), repo),
       // Newest first, which is the order someone fixing the test opens
       // them in.
       disagreements: (entry?.disagreements ?? []).toReversed().map((
         held,
       ) => ({
-        day: held.day,
-        commit: held.commit,
-        seed: held.seed ?? null,
-        failed: runJson(held.failed, repo),
+        ...failureJson(held, repo),
         passed: held.passed === undefined
           ? null
           : runJson(held.passed, repo),
       })),
+      mainFailures: (entry?.mainFailures ?? []).toReversed().map((held) =>
+        failureJson(held, repo)
+      ),
     })),
   };
 }
@@ -104,15 +170,111 @@ export function flakyTestsJson(
 export async function flakyTestsResponse(
   read: ManifestReader,
   clock: () => number,
+  fixes: FlakyFixes,
 ): Promise<Response> {
   const headers = { "cache-control": "no-store" };
   try {
-    return Response.json(flakyTestsJson(await read(), clock()), { headers });
+    const manifest = await read();
+    return Response.json(
+      flakyTestsJson(
+        manifest,
+        clock(),
+        REPO,
+        manifest && await fixes.states(manifest),
+      ),
+      { headers },
+    );
   } catch (error) {
     console.error("flaky tests json:", describeFailure(error));
     return Response.json({
       generatedAt: new Date(clock()).toISOString(),
       error: collectionSub(error),
     }, { status: 503, headers });
+  }
+}
+
+/** A test as `flaky.json` gives it, of which the other fields are ignored. */
+const testSchema = z.object({
+  kind: z.string(),
+  member: z.string(),
+  name: z.string(),
+  variant: z.string().nullish(),
+}).transform(({ kind, member, name, variant }): TestIdentity => ({
+  k: kind,
+  s: member,
+  n: name,
+  ...(variant == null ? {} : { v: variant }),
+}));
+
+const withdrawalSchema = z.object({ tests: z.array(testSchema).min(1) });
+
+const markingSchema = withdrawalSchema.extend({
+  commit: z.string().regex(/^[0-9a-f]{40}$/, "must be a full commit hash"),
+});
+
+/**
+ * Marks tests as fixed (`PUT`) or withdraws their marks (`DELETE`). A browser
+ * sends another site's page neither method without this server's permission,
+ * which it does not give. All of the tests a request names are marked, or
+ * none is.
+ */
+export async function flakyFixesResponse(
+  request: Request,
+  read: ManifestReader,
+  clock: () => number,
+  fixes: FlakyFixes,
+): Promise<Response> {
+  const headers = { "cache-control": "no-store" };
+  const refuse = (status: number, error: string, more: object = {}) =>
+    Response.json({ error, ...more }, { status, headers });
+  if (request.method !== "PUT" && request.method !== "DELETE") {
+    return new Response("Method not allowed", {
+      status: 405,
+      headers: { allow: "PUT, DELETE" },
+    });
+  }
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return refuse(400, "Expected a JSON request body.");
+  }
+  try {
+    if (request.method === "DELETE") {
+      const parsed = withdrawalSchema.safeParse(body);
+      if (!parsed.success) return refuse(400, z.prettifyError(parsed.error));
+      await fixes.withdraw(parsed.data.tests);
+      return new Response(null, { status: 204 });
+    }
+    const parsed = markingSchema.safeParse(body);
+    if (!parsed.success) return refuse(400, z.prettifyError(parsed.error));
+    const { tests, commit } = parsed.data;
+    const manifest = await read();
+    const held = new Set(
+      (manifest === undefined ? [] : flakyTests(manifest)).map((
+        { withheld },
+      ) => testIdentityKey(withheld.test)),
+    );
+    const unheld = tests.filter((test) => !held.has(testIdentityKey(test)));
+    if (manifest === undefined || unheld.length > 0) {
+      return refuse(404, "Only a test held back as flaky can be marked.", {
+        tests: unheld.map(namesJson),
+      });
+    }
+    if (!await fixes.isOnMain(commit)) {
+      return refuse(409, "The commit is not on `main`.");
+    }
+    await fixes.mark(tests, commit, manifest);
+    const marked = new Set(tests.map(testIdentityKey));
+    const states = new Map(
+      [...await fixes.states(manifest)].filter(([key]) => marked.has(key)),
+    );
+    const { tests: all } = flakyTestsJson(manifest, clock(), REPO, states);
+    return Response.json({ tests: all.filter(({ fix }) => fix !== null) }, {
+      headers,
+    });
+  } catch (error) {
+    console.error("flaky fixes:", describeFailure(error));
+    return refuse(503, "temporarily unavailable");
   }
 }

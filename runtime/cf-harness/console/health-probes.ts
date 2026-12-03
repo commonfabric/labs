@@ -16,6 +16,7 @@ import {
   type RunscSandboxConfig,
 } from "../src/sandbox/runsc.ts";
 import type { SandboxPlatform } from "../src/sandbox/types.ts";
+import type { HarnessCredentialStatus } from "../src/auth/types.ts";
 import {
   type ConsoleHealthFact,
   type ConsoleHealthProbe,
@@ -1126,4 +1127,60 @@ export const consolePatternIndexHealthProbes = (
       },
     };
   });
+};
+
+/**
+ * Observes the Codex credential a console's turns are bound to, as `read`
+ * returns its status from the store at `storePath`. The console refuses a task
+ * while the credential is not connected and takes the next one once it is, so
+ * the remedy the row names needs no restart.
+ */
+export const consoleCodexAuthHealthProbe = (
+  read: () => Promise<HarnessCredentialStatus>,
+  storePath: string,
+): ConsoleHealthProbe => {
+  const fact: ConsoleHealthFact = {
+    id: "model.auth",
+    group: "model",
+    label: "Model Authentication",
+    value: "not checked",
+    source: "harness credential store",
+    detail: storePath,
+  };
+  return {
+    id: fact.id,
+    initial: [fact],
+    unavailable: (checkedAt, error) => [{
+      ...fact,
+      state: "unknown",
+      checkedAt,
+      value: "not verified",
+      reason: `The credential store could not be read: ${
+        describeFailure(error)
+      }`,
+    }],
+    read: async () => {
+      const status = await read();
+      const checkedAt = new Date().toISOString();
+      if (status.status === "connected") {
+        return [{
+          ...fact,
+          state: "ok",
+          checkedAt,
+          value: "cf-harness-local-store connected",
+        }];
+      }
+      return [{
+        ...fact,
+        state: "failed",
+        checkedAt,
+        value: `cf-harness-local-store ${status.status}`,
+        reason: status.status === "disconnected"
+          ? "The store holds no Codex credential for the console, so the console refuses each task."
+          : `The stored Codex credential must be reconnected (${status.reason}), so the console refuses each task.`,
+        remedy:
+          "Run `cf-harness auth login openai-codex`; the next task uses the credential without a restart.",
+      }];
+    },
+  };
 };
