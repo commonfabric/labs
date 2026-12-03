@@ -2679,18 +2679,11 @@ clause that also offers a principal answers to the ceiling alone, and one
 bearing the read-failed marker stays withheld. The caveat stays on the label:
 admission is not discharge.
 
-The policy may also admit one person's account data from any site:
-`--admit-account-data-of <did>`, given only with a `--max-confidentiality` that
-person's own `User` clause fits, so the run is one that reads for them. A clause
-made up of `web-account-data` resources alone, each with that person as its
-subject and whatever site its scope names, is admitted beside the ceiling. That
-is what a session of agent browsing labels the person's state on a site once the
-session may hold it (`webAccountDataAtom`). A clause of another person's account
-data, or one that offers the person's account data beside a principal, another
-person's data or a caveat, answers to the ceiling alone, and the resource stays
-on the label. A read ceiling's clauses are matched atom for atom
-(`atomsOutsideCeiling`), so a ceiling cannot name "account data at any site";
-the observation policy is where that admission lives.
+The policy admits no account data. A session of agent browsing labels the
+person's state on a site `anyOf(User(<person>), web-account-data)`, so a ceiling
+that names that person as a `User` principal admits it by its `User`
+alternative, and a clause of `web-account-data` resources alone answers to the
+ceiling like any other clause.
 
 The harness's other measurements against the ceiling apply the same policy: a
 browser host's page, a frame `view_image` loads, an image review's parent
@@ -2700,11 +2693,10 @@ frame's `sourceLabel`, the referent's label joined into the browser session's).
 The policy changes nothing the session's runtime reads, since cells and queries
 are bounded by the ceiling alone. A run manifest's ceiling and a loom
 read-ceiling record admit nothing beside their clauses, so meeting either leaves
-no kind and no account data admitted. The kinds are recorded in
-`fabricSessionCfc` as `readCaveatKinds` and the person as `readAccountDataOf`; a
-resume under other kinds or another person, or none, is refused like one under
-another ceiling, and a delegated child runs under its parent's policy. What a
-tool call may do does not depend on the policy: its effect and the task's
+no kind admitted. The kinds are recorded in `fabricSessionCfc` as
+`readCaveatKinds`; a resume under other kinds, or none, is refused like one
+under another ceiling, and a delegated child runs under its parent's policy.
+What a tool call may do does not depend on the policy: its effect and the task's
 prompt-slot binding decide that, so writes, external deliveries and unknown
 effects still need a direct command under the enforce modes.
 

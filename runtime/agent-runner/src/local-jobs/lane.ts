@@ -309,22 +309,17 @@ const foreignSpacesOf = async (
  * job's identity in its space, as the Fabric lane resolves it, with nothing
  * narrower requested, and the observation policy the profile grants beside
  * it. A profile that admits unscreened data admits both caveats on text
- * someone else wrote, the unscreened and the prompt-influence kinds; one that
- * admits account data admits the person's own from any site. The person is
- * the identity the ceiling is for, `User(identity)`, and a job whose context
- * names someone else (`personOf`) is admitted no account data.
+ * someone else wrote, the unscreened and the prompt-influence kinds.
  */
 const fabricReadOf = async (
   fabric: LocalJobFabric,
-  request: LocalJob["request"],
   options: Pick<LocalJobLaneOptions, "readSpaceAcl" | "report">,
 ): Promise<
-  Pick<HarnessJobFabric, "maxConfidentiality" | "caveatKinds" | "accountDataOf">
+  Pick<HarnessJobFabric, "maxConfidentiality" | "caveatKinds">
 > => {
   const requester = (await Identity.fromPkcs8(
     await Deno.readFile(fabric.identityKeyPath),
   )).did();
-  const named = personOf(request.context);
   return {
     maxConfidentiality: await agentRunObservationCeiling(
       {
@@ -346,10 +341,6 @@ const fabricReadOf = async (
           CFC_CONCEPT_KIND.PromptInfluence,
         ],
       }
-      : {}),
-    ...(fabric.admitsAccountData === true &&
-        (named === undefined || named === requester)
-      ? { accountDataOf: requester }
       : {}),
   };
 };
@@ -462,7 +453,7 @@ export const localJobSpecOf = async (
       host: fabric.host,
       space: fabric.space,
       identityKeyPath: fabric.identityKeyPath,
-      ...await fabricReadOf(fabric, request, options),
+      ...await fabricReadOf(fabric, options),
       inputs: { ...runRequest.inputs },
       ...await foreignSpacesOf(fabric, request),
     },

@@ -149,7 +149,6 @@ Options:
   --fabric-cfc-posture <name>          max-enforcement runtime posture
   --max-confidentiality <json>         Fabric read ceiling, using the batch CLI's grammar
   --admit-caveat-kinds <json>          Caveat kinds observed beside that ceiling, as in the batch CLI
-  --admit-account-data-of <did>        The person whose account data is observed beside it, as in the batch CLI
   --help                              Print this help text to stderr
 
 Environment:

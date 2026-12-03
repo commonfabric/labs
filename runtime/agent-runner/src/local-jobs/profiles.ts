@@ -209,16 +209,6 @@ export interface LocalJobFabric {
    * Its acts stay gated as any job's are. Absent otherwise.
    */
   admitsUnscreened?: true;
-
-  /**
-   * `true` when a job may observe the person's own account data from a site
-   * they browsed signed in to: the job's observation policy admits a clause
-   * of `web-account-data` resources, on any site, whose subject is the
-   * person the job's identity is, beside its read ceiling. Never another
-   * person's. The label stays on what the job observes, and its acts stay
-   * gated as any job's are. Absent otherwise.
-   */
-  admitsAccountData?: true;
 }
 
 /** The profiles a host file names, by name. */
@@ -588,8 +578,10 @@ const fabricOf = (
   fail: (what: string) => never,
 ): LocalJobFabric => {
   if (!isObjectNotArray(value)) fail("`fabric` must be an object");
-  const { host, space, identityKeyPath, admitsUnscreened, admitsAccountData } =
-    value as Record<string, unknown>;
+  const { host, space, identityKeyPath, admitsUnscreened } = value as Record<
+    string,
+    unknown
+  >;
   if (!isUrl(host)) fail("`fabric.host` must be a URL");
   if (typeof space !== "string" || space === "") {
     fail("`fabric.space` must name a space");
@@ -600,17 +592,11 @@ const fabricOf = (
   if (admitsUnscreened !== undefined && typeof admitsUnscreened !== "boolean") {
     fail("`fabric.admitsUnscreened` must be true or false");
   }
-  if (
-    admitsAccountData !== undefined && typeof admitsAccountData !== "boolean"
-  ) {
-    fail("`fabric.admitsAccountData` must be true or false");
-  }
   return {
     host: host as string,
     space: space as string,
     identityKeyPath: identityKeyPath as string,
     ...(admitsUnscreened === true ? { admitsUnscreened } : {}),
-    ...(admitsAccountData === true ? { admitsAccountData } : {}),
   };
 };
 

@@ -1312,27 +1312,3 @@ Where the implementation departs from that text:
 specification", lists those and the departures of the components outside this
 repository.
 
-Outside a run that browses, a harness run's observation policy may admit the
-person's account data from any site beside its read ceiling
-(`clausesOutsideObservationBound` in `runtime/cf-harness/src/cfc-observation-policy.ts`):
-a clause made up of `web-account-data` resources alone, each with that person
-as its subject, where the run is given the person (`--admit-account-data-of`)
-and its ceiling admits that person's own `User` clause. The agent runner gives
-it to a local job whose profile sets `fabric.admitsAccountData`, naming the
-identity the job's ceiling is for. §18.3 lets an observation policy admit
-caveat kinds and says nothing of resources, so this admits more than the pinned
-text: the person's account data reaches a job whose ceiling does not name it.
-The resource stays on the label, a clause naming anything beside the person's
-account data answers to the ceiling, and a run given no person admits none.
-A browsing run labels the account data it reads with the person's `User`
-alternative beside the resource, which that person's ceiling admits without
-this policy; the policy admits clauses stored in the standalone form.
-The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
-open and unruled, which adds this case and an observation fit in pseudocode to
-§18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same
-data at every site. #117 also has a delegated child name only its parent's
-person, which holds here because a child is given its parent's fabric session
-whole. Where the implementation departs from #117: a run with no read ceiling
-admits every clause, the read-failed marker's included, where #117 never
-admits that marker; §18.3 already has every agent-kernel node declare a
-ceiling, and a run given a person must have one.

@@ -288,7 +288,6 @@ const CLI_STRING_FLAGS = [
   "fabric-cfc-posture",
   "max-confidentiality",
   "admit-caveat-kinds",
-  "admit-account-data-of",
   "space-db",
   "pattern-index-url",
   "pattern-index-origin",
@@ -822,11 +821,6 @@ Options:
                                 URIs. A host's answer whose every clause the
                                 ceiling or a listed kind admits reaches the
                                 model; needs --max-confidentiality
-  --admit-account-data-of <did> The person whose account data, from any site,
-                                the run observes beside its read ceiling: a
-                                clause of web-account-data resources with this
-                                subject is admitted; needs --max-confidentiality
-                                naming the person as a User principal
   --space-db <path>             The space database the run's per-cell label
                                 snapshot reads. Give it when this run's working
                                 directory shares no ancestor with the server's,
