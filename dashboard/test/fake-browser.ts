@@ -33,6 +33,17 @@ import type { Clip } from "../runner-gl.ts";
 /** A shape on a 2D context's path. */
 export type Shape =
   | { readonly kind: "circle"; readonly x: number; readonly y: number; readonly r: number }
+  /** A whole circle drawn backwards, which cuts a hole in a nonzero fill. */
+  | { readonly kind: "hole"; readonly x: number; readonly y: number; readonly r: number }
+  /** A part of a circle, from angle `from` to angle `to`. */
+  | {
+    readonly kind: "arc";
+    readonly x: number;
+    readonly y: number;
+    readonly r: number;
+    readonly from: number;
+    readonly to: number;
+  }
   | {
     readonly kind: "box";
     readonly x: number;
@@ -298,14 +309,15 @@ class Browser {
   }
 }
 
-/** A `Path2D` that keeps its circles. */
+/** A `Path2D` that keeps its circles, its holes, and its parts of circles. */
 class FakePath2D {
   readonly shapes: Shape[] = [];
 
   moveTo(_x: number, _y: number): void {}
 
-  arc(x: number, y: number, r: number): void {
-    this.shapes.push({ kind: "circle", x, y, r });
+  arc(x: number, y: number, r: number, from = 0, to = 2 * Math.PI, backwards = false): void {
+    if (Math.abs(to - from) < 2 * Math.PI) this.shapes.push({ kind: "arc", x, y, r, from, to });
+    else this.shapes.push({ kind: backwards ? "hole" : "circle", x, y, r });
   }
 
   closePath(): void {}

@@ -237,6 +237,35 @@ describe("BallRenderer", () => {
           ]);
         });
 
+        it("fills each generation's pattern: a ring, a half, and two quarters, the last two with a rim", () => {
+          const { canvas, balls } = renderer();
+          for (const generation of [0, 1, 2, 3, 4]) balls.add(10 + 20 * generation, 40, 10, RED, generation, null);
+          balls.add(10, 70, 1, RED, 2, null);
+          balls.draw(100, 80, 1);
+          const at = (x: number, y = 40, r = 10) => ({ x, y, r });
+          const left = { from: Math.PI / 2, to: Math.PI * 3 / 2 };
+          const topLeft = { from: Math.PI, to: Math.PI * 3 / 2 };
+          const bottomRight = { from: 0, to: Math.PI / 2 };
+          expect(context2dOf(canvas).marks.flatMap((mark) => mark.kind === "fill" ? mark.shapes : [])).toEqual([
+            { kind: "circle", ...at(10) },
+            { kind: "circle", ...at(30) },
+            { kind: "hole", ...at(30, 40, 5) },
+            { kind: "circle", ...at(50) },
+            { kind: "hole", ...at(50, 40, 8) },
+            { kind: "arc", ...at(50), ...left },
+            ...[70, 90].flatMap((x) => [
+              { kind: "circle", ...at(x) },
+              { kind: "hole", ...at(x, 40, 8) },
+              { kind: "arc", ...at(x), ...topLeft },
+              { kind: "arc", ...at(x), ...bottomRight },
+            ]),
+            // A ball too small for a ring a pixel wide has a ring half its radius.
+            { kind: "circle", ...at(10, 70, 1) },
+            { kind: "hole", ...at(10, 70, 0.5) },
+            { kind: "arc", ...at(10, 70, 1), ...left },
+          ]);
+        });
+
         it("clears what it drew before, drawing only what was added since, at the scale it is given", () => {
           const { canvas, balls } = renderer();
           balls.add(30, 40, 15, RED, 0, null);
