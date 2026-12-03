@@ -591,11 +591,19 @@ describe("browsing tools", () => {
       const before = await snapshot();
       host.setFrames(name, ["https://idp.example"]);
       const withheld = [await answer(), await snapshot()];
+      const framed = sessions.contentConfidentialityOf(
+        sessions.session(name)!,
+        undefined,
+      );
       host.setFrames(name, ["https://ads.example"]);
       await sessions.perform(name, { action: "get", kind: "url" });
       const after = await snapshot();
 
       expect(before).toMatchObject({ status: "ok" });
+      // The frame's content is the person's account data on its own site.
+      expect(framed).toContainEqual(
+        webAccountDataConfidentiality(PERSON, "https://idp.example"),
+      );
       // That it is withheld carries the session's label, and not the frame's.
       const cfc = {
         observedLabel: {
