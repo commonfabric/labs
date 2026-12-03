@@ -1291,10 +1291,12 @@ export function foldObservations(
   const crowds = context.crowds;
   const lastMainOf = new Map<string, MainOutcomes>();
   // One run object for each job, rather than one for each observation the
-  // context remembers.
-  const runs = new Map<CiJob | NewRealTestFailurePlace, SeenRun>();
+  // context remembers. A job is found by what it names, since a batch
+  // replayed from disk gives each observation its own copy of its job.
+  const runs = new Map<string, SeenRun>();
   const sharedRun = (observation: Observation): SeenRun => {
-    const job = observation.ci ?? observation.place;
+    const { place, ci } = observation;
+    const job = JSON.stringify([place, ci?.runId, ci?.runAttempt, ci?.job]);
     let run = runs.get(job);
     if (run === undefined) {
       run = runOfObservation(observation);

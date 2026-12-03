@@ -268,6 +268,32 @@ describe("score", () => {
       expect(back.failures.get("k a")?.length).toBe(1);
     });
 
+    it("stores one run for each job, however many copies of it its observations carry", () => {
+      // A batch replayed from disk gives each observation its own copy of
+      // its job, equal to every other observation's of the same job.
+      const second = { ...TEST, n: "space > reads a fact" };
+      const storedRuns = (first: CiJob, other: CiJob) => {
+        const context = emptyContext();
+        foldObservations([
+          saw("pass", { test: TEST, ci: { ...first } }),
+          saw("pass", { test: second, ci: { ...other } }),
+        ], { prior: holding([TEST, second]), context });
+        return serializeContext(context).outcomesAtCommit.map(([, seen]) =>
+          seen.runs
+        );
+      };
+      const job = { runId: "7", runAttempt: 1, job: "Test (1/8)" };
+      const retried = { ...job, runAttempt: 2 };
+      const sibling = { ...job, job: "Test (2/8)" };
+      expect(storedRuns(job, job)).toEqual([[{ place: "main", ci: job }]]);
+      for (const other of [retried, sibling]) {
+        expect(storedRuns(job, other)).toEqual([[
+          { place: "main", ci: job },
+          { place: "main", ci: other },
+        ]]);
+      }
+    });
+
     it("keeps a failure the default branch explained as explained", () => {
       const context = emptyContext();
       context.failures.set("k", [
