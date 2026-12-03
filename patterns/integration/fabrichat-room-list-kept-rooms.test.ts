@@ -241,7 +241,13 @@ describe("fabrichat-room-list-kept-rooms", () => {
         await closeMember(ada);
       }
       const client = await fabric.bootClient({ person: owner });
-      const rows = await fabric.listRooms(client, ROOMS + 3);
+      // A client that runs the manager itself can list the rooms as an
+      // earlier client left them before it lists the new one.
+      const rows = await fabric.listRooms(
+        client,
+        ROOMS + 3,
+        (row) => row.counterpart === carol.did(),
+      );
       return {
         carol: carol.did(),
         profile,
