@@ -532,6 +532,30 @@ describe("RuntimeClient", () => {
     });
   });
 
+  describe("invitation requests", () => {
+    const link = "https://shell.test/join?host=h&space=s&invite=i#code=c";
+
+    it("asks the worker for an invitation's preview, and returns its answer", async () => {
+      const { client, requests } = clientAnswering({ refused: "invalid-link" });
+
+      expect(await client.previewSpaceInvite(link)).toEqual({
+        refused: "invalid-link",
+      });
+      expect(requests).toEqual([{
+        type: RequestType.SpaceInvitePreview,
+        link,
+      }]);
+    });
+
+    it("asks the worker to join with an invitation, and returns its answer", async () => {
+      const space = "did:key:z6Mk-runtime-client-joined" as DID;
+      const { client, requests } = clientAnswering({ space });
+
+      expect(await client.joinSpaceInvite(link)).toEqual({ space });
+      expect(requests).toEqual([{ type: RequestType.SpaceInviteJoin, link }]);
+    });
+  });
+
   describe("offerProfileSuggestion()", () => {
     it("sends the name alone when no picture is offered", async () => {
       const { client, requests } = clientAnswering({});

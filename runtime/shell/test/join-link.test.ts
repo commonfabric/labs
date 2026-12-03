@@ -58,6 +58,25 @@ describe("consumeJoinLink()", () => {
     expect(replaced).toEqual([]);
   });
 
+  it("returns the link, the code left in the address, where the history refuses the change", () => {
+    restore = installGlobals({
+      location: { href: LINK },
+      history: {
+        replaceState: () => {
+          throw new Error("refused");
+        },
+      },
+    });
+
+    expect(consumeJoinLink()).toBe(LINK);
+  });
+
+  it("returns `undefined` where there is no location, as outside a page", () => {
+    restore = installGlobals({ location: undefined });
+
+    expect(consumeJoinLink()).toBeUndefined();
+  });
+
   it("takes the link out of the address and returns `undefined` inside a frame", () => {
     const replaced = openedOn(LINK, true);
 

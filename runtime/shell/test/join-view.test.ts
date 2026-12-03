@@ -175,6 +175,62 @@ describe("XJoinView", () => {
     expect(requests).toEqual([["previewSpaceInvite", link]]);
   });
 
+  it("calls a space the invitation names as a Loom a Loom, and one of another kind a space", async () => {
+    const loom = await shown({
+      space,
+      preview: { access: "WRITE", spaceKind: "loom" },
+      member: false,
+    }, 'id="join-accept"');
+    const other = await shown({
+      space,
+      preview: { access: "WRITE", spaceKind: "notebook" },
+      member: false,
+    }, 'id="join-accept"');
+
+    expect(loom.markup).toContain("Join this Loom?");
+    expect(other.markup).toContain("Join this space?");
+  });
+
+  it("says the invitation can't be read when reading its preview fails", async () => {
+    const mounted = mount(roomPreview);
+    mounted.view.rt = {
+      runtime: () => ({
+        previewSpaceInvite: () => Promise.reject(new Error("worker gone")),
+      }),
+    } as unknown as XJoinView["rt"];
+
+    const markup = await mounted.until(
+      () => changed(mounted.view, ["rt", "link"]),
+      (markup) => markup.includes('id="join-refused"'),
+    );
+
+    expect(markup).toContain("This invitation can't be read.");
+  });
+
+  it("says joining failed when the runtime fails the join, and joins once for two presses", async () => {
+    const mounted = await shown(roomPreview, 'id="join-accept"');
+    const joining = Promise.withResolvers<SpaceInviteJoinResponse>();
+    let joins = 0;
+    mounted.view.rt = {
+      runtime: () => ({
+        joinSpaceInvite: () => {
+          joins++;
+          return joining.promise;
+        },
+      }),
+    } as unknown as XJoinView["rt"];
+
+    const first = click(mounted.view, "join-accept") as Promise<void>;
+    await click(mounted.view, "join-accept");
+    joining.reject(new Error("worker gone"));
+    await first;
+
+    expect(joins).toBe(1);
+    expect(templateMarkup(mounted.view.render())).toContain(
+      "Joining failed.",
+    );
+  });
+
   it("calls a space the invitation names no kind of a Loom", async () => {
     const { markup } = await shown({
       space,

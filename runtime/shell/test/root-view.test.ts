@@ -2322,6 +2322,34 @@ describe("XRootView", () => {
     });
   });
 
+  describe("the join dialog", () => {
+    it("renders the dialog with the invitation link while signed in, and puts it away on `close-join`", async () => {
+      const restore = installBrowserGlobals();
+      try {
+        const { XRootView } = await import("../src/views/RootView.ts");
+        const { SHELL_COMMAND } = await import("../src/views/BaseView.ts");
+        const view = new XRootView();
+        view.app = {
+          ...view.app,
+          identity: await Identity.fromPassphrase("root-view-join-dialog"),
+        };
+        const link =
+          "http://localhost:8000/join?host=h&space=s&invite=i#code=c";
+        view.joinLink = link;
+        expect(templateBindings(view.render(), "link")).toEqual([link]);
+
+        view.onCommand(
+          new CustomEvent(SHELL_COMMAND, { detail: { type: "close-join" } }),
+        );
+
+        expect(view.joinLink).toBeUndefined();
+        expect(templateBindings(view.render(), "link")).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  });
+
   describe("the history panel's piece", () => {
     const space = "did:key:z6Mk-shell-history-piece";
 

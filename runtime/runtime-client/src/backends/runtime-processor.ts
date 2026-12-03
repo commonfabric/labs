@@ -452,6 +452,17 @@ const HISTORY_PAGE_COMMITS = 500;
 const SOCIAL_SPACE_INVITE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /**
+ * Returns the refusal `error`, a refusal of an invitation, names, as a request
+ * answers with one.
+ *
+ * @throws `error`, when it is no `SpaceInviteError`.
+ */
+function refusalOf(error: unknown): { refused: string } {
+  if (error instanceof SpaceInviteError) return { refused: error.code };
+  throw error;
+}
+
+/**
  * Returns the credentials `invite`, an invitation a link carries, presents to
  * the invitation service, and nothing else of it, since the service refuses a
  * request carrying a field it does not take.
@@ -4426,8 +4437,7 @@ export class RuntimeProcessor {
         ...(addressee === undefined ? {} : { addressee }),
       });
     } catch (error) {
-      if (error instanceof SpaceInviteError) return { refused: error.code };
-      throw error;
+      return refusalOf(error);
     }
     return {
       link: buildInviteLink(shell, {
@@ -4460,8 +4470,7 @@ export class RuntimeProcessor {
         member: await this.#holdsAccess(invite.space),
       };
     } catch (error) {
-      if (error instanceof SpaceInviteError) return { refused: error.code };
-      throw error;
+      return refusalOf(error);
     }
   }
 
@@ -4492,8 +4501,7 @@ export class RuntimeProcessor {
         await this.#runtime.retrySpaceAccess(space);
       }
     } catch (error) {
-      if (error instanceof SpaceInviteError) return { refused: error.code };
-      throw error;
+      return refusalOf(error);
     }
     if (!(await this.#homeExists())) return { space };
     const home = await this.#ensureHomePattern();
@@ -4529,8 +4537,7 @@ export class RuntimeProcessor {
     try {
       invite = typeof link === "string" ? parseInviteLink(link) : undefined;
     } catch (error) {
-      if (error instanceof SpaceInviteError) return { refused: error.code };
-      throw error;
+      return refusalOf(error);
     }
     if (invite === undefined) return { refused: "invalid-link" };
     const host = normalizeInviteHost(this.#runtime.apiUrl.toString());
