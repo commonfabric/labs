@@ -467,9 +467,10 @@ The trusted host displays that value and audience and requires a trusted user
 confirmation before calling `RuntimeClient.commitSnapshotShare(id)`. The result
 is a new `CellHandle` naming the shared copy. The source remains unchanged. The
 runtime releases only clauses that have the authenticated actor's `User` as an
-alternative, and none of those alternatives is carried to the copy. A caveat
-clause, and any clause that already admits the recipient, remains on the copy;
-any other clause refuses the share. A changed
+alternative, and none of those alternatives is carried to the copy. A clause
+made only of `Caveat` alternatives, and any clause that already admits the
+recipient, remains on the copy. A clause with a `Caveat` or `Expires`
+alternative refuses the share, as does any other clause. A changed
 source, recipient, or actor invalidates the preview. Each confirmation is
 consumed once, including on a failed commit.
 

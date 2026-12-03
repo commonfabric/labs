@@ -1275,10 +1275,10 @@ that will receive the released cell link. In pattern JSX, set `audienceKind` to
 
 The authenticated host checks the source against its runtime read ceiling. When
 the host has no runtime-wide ceiling, the source must fit the confirming user's
-own `User` ceiling, leaving aside caveat clauses, which name no reader. This
-permits the default shell to share the user's private draft, or a message the
-user holds with its other participants, while refusing a source labeled only for
-another user. The copy is readable by the user and the audience; it does not
+own `User` ceiling, leaving aside prompt-family caveat clauses, which a display
+admits without discharging. This permits the default shell to share the user's
+private draft, or a message the user holds with its other participants, while
+refusing a source labeled only for another user. The copy is readable by the user and the audience; it does not
 keep the message's other participants as readers, and it keeps the source's
 caveats.
 
