@@ -636,8 +636,12 @@ The labels and release rules of agent browsing in separate sessions
 (`runtime/cf-harness/src/cfc-browsing.ts` and
 `runtime/cf-harness/src/browsing/`) implement
 [specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
-its ruling, as its head `91e00514` has it. Their deciding sites carry the
-`SPEC-PENDING` marker. What labels a result, a session, a browsing scope or the
+its ruling, as its head `20ebe81d` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. Two parts admit more than that head: the main agent can
+still hand a session's page to the person, and an input that enters a value
+into a password field, or into a form with a card field, is judged by checkers
+where the head has code refuse it. The conformance statement's §12 records both
+as open problems. What labels a result, a session, a browsing scope or the
 person's words adds clauses, and what a site may receive is refused unless a
 rule names it, so each is fail-closed at the strict default. The agents'
 observing the person's account data and released values, and the main agent's
