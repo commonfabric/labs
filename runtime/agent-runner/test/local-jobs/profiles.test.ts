@@ -222,6 +222,24 @@ describe("local-jobs/profiles", () => {
       ).toEqual(CARRY);
     });
 
+    it("reads a fabric session whose observation policy admits the person's account data", async () => {
+      const admitting = {
+        ...CARRY,
+        fabric: { ...CARRY.fabric, admitsAccountData: true },
+      };
+      expect((await read({ carry: admitting })).get("carry")).toEqual(
+        admitting,
+      );
+      expect(
+        (await read({
+          carry: {
+            ...CARRY,
+            fabric: { ...CARRY.fabric, admitsAccountData: false },
+          },
+        })).get("carry"),
+      ).toEqual(CARRY);
+    });
+
     it("publishes to the pattern index unless the file says not to", async () => {
       expect(
         (await read({ carry: carryWithout("patternIndexPublish") })).get(
@@ -372,6 +390,11 @@ describe("local-jobs/profiles", () => {
         "a grant of unscreened data that is not true or false",
         { ...CARRY, fabric: { ...CARRY.fabric, admitsUnscreened: "yes" } },
         "`fabric.admitsUnscreened`",
+      ],
+      [
+        "a grant of account data that is not true or false",
+        { ...CARRY, fabric: { ...CARRY.fabric, admitsAccountData: "yes" } },
+        "`fabric.admitsAccountData`",
       ],
       [
         "a pattern index that is not a URL",

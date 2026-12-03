@@ -541,7 +541,7 @@ export const invokeBrowserOnHost = async (
     !cfcObservationFitsBound(
       pageConfidentiality(result.page.url),
       context.cfcReadMaxConfidentiality,
-      context.cfcReadCaveatKinds,
+      context,
     )
   ) {
     return errorOutput(

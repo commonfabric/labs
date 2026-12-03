@@ -1029,7 +1029,7 @@ const measureAnswer = async (
     reads === undefined || reads === "unreadable"
       ? reads
       : labelOfReads(reads, context.toolInputCfcLabel),
-    context.cfcReadCaveatKinds,
+    context,
   );
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   const [entry] = measured.entries;
