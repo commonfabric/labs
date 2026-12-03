@@ -1290,6 +1290,18 @@ Where the implementation departs from that text:
   rather than in the first step. A refusal there delivers nothing.
 - A standing grant is the command host's to vouch for. The harness does not see
   one withdrawn while its job runs; a job withdrawn stops at once.
+- The person's account data on a site `s` is labeled
+  `anyOf(User(p), web-account-data{p, s})` (`webAccountDataConfidentiality`
+  in `runtime/cf-harness/src/cfc-browsing.ts`), where §13.13.19.4 of the head
+  has `web-account-data{p, s}` alone. A node whose ceiling admits `User(p)`
+  observes it by the §8.10.3 fit, as it observes the person's other data. The
+  main agent's ceiling, which does not admit `User(p)`, admits it through its
+  `web-account-data` alternative, and still refuses the material-risk caveat.
+  What may receive it is unchanged: `User(p)` allows no site, so only `s`
+  receives it, over verified TLS; and no declassifier releases it, since a
+  declassifier releases only a clause that is `User(p)` alone. A clause stored
+  in the standalone form is read as before. The question is the first of
+  Loom's comment on commonfabric/specs#113.
 - The sources a search reads are the command host's to keep to the person's own.
   A hit with a clause that is neither the person's nor a caveat joins that clause
   to the label of the answer, which no agent's ceiling may then admit.
@@ -1317,6 +1329,9 @@ caveat kinds and says nothing of resources, so this admits more than the pinned
 text: the person's account data reaches a job whose ceiling does not name it.
 The resource stays on the label, a clause naming anything beside the person's
 account data answers to the ceiling, and a run given no person admits none.
+A browsing run labels the account data it reads with the person's `User`
+alternative beside the resource, which that person's ceiling admits without
+this policy; the policy admits clauses stored in the standalone form.
 The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
 open and unruled, which adds this case and an observation fit in pseudocode to
 §18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same

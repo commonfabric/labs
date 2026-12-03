@@ -299,21 +299,26 @@ gains a source that a declassifier reports as missing today.
      and a `scroll` included, adds `browser-task` and the caveats of what it
      sends: an action's whole label, and for any other agent its context.
    - From the moment a locked-down session may hold the person's state, it holds
-     `Resource{class="web-account-data", subject=<person>, scope.site=<bound
-     site>}`. That moment is the start of the first of: an attempted sign-in; an
-     operation that reaches the site with `released-to-site` or
-     `web-account-data` in its label; an input that enters a value, or any at an
-     element whose form has a password, one-time-code or card field; the
-     person's own input or a hand-off; an answer by the Weaver to a request for a
-     credential; and adoption by a later job. The harness sees these but the
-     person's input and the Weaver's answers, of which the Weaver tells
-     (contract B, `account`).
+     the person's account data on its bound site: the clause
+     `anyOf(User(<person>), Resource{class="web-account-data",
+     subject=<person>, scope.site=<bound site>})`, the form the person's words
+     and released values take (point 6 below, and contract C). A node whose
+     ceiling admits `User(<person>)` observes it as it observes the person's
+     other data, and the main agent, whose ceiling does not, observes it
+     through its `web-account-data` alternative. That moment is the start of
+     the first of: an attempted sign-in; an operation that reaches the site
+     with `released-to-site` or `web-account-data` in its label; an input that
+     enters a value, or any at an element whose form has a password,
+     one-time-code or card field; the person's own input or a hand-off; an
+     answer by the Weaver to a request for a credential; and adoption by a
+     later job. The harness sees these but the person's input and the Weaver's
+     answers, of which the Weaver tells (contract B, `account`).
    - A session that has been away at another site T since then, or in which the
      person gave input while a frame of T was shown, may hold their state at T
      too. From then on, the page content in a result whose `sites` include T also
-     carries `web-account-data` for T. No agent on the bound site may observe it,
-     so no action a checker judges is taken there. The fields the harness fixes,
-     the sites and the URL references do not carry it.
+     carries the person's account data on T. No agent on the bound site may
+     observe it, so no action a checker judges is taken there. The fields the
+     harness fixes, the sites and the URL references do not carry it.
 
    A session that does not yet hold account data shows what a stranger would
    see, and any agent whose role reads it may. So the main agent opens its
@@ -342,7 +347,10 @@ gains a source that a declassifier reports as missing today.
         to a research agent. Until then it may work with several sites, and
         ask research agents. A turn's calls all have the context the turn
         started with, so in one turn it may sign in at several sites.
-      - No rule releases one site's account data to another site.
+      - No rule releases one site's account data to another site. Its
+        `User(p)` alternative allows no site: only its `web-account-data`
+        alternative does, for its own site, and no declassifier releases it
+        (contract C).
    2. **Two caveats, keyed by site.** Each observation carries, for each site
       in `page.sites`, two caveats: `prompt-injection-risk-unscreened` and
       `prompt-influence`. Each has the source
@@ -774,7 +782,10 @@ declassifier.
 - A declassifier that releases a hit adds `released-to-site(S)` as an
   alternative to each clause of the hit that is the person's alone, `User(p)`,
   and leaves caveat clauses as they are (§13.13.19.8). A hit with any other
-  clause, the person's account data included, is withheld. It adds
+  clause, the person's account data included, is withheld. The account data's
+  clause holds `User(p)` beside its `web-account-data` alternative, so it is
+  not the person's alone and no declassifier releases it, even to its own
+  site. It adds
   `ifc.integrity: [ReleaseDecided{declassifier, site, valueDigest, intentId}]`,
   where `intentId` is the run's intent, or `want:<id>` for a standing grant.
 - What the main agent sees of a release is the released hits, each as an
@@ -1274,6 +1285,18 @@ open problem until the code or the specification changes:
   release the postal address to another site. CFC §3.8.4 asks that a
   destination carry integrity; the CFC specifications list this point. It is
   latent until search has a source of the person's identifiers or address.
+- **Account data carries the person's principal as an alternative.**
+  §13.13.19.4 of the head labels it `web-account-data{p, s}`, a clause of its
+  own. The code labels it `anyOf(User(p), web-account-data{p, s})`, the form
+  R-prompt and R-declassify give the person's other data, so a node whose
+  ceiling admits `User(p)` observes it by ordinary fit (§8.10.3). What it may
+  reach is unchanged: its `User(p)` alternative allows no site, only its own
+  site receives it, through its `web-account-data` alternative, and no
+  declassifier releases it, since the clause is not the person's alone. The
+  question is the first in Loom's
+  [comment on specs#113](https://github.com/commonfabric/specs/pull/113#issuecomment-7386489247).
+  A clause stored in the standalone form is still read: the main agent's
+  ceiling and every rule here treat the two forms alike.
 
 SPEC-PENDING: [specs#113](https://github.com/commonfabric/specs/pull/113), whose
 head `91e00514` this design follows.
