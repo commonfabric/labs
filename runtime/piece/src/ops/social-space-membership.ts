@@ -3,8 +3,8 @@
  * the space, one person at a time: offering the space to one of a person's
  * profiles, and removing a principal from the space. An offer grants the
  * profile's principal access, adds the profile to the space's roster through
- * the root's `addParticipant`, and delivers the offer to the profile's private
- * inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
+ * the root's `addParticipant` when the root has one, and delivers the offer to
+ * the profile's private inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
  * A removal takes the principal's entry out of the space's access list. An
  * invitation addressed to a profile names the addressee
  * {@link profileAddressee} reads from the profile's label.
@@ -137,12 +137,14 @@ export interface SocialSpaceOfferDestination {
  *   level, or after the change does not grant it, or the acting principal
  *   holds no `OWNER` there, whether or not the list needed a change; an
  *   observe-only offer that finds the level not held is no failure;
- * - `roster`: the root's `addParticipant` was not sent, or its handling
- *   failed. A root that has no `addParticipant` at all is no failure: the
- *   offer goes on to delivery with `listed: false`;
+ * - `roster`: the root could not be read, or its `addParticipant` was not
+ *   sent, or its handling failed, or its outcome is withheld, so whether the
+ *   profile was listed is unknown, though `listed` reads `false`. A root
+ *   that has no `addParticipant` at all is no failure: the offer goes on to
+ *   delivery with `listed: false`;
  * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
- * - `unconfirmed`: `receive` was handled, and the inbox's offers hold no row
- *   for the offer as sent.
+ * - `unconfirmed`: `receive` was handled, or its outcome withheld, and the
+ *   inbox's offers hold no row for the offer as sent.
  */
 export type SocialSpaceOfferError =
   | SocialSpaceRefusal
@@ -159,8 +161,9 @@ export type SocialSpaceOfferError =
  * What came of an offer: whether the principal holds the level, whether the
  * profile was added to the roster, whether the offer was delivered and found
  * in the inbox, the inbox it was sent to, and, when a step failed, which, and
- * what went wrong there. An offer with no `error` did all three, except an
- * observe-only one that found the level not held, which did none of them.
+ * what went wrong there. An offer with no `error` was granted and delivered,
+ * and listed unless its root has no `addParticipant`; an observe-only one
+ * that found the level not held did none of the three.
  */
 export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
@@ -209,7 +212,7 @@ export interface SocialSpaceOfferOutcome {
  * 5. adds the profile to the roster, through the space root's
  *    `addParticipant`, started in `runtime` when it is not running, or, when
  *    the root has no `addParticipant`, as a Loom made before the roster was
- *    has not, leaves it unlisted and goes on;
+ *    added has none, leaves it unlisted and goes on;
  * 6. sends the offer to the inbox's `receive`, naming the space's social
  *    kind, the one it declares or `loom` for a Loom space declaring none,
  *    this runtime's host, the acting principal as its sender, and as
@@ -296,7 +299,11 @@ export async function offerSocialSpace(
       : { ...outcome, error: "grant" };
   }
 
-  await root.sync();
+  try {
+    await root.sync();
+  } catch (error) {
+    return { ...outcome, error: "roster", detail: describeFailure(error) };
+  }
   if (root.key("addParticipant").getRaw() !== undefined) {
     const listing = await callVerb(
       runtime,
@@ -328,7 +335,9 @@ export async function offerSocialSpace(
     "receive",
     sent,
   );
-  if (delivery.status !== "settled") {
+  // A withheld outcome may have committed or not, and the inbox's offers,
+  // read next, are what say whether the offer is there.
+  if (delivery.status !== "settled" && delivery.status !== "withheld") {
     return { ...outcome, error: "deliver", detail: delivery.message };
   }
   if (!await holdsOffer(inbox, sent)) {
@@ -361,9 +370,8 @@ export type SocialSpaceRemoval =
  * runtime is refused (`recipient-access-refused`), and for one declaring a
  * kind the share intake does not admit (`space-not-social`), read from the
  * space's genesis commit alone. Nothing of the space's root is read, so a
- * social space whose root a vetting would refuse, as a Loom whose root
- * predates the composition an offer checks for, can still have someone
- * removed. The change is made through `ACLManager.change()`, which holds it to
+ * social space whose root fails the checks an offer makes can still have
+ * someone removed. The change is made through `ACLManager.change()`, which holds it to
  * the rules a handler's `revokeSpaceAccess()` is held to, `not-owner` and
  * `no-concrete-owner` among them. The roster is left as it is: a profile it
  * lists whose principal holds no access is no member.
