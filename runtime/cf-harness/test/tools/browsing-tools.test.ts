@@ -28,7 +28,7 @@ import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
 import {
@@ -181,7 +181,7 @@ describe("browsing tools", () => {
     sessions = scope({ scopeRecord });
     const name = await open("locked-down", `${SHOP}/`);
     scopeRecord.join(name, [
-      webAccountDataAtom("did:key:zSomeoneElse", SHOP),
+      webAccountDataConfidentiality("did:key:zSomeoneElse", SHOP),
     ]);
     return name;
   };
@@ -376,7 +376,7 @@ describe("browsing tools", () => {
       expect(
         refused.status === "error" &&
           refused.cfc?.observedLabel.confidentiality,
-      ).toContainEqual(webAccountDataAtom(PERSON, SHOP));
+      ).toContainEqual(webAccountDataConfidentiality(PERSON, SHOP));
       expect(scrolled).toMatchObject({ status: "ok" });
       expect(host.actionsOn(name).filter((action) => action === "scroll"))
         .toHaveLength(1);
@@ -406,7 +406,7 @@ describe("browsing tools", () => {
       expect(output).toMatchObject({ status: "ok", output: "opened" });
       expect(
         output.status === "ok" && output.cfc?.observedLabel.confidentiality,
-      ).toContainEqual(webAccountDataAtom(PERSON, SHOP));
+      ).toContainEqual(webAccountDataConfidentiality(PERSON, SHOP));
     });
 
     it("describes an element by its ref", async () => {
@@ -520,7 +520,7 @@ describe("browsing tools", () => {
         cfc: {
           observedLabel: {
             confidentiality: expect.arrayContaining([
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ]),
           },
         },
@@ -568,7 +568,7 @@ describe("browsing tools", () => {
           observedLabel: {
             confidentiality: [
               ...caveats(SHOP),
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ],
           },
         },
@@ -600,7 +600,7 @@ describe("browsing tools", () => {
       const cfc = {
         observedLabel: {
           confidentiality: expect.arrayContaining([
-            webAccountDataAtom(PERSON, SHOP),
+            webAccountDataConfidentiality(PERSON, SHOP),
             ...caveats("https://idp.example"),
           ]),
         },
@@ -610,7 +610,9 @@ describe("browsing tools", () => {
         { status: "error", code: "above_ceiling", cfc },
       ]);
       expect(JSON.stringify(withheld)).not.toContain(
-        JSON.stringify(webAccountDataAtom(PERSON, "https://idp.example")),
+        JSON.stringify(
+          webAccountDataConfidentiality(PERSON, "https://idp.example"),
+        ),
       );
       expect(after).toMatchObject({ status: "ok" });
     });
@@ -735,7 +737,7 @@ describe("browsing tools", () => {
       expect(found).toMatchObject({ status: "ok" });
       for (const output of [missing, found]) {
         expect(output.cfc?.observedLabel.confidentiality).toContainEqual(
-          webAccountDataAtom(PERSON, SHOP),
+          webAccountDataConfidentiality(PERSON, SHOP),
         );
       }
     });
@@ -885,7 +887,7 @@ describe("browsing tools", () => {
             confidentiality: [
               browsingPageCaveat(SHOP, CFC_CONCEPT_KIND.PromptInfluence),
               normalizeClause(news[1]),
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ],
           },
         },
@@ -903,7 +905,7 @@ describe("browsing tools", () => {
         cfc: {
           observedLabel: {
             confidentiality: expect.arrayContaining([
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ]),
           },
         },
@@ -989,7 +991,7 @@ describe("browsing tools", () => {
         cfc: {
           observedLabel: {
             confidentiality: expect.arrayContaining([
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ]),
           },
         },
@@ -1069,7 +1071,7 @@ describe("browsing tools", () => {
       expect(host.actionsOn(shop).slice(-2)).toEqual(["wait", "get"]);
       expect(
         away.status === "ok" && away.cfc?.observedLabel.confidentiality,
-      ).toContainEqual(webAccountDataAtom(PERSON, SHOP));
+      ).toContainEqual(webAccountDataConfidentiality(PERSON, SHOP));
       const token = away.status === "ok" ? away.urlRef ?? "" : "";
       expect(sessions.urlRef(token)).toMatchObject({
         session: shop,
@@ -1115,7 +1117,7 @@ describe("browsing tools", () => {
         cfc: {
           observedLabel: {
             confidentiality: expect.arrayContaining([
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ]),
           },
         },
@@ -1155,7 +1157,7 @@ describe("browsing tools", () => {
           cfc: {
             observedLabel: {
               confidentiality: expect.arrayContaining([
-                webAccountDataAtom(PERSON, SHOP),
+                webAccountDataConfidentiality(PERSON, SHOP),
               ]),
             },
           },
@@ -1322,7 +1324,9 @@ describe("browsing tools", () => {
       const shop = await open("locked-down", `${SHOP}/`);
 
       const output = (await engineFor(main(), {
-        holding: [webAccountDataAtom(PERSON, "https://bank.example")],
+        holding: [
+          webAccountDataConfidentiality(PERSON, "https://bank.example"),
+        ],
       }).invokeBuiltinTool("browser_sessions", {
         action: "close",
         session: shop,
@@ -1337,7 +1341,7 @@ describe("browsing tools", () => {
 
     it("refuses to open a read-only session while holding account data, and opens one while holding only page caveats", async () => {
       const holding = (await engineFor(main(), {
-        holding: [webAccountDataAtom(PERSON, SHOP)],
+        holding: [webAccountDataConfidentiality(PERSON, SHOP)],
       }).invokeBuiltinTool("browser_sessions", {
         action: "open",
         kind: "read-only",
@@ -1375,7 +1379,7 @@ describe("browsing tools", () => {
             // What the goal checker read on the session's page.
             confidentiality: [
               ...caveats(SHOP),
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ],
           })
           : passing(spec)
@@ -1403,7 +1407,7 @@ describe("browsing tools", () => {
       expect(output).toMatchObject({ status: "ok", away: false });
       expect(
         output.status === "ok" && output.cfc?.observedLabel.confidentiality,
-      ).toContainEqual(webAccountDataAtom(PERSON, SHOP));
+      ).toContainEqual(webAccountDataConfidentiality(PERSON, SHOP));
       expect(host.actionsOn(shop).at(-1)).toBe("click");
     });
 
@@ -1475,7 +1479,7 @@ describe("browsing tools", () => {
       });
       expect(
         output.status === "error" && output.cfc?.observedLabel.confidentiality,
-      ).toContainEqual(webAccountDataAtom(PERSON, SHOP));
+      ).toContainEqual(webAccountDataConfidentiality(PERSON, SHOP));
       expect(host.actionsOn(shop)).not.toContain("click");
     });
 
@@ -1564,7 +1568,7 @@ describe("browsing tools", () => {
           status: "answered",
           value: options.answer?.value ?? 7,
           confidentiality: options.answer?.confidentiality ??
-            [...caveats(SHOP), webAccountDataAtom(PERSON, SHOP)],
+            [...caveats(SHOP), webAccountDataConfidentiality(PERSON, SHOP)],
         });
       });
       return {
@@ -1596,7 +1600,7 @@ describe("browsing tools", () => {
           observedLabel: {
             confidentiality: [
               browsingPageCaveat(SHOP, CFC_CONCEPT_KIND.PromptInfluence),
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ],
             integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
           },
@@ -1751,7 +1755,7 @@ describe("browsing tools", () => {
       const shop = await open("locked-down", `${SHOP}/`);
       const bank = await open("locked-down", "https://bank.example/");
       const web = await open("read-only", "https://news.example/");
-      const holding = [webAccountDataAtom(PERSON, SHOP)];
+      const holding = [webAccountDataConfidentiality(PERSON, SHOP)];
 
       const toResearch = await askWith({
         role: "research",
@@ -2199,7 +2203,10 @@ describe("browsing tools", () => {
     });
 
     it("withholds a hit that holds the person's account data, whose label the answer carries", async () => {
-      const bank = webAccountDataAtom(PERSON, "https://bank.example");
+      const bank = webAccountDataConfidentiality(
+        PERSON,
+        "https://bank.example",
+      );
       await using commandHost = answering([
         {
           ...identifier("ada@example.com"),
@@ -2311,7 +2318,7 @@ describe("browsing tools", () => {
       record.join("site-1", [reordered]);
       expect(record.labelOf("site-1")).toEqual([atom]);
       record.join("site-1", [
-        webAccountDataAtom(PERSON, "https://bank.example"),
+        webAccountDataConfidentiality(PERSON, "https://bank.example"),
       ]);
       expect(record.labelOf("site-1")).toHaveLength(2);
       expect(record.labelOf(undefined)).toEqual([]);

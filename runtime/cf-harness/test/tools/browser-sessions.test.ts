@@ -5,6 +5,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
+import { normalizeClause } from "@commonfabric/runner/cfc";
 
 import type { BrowsingAccess } from "../../src/browsing/access.ts";
 import type { RunBrowsingAgent } from "../../src/browsing/agents.ts";
@@ -13,7 +14,7 @@ import {
   BrowsingSessions,
   type BrowsingSessionsOptions,
 } from "../../src/browsing/sessions.ts";
-import { webAccountDataAtom } from "../../src/cfc-browsing.ts";
+import { webAccountDataConfidentiality } from "../../src/cfc-browsing.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
@@ -276,7 +277,7 @@ describe("browser-sessions", () => {
         cfc: {
           observedLabel: {
             confidentiality: expect.arrayContaining([
-              webAccountDataAtom(PERSON, SHOP),
+              webAccountDataConfidentiality(PERSON, SHOP),
             ]),
           },
         },
@@ -320,7 +321,10 @@ describe("browser-sessions", () => {
 
       it("returns above_ceiling when the label grows beyond the main agent's ceiling", async () => {
         const shop = await open("locked-down", `${SHOP}/`);
-        const someoneElse = webAccountDataAtom("did:key:zSomeoneElse", SHOP);
+        const someoneElse = webAccountDataConfidentiality(
+          "did:key:zSomeoneElse",
+          SHOP,
+        );
 
         const { located } = await locating(shop);
         scopeRecord.join(shop, [someoneElse]);
@@ -331,7 +335,9 @@ describe("browser-sessions", () => {
           code: "above_ceiling",
           cfc: {
             observedLabel: {
-              confidentiality: expect.arrayContaining([someoneElse]),
+              confidentiality: expect.arrayContaining([
+                normalizeClause(someoneElse),
+              ]),
             },
           },
         });
@@ -340,7 +346,10 @@ describe("browser-sessions", () => {
 
       it("returns where the session is, under the grown label, when its ceiling admits it", async () => {
         const shop = await open("locked-down", `${SHOP}/`);
-        const bank = webAccountDataAtom(PERSON, "https://bank.example");
+        const bank = webAccountDataConfidentiality(
+          PERSON,
+          "https://bank.example",
+        );
 
         const { located } = await locating(shop);
         scopeRecord.join(shop, [bank]);
@@ -349,7 +358,9 @@ describe("browser-sessions", () => {
           status: "ok",
           site: SHOP,
           cfc: {
-            observedLabel: { confidentiality: expect.arrayContaining([bank]) },
+            observedLabel: {
+              confidentiality: expect.arrayContaining([normalizeClause(bank)]),
+            },
           },
         });
       });

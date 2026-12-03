@@ -75,7 +75,7 @@ import {
   browsingResultConfidentiality,
   browsingSentConfidentiality,
   URL_ADDRESS_CLASS,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../cfc-browsing.ts";
 import { consentCheckerQuestion, type RunBrowsingAgent } from "./agents.ts";
 import {
@@ -596,7 +596,7 @@ const performElevated = (
     // which goes only to a page that loaded over verified TLS.
     const sent = [
       ...deps.pcConfidentiality,
-      webAccountDataAtom(deps.sessions.person, locked.site),
+      webAccountDataConfidentiality(deps.sessions.person, locked.site),
     ];
     const release = releaseProblem(deps.sessions, sent, locked.session);
     if (release !== undefined) {
@@ -760,7 +760,7 @@ export const performSessionOpen = async (
             deps.sessions.sessionLabelOf(name),
           ),
           ...(held && site !== undefined && site !== null
-            ? [webAccountDataAtom(deps.sessions.person, site)]
+            ? [webAccountDataConfidentiality(deps.sessions.person, site)]
             : []),
         ],
       };

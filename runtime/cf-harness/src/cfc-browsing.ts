@@ -83,11 +83,31 @@ export const browsingPageCaveat = (
     CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
 ): CfcConfClause => cfcAtom.caveat(kind, cfcAtom.resource("WebPage", site));
 
-/** The person's account data on `site`. */
+/**
+ * The alternative that scopes the person's account data to `site`, which the
+ * clause {@link webAccountDataConfidentiality} holds beside them.
+ */
 export const webAccountDataAtom = (
   person: string,
   site: string,
 ): CfcConfClause => cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, person, { site });
+
+/**
+ * The confidentiality of the person's account data on `site`: theirs, or
+ * scoped to that site, so that a reader whose ceiling admits the person
+ * observes it as it observes their other data, and an agent whose ceiling
+ * admits that site's account data observes it without admitting the person.
+ * Neither alternative releases it to another site: no rule here allows the
+ * person's principal to a site, and the declassifiers release only a clause
+ * that is the person's alone.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const webAccountDataConfidentiality = (
+  person: string,
+  site: string,
+): CfcConfClause => ({
+  anyOf: [cfcAtom.user(person), webAccountDataAtom(person, site)],
+});
 
 /** The address behind a URL reference to a page on `site`. */
 export const urlAddressAtom = (
