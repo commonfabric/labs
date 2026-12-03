@@ -68,7 +68,10 @@ export type StandingShareRefusal =
   | "addresses-taken"
   /** An address derived from the actor holds a locked sheet naming another. */
   | "foreign-sheet"
-  /** The store refused the write; another run may have changed the sheet. */
+  /**
+   * The store refused the write. Another run may have changed the sheet
+   * first, so a host retries from a fresh read; the cause says which.
+   */
   | "commit-failed";
 
 /** A refusal from {@link commitStandingShare}, with its reason. */
@@ -134,11 +137,9 @@ export function readStandingSheet(
   space: string,
   owner: string,
 ): { link: NormalizedFullLink; value: unknown } | undefined {
+  if (!isDID(space)) return undefined;
   for (let attempt = 0; attempt < STANDING_SHEET_ATTEMPTS; attempt++) {
-    const link = runtime.getCell(
-      space as never,
-      standingSheetCause(owner, attempt),
-    )
+    const link = runtime.getCell(space, standingSheetCause(owner, attempt))
       .getAsNormalizedFullLink();
     const schema = storedRootSchema(tx, link);
     if (schema !== "unreadable" && carriesSheetLock(schema)) {
