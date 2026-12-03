@@ -872,7 +872,8 @@ that fails:
 5. sends the offer to the inbox's `receive`, with the space's social kind, the
    one it declares or `loom` for a Loom space declaring none, this host's
    origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
-   profile's space as `toProfile`, and reads the inbox's offers back for a row
+   profile's space as `toProfile`, or `null` when the destination says so
+   (below), and reads the inbox's offers back for a row
    with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
    its handling fails, `unconfirmed` when no such row is there).
 
@@ -889,7 +890,10 @@ A destination may also say:
   A principal whose own entry holds the level is listed and offered to as
   above. One whose entry does not, because an owner removed it after the
   earlier grant, is answered `granted: false` with no error, and nothing is
-  listed or delivered, so a retry never restores access someone removed.
+  listed or delivered, so a retry never restores access someone removed. The
+  profile and its inbox are read first, as for any offer, so a profile that
+  fails those steps is answered with their error, whatever the access list
+  holds.
 - `toProfile: null`, for an offer naming no profile, an offer to the person,
   where the sender knows them by a principal several of their profiles share
   and chose none. The profile is still checked as the principal's, listed on

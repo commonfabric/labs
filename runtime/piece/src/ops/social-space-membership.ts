@@ -151,7 +151,8 @@ export type SocialSpaceOfferError =
  * What came of an offer: whether the principal holds the level, whether the
  * profile was added to the roster, whether the offer was delivered and found
  * in the inbox, the inbox it was sent to, and, when a step failed, which, and
- * what went wrong there. An offer with no `error` did all three.
+ * what went wrong there. An offer with no `error` did all three, except an
+ * observe-only one that found the level not held, which did none of them.
  */
 export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
@@ -174,9 +175,12 @@ export interface SocialSpaceOfferOutcome {
 }
 
 /**
- * Offers `space` to one profile, as an `OWNER` of the space, the principal
- * `runtime` acts as, and returns what came of it. In order, stopping at the
- * first step that fails:
+ * Offers `space` to a principal through one of its profiles, as an `OWNER` of
+ * the space, the principal `runtime` acts as, and returns what came of it.
+ * The profile is the one checked as the principal's, listed on the roster,
+ * and whose inbox the offer goes to; the offer names it as the one it is for,
+ * or names none when the destination's `toProfile` is `null`. In order,
+ * stopping at the first step that fails:
  *
  * 1. refuses the space or the principal for a {@link SocialSpaceRefusal},
  *    vetting the space as the share intake vets an offered one, which reads
@@ -192,7 +196,8 @@ export interface SocialSpaceOfferOutcome {
  *    which holds the change to the rules a handler's `grantSpaceAccess()` is
  *    held to; or, when the destination's `grant` is `false`, reads the list
  *    through the same call, writing nothing, and stops, with no error, when
- *    the principal's own entry does not hold the level;
+ *    the principal's own entry does not hold the level, a decision made after
+ *    the profile and inbox steps above, whose errors come first;
  * 5. adds the profile to the roster, through the space root's
  *    `addParticipant`, started in `runtime` when it is not running;
  * 6. sends the offer to the inbox's `receive`, naming the space's social
