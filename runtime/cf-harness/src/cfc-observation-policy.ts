@@ -43,3 +43,17 @@ export const clausesOutsideObservationBound = (
         !alternatives.some((atom) => isCaveat(atom, caveatKinds)));
   });
 };
+
+/**
+ * Whether a run under `ceiling` and the observation policy `caveatKinds` may
+ * observe `confidentiality`: no clause of it falls outside that bound
+ * ({@link clausesOutsideObservationBound}). With no kinds this is the read
+ * ceiling's own fit, `cfcObservationFitsCeiling`.
+ */
+export const cfcObservationFitsBound = (
+  confidentiality: readonly CfcConfClause[],
+  ceiling: CfcObservationMaxConfidentiality,
+  caveatKinds?: readonly string[],
+): boolean =>
+  clausesOutsideObservationBound(confidentiality, ceiling, caveatKinds)
+    .length === 0;

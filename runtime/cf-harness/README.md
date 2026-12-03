@@ -2678,16 +2678,19 @@ of caveats alone, one of them of a listed kind, whatever that caveat's source. A
 clause that also offers a principal answers to the ceiling alone, and one
 bearing the read-failed marker stays withheld. The caveat stays on the label:
 admission is not discharge. The harness's other measurements against the ceiling
-(a browser host's page, `view_image`, an image review's parent context, a
-child's return referent) apply the ceiling alone. The policy changes nothing the
-session's runtime reads, since cells and queries are bounded by the ceiling
-alone. A run manifest's ceiling and a loom read-ceiling record admit no kind, so
-meeting either leaves none admitted. The kinds are recorded in
-`fabricSessionCfc` as `readCaveatKinds`, a resume under other kinds is refused
-like one under another ceiling, and a delegated child runs under its parent's
-policy. What a tool call may do does not depend on the policy: its effect and
-the task's prompt-slot binding decide that, so writes, external deliveries and
-unknown effects still need a direct command under the enforce modes.
+apply the same policy: a browser host's page, a frame `view_image` loads, an
+image review's parent context and the child's reply, and a child's return
+referent. Each admitted value keeps its caveat on the label it carries on (the
+page's result label, the frame's `sourceLabel`, the referent's label joined into
+the browser session's). The policy changes nothing the session's runtime reads,
+since cells and queries are bounded by the ceiling alone. A run manifest's
+ceiling and a loom read-ceiling record admit no kind, so meeting either leaves
+none admitted. The kinds are recorded in `fabricSessionCfc` as
+`readCaveatKinds`, a resume under other kinds is refused like one under another
+ceiling, and a delegated child runs under its parent's policy. What a tool call
+may do does not depend on the policy: its effect and the task's prompt-slot
+binding decide that, so writes, external deliveries and unknown effects still
+need a direct command under the enforce modes.
 
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an
