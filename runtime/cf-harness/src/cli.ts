@@ -10,6 +10,7 @@ import { normalize as normalizeSandboxPath } from "@std/path/posix";
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import type { HarnessRunState } from "./run-state.ts";
 import type { CfHarnessStructuredResultConfig } from "./contracts/structured-result.ts";
 import type {
@@ -78,6 +79,7 @@ import {
   LOOM_COMMAND_TOOL_IDS,
   LOOM_RETRIEVAL_TOOL_IDS,
 } from "./contracts/tool-descriptor.ts";
+import { isCfcClauseShape } from "./cfc-label-shape.ts";
 import { renderCfcPostureReport } from "./cfc-posture.ts";
 import {
   describeHarnessDocsCorpus,
@@ -243,6 +245,7 @@ const CLI_STRING_FLAGS = [
   "prompt-file",
   "image",
   "system-prompt",
+  "input-confidentiality",
   "resume-run",
   "continue-run",
   "model",
@@ -341,6 +344,10 @@ export interface CfHarnessCliConfig extends HarnessSessionConfig {
   /** Whether a result schema was supplied rather than inherited at startup. */
   structuredResultSchemaExplicit?: boolean;
   systemPrompt?: string;
+
+  /** The confidentiality of what the caller hands the run inline. */
+  inputConfidentiality?: readonly CfcConfClause[];
+
   skillCatalogEnabled: boolean;
   modelProvider?: HarnessModelProviderId;
   gatewayConfigurationExplicit: boolean;
@@ -716,6 +723,11 @@ Options:
   --resume-run <path>           Resume from a run root or run-state.json path
   --continue-run <path>         Start a new run from a prior run, with a new prompt
   --system-prompt <text>        Optional system prompt
+  --input-confidentiality <json> Confidentiality of what the caller hands the run inline
+                                (prompt, system prompt, images): a JSON array of clauses
+                                the run's model context starts at, so all it derives
+                                carries them; refused when a clause falls outside the
+                                read ceiling and observation policy
   --skills-root <path>          Skill root containing <name>/SKILL.md
   --docs-corpus-root <path>     Reference tree research may inspect (repeatable)
   --skills-registry-url <url>  Registry origin enabling search_skills discovery and pinned acquire_skill
@@ -2115,6 +2127,9 @@ export const parseCfHarnessCliArgs = async (
     ? resolve(cwd, rawFabricMount)
     : undefined;
   const fabricSession = resolveHarnessFabricSessionConfig(args, env, cwd);
+  const inputConfidentiality = parseInputConfidentiality(
+    args["input-confidentiality"],
+  );
   const rawSpaceDb = typeof args["space-db"] === "string"
     ? args["space-db"].trim()
     : nonEmptyEnvValue(env.CF_HARNESS_SPACE_DB);
@@ -2292,6 +2307,7 @@ export const parseCfHarnessCliArgs = async (
     ...(typeof args["system-prompt"] === "string"
       ? { systemPrompt: args["system-prompt"] }
       : {}),
+    ...(inputConfidentiality !== undefined ? { inputConfidentiality } : {}),
     ...(skillsRoot !== undefined ? { skillsRoot } : {}),
     ...(skillsRootRecord !== undefined ? { skillsRootRecord } : {}),
     ...(docsCorpus !== undefined ? { docsCorpus } : {}),
@@ -2361,6 +2377,31 @@ export const parseCfHarnessCliArgs = async (
     ...(skillsSh !== undefined ? { skillsSh } : {}),
     hostMounts,
   };
+};
+
+/**
+ * The clauses `--input-confidentiality` names, or nothing when it is absent.
+ *
+ * @throws Error when it is not JSON, or not an array of clauses.
+ */
+const parseInputConfidentiality = (
+  raw: unknown,
+): readonly CfcConfClause[] | undefined => {
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(typeof raw === "string" ? raw : "");
+  } catch (error) {
+    throw new Error(
+      `\`--input-confidentiality\` must be JSON: ${describeFailure(error)}`,
+    );
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isCfcClauseShape)) {
+    throw new Error(
+      "`--input-confidentiality` must be a JSON array of confidentiality clauses",
+    );
+  }
+  return parsed;
 };
 
 const readRunManifest = async (
@@ -4072,6 +4113,9 @@ export const runCfHarnessCli = async (
           // What the run was asked to do, in the operator's words. A pattern
           // the run publishes carries it as the request it answers.
           ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+          ...(parsed.inputConfidentiality !== undefined
+            ? { inputConfidentiality: parsed.inputConfidentiality }
+            : {}),
           ...(engineStructuredResult !== undefined
             ? {
               structuredResult: {
@@ -4297,6 +4341,9 @@ export const runCfHarnessCli = async (
         // What the run was asked to do, in the operator's words. A pattern
         // the run publishes carries it as the request it answers.
         ...(parsed.prompt !== undefined ? { taskText: parsed.prompt } : {}),
+        ...(parsed.inputConfidentiality !== undefined
+          ? { inputConfidentiality: parsed.inputConfidentiality }
+          : {}),
         ...(effectiveStructuredResult !== undefined
           ? { structuredResult: effectiveStructuredResult }
           : {}),

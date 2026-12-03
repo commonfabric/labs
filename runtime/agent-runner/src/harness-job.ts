@@ -27,6 +27,7 @@ import {
 } from "@commonfabric/cf-harness/cli";
 import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
 import type { BrowsingTask } from "@commonfabric/cf-harness/cfc-browsing";
+import { clausesOutsideObservationBound } from "@commonfabric/cf-harness/cfc-observation-policy";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
 import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
@@ -68,10 +69,12 @@ import {
   PROVIDER_FAILURE,
 } from "@commonfabric/runner/agent-run";
 import {
+  type CfcConfClause,
   type CfcObservationMaxConfidentiality,
   CfcReadCeilingError,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
+import { debugStr } from "@commonfabric/data-model";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
@@ -193,6 +196,15 @@ export interface HarnessJobSpec extends HarnessModelLimits {
 
   /** The job's system prompt: framing the task's author supplies. */
   instructions?: string;
+
+  /**
+   * The confidentiality of everything the spec hands the run inline: the
+   * task, the instructions and the images. The run's model context starts at
+   * it, so its result and every value it derives carry it. A clause outside
+   * the fabric part's read ceiling and observation policy fails the job
+   * before the harness starts.
+   */
+  inputConfidentiality?: readonly CfcConfClause[];
 
   /** The most model turns the job may take; the harness's own when absent. */
   maxModelTurns?: number;
@@ -362,7 +374,10 @@ export type HarnessJobResult =
       /** Validated JSON for a schema, or the final assistant text without one. */
       structuredResult: unknown;
 
-      /** The label of all the run read, and so of its result. */
+      /**
+       * The label of all the run read and was handed (`inputConfidentiality`),
+       * and so of its result.
+       */
       label?: IFCLabel;
 
       /** The handles the job held, for resolving those the result names. */
@@ -508,6 +523,9 @@ const argvOf = (
   ...(spec.instructions !== undefined
     ? [`--system-prompt=${spec.instructions}`]
     : []),
+  ...(spec.inputConfidentiality !== undefined
+    ? ["--input-confidentiality", JSON.stringify(spec.inputConfidentiality)]
+    : []),
   ...(spec.maxModelTurns !== undefined
     ? ["--max-model-turns", String(spec.maxModelTurns)]
     : []),
@@ -601,7 +619,9 @@ export const canContinueBrowsingRun = async (
  * the handles the job held; `cancelled` when its signal aborted; `failed` as
  * `LIMIT_REACHED` when the model-turn limit ended it, as `INVALID_RESULT`,
  * with the validator's reason, when the loop completed without a result
- * satisfying its schema, and as
+ * satisfying its schema, as `CFC_REFUSED` when the read ceiling withheld a
+ * read, or, before the harness starts, when the spec's input confidentiality
+ * holds a clause the read ceiling and observation policy do not admit, and as
  * `PROVIDER_FAILURE` when the model or a tool failed, or when a validated
  * result could not be read back.
  *
@@ -613,6 +633,23 @@ export const runHarnessJob = async (
 ): Promise<HarnessJobResult> => {
   if (spec.progress === true && options.onProgress === undefined) {
     throw new Error("Progress requires a host publication channel");
+  }
+  // A run never starts with part of its input's label dropped: the harness
+  // refuses such a run too, and this says which rule stopped it.
+  const outside = spec.inputConfidentiality === undefined
+    ? []
+    : clausesOutsideObservationBound(
+      spec.inputConfidentiality,
+      spec.fabric?.maxConfidentiality,
+      spec.fabric?.caveatKinds,
+    );
+  if (outside.length > 0) {
+    return {
+      outcome: "failed",
+      errorCode: CFC_REFUSED,
+      errorDetail:
+        debugStr`The input's label holds clauses the job's read ceiling and observation policy do not admit: $quote,long${outside}`,
+    };
   }
   const workspace = options.workspace ?? join(options.runRoot, "workspace");
   await Deno.mkdir(workspace, { recursive: true });

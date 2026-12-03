@@ -33,7 +33,7 @@ import type {
 } from "@commonfabric/cf-harness/task-classification";
 import { sha256 } from "@commonfabric/content-hash";
 import { hashStringOf } from "@commonfabric/data-model";
-import type { CfcConfClause } from "@commonfabric/runner/cfc";
+import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import { encodeHex } from "@std/encoding/hex";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { Database } from "@db/sqlite";
@@ -70,11 +70,25 @@ export const LOCAL_JOB_TERMINAL_STATES: ReadonlySet<LocalJobState> = new Set([
 /** The error code of a job a stop or a crash cut off. */
 export const RUNNER_RESTARTED = "RUNNER_RESTARTED";
 
+/**
+ * The label a caller declares for what it hands a job inline: a confidentiality,
+ * which every value the job derives carries, and an integrity, which is kept on
+ * the job and given to no run.
+ */
+export type LocalJobLabel = IFCLabel & { confidentiality: CfcConfClause[] };
+
 /** What a caller asked for: everything but who asked and under which key. */
 export interface LocalJobRequest extends HarnessModelLimits {
   task: string;
   instructions?: string;
   context?: unknown;
+
+  /**
+   * The label of everything inline in the request: its task, instructions,
+   * context and attachments. A job that carries one never browses in sessions.
+   */
+  label?: LocalJobLabel;
+
   resultSchema?: unknown;
   tools?: string[];
   maxModelTurns?: number;

@@ -10,9 +10,16 @@
  *   instructions?, context?, resultSchema?, tools?, maxModelTurns?,
  *   maxInputBytes?, maxOutputTokens?, imageAttachments?, depth?, tags?,
  *   domains?, reasoningEffort?, browserHost?, inputs?, foreignSpaces?,
- *   interactive?, hostMounts?}`,
+ *   interactive?, hostMounts?, label?}`,
  *   where `inputs` maps a name to a piece address and `foreignSpaces` a
  *   space DID an input names to the origin serving it;
+ *   `label` is `{confidentiality, integrity?}`, the IFC label the caller
+ *   declares for everything inline in the request: the run's model context
+ *   starts at its confidentiality, so the result's `report.resultLabel` and
+ *   all the run derives carry it; its integrity is kept on the job and given
+ *   to no run. A job with a label never browses in sessions, and one whose
+ *   label falls outside its read ceiling and observation policy fails at
+ *   start as `CFC_REFUSED`;
  *   answers `201` with the new job, or `200` with the one the key already
  *   names for the same request.
  *   `interactive` is a boolean: these jobs are ordered first and may use
@@ -35,7 +42,8 @@
  *   instructions?, imageAttachments?, inputs?, foreignSpaces?, context?}` on
  *   the conversation's head, where `context.directCommand.person` says that
  *   `message` is exactly what that person typed, so a runner whose jobs may browse
- *   in sessions mints an intent over it; returns `{message, job}`,
+ *   in sessions mints an intent over it; a message carries no `label`;
+ *   returns `{message, job}`,
  *   `201` on acceptance or `200` on replay.
  * - `POST /jobs/<id>/cancel` — ask a job to stop.
  * - `GET /jobs/<id>/events?after=<seq>` — the job's events after `seq` as
@@ -67,6 +75,7 @@ import {
   HARNESS_TASK_DOMAINS,
   HARNESS_TASK_TAGS,
 } from "@commonfabric/cf-harness/task-classification";
+import { isCfcLabelShape } from "@commonfabric/cf-harness/cfc-label-shape";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import { decodeHarnessInlineImage } from "@commonfabric/cf-harness/image-attachments";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
@@ -87,6 +96,7 @@ import {
   LOCAL_JOB_TERMINAL_STATES,
   type LocalJobAttachments,
   type LocalJobEvent,
+  type LocalJobLabel,
   type LocalJobMessageRequest,
   type LocalJobRequest,
   type LocalJobStore,
@@ -241,6 +251,27 @@ const attachmentsOf = (
   };
 };
 
+/**
+ * Reads a request's `label`: `{confidentiality, integrity?}`, each a list of
+ * readable clauses or atoms, with no other key. Undefined when there is none.
+ */
+const labelOf = (
+  value: unknown,
+): { label?: LocalJobLabel } | { error: string } => {
+  if (value === undefined) return {};
+  const error =
+    "`label` must be `{confidentiality, integrity?}`: a list of confidentiality clauses and an optional list of integrity atoms.";
+  if (!isCfcLabelShape(value)) return { error };
+  const { confidentiality, integrity } = value;
+  if (confidentiality === undefined) return { error };
+  return {
+    label: {
+      confidentiality,
+      ...(integrity !== undefined ? { integrity } : {}),
+    },
+  };
+};
+
 /** Helper for enqueue, which reads a request body or names what is wrong. */
 const enqueueRequestOf = (
   value: unknown,
@@ -272,6 +303,7 @@ const enqueueRequestOf = (
     browserHost,
     interactive,
     hostMounts,
+    label: declaredLabel,
   } = value as Record<string, unknown>;
   const name = (field: unknown) =>
     typeof field === "string" && field.length > 0 &&
@@ -407,6 +439,8 @@ const enqueueRequestOf = (
   }
   const attachments = attachmentsOf(value);
   if ("error" in attachments) return attachments;
+  const label = labelOf(declaredLabel);
+  if ("error" in label) return label;
   return {
     caller: caller as string,
     profile: profile as string,
@@ -418,6 +452,7 @@ const enqueueRequestOf = (
       ...attachments,
       ...(instructions !== undefined ? { instructions } : {}),
       ...(context !== undefined ? { context } : {}),
+      ...label,
       ...(resultSchema !== undefined ? { resultSchema } : {}),
       ...(tools !== undefined ? { tools: tools as string[] } : {}),
       ...(maxModelTurns !== undefined ? { maxModelTurns } : {}),
@@ -441,6 +476,14 @@ const messageRequestOf = (value: unknown, reads: boolean):
   if (!isObjectNotArray(value)) return { error: "The body must be an object." };
   const { caller, idempotencyKey, message, instructions, context: given } =
     value as Record<string, unknown>;
+  // A labeled value goes to a new job, whose request carries its label; one
+  // sent here would reach a run that holds no label for it.
+  if ("label" in value) {
+    return {
+      error:
+        "A message carries no `label`: start a job whose request carries it.",
+    };
+  }
   const context = reads ? given : undefined;
   if (
     typeof caller !== "string" || caller.length === 0 ||

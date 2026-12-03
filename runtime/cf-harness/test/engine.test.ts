@@ -10,6 +10,8 @@ import {
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { normalize } from "@std/path/posix";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import type { HarnessArtifactStore } from "../src/artifacts.ts";
 import { harnessFabricSessionPosture } from "../src/cfc-posture.ts";
 import { CF_HARNESS_PROMPT_SLOT_INFLUENCE_ATOM_TYPE } from "../src/contracts/cfc-invocation-context.ts";
@@ -376,6 +378,107 @@ test("CfHarnessEngine constructs in enforce mode without a CFC policy", () => {
 const recordFor = (
   session: Parameters<typeof harnessFabricSessionPosture>[0],
 ) => harnessFabricSessionPosture(session);
+
+test("CfHarnessEngine starts a new run's model context at its input confidentiality, and leaves a run given none without one", () => {
+  const alice = cfcAtom.user("did:key:alice");
+  const labeled = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime(),
+    runId: "run-input-confidentiality",
+    inputConfidentiality: [alice],
+  });
+  const plain = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime(),
+    runId: "run-no-input-confidentiality",
+  });
+
+  expect(labeled.getRunState().cfcModelContext).toMatchObject({
+    label: { confidentiality: [alice] },
+    observations: [],
+  });
+  expect(plain.getRunState().cfcModelContext).toBeUndefined();
+});
+
+test("CfHarnessEngine keeps the input confidentiality in the label as the run observes tool outputs", async () => {
+  const alice = cfcAtom.user("did:key:alice");
+  const bob = cfcAtom.user("did:key:bob");
+  const engine = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime(),
+    runId: "run-input-then-observed",
+    inputConfidentiality: [alice],
+  });
+
+  await engine.recordCfcModelContextObservations([{
+    toolCallId: "call-1",
+    toolId: "loom_search",
+    outputId: createToolOutputId("run-input-then-observed", "loom_search", 1),
+    channels: ["output"],
+    label: { confidentiality: [bob] },
+  }]);
+
+  expect(engine.getRunState().cfcModelContext?.label).toEqual({
+    confidentiality: [alice, bob],
+  });
+});
+
+test("CfHarnessEngine joins the input confidentiality into a recorded run's model context", () => {
+  const alice = cfcAtom.user("did:key:alice");
+  const bob = cfcAtom.user("did:key:bob");
+  const recorded = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime(),
+    runId: "run-recorded-label",
+    inputConfidentiality: [bob],
+  }).getRunState();
+
+  const resumed = new CfHarnessEngine({
+    sandboxRuntime: new FakeSandboxRuntime(),
+    runId: "run-recorded-label",
+    runState: recorded,
+    inputConfidentiality: [alice, bob],
+  });
+
+  expect(resumed.getRunState().cfcModelContext?.label).toEqual({
+    confidentiality: [bob, alice],
+  });
+});
+
+test("CfHarnessEngine refuses to start a run whose input confidentiality falls outside its read ceiling and observation policy", () => {
+  const alice = cfcAtom.user("did:key:alice");
+  const bob = cfcAtom.user("did:key:bob");
+  const unscreened = cfcAtom.caveat(
+    CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    cfcAtom.resource("web-page", "https://example.com/"),
+  );
+  const engineWith = (
+    inputConfidentiality: CfcConfClause[],
+    cfcReadCaveatKinds?: string[],
+  ) =>
+    new CfHarnessEngine({
+      ...INERT_RUNSC,
+      workspaceHostPath: "/host/project",
+      fabricSession: {
+        apiUrl: "https://toolshed.example/",
+        identityKeyPath: "/keys/agent.pkcs8",
+        space: "my-space",
+        cfcReadMaxConfidentiality: [alice],
+        ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
+      },
+      inputConfidentiality,
+    });
+
+  expect(engineWith([alice]).getRunState().cfcModelContext?.label).toEqual({
+    confidentiality: [alice],
+  });
+  expect(
+    engineWith([unscreened], [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened])
+      .getRunState().cfcModelContext?.label,
+  ).toEqual({ confidentiality: [unscreened] });
+  expect(() => engineWith([alice, bob])).toThrow(
+    "The input confidentiality holds clauses the run's read ceiling and observation policy do not admit",
+  );
+  expect(() => engineWith([unscreened])).toThrow(
+    "The input confidentiality holds clauses",
+  );
+});
 
 test("CfHarnessEngine records the fabric session's resolved CFC posture in run state", () => {
   // The assertion below reads both session dials back off the run state,

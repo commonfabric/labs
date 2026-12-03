@@ -60,6 +60,8 @@
     "./browsing/access": "./src/browsing/access.ts",
     "./browsing/browsing-task": "./src/browsing/browsing-task.ts",
     "./cfc-browsing": "./src/cfc-browsing.ts",
+    "./cfc-label-shape": "./src/cfc-label-shape.ts",
+    "./cfc-observation-policy": "./src/cfc-observation-policy.ts",
     "./browsing/host-sessions": "./src/browsing/host-sessions.ts",
     "./browsing/scope-record": "./src/browsing/scope-record.ts",
     "./console/sse": "./console/sse.ts",

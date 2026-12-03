@@ -2692,6 +2692,20 @@ may do does not depend on the policy: its effect and the task's prompt-slot
 binding decide that, so writes, external deliveries and unknown effects still
 need a direct command under the enforce modes.
 
+A caller can label what it hands a batch run inline, its prompt, system prompt
+and images, with `--input-confidentiality`, a JSON array of confidentiality
+clauses: a value it read under a label, such as an earlier run's result with its
+`resultLabel`, keeps that label in the run. The run's model context starts at
+those clauses, before any tool output joins it, and a continued or resumed run
+joins them into the context it recorded. So every observation's join, every tool
+invocation the model context labels, and the run's result label carry them. The
+flag takes confidentiality alone: integrity says where a value came from, and
+what the run derives is the model's work, which keeps no input's integrity. A
+clause outside the read ceiling and observation policy refuses the run before it
+starts, since the run may not hold what it was handed; with no ceiling every
+clause fits. The agent runner gives a local job's request `label` to its run
+this way.
+
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an
 optional `resultSchema`. An `inputs` string value that is a whole-string
@@ -3965,10 +3979,12 @@ When the rule is unsure, the run is ordinary: it holds no browsing tool, and is
 as a run without a host. A job that browses is given its task and the harness's
 own instructions, and none of the job's instructions, context, pieces,
 attachments, result schema, tags, domains or depth, nor an ordinary run's
-transcript, since nothing labels them. Its tools are the same for every job, its
-result is its final answer's text, and its workspace is shared with no job that
-does not browse. A message to it is delivered only when the person consented to
-it and the rule lets it follow; otherwise it waits and opens a follow-up job.
+transcript, since nothing labels them. A job whose request carries a `label` is
+ordinary: its task is not the person's words alone. Its tools are the same for
+every job, its result is its final answer's text, and its workspace is shared
+with no job that does not browse. A message to it is delivered only when the
+person consented to it and the rule lets it follow; otherwise it waits and opens
+a follow-up job.
 
 A follow-up to a job that browsed inherits its sign of the web. When its words
 would not browse without that, it holds the job's transcript and labels, if the

@@ -1127,6 +1127,12 @@ The current package provides:
   reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
   dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
   neither of which admits a kind;
+- an input confidentiality (`--input-confidentiality`), the clauses of what the
+  caller hands a batch run inline (prompt, system prompt, images): the run's
+  model context starts at it, a continued or resumed run joins it into the one
+  it recorded, so every observation, tool invocation and result label the run
+  derives carries it; a clause outside the read ceiling and observation policy
+  refuses the run before it starts;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity
