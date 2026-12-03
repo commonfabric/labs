@@ -19,6 +19,7 @@ import {
 } from "@commonfabric/memory/v2/cfc-release-authority";
 
 import { type Cell, cellRuntime } from "../cell.ts";
+import type { Runtime } from "../runtime.ts";
 import { parseLink } from "../link-utils.ts";
 import type { NormalizedFullLink } from "../link-utils.ts";
 import type { IExtendedStorageTransaction } from "../storage/interface.ts";
@@ -35,7 +36,7 @@ import {
 import { cfcLabelViewFromMetadata } from "./label-view-state.ts";
 import { readStoredCfcMetadata } from "./metadata.ts";
 import { cfcObservationFitsCeiling } from "./observation.ts";
-import { collectConsumedLabel } from "./prepare.ts";
+import { collectConsumedLabel, loadStoredCfcEnvelope } from "./prepare.ts";
 import { PROMPT_CAVEAT_FAMILY_KINDS } from "./prompt-caveat-kinds.ts";
 import { representsPrincipalSubject } from "./represents-principal.ts";
 import { snapshotJsonValue } from "./share-snapshot-value.ts";
@@ -460,6 +461,238 @@ export async function commitSnapshotShare(
       throw new Error(`Snapshot share failed: ${result.error.message}`);
     }
     return shared.withTx(undefined);
+  } catch (error) {
+    tx.abort();
+    throw error;
+  }
+}
+
+/** What one call to {@link commitStandingShare} replaces or removes. */
+export interface StandingShareRequest {
+  /** The loom: the space the sheet lives in, and whose members may read it. */
+  readonly space: string;
+
+  /** The share within the actor's sheet that this call replaces or removes. */
+  readonly shareId: string;
+
+  /** The share's new JSON value, or undefined to remove the share. */
+  readonly value: JSONValue | undefined;
+
+  /**
+   * The label the host's ingest declares for `value`. Each clause is decided
+   * by {@link shareCopyRetainedClauses}, as a snapshot share decides it.
+   */
+  readonly sourceLabel: readonly CfcConfClause[];
+}
+
+/** The sheet as stored: the owner, and that owner's shares by id. */
+interface StandingSheet {
+  readonly owner: string;
+  readonly shares: Record<string, JSONValue>;
+}
+
+/** How many addresses an owner's sheet may take in one loom. */
+export const STANDING_SHEET_ATTEMPTS = 4;
+
+/**
+ * The address an owner's sheet takes in a loom on attempt `attempt`. The
+ * owner comes from the authenticated actor, so no caller can name another
+ * person's sheet; a reader finds a sheet by trying each attempt and taking
+ * only a document that carries the snapshot writer's lock.
+ */
+export const standingSheetCause = (owner: string, attempt: number) => ({
+  sharedBy: owner,
+  attempt,
+});
+
+/** What one sheet address holds, as the writer judges it. */
+type SheetSlot =
+  | {
+    readonly kind: "ours";
+    readonly sheet: StandingSheet;
+    readonly clauses: readonly CfcConfClause[];
+  }
+  | { readonly kind: "free"; readonly clauses: readonly CfcConfClause[] }
+  | { readonly kind: "blocked" };
+
+/**
+ * Reads what one sheet address holds, through verifier reads that keep
+ * conflict checks without adding the stored label to the transaction. A
+ * document carrying the snapshot writer's lock is this actor's sheet; one
+ * carrying it that names another owner refuses, since only a defect in a
+ * trusted host writes there. An unlocked document is free to overwrite,
+ * provided its label holds no clause the sheet's would lose; anything else
+ * blocks the address.
+ */
+function readSheetSlot(
+  tx: IExtendedStorageTransaction,
+  link: NormalizedFullLink,
+  actor: string,
+): SheetSlot {
+  const envelope = loadStoredCfcEnvelope(tx, link);
+  if (envelope.status === "unreadable") return { kind: "blocked" };
+  const value = tx.readValueOrThrow({ ...link, path: [] }, {
+    meta: internalVerifierRead,
+  });
+  if (envelope.status === "none") return { kind: "free", clauses: [] };
+  const clauses = envelope.metadata.labelMap.entries.flatMap((entry) =>
+    entry.label.confidentiality ?? []
+  ).map((clause) => normalizeClause(clause));
+  const ifc = (envelope.schema as { ifc?: { writeAuthorizedBy?: unknown } })
+    .ifc;
+  const lock = ifc?.writeAuthorizedBy;
+  if (lock === undefined) return { kind: "free", clauses };
+  if (!Array.isArray(lock) || !lock.includes(SNAPSHOT_SHARE_WRITER)) {
+    return { kind: "blocked" };
+  }
+  if (value === undefined) return { kind: "free", clauses };
+  if (
+    !isObjectNotArray(value) || value.owner !== actor ||
+    !isObjectNotArray(value.shares)
+  ) {
+    throw new Error(
+      "Standing share found a locked sheet that is not the actor's",
+    );
+  }
+  return {
+    kind: "ours",
+    sheet: value as unknown as StandingSheet,
+    clauses,
+  };
+}
+
+/** The runtime's authenticated acting principal, which must be a DID. */
+function actingPrincipal(runtime: Runtime): string {
+  const tx = runtime.edit();
+  try {
+    const actor = tx.getCfcState().trustSnapshot?.actingPrincipal;
+    if (!isDID(actor)) {
+      throw new Error("Standing share requires an authenticated actor");
+    }
+    return actor;
+  } finally {
+    tx.abort();
+  }
+}
+
+/**
+ * Replaces or removes one share in the authenticated actor's sheet in a
+ * loom: the standing form of {@link commitSnapshotShare}, for a host that
+ * holds the owner's recorded consent instead of a click. It is host-only, as
+ * the rest of this module is, and no pattern can reach it.
+ *
+ * The sheet is one document per owner per loom, at the first of
+ * {@link STANDING_SHEET_ATTEMPTS} addresses derived from the actor that is
+ * empty, holds an unlocked document, or holds the actor's own sheet. It is
+ * written inline as one raw document, so the write lock covers every row and
+ * removing the last share removes everything. Its label is
+ * `anyOf(User(actor), Space(space))` plus the clauses
+ * {@link shareCopyRetainedClauses} keeps from `sourceLabel`, plus any clause
+ * the stored sheet already carries, since a stored label cannot lose one.
+ *
+ * Returns the sheet's address, or undefined when a removal found no sheet.
+ */
+export async function commitStandingShare(
+  runtime: Runtime,
+  request: StandingShareRequest,
+): Promise<NormalizedFullLink | undefined> {
+  const { space, shareId, sourceLabel } = request;
+  if (!isDID(space)) throw new Error("Standing share needs a loom space DID");
+  if (
+    typeof shareId !== "string" || shareId === "" || shareId === "__proto__"
+  ) {
+    throw new Error("Standing share needs a share id");
+  }
+  const value = request.value === undefined
+    ? undefined
+    : snapshotJsonValue(request.value);
+  const actor = actingPrincipal(runtime);
+  const addresses = Array.from(
+    { length: STANDING_SHEET_ATTEMPTS },
+    (_, attempt) => runtime.getCell(space, standingSheetCause(actor, attempt)),
+  );
+  // A runtime that has not loaded a sheet address would read it as empty and
+  // take it, or lose the shares already there.
+  await Promise.all(addresses.map((cell) => cell.sync()));
+  const tx = runtime.edit();
+  try {
+    if (tx.getCfcState().trustSnapshot?.actingPrincipal !== actor) {
+      throw new Error("Standing share actor changed while loading the sheet");
+    }
+    const audience = cfcAtom.space(space);
+    const owned = [{ anyOf: [cfcAtom.user(actor), audience] }];
+    const retained = value === undefined
+      ? []
+      : shareCopyRetainedClauses(sourceLabel, actor, audience);
+    const slots = addresses.map((cell, attempt) => {
+      const link = cell.getAsNormalizedFullLink();
+      return { attempt, link, slot: readSheetSlot(tx, link, actor) };
+    });
+    const ours = slots.find(({ slot }) => slot.kind === "ours");
+    if (value === undefined && ours === undefined) {
+      tx.abort();
+      return undefined;
+    }
+    const label = (clauses: readonly CfcConfClause[]) => {
+      const all: CfcConfClause[] = [];
+      for (
+        const clause of [...owned, ...retained, ...clauses].map((clause) =>
+          normalizeClause(clause)
+        )
+      ) {
+        if (!all.some((kept) => deepEqual(kept, clause))) all.push(clause);
+      }
+      return all;
+    };
+    const target = ours ?? slots.find(({ slot }) =>
+      slot.kind === "free" &&
+      slot.clauses.every((clause) =>
+        label([]).some((kept) => deepEqual(kept, clause))
+      )
+    );
+    if (target === undefined) {
+      throw new Error(
+        "Standing share found every sheet address in the loom taken; remove the documents there or ask the loom's owner",
+      );
+    }
+    const stored = "clauses" in target.slot ? target.slot.clauses : [];
+    // The stored shares are rebuilt as plain data: a value read back from the
+    // store does not persist when embedded as it is in a new one.
+    const shares: Record<string, JSONValue> = {
+      ...snapshotJsonValue(
+        target.slot.kind === "ours" ? target.slot.sheet.shares : {},
+      ) as Record<string, JSONValue>,
+    };
+    if (value === undefined) delete shares[shareId];
+    else shares[shareId] = value;
+    setCfcImplementationIdentity(tx, {
+      kind: "builtin",
+      builtinId: SNAPSHOT_SHARE_WRITER,
+    });
+    const sheet = runtime.getCell<JSONValue>(
+      space,
+      standingSheetCause(actor, target.attempt),
+      {
+        type: "object",
+        additionalProperties: true,
+        ifc: {
+          confidentiality: label(stored),
+          writeAuthorizedBy: [SNAPSHOT_SHARE_WRITER],
+        },
+      },
+      tx,
+    );
+    sheet.setRawUntyped(
+      Object.keys(shares).length === 0
+        ? undefined
+        : { owner: actor, shares } satisfies StandingSheet,
+      true,
+    );
+    const result = await tx.commit().settled;
+    if (result.error) {
+      throw new Error(`Standing share failed: ${result.error.message}`);
+    }
+    return target.link;
   } catch (error) {
     tx.abort();
     throw error;
