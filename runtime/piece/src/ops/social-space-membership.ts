@@ -133,9 +133,11 @@ export interface SocialSpaceOfferDestination {
  *   level, or after the change does not grant it, or the acting principal
  *   holds no `OWNER` there, whether or not the list needed a change; an
  *   observe-only offer that finds the level not held is no failure;
- * - `roster`: the root's `addParticipant` was not sent, or its handling
- *   failed;
- * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
+ * - `roster`: the root's `addParticipant` was not sent, its handling failed,
+ *   or its outcome was withheld from this runtime, so that whether it
+ *   committed is not known;
+ * - `deliver`: the inbox's `receive` was not sent, or its handling failed; a
+ *   handling whose outcome is withheld goes on to the confirmation below;
  * - `unconfirmed`: `receive` was handled, and the inbox's offers hold no row
  *   for the offer as sent.
  */
@@ -161,7 +163,10 @@ export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
   granted: boolean;
 
-  /** Whether the root's `addParticipant` handled the profile. */
+  /**
+   * Whether the root's `addParticipant` handling of the profile settled here,
+   * with an outcome this runtime was told.
+   */
   listed: boolean;
 
   /** Whether the inbox's offers hold the offer as sent. */

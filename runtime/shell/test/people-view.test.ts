@@ -86,6 +86,8 @@ describe("XPeopleView", () => {
       offer?: SocialSpaceOfferResponse | Error;
       removal?: SocialSpaceRemoval;
       invite?: SocialSpaceInviteResponse;
+      unreadable?: boolean;
+      noRoot?: boolean;
     } = {},
   ): Mounted {
     const requests: Request[] = [];
@@ -110,7 +112,10 @@ describe("XPeopleView", () => {
         refuser = options.onRefused;
         return () => requests.push(["unsubscribe"]);
       },
-      sync: () => Promise.resolve(undefined),
+      sync: () =>
+        answers.unreadable
+          ? Promise.reject(new Error("the root can't be read"))
+          : Promise.resolve(undefined),
     };
     // The kind of space, its root, and the acts are all these cases ask of
     // the runtime.
@@ -144,7 +149,9 @@ describe("XPeopleView", () => {
       }),
       getSpaceRootPattern: (asked: DID) => {
         requests.push(["getSpaceRootPattern", asked]);
-        return Promise.resolve({ cell: () => handle });
+        return Promise.resolve(
+          answers.noRoot ? undefined : { cell: () => handle },
+        );
       },
     } as unknown as XPeopleView["rt"];
     view.space = space;
@@ -266,6 +273,38 @@ describe("XPeopleView", () => {
       expect(markup).toContain("Member · did:key:z6Mk-");
     });
 
+    it("leaves out a member whose principal is no DID, and names no one by a profile that shows no name or can't be read", async () => {
+      const mounted = await listed(owner);
+      const profile = (id: string, sync: () => Promise<unknown>) =>
+        Object.assign(Object.create(CellHandle.prototype), {
+          space: () => "did:key:z6Mk-shell-people-view-grace",
+          id: () => id,
+          asSchema: () => ({ sync }),
+        });
+      const unnamed = profile(
+        "of:unnamed",
+        () => Promise.resolve({ name: "" }),
+      );
+      const unreadable = profile(
+        "of:unreadable",
+        () => Promise.reject(new Error("refused")),
+      );
+
+      const markup = await mounted.until(
+        () =>
+          mounted.deliver([
+            { principal: "not a DID", level: "WRITE", profiles: [] },
+            { principal: owner, level: "OWNER", profiles: [unnamed] },
+            { principal: member, level: "WRITE", profiles: [unreadable] },
+          ]),
+        (markup) => markup.includes(`data-principal="${member}"`),
+      );
+      await Promise.resolve();
+
+      expect(markup).not.toContain("not a DID");
+      expect(markup).not.toContain(" · did:key:");
+    });
+
     it("lists no one while the root holds no member list, and no one once the read is refused", async () => {
       const mounted = await listed(member);
 
@@ -280,6 +319,21 @@ describe("XPeopleView", () => {
 
       expect(unlisted).not.toContain("data-principal");
       expect(refused).not.toContain("data-principal");
+    });
+
+    it("follows no members of a social space that has no root yet", async () => {
+      const mounted = mount(owner, { kind: "loom" }, { noRoot: true });
+
+      const markup = await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "getSpaceRootPattern"),
+      );
+      await Promise.resolve();
+
+      expect(mounted.requests.some(([name]) => name === "subscribe")).toBe(
+        false,
+      );
+      expect(markup).not.toContain("data-principal");
     });
 
     it("says the space's people can't be read when describing it fails", async () => {
@@ -421,6 +475,76 @@ describe("XPeopleView", () => {
       expect(requests.some(([name]) => name === "offerSocialSpace")).toBe(
         false,
       );
+    });
+
+    it("says a member it was asked to remove was not on the access list", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        removal: { removed: false },
+        unreadable: true,
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([
+            { principal: owner, level: "OWNER", profiles: [] },
+            { principal: member, level: "WRITE", profiles: [] },
+          ]),
+        (markup) => markup.includes('class="remove"'),
+      );
+
+      const markup = await mounted.until(
+        () => fire(mounted.view, "click", 'class="remove"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(markup).toContain("They weren't on the access list.");
+    });
+
+    it("says an offer that granted nothing, and named no step that failed, could not grant access", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        offer: { granted: false, listed: false, delivered: false },
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([{ principal: owner, level: "OWNER", profiles: [] }]),
+        (markup) => markup.includes('id="people-add"'),
+      );
+      fire(
+        mounted.view,
+        "input",
+        'name="add-profile"',
+        fieldEvent("input", "add-profile", profile),
+      );
+
+      const markup = await mounted.until(
+        () => fire(mounted.view, "click", 'id="people-add-button"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(markup).toContain("Their access couldn't be granted.");
+    });
+
+    it("acts on nothing once it has no runtime", async () => {
+      const mounted = await listed(owner);
+      mounted.view.rt = undefined;
+
+      fire(mounted.view, "click", 'id="people-add-button"');
+      fire(mounted.view, "click", 'class="remove"');
+      fire(mounted.view, "click", 'id="people-link-button"');
+
+      expect(
+        mounted.requests.filter(([name]) =>
+          name !== "describeSocialSpace" && name !== "getSpaceRootPattern" &&
+          name !== "subscribe"
+        ),
+      ).toEqual([]);
     });
 
     it("says why a removal was refused", async () => {

@@ -4323,7 +4323,8 @@ export class RuntimeProcessor {
    * it.
    *
    * @throws When the space or the profile is not a DID, or the access is not
-   *   an access level, or what `offerSocialSpaceToProfile()` throws.
+   *   an access level; when reading the space's root fails other than by a
+   *   refusal of access; or what `offerSocialSpaceToProfile()` throws.
    */
   async handleSocialSpaceOffer(
     request: SocialSpaceOfferRequest,
@@ -4385,7 +4386,8 @@ export class RuntimeProcessor {
    *
    * @throws When the space or the profile is not a DID, the access is not
    *   `READ` or `WRITE`, or the shell is no origin an invitation link may
-   *   open on; or when the invitation service fails other than by refusing.
+   *   open on; when reading the space's root fails other than by a refusal of
+   *   access; or when the invitation service fails other than by refusing.
    */
   async handleSocialSpaceInvite(
     request: SocialSpaceInviteRequest,
@@ -4551,18 +4553,17 @@ export class RuntimeProcessor {
 
   /**
    * Helper for the social-space requests, which returns the title the root of
-   * `space` shows, or `""` where it shows none or cannot be read.
+   * `space` shows, or `""` where it shows none, as for a space this runtime is
+   * refused.
+   *
+   * @throws When reading the root fails other than by a refusal of access.
    */
   async #socialSpaceTitle(space: DID): Promise<string> {
     const root = this.#runtime.getSpaceCell(space).key("defaultPattern")
       .asSchema(nameSchema);
-    try {
-      await root.sync();
-      const name = root.get()?.[NAME];
-      return typeof name === "string" ? name : "";
-    } catch {
-      return "";
-    }
+    await root.sync();
+    const name = root.get()?.[NAME];
+    return typeof name === "string" ? name : "";
   }
 
   /**

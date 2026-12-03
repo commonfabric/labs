@@ -7,6 +7,7 @@
  */
 
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { createSession, Identity } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
@@ -17,7 +18,10 @@ import {
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
-import { parseInviteLink } from "@commonfabric/runner/space-invites";
+import {
+  parseInviteLink,
+  SpaceInviteClient,
+} from "@commonfabric/runner/space-invites";
 import { namesInstancesByDefault } from "@commonfabric/runner/storage/cache.deno";
 import {
   afterEach,
@@ -29,7 +33,10 @@ import {
 import type { RuntimeProcessor } from "@/backends/runtime-processor.ts";
 import { RequestType } from "@/protocol/mod.ts";
 import { TestStorageManager } from "../../../runner/test/memory-v2-test-utils.ts";
-import { PrincipalSessionFactory } from "../../../runner/test/support/profile-create-host.ts";
+import {
+  createProfileThroughHome,
+  PrincipalSessionFactory,
+} from "../../../runner/test/support/profile-create-host.ts";
 import { installCustomRoot } from "../../../piece/test/install-custom-root.ts";
 import { buildProcessor } from "./build-processor.ts";
 
@@ -120,6 +127,33 @@ describe("social-space requests", () => {
     return space;
   }
 
+  /**
+   * The space of a profile `other` makes through the real profile create
+   * pattern, so that its label says it represents `other`, pointing at no
+   * inbox.
+   */
+  async function othersProfile(): Promise<MemorySpace> {
+    const theirs = new Runtime({
+      apiUrl: new URL(HOST),
+      storageManager: TestStorageManager.create(
+        {
+          as: await Identity.fromPassphrase("social space requests other"),
+          memoryHost: new URL("memory://"),
+        },
+        new PrincipalSessionFactory(server),
+      ),
+      experimental: { serverExecution: false },
+    });
+    try {
+      const listed = await createProfileThroughHome(theirs, "Other");
+      const slot = theirs.getCellFromLink(listed);
+      await slot.sync();
+      return slot.resolveAsCell().space;
+    } finally {
+      await theirs.dispose();
+    }
+  }
+
   describe("handleSocialSpaceDescribe()", () => {
     it("returns the kind of a room's space", async () => {
       const space = await roomSpace();
@@ -204,6 +238,43 @@ describe("social-space requests", () => {
       });
     });
 
+    it("returns the step of the offer that failed, for a profile pointing at no inbox", async () => {
+      const space = await roomSpace();
+      const profile = await othersProfile();
+
+      expect(
+        await processor.handleSocialSpaceOffer({
+          type: RequestType.SocialSpaceOffer,
+          space,
+          profile,
+          access: "WRITE",
+        }),
+      ).toEqual({
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: "no-inbox",
+      });
+    });
+
+    it("returns the refusal of a space this runtime is refused, reading no title from it", async () => {
+      const space = await runtime.createSpace({ owner: other as never });
+
+      expect(
+        await processor.handleSocialSpaceOffer({
+          type: RequestType.SocialSpaceOffer,
+          space,
+          profile: await othersProfile(),
+          access: "WRITE",
+        }),
+      ).toEqual({
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: "recipient-access-refused",
+      });
+    });
+
     it("throws for an access that is no access level", async () => {
       const space = await roomSpace();
 
@@ -264,6 +335,69 @@ describe("social-space requests", () => {
       expect(listed).toEqual([
         expect.objectContaining({ access: "WRITE", maxUses: 1000 }),
       ]);
+    });
+
+    it("makes a link addressed to a profile, admitting its principal alone, once", async () => {
+      const space = await roomSpace();
+      const profile = await othersProfile();
+
+      const made = await processor.handleSocialSpaceInvite({
+        type: RequestType.SocialSpaceInvite,
+        space,
+        access: "WRITE",
+        profile,
+        shell: "https://shell.example",
+      });
+
+      expect(made).toHaveProperty("link");
+      const listed = await runtime.storageManager.administerInvites!(space, {
+        operation: "list",
+        body: {},
+      });
+      expect(listed).toEqual([
+        expect.objectContaining({
+          maxUses: 1,
+          addressee: { principal: other, profile },
+        }),
+      ]);
+    });
+
+    it("returns the code the invitation service refuses a link with", async () => {
+      const space = await roomSpace();
+      const refusal = Object.assign(new Error("refused"), {
+        name: "SpaceInviteRefusal",
+        code: "not-owner",
+      });
+      using _refusing = stub(
+        runtime.storageManager,
+        "administerInvites",
+        () => Promise.reject(refusal),
+      );
+
+      expect(
+        await processor.handleSocialSpaceInvite({
+          type: RequestType.SocialSpaceInvite,
+          space,
+          access: "WRITE",
+          shell: "https://shell.example",
+        }),
+      ).toEqual({ refused: "not-owner" });
+    });
+
+    it("throws what making the invitation threw, where that is no refusal", async () => {
+      const space = await roomSpace();
+      using _failing = stub(
+        SpaceInviteClient.prototype,
+        "create",
+        () => Promise.reject(new TypeError("the service went away")),
+      );
+
+      await expect(processor.handleSocialSpaceInvite({
+        type: RequestType.SocialSpaceInvite,
+        space,
+        access: "WRITE",
+        shell: "https://shell.example",
+      })).rejects.toThrow("the service went away");
     });
 
     it("returns `space-not-social` for a space that is no social space", async () => {
