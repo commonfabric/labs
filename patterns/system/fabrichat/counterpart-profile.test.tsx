@@ -1,8 +1,9 @@
 /**
  * A FabriChat direct room's entry names its counterpart by profile as well as
  * by principal. Bob starts a direct chat with Alice naming her profile, which
- * he reaches through a record that links it, and his manager lists the room,
- * and holds it in `direct`, with that profile itself. Alice's manager accepts
+ * he reaches through records that link it, and his manager lists the room,
+ * and holds it in `direct`, with that profile itself, which stays named once
+ * those records change. Alice's manager accepts
  * the room on her behalf, as a host's share intake does, with nothing naming
  * Bob's profile, and lists the room with the profile of Bob's that the room's
  * roster lists. A chat started with a principal alone names no profile, and is
@@ -199,6 +200,12 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       requests.key("d-alice").key("entry").key("room").resolveAsCell(),
     )
   );
+  // A record of Bob's own that links Alice's profile through the setup's.
+  const via = Writable.of<ProfileHolder>({});
+  const action_link_via = action(() =>
+    via.set({ profile: profileOf(setup.aliceProfile.key("profile")) })
+  );
+  const action_empty_via = action(() => via.set({}));
 
   return {
     [TESTS]: [
@@ -206,16 +213,20 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { action: introduce({ me: setup.bobDid }), event: {} },
       { action: action_hand_profile },
       { await: "alice-ready" },
-      // Her profile, as the record that links it names it.
+      // Her profile, as a record linking it, through another, names it.
+      { action: action_link_via },
       {
         action: manager.openDirect,
         event: {
           requestId: "d-alice",
           counterpart: setup.aliceDid,
-          profile: profileOf(setup.aliceProfile.key("profile")),
+          profile: profileOf(via.key("profile")),
         },
         trustedUi: startGesture,
       },
+      // The entry links her profile itself, so it names her profile still
+      // once that record links nothing.
+      { action: action_empty_via },
       {
         assertion: assert(() =>
           setup.aliceDid.get() !== "" && manager.rooms.length === 1 &&

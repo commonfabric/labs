@@ -1529,13 +1529,9 @@ const performManagerAct = (
       recordOutcome(state, requestId, { status: "done", entry: known });
       return;
     }
-    // The entry links the profile itself, not the way the request reached
-    // it, such as through a message's `authorProfile`.
     const entry = createRoom(state, requestId, "direct", [counterpart], {
       counterpart,
-      ...(profile === undefined
-        ? {}
-        : { counterpartProfile: profile.resolveAsCell() }),
+      ...(profile === undefined ? {} : { counterpartProfile: profile }),
       offerTo: profile === undefined ? [] : [{
         recipient: counterpart,
         profiles: [profile],
@@ -2342,10 +2338,9 @@ const counterpartOf = (
 
 /**
  * The first profile `room`'s roster lists that is `principal`'s own
- * (`profileOwnerOf()`), as the profile itself rather than the roster's link
- * to it; absent when the roster lists none. It reads the room's roster and
- * the label of each profile listed ahead of that one, so only a handler,
- * which reads the one room its event names, asks it.
+ * (`profileOwnerOf()`); absent when the roster lists none. It reads the
+ * room's roster and the label of each profile listed ahead of that one, so
+ * only a handler, which reads the one room its event names, asks it.
  */
 const rosterProfileOf = (
   room: Cell<ChatRoomLink>,
@@ -2353,7 +2348,7 @@ const rosterProfileOf = (
 ): Cell<unknown> | undefined =>
   (room.key("roster").get() ?? []).find((profile) =>
     profileOwnerOf(profile) === principal
-  )?.resolveAsCell();
+  );
 
 /**
  * The counterpart `direct` holds `room` under, if it holds it as `room`
