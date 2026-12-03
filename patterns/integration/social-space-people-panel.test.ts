@@ -356,11 +356,13 @@ describe("social space people panel", () => {
           const gracePage = graceShell.page();
           await gracePage.goto(link);
           await login(gracePage, grace);
-          await waitForCondition(
-            gracePage,
-            (probe) => probe.collect("#join-accept").length > 0,
-          );
+          const offered = await waitForCondition(gracePage, (probe) => {
+            const accept = probe.collect("#join-accept").length > 0;
+            const open = probe.collect("#join-open").length > 0;
+            return accept || open ? { accept, open } : false;
+          });
           expect(await ledger.receipts(invite.inviteId)).toEqual([]);
+          expect(offered).toEqual({ accept: true, open: false });
 
           await clickCfButton(gracePage, "#join-accept");
           await waitForViewedSpace(gracePage, space);
