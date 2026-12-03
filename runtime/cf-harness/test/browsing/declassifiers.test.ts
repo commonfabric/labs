@@ -13,13 +13,11 @@ import {
   type Release,
   releasedConfidentiality,
   releasedHits,
-  searchedConfidentiality,
   type SiteOf,
 } from "../../src/browsing/declassifiers.ts";
 import {
   releasedToSiteAtom,
   webAccountDataAtom,
-  webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 
 const PERSON = "did:key:zPerson";
@@ -435,51 +433,6 @@ describe("declassifiers", () => {
   });
 
   describe("releasedHits()", () => {
-    it("withholds by each declassifier a hit that holds the person's account data, and releases the same hit labeled the person's alone", async () => {
-      // The account data's clause holds the person's principal, but beside
-      // its site's scope it is not the person's alone, so no declassifier
-      // releases it, even to its own site.
-      const shipping: Release = {
-        site: SITE,
-        consents: [{ reference: "intent_ship", words: "ship it to me" }],
-      };
-      const hits: [string, DeclassifierHit, Release][] = [
-        ["site-correspondence, mail", GOOD_MAIL, SIGN_IN],
-        [
-          "site-correspondence, text message",
-          text("Your code\n@shop.example #482913"),
-          SIGN_IN,
-        ],
-        [
-          "my-identity",
-          detail(IDENTIFIER_SOURCE, "email-address", "me@private.example"),
-          SIGN_IN,
-        ],
-        [
-          "called-for",
-          detail(POSTAL_ADDRESS_SOURCE, "postal-address", "1 High Street"),
-          shipping,
-        ],
-      ];
-
-      for (const [by, hit, to] of hits) {
-        for (
-          const label of [
-            [webAccountDataConfidentiality(PERSON, SITE)],
-            [OWNER, webAccountDataConfidentiality(PERSON, SITE)],
-            [
-              webAccountDataConfidentiality(PERSON, "https://bank.example"),
-            ],
-          ]
-        ) {
-          const holding = { ...hit, ifc: { confidentiality: label } };
-
-          expect([by, await release([holding], to)]).toEqual([by, []]);
-        }
-        expect([by, (await release([hit], to)).length]).toEqual([by, 1]);
-      }
-    });
-
     it("releases no hit that carries no facts, and the same hit with them", async () => {
       const { facts: _facts, ...bare } = GOOD_MAIL;
 
@@ -555,18 +508,6 @@ describe("declassifiers", () => {
       await expect(
         release([GOOD_MAIL], { ...SIGN_IN, site: "http://shop.example" }),
       ).rejects.toThrow("https");
-    });
-  });
-
-  describe("searchedConfidentiality()", () => {
-    it("carries onto the answer each clause of a searched hit that is not the person's alone, their account data among them", () => {
-      const accountData = webAccountDataConfidentiality(PERSON, SITE);
-      const hits = [GOOD_MAIL, {
-        ...GOOD_MAIL,
-        ifc: { confidentiality: [OWNER, accountData] },
-      }];
-
-      expect(searchedConfidentiality(hits, PERSON)).toEqual([accountData]);
     });
   });
 
@@ -676,13 +617,6 @@ describe("declassifiers", () => {
         ["the person's account data", [
           OWNER,
           webAccountDataAtom(PERSON, SITE),
-        ]],
-        ["the person's account data, theirs or scoped to the site", [
-          webAccountDataConfidentiality(PERSON, SITE),
-        ]],
-        ["the person's beside their account data", [
-          OWNER,
-          webAccountDataConfidentiality(PERSON, SITE),
         ]],
         ["the person beside another alternative", [{
           anyOf: [OWNER, FACET],

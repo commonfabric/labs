@@ -98,8 +98,8 @@ export const webAccountDataAtom = (
  * observes it as it observes their other data, and an agent whose ceiling
  * admits that site's account data observes it without admitting the person.
  * Neither alternative releases it to another site: no rule here allows the
- * person's principal to a site, and the declassifiers release only a clause
- * that is the person's alone.
+ * person's principal to a site, and no declassifier has a rule for a value
+ * read in a session.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const webAccountDataConfidentiality = (

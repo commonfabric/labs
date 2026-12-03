@@ -1298,10 +1298,10 @@ Where the implementation departs from that text:
   main agent's ceiling, which does not admit `User(p)`, admits it through its
   `web-account-data` alternative, and still refuses the material-risk caveat.
   What may receive it is unchanged: `User(p)` allows no site, so only `s`
-  receives it, over verified TLS; and no declassifier releases it, since a
-  declassifier releases only a clause that is `User(p)` alone. A clause stored
-  in the standalone form is read as before. The question is the first of
-  Loom's comment on commonfabric/specs#113.
+  receives it, over verified TLS; and no declassifier releases it, since none
+  has a rule for a value read in a session. A clause stored in the standalone
+  form is read as before. Hixie agreed to this form, the first question of
+  Loom's comment on commonfabric/specs#113, which is to be updated to it.
 - The sources a search reads are the command host's to keep to the person's own.
   A hit with a clause that is neither the person's nor a caveat joins that clause
   to the label of the answer, which no agent's ceiling may then admit.

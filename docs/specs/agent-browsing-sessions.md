@@ -349,8 +349,8 @@ gains a source that a declassifier reports as missing today.
         started with, so in one turn it may sign in at several sites.
       - No rule releases one site's account data to another site. Its
         `User(p)` alternative allows no site: only its `web-account-data`
-        alternative does, for its own site, and no declassifier releases it
-        (contract C).
+        alternative does, for its own site. No declassifier releases it,
+        since none has a rule for a value read in a session (contract C).
    2. **Two caveats, keyed by site.** Each observation carries, for each site
       in `page.sites`, two caveats: `prompt-injection-risk-unscreened` and
       `prompt-influence`. Each has the source
@@ -782,10 +782,9 @@ declassifier.
 - A declassifier that releases a hit adds `released-to-site(S)` as an
   alternative to each clause of the hit that is the person's alone, `User(p)`,
   and leaves caveat clauses as they are (§13.13.19.8). A hit with any other
-  clause, the person's account data included, is withheld. The account data's
-  clause holds `User(p)` beside its `web-account-data` alternative, so it is
-  not the person's alone and no declassifier releases it, even to its own
-  site. It adds
+  clause, the person's account data included, is withheld. What keeps the
+  person's account data out of every release is that no declassifier has a
+  rule for a value read in a session, not the shape of its clause. It adds
   `ifc.integrity: [ReleaseDecided{declassifier, site, valueDigest, intentId}]`,
   where `intentId` is the run's intent, or `want:<id>` for a standing grant.
 - What the main agent sees of a release is the released hits, each as an
@@ -1292,9 +1291,10 @@ open problem until the code or the specification changes:
   ceiling admits `User(p)` observes it by ordinary fit (§8.10.3). What it may
   reach is unchanged: its `User(p)` alternative allows no site, only its own
   site receives it, through its `web-account-data` alternative, and no
-  declassifier releases it, since the clause is not the person's alone. The
-  question is the first in Loom's
-  [comment on specs#113](https://github.com/commonfabric/specs/pull/113#issuecomment-7386489247).
+  declassifier releases it, since none has a rule for a value read in a
+  session. Hixie agreed to this form, question 1 in Loom's
+  [comment on specs#113](https://github.com/commonfabric/specs/pull/113#issuecomment-7386489247),
+  and specs#113 is to be updated to it.
   A clause stored in the standalone form is still read: the main agent's
   ceiling and every rule here treat the two forms alike.
 
