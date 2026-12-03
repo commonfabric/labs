@@ -9,6 +9,7 @@ import { type ACL, aclDocId } from "../acl.ts";
 import {
   createInviteCredentials,
   type InviteAccess,
+  type InviteAddressee,
   inviteCodeVerifier,
   type InviteProfileSuggestion,
   SPACE_INVITE_CAPABILITY,
@@ -63,6 +64,7 @@ async function fixture() {
       spaceName?: string;
       issuerName?: string;
       spaceKind?: string;
+      addressee?: InviteAddressee;
     } = {},
   ) => {
     const credentials = createInviteCredentials();
@@ -130,6 +132,17 @@ function revisionOf(f: Awaited<ReturnType<typeof fixture>>): number {
   return isPlainObject(held) && typeof held.revision === "number"
     ? held.revision
     : 0;
+}
+
+/** The code of the `SpaceInviteError` `fn` throws. */
+function refusalOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof SpaceInviteError) return error.code;
+    throw error;
+  }
+  throw new Error("no refusal");
 }
 
 function unavailable(fn: () => unknown) {
@@ -1219,6 +1232,192 @@ describe("invites", () => {
     } finally {
       await f.close();
     }
+  });
+  describe("an invitation addressed to a profile", () => {
+    /** The space of the profile the cases address invitations to. */
+    const profile = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    it("admits the principal of its profile, and refuses anyone else with `not-addressee` before granting anything", async () => {
+      const f = await fixture();
+      try {
+        const addressee = { principal: f.guest, profile };
+        const invite = f.create({ addressee });
+        const body = { inviteId: invite.inviteId, code: invite.code };
+        const before = revisionOf(f);
+
+        const refused = f.apply({ operation: "redeem", body }, f.second);
+
+        expect(refused).toEqual({ failure: "not-addressee" });
+        expect(Engine.read(f.engine, { id: aclDocId(space) })?.value).toEqual({
+          [f.owner]: "OWNER",
+        });
+        expect(f.run({ operation: "receipts", body: {} })).toEqual([]);
+        expect(revisionOf(f)).toBe(before);
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([{
+          inviteId: invite.inviteId,
+          usedCount: 0,
+          remainingUses: 1,
+          addressee,
+        }]);
+
+        expect(f.run({ operation: "redeem", body }, f.guest)).toEqual({
+          outcome: "redeemed",
+          redemption: { inviteId: invite.inviteId, did: f.guest },
+          currentAccess: "READ",
+          addressee,
+        });
+        expect(Engine.read(f.engine, { id: aclDocId(space) })?.value).toEqual({
+          [f.owner]: "OWNER",
+          [f.guest]: "READ",
+        });
+      } finally {
+        await f.close();
+      }
+    });
+    it("refuses a wrong code as `invite-unavailable`, saying nothing of whom it is for", async () => {
+      const f = await fixture();
+      try {
+        const invite = f.create({ addressee: { principal: f.guest, profile } });
+        const body = {
+          inviteId: invite.inviteId,
+          code: createInviteCredentials().code,
+        };
+        for (const operation of ["redeem", "preview"] as const) {
+          expect(refusalOf(() => f.run({ operation, body }, f.second)))
+            .toBe("invite-unavailable");
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("is previewed by its addressee alone, naming the addressee, also once it is used up", async () => {
+      const f = await fixture();
+      try {
+        const addressee = { principal: f.guest, profile };
+        const invite = f.create({ addressee, spaceName: "Garden plans" });
+        const body = { inviteId: invite.inviteId, code: invite.code };
+        const preview = {
+          access: "READ",
+          spaceName: "Garden plans",
+          addressee,
+        };
+
+        expect(
+          refusalOf(() => f.run({ operation: "preview", body }, f.second)),
+        ).toBe("not-addressee");
+        expect(f.run({ operation: "preview", body }, f.guest)).toEqual(preview);
+        f.run({ operation: "redeem", body }, f.guest);
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+        expect(f.run({ operation: "preview", body }, f.guest)).toEqual(preview);
+        expect(f.run({ operation: "redeem", body }, f.guest)).toMatchObject({
+          outcome: "already-redeemed",
+          addressee,
+        });
+        expect(
+          refusalOf(() => f.run({ operation: "preview", body }, f.second)),
+        ).toBe("invite-unavailable");
+      } finally {
+        await f.close();
+      }
+    });
+    it("refuses a malformed addressee, and one on an invitation admitting more than one identity", async () => {
+      const f = await fixture();
+      try {
+        for (
+          const addressee of [
+            { principal: "*", profile },
+            { principal: f.guest, profile: "not a DID" },
+            { principal: "did:web:example.com", profile },
+          ]
+        ) {
+          expect(refusalOf(() => f.create({ addressee })))
+            .toBe("invalid-request");
+        }
+        expect(
+          refusalOf(() =>
+            f.create({ addressee: { principal: f.guest, profile }, maxUses: 2 })
+          ),
+        ).toBe("invalid-request");
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+        const body = {
+          inviteId: "A".repeat(22),
+          codeVerifier: "B".repeat(43),
+          access: "READ",
+          ttlSeconds: 60,
+        };
+        const addressee = { principal: f.guest, profile };
+        expect(parseInviteOperation("create", { ...body, addressee }))
+          .toEqual({ operation: "create", body: { ...body, addressee } });
+        for (
+          const malformed of [
+            { principal: f.guest },
+            { ...addressee, name: "Sam" },
+            { principal: 7, profile },
+            [f.guest, profile],
+          ]
+        ) {
+          expect(
+            parseInviteOperation("create", { ...body, addressee: malformed }),
+          )
+            .toBeNull();
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("treats an identical issuance retry with its addressee as the same invitation and refuses a changed addressee", async () => {
+      const f = await fixture();
+      try {
+        const invite = f.create({ addressee: { principal: f.guest, profile } });
+        expect(f.run({ operation: "create", body: invite.request })).toEqual(
+          invite.result,
+        );
+        const { addressee: _, ...unaddressed } = invite.request;
+        for (
+          const request of [
+            unaddressed,
+            { ...invite.request, addressee: { principal: f.second, profile } },
+            {
+              ...invite.request,
+              addressee: { principal: f.guest, profile: f.second },
+            },
+          ]
+        ) {
+          expect(refusalOf(() => f.run({ operation: "create", body: request })))
+            .toBe("invite-id-unavailable");
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("admits anyone to an invitation kept before invitations were addressed, and addresses those made after", async () => {
+      const f = await fixture();
+      try {
+        const earlier = f.create({ spaceName: "Garden plans" });
+        // The tables as a store made before the addressee holds them.
+        for (const table of ["space_invites", "space_invite_previews"]) {
+          for (const column of ["addresseePrincipal", "addresseeProfile"]) {
+            f.engine.database.exec(
+              `ALTER TABLE ${table} DROP COLUMN ${column}`,
+            );
+          }
+        }
+        await f.reopen();
+        const later = f.create({ addressee: { principal: f.guest, profile } });
+        const redeem = (invite: { inviteId: string; code: string }) => () =>
+          f.run({
+            operation: "redeem",
+            body: { inviteId: invite.inviteId, code: invite.code },
+          }, f.second);
+
+        const receipt = redeem(earlier)();
+        expect(receipt).toMatchObject({ outcome: "redeemed" });
+        expect(receipt).not.toHaveProperty("addressee");
+        expect(refusalOf(redeem(later))).toBe("not-addressee");
+      } finally {
+        await f.close();
+      }
+    });
   });
   it("rolls back the ACL and receipt together when durable receipt insertion fails", async () => {
     const f = await fixture();

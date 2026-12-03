@@ -5,7 +5,9 @@
  * profile's principal access, adds the profile to the space's roster through
  * the root's `addParticipant`, and delivers the offer to the profile's private
  * inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
- * A removal takes the principal's entry out of the space's access list.
+ * A removal takes the principal's entry out of the space's access list. An
+ * invitation addressed to a profile names the addressee
+ * {@link profileAddressee} reads from the profile's label.
  *
  * Both acts refuse the acting principal's own Home space, and a space that is
  * not a social space, as the share intake reads one, since a runtime acting as
@@ -18,6 +20,7 @@
 import type { SpaceGrantLevel } from "@commonfabric/api";
 import type { DID } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
+import type { InviteAddressee } from "@commonfabric/memory/space-invites";
 import {
   type AccessChangeRefusal,
   accessChangeRefusal,
@@ -338,6 +341,51 @@ export async function removeFromSocialSpace(
     throw error;
   }
   return { removed };
+}
+
+/**
+ * Why {@link profileAddressee} names no addressee:
+ *
+ * - `profile-unavailable`: this runtime is refused the profile's space, so
+ *   whose profile it is is unknown;
+ * - `not-a-profile`: the space has no root in it, or its root's label does
+ *   not say it represents one principal alone.
+ */
+export type ProfileAddresseeRefusal = "profile-unavailable" | "not-a-profile";
+
+/**
+ * The addressee of an invitation for the profile that is the root of `space`:
+ * the profile's space, and the one principal its label says it represents, as
+ * `representedPrincipalsOf()` reads it for an offer. The invitation service
+ * admits that principal alone to an invitation addressed to it, and takes the
+ * pairing of the two as the issuer's claim, so an issuer reads it here rather
+ * than naming a principal of its own.
+ *
+ * @throws When a read fails other than by a refusal of access, or the label
+ *   is stored in a form this build cannot interpret.
+ */
+export async function profileAddressee(
+  runtime: Runtime,
+  space: DID,
+): Promise<
+  { addressee: InviteAddressee } | {
+    refused: ProfileAddresseeRefusal;
+  }
+> {
+  const slot = runtime.getSpaceCell(space).key("defaultPattern");
+  await slot.sync();
+  if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
+  const root = slot.getRaw() === undefined
+    ? undefined
+    : (slot.get() as Cell<unknown> | undefined)?.resolveAsCell();
+  if (root === undefined || root.space !== space) {
+    return { refused: "not-a-profile" };
+  }
+  await root.sync();
+  const represented = await representedPrincipalsOf(runtime, root);
+  if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
+  if (represented?.length !== 1) return { refused: "not-a-profile" };
+  return { addressee: { principal: represented[0], profile: space } };
 }
 
 /**

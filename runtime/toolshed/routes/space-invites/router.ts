@@ -33,10 +33,15 @@ const schemas = {
       name: z.string(),
       picture: z.string().optional(),
     }).strict().optional(),
-    // The service judges the names' and the kind's values too.
+    // The service judges the names', the kind's and the addressee's values
+    // too.
     spaceName: z.string().optional(),
     issuerName: z.string().optional(),
     spaceKind: z.string().optional(),
+    addressee: z.object({
+      principal: z.string(),
+      profile: z.string(),
+    }).strict().optional(),
   }).strict(),
   redeem: z.object({ inviteId, code: secret }).strict(),
   preview: z.object({ inviteId, code: secret }).strict(),
@@ -229,7 +234,7 @@ export function createSpaceInviteRouter(
         if (error instanceof SpaceInviteError) {
           return c.json(
             { code: error.code },
-            error.code === "not-owner"
+            error.code === "not-owner" || error.code === "not-addressee"
               ? 403
               : error.code === "space-deleted"
               ? 410
