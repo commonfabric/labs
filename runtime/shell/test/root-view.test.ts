@@ -2288,6 +2288,40 @@ describe("XRootView", () => {
     });
   });
 
+  describe("the people panel", () => {
+    /**
+     * Returns what a signed-in root view hands the people panel as its
+     * property `principal`, with the panel open when `open`: one entry for
+     * each time the panel is rendered.
+     */
+    async function principalBound(open: boolean): Promise<unknown[]> {
+      const restore = installBrowserGlobals();
+      try {
+        const { XRootView } = await import("../src/views/RootView.ts");
+        const view = new XRootView();
+        view.app = {
+          ...view.app,
+          identity: await Identity.fromPassphrase("root-view-people-panel"),
+          config: { ...view.app.config, showPeopleView: open },
+          view: { spaceDid: "did:key:z6Mk-shell-people-panel" },
+        };
+        return templateBindings(view.render(), "principal");
+      } finally {
+        restore();
+      }
+    }
+
+    it("renders the panel, handing it the signed-in principal, while the panel is open", async () => {
+      const identity = await Identity.fromPassphrase("root-view-people-panel");
+
+      expect(await principalBound(true)).toEqual([identity.did()]);
+    });
+
+    it("renders no panel while the panel is closed", async () => {
+      expect(await principalBound(false)).toEqual([]);
+    });
+  });
+
   describe("the history panel's piece", () => {
     const space = "did:key:z6Mk-shell-history-piece";
 
