@@ -1273,7 +1273,7 @@ A run of the harness may browse through a trusted browser host's sessions, as
 [`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
 specification has no text for this arrangement: §13.13.19 is
 commonfabric/specs#113, open and unruled, and the implementation follows its head
-`91e00514`. The arrangement admits more in the agents' observing the person's account data
+`20ebe81d`. The arrangement admits more in the agents' observing the person's account data
 and released values and in the main agent's acting. It is on wherever a job's
 browser host declares that it keeps sessions and the command host names the
 person, with no default-off dial, as `cfc-spec-correspondence.md` records.
@@ -1290,6 +1290,19 @@ Where the implementation departs from that text:
   rather than in the first step. A refusal there delivers nothing.
 - A standing grant is the command host's to vouch for. The harness does not see
   one withdrawn while its job runs; a job withdrawn stops at once.
+- The main agent can hand a session's page to the person (`performHandOff` in
+  `runtime/cf-harness/src/browsing/actions.ts`, the `browser_sessions` tool's
+  hand-off in `runtime/cf-harness/src/tools/browser-sessions.ts`), and the
+  browser host may show a credential request, a payment sheet or a file picker
+  during one. §13.13.19.7 of the head has no agent hand a page to the person,
+  and only the owner-route `sign-in` asks the person anything (BD30, S7). This
+  admits more than the head. It is an open problem, which removing the hand-off
+  resolves.
+- An input that enters a value into a password field, or into any field of a
+  form with a card field, is judged by the elevated checkers and leaves the
+  session holding account data. Step 3 of §13.13.19.9 of the head has code
+  refuse it. This admits more than the head. It is an open problem, which
+  adding the refusal resolves.
 - The sources a search reads are the command host's to keep to the person's own.
   A hit with a clause that is neither the person's nor a caveat joins that clause
   to the label of the answer, which no agent's ceiling may then admit.
@@ -1317,6 +1330,9 @@ caveat kinds and says nothing of resources, so this admits more than the pinned
 text: the person's account data reaches a job whose ceiling does not name it.
 The resource stays on the label, a clause naming anything beside the person's
 account data answers to the ceiling, and a run given no person admits none.
+A browsing run labels the account data it reads with the person's `User`
+alternative beside the resource, which that person's ceiling admits without
+this policy; the policy admits clauses stored in the standalone form.
 The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
 open and unruled, which adds this case and an observation fit in pseudocode to
 §18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same

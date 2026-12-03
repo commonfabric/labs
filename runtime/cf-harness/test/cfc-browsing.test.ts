@@ -5,7 +5,10 @@ import {
   CFC_CONCEPT_KIND,
   cfcAtom,
 } from "@commonfabric/api/cfc";
-import type { CfcConfClause } from "@commonfabric/runner/cfc";
+import {
+  type CfcConfClause,
+  cfcObservationFitsCeiling,
+} from "@commonfabric/runner/cfc";
 
 import {
   browserTaskAtom,
@@ -25,6 +28,7 @@ import {
   releasedToSiteAtom,
   urlAddressAtom,
   webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../src/cfc-browsing.ts";
 
 /** Both caveats on what a page on `site` shows. */
@@ -35,6 +39,16 @@ const caveats = (site: string) => [
 
 const PERSON = "did:key:zPerson";
 const TASK = { person: PERSON, browsingScope: "want-1" };
+
+/**
+ * The person's account data on `site`, in the label a browsing run gives it
+ * and in the label of a clause stored before that, which every rule treats
+ * alike.
+ */
+const accountDataForms = (site: string) => [
+  webAccountDataConfidentiality(PERSON, site),
+  webAccountDataAtom(PERSON, site),
+];
 
 describe("cfc-browsing", () => {
   describe("browsingResultConfidentiality()", () => {
@@ -55,6 +69,34 @@ describe("cfc-browsing", () => {
 
     it("returns the caveats alone for a session with no label, even for a page that reports no site", () => {
       expect(browsingResultConfidentiality([], [])).toEqual(caveats("null"));
+    });
+  });
+
+  describe("webAccountDataConfidentiality()", () => {
+    it("returns the person's principal or their account data on the site, which a ceiling of the person's principal admits by fit", () => {
+      const clause = webAccountDataConfidentiality(
+        PERSON,
+        "https://shop.example",
+      );
+
+      expect(clause).toEqual({
+        anyOf: [
+          { type: CFC_ATOM_TYPE.User, subject: PERSON },
+          webAccountDataAtom(PERSON, "https://shop.example"),
+        ],
+      });
+      expect(
+        cfcObservationFitsCeiling([clause], [{
+          type: CFC_ATOM_TYPE.User,
+          subject: PERSON,
+        }]),
+      ).toBe(true);
+      expect(
+        cfcObservationFitsCeiling([clause], [{
+          type: CFC_ATOM_TYPE.User,
+          subject: "did:key:zSomeoneElse",
+        }]),
+      ).toBe(false);
     });
   });
 
@@ -105,7 +147,7 @@ describe("cfc-browsing", () => {
         browsingSentConfidentiality([
           ...kept,
           urlAddressAtom(PERSON, "https://shop.example"),
-          webAccountDataAtom(PERSON, "https://shop.example"),
+          ...accountDataForms("https://shop.example"),
           releasedToSiteAtom(PERSON, "https://shop.example"),
           browsingPromptConfidentiality({ ...TASK, browsingScope: "want-2" }),
         ], TASK),
@@ -117,7 +159,7 @@ describe("cfc-browsing", () => {
     it("returns true for account data and for a released value, and false for the task, an address, and the caveats", () => {
       for (
         const clause of [
-          webAccountDataAtom(PERSON, "https://shop.example"),
+          ...accountDataForms("https://shop.example"),
           {
             anyOf: [
               PERSON,
@@ -139,9 +181,12 @@ describe("cfc-browsing", () => {
   });
 
   describe("browsingReleasableToSite()", () => {
-    const own = [
-      webAccountDataAtom(PERSON, "https://shop.example"),
+    const verifiedOnly = [
+      ...accountDataForms("https://shop.example"),
       releasedToSiteAtom(PERSON, "https://shop.example"),
+    ];
+    const own = [
+      ...verifiedOnly,
       urlAddressAtom(PERSON, "https://shop.example"),
     ];
 
@@ -167,7 +212,7 @@ describe("cfc-browsing", () => {
           false,
         ),
       ).toBe(true);
-      for (const clause of own.slice(0, 2)) {
+      for (const clause of verifiedOnly) {
         expect(
           browsingReleasableToSite(
             [clause],
@@ -190,10 +235,15 @@ describe("cfc-browsing", () => {
     it("returns false for what is scoped to another site, what is another person's, and an atom it does not know", () => {
       for (
         const clause of [
-          webAccountDataAtom(PERSON, "https://bank.example"),
+          ...accountDataForms("https://bank.example"),
           releasedToSiteAtom(PERSON, "https://bank.example"),
           urlAddressAtom(PERSON, "https://bank.example"),
           webAccountDataAtom("did:key:zSomeoneElse", "https://shop.example"),
+          webAccountDataConfidentiality(
+            "did:key:zSomeoneElse",
+            "https://shop.example",
+          ),
+          { type: CFC_ATOM_TYPE.User, subject: PERSON },
           "did:key:zSomeSpace",
         ]
       ) {
@@ -244,7 +294,7 @@ describe("cfc-browsing", () => {
         .toBe(true);
       for (
         const clause of [
-          webAccountDataAtom(PERSON, "https://shop.example"),
+          ...accountDataForms("https://shop.example"),
           releasedToSiteAtom(PERSON, "https://shop.example"),
           urlAddressAtom(PERSON, "https://shop.example"),
         ]
@@ -277,7 +327,10 @@ describe("cfc-browsing", () => {
 
   describe("browsingInertLabel()", () => {
     it("drops the material-risk caveat, keeps the influence caveat and the account data, and is injection-safe", () => {
-      const accountData = webAccountDataAtom(PERSON, "https://shop.example");
+      const accountData = webAccountDataConfidentiality(
+        PERSON,
+        "https://shop.example",
+      );
 
       expect(
         browsingInertLabel([...caveats("https://shop.example"), accountData]),
@@ -306,6 +359,14 @@ describe("cfc-browsing", () => {
           ),
         ]),
       ).toBe(false);
+      // The person's principal beside the account data is no alternative to
+      // the caveat, which keeps the page's text from the main agent.
+      expect(
+        browsingHoldsMaterialRisk([
+          webAccountDataConfidentiality(PERSON, "https://shop.example"),
+          ...caveats("https://shop.example"),
+        ]),
+      ).toBe(true);
     });
   });
 
@@ -313,7 +374,8 @@ describe("cfc-browsing", () => {
     const bank = "https://bank.example";
     const shop = "https://shop.example";
     const words = browsingPromptConfidentiality(TASK);
-    const account = (site: string) => webAccountDataAtom(PERSON, site);
+    const account = (site: string) =>
+      webAccountDataConfidentiality(PERSON, site);
     const released = (site: string) => ({
       anyOf: [PERSON, releasedToSiteAtom(PERSON, site)],
     });
@@ -322,6 +384,12 @@ describe("cfc-browsing", () => {
 
     it("admits to each role the task's words, and account data and releases on the role's sites alone", () => {
       const clauses = [words, account(bank), released(bank), account(shop)];
+      const stored = [
+        words,
+        webAccountDataAtom(PERSON, bank),
+        released(bank),
+        webAccountDataAtom(PERSON, shop),
+      ];
       const table = [
         ["main", [true, true, true, true]],
         ["research", [true, false, false, false]],
@@ -335,6 +403,8 @@ describe("cfc-browsing", () => {
         const ceiling = browsingCeilingOf(role, bank);
 
         expect([role, clauses.map((clause) => admits(ceiling, clause))])
+          .toEqual([role, expected]);
+        expect([role, stored.map((clause) => admits(ceiling, clause))])
           .toEqual([role, expected]);
       }
     });
@@ -358,6 +428,7 @@ describe("cfc-browsing", () => {
         const clause of [
           { type: CFC_ATOM_TYPE.User, subject: PERSON },
           webAccountDataAtom("did:key:zSomeoneElse", bank),
+          webAccountDataConfidentiality("did:key:zSomeoneElse", bank),
           urlAddressAtom(PERSON, bank),
           { anyOf: [PERSON, caveats(bank)[0]] },
           browsingPromptConfidentiality({ ...TASK, browsingScope: "want-2" }),

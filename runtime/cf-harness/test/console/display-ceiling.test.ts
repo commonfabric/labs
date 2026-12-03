@@ -17,7 +17,7 @@ import {
 import {
   browsingPromptConfidentiality,
   releasedToSiteAtom,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 
 describe("console/display-ceiling", () => {
@@ -87,9 +87,10 @@ describe("console/display-ceiling", () => {
         }],
       })).toBe(true);
       expect(fits({
-        confidentiality: [{
-          anyOf: [cfcAtom.user(owner), webAccountDataAtom(owner, site)],
-        }, pageCaveat],
+        confidentiality: [
+          webAccountDataConfidentiality(owner, site),
+          pageCaveat,
+        ],
       })).toBe(true);
     });
 
