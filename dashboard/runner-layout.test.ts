@@ -56,7 +56,7 @@ const pool = (fields: Partial<Pool> & { id: string }): Pool => ({
   ...fields,
 });
 
-const board = (pools: Pool[], problems: string[] = []): Board => ({ pools, runs: [], problems });
+const board = (pools: Pool[]): Board => ({ pools, runs: [] });
 
 /** A pool of runners that come and go, running `running` jobs from `first`. */
 const busyPool = (id: string, first: number, running: number): Pool =>
@@ -195,23 +195,6 @@ describe("runner-layout", () => {
 
         const online = pool({ id: "m", kind: 0, boxes: [box({ id: "m", title: "m", slots: [slot("a")] })] });
         expect(textsOf(layoutBoard(board([online]), 800, 600, 16, measure))).not.toContain("0 offline");
-      });
-
-      it("lists each problem as a warning line, in order, above the pools", () => {
-        const plain = layoutBoard(board([busyPool("p", 1, 1)]), 800, 600, 16, measure);
-        const troubled = layoutBoard(
-          board([busyPool("p", 1, 1)], ["GitHub is down.", "The token expired."]),
-          800,
-          600,
-          16,
-          measure,
-        );
-        const warnings = troubled.texts.filter((text) => text.style === "warning");
-        expect(warnings.map((text) => text.text)).toEqual(["GitHub is down.", "The token expired."]);
-        expect(warnings[1].rect.y).toBeGreaterThan(warnings[0].rect.y);
-        expect(troubled.pools[0].rect.y).toBeGreaterThanOrEqual(bottomOf(warnings[1].rect));
-        expect(troubled.pools[0].rect.y).toBe(plain.pools[0].rect.y + 32);
-        expect(textsOf(plain, "warning")).toEqual([]);
       });
     });
 

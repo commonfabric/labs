@@ -109,7 +109,7 @@ function board(
   larger: readonly LargerRunner[] = [],
   maximums: Readonly<Record<string, number>> = {},
 ): Board {
-  return buildBoard(jobs, listed, larger, maximums, () => undefined, []);
+  return buildBoard(jobs, listed, larger, maximums, () => undefined);
 }
 
 function poolOf(board: Board, id: string): Pool {
@@ -753,7 +753,6 @@ describe("runner-board", () => {
           [],
           {},
           (runId) => runId === 100 ? 12 : undefined,
-          [],
         );
 
         expect(boxOf(built, "github-hosted", "ubuntu-latest").jobs).toEqual([{
@@ -810,14 +809,6 @@ describe("runner-board", () => {
           { id: "50", jobs: 2 },
           { id: "200", jobs: 1 },
         ]);
-      });
-
-      it("carries the problems it is given", () => {
-        const built = buildBoard([], [], [], {}, () => undefined, ["runners of acme: 403"]);
-
-        expect(built.problems).toEqual(["runners of acme: 403"]);
-        expect(built.pools).toEqual([]);
-        expect(built.runs).toEqual([]);
       });
     });
   });

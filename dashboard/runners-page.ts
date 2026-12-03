@@ -18,6 +18,7 @@ import {
   boxRunning,
   buildBoard,
   compareTuples,
+  FAILURE_WINDOW_MS,
   forgetBeyond,
   MOST_PLACES,
   newSteadiness,
@@ -47,9 +48,14 @@ import {
 import {
   BOARD_WIDTH,
   followRunners,
+  LATENCY_LATE_MS,
+  LATENCY_SHOWN_MS,
+  LATENCY_TOP_MS,
   openedSocket,
   OUTCOME_COLORS,
   RunnersView,
+  showLatency,
+  showTrouble,
   SOCKET_CHECK_MS,
 } from "./runner-view.ts";
 import { DETAIL_PAGE_STYLES } from "./detail-page.ts";
@@ -57,14 +63,21 @@ import { LIVE_PAGE_BADGE, LIVE_PAGE_STYLES } from "./live-page.ts";
 import { RUNNERS_KEY_PATH, RUNNERS_SOCKET_PATH } from "./runners-paths.ts";
 import { DASHBOARD_THEME_CLIENT, DASHBOARD_THEME_HEAD, dashboardThemeToggle } from "./theme.ts";
 
+/** How late a delivery may arrive, in milliseconds, for its bar to be gray. */
+const LATENCY_ON_TIME_MS = 2_000;
+
 /** The constants the page's script reads, by name. */
 const CONSTANTS: Readonly<Record<string, unknown>> = {
   BOARD_INSET,
   BOARD_WIDTH,
   CIRCLE_SIZES,
+  FAILURE_WINDOW_MS,
   FLIGHT_STEP,
   GRAVITY,
   GROWING,
+  LATENCY_LATE_MS,
+  LATENCY_SHOWN_MS,
+  LATENCY_TOP_MS,
   LEAVE,
   MOST_PLACES,
   OUTCOME_COLORS,
@@ -99,6 +112,8 @@ const DECLARATIONS: readonly { toString(): string }[] = [
   RunnersView,
   RunPalette,
   runTitle,
+  showLatency,
+  showTrouble,
   stableHash,
   startLeaving,
   steadyBoard,
@@ -134,6 +149,11 @@ followRunners(scheme + "//" + location.host + ${JSON.stringify(RUNNERS_SOCKET_PA
   legend: document.getElementById("legend"),
   tooltip: document.getElementById("tooltip"),
   badge: document.getElementById("live-badge"),
+  status: document.getElementById("status"),
+  relay: document.getElementById("relay"),
+  chart: document.getElementById("chart"),
+  latency: document.getElementById("latency"),
+  failures: document.getElementById("failures"),
 }, openSocket);
 }`;
 }
@@ -159,9 +179,29 @@ ${LIVE_PAGE_STYLES}
   .legend .title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit;text-decoration:none}
   .legend a.title:hover,.legend a.title:focus-visible{text-decoration:underline}
   .legend .jobs{color:var(--text-muted);font-variant-numeric:tabular-nums;flex:none}
+  .status{margin-left:auto;display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11px;color:var(--text-muted);font-variant-numeric:tabular-nums}
+  .status>span{font-size:inherit;color:inherit;white-space:nowrap}
+  .status[hidden],.status [hidden]{display:none}
+  .status .relay::before{content:"● ";color:var(--status-good)}
+  .status .relay.silent{color:var(--status-bad-text)}
+  .status .relay.silent::before{color:var(--status-bad)}
+  .status .relay.silent~.chart,.status .relay.silent~.latency{display:none}
+  .status .chart{--height:16px;position:relative;width:90px;height:var(--height);overflow:hidden;border-bottom:1px solid var(--border)}
+  .status .chart span{position:absolute;inset:0}
+  /* The bars show the part of the chart's gradient below their tops, gray up
+     to LATENCY_ON_TIME_MS, turning orange by LATENCY_LATE_MS and red by
+     LATENCY_TOP_MS, so that a bar's color says how late it was. */
+  .status .chart i{position:absolute;right:0;bottom:0;width:2px;min-height:1.5px;background:linear-gradient(to top,var(--text-faint) ${
+    LATENCY_ON_TIME_MS / LATENCY_TOP_MS * 100
+  }%,var(--status-warn) ${LATENCY_LATE_MS / LATENCY_TOP_MS * 100}%,var(--status-bad)) bottom/100% var(--height)}
+  @media (prefers-reduced-motion:reduce){.status .chart{display:none}}
+  .status .latency{min-width:3.5em}
+  .status .latency.late{color:var(--status-warn-text)}
+  .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px;cursor:help}
   .tooltip{position:absolute;z-index:3;pointer-events:none;white-space:pre;font-size:10px;line-height:1.35;padding:4px 6px;border-radius:5px;background:var(--surface-deep);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 </style></head><body>
-  <div class="top"><a class="back" href="/">← dashboard</a><b>Runners</b>${LIVE_PAGE_BADGE}<span>every job queued or running, colored by run</span></div>
+  <div class="top"><a class="back" href="/">← dashboard</a><b>Runners</b>${LIVE_PAGE_BADGE}<span>every job queued or running, colored by run</span>
+    <div class="status" id="status" hidden><span class="relay" id="relay" role="status"></span><span class="chart" id="chart" aria-hidden="true"></span><span class="latency" id="latency"></span><span class="failures" id="failures" role="status" hidden></span></div></div>
   <div class="stage">
     <div class="board" id="board" role="img"><canvas id="chrome"></canvas><canvas id="balls"></canvas><canvas id="effects"></canvas><div class="tooltip" id="tooltip" hidden></div></div>
     <div class="legend" id="legend" role="list" aria-label="What each color is"></div>
