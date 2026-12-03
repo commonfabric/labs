@@ -6,7 +6,10 @@ import {
 } from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { defaultDisplayFit } from "../src/worker/display-fit.ts";
+import {
+  confidentialityFitsPolicy,
+  defaultDisplayFit,
+} from "../src/worker/display-fit.ts";
 
 describe("display-fit", () => {
   const owner = "did:key:z6Mkowner";
@@ -91,6 +94,31 @@ describe("display-fit", () => {
       expect(fits({ confidentiality: [CFC_LABEL_READ_FAILED_ATOM] }))
         .toBe(false);
       expect(fits(malformed)).toBe(false);
+    });
+  });
+
+  describe("confidentialityFitsPolicy()", () => {
+    it("returns `false` for a read-failed alternative under a policy with no ceiling", () => {
+      const policy = { declassifyConfidentiality: [] };
+
+      expect(confidentialityFitsPolicy([cfcAtom.user(owner)], policy))
+        .toBe(true);
+      expect(confidentialityFitsPolicy([
+        { anyOf: [cfcAtom.user(owner), CFC_LABEL_READ_FAILED_ATOM] },
+      ], policy)).toBe(false);
+    });
+
+    it("returns `true` for a clause one of whose alternatives is declassified", () => {
+      const policy = {
+        declassifyConfidentiality: [accountData],
+        maxConfidentiality: [],
+      };
+
+      expect(confidentialityFitsPolicy([
+        { anyOf: [cfcAtom.user(someoneElse), accountData] },
+      ], policy)).toBe(true);
+      expect(confidentialityFitsPolicy([cfcAtom.user(someoneElse)], policy))
+        .toBe(false);
     });
   });
 });

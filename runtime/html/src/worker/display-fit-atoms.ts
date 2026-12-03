@@ -123,7 +123,8 @@ export function integrityLabels(labelView: CfcLabelView): readonly CfcAtom[] {
  * (spec §8.10.3, `atomsOutsideCeiling`): a clause of alternatives fits when
  * one of its alternatives sits under the ceiling, so `anyOf(User(p), X)` fits
  * a ceiling naming `p`. Each clause still outside the ceiling gets a
- * last-chance check: the read-failure marker is ungrantable, and author
+ * last-chance check, as every clause does under no ceiling at all: the
+ * read-failure marker is ungrantable, and author
  * declassification and the caveat-kind allowance admit only bare atoms, which
  * a clause of alternatives never matches, except that declassifying one
  * alternative releases the clause. A render fits a label by this once the
@@ -134,10 +135,11 @@ export function confidentialityFitsPolicy(
   confidentiality: readonly CfcConfClause[],
   policy: RenderPolicy,
 ): boolean {
-  const offending = atomsOutsideCeiling(
-    confidentiality,
-    policy.maxConfidentiality,
-  );
+  // With no ceiling every clause gets the last-chance check, so that the
+  // read-failure marker is refused there too.
+  const offending = policy.maxConfidentiality === undefined
+    ? confidentiality
+    : atomsOutsideCeiling(confidentiality, policy.maxConfidentiality);
   for (const clause of offending) {
     if (
       clauseAlternatives(clause).some((alternative) =>
