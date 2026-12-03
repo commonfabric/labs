@@ -2677,20 +2677,36 @@ answer reaches the model when each of its clauses fits the ceiling or is made up
 of caveats alone, one of them of a listed kind, whatever that caveat's source. A
 clause that also offers a principal answers to the ceiling alone, and one
 bearing the read-failed marker stays withheld. The caveat stays on the label:
-admission is not discharge. The harness's other measurements against the ceiling
-apply the same policy: a browser host's page, a frame `view_image` loads, an
-image review's parent context and the child's reply, and a child's return
-referent. Each admitted value keeps its caveat on the label it carries on (the
-page's result label, the frame's `sourceLabel`, the referent's label joined into
-the browser session's). The policy changes nothing the session's runtime reads,
-since cells and queries are bounded by the ceiling alone. A run manifest's
-ceiling and a loom read-ceiling record admit no kind, so meeting either leaves
-none admitted. The kinds are recorded in `fabricSessionCfc` as
-`readCaveatKinds`, a resume under other kinds is refused like one under another
-ceiling, and a delegated child runs under its parent's policy. What a tool call
-may do does not depend on the policy: its effect and the task's prompt-slot
-binding decide that, so writes, external deliveries and unknown effects still
-need a direct command under the enforce modes.
+admission is not discharge.
+
+The policy may also admit one person's account data from any site:
+`--admit-account-data-of <did>`, given only with a `--max-confidentiality` that
+person's own `User` clause fits, so the run is one that reads for them. A clause
+made up of `web-account-data` resources alone, each with that person as its
+subject and whatever site its scope names, is admitted beside the ceiling. That
+is what a session of agent browsing labels the person's state on a site once the
+session may hold it (`webAccountDataAtom`). A clause of another person's account
+data, or one that offers the person's account data beside a principal, another
+person's data or a caveat, answers to the ceiling alone, and the resource stays
+on the label. A read ceiling's clauses are matched atom for atom
+(`atomsOutsideCeiling`), so a ceiling cannot name "account data at any site";
+the observation policy is where that admission lives.
+
+The harness's other measurements against the ceiling apply the same policy: a
+browser host's page, a frame `view_image` loads, an image review's parent
+context and the child's reply, and a child's return referent. Each admitted
+value keeps its caveat on the label it carries on (the page's result label, the
+frame's `sourceLabel`, the referent's label joined into the browser session's).
+The policy changes nothing the session's runtime reads, since cells and queries
+are bounded by the ceiling alone. A run manifest's ceiling and a loom
+read-ceiling record admit nothing beside their clauses, so meeting either leaves
+no kind and no account data admitted. The kinds are recorded in
+`fabricSessionCfc` as `readCaveatKinds` and the person as `readAccountDataOf`; a
+resume under other kinds or another person, or none, is refused like one under
+another ceiling, and a delegated child runs under its parent's policy. What a
+tool call may do does not depend on the policy: its effect and the task's
+prompt-slot binding decide that, so writes, external deliveries and unknown
+effects still need a direct command under the enforce modes.
 
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an
@@ -3239,12 +3255,12 @@ released by the sandbox and attached to the author's turn. Give the child a goal
 describing those frames and optional author-visible supporting text in
 `context`. It receives them on its first turn, has no tools and returns prose in
 `subagent.summary`. The harness checks the author's context against its
-configured read ceiling, with the caveat kinds its observation policy admits
-beside it, before sending the frames, and the child's confidentiality against
-the author's prior observations and that same bound before releasing the reply.
-An opaque or truncated image read supplies no frame. An image shown without a
-CFC receipt in observe or disabled mode is ineligible. The default profile still
-accepts a caller's `returnSchema` for closed choices such as focus and frame.
+configured read ceiling, with what its observation policy admits beside it,
+before sending the frames, and the child's confidentiality against the author's
+prior observations and that same bound before releasing the reply. An opaque or
+truncated image read supplies no frame. An image shown without a CFC receipt in
+observe or disabled mode is ineligible. The default profile still accepts a
+caller's `returnSchema` for closed choices such as focus and frame.
 
 The browser profile is the only path to the `browser` tool. The tool drives the
 host `agent-browser` CLI one structured action per call, while the parent still

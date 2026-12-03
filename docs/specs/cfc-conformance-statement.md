@@ -1304,3 +1304,19 @@ Where the implementation departs from that text:
 `agent-browsing-sessions.md`, "Where the code departs from the CFC
 specification", lists those and the departures of the components outside this
 repository.
+
+Outside a run that browses, a harness run's observation policy may admit the
+person's account data from any site beside its read ceiling
+(`clausesOutsideObservationBound` in `runtime/cf-harness/src/cfc-observation-policy.ts`):
+a clause made up of `web-account-data` resources alone, each with that person
+as its subject, where the run is given the person (`--admit-account-data-of`)
+and its ceiling admits that person's own `User` clause. The agent runner gives
+it to a local job whose profile sets `fabric.admitsAccountData`, naming the
+identity the job's ceiling is for. §18.3 lets an observation policy admit
+caveat kinds and says nothing of resources, so this admits more than the pinned
+text: the person's account data reaches a job whose ceiling does not name it.
+The resource stays on the label, a clause naming anything beside the person's
+account data answers to the ceiling, and a run given no person admits none.
+The deciding site carries a `SPEC-PENDING` marker naming specs#113, whose
+§13.13.19 has the main agent of a browsing run admit the same data at every
+site; it does not yet name this policy.
