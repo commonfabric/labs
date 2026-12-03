@@ -36,7 +36,7 @@ import {
 } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { callVerb } from "../verb-call.ts";
+import { callVerb, type VerbCall } from "../verb-call.ts";
 import { profileInboxOf } from "./private-inbox.ts";
 import { representedPrincipalsOf } from "./profile-space-root.ts";
 import { ADMITTED_SPACE_KINDS } from "./share-intake.ts";
@@ -138,13 +138,14 @@ export interface SocialSpaceOfferDestination {
  *   holds no `OWNER` there, whether or not the list needed a change; an
  *   observe-only offer that finds the level not held is no failure;
  * - `roster`: the root could not be read, or its `addParticipant` was not
- *   sent, or its handling failed, or its outcome is withheld, so whether the
- *   profile was listed is unknown, though `listed` reads `false`. A root
- *   that has no `addParticipant` at all is no failure: the offer goes on to
- *   delivery with `listed: false`;
- * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
- * - `unconfirmed`: `receive` was handled, or its outcome withheld, and the
- *   inbox's offers hold no row for the offer as sent.
+ *   sent, its handling failed, or its outcome was withheld from this
+ *   runtime, so that whether it committed is not known, though `listed`
+ *   reads `false`. A root that has no `addParticipant` at all is no failure:
+ *   the offer goes on to delivery with `listed: false`;
+ * - `deliver`: the inbox's `receive` was not sent, or its handling failed; a
+ *   handling whose outcome is withheld goes on to the confirmation below;
+ * - `unconfirmed`: `receive` was handled, and the inbox's offers hold no row
+ *   for the offer as sent.
  */
 export type SocialSpaceOfferError =
   | SocialSpaceRefusal
@@ -169,7 +170,10 @@ export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
   granted: boolean;
 
-  /** Whether the root's `addParticipant` handled the profile. */
+  /**
+   * Whether the root's `addParticipant` handling of the profile settled here,
+   * with an outcome this runtime was told.
+   */
   listed: boolean;
 
   /** Whether the inbox's offers hold the offer as sent. */
@@ -335,9 +339,7 @@ export async function offerSocialSpace(
     "receive",
     sent,
   );
-  // A withheld outcome may have committed or not, and the inbox's offers,
-  // read next, are what say whether the offer is there.
-  if (delivery.status !== "settled" && delivery.status !== "withheld") {
+  if (!deliveredOrWithheld(delivery)) {
     return { ...outcome, error: "deliver", detail: delivery.message };
   }
   if (!await holdsOffer(inbox, sent)) {
@@ -433,6 +435,49 @@ export async function profileAddressee(
     refused: ProfileAddresseeRefusal;
   }
 > {
+  const found = await profileIn(runtime, space);
+  return "refused" in found ? found : { addressee: found.addressee };
+}
+
+/**
+ * Like {@link offerSocialSpace}, except that the destination is named by
+ * `profile`, the space whose root is the profile: the offer is for the one
+ * principal {@link profileAddressee} reads for it, through that profile, and
+ * names it. A space that names no addressee is refused as
+ * {@link profileAddressee} refuses it, changing nothing.
+ *
+ * @throws What {@link offerSocialSpace} and {@link profileAddressee} throw.
+ */
+export async function offerSocialSpaceToProfile(
+  runtime: Runtime,
+  space: DID,
+  offer: SocialSpaceOffer,
+  profile: DID,
+): Promise<
+  SocialSpaceOfferOutcome | { refused: ProfileAddresseeRefusal }
+> {
+  const found = await profileIn(runtime, profile);
+  if ("refused" in found) return found;
+  return await offerSocialSpace(runtime, space, offer, {
+    principal: found.principal,
+    profile: found.root,
+  });
+}
+
+/**
+ * Helper for {@link profileAddressee} and {@link offerSocialSpaceToProfile},
+ * which returns the root of `space`, when it is a profile, with the principal
+ * it represents and the addressee {@link profileAddressee} names for it, or
+ * why it names none.
+ */
+async function profileIn(
+  runtime: Runtime,
+  space: DID,
+): Promise<
+  { addressee: InviteAddressee; principal: DID; root: Cell<unknown> } | {
+    refused: ProfileAddresseeRefusal;
+  }
+> {
   const slot = runtime.getSpaceCell(space).key("defaultPattern");
   await slot.sync();
   if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
@@ -446,7 +491,8 @@ export async function profileAddressee(
   const represented = await representedPrincipalsOf(runtime, root);
   if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
   if (represented?.length !== 1) return { refused: "not-a-profile" };
-  return { addressee: { principal: represented[0], profile: space } };
+  const principal = represented[0];
+  return { addressee: { principal, profile: space }, principal, root };
 }
 
 /**
@@ -492,12 +538,9 @@ async function removalRefusal(
 }
 
 /**
- * Helper for {@link offerSocialSpace}, which returns the root of `space` and the kind it declares, the kind an
- * offer of it names, when `actor` may change `principal`'s entry there and the
- * space is a social space, or the reason it may not, as
- * {@link SocialSpaceRefusal} lists them. The space is vetted as a
- * `fabrichat-room`, and, when it declares another kind or none, as a `loom`,
- * whose contract admits a space declaring none.
+ * Helper for {@link offerSocialSpace}, which returns what
+ * {@link socialSpaceOf} returns for `space`, once the access-list entry of
+ * `principal` is one `actor` may change there.
  */
 async function vetSocialSpace(
   runtime: Runtime,
@@ -505,10 +548,42 @@ async function vetSocialSpace(
   actor: DID,
   principal: DID,
 ): Promise<
-  { root: Cell<unknown>; kind: string } | { refusal: SocialSpaceRefusal }
+  { root: Cell<unknown>; kind: SocialSpaceKind } | {
+    refusal: SocialSpaceRefusal;
+  }
 > {
   const refusal = accessChangeRefusal(space, principal, actor);
   if (refusal !== undefined) return { refusal };
+  return await socialSpaceOf(runtime, space, actor);
+}
+
+/** The kinds of social space, the kinds the share intake admits. */
+export type SocialSpaceKind =
+  | typeof CHAT_ROOM_SPACE_KIND
+  | typeof LOOM_SPACE_KIND;
+
+/**
+ * Returns the root of `space` and the kind it declares, the kind an offer of
+ * it names, when the space is a social space as `actor` reads it, or the
+ * reason it is not one. The space is vetted as a `fabrichat-room`, and, when
+ * it declares another kind or none, as a `loom`, whose contract admits a
+ * space declaring none. The refusals are the space's own among those
+ * {@link SocialSpaceRefusal} lists: `space-not-social`, and a refusal
+ * `vetSpace()` gives the space as a space of its kind, such as
+ * `recipient-access-refused` for an `actor` who cannot write there.
+ *
+ * @throws When reading what vetting needs fails other than by a refusal of
+ *   access, or when the host cannot tell the space's kind.
+ */
+export async function socialSpaceOf(
+  runtime: Runtime,
+  space: DID,
+  actor: DID,
+): Promise<
+  { root: Cell<unknown>; kind: SocialSpaceKind } | {
+    refusal: "space-not-social" | SpaceRefusal;
+  }
+> {
   const room = await vetSpace(runtime, space, actor, CHAT_ROOM_SPACE_KIND);
   if (isCell(room)) return { root: room, kind: CHAT_ROOM_SPACE_KIND };
   if (room !== "space-kind-mismatch" && room !== "space-kind-undeclared") {
@@ -522,6 +597,19 @@ async function vetSocialSpace(
     (room === "space-kind-undeclared" &&
       (loom === "space-root-missing" || loom === "space-root-mismatch"));
   return { refusal: notSocial ? "space-not-social" : loom };
+}
+
+/**
+ * Whether `call`, the call of an inbox's `receive`, may have delivered the
+ * offer: it settled, or it was handled with its outcome withheld from this
+ * runtime, as the handling of a handler that reads data the space does not
+ * admit is. A withheld handling may or may not have committed, so the
+ * delivery is then confirmed, as any is, by reading the inbox's offers.
+ */
+function deliveredOrWithheld(
+  call: VerbCall,
+): call is Extract<VerbCall, { status: "settled" | "withheld" }> {
+  return call.status === "settled" || call.status === "withheld";
 }
 
 /** The order of the access levels, by what each lets its holder do. */

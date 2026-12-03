@@ -38,6 +38,8 @@ describe("AppState", () => {
     assert(isAppStateConfigKey("showShellPieceListView"));
     assert(isAppStateConfigKey("showDebuggerView"));
     assert(isAppStateConfigKey("showSidebar"));
+    assert(isAppStateConfigKey("showHistoryView"));
+    assert(isAppStateConfigKey("showPeopleView"));
     assert(!isAppStateConfigKey("showQuickJumpView"));
     assert(!isAppStateConfigKey("identity"));
     assert(!isAppStateConfigKey("__proto__"));

@@ -11,7 +11,14 @@ import type {
 } from "@commonfabric/data-model/fabric-primitives";
 import type { DID } from "@commonfabric/identity";
 import type { Program } from "@commonfabric/js-compiler/interface";
-import type { JoinVisitDecision } from "@commonfabric/piece/ops";
+import type {
+  JoinVisitDecision,
+  ProfileAddresseeRefusal,
+  SocialSpaceKind,
+  SocialSpaceOfferError,
+  SocialSpaceRemoval,
+  SpaceRefusal,
+} from "@commonfabric/piece/ops";
 import type {
   ApplyOpResolution,
   DeliveryAttention,
@@ -595,6 +602,30 @@ export enum RequestType {
 
   /** Removes one user's entry from a space's access list. */
   SpaceRemoveAclEntry = "space:removeAclEntry",
+
+  /**
+   * Reads the kind of social space a space is, as the worker's principal
+   * reads it, or why it is not one.
+   */
+  SocialSpaceDescribe = "space:describeSocial",
+
+  /**
+   * Offers a social space to the person a profile represents, as the worker's
+   * principal, an `OWNER` of the space.
+   */
+  SocialSpaceOffer = "space:offerSocial",
+
+  /**
+   * Removes a principal from a social space, as the worker's principal, an
+   * `OWNER` of the space.
+   */
+  SocialSpaceRemove = "space:removeFromSocial",
+
+  /**
+   * Makes an invitation link to a social space, open or addressed to a
+   * profile, as the worker's principal, an `OWNER` of the space.
+   */
+  SocialSpaceInvite = "space:inviteToSocial",
 
   // VDOM operations (main -> worker)
 
@@ -3629,6 +3660,103 @@ export type SpaceRemoveAclEntryRequest = BaseRequest & {
   user: string;
 };
 
+/** The {@link RequestType.SocialSpaceDescribe} request. */
+export type SocialSpaceDescribeRequest = BaseRequest & {
+  type: RequestType.SocialSpaceDescribe;
+
+  /** The space to describe. */
+  space: DID;
+};
+
+/**
+ * What a {@link RequestType.SocialSpaceDescribe} request found: the kind of
+ * social space the space is, or why it is not one, as `socialSpaceOf()`
+ * reads it.
+ */
+export type SocialSpaceDescribeResponse =
+  | { kind: SocialSpaceKind }
+  | { refusal: "space-not-social" | SpaceRefusal };
+
+/** The {@link RequestType.SocialSpaceOffer} request. */
+export type SocialSpaceOfferRequest = BaseRequest & {
+  type: RequestType.SocialSpaceOffer;
+
+  /** The social space offered. */
+  space: DID;
+
+  /** The space of the profile the offer is for, whose root is the profile. */
+  profile: DID;
+
+  /** The level the profile's principal is granted at least. */
+  access: SpaceAclCapability;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceOffer} request, as
+ * `offerSocialSpaceToProfile()` returns it: whether the principal holds the
+ * level, whether the profile is on the roster, and whether the offer was
+ * delivered, with the step that failed, if one did, and what went wrong
+ * there. A profile that names no addressee fails as `profile-unavailable` or
+ * `not-a-profile`, with nothing done.
+ */
+export type SocialSpaceOfferResponse = {
+  granted: boolean;
+  listed: boolean;
+  delivered: boolean;
+  error?: SocialSpaceOfferError | ProfileAddresseeRefusal;
+  detail?: string;
+};
+
+/** The {@link RequestType.SocialSpaceRemove} request. */
+export type SocialSpaceRemoveRequest = BaseRequest & {
+  type: RequestType.SocialSpaceRemove;
+
+  /** The social space to remove the principal from. */
+  space: DID;
+
+  /** The principal to remove. */
+  principal: DID;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceRemove} request, as
+ * `removeFromSocialSpace()` returns it.
+ */
+export type SocialSpaceRemoveResponse = { removal: SocialSpaceRemoval };
+
+/** The {@link RequestType.SocialSpaceInvite} request. */
+export type SocialSpaceInviteRequest = BaseRequest & {
+  type: RequestType.SocialSpaceInvite;
+
+  /** The social space to invite to. */
+  space: DID;
+
+  /**
+   * The access the invitation admits: `READ` or `WRITE`, since a link admits
+   * no more than `WRITE`.
+   */
+  access: "READ" | "WRITE";
+
+  /**
+   * The space of the profile the invitation is addressed to, whose principal
+   * alone may redeem it; absent for an open invitation.
+   */
+  profile?: DID;
+
+  /** The origin of the shell the link opens in. */
+  shell: string;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceInvite} request: the link,
+ * which carries the invitation's secret, or why none was made. A refusal is
+ * the space's, as `socialSpaceOf()` gives it, the profile's, as
+ * `profileAddressee()` gives it, or the invitation service's code.
+ */
+export type SocialSpaceInviteResponse =
+  | { link: string }
+  | { refused: string };
+
 /** Common shape for one-way main -> worker notifications. */
 export type BaseClientNotification = {
   /**
@@ -3820,6 +3948,10 @@ export type IPCClientRequest =
   | SpaceGetAclRequest
   | SpaceSetAclEntryRequest
   | SpaceRemoveAclEntryRequest
+  | SocialSpaceDescribeRequest
+  | SocialSpaceOfferRequest
+  | SocialSpaceRemoveRequest
+  | SocialSpaceInviteRequest
   | RuntimeSyncedRequest
   | CreateSpaceRequest
   | RegisterSpaceHostRequest
@@ -4797,6 +4929,10 @@ export type RemoteResponse =
   | PieceSourceRevisionResponse
   | PieceUpdateSourceResponse
   | SpaceAclResponse
+  | SocialSpaceDescribeResponse
+  | SocialSpaceOfferResponse
+  | SocialSpaceRemoveResponse
+  | SocialSpaceInviteResponse
   | SlugResponse
   | SpaceResponse
   | VDomMountResponse
@@ -5196,6 +5332,22 @@ export type Commands = {
   [RequestType.SpaceRemoveAclEntry]: {
     request: SpaceRemoveAclEntryRequest;
     response: SpaceAclResponse;
+  };
+  [RequestType.SocialSpaceDescribe]: {
+    request: SocialSpaceDescribeRequest;
+    response: SocialSpaceDescribeResponse;
+  };
+  [RequestType.SocialSpaceOffer]: {
+    request: SocialSpaceOfferRequest;
+    response: SocialSpaceOfferResponse;
+  };
+  [RequestType.SocialSpaceRemove]: {
+    request: SocialSpaceRemoveRequest;
+    response: SocialSpaceRemoveResponse;
+  };
+  [RequestType.SocialSpaceInvite]: {
+    request: SocialSpaceInviteRequest;
+    response: SocialSpaceInviteResponse;
   };
   [RequestType.GetSpaceRootPattern]: {
     request: GetSpaceRootPatternRequest;

@@ -139,6 +139,7 @@ export {
 export { isCfcEnforcementRejection } from "./storage/rejection.ts";
 export { isSpaceAccessRefusal } from "./storage/space-access-refusal.ts";
 export { transactionFailureMessage } from "./storage/transaction-errors.ts";
+export { getTransactionWrittenSpaces } from "./storage/transaction-inspection.ts";
 export type {
   EntityIdListOptions,
   EntityIdListResult,

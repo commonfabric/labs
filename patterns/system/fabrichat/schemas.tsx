@@ -531,6 +531,17 @@ export interface ChatIndexEntry {
   /** A direct room's other member, by principal. */
   counterpart?: string;
 
+  /**
+   * A direct room's other member, by the profile of theirs the manager
+   * verified as theirs when it created or accepted the room, as a handle that
+   * declares nothing of the profile, as `room` is: a read of an entry keeps
+   * the link without loading the profile. Absent when the manager knew no
+   * such profile.
+   */
+  // `Cell<…>` is written out rather than reached through an alias: a schema
+  // marks a reference position only where the wrapper is written in the type.
+  counterpartProfile?: Cell<unknown>;
+
   /** When first listed for this user. */
   since: FabricEpochNsec;
 

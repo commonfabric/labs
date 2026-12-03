@@ -460,6 +460,78 @@ describe("RuntimeClient", () => {
     });
   });
 
+  describe("social-space requests", () => {
+    const space = "did:key:z6Mk-runtime-client-social" as DID;
+    const profile = "did:key:z6Mk-runtime-client-profile" as DID;
+
+    it("asks the worker what kind of social space a space is, and returns its answer", async () => {
+      const { client, requests } = clientAnswering({ kind: "loom" });
+
+      expect(await client.describeSocialSpace(space)).toEqual({
+        kind: "loom",
+      });
+      expect(requests).toEqual([{
+        type: RequestType.SocialSpaceDescribe,
+        space,
+      }]);
+    });
+
+    it("asks the worker to offer the space to a profile, and returns what came of it", async () => {
+      const outcome = { granted: true, listed: true, delivered: true };
+      const { client, requests } = clientAnswering(outcome);
+
+      expect(await client.offerSocialSpace(space, profile, "WRITE")).toEqual(
+        outcome,
+      );
+      expect(requests).toEqual([{
+        type: RequestType.SocialSpaceOffer,
+        space,
+        profile,
+        access: "WRITE",
+      }]);
+    });
+
+    it("asks the worker to remove a principal, and returns the removal", async () => {
+      const { client, requests } = clientAnswering({
+        removal: { removed: true },
+      });
+
+      expect(await client.removeFromSocialSpace(space, profile)).toEqual({
+        removed: true,
+      });
+      expect(requests).toEqual([{
+        type: RequestType.SocialSpaceRemove,
+        space,
+        principal: profile,
+      }]);
+    });
+
+    it("asks the worker for a link, naming a profile only when given one", async () => {
+      const { client, requests } = clientAnswering({ link: "https://x/join" });
+
+      await client.inviteToSocialSpace(space, "READ", "https://shell.test");
+      await client.inviteToSocialSpace(space, "WRITE", "https://shell.test", {
+        profile,
+      });
+
+      expect(requests).toEqual([
+        {
+          type: RequestType.SocialSpaceInvite,
+          space,
+          access: "READ",
+          shell: "https://shell.test",
+        },
+        {
+          type: RequestType.SocialSpaceInvite,
+          space,
+          access: "WRITE",
+          shell: "https://shell.test",
+          profile,
+        },
+      ]);
+    });
+  });
+
   describe("offerProfileSuggestion()", () => {
     it("sends the name alone when no picture is offered", async () => {
       const { client, requests } = clientAnswering({});

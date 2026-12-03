@@ -90,9 +90,12 @@ export {
 } from "./private-inbox.ts";
 export {
   offerSocialSpace,
+  offerSocialSpaceToProfile,
   profileAddressee,
   type ProfileAddresseeRefusal,
   removeFromSocialSpace,
+  type SocialSpaceKind,
+  socialSpaceOf,
   type SocialSpaceOffer,
   type SocialSpaceOfferDestination,
   type SocialSpaceOfferError,

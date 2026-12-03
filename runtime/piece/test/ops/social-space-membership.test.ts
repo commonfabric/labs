@@ -26,8 +26,10 @@ import {
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   offerSocialSpace,
+  offerSocialSpaceToProfile,
   profileAddressee,
   removeFromSocialSpace,
+  socialSpaceOf,
   type SocialSpaceOffer,
 } from "../../src/ops/social-space-membership.ts";
 import { callVerb } from "../../src/verb-call.ts";
@@ -874,6 +876,101 @@ describe("social-space-membership", () => {
 
       expect(removal).toEqual({ refused: "space-not-social" });
       expect((await aclOf(space))?.[recipient]).toBe("WRITE");
+    });
+  });
+
+  describe("offerSocialSpaceToProfile()", () => {
+    it("grants the principal the profile represents, lists the profile and delivers the offer naming it", async () => {
+      const space = await roomSpace();
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpaceToProfile(
+        runtime,
+        space,
+        OFFER,
+        profile.space,
+      );
+
+      expect(outcome).toMatchObject({
+        granted: true,
+        listed: true,
+        delivered: true,
+      });
+      expect((await aclOf(space))?.[recipient]).toBe("OWNER");
+      expect(await rosterOf(space)).toEqual([profile.space]);
+      expect(await offersIn(inbox!)).toEqual([
+        expect.objectContaining({
+          id: "offer-1",
+          space,
+          toProfile: { space: profile.space },
+        }),
+      ]);
+    });
+
+    it("returns `not-a-profile`, granting nothing, for a space whose root represents no one", async () => {
+      const space = await roomSpace();
+      const other = await roomSpace();
+
+      const outcome = await offerSocialSpaceToProfile(
+        runtime,
+        space,
+        OFFER,
+        other,
+      );
+
+      expect(outcome).toEqual({ refused: "not-a-profile" });
+      expect(Object.keys((await aclOf(space)) ?? {})).toEqual([owner.did()]);
+    });
+
+    it("returns what `offerSocialSpace()` refuses, for a space that is no social space", async () => {
+      const space = await spaceOfKind("notebook", loomProgram);
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpaceToProfile(
+        runtime,
+        space,
+        OFFER,
+        profile.space,
+      );
+
+      expect(outcome).toMatchObject({ error: "space-not-social" });
+      expect((await aclOf(space))?.[recipient]).toBeUndefined();
+      expect(await offersIn(inbox!)).toEqual([]);
+    });
+  });
+
+  describe("socialSpaceOf()", () => {
+    it("returns the root and `fabrichat-room` for a room's space", async () => {
+      const space = await roomSpace();
+
+      const found = await socialSpaceOf(runtime, space, owner.did());
+
+      expect("root" in found && found.kind).toBe("fabrichat-room");
+      expect("root" in found && found.root.space).toBe(space);
+    });
+
+    it("returns `loom` for a space declaring no kind whose root is a Loom's", async () => {
+      const space = await spaceOfKind(null, loomProgram);
+
+      const found = await socialSpaceOf(runtime, space, owner.did());
+
+      expect("kind" in found && found.kind).toBe("loom");
+    });
+
+    it("returns `space-not-social` for a space declaring another kind", async () => {
+      const space = await spaceOfKind("notebook", loomProgram);
+
+      expect(await socialSpaceOf(runtime, space, owner.did())).toEqual({
+        refusal: "space-not-social",
+      });
+    });
+
+    it("returns `recipient-access-refused` for a room the principal cannot write to", async () => {
+      const space = await roomSpace();
+
+      expect(await socialSpaceOf(runtime, space, someoneElse)).toEqual({
+        refusal: "recipient-access-refused",
+      });
     });
   });
 

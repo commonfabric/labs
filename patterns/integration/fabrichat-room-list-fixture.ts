@@ -72,6 +72,7 @@ export const ROW = {
     room: HANDLE,
     kind: { type: "string" },
     counterpart: { type: "string" },
+    counterpartProfile: HANDLE,
     since: {},
     title: { type: "string" },
     activity: {
@@ -117,6 +118,7 @@ export interface Row {
   room: Cell<unknown>;
   kind: string;
   counterpart?: string;
+  counterpartProfile?: Cell<unknown>;
   title?: string;
   activity?: { count: number; newestAt?: unknown };
 }
@@ -415,15 +417,22 @@ export class RoomListServer {
 
   /**
    * Subscribes `client` to the chats view, and waits for it to list `count`
-   * rooms or more: a room another test creates may be listed too.
+   * rooms or more, a room another test creates may be listed too, and, when
+   * `listing` is given, for a row it holds true of.
    */
-  async listRooms(client: Client, count: number): Promise<Row[]> {
+  async listRooms(
+    client: Client,
+    count: number,
+    listing?: (row: Row) => boolean,
+  ): Promise<Row[]> {
     const view = client.home.key("chatManager").key("$VIEWS").key("chats")
       .asSchema<Chats>(CHATS);
     const chats = await client.waits.until(
       `a list of ${count} rooms`,
       view,
-      (value) => (value?.rooms?.length ?? 0) >= count,
+      (value) =>
+        (value?.rooms?.length ?? 0) >= count &&
+        (listing === undefined || (value?.rooms ?? []).some(listing)),
     );
     await this.settle(client.controller);
     return chats.rooms ?? [];
