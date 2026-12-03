@@ -25,6 +25,7 @@ These routes require a first-party HTTP request proof:
 - `GET /api/ai/img` and `POST /api/ai/img`
 - `POST /api/ai/voice/transcribe`
 - `GET /api/link-preview/:url`
+- `POST /api/integrations/:provider-oauth/{login,refresh,logout}`
 - `POST /api/spaces/:space/ingest-channels/{mint,list,rotate,revoke}`
 - `POST /api/ingest-channels/list`
 
@@ -40,6 +41,41 @@ background cannot use `ai/img` or `link-preview`. A pattern shows a generated
 image by passing the bytes `fetchBinary` returns to `cf-image`. Responses of
 `ai/img` are marked `private`, so a shared cache does not serve them to a caller
 without a proof.
+
+The OAuth routes spend the providers' client secrets and read and write an auth
+cell the caller names, with the server's own authority. So login, refresh, and
+logout also authorize the caller: the verified DID must be able to write the
+space the link names, by the same check pattern-lifecycle verbs make
+(`authorizeSpaceWriter()` in `runtime/toolshed/lib/space-authority.ts`). The
+routes then follow the links along the way to the auth cell, require the same
+of the space the links lead to, and work on the cell there. The server's own
+operator and service DIDs are refused, since that check admits the service DIDs
+to every space, so a pattern the server runs cannot use these routes. A pattern
+a user runs signs as that user, like the user's own `cf-oauth`. Refresh takes
+the auth cell, not a token. It reads the refresh token from the stored document
+of the cell the links lead to, following no link in it, and writes the new
+tokens into the cell.
+`cf-oauth` sends its login request through `RuntimeClient.fetchToolshed()`.
+
+The login hands the callback an OAuth `state` that is encrypted and
+authenticated with a key derived from the toolshed's identity
+(`oauth2-state.ts` beside the OAuth handlers). The state names the auth cell,
+the PKCE verifier, the verified DID, a random value, and an expiry fifteen
+minutes after the login. Nobody without the key can read it or write one, and a
+state sealed for one provider does not open at another's callback. The login
+also sets the random value as an HttpOnly cookie on the callback's path. The
+callback is called by the user's browser, so it carries no proof. Instead it
+requires the cookie to match the state, so a provider URL that one user started
+and another opens writes nothing. Once it has opened the state, the callback
+deletes the cookie, whatever the outcome. It then authorizes the DID in the
+state again before exchanging the code.
+
+The write itself (`durableEdit()` in `runtime/toolshed/lib/custody-ingest.ts`)
+throws when a link stored in a field of the cell redirects part of it into a
+space other than the cell's. With the checks above, a caller authorized for one
+space cannot make the server write to, or spend a token from, another space by
+storing a link. The writes of `custodyIngest` go through `durableEdit()` too,
+and are refused the same way.
 
 The ingest-channel control plane is different in kind, and is the first route
 family to close the authorization half of the gap described below. It does not
@@ -123,10 +159,6 @@ These routes are privileged but are not changed in this pass:
   with a webhook bearer secret and has a different caller model. The ingest
   channel control plane above is the worked example of what these should adopt:
   request proof for authentication, space ACL for authorization.
-- Integration admin routes that create, exchange, refresh, or remove tokens.
-  OAuth callbacks are separate because the identity provider calls them. Login,
-  refresh, logout, and token exchange routes need a focused design that binds
-  the user DID to the target auth cell.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
 
@@ -148,10 +180,15 @@ These routes are privileged but are not changed in this pass:
   logged-in user registry or DID allowlist for these local HTTP routes.
 - The deferred privileged routes remain unauthenticated unless they already have
   a route-specific mechanism.
+- To find the auth cell, the OAuth routes follow its links with the server's
+  authority, reading each document on the way whatever its space. Only the
+  cell the links lead to is then read or written, and only when the caller may
+  write its space. Whether a route admits a link therefore tells the caller
+  where links stored in another space lead.
 - Authentication identifies the caller. For most routes it still does not
-  authorize which user DID may operate on which sandbox, auth cell, or service
-  record. The ingest-channel control plane is the exception and the pattern to
-  copy: it resolves authorization against the space ACL document, so its
+  authorize which user DID may operate on which sandbox or service record.
+  The ingest-channel control plane is the exception and the pattern to copy:
+  it resolves authorization against the space ACL document, so its
   strength is inherited from the memory layer rather than asserted locally, and
   it tightens automatically as the ACL model tightens.
 - This does not add new URL allowlists or destination filtering. Existing SSRF

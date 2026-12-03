@@ -1,9 +1,20 @@
+import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import { OAuth2TokenSchema } from "@commonfabric/runner";
-import type { JSONSchema, Runtime } from "@commonfabric/runner";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { getLogger } from "@commonfabric/logger";
+import {
+  type JSONSchema,
+  type NormalizedFullLink,
+  OAuth2TokenSchema,
+} from "@commonfabric/runner";
 import type { Context } from "@hono/hono";
+import { deleteCookie, getCookie, setCookie } from "@hono/hono/cookie";
 
+import {
+  authorizeSpaceWriter,
+  type SpaceAuthorityDeps,
+} from "@/lib/space-authority.ts";
+import type { AppBindings } from "@/lib/types.ts";
 import type {
   CallbackResult,
   OAuth2HandlerOptions,
@@ -22,10 +33,35 @@ import {
   createRefreshErrorResponse,
   createRefreshSuccessResponse,
   fetchUserInfo,
+  getAuthCell,
   getBaseUrl,
   persistTokens,
   tokenToGenericAuthData,
 } from "./oauth2-common.utils.ts";
+import {
+  OAUTH_STATE_LIFETIME_MS,
+  openOAuthState,
+  sealOAuthState,
+} from "./oauth2-state.ts";
+
+/** What the OAuth routes answer a caller who may not write the auth cell. */
+export const NOT_AUTH_CELL_WRITER_MESSAGE =
+  "The identity you are signed in with may not write the space this sign-in " +
+  "stores its tokens in.";
+
+/**
+ * Returns the DID `requireFirstPartyHttpAuth()` verified for the request `c`.
+ *
+ * @throws If no proof was verified for `c`, which means the route was wired
+ *   without that middleware.
+ */
+function verifiedCaller(c: Context<AppBindings>): string {
+  const callerDid = c.get("verifiedUserDid");
+  if (callerDid === undefined) {
+    throw new Error("The request carries no verified caller");
+  }
+  return callerDid;
+}
 
 /**
  * Strip the `schema` field from a serialized cell-link JSON string.
@@ -44,49 +80,6 @@ function stripSchemaFromCellId(authCellId: string): string {
   return JSON.stringify(rest);
 }
 
-/**
- * Encode OAuth2 state as a base64 string for the `state` query parameter.
- *
- * Uses short field names and strips the bulky JSON Schema from the cell
- * reference to keep the encoded value compact (~200-400 bytes of base64).
- * This is fully stateless – no server-side store required – so it works
- * correctly when multiple server instances sit behind a load balancer.
- */
-function encodeOAuthState(data: {
-  authCellId: string;
-  codeVerifier: string;
-  scopes?: string[];
-}): string {
-  // Single-letter keys to minimize payload:
-  // a = authCellId (schema-stripped), v = codeVerifier, s = scopes
-  const compact: Record<string, unknown> = {
-    a: stripSchemaFromCellId(data.authCellId),
-    v: data.codeVerifier,
-  };
-  if (data.scopes && data.scopes.length > 0) {
-    compact.s = data.scopes;
-  }
-  return btoa(JSON.stringify(compact));
-}
-
-/**
- * Decode an OAuth2 state string back into the original fields, or return
- * `null` when it is not a state `encodeOAuthState()` produced.
- */
-function decodeOAuthState(state: string): {
-  authCellId: string;
-  codeVerifier: string;
-  scopes?: string[];
-} | null {
-  try {
-    const parsed = JSON.parse(atob(state));
-    if (!parsed.a || !parsed.v) return null;
-    return { authCellId: parsed.a, codeVerifier: parsed.v, scopes: parsed.s };
-  } catch {
-    return null;
-  }
-}
-
 const EMPTY_OAUTH2_DATA: Record<string, unknown> = {
   accessToken: "",
   tokenType: "",
@@ -98,15 +91,23 @@ const EMPTY_OAUTH2_DATA: Record<string, unknown> = {
 };
 
 export interface OAuth2HandlerDeps {
-  /** The runtime the auth cells are read and written through. */
-  runtime: () => Runtime;
+  /**
+   * What the check that a caller may write an auth cell's space reads. Its
+   * runtime is the one the auth cells are read and written through.
+   */
+  authority: () => SpaceAuthorityDeps;
+
+  /** The key a login's `state` is sealed under; see `oauthStateKey()`. */
+  stateKey: CryptoKey;
 }
 
 /**
  * Create a set of OAuth2 route handlers for a given provider.
  *
  * Returns plain async handler functions (not Hono-typed AppRouteHandler).
- * The caller wires them to the appropriate route definitions.
+ * The caller wires them to the appropriate route definitions, and puts
+ * `requireFirstPartyHttpAuth()` in front of every one but the callback,
+ * which the provider sends the user's browser to.
  */
 export function createOAuth2Handlers(
   config: OAuth2ProviderConfig,
@@ -117,11 +118,63 @@ export function createOAuth2Handlers(
   const tokenMapper = options.tokenMapper ?? tokenToGenericAuthData;
   const authSchema: JSONSchema = options.authSchema ?? OAuth2TokenSchema;
   const emptyAuthData = options.emptyAuthData ?? EMPTY_OAUTH2_DATA;
+  const callbackPath = `/api/integrations/${config.name}-oauth/callback`;
+
+  // The cookie a login sets in the browser that started it, named after the
+  // login so that two logins in one browser do not replace each other's. The
+  // callback requires it, so a provider URL started by one user and opened by
+  // another writes nothing.
+  const browserCookie = (browserNonce: string) =>
+    `cf-oauth-${config.name}-${browserNonce.slice(0, 16)}`;
+
+  /**
+   * Helper for the handlers, which returns the link to the cell the links of
+   * the auth cell `authCellId` lead to, when `callerDid` may write both the
+   * space the link names and the space of that cell. The server reads and
+   * writes the cell with its own authority, so the check refuses the server's
+   * own principals, which the space check admits everywhere.
+   *
+   * @throws If `authCellId` is not a serialized cell link.
+   */
+  async function authorize(
+    authCellId: string,
+    callerDid: string,
+  ): Promise<
+    { ok: true; link: NormalizedFullLink } | { ok: false; message: string }
+  > {
+    const authority = deps.authority();
+    const refuse = (logDetail: string) => {
+      logger.warn("Refused an auth cell", callerDid, logDetail);
+      return { ok: false as const, message: NOT_AUTH_CELL_WRITER_MESSAGE };
+    };
+    if (
+      callerDid === authority.operatorDid ||
+      authority.serviceDids.includes(callerDid)
+    ) {
+      return refuse("the caller is one of the server's own principals");
+    }
+    const named = authority.runtime.getCellFromLink(JSON.parse(authCellId));
+    const { space } = named.getAsNormalizedFullLink();
+    // The named space first, so that a caller who may not write it makes the
+    // server read nothing. Following the links reads each document on the
+    // way, whatever its space.
+    const verdict = await authorizeSpaceWriter(authority, space, callerDid);
+    if (!verdict.ok) return refuse(verdict.logDetail);
+    const link = (await getAuthCell(authority.runtime, named, authSchema))
+      .resolveAsCell().getAsNormalizedFullLink();
+    if (link.space !== space) {
+      const target = await authorizeSpaceWriter(
+        authority,
+        link.space,
+        callerDid,
+      );
+      if (!target.ok) return refuse(target.logDetail);
+    }
+    return { ok: true, link };
+  }
 
   function redirectUriFor(c: Context): string {
-    return `${
-      getBaseUrl(c.req.url)
-    }/api/integrations/${config.name}-oauth/callback`;
+    return `${getBaseUrl(c.req.url)}${callbackPath}`;
   }
 
   // Requests tokens from the provider's token endpoint with HTTP Basic client
@@ -154,7 +207,8 @@ export function createOAuth2Handlers(
     };
   }
 
-  async function login(c: Context) {
+  async function login(c: Context<AppBindings>) {
+    const callerDid = verifiedCaller(c);
     try {
       const payload = await c.req.json();
       logger.info(`Received ${config.name} OAuth login request`, payload);
@@ -164,26 +218,38 @@ export function createOAuth2Handlers(
         return createLoginErrorResponse(c, "Missing authCellId in request");
       }
 
-      const client = createOAuth2Client(
-        config,
-        redirectUriFor(c),
-        payload.scopes,
-      );
+      const verdict = await authorize(payload.authCellId, callerDid);
+      if (!verdict.ok) return createLoginErrorResponse(c, verdict.message, 403);
+
+      const redirectUri = redirectUriFor(c);
+      const client = createOAuth2Client(config, redirectUri, payload.scopes);
       const { uri, codeVerifier } = await client.code.getAuthorizationUri();
+      const browserNonce = toUnpaddedBase64url(
+        crypto.getRandomValues(new Uint8Array(16)),
+      );
+      setCookie(c, browserCookie(browserNonce), browserNonce, {
+        path: callbackPath,
+        httpOnly: true,
+        sameSite: "Lax",
+        secure: redirectUri.startsWith("https:"),
+        maxAge: OAUTH_STATE_LIFETIME_MS / 1000,
+      });
 
       uri.searchParams.set(
         "state",
-        encodeOAuthState({
-          authCellId: payload.authCellId,
+        await sealOAuthState(deps.stateKey, config.name, {
+          authCellId: stripSchemaFromCellId(payload.authCellId),
           codeVerifier,
           scopes: payload.scopes,
+          callerDid,
+          browserNonce,
+          expiresAt: Date.now() + OAUTH_STATE_LIFETIME_MS,
         }),
       );
       for (const [key, value] of Object.entries(config.extraAuthParams ?? {})) {
         uri.searchParams.set(key, value);
       }
 
-      logger.info("Generated OAuth URL", uri.toString());
       return createLoginSuccessResponse(c, uri.toString());
     } catch (error) {
       logger.error("Failed to process login request", error);
@@ -193,14 +259,14 @@ export function createOAuth2Handlers(
 
   async function callback(c: Context) {
     const query = c.req.query();
-    logger.info(`Received ${config.name} OAuth callback`, query);
+    logger.info(`Received ${config.name} OAuth callback`);
 
     try {
       const { code, state, scope, error: oauthError } = query;
 
       if (oauthError) {
         logger.error("OAuth error received", oauthError);
-        return createCallbackResponse({
+        return createCallbackResponse(c, {
           success: false,
           error: `Authentication failed: ${oauthError}`,
         });
@@ -210,14 +276,39 @@ export function createOAuth2Handlers(
         const errorMsg = !code
           ? "No authorization code received"
           : "No state parameter received";
-        return createCallbackResponse({ success: false, error: errorMsg });
+        return createCallbackResponse(c, { success: false, error: errorMsg });
       }
 
-      const decodedState = decodeOAuthState(state);
+      const decodedState = await openOAuthState(
+        deps.stateKey,
+        config.name,
+        state,
+      );
       if (!decodedState) {
-        return createCallbackResponse({
+        return createCallbackResponse(c, {
           success: false,
           error: "Invalid or expired state parameter",
+        });
+      }
+      const { browserNonce } = decodedState;
+      const presented = getCookie(c, browserCookie(browserNonce));
+      deleteCookie(c, browserCookie(browserNonce), { path: callbackPath });
+      if (presented !== browserNonce) {
+        return createCallbackResponse(c, {
+          success: false,
+          error: "This sign-in was started in another browser",
+        });
+      }
+
+      // The caller's grant may have changed since the login.
+      const verdict = await authorize(
+        decodedState.authCellId,
+        decodedState.callerDid,
+      );
+      if (!verdict.ok) {
+        return createCallbackResponse(c, {
+          success: false,
+          error: verdict.message,
         });
       }
 
@@ -240,7 +331,7 @@ export function createOAuth2Handlers(
             );
       } catch (error) {
         logger.error("Token exchange failed", error);
-        return createCallbackResponse({
+        return createCallbackResponse(c, {
           success: false,
           error: "Token exchange failed",
         });
@@ -265,9 +356,9 @@ export function createOAuth2Handlers(
       }
 
       await persistTokens(
-        deps.runtime(),
+        deps.authority().runtime,
         tokenData,
-        decodedState.authCellId,
+        verdict.link,
         authSchema,
       );
 
@@ -275,30 +366,48 @@ export function createOAuth2Handlers(
         success: true,
         message: "Authentication successful",
         details: {
-          state: decodedState,
           scope,
           tokenInfo: tokenData,
           userInfo,
           timestamp: new Date().toISOString(),
         },
       };
-      return createCallbackResponse(callbackResult);
+      return createCallbackResponse(c, callbackResult);
     } catch (error) {
       logger.error("Failed to process callback", error);
-      return createCallbackResponse({
+      return createCallbackResponse(c, {
         success: false,
         error: "Failed to process callback",
       });
     }
   }
 
-  async function refresh(c: Context) {
+  async function refresh(c: Context<AppBindings>) {
+    const callerDid = verifiedCaller(c);
     try {
       const payload = await c.req.json();
-      if (!payload.refreshToken) {
-        return createRefreshErrorResponse(c, "No refreshToken provided");
+      if (!payload.authCellId) {
+        return createRefreshErrorResponse(c, "No authCellId provided");
       }
-      const refreshToken: string = payload.refreshToken;
+      const verdict = await authorize(payload.authCellId, callerDid);
+      if (!verdict.ok) {
+        return createRefreshErrorResponse(c, verdict.message, 403);
+      }
+      const { runtime } = deps.authority();
+      // Read the value as it is stored, following no link stored on the way
+      // or in a field into a space the caller was not authorized for.
+      const stored = runtime.readTx().readValueOrThrow(verdict.link);
+      if (
+        !isObjectNotArray(stored) ||
+        typeof stored.refreshToken !== "string" ||
+        stored.refreshToken === ""
+      ) {
+        return createRefreshErrorResponse(
+          c,
+          "The auth cell holds no refresh token",
+        );
+      }
+      const { refreshToken } = stored;
 
       let tokens: OAuth2Tokens;
       try {
@@ -319,8 +428,14 @@ export function createOAuth2Handlers(
       if (!newTokenData.refreshToken) {
         newTokenData.refreshToken = refreshToken;
       }
+      await persistTokens(
+        runtime,
+        { ...stored, ...newTokenData },
+        verdict.link,
+        authSchema,
+      );
 
-      return createRefreshSuccessResponse(c, "success", newTokenData);
+      return createRefreshSuccessResponse(c, "success");
     } catch (_error) {
       return createRefreshErrorResponse(
         c,
@@ -329,17 +444,23 @@ export function createOAuth2Handlers(
     }
   }
 
-  async function logout(c: Context) {
+  async function logout(c: Context<AppBindings>) {
+    const callerDid = verifiedCaller(c);
     try {
       const payload = await c.req.json();
       if (!payload.authCellId) {
         return createLogoutErrorResponse(c, "No authCellId provided", 400);
       }
 
+      const verdict = await authorize(payload.authCellId, callerDid);
+      if (!verdict.ok) {
+        return createLogoutErrorResponse(c, verdict.message, 403);
+      }
+
       try {
         await clearAuthData(
-          deps.runtime(),
-          payload.authCellId,
+          deps.authority().runtime,
+          verdict.link,
           authSchema,
           emptyAuthData,
         );

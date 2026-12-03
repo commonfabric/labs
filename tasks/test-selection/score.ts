@@ -297,6 +297,15 @@ function disagreedAt(
   }]);
 }
 
+/**
+ * What names a run: its place and, for a continuous-integration run, its
+ * job. Two copies of one run, as a batch replayed from disk or a stored
+ * context gives them, name it alike.
+ */
+function runKey({ place, ci }: SeenRun): string {
+  return JSON.stringify([place, ci?.runId, ci?.runAttempt, ci?.job]);
+}
+
 /** The run an observation was made in. */
 function runOfObservation(observation: Observation): SeenRun {
   return observation.ci === undefined
@@ -982,13 +991,14 @@ export function serializeContext(context: FoldContext): StoredFoldContext {
   return {
     outcomesAtCommit: [...context.outcomesAtCommit].map(([commit, seen]) => {
       const runs: SeenRun[] = [];
-      const indices = new Map<SeenRun, number>();
+      const indices = new Map<string, number>();
       const indexOf = (run: SeenRun | undefined): number => {
         if (run === undefined) return -1;
-        let index = indices.get(run);
+        const key = runKey(run);
+        let index = indices.get(key);
         if (index === undefined) {
           index = runs.push(run) - 1;
-          indices.set(run, index);
+          indices.set(key, index);
         }
         return index;
       };
@@ -1291,10 +1301,11 @@ export function foldObservations(
   const crowds = context.crowds;
   const lastMainOf = new Map<string, MainOutcomes>();
   // One run object for each job, rather than one for each observation the
-  // context remembers.
-  const runs = new Map<CiJob | NewRealTestFailurePlace, SeenRun>();
+  // context remembers. A job is found by what it names, since a batch
+  // replayed from disk gives each observation its own copy of its job.
+  const runs = new Map<string, SeenRun>();
   const sharedRun = (observation: Observation): SeenRun => {
-    const job = observation.ci ?? observation.place;
+    const job = runKey(observation);
     let run = runs.get(job);
     if (run === undefined) {
       run = runOfObservation(observation);

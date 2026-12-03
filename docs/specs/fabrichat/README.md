@@ -325,10 +325,12 @@ design, as below.
   rendering labels a direct room with no title `With` and its counterpart's
   principal, shortened by `shortDid()`, rather than by the counterpart's
   profile name, as [`ChatRoomAbout`](ChatRoomAbout.md) says a client shows it.
-  The room's entry names the counterpart by principal alone. Their profile is
-  reached through the room's roster, in the room's space, or through `people`,
-  which reads every listed room's roster, so a label read from it would open
-  the room's space and the profile's whenever the rooms are listed.
+  The room's entry names the counterpart by principal, and, when the manager
+  knew one, by a handle on their profile (`counterpartProfile`, see
+  [`ChatIndexEntry`](ChatIndexEntry.md)), which a client can compare with the
+  profiles it holds without reading anything. The profile's name is in the
+  profile's space, so a label read from it would open one profile's space for
+  each direct room whenever the rooms are listed.
 - **Creation takes one transaction.** The space comes with its grants, so
   writing the room, the manager's notices, and its index entry happens in one
   commit, rather than in the design's resumable steps, and a request's outcome

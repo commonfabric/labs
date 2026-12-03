@@ -152,6 +152,24 @@ describe("first-party toolshed HTTP request proofs", () => {
     expect(admits("/api/link-preview/../ai/llm", "GET")).toBe(false);
   });
 
+  it("identifies the POST routes of the OAuth integrations, and not their callbacks", () => {
+    const admits = (path: string, method: string) =>
+      isProtectedToolshedFirstPartyRoute(
+        new URL(path, "http://toolshed.test"),
+        method,
+      );
+
+    for (const action of ["login", "refresh", "logout"]) {
+      expect(admits(`/api/integrations/google-oauth/${action}`, "POST"))
+        .toBe(true);
+    }
+
+    expect(admits("/api/integrations/google-oauth/callback?code=c", "GET"))
+      .toBe(false);
+    expect(admits("/api/integrations/", "POST")).toBe(false);
+    expect(admits("/api/integrations-elsewhere/login", "POST")).toBe(false);
+  });
+
   it("identifies the toolshed API origin", () => {
     const apiBase = new URL("https://toolshed.example/api/");
 

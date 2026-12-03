@@ -1,11 +1,8 @@
 import { type Span, trace } from "@opentelemetry/api";
 
 import { getLogger } from "@commonfabric/logger";
-import { aclDocId } from "@commonfabric/memory/acl";
 import type { PatternLifecycleHandler } from "@commonfabric/memory/v2/server";
-import env from "@/env.ts";
-import { runtime } from "@/index.ts";
-import { identity } from "@/lib/identity.ts";
+import { deploymentSpaceAuthority } from "@/lib/deployment-space-authority.ts";
 import {
   type LifecycleDeps,
   processLifecycleCall,
@@ -14,16 +11,7 @@ import {
   serverExecutionHost,
   serverExecutionRoute,
 } from "@/lib/server-execution.ts";
-import { hostsSpaceInStore } from "@/lib/space-authority.ts";
-import { memoryEngineStoreUrl } from "@/routes/storage/memory-store-url.ts";
 import { memoryServer } from "@/routes/storage/memory.ts";
-
-const serviceDids = env.MEMORY_SERVICE_DIDS
-  .split(",")
-  .map((did) => did.trim())
-  .filter((did) => did.length > 0);
-
-const hostsSpace = hostsSpaceInStore(memoryEngineStoreUrl);
 
 const logger = getLogger("toolshed.pattern-lifecycle", {
   enabled: true,
@@ -54,15 +42,7 @@ export const lifecycleRequestHandler: PatternLifecycleHandler = (call) =>
  * over, marking `requestSpan`.
  */
 const deps = (requestSpan: Span): LifecycleDeps => ({
-  authority: {
-    runtime,
-    operatorDid: identity.did(),
-    serviceDids,
-    hostsSpace,
-    aclMode: env.MEMORY_ACL_MODE,
-    readAcl: async (space) =>
-      (await memoryServer.readDocument(space, aclDocId(space)))?.value,
-  },
+  authority: deploymentSpaceAuthority(),
   host: serverExecutionHost,
   route: serverExecutionRoute,
   append: (entry) => memoryServer.commitDelegatedAppend(entry),
