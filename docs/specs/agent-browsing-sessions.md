@@ -411,10 +411,8 @@ gains a source that a declassifier reports as missing today.
       opens only while that context holds no account data and no released value.
       A read-only session opens only when it holds nothing beyond `browser-task`
       and the caveats. A locked-down session opens under rule 6, steps 1 and 2.
-   10. **A sign-in is always elevated.** It runs steps 1, 2 and 4 of rule 6,
-       always with the elevated set of checkers. The code treats a hand-off
-       the same way; the head has no hand-off (see "Where the code departs
-       from the CFC specification").
+   10. **A sign-in and a hand-off are always elevated.** Each runs steps 1, 2
+       and 4 of rule 6, always with the elevated set of checkers.
 10. **Signing in.** The main agent signs a locked-down session in by one of
     three routes, in whichever order it chooses:
     1. **`sign-in` from `weaver-profile`.** The Weaver copies the cookies, and
@@ -475,9 +473,7 @@ gains a source that a declassifier reports as missing today.
 14. **The person can be asked to act.** Some steps are the person's alone: a
     payment card in another site's frame, a hosted checkout, a 3-D Secure
     challenge, a proof of being a person, or a choice. The main agent may ask
-    for a hand-off of a locked-down session that is not away. specs#113's head
-    has no hand-off, so this rule is a departure (see "Where the code departs
-    from the CFC specification"). It gives a reason,
+    for a hand-off of a locked-down session that is not away. It gives a reason,
     one of the Weaver's fixed four (`sign-in`, `one-time-code`, `challenge`,
     `choice`), and a purpose that the judges see and the person does not.
     - The steps of a sign-in (rule 6, steps 1, 2 and 4) pass before the person
@@ -1288,24 +1284,17 @@ open problem until the code or the specification changes:
   release the postal address to another site. CFC §3.8.4 asks that a
   destination carry integrity; the CFC specifications list this point. It is
   latent until search has a source of the person's identifiers or address.
-- **The main agent can hand a page to the person.** §13.13.19.7 of the head
-  (BD30, and S7 in §13.13.19.11) has no agent hand a session's page to the
-  person, and only the owner-route `sign-in` asks the person anything. The
-  code keeps the hand-off of rule 14 (`performHandOff` in
-  `runtime/cf-harness/src/browsing/actions.ts`, and the `handoff` operation of
-  the `browser_sessions` tool), and the Weaver may show a credential request,
-  a payment sheet or a file picker during one. This admits more than the head.
-  It is an open problem, which removing the hand-off resolves.
-- **Password and card fields are judged, not refused.** Step 3 of
-  §13.13.19.9 of the head has code refuse an input that enters a value into a
-  password field, or into any field of a form that has a field for card
-  details. The code raises such an input to the elevated checkers and leaves
-  the session holding account data (rule 9), and performs it if they pass.
+- **Card fields are judged, not refused.** Step 3 of §13.13.19.9 of the head
+  has code refuse an input that enters a value into a password field, or into
+  any field of a form that has a field for card details. The Weaver refuses a
+  value entered into a password field (`owner-only-field`, contract B). An
+  input into a card form's fields is raised to the elevated checkers, leaves
+  the session holding account data (rule 9), and is performed if they pass.
   This admits more than the head. It is an open problem, which adding the
   refusal resolves.
 
 SPEC-PENDING: [specs#113](https://github.com/commonfabric/specs/pull/113), whose
-head `20ebe81d` this design follows.
+head `2e61a4da` this design follows.
 
 ## Where this departs from the web-substrate proposal
 
