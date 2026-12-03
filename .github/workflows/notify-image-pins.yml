@@ -35,7 +35,7 @@ jobs:
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
           else
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
-            echo '::notice::Image pin notifications need RAPIDS_APP_ID and RAPIDS_APP_PRIVATE_KEY; see commonfabric/infra releases/rapids.md.'
+            echo '::notice::Image pin notifications need RAPIDS_APP_ID and RAPIDS_APP_PRIVATE_KEY; see commonfabric/infra scripts/image-pins/README.md.'
           fi
       - name: 🔑 Create infra-only dispatch token
         if: steps.config.outputs.enabled == 'true'
