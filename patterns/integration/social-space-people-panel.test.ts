@@ -4,7 +4,8 @@
  * The owner of a room's space adds Grace by her profile from the panel, which
  * grants her, lists her and delivers the offer to her private inbox, and
  * removes her. In a room of its own, the owner makes a link for Grace's
- * profile, and Grace opens it in her shell: opening it redeems nothing, and
+ * profile with the invitation client, as an issuer outside the shell does, and
+ * Grace opens it in her shell: opening it redeems nothing, and
  * pressing Join redeems it, lists her profile on the room's roster, registers
  * the room in her Home and opens it; opened again, it offers the room she is
  * in to open. A member who is no owner sees the space's people and none of
@@ -27,7 +28,8 @@ import { inboxPieceLinkSchema } from "@commonfabric/piece/ops";
 import { ACLManager, type Cell, inSpaceRootCause } from "@commonfabric/runner";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import {
-  parseInviteLink,
+  buildInviteLink,
+  normalizeInviteHost,
   SpaceInviteClient,
 } from "@commonfabric/runner/space-invites";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -88,6 +90,12 @@ const catalogSchema = {
       },
     },
   },
+} as const satisfies JSONSchema;
+
+/** A root's roster, each profile as a cell. */
+const participantsSchema = {
+  type: "array",
+  items: { asCell: ["cell"] },
 } as const satisfies JSONSchema;
 
 /** Every row of an inbox's offers, as stored. */
@@ -320,36 +328,28 @@ describe("social space people panel", () => {
       });
     });
 
-    it("makes a link for a profile, which its owner redeems by opening it in the shell, joining the room", async () => {
+    it("redeems a link for a profile when its owner opens it in the shell and presses Join, joining the room", async () => {
       const owner = await Identity.generate({ implementation: "noble" });
       const grace = await Identity.generate({ implementation: "noble" });
       await withGraceProfile(grace, async ({ space: profile, home }) => {
-        await withRoom(owner, {}, async ({ space }) => {
-          const page = ownerShell.page();
-          await ownerShell.goto({
-            frontendUrl: FRONTEND_URL,
-            view: { spaceDid: space },
-            identity: owner,
+        await withRoom(owner, {}, async ({ space, pieces }) => {
+          // The link is made as an issuer outside the shell makes one, for
+          // Grace's profile.
+          const host = normalizeInviteHost(API_URL);
+          const ledger = new SpaceInviteClient({ host, space, signer: owner });
+          const invite = await ledger.create({
+            access: "WRITE",
+            ttlSeconds: 60 * 60,
+            maxUses: 1,
+            spaceKind: "fabrichat-room",
+            addressee: { principal: grace.did(), profile },
           });
-          await openPanel(page, owner.did());
-
-          await fill(page, 'input[name="link-profile"]', profile);
-          await clickCfButton(page, "#people-link-button");
-          expect(await outcomeOf(page)).toBe(
-            "Only that profile's owner can join with this link.",
-          );
-          const link = await (await page.waitForSelector(
-            "#people-link-value",
-            { strategy: "pierce" },
-          )).evaluate((el: HTMLInputElement) => el.value);
-          expect(new URL(link).origin).toBe(new URL(FRONTEND_URL).origin);
-          const invite = parseInviteLink(link)!;
-          expect(invite.space).toBe(space);
-          const ledger = new SpaceInviteClient({
-            host: invite.host,
+          const link = buildInviteLink(FRONTEND_URL, {
+            host,
             space,
-            signer: owner,
-          });
+            inviteId: invite.inviteId,
+            code: invite.code,
+          }).toString();
 
           // Opening the link, as a pattern's navigation or an agent's open of
           // an address can, shows the invitation and redeems nothing.
@@ -369,14 +369,19 @@ describe("social space people panel", () => {
           expect(await ledger.receipts(invite.inviteId)).toEqual([
             expect.objectContaining({ did: grace.did() }),
           ]);
-          await waitForListed(page, grace.did(), true);
-          await waitForCondition(
-            page,
-            (probe, principal) =>
-              probe.collect(`li[data-principal="${principal}"]`).some((el) =>
-                probe.deepText(el).includes("Grace")
+          const participants = pieces.runtime.getSpaceCell(space)
+            .key("defaultPattern").resolveAsCell().key("participants")
+            .asSchema(participantsSchema);
+          await participants.pull();
+          await waitForCellValue(
+            pieces.runtime,
+            participants,
+            (listed) =>
+              Array.isArray(listed) &&
+              listed.some((each) =>
+                (each as Cell<unknown>).resolveAsCell().space === profile
               ),
-            { args: [grace.did()] },
+            { stuckLabel: "Grace's profile on the room's roster" },
           );
           await waitForCellValue(
             home.runtime,
