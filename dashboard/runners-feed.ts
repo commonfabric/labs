@@ -13,11 +13,15 @@
  * the server's tick while a page is open, but at most every five minutes. The runners are read when a page opens, at most twice a minute,
  * and on the server's tick while a page is open, every five minutes, since
  * no delivery says when a runner comes, goes, or loses its connection.
+ *
+ * Pages are told how many requests to GitHub's API failed in the last
+ * `FAILURE_WINDOW_MS` and whether the relay is silent, rather than each
+ * failure, and how late each delivery arrived after GitHub made it.
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import type { LargerRunner, Runner, RunnersMessage } from "./runner-board.ts";
+import { FAILURE_WINDOW_MS, type LargerRunner, type Runner, type RunnersMessage, type Trouble } from "./runner-board.ts";
 import { jobNewsOf, JobTracker, type News, newsOf, runNewsOf } from "./runner-jobs.ts";
 import { runById, type RunRequest, runsUnderWay } from "./github-runs.ts";
 import type { GitHubWebhooks, RelayStream } from "./github-webhooks.ts";
@@ -195,16 +199,17 @@ export class RunnersFeed {
   #opening = 0;
   #runners: readonly Runner[] = [];
   #larger: readonly LargerRunner[] = [];
-  #runnerProblems: readonly string[] = [];
   #runnersReadAt = -Infinity;
   #readingRunners: Promise<void> | undefined;
-  #jobProblems: readonly string[] = [];
+  /** The requests to GitHub's API that failed, with when, the oldest first. */
+  #failures: { readonly at: number; readonly what: string }[] = [];
+  /** The trouble every open page was last told of, as JSON. */
+  #toldTrouble = "";
   #readUnder: RelayStream | undefined;
   #readAt = -Infinity;
   #triedAt = -Infinity;
   #priming: Promise<void> | undefined;
   #held: News[] | undefined;
-  #toldSilent = false;
   #watching = 0;
 
   /**
@@ -218,9 +223,14 @@ export class RunnersFeed {
     this.#version = version;
     webhooks.listen((delivery) => {
       this.#hear(newsOf(delivery.event, delivery.payload));
+      // A delivery cannot arrive before it was made, so one that seems to,
+      // by the two clocks, arrived on time.
+      if (delivery.made !== undefined) {
+        this.#broadcast({ type: "delivery", latency: Math.max(0, Date.now() - delivery.made) });
+      }
       // Any delivery shows the relay heard, which pages told it was silent
       // are told.
-      if (this.#toldSilent) this.#tellProblems();
+      this.#tellTrouble();
     });
   }
 
@@ -282,6 +292,9 @@ export class RunnersFeed {
    * way unless what was last read is current or being read. Resolves once those reads are done.
    */
   async serve(socket: RunnersSocket): Promise<void> {
+    // The pages already open are told what is wrong, so that every page
+    // knows the same as the new one's snapshot says.
+    this.#tellTrouble();
     this.#sockets.add(socket);
     this.#send(socket, JSON.stringify(this.#snapshot()));
     if (!this.#watched) return;
@@ -348,8 +361,9 @@ export class RunnersFeed {
 
   /**
    * Keeps what open pages show current where no delivery says what changed,
-   * on the server's tick: tells them the server is still there, and when the
-   * relay falls silent, and, while a reader can see one, reads
+   * on the server's tick: tells them the server is still there, when the
+   * relay falls silent, and when failures stop being recent, and, while a
+   * reader can see one, reads
    * again the jobs under way the relay no longer vouches for, and the
    * runners, each at most every `REREAD_MS`. Resolves once those reads are
    * done. Does nothing while no page is open.
@@ -357,7 +371,7 @@ export class RunnersFeed {
   async tick(): Promise<void> {
     if (this.#sockets.size === 0) return;
     this.#broadcast({ type: "ping" });
-    if (this.#toldSilent !== (this.#webhooks.stream === undefined)) this.#tellProblems();
+    this.#tellTrouble();
     if (!this.#watched) return;
     await Promise.all([this.#readRunners(REREAD_MS), this.#readJobs()]);
   }
@@ -433,7 +447,7 @@ export class RunnersFeed {
           } catch (error) {
             // A repository GitHub says does not exist has no runs to show. One
             // the dashboard may not read keeps its jobs, as deliveries tell of
-            // them, and is named, but reading it again would be refused
+            // them, and counts as a failure, but reading it again would be refused
             // again, so it does not keep the read from counting as current.
             if (error instanceof GitHubStatusError && !error.rateLimited && error.status === 404) {
               gone.add(repo);
@@ -488,8 +502,8 @@ export class RunnersFeed {
       );
     } catch (error) {
       if (watching !== this.#watching) return;
-      this.#jobProblems = [`The jobs under way could not be read: ${describeFailure(error)}`];
-      this.#tellProblems();
+      this.#fail([`The jobs under way could not be read: ${describeFailure(error)}`]);
+      this.#tellTrouble();
       return;
     }
     // A read that ends after every page closed is of no use: the next page
@@ -504,7 +518,7 @@ export class RunnersFeed {
       [...news, ...held],
       (job) => unread.has(`${job.owner}/${job.repository}`) || unreadRuns.has(job.runId),
     );
-    this.#jobProblems = problems;
+    this.#fail(problems);
     if (!failed) {
       this.#readUnder = stream;
       this.#readAt = startedAt;
@@ -550,9 +564,10 @@ export class RunnersFeed {
       ]);
       this.#runners = runners;
       this.#larger = larger;
-      this.#runnerProblems = problems;
+      this.#fail(problems);
       this.#runnersReadAt = Date.now();
-      this.#broadcast({ type: "runners", runners, larger, problems: this.#problems() });
+      this.#broadcast({ type: "runners", runners, larger });
+      this.#tellTrouble();
     })().finally(() => {
       this.#readingRunners = undefined;
     });
@@ -582,9 +597,19 @@ export class RunnersFeed {
     this.#broadcast({ type: "news", news });
   }
 
-  /** Helper for the methods that tell pages what is wrong, which tells them. */
-  #tellProblems(): void {
-    this.#broadcast({ type: "runners", runners: this.#runners, larger: this.#larger, problems: this.#problems() });
+  /**
+   * Helper for the methods that read GitHub's API, which notes that the
+   * requests `problems` describe failed just now.
+   */
+  #fail(problems: readonly string[]): void {
+    const at = Date.now();
+    for (const what of problems) this.#failures.push({ at, what });
+  }
+
+  /** Helper for the methods that tell pages what is wrong, which tells them unless they know. */
+  #tellTrouble(): void {
+    const trouble = this.#trouble();
+    if (JSON.stringify(trouble) !== this.#toldTrouble) this.#broadcast({ type: "trouble", trouble });
   }
 
   /** Helper for the methods that tell pages what is held, which returns all of it. */
@@ -595,26 +620,28 @@ export class RunnersFeed {
       tracker: this.#tracker.snapshot(),
       runners: this.#runners,
       larger: this.#larger,
-      problems: this.#problems(),
+      trouble: this.#trouble(),
     };
   }
 
-  /** Helper for the methods that tell pages what is held, which returns what is wrong. */
-  #problems(): string[] {
-    const problems = [...this.#jobProblems, ...this.#runnerProblems];
-    if (this.#webhooks.stream === undefined) {
-      problems.unshift(
-        "The GitHub webhook relay has been silent for two minutes or more, so jobs may have started or ended unseen.",
-      );
-    }
-    return problems;
+  /**
+   * Helper for the methods that tell pages what is wrong, which returns it,
+   * forgetting the failures that are no longer recent.
+   */
+  #trouble(): Trouble {
+    const since = Date.now() - FAILURE_WINDOW_MS;
+    this.#failures = this.#failures.filter(({ at }) => at > since);
+    return {
+      silent: this.#webhooks.stream === undefined,
+      failures: this.#failures.length,
+      latest: this.#failures.at(-1)?.what ?? null,
+    };
   }
 
   /** Helper for the methods that tell pages what changed, which sends `message` to every page. */
   #broadcast(message: RunnersMessage): void {
-    // What every open page was last told of whether the relay is silent.
-    if (message.type === "snapshot" || message.type === "runners") {
-      this.#toldSilent = this.#webhooks.stream === undefined;
+    if (message.type === "snapshot" || message.type === "trouble") {
+      this.#toldTrouble = JSON.stringify(message.trouble);
     }
     const data = JSON.stringify(message);
     for (const socket of this.#sockets) this.#send(socket, data);

@@ -16,7 +16,7 @@ import type { RunBrowsingAgent } from "../../src/browsing/agents.ts";
 import { BrowsingSessions } from "../../src/browsing/sessions.ts";
 import {
   releasedToSiteAtom,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
@@ -51,7 +51,7 @@ const sandbox: SandboxRuntime = {
  */
 const checkers = (
   serves = true,
-  read: CfcConfClause[] = [webAccountDataAtom(PERSON, SHOP)],
+  read: CfcConfClause[] = [webAccountDataConfidentiality(PERSON, SHOP)],
 ): RunBrowsingAgent =>
 (spec) => {
   const goal = spec.role === "checker" && spec.checker === "goal";
