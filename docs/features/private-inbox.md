@@ -877,6 +877,11 @@ that fails:
    with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
    its handling fails, `unconfirmed` when no such row is there).
 
+A `receive` whose handling's outcome is withheld from the acting runtime, as
+the handling of a handler that reads data the space does not admit is, may
+have delivered the offer, so the offer goes on to read the inbox's offers
+back, as for any delivery, and only a row found there counts as delivered.
+
 It returns whether the principal is granted, the profile listed and the offer
 delivered, the inbox, and the step that failed, if one did. Each step leaves
 what it does as it is when it has been done already, so an offer made again
@@ -906,6 +911,13 @@ principal holds no `OWNER` there, and as `no-concrete-owner` when it would
 leave no concrete `OWNER`. It writes nothing to the roster: a profile the
 roster lists whose principal holds no access is no member.
 
+`offerSocialSpaceToProfile()` makes an offer to a destination named by a
+profile's space alone: it reads the principal the profile represents, as
+`profileAddressee()` below does, refuses a space that names none as that
+function refuses it, and then offers as `offerSocialSpace()` does, naming the
+profile. `socialSpaceOf()` is the vetting both acts share, which returns a
+space's root and its social kind, or why it is no social space.
+
 An invitation addressed to a profile is the third act, and the invitation
 service holds it
 ([the service contract](../../runtime/toolshed/README.md#space-invitations)).
@@ -916,6 +928,25 @@ a space with no root there, or one whose root does not represent one principal
 alone, and `profile-unavailable` for a space this runtime is refused. The
 service admits that principal alone, so an issuer reads the pairing from the
 label rather than naming a principal of its own.
+
+### The shell's people panel
+
+The labs shell makes these acts from its own chrome, in a people panel the
+header's menu opens for the space in view. The panel lists the members the
+space's root derives for its reader (its `members`, `memberSet()` in pattern
+code), as the worker shows them to the page, with the name each member's first
+profile shows, and so reads one space's members and never another's. To an `OWNER` of the space it offers
+adding someone by their profile's space, removing a member, and making an
+invitation link, open or addressed to a profile, admitting `READ` or `WRITE`
+for a week, whose preview names the space's kind, and its title where the
+root shows one a preview can carry. Each act is a
+request to the shell's worker (`RuntimeClient.offerSocialSpace()`,
+`removeFromSocialSpace()` and `inviteToSocialSpace()`), which makes it as the
+user, through the functions above. Nothing in pattern code reaches those
+requests, and the panel makes one only when its reader presses its button:
+nothing it does follows from a navigation, which a pattern can cause. The
+panel takes its runtime only from the shell's root, so a copy a pattern mounts
+does nothing.
 
 ## Reading them
 

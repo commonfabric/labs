@@ -88,6 +88,15 @@ back on that version of its pattern while keeping the space's data as it is now.
 [`space-history.md`](../../docs/features/space-history.md) describes the model
 and what a fork and a restore cover.
 
+## People
+
+"People" in the header menu opens a panel listing the people of the viewed
+space, when it is a social space: a FabriChat room's or a Loom's. To an owner of
+the space it also offers adding a person by their profile's space DID, removing
+a member, and making an invitation link, open or for one profile.
+[The private inbox](../../docs/features/private-inbox.md#the-shells-people-panel)
+describes what each act does.
+
 ## Embedding the deployed runtime
 
 The shell build also emits `scripts/shell-library.js` (the browser-facing

@@ -4,4 +4,5 @@ import "./DebuggerView.ts";
 import "./HeaderView.ts";
 import "./HistoryView.ts";
 import "./LoginView.ts";
+import "./PeopleView.ts";
 import "./RootView.ts";
