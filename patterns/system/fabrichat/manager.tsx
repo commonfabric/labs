@@ -1125,6 +1125,12 @@ export interface ListRoomsEvent {
   /** A direct room's counterpart; absent for a group room. */
   counterpart?: string;
 
+  /** A direct room's counterpart's profile, when one is known. */
+  // `Cell<…>` is written out rather than reached through an alias: the
+  // event's schema marks a reference position only where the wrapper is
+  // written in the event type.
+  counterpartProfile?: Cell<unknown>;
+
   /** A group room's title; absent for a direct room. */
   title?: string;
 
@@ -1165,6 +1171,9 @@ const listRooms = handler<
       ...(event.counterpart === undefined
         ? {}
         : { counterpart: event.counterpart }),
+      ...(event.counterpartProfile === undefined
+        ? {}
+        : { counterpartProfile: event.counterpartProfile }),
       ...(event.title === undefined ? {} : { title: event.title }),
       since: epochNsecFromMsec(event.since),
       state: "saved",
@@ -1231,6 +1240,9 @@ interface RoomOptions {
   /** A direct room's other member. */
   counterpart?: string;
 
+  /** A direct room's other member's profile, when one is known. */
+  counterpartProfile?: Cell<unknown>;
+
   /**
    * Whether the room's space admits anyone with its link, with WRITE: its
    * address is then all that keeps it private.
@@ -1262,8 +1274,13 @@ const createRoom = (
   requestId: string,
   kind: ChatRoomKind,
   members: readonly DID[],
-  { title, counterpart, joinableByLink = false, offerTo = [] }: RoomOptions =
-    {},
+  {
+    title,
+    counterpart,
+    counterpartProfile,
+    joinableByLink = false,
+    offerTo = [],
+  }: RoomOptions = {},
 ): ChatIndexEntry => {
   const now = Date.now();
   const createdAt = epochNsecFromMsec(now);
@@ -1302,6 +1319,7 @@ const createRoom = (
       room,
       kind,
       ...(counterpart === undefined ? {} : { counterpart }),
+      ...(counterpartProfile === undefined ? {} : { counterpartProfile }),
       ...(title === undefined ? {} : { title }),
       since: now,
     });
@@ -1321,6 +1339,7 @@ const createRoom = (
     room,
     kind,
     ...(counterpart === undefined ? {} : { counterpart }),
+    ...(counterpartProfile === undefined ? {} : { counterpartProfile }),
     since: createdAt,
   };
 };
@@ -1512,6 +1531,7 @@ const performManagerAct = (
     }
     const entry = createRoom(state, requestId, "direct", [counterpart], {
       counterpart,
+      ...(profile === undefined ? {} : { counterpartProfile: profile }),
       offerTo: profile === undefined ? [] : [{
         recipient: counterpart,
         profiles: [profile],
@@ -1848,6 +1868,9 @@ const performManagerAct = (
         ...(entryContainer !== undefined && { container: entryContainer }),
         kind,
         ...(counterpart === undefined ? {} : { counterpart }),
+        ...(membership?.counterpartProfile !== undefined && {
+          counterpartProfile: membership.counterpartProfile,
+        }),
         ...(title === undefined ? {} : { title }),
         since: membership?.since ?? epochNsecFromMsec(source?.since ?? 0),
         state: "archived",
@@ -1973,6 +1996,9 @@ const performManagerAct = (
     return;
   }
   const counterpart = ownDirect ? undefined : creator;
+  const counterpartProfile = counterpart === undefined
+    ? undefined
+    : rosterProfileOf(room, counterpart);
   const title = room.key("about").get()?.title;
   const activity = activityOf(room);
   // A room the catalog lists already is listed from when the catalog
@@ -1982,6 +2008,7 @@ const performManagerAct = (
     room,
     kind,
     ...(counterpart === undefined ? {} : { counterpart }),
+    ...(counterpartProfile === undefined ? {} : { counterpartProfile }),
     ...(title === undefined ? {} : { title }),
     ...(activity === undefined ? {} : { activity }),
     since: epochNsecFromMsec(catalogEntries[space]?.since ?? Date.now()),
@@ -2013,10 +2040,16 @@ const performManagerAct = (
         {
           ...entry,
           // A room this user created names no counterpart in its label, so
-          // rejoining it keeps the one its membership recorded.
+          // rejoining it keeps the one its membership recorded, and that
+          // one's profile.
           ...(entry.counterpart === undefined &&
               membership?.counterpart !== undefined
-            ? { counterpart: membership.counterpart }
+            ? {
+              counterpart: membership.counterpart,
+              ...(membership.counterpartProfile !== undefined && {
+                counterpartProfile: membership.counterpartProfile,
+              }),
+            }
             : {}),
           ...(entryContainer !== undefined && { container: entryContainer }),
           since: membership?.since ?? entry.since,
@@ -2304,6 +2337,20 @@ const counterpartOf = (
 };
 
 /**
+ * The first profile `room`'s roster lists that is `principal`'s own
+ * (`profileOwnerOf()`); absent when the roster lists none. It reads the
+ * room's roster and the label of each profile listed ahead of that one, so
+ * only a handler, which reads the one room its event names, asks it.
+ */
+const rosterProfileOf = (
+  room: Cell<ChatRoomLink>,
+  principal: string,
+): Cell<unknown> | undefined =>
+  (room.key("roster").get() ?? []).find((profile) =>
+    profileOwnerOf(profile) === principal
+  );
+
+/**
  * The counterpart `direct` holds `room` under, if it holds it as `room`
  * links it; it reads no room, so a room `direct` holds by another link to it
  * is not found.
@@ -2380,7 +2427,9 @@ const newestFirst = <T extends ChatIndexEntry>(entries: readonly T[]): T[] =>
  * each room once, a standalone room once per space, since its space holds no
  * other, and a membership recorded later than another for the same room in
  * its place. A direct room's counterpart is the one its membership recorded,
- * or else the one `direct` holds it under, and its title is the one its
+ * or else the one `direct` holds it under, its counterpart's profile is the
+ * one its membership recorded, or else the one `direct` holds with the same
+ * room, and its title is the one its
  * membership recorded, or else, for a standalone room, the title its catalog
  * entry holds. Nothing here reads a room.
  */
@@ -2406,6 +2455,13 @@ const listedEntries = (
     const counterpart = membership.kind === "direct"
       ? membership.counterpart ?? storedCounterpartOf(direct, membership.room)
       : undefined;
+    const held = counterpart === undefined ? undefined : direct[counterpart];
+    const counterpartProfile = membership.kind !== "direct"
+      ? undefined
+      : membership.counterpartProfile ??
+        (held !== undefined && sameRoom(held.room, membership.room)
+          ? held.counterpartProfile
+          : undefined);
     const standalone = catalog[spaceOfLink(membership.room) ?? ""];
     const title = membership.title ?? (
       membership.container === undefined &&
@@ -2417,6 +2473,7 @@ const listedEntries = (
       room: membership.room,
       kind: membership.kind,
       ...(counterpart === undefined ? {} : { counterpart }),
+      ...(counterpartProfile === undefined ? {} : { counterpartProfile }),
       ...(title === undefined ? {} : { title }),
       ...(membership.activity === undefined
         ? {}
@@ -2703,9 +2760,10 @@ export const FabriChatManagerCore = pattern<
     // Per user, as `roomsForUser` is: a room's label is the title its entry
     // holds, which a direct room has only once a member sets one. Until then
     // a direct room is labeled with its counterpart's principal, shortened by
-    // `shortDid()`, the one name for them the entry holds: the label reads
-    // nothing beyond the manager's records, so listing the rooms opens no
-    // other space. Its binding's name is its cause, as `roomsForUser`'s is.
+    // `shortDid()`: the label reads nothing beyond the manager's records, so
+    // listing the rooms opens no other space, and the name of the profile the
+    // entry's `counterpartProfile` links is in that profile's space. Its
+    // binding's name is its cause, as `roomsForUser`'s is.
     // TODO(direct-room-label): Label a direct room with its counterpart's
     // profile name, once one can be shown without reading another space while
     // the rooms are listed.
