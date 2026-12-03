@@ -18,6 +18,7 @@ import {
 import { captureLogs } from "./support/captured-logs.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { CacheableModule, RuntimeProgram } from "../src/harness/types.ts";
+import { ensureCompilerStack } from "../src/harness/deferred-compiler-stack.ts";
 import { computeModuleHashes } from "../src/harness/module-identity.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import { getPatternProgram } from "../src/builder/pattern-metadata.ts";
@@ -753,6 +754,8 @@ describe("pattern-manager", () => {
         main: "/writer.ts",
         files: [{ name: "/writer.ts", contents }],
       };
+      // Hashing a module parses it, which needs the compiler loaded.
+      await ensureCompilerStack();
       const module: CacheableModule = {
         identity: computeModuleHashes(program).get(program.main)!,
         filename: program.main,
