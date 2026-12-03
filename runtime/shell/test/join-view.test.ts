@@ -3,6 +3,7 @@
 // they load, so it can only load once the test has installed one.
 
 import { expect } from "@std/expect";
+import { nothing } from "lit";
 import type { DID } from "@commonfabric/identity";
 import type {
   SpaceInviteJoinResponse,
@@ -253,7 +254,7 @@ describe("XJoinView", () => {
     expect(requests).toEqual([["previewSpaceInvite", link]]);
   });
 
-  it("asks nothing of a runtime it doesn't have", async () => {
+  it("asks nothing of a runtime it doesn't have, and shows nothing", async () => {
     const mounted = mount(roomPreview);
     mounted.view.rt = undefined;
 
@@ -261,5 +262,22 @@ describe("XJoinView", () => {
     await Promise.resolve();
 
     expect(mounted.requests).toEqual([]);
+    expect(mounted.view.render()).toBe(nothing);
+  });
+
+  it("says why opening a space the user is in already failed, and stays", async () => {
+    const mounted = await shown(
+      { ...roomPreview, member: true },
+      'id="join-open"',
+      { refused: "invite-unavailable" },
+    );
+
+    const markup = await mounted.until(
+      () => void click(mounted.view, "join-open"),
+      (markup) => markup.includes('role="alert"'),
+    );
+
+    expect(markup).toContain("This invitation can no longer be used.");
+    expect(mounted.navigations).toEqual([]);
   });
 });

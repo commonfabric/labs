@@ -50,6 +50,7 @@ import {
   type UnresolvedEventAttention,
 } from "@commonfabric/memory/v2";
 import {
+  accessRefused,
   CHAT_ROOM_SPACE_KIND,
   joinSocialSpaceOf,
   LOOM_SPACE_KIND,
@@ -4538,17 +4539,24 @@ export class RuntimeProcessor {
   }
 
   /**
-   * Helper for the invitation requests, which returns whether this runtime's
-   * principal holds an entry of its own in the access list of `space`. A
-   * space that refuses it holds none.
+   * Helper for the invitation requests, which returns whether the access list
+   * of `space` grants this runtime's principal access, through an entry of its
+   * own or the grant to every principal (`"*"`). A space that refuses it
+   * grants it none.
+   *
+   * @throws When reading the access list fails other than by a refusal of
+   *   access.
    */
   async #holdsAccess(space: DID): Promise<boolean> {
+    let acl;
     try {
-      const acl = await new ACLManager(this.#runtime, space).get();
-      return acl?.[this.#identity.did()] !== undefined;
-    } catch {
-      return false;
+      acl = await new ACLManager(this.#runtime, space).get();
+    } catch (error) {
+      if (accessRefused(this.#runtime, space)) return false;
+      throw error;
     }
+    if (accessRefused(this.#runtime, space)) return false;
+    return (acl?.[this.#identity.did()] ?? acl?.["*"]) !== undefined;
   }
 
   /**

@@ -48,6 +48,10 @@ function nounOf(kind: string | undefined): string {
 export class XJoinView extends BaseView {
   static override styles = css`
     :host {
+      display: contents;
+    }
+
+    .overlay {
       position: fixed;
       z-index: 1000;
       inset: 0;
@@ -167,6 +171,9 @@ export class XJoinView extends BaseView {
         ${spaceName === undefined ? nothing : html`
           <p>${spaceName}</p>
         `}
+        ${this._refused === undefined ? nothing : html`
+          <p class="error" role="alert">${this._refused}</p>
+        `}
         <div class="actions">
           <cf-button id="join-decline" variant="outline"
             @click="${this
@@ -233,10 +240,15 @@ export class XJoinView extends BaseView {
   }
 
   override render() {
+    // One mounted with no runtime or no link, as a pattern can mount one,
+    // shows nothing at all.
+    if (this.rt === undefined || this.link === undefined) return nothing;
     return html`
-      <section role="dialog" aria-modal="true" aria-label="Invitation">
-        ${this.#renderBody()}
-      </section>
+      <div class="overlay">
+        <section role="dialog" aria-modal="true" aria-label="Invitation">
+          ${this.#renderBody()}
+        </section>
+      </div>
     `;
   }
 }

@@ -18,7 +18,7 @@ import {
   type Runtime,
 } from "@commonfabric/runner";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { callVerb, type VerbCall } from "../verb-call.ts";
+import { callVerb, type VerbCallSettled } from "../verb-call.ts";
 import { acceptOfferedRoom, ADMITTED_SPACE_KINDS } from "./share-intake.ts";
 import {
   CHAT_ROOM_SPACE_KIND,
@@ -33,12 +33,13 @@ import {
  *   admit, so nothing was registered;
  * - a {@link SpaceRefusal} vetting gave the space as a space of that kind, so
  *   nothing was registered;
- * - `registration-failed`: Home's `registerSharedSpace` was not sent, or
- *   its handling failed, with what went wrong;
+ * - `registration-failed`: Home's `registerSharedSpace` was not sent, its
+ *   handling failed, or its outcome was withheld from this runtime, so that
+ *   whether it committed is not known, with what went wrong;
  * - `registered` or `existing`: Home's catalog holds the space, newly or
  *   already, or `conflict` when it refused to, as `registerSharedSpace`
- *   returned, or `sent` where its handling's outcome is not known here, as
- *   one a served run handled may not be yet when the call returns;
+ *   returned, or `sent` where its handling settled and its result is not
+ *   readable here yet, as a served run's may not be when the call returns;
  *
  * and, beside a registration, whether the profile joined with was added to
  * the space's roster, which is `false` with no profile to add.
@@ -61,16 +62,19 @@ export type SocialSpaceJoin =
  * 2. sends Home's `registerSharedSpace` the space, this runtime's host, the
  *    kind, the title the space's root shows, and the profile joined with, as
  *    the intake does for an offer;
- * 3. for a `fabrichat-room` Home newly registered, or registered with an
- *    outcome not known here, has Home's chat manager accept the room, as the
- *    intake does (`acceptOfferedRoom()`), which leaves an entry the person
- *    archived as it is;
+ * 3. for a `fabrichat-room` Home holds, newly or already, or registered with
+ *    a result not readable here, has Home's chat manager accept the room, as
+ *    the intake does for a new one (`acceptOfferedRoom()`), which leaves an
+ *    entry the person archived as it is. A room Home holds already is
+ *    accepted too, so that a join made again after one whose acceptance
+ *    failed accepts it;
  * 4. adds the profile joined with to the space's roster, through the root's
  *    `addParticipant`.
  *
  * The profile joined with is the root of the space `profile` when given, the
- * profile an invitation addressed to the user names, and otherwise the one
- * Home's `#profile` puts first, if Home lists any.
+ * profile an invitation addressed to the user names, if that space's root is
+ * a document of its own, and otherwise the one Home's `#profile` puts first,
+ * if Home lists any. With no profile, nothing is added to the roster.
  *
  * @throws When reading what vetting needs fails other than by a refusal of
  *   access, or when the host cannot tell the space's kind.
@@ -103,11 +107,14 @@ export async function joinSocialSpaceOf(
       ...(joinedWith === undefined ? {} : { profile: joinedWith.space }),
     },
   );
-  if (registering.status === "refused" || registering.status === "failed") {
+  if (registering.status !== "settled") {
     return { decision: "registration-failed", detail: registering.message };
   }
   const status = registrationStatus(registering);
-  if (status.admitted !== false && kind === CHAT_ROOM_SPACE_KIND) {
+  if (
+    kind === CHAT_ROOM_SPACE_KIND &&
+    (status.decision !== "conflict" || status.admitted)
+  ) {
     acceptOfferedRoom(home, root);
   }
 
@@ -125,17 +132,17 @@ export async function joinSocialSpaceOf(
 }
 
 /**
- * Helper for {@link joinSocialSpaceOf}, which returns what `call`, a handled
+ * Helper for {@link joinSocialSpaceOf}, which returns what `call`, a settled
  * call of Home's `registerSharedSpace`, decided, and whether it admitted a
  * new entry, as the share intake reads a registration's result, or `sent`,
  * admitting it is not known whether, where the call returned no result that
  * says.
  */
-function registrationStatus(call: VerbCall): {
+function registrationStatus(call: VerbCallSettled): {
   decision: "registered" | "existing" | "conflict" | "sent";
   admitted?: boolean;
 } {
-  const result = call.status === "settled" ? call.result : undefined;
+  const result = call.result;
   if (!isObjectNotArray(result)) return { decision: "sent" };
   const { status, registration } = result;
   if (status === "registered" || status === "existing") {
@@ -163,7 +170,8 @@ async function firstProfileOf(
 
 /**
  * Helper for {@link joinSocialSpaceOf}, which returns the root of `space`, a
- * profile's space, whose root is the profile, or `undefined` when it has none.
+ * profile's space, whose root is the profile, or `undefined` when it has none
+ * or links one in another space.
  */
 async function rootOf(
   runtime: Runtime,
@@ -172,7 +180,8 @@ async function rootOf(
   const slot = runtime.getSpaceCell(space).key("defaultPattern");
   await slot.sync();
   if (slot.getRaw() === undefined) return undefined;
-  return (slot.get() as Cell<unknown> | undefined)?.resolveAsCell();
+  const root = (slot.get() as Cell<unknown> | undefined)?.resolveAsCell();
+  return root?.space === space ? root : undefined;
 }
 
 /**

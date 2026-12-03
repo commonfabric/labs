@@ -296,7 +296,7 @@ describe("join-social-space", () => {
       expect(await rosterOf(space)).toEqual([profileSpace]);
     });
 
-    it("has a room Home lists already accepted by nothing", async () => {
+    it("has a room Home lists already accepted again, so that a join made again accepts it", async () => {
       const space = await socialSpace("fabrichat-room", "Existing");
       const joinerHome = await home();
 
@@ -309,7 +309,9 @@ describe("join-social-space", () => {
       );
 
       expect(joined).toEqual({ decision: "existing", listed: false });
-      expect(await recorded(joinerHome, "accepted")).toEqual([]);
+      expect(await recorded(joinerHome, "accepted")).toEqual([
+        { space, keepArchived: true },
+      ]);
     });
 
     it("registers a Loom, having no chat manager accept it", async () => {

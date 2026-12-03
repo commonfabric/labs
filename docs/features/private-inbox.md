@@ -958,23 +958,35 @@ admits), read without redeeming it (`RuntimeClient.previewSpaceInvite()`).
 Nothing is redeemed until the user presses Join, since anyone can send a
 person to an address, a pattern's navigation and an agent's open among them.
 A page opened on the link inside a frame offers nothing. An invitation the
-service refuses is said in words: one addressed to another profile's
-principal as `not-addressee`, one no longer usable as `invite-unavailable`,
-and one of another service than the shell's as `invite-foreign-host`.
+service refuses is said in words: one no longer usable, expired, used up or
+withdrawn, as `invite-unavailable`; one still usable that is addressed to
+another profile's principal as `not-addressee`, since the service answers that
+only while the invitation could still be redeemed, and `invite-unavailable` to
+anyone once it cannot; and one of another service than the shell's as
+`invite-foreign-host`.
 
 Join (`RuntimeClient.joinSpaceInvite()`) redeems the invitation on the open of
-a memory session on its space, unless the user holds access there already, in
-which case the dialog offers the space to open and redeems nothing. It then
-joins the space by the path the share intake takes for an offered space of the
-kind the preview names, or as a Loom's where it names none
-(`joinSocialSpaceOf()` in `runtime/piece/src/ops/join-social-space.ts`): it
-vets the space as that kind, has Home register it with its title and the
-profile joined with, has Home's chat manager accept a room Home newly
-registered, or one whose registration's outcome the worker cannot read yet,
-and adds the profile joined with to the space's roster. That profile is the
-one the invitation is addressed to, or else the one Home's `#profile` puts
-first. A link has no sender to write the roster, as an offer's sender does, so
-the join writes it. The shell then opens the space.
+a memory session on its space, unless the space's access list grants the user
+access already, through an entry of their own or the grant to every principal,
+in which case the dialog offers the space to open and redeems nothing. For a
+user with a Home it then joins the space by the path the share intake takes
+for an offered space of the kind the preview names, or as a Loom's where it
+names none (`joinSocialSpaceOf()` in
+`runtime/piece/src/ops/join-social-space.ts`): it vets the space as that kind,
+has Home register it with its title and the profile joined with, has Home's
+chat manager accept a room Home holds, newly, already, or with a registration
+result the worker cannot read yet, and adds the profile joined with to the
+space's roster. That profile is the one the invitation is addressed to, or
+else the one Home's `#profile` puts first; with neither, no roster entry is
+written. A link has no sender to write the roster, as an offer's sender does,
+so the join writes it. A registration whose outcome is withheld from the
+worker is reported as failed, and nothing after it is done.
+
+What the join does not do: a user with no Home is joined to nothing beyond the
+redemption, with no catalog entry and no roster entry; and an invitation that
+admits only `READ` is joined to nothing either, since the share intake's
+vetting, which the join applies, admits only a space the user can write to.
+Either way the shell opens the space.
 
 ## Reading them
 

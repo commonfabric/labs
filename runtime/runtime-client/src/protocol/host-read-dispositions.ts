@@ -282,9 +282,10 @@ export const REQUEST_DISPOSITIONS = {
       "service holds outside every space",
   },
   [RequestType.SpaceInviteJoin]: {
-    kind: "no-cell-value",
+    kind: "ungated",
     why: "the space an invitation admitted the user to, and what joining it " +
-      "decided",
+      "decided; a registration that failed carries the reason a handler " +
+      "refused it, which can quote a value, as an error report's message can",
   },
   [RequestType.VDomMount]: { kind: "rendered" },
   [RequestType.VDomUnmount]: { kind: "rendered" },
