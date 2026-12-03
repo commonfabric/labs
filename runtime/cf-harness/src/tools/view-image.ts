@@ -199,7 +199,7 @@ export const viewImageTool: HarnessToolDefinition<
         !cfcObservationFitsBound(
           sourceLabel.confidentiality ?? [],
           context.cfcReadMaxConfidentiality,
-          context.cfcReadCaveatKinds,
+          context,
         )
       ) return withheld();
       if (exitCode.value !== 0) {

@@ -872,7 +872,8 @@ that fails:
 5. sends the offer to the inbox's `receive`, with the space's social kind, the
    one it declares or `loom` for a Loom space declaring none, this host's
    origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
-   profile's space as `toProfile`, and reads the inbox's offers back for a row
+   profile's space as `toProfile`, or `null` when the destination says so
+   (below), and reads the inbox's offers back for a row
    with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
    its handling fails, `unconfirmed` when no such row is there).
 
@@ -881,11 +882,40 @@ delivered, the inbox, and the step that failed, if one did. Each step leaves
 what it does as it is when it has been done already, so an offer made again
 resumes one that failed partway.
 
+A destination may also say:
+
+- `grant: false`, for an offer made again after the answer to an earlier one
+  was lost. The access list is then read, through the same
+  `ACLManager.change()` call, which still requires `OWNER`, and never written.
+  A principal whose own entry holds the level is listed and offered to as
+  above. One whose entry does not, because an owner removed it after the
+  earlier grant, is answered `granted: false` with no error, and nothing is
+  listed or delivered, so a retry never restores access someone removed. The
+  profile and its inbox are read first, as for any offer, so a profile that
+  fails those steps is answered with their error, whatever the access list
+  holds.
+- `toProfile: null`, for an offer naming no profile, an offer to the person,
+  where the sender knows them by a principal several of their profiles share
+  and chose none. The profile is still checked as the principal's, listed on
+  the roster, and read for the inbox. A `toProfile` naming a profile other
+  than the destination's own is refused as `profile-principal-mismatch`.
+
 A removal takes the principal's entry out of the space's access list through
 `ACLManager.change()`, which refuses it as `not-owner` when the acting
 principal holds no `OWNER` there, and as `no-concrete-owner` when it would
 leave no concrete `OWNER`. It writes nothing to the roster: a profile the
 roster lists whose principal holds no access is no member.
+
+An invitation addressed to a profile is the third act, and the invitation
+service holds it
+([the service contract](../../runtime/toolshed/README.md#space-invitations)).
+`profileAddressee()`, beside the other two, reads the addressee to name: the
+profile that is the root of a profile space, and the one principal its label
+represents, by the same reading an offer makes. It returns `not-a-profile` for
+a space with no root there, or one whose root does not represent one principal
+alone, and `profile-unavailable` for a space this runtime is refused. The
+service admits that principal alone, so an issuer reads the pairing from the
+label rather than naming a principal of its own.
 
 ## Reading them
 

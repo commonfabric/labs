@@ -1126,7 +1126,12 @@ The current package provides:
   and reply, or a child's return referent (the session runtime's cell and query
   reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
   dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
-  neither of which admits a kind;
+  neither of which admits a kind; `--admit-account-data-of <did>` has the same
+  policy admit, at those same measurements, a clause of that person's
+  `web-account-data` resources from any site, never another person's and never
+  beside a principal, another person's data, or a caveat, given only with a
+  ceiling the person's `User` clause fits, recorded as `readAccountDataOf` and
+  dropped by the same meets;
 - an input confidentiality (`--input-confidentiality`), the clauses of what the
   caller hands a batch run inline (prompt, system prompt, images): the run's
   model context starts at it, a continued or resumed run joins it into the one

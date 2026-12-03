@@ -6903,22 +6903,21 @@ export class CfHarnessPromptLoop {
     let structuredReturn: HarnessSubagentStructuredReturn | undefined;
     let nativeModelToolResults: HarnessOpenAIWebSearchResult[] = [];
     // The author may get prose about inputs it has already seen and its
-    // configured ceiling, with the caveat kinds its observation policy admits
-    // beside it, still admits. Check before sending the frames, and again
+    // configured ceiling, with what its observation policy admits beside it,
+    // still admits. Check before sending the frames, and again
     // before processing the reply using the child's resulting label.
     const parentConfidentiality =
       parentRunState.cfcModelContext?.label.confidentiality ?? [];
     const readCeiling = this.engine.config.fabricSession
       ?.cfcReadMaxConfidentiality;
-    const readCaveatKinds = this.engine.config.fabricSession
-      ?.cfcReadCaveatKinds;
+    const readPolicy = this.engine.config.fabricSession;
     try {
       if (
         delegateInput.profile === IMAGE_REVIEW_SUBAGENT_PROFILE &&
         !cfcObservationFitsBound(
           parentConfidentiality,
           readCeiling,
-          readCaveatKinds,
+          readPolicy,
         )
       ) {
         throw new Error("Review withheld by the parent read ceiling");
@@ -7018,7 +7017,7 @@ export class CfHarnessPromptLoop {
           !cfcObservationFitsBound(
             confidentiality,
             readCeiling,
-            readCaveatKinds,
+            readPolicy,
           )
         ) {
           throw new Error("Review withheld by the parent read ceiling");

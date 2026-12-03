@@ -12,6 +12,7 @@ import { materializeImageAttachmentContentPart } from "@commonfabric/cf-harness/
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { FileHarnessProviderSettingsStore } from "@commonfabric/cf-harness/auth/provider-settings";
 import { HarnessControlError } from "@commonfabric/cf-harness/control-errors";
+import { webAccountDataAtom } from "@commonfabric/cf-harness/cfc-browsing";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
 import { renderCellReference } from "@commonfabric/runner/shared";
@@ -1069,6 +1070,88 @@ describe("runHarnessJob()", () => {
         expect(seen.loopOptions?.engine?.getRunState().cfcModelContext?.label)
           .toEqual({ confidentiality: inputConfidentiality });
       }
+    });
+
+    it("admits an input label of the person's own account data where the fabric part admits it, and refuses another person's", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const own = webAccountDataAtom(person, "https://mail.example");
+      const others = webAccountDataAtom(
+        "did:key:z6MkSomeoneElse",
+        "https://mail.example",
+      );
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: [cfcAtom.user(person)],
+        inputs: {},
+      };
+
+      const admitted = await runScripted(
+        plainSpec({
+          inputConfidentiality: [own],
+          fabric: { ...fabric, accountDataOf: person },
+        }),
+        answering("Titan"),
+      );
+      expect(admitted.result.outcome).toBe("completed");
+      expect(
+        admitted.seen.loopOptions?.engine?.getRunState().cfcModelContext
+          ?.label,
+      ).toEqual({ confidentiality: [own] });
+
+      for (
+        const [inputConfidentiality, accountDataOf] of [
+          [[others], person],
+          [[own], undefined],
+        ] as const
+      ) {
+        const { result, seen } = await runScripted(
+          plainSpec({
+            inputConfidentiality,
+            fabric: {
+              ...fabric,
+              ...(accountDataOf !== undefined ? { accountDataOf } : {}),
+            },
+          }),
+          answering("Titan"),
+        );
+        expect(result).toMatchObject({
+          outcome: "failed",
+          errorCode: "CFC_REFUSED",
+          errorDetail: expect.stringContaining(
+            "The input's label holds clauses the job's read ceiling and observation policy do not admit",
+          ),
+        });
+        expect(seen.loopOptions).toBeUndefined();
+      }
+    });
+
+    it("configures the account data the spec's fabric part admits beside a ceiling for that person", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: [cfcAtom.user(person)],
+        inputs: {},
+      };
+      const admitting = await runScripted(
+        plainSpec({ fabric: { ...fabric, accountDataOf: person } }),
+        answering("Titan"),
+      );
+      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
+        cfcReadMaxConfidentiality: [cfcAtom.user(person)],
+        cfcReadAccountDataOf: person,
+      });
+
+      const plain = await runScripted(
+        plainSpec({ fabric }),
+        answering("Titan"),
+      );
+      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
+        "cfcReadAccountDataOf",
+      );
     });
 
     it("admits the spec's foreign spaces to the fabric session", async () => {

@@ -13,6 +13,7 @@ import { normalize } from "@std/path/posix";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import type { HarnessArtifactStore } from "../src/artifacts.ts";
+import { webAccountDataAtom } from "../src/cfc-browsing.ts";
 import { harnessFabricSessionPosture } from "../src/cfc-posture.ts";
 import { CF_HARNESS_PROMPT_SLOT_INFLUENCE_ATOM_TYPE } from "../src/contracts/cfc-invocation-context.ts";
 import { createHarnessCfcPolicySnapshot } from "../src/contracts/cfc-policy-snapshot.ts";
@@ -476,6 +477,37 @@ test("CfHarnessEngine refuses to start a run whose input confidentiality falls o
     "The input confidentiality holds clauses the run's read ceiling and observation policy do not admit",
   );
   expect(() => engineWith([unscreened])).toThrow(
+    "The input confidentiality holds clauses",
+  );
+});
+
+test("CfHarnessEngine starts a run whose input confidentiality is the person's own account data where the observation policy admits it, and refuses another person's", () => {
+  const person = "did:key:alice";
+  const own = webAccountDataAtom(person, "https://mail.example");
+  const others = webAccountDataAtom("did:key:bob", "https://mail.example");
+  const engineWith = (
+    inputConfidentiality: CfcConfClause[],
+    cfcReadAccountDataOf?: string,
+  ) =>
+    new CfHarnessEngine({
+      ...INERT_RUNSC,
+      workspaceHostPath: "/host/project",
+      fabricSession: {
+        apiUrl: "https://toolshed.example/",
+        identityKeyPath: "/keys/agent.pkcs8",
+        space: "my-space",
+        cfcReadMaxConfidentiality: [cfcAtom.user(person)],
+        ...(cfcReadAccountDataOf !== undefined ? { cfcReadAccountDataOf } : {}),
+      },
+      inputConfidentiality,
+    });
+
+  expect(engineWith([own], person).getRunState().cfcModelContext?.label)
+    .toEqual({ confidentiality: [own] });
+  expect(() => engineWith([others], person)).toThrow(
+    "The input confidentiality holds clauses the run's read ceiling and observation policy do not admit",
+  );
+  expect(() => engineWith([own])).toThrow(
     "The input confidentiality holds clauses",
   );
 });
@@ -2552,6 +2584,108 @@ test("CfHarnessEngine records the caveat kinds the read ceiling's observation po
     HarnessControlError,
     "admitted caveat kinds (none against 1 kind)",
   );
+});
+
+test("CfHarnessEngine records whose account data the observation policy admits and refuses to resume under another person or none", () => {
+  const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+  const admitting = {
+    apiUrl: "https://toolshed.example/",
+    identityKeyPath: "/keys/agent.pkcs8",
+    space: "my-space",
+    cfcReadMaxConfidentiality: [{
+      type: "https://commonfabric.org/cfc/atom/User",
+      subject: person,
+    }],
+    cfcReadAccountDataOf: person,
+  };
+  const runState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+  }).getRunState();
+  assertEquals(runState.fabricSessionCfc?.readAccountDataOf, person);
+
+  new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+    runState,
+  });
+  const { cfcReadAccountDataOf: _person, ...bare } = admitting;
+  const refusal = assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: bare,
+        runState,
+      }),
+    HarnessControlError,
+    "admitted account data (a person against none)",
+  );
+  assertEquals(refusal.code, "provider-mismatch");
+  assertEquals(refusal.message.includes(person), false);
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: {
+          ...admitting,
+          cfcReadAccountDataOf: "did:key:z6MkSomeoneElseWhoBrowsedSignedIn",
+        },
+        runState,
+      }),
+    HarnessControlError,
+    "admitted account data (a person against another person)",
+  );
+
+  const bareState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: bare,
+  }).getRunState();
+  assertEquals(
+    Object.hasOwn(bareState.fabricSessionCfc ?? {}, "readAccountDataOf"),
+    false,
+  );
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: admitting,
+        runState: bareState,
+      }),
+    HarnessControlError,
+    "admitted account data (none against a person)",
+  );
+});
+
+test("CfHarnessEngine admits no account data once a run manifest's read ceiling is met in", () => {
+  const owner = {
+    type: "https://commonfabric.org/cfc/atom/User",
+    subject: "did:key:zOwner",
+  };
+  const recorded = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: {
+      apiUrl: "https://toolshed.example/",
+      identityKeyPath: "/keys/agent.pkcs8",
+      space: "my-space",
+      cfcReadMaxConfidentiality: [owner],
+      cfcReadAccountDataOf: "did:key:zOwner",
+    },
+    runManifest: {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { maxConfidentiality: [owner] },
+    },
+  }).getRunState().fabricSessionCfc;
+  assertEquals(recorded?.readMaxConfidentiality, [owner]);
+  assertEquals(recorded?.readAccountDataOf, undefined);
 });
 
 test("CfHarnessEngine admits no caveat kind once a run manifest's read ceiling is met in", () => {

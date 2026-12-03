@@ -26,6 +26,7 @@ import {
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   offerSocialSpace,
+  profileAddressee,
   removeFromSocialSpace,
   type SocialSpaceOffer,
 } from "../../src/ops/social-space-membership.ts";
@@ -477,6 +478,92 @@ describe("social-space-membership", () => {
       expect((await aclOf(space))?.[recipient]).toBe("WRITE");
     });
 
+    describe("observe-only", () => {
+      it("lists and delivers, writing no grant, when the principal holds the level", async () => {
+        const space = await roomSpace({ [recipient]: "OWNER" });
+        const { profile, inbox } = await profileOf();
+        const before = await aclOf(space);
+
+        const outcome = await offerSocialSpace(runtime, space, OFFER, {
+          principal: recipient,
+          profile,
+          grant: false,
+        });
+
+        expect(outcome.error).toBeUndefined();
+        expect(outcome).toMatchObject({
+          granted: true,
+          listed: true,
+          delivered: true,
+        });
+        expect(await aclOf(space)).toEqual(before);
+        expect(await rosterOf(space)).toEqual([profile.space]);
+        expect(await offersIn(inbox!)).toEqual([
+          expect.objectContaining({ id: "offer-1", space }),
+        ]);
+      });
+
+      it("returns `granted: false` and no error, granting, listing and delivering nothing, when the owner has removed the principal", async () => {
+        const space = await roomSpace({ [recipient]: "OWNER" });
+        const { profile, inbox } = await profileOf();
+        expect(await removeFromSocialSpace(runtime, space, recipient))
+          .toEqual({ removed: true });
+        const before = await aclOf(space);
+        expect(before?.[recipient]).toBeUndefined();
+
+        const outcome = await offerSocialSpace(runtime, space, OFFER, {
+          principal: recipient,
+          profile,
+          grant: false,
+        });
+
+        expect(outcome.error).toBeUndefined();
+        expect(outcome).toMatchObject({
+          granted: false,
+          listed: false,
+          delivered: false,
+        });
+        expect(await aclOf(space)).toEqual(before);
+        expect(await rosterOf(space)).toEqual([]);
+        expect(await offersIn(inbox!)).toEqual([]);
+      });
+    });
+
+    describe("toProfile", () => {
+      it("delivers an offer naming no profile for `toProfile: null`", async () => {
+        const space = await roomSpace();
+        const { profile, inbox } = await profileOf();
+
+        const outcome = await offerSocialSpace(runtime, space, OFFER, {
+          principal: recipient,
+          profile,
+          toProfile: null,
+        });
+
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.delivered).toBe(true);
+        expect(await rosterOf(space)).toEqual([profile.space]);
+        expect(await offersIn(inbox!)).toEqual([
+          expect.objectContaining({ id: "offer-1", toProfile: null }),
+        ]);
+      });
+
+      it("returns `profile-principal-mismatch`, granting nothing, for a `toProfile` naming another profile", async () => {
+        const space = await roomSpace();
+        const { profile, inbox } = await profileOf();
+
+        const outcome = await offerSocialSpace(runtime, space, OFFER, {
+          principal: recipient,
+          profile,
+          toProfile: someoneElse,
+        });
+
+        expect(outcome.error).toBe("profile-principal-mismatch");
+        expect((await aclOf(space))?.[recipient]).toBeUndefined();
+        expect(await offersIn(inbox!)).toEqual([]);
+      });
+    });
+
     it("adds one roster entry and one offer when the offer is made again", async () => {
       const space = await roomSpace();
       const { profile, inbox } = await profileOf();
@@ -715,6 +802,42 @@ describe("social-space-membership", () => {
 
       expect(removal).toEqual({ refused: "space-not-social" });
       expect((await aclOf(space))?.[recipient]).toBe("WRITE");
+    });
+  });
+
+  describe("profileAddressee()", () => {
+    it("names the profile's space and the principal its label represents", async () => {
+      const { profile } = await profileOf(null);
+
+      const found = await profileAddressee(runtime, profile.space);
+
+      expect(found).toEqual({
+        addressee: { principal: recipient, profile: profile.space },
+      });
+    });
+
+    it("returns `not-a-profile` for a space whose root represents no one", async () => {
+      const space = await roomSpace();
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "not-a-profile",
+      });
+    });
+
+    it("returns `profile-unavailable` for a space this runtime is refused", async () => {
+      const space = await runtime.createSpace({ owner: someoneElse as never });
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "profile-unavailable",
+      });
+    });
+
+    it("returns `not-a-profile` for a space with no root", async () => {
+      const space = await runtime.createSpace({});
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "not-a-profile",
+      });
     });
   });
 });

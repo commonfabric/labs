@@ -34,6 +34,7 @@ import { agentRunObservationCeiling } from "../agent-run-harness.ts";
 import {
   canContinueBrowsingRun,
   canContinueRecordedRun,
+  type HarnessJobFabric,
   type HarnessJobOptions,
   type HarnessJobResult,
   type HarnessJobSpec,
@@ -304,6 +305,56 @@ const foreignSpacesOf = async (
 };
 
 /**
+ * What a job's fabric session may read: the ceiling the host grants the
+ * job's identity in its space, as the Fabric lane resolves it, with nothing
+ * narrower requested, and the observation policy the profile grants beside
+ * it. A profile that admits unscreened data admits both caveats on text
+ * someone else wrote, the unscreened and the prompt-influence kinds; one that
+ * admits account data admits the person's own from any site. The person is
+ * the identity the ceiling is for, `User(identity)`, and a job whose context
+ * names someone else (`personOf`) is admitted no account data.
+ */
+const fabricReadOf = async (
+  fabric: LocalJobFabric,
+  request: LocalJob["request"],
+  options: Pick<LocalJobLaneOptions, "readSpaceAcl" | "report">,
+): Promise<
+  Pick<HarnessJobFabric, "maxConfidentiality" | "caveatKinds" | "accountDataOf">
+> => {
+  const requester = (await Identity.fromPkcs8(
+    await Deno.readFile(fabric.identityKeyPath),
+  )).did();
+  const named = personOf(request.context);
+  return {
+    maxConfidentiality: await agentRunObservationCeiling(
+      {
+        identityKeyPath: fabric.identityKeyPath,
+        requester,
+        readSpaceAcl: (host, space) =>
+          options.readSpaceAcl?.(host, space, fabric.identityKeyPath) ??
+            Promise.resolve(null),
+        report: options.report,
+      },
+      fabric.host,
+      fabric.space,
+      undefined,
+    ),
+    ...(fabric.admitsUnscreened === true
+      ? {
+        caveatKinds: [
+          CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+          CFC_CONCEPT_KIND.PromptInfluence,
+        ],
+      }
+      : {}),
+    ...(fabric.admitsAccountData === true &&
+        (named === undefined || named === requester)
+      ? { accountDataOf: requester }
+      : {}),
+  };
+};
+
+/**
  * The spec a job runs as: its request's task, framing and schema, under its
  * profile narrowed to what the request asked for. The task binds as the
  * profile's role, never as anything the request says. Screen context and
@@ -311,12 +362,11 @@ const foreignSpacesOf = async (
  * profile narrowed to a browser host adds the tool and the subagent profile
  * the browser runs under, for this job alone. A profile's fabric session is
  * read-capped at the ceiling the host grants its identity in its space, as
- * the Fabric lane resolves it, with nothing narrower requested; where the
- * profile grants the owner's unscreened data, the run's observation policy
- * admits the unscreened caveat beside that ceiling. The request's `label`
- * gives the run its input confidentiality. The request's
- * `inputs` become the run's input cells, each held by the model as a handle,
- * and the space of each one living outside the profile's is admitted for the
+ * the Fabric lane resolves it, with nothing narrower requested, and admits
+ * beside it what the profile's observation policy grants (`fabricReadOf`).
+ * The request's `label` gives the run its input confidentiality. The
+ * request's `inputs` become the run's input cells, each held by the model as
+ * a handle, and the space of each one living outside the profile's is admitted for the
  * run on the host the request's `foreignSpaces` names for it; `narrowLocalJobProfile` has already refused them
  * under a profile with no fabric session. A follow-up's `continueFrom` names
  * the harness artifact root recorded in its predecessor's `report.runRef`.
@@ -419,24 +469,7 @@ export const localJobSpecOf = async (
       host: fabric.host,
       space: fabric.space,
       identityKeyPath: fabric.identityKeyPath,
-      maxConfidentiality: await agentRunObservationCeiling(
-        {
-          identityKeyPath: fabric.identityKeyPath,
-          requester: (await Identity.fromPkcs8(
-            await Deno.readFile(fabric.identityKeyPath),
-          )).did(),
-          readSpaceAcl: (host, space) =>
-            options.readSpaceAcl?.(host, space, fabric.identityKeyPath) ??
-              Promise.resolve(null),
-          report: options.report,
-        },
-        fabric.host,
-        fabric.space,
-        undefined,
-      ),
-      ...(fabric.admitsUnscreened === true
-        ? { caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened] }
-        : {}),
+      ...await fabricReadOf(fabric, request, options),
       inputs: { ...runRequest.inputs },
       ...await foreignSpacesOf(fabric, request),
     },

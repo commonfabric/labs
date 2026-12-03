@@ -133,6 +133,13 @@ export interface HarnessJobFabric {
    */
   caveatKinds?: readonly string[];
 
+  /**
+   * The person, as a DID, whose account data on any site the run's
+   * observation policy admits beside that ceiling, which names them as a
+   * `User` principal.
+   */
+  accountDataOf?: string;
+
   /** Input cells the model holds as handles: name to rendered reference. */
   inputs: Readonly<Record<string, string>>;
 
@@ -487,6 +494,9 @@ const argvOf = (
       ...(spec.fabric.caveatKinds !== undefined
         ? ["--admit-caveat-kinds", JSON.stringify(spec.fabric.caveatKinds)]
         : []),
+      ...(spec.fabric.accountDataOf !== undefined
+        ? ["--admit-account-data-of", spec.fabric.accountDataOf]
+        : []),
       ...(Object.keys(spec.fabric.foreignSpaces ?? {}).length > 0
         ? [
           "--fabric-foreign-spaces",
@@ -635,13 +645,17 @@ export const runHarnessJob = async (
     throw new Error("Progress requires a host publication channel");
   }
   // A run never starts with part of its input's label dropped: the harness
-  // refuses such a run too, and this says which rule stopped it.
+  // refuses such a run too, and this says which rule stopped it. The policy is
+  // the one `argvOf` hands the harness, so the two checks agree.
   const outside = spec.inputConfidentiality === undefined
     ? []
     : clausesOutsideObservationBound(
       spec.inputConfidentiality,
       spec.fabric?.maxConfidentiality,
-      spec.fabric?.caveatKinds,
+      {
+        cfcReadCaveatKinds: spec.fabric?.caveatKinds,
+        cfcReadAccountDataOf: spec.fabric?.accountDataOf,
+      },
     );
   if (outside.length > 0) {
     return {

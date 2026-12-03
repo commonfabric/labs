@@ -5,7 +5,9 @@
  * profile's principal access, adds the profile to the space's roster through
  * the root's `addParticipant`, and delivers the offer to the profile's private
  * inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
- * A removal takes the principal's entry out of the space's access list.
+ * A removal takes the principal's entry out of the space's access list. An
+ * invitation addressed to a profile names the addressee
+ * {@link profileAddressee} reads from the profile's label.
  *
  * Both acts refuse the acting principal's own Home space, and a space that is
  * not a social space, as the share intake reads one, since a runtime acting as
@@ -18,6 +20,7 @@
 import type { SpaceGrantLevel } from "@commonfabric/api";
 import type { DID } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
+import type { InviteAddressee } from "@commonfabric/memory/space-invites";
 import {
   type AccessChangeRefusal,
   accessChangeRefusal,
@@ -88,8 +91,28 @@ export interface SocialSpaceOfferDestination {
   /** The principal granted access. */
   principal: DID;
 
-  /** The principal's profile, added to the roster and named by the offer. */
+  /**
+   * The principal's profile, added to the roster and named by the offer
+   * unless `toProfile` says otherwise.
+   */
   profile: Cell<unknown>;
+
+  /**
+   * Whether the principal is granted the level, `true` unless given. With
+   * `false` the access list is read and never written: an offer made again
+   * after an answer was lost, which must not restore access someone removed
+   * meanwhile. Then a principal who no longer holds the level is answered
+   * with `granted: false` and no error, and nothing more is done.
+   */
+  grant?: boolean;
+
+  /**
+   * The profile the offer names as the one it is for: the space of
+   * `profile`, unless given. `null` names none, an offer to the person, for a
+   * sender who knows the person by a principal several of their profiles
+   * share and chose none of them. A DID has to be the space of `profile`.
+   */
+  toProfile?: DID | null;
 }
 
 /**
@@ -101,13 +124,15 @@ export interface SocialSpaceOfferDestination {
  *   whose profile it is is unknown, and nothing was granted;
  * - `profile-principal-mismatch`: the profile's label does not say it
  *   represents the principal, and the principal alone, so the grant and the
- *   offer would go to two different people, and nothing was granted;
+ *   offer would go to two different people, or the destination's `toProfile`
+ *   names a profile other than its `profile`, and nothing was granted;
  * - `inbox-unavailable`: the profile's inbox pointer could not be read, so
  *   whether it points at an inbox is unknown, and nothing was granted;
  * - `no-inbox`: the profile points at no inbox, and nothing was granted;
  * - `grant`: the access list was not changed to grant the principal the
  *   level, or after the change does not grant it, or the acting principal
- *   holds no `OWNER` there, whether or not the list needed a change;
+ *   holds no `OWNER` there, whether or not the list needed a change; an
+ *   observe-only offer that finds the level not held is no failure;
  * - `roster`: the root's `addParticipant` was not sent, or its handling
  *   failed;
  * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
@@ -129,7 +154,8 @@ export type SocialSpaceOfferError =
  * What came of an offer: whether the principal holds the level, whether the
  * profile was added to the roster, whether the offer was delivered and found
  * in the inbox, the inbox it was sent to, and, when a step failed, which, and
- * what went wrong there. An offer with no `error` did all three.
+ * what went wrong there. An offer with no `error` did all three, except an
+ * observe-only one that found the level not held, which did none of them.
  */
 export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
@@ -152,9 +178,12 @@ export interface SocialSpaceOfferOutcome {
 }
 
 /**
- * Offers `space` to one profile, as an `OWNER` of the space, the principal
- * `runtime` acts as, and returns what came of it. In order, stopping at the
- * first step that fails:
+ * Offers `space` to a principal through one of its profiles, as an `OWNER` of
+ * the space, the principal `runtime` acts as, and returns what came of it.
+ * The profile is the one checked as the principal's, listed on the roster,
+ * and whose inbox the offer goes to; the offer names it as the one it is for,
+ * or names none when the destination's `toProfile` is `null`. In order,
+ * stopping at the first step that fails:
  *
  * 1. refuses the space or the principal for a {@link SocialSpaceRefusal},
  *    vetting the space as the share intake vets an offered one, which reads
@@ -166,14 +195,19 @@ export interface SocialSpaceOfferOutcome {
  *    is answered with nothing granted;
  * 4. grants the principal at least `offer.access`, by its own entry, leaving
  *    a higher level as it is, and writing that entry at no less than the
- *    grant to every principal (`"*"`) gives, through `ACLManager.change()`, which holds the
- *    change to the rules a handler's `grantSpaceAccess()` is held to;
+ *    grant to every principal (`"*"`) gives, through `ACLManager.change()`,
+ *    which holds the change to the rules a handler's `grantSpaceAccess()` is
+ *    held to; or, when the destination's `grant` is `false`, reads the list
+ *    through the same call, writing nothing, and stops, with no error, when
+ *    the principal's own entry does not hold the level, a decision made after
+ *    the profile and inbox steps above, whose errors come first;
  * 5. adds the profile to the roster, through the space root's
  *    `addParticipant`, started in `runtime` when it is not running;
  * 6. sends the offer to the inbox's `receive`, naming the space's social
- *    kind, the one it declares or `loom` for a Loom space declaring none, this runtime's host, the acting principal as its sender, and
- *    the profile's space as `toProfile`, and confirms it in the inbox's
- *    offers.
+ *    kind, the one it declares or `loom` for a Loom space declaring none,
+ *    this runtime's host, the acting principal as its sender, and as
+ *    `toProfile` the profile's space, or no profile when the destination's
+ *    `toProfile` is `null`, and confirms it in the inbox's offers.
  *
  * Every step leaves what it does in place when it has been done already, so
  * an offer made again after a failure resumes it: a grant held already is
@@ -207,9 +241,10 @@ export async function offerSocialSpace(
   if (accessRefused(runtime, profile.space)) {
     return { ...outcome, error: "profile-unavailable" };
   }
-  if (represented?.length !== 1 || represented[0] !== principal) {
-    return { ...outcome, error: "profile-principal-mismatch" };
-  }
+  if (
+    represented?.length !== 1 || represented[0] !== principal ||
+    (destination.toProfile != null && destination.toProfile !== profile.space)
+  ) return { ...outcome, error: "profile-principal-mismatch" };
 
   let inbox;
   try {
@@ -229,6 +264,7 @@ export async function offerSocialSpace(
     acl = await new ACLManager(runtime, space).change(
       actor,
       (current) => {
+        if (destination.grant === false) return [];
         // The principal's own entry overrides the grant to every principal,
         // so it is written at no less than what that grant gives them.
         const own = current[principal];
@@ -247,7 +283,11 @@ export async function offerSocialSpace(
     return { ...outcome, error: "grant", detail: describeFailure(error) };
   }
   outcome.granted = rankOf(acl[principal]) >= rankOf(offer.access);
-  if (!outcome.granted) return { ...outcome, error: "grant" };
+  if (!outcome.granted) {
+    return destination.grant === false
+      ? outcome
+      : { ...outcome, error: "grant" };
+  }
 
   const listing = await callVerb(
     runtime,
@@ -270,7 +310,7 @@ export async function offerSocialSpace(
     title: offer.title,
     from: actor,
     sharedAt: Date.now(),
-    toProfile: { space: profile.space },
+    toProfile: destination.toProfile === null ? null : { space: profile.space },
   };
   const delivery = await callVerb(
     runtime,
@@ -341,6 +381,51 @@ export async function removeFromSocialSpace(
 }
 
 /**
+ * Why {@link profileAddressee} names no addressee:
+ *
+ * - `profile-unavailable`: this runtime is refused the profile's space, so
+ *   whose profile it is is unknown;
+ * - `not-a-profile`: the space has no root in it, or its root's label does
+ *   not say it represents one principal alone.
+ */
+export type ProfileAddresseeRefusal = "profile-unavailable" | "not-a-profile";
+
+/**
+ * The addressee of an invitation for the profile that is the root of `space`:
+ * the profile's space, and the one principal its label says it represents, as
+ * `representedPrincipalsOf()` reads it for an offer. The invitation service
+ * admits that principal alone to an invitation addressed to it, and takes the
+ * pairing of the two as the issuer's claim, so an issuer reads it here rather
+ * than naming a principal of its own.
+ *
+ * @throws When a read fails other than by a refusal of access, or the label
+ *   is stored in a form this build cannot interpret.
+ */
+export async function profileAddressee(
+  runtime: Runtime,
+  space: DID,
+): Promise<
+  { addressee: InviteAddressee } | {
+    refused: ProfileAddresseeRefusal;
+  }
+> {
+  const slot = runtime.getSpaceCell(space).key("defaultPattern");
+  await slot.sync();
+  if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
+  const root = slot.getRaw() === undefined
+    ? undefined
+    : (slot.get() as Cell<unknown> | undefined)?.resolveAsCell();
+  if (root === undefined || root.space !== space) {
+    return { refused: "not-a-profile" };
+  }
+  await root.sync();
+  const represented = await representedPrincipalsOf(runtime, root);
+  if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
+  if (represented?.length !== 1) return { refused: "not-a-profile" };
+  return { addressee: { principal: represented[0], profile: space } };
+}
+
+/**
  * The principal `runtime` acts as.
  *
  * @throws When it acts for none of its own, as a serving runtime does.
@@ -408,14 +493,22 @@ function rankOf(level: unknown): number {
  */
 async function holdsOffer(
   inbox: Cell<unknown>,
-  sent: { id: string; from: DID; space: DID; toProfile: { space: DID } },
+  sent: {
+    id: string;
+    from: DID;
+    space: DID;
+    toProfile: { space: DID } | null;
+  },
 ): Promise<boolean> {
   const offers = await inbox.key("offers").asSchema(OFFERS_SCHEMA).pull();
   return Array.isArray(offers) &&
     offers.some((row) =>
       isObjectNotArray(row) && row.id === sent.id && row.from === sent.from &&
-      row.space === sent.space && isObjectNotArray(row.toProfile) &&
-      row.toProfile.space === sent.toProfile.space
+      row.space === sent.space &&
+      (sent.toProfile === null
+        ? row.toProfile === null
+        : isObjectNotArray(row.toProfile) &&
+          row.toProfile.space === sent.toProfile.space)
     );
 }
 

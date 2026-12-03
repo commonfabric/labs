@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
+import { webAccountDataAtom } from "@commonfabric/cf-harness/cfc-browsing";
 import {
   CFC_ATOM_TYPE,
   CFC_CONCEPT_KIND,
@@ -575,7 +576,7 @@ describe("local-jobs/lane", () => {
       });
     });
 
-    it("gives a job that browses no fabric session, so no observation policy, under a profile that admits the unscreened caveat", async () => {
+    it("gives a job that browses no fabric session, so no observation policy, under a profile that admits the page caveats and account data", async () => {
       // The profile's admitted caveat kinds reach an ordinary job (see
       // "admits the unscreened caveat beside the ceiling ..."). They must not
       // reach the main agent of a run that browses, which refuses the
@@ -590,6 +591,7 @@ describe("local-jobs/lane", () => {
             space: SPACE,
             identityKeyPath: "/never/read",
             admitsUnscreened: true,
+            admitsAccountData: true,
           },
         },
         {},
@@ -598,6 +600,10 @@ describe("local-jobs/lane", () => {
       expect(JSON.stringify(spec)).not.toContain(
         CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
       );
+      expect(JSON.stringify(spec)).not.toContain(
+        CFC_CONCEPT_KIND.PromptInfluence,
+      );
+      expect(JSON.stringify(spec)).not.toContain("accountDataOf");
     });
   });
 
@@ -1625,9 +1631,10 @@ describe("local-jobs/lane", () => {
         await Deno.remove(key.dir, { recursive: true });
       });
 
-      it("admits the unscreened caveat beside the ceiling only where the profile grants the owner's unscreened data", async () => {
-        // The ceiling stays the identity's; the grant adds the caveat kind
-        // the run's observation policy admits, and nothing else.
+      it("admits both page caveats beside the ceiling only where the profile grants the owner's unscreened data", async () => {
+        // The ceiling stays the identity's; the grant adds the caveat kinds
+        // the run's observation policy admits, the unscreened and the
+        // prompt-influence kinds a page carries, and nothing else.
         const key = await identityKey();
         const fabric = {
           ...CARRY.fabric!,
@@ -1651,7 +1658,10 @@ describe("local-jobs/lane", () => {
           space: key.did,
           identityKeyPath: key.path,
           maxConfidentiality: [{ type: CFC_ATOM_TYPE.User, subject: key.did }],
-          caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+          caveatKinds: [
+            CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+            CFC_CONCEPT_KIND.PromptInfluence,
+          ],
           inputs: {},
         });
         admitting.settle({ outcome: "cancelled" });
@@ -1664,7 +1674,10 @@ describe("local-jobs/lane", () => {
         await Deno.remove(key.dir, { recursive: true });
       });
 
-      it("fails a job whose label falls outside its profile's ceiling at start, as `CFC_REFUSED`, without starting the harness", async () => {
+      it("fails a job whose label falls outside its profile's ceiling and observation policy at start, as `CFC_REFUSED`, without starting the harness", async () => {
+        // The profile admits the person's own account data, which the
+        // identity is; neither another principal nor another person's account
+        // data is admitted.
         const key = await identityKey();
         const workRoot = await Deno.makeTempDir({ prefix: "local-job-lane-" });
         const store = LocalJobStore.open(":memory:");
@@ -1676,6 +1689,7 @@ describe("local-jobs/lane", () => {
               ...CARRY.fabric!,
               space: key.did,
               identityKeyPath: key.path,
+              admitsAccountData: true,
             },
           }]]),
           maxConcurrent: 1,
@@ -1683,20 +1697,25 @@ describe("local-jobs/lane", () => {
         });
         try {
           await lane.start();
-          const id = idOf(store.enqueue("cfs:weaver", "carry", "a", {
-            ...REQUEST,
-            label: {
-              confidentiality: [cfcAtom.user("did:key:someone-else")],
-            },
-          }));
+          const ids = [
+            cfcAtom.user("did:key:someone-else"),
+            webAccountDataAtom("did:key:someone-else", "https://mail.example"),
+          ].map((clause, index) =>
+            idOf(store.enqueue("cfs:weaver", "carry", `job-${index}`, {
+              ...REQUEST,
+              label: { confidentiality: [clause] },
+            }))
+          );
           lane.kick();
 
-          expect(await reached(store, id, "failed")).toMatchObject({
-            errorCode: "CFC_REFUSED",
-            errorDetail: expect.stringContaining(
-              "The input's label holds clauses the job's read ceiling and observation policy do not admit",
-            ),
-          });
+          for (const id of ids) {
+            expect(await reached(store, id, "failed")).toMatchObject({
+              errorCode: "CFC_REFUSED",
+              errorDetail: expect.stringContaining(
+                "The input's label holds clauses the job's read ceiling and observation policy do not admit",
+              ),
+            });
+          }
           // The harness makes the job's workspace first thing; nothing did.
           expect(await Array.fromAsync(Deno.readDir(workRoot))).toEqual([]);
         } finally {
@@ -1705,6 +1724,63 @@ describe("local-jobs/lane", () => {
           await Deno.remove(workRoot, { recursive: true });
           await Deno.remove(key.dir, { recursive: true });
         }
+      });
+
+      it("admits the account data of the person the identity is, only where the profile grants it and the job names no one else", async () => {
+        // The person is the identity the ceiling is for. A job whose context
+        // names that person is admitted their account data; one naming
+        // someone else, or under a profile without the grant, is not.
+        const key = await identityKey();
+        const fabric = {
+          ...CARRY.fabric!,
+          space: key.did,
+          identityKeyPath: key.path,
+        };
+        const { lane, nextRun, enqueue } = laneWith({
+          profiles: new Map([
+            ["carry", {
+              ...CARRY,
+              fabric: { ...fabric, admitsAccountData: true },
+            }],
+            ["plain", {
+              ...CARRY,
+              fabric: { ...fabric, admitsUnscreened: true },
+            }],
+          ]),
+        });
+        await lane.start();
+        enqueue("a", REQUEST, "carry");
+        const unnamed = await nextRun(0);
+        expect(unnamed.spec.fabric).toEqual({
+          host: "https://toolshed.example",
+          space: key.did,
+          identityKeyPath: key.path,
+          maxConfidentiality: [{ type: CFC_ATOM_TYPE.User, subject: key.did }],
+          accountDataOf: key.did,
+          inputs: {},
+        });
+        unnamed.settle({ outcome: "cancelled" });
+
+        enqueue("b", { ...REQUEST, context: { person: key.did } }, "carry");
+        const named = await nextRun(1);
+        expect(named.spec.fabric?.accountDataOf).toBe(key.did);
+        named.settle({ outcome: "cancelled" });
+
+        enqueue(
+          "c",
+          { ...REQUEST, context: { person: "did:key:zSomeoneElse" } },
+          "carry",
+        );
+        const other = await nextRun(2);
+        expect(other.spec.fabric).not.toHaveProperty("accountDataOf");
+        other.settle({ outcome: "cancelled" });
+
+        enqueue("d", REQUEST, "plain");
+        const plain = await nextRun(3);
+        expect(plain.spec.fabric).not.toHaveProperty("accountDataOf");
+        expect(plain.spec.fabric).not.toHaveProperty("admitsAccountData");
+        plain.settle({ outcome: "cancelled" });
+        await Deno.remove(key.dir, { recursive: true });
       });
 
       it("passes the request's inputs to the run as input cells", async () => {

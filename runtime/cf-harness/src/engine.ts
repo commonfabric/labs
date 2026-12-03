@@ -1320,6 +1320,11 @@ export class CfHarnessEngine {
         ...(this.config.fabricSession.cfcReadCaveatKinds !== undefined
           ? { readCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
           : {}),
+        ...(this.config.fabricSession.cfcReadAccountDataOf !== undefined
+          ? {
+            readAccountDataOf: this.config.fabricSession.cfcReadAccountDataOf,
+          }
+          : {}),
         ...(sessionRecord !== undefined ? { record: sessionRecord } : {}),
       }
       : undefined;
@@ -1401,6 +1406,21 @@ export class CfHarnessEngine {
               `admitted caveat kinds (${
                 kindCount(recorded.readCaveatKinds)
               } against ${kindCount(fabricSessionCfc.readCaveatKinds)})`,
+            ]
+            : []),
+          // And whose account data it admits. The person is a DID, which this
+          // message, leaving the harness, names only as there or not.
+          ...(recorded.readAccountDataOf !== fabricSessionCfc.readAccountDataOf
+            ? [
+              `admitted account data (${
+                recorded.readAccountDataOf === undefined ? "none" : "a person"
+              } against ${
+                fabricSessionCfc.readAccountDataOf === undefined
+                  ? "none"
+                  : recorded.readAccountDataOf === undefined
+                  ? "a person"
+                  : "another person"
+              })`,
             ]
             : []),
         ];
@@ -1492,7 +1512,7 @@ export class CfHarnessEngine {
       const outside = clausesOutsideObservationBound(
         options.inputConfidentiality,
         this.config.fabricSession?.cfcReadMaxConfidentiality,
-        this.config.fabricSession?.cfcReadCaveatKinds,
+        this.config.fabricSession,
       );
       if (outside.length > 0) {
         throw new Error(
@@ -3399,6 +3419,11 @@ export class CfHarnessEngine {
         : {}),
       ...(this.config.fabricSession?.cfcReadCaveatKinds !== undefined
         ? { cfcReadCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
+        : {}),
+      ...(this.config.fabricSession?.cfcReadAccountDataOf !== undefined
+        ? {
+          cfcReadAccountDataOf: this.config.fabricSession.cfcReadAccountDataOf,
+        }
         : {}),
       resolvePath: (path: string) =>
         this.sandbox.resolvePath(path, this.#runState.currentDir),

@@ -23,7 +23,10 @@ import {
   type DisclosedCfcLabel,
 } from "../cfc-label-disclosure.ts";
 import { isCfcAtomShape, isCfcClauseShape } from "../cfc-label-shape.ts";
-import { clausesOutsideObservationBound } from "../cfc-observation-policy.ts";
+import {
+  type CfcObservationPolicy,
+  clausesOutsideObservationBound,
+} from "../cfc-observation-policy.ts";
 import {
   type HarnessCfcModelContextObservationInput,
   mergeConfidentialityOnlyLabels,
@@ -318,8 +321,8 @@ const rowsOf = (
 const HANDLE_SIZE_STAND_IN = "cfh:v:22222";
 
 /**
- * Measures each row against `ceiling`, beside which the observation policy
- * admits caveats of `caveatKinds` (`clausesOutsideObservationBound`), and
+ * Measures each row against `ceiling` and the observation policy `policy`
+ * beside it (`clausesOutsideObservationBound`), and
  * bounds what is admitted. Rows are measured in order, and an entry is added
  * only while the serialized result — the `reserved` size of everything beside
  * the entries, the entries so far, and this entry — stays within the output
@@ -345,7 +348,7 @@ export const measureLoomRows = async (
     referent: Omit<HarnessDocumentReferentDraft, "source">,
   ) => Promise<string>,
   declared?: LoomDeclaredRowLabel,
-  caveatKinds?: readonly string[],
+  policy?: CfcObservationPolicy,
 ): Promise<{
   entries: LoomRetrievalEntry[];
   omitted: number;
@@ -386,7 +389,7 @@ export const measureLoomRows = async (
       clausesOutsideObservationBound(
         label.confidentiality,
         ceiling,
-        caveatKinds,
+        policy,
       ).length > 0
     ) {
       entry = { status: "withheld", reasonCode: "cfc_ceiling_exceeded" };
@@ -463,11 +466,11 @@ const invoke = async <C extends LoomRetrievalCommand>(
     return fail("cancelled", "The turn was cancelled before the host command.");
   }
   let ceiling = context.cfcReadMaxConfidentiality;
-  // A read-ceiling record admits no caveat kind, so the meet with one admits
-  // none.
-  let caveatKinds = context.cfcReadCaveatKinds;
+  // A read-ceiling record admits nothing beside its ceiling, so the meet with
+  // one admits nothing either.
+  let policy: CfcObservationPolicy = context;
   if (config.readCeilingFile !== undefined) {
-    caveatKinds = undefined;
+    policy = {};
     let record;
     try {
       record = await readLoomReadCeilingRecord(config.readCeilingFile);
@@ -533,7 +536,7 @@ const invoke = async <C extends LoomRetrievalCommand>(
       ? undefined
       : (referent) => mint({ source: outputToolId, ...referent }),
     undefined,
-    caveatKinds,
+    policy,
   );
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   return {
