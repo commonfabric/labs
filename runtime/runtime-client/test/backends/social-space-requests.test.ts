@@ -257,6 +257,24 @@ describe("social-space requests", () => {
       });
     });
 
+    it("returns the refusal of a space this runtime is refused, reading no title from it", async () => {
+      const space = await runtime.createSpace({ owner: other as never });
+
+      expect(
+        await processor.handleSocialSpaceOffer({
+          type: RequestType.SocialSpaceOffer,
+          space,
+          profile: await othersProfile(),
+          access: "WRITE",
+        }),
+      ).toEqual({
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: "recipient-access-refused",
+      });
+    });
+
     it("throws for an access that is no access level", async () => {
       const space = await roomSpace();
 
