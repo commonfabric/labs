@@ -1129,9 +1129,9 @@ The current package provides:
   neither of which admits a kind; `--admit-account-data-of <did>` has the same
   policy admit, at those same measurements, a clause of that person's
   `web-account-data` resources from any site, never another person's and never
-  in a clause beside another alternative, given only with a ceiling the person's
-  `User` clause fits, recorded as `readAccountDataOf` and dropped by the same
-  meets;
+  beside a principal, another person's data, or a caveat, given only with a
+  ceiling the person's `User` clause fits, recorded as `readAccountDataOf` and
+  dropped by the same meets;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity
