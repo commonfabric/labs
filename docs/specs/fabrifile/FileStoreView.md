@@ -29,7 +29,12 @@ when it shows its files. A client that draws natively never instantiates it.
   the file was added under.
 - For each entry the viewer may change, a control that removes it, and one that
   renames it, which sends `rename` with `onConflict: "refuse"`, and shows a
-  refusal's reason beside the name.
+  refusal's reason beside the name. Which entries those are is what the store's
+  `entryRights` says (see [`FileStoreOutput`](FileStoreOutput.md#facts)), each
+  control by its own right, so the view offers exactly the changes the store
+  admits. A store that doesn't say has the view offer both controls to an
+  OWNER of the store's space, and to a viewer the space admits with WRITE on
+  the entries whose `addedBy` is the viewer's profile.
 
 ## Outputs
 

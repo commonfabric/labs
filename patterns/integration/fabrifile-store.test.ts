@@ -34,6 +34,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { writeOwnProfile } from "./own-profile-fixture.ts";
 
 const owner = await Identity.fromPassphrase("fabrifile-store");
 // A member of the store's space, who may write in it but does not own it.
@@ -80,6 +81,27 @@ const entrySchema = {
     removedAt: {},
   },
 } as const satisfies JSONSchema;
+
+// Reads what a store says its viewer may do to each entry, with each entry as
+// a link.
+const rightsSchema = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      entry: { type: "unknown", asCell: ["cell"] },
+      canRemove: { type: "boolean" },
+      canRename: { type: "boolean" },
+    },
+  },
+} as const satisfies JSONSchema;
+
+/** What a store says its viewer may do to one entry. */
+interface RightsValue {
+  entry: Cell<EntryValue>;
+  canRemove: boolean;
+  canRename: boolean;
+}
 
 /** What a client reads of one entry. */
 interface EntryValue {
@@ -150,9 +172,18 @@ describe("FabriFile store", () => {
 
   /**
    * Starts a store in the home space whose viewer's profile is `profile`, and
-   * returns it with the means to drive it.
+   * returns it with the means to drive it. It runs on `on`, the test's own
+   * runtime unless another is named, and keeps its entries and requests in
+   * `shared` where that names cells for them.
    */
-  const startStore = async (profile: Cell<unknown> | undefined) => {
+  const startStore = async (
+    profile: Cell<unknown> | undefined,
+    { on = { runtime, storage }, shared = {} }: {
+      on?: { runtime: Runtime; storage: EmulatedStorageManager };
+      shared?: { entries?: Cell<unknown>; requests?: Cell<unknown> };
+    } = {},
+  ) => {
+    const { runtime, storage } = on;
     const program = {
       ...await resolveLocalProgram(
         (resolver) => runtime.harness.resolve(resolver),
@@ -173,7 +204,7 @@ describe("FabriFile store", () => {
     const store = runtime.run(
       tx,
       pattern,
-      { myProfile: profile },
+      { myProfile: profile, ...shared },
       runtime.getCell(home, `store ${crypto.randomUUID()}`, undefined, tx),
     );
     runtime.prepareTxForCommit(tx);
@@ -212,7 +243,26 @@ describe("FabriFile store", () => {
         store.asSchema(storeSchema),
         (value) => value?.requests?.[requestId] !== undefined,
       )).requests![requestId];
-    return { store, send, facts, values, outcomeOf };
+    /**
+     * Waits until the store has said what its viewer may do to `count`
+     * entries, and returns that, by each entry's name.
+     */
+    const rightsOf = async (count: number) => {
+      const rights = await waitForCellValue<RightsValue[]>(
+        runtime,
+        store.key("entryRights").asSchema(rightsSchema),
+        (value) => value?.length === count,
+      );
+      return Object.fromEntries(
+        await Promise.all(
+          rights.map(async ({ entry, canRemove, canRename }) => [
+            (await read(entry)).name,
+            { canRemove, canRename },
+          ]),
+        ),
+      );
+    };
+    return { store, send, facts, values, outcomeOf, rightsOf };
   };
 
   /**
@@ -224,6 +274,8 @@ describe("FabriFile store", () => {
    */
   const asMember = async <T>(
     act: (as: {
+      runtime: Runtime;
+      storage: EmulatedStorageManager;
       send: (
         store: Cell<unknown>,
         stream: string,
@@ -244,6 +296,8 @@ describe("FabriFile store", () => {
       memberRuntime.getCellFromLink(cell.getAsNormalizedFullLink());
     try {
       return await act({
+        runtime: memberRuntime,
+        storage: memberStorage,
         link,
         send: async (store, stream, event) => {
           // The member's runtime loads the store before writing to it, as a
@@ -602,6 +656,116 @@ describe("FabriFile store", () => {
 
       expect(await outcomeOf("x1")).toMatchObject({ status: "done" });
       expect(await values()).toEqual([]);
+    });
+  });
+
+  describe("what a store says its viewer may change", () => {
+    /**
+     * Starts a store on the owner's runtime and one on the member's, over the
+     * same entries and requests, whose viewers are each one's own profile, in
+     * a space of its own, and runs `act` with both. The owner has added
+     * `photo.png`, and the member `notes.png`.
+     */
+    const withBothStores = async (
+      act: (stores: {
+        owner: Awaited<ReturnType<typeof startStore>>;
+        member: Awaited<ReturnType<typeof startStore>>;
+      }) => Promise<void>,
+    ) => {
+      const photoId = await storeBlob(photo);
+      const notesId = await storeBlob({ ...photo, name: "notes.png" });
+      const tx = runtime.edit();
+      const entries = runtime.getCell(home, "shared entries", undefined, tx);
+      entries.set([]);
+      const requests = runtime.getCell(home, "shared requests", undefined, tx);
+      requests.set({});
+      runtime.prepareTxForCommit(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+      const ownerProfileSpace = await runtime.createSpace({
+        grants: { [member.did()]: "READ" },
+      });
+      const owner = await startStore(
+        await writeOwnProfile(runtime, ownerProfileSpace, "profile", "Owen"),
+        { shared: { entries, requests } },
+      );
+      await owner.send("add", addEvent("a1", "photo.png", photoId));
+
+      await asMember(async ({ runtime: memberRuntime, storage, link }) => {
+        // The member's runtime loads the shared records before its store
+        // runs over them, as a client showing the store would have.
+        await link(entries).pull();
+        await link(requests).pull();
+        await storage.synced();
+        const memberProfileSpace = await memberRuntime.createSpace({});
+        const member = await startStore(
+          await writeOwnProfile(
+            memberRuntime,
+            memberProfileSpace,
+            "profile",
+            "Mia",
+          ),
+          {
+            on: { runtime: memberRuntime, storage },
+            shared: { entries: link(entries), requests: link(requests) },
+          },
+        );
+        await member.send("add", addEvent("a2", "notes.png", notesId));
+        await act({ owner, member });
+      });
+    };
+
+    it("offers an owner every change, to anyone's entry", async () => {
+      await withBothStores(async ({ owner }) => {
+        expect(await owner.rightsOf(2)).toEqual({
+          "photo.png": { canRemove: true, canRename: true },
+          "notes.png": { canRemove: true, canRename: true },
+        });
+      });
+    });
+
+    it("offers a member a change only to an entry they added", async () => {
+      await withBothStores(async ({ member }) => {
+        expect(await member.rightsOf(2)).toEqual({
+          "photo.png": { canRemove: false, canRename: false },
+          "notes.png": { canRemove: true, canRename: true },
+        });
+      });
+    });
+
+    it("admits exactly the changes it offers", async () => {
+      await withBothStores(async ({ owner, member }) => {
+        const offered = await member.rightsOf(2);
+        const offeredOwner = await owner.rightsOf(2);
+        const [photoEntry, notesEntry] = (await member.facts()).entries;
+        expect(offered["photo.png"].canRemove).toBe(false);
+        expect(offered["notes.png"].canRename).toBe(true);
+        expect(offeredOwner["notes.png"].canRemove).toBe(true);
+
+        await member.send("remove", { requestId: "x1", entry: photoEntry });
+        await member.send("rename", {
+          requestId: "r1",
+          entry: notesEntry,
+          name: "memo.png",
+        });
+        expect(await member.outcomeOf("x1")).toMatchObject({
+          status: "refused",
+          code: "not-permitted",
+        });
+        expect(await member.outcomeOf("r1")).toMatchObject({
+          status: "done",
+          name: "memo.png",
+        });
+
+        const [, ownersNotesEntry] = (await owner.facts()).entries;
+        await owner.send("remove", {
+          requestId: "x2",
+          entry: ownersNotesEntry,
+        });
+        expect(await owner.outcomeOf("x2")).toMatchObject({ status: "done" });
+        expect((await owner.values()).map(({ name }) => name)).toEqual([
+          "photo.png",
+        ]);
+      });
     });
   });
 });
