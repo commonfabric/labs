@@ -5,11 +5,12 @@ import { Identity } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
+import { SNAPSHOT_SHARE_WRITER } from "../src/cfc/share-snapshot.ts";
 import {
   commitStandingShare,
-  SNAPSHOT_SHARE_WRITER,
+  readStandingSheet,
   standingSheetCause,
-} from "../src/cfc/share-snapshot.ts";
+} from "../src/cfc/standing-share.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 import { setCfcImplementationIdentity } from "../src/storage/extended-storage-transaction.ts";
@@ -154,7 +155,7 @@ describe("commitStandingShare", () => {
       });
       await fixture.share("calendar", undefined);
       expect(await fixture.memberReads()).toBeUndefined();
-      expect(await fixture.share("calendar", undefined)).toBeUndefined();
+      expect(await fixture.memberReads()).toBeUndefined();
       const again = await fixture.share("mail", { rows: [4] });
       expect(again?.id).toBe(
         fixture.runtimeFor(owner).getCell(
@@ -194,7 +195,7 @@ describe("commitStandingShare", () => {
             value: { rows: [] },
             sourceLabel: rowLabel,
           }),
-        ).rejects.toThrow(/authenticated actor/);
+        ).rejects.toMatchObject({ reason: "unauthenticated" });
       } finally {
         await anonymous.dispose();
       }
@@ -208,7 +209,7 @@ describe("commitStandingShare", () => {
     try {
       await expect(
         fixture.share("mail", { rows: [] }, [cfcAtom.user(alice.did())]),
-      ).rejects.toThrow(/name the authenticated actor/);
+      ).rejects.toMatchObject({ reason: "refused-clause" });
       expect(await fixture.memberReads()).toBeUndefined();
     } finally {
       await fixture.dispose();
@@ -270,7 +271,7 @@ describe("commitStandingShare", () => {
     }
   });
 
-  it("overwrites an unlocked document whose label the sheet carries", async () => {
+  it("leaves an unlocked document that holds a value to whoever wrote it", async () => {
     const fixture = setup();
     try {
       const runtime = fixture.runtimeFor(member);
@@ -282,10 +283,44 @@ describe("commitStandingShare", () => {
       expect((await tx.commit().settled).error).toBeUndefined();
       await fixture.storage.synced();
       await fixture.share("mail", { rows: [1] });
-      expect(await fixture.memberReads()).toEqual({
+      expect(await fixture.memberReads(1)).toEqual({
         owner: owner.did(),
         shares: { mail: { rows: [1] } },
       });
+      const reader = fixture.runtimeFor(member, [
+        cfcAtom.user(member.did()),
+        cfcAtom.space(loom),
+        caveat,
+      ]);
+      const read = reader.edit();
+      try {
+        expect(readStandingSheet(reader, read, loom, owner.did())?.value)
+          .toEqual({ owner: owner.did(), shares: { mail: { rows: [1] } } });
+      } finally {
+        read.abort("sheet read");
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("keeps its address after the last share is removed and a narrower one is shared", async () => {
+    const fixture = setup();
+    try {
+      for (let round = 0; round < 5; round++) {
+        await fixture.share("mail", { rows: [round] });
+        await fixture.share("mail", undefined);
+        const link = await fixture.share("bank", { rows: [round] }, [
+          ownerAtom,
+        ]);
+        expect(link?.id).toBe(
+          fixture.runtimeFor(owner).getCell(
+            loom,
+            standingSheetCause(owner.did(), 0),
+          ).getAsNormalizedFullLink().id,
+        );
+        await fixture.share("bank", undefined);
+      }
     } finally {
       await fixture.dispose();
     }
@@ -312,9 +347,8 @@ describe("commitStandingShare", () => {
       }, tx).setRawUntyped({ owner: member.did(), shares: {} }, true);
       expect((await tx.commit().settled).error).toBeUndefined();
       await fixture.storage.synced();
-      await expect(fixture.share("mail", { rows: [1] })).rejects.toThrow(
-        /not the actor's/,
-      );
+      await expect(fixture.share("mail", { rows: [1] })).rejects
+        .toMatchObject({ reason: "foreign-sheet" });
     } finally {
       await fixture.dispose();
     }
