@@ -218,10 +218,12 @@ the Loom's space uses the Loom's (see
 - **What a reader may change.** `remove`, `rename` and `entryRights` decide who
   may change an entry with one function, `mayChangeAs()`, given a principal and
   their access: the handlers give it the principal the event acts for, and
-  `entryRights` its reader, the owner of the viewer's profile. So the store
-  says a reader may change what it would admit from the events they send,
-  wherever the principal those events act for owns the profile they read by,
-  and short of a level not known yet, which `entryRights` reads as no access.
+  `entryRights` its reader, the owner of the viewer's profile, which
+  `FileStore`'s `#profile` wish makes the principal the session acts for. So
+  the store says a reader may change what it would admit from them, short of a
+  level not known yet, which `entryRights` reads as no access.
+  `integration/fabrichat-file-store-multi-runtime.test.ts` holds the two to
+  agreeing through the real wish, with server execution on and off.
 - **Blobs.** `add` and `rename` store the entry's bytes under its name with
   `nameBlob()` ([files](../../common/capabilities/files.md#renaming)), and an
   `add` naming a blob the space doesn't hold is refused with `no-blob`. An

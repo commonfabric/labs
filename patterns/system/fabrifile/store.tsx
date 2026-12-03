@@ -181,9 +181,8 @@ const takenIn = (
  * Indicates whether `principal`, whose access to the store's space is `level`,
  * may change the entry `entry`: its adder, as its `addedBy` attests, or an
  * OWNER of the store's space. The handlers ask it of the principal an event
- * acts for, and the store's `entryRights` of its reader, the owner of their
- * profile, so what a reader is offered is what a handler admits from the
- * events they send, wherever those two are the same principal. It reads the
+ * acts for, and the store's `entryRights` of its reader (`entryRightsOf()`),
+ * so what a reader is offered is what a handler admits from them. It reads the
  * label on the entry's `addedBy` field, and nothing of the profile that field
  * links.
  */
@@ -212,11 +211,16 @@ const mayChange = (
  * What the reader whose profile is `myProfile` may do to each entry of
  * `entries`, in order, by the rule `remove` and `rename` enforce
  * (`mayChangeAs()`). The reader is their profile's owner (`profileOwnerOf()`),
- * where a handler checks the principal its event acts for, whom only a handler
- * can learn, so a reader whose profile is no one's, or is not known yet, may
- * change an entry only as an OWNER. A reader whose access to the store's space is
- * not known yet may do nothing: a handler leaves an unknown level to the
- * space's access list, which a reader can't consult.
+ * since only a handler can learn the principal its event acts for. In
+ * `FileStore` that profile is the session's `#profile` wish, which resolves
+ * only to a profile of the principal the session acts for, so the reader is
+ * the principal a handler checks; `FileStoreCore` given another profile
+ * answers for that profile's owner. The room's `messageRights` decides the
+ * same way (`messageRightsOf()` in `../fabrichat/room-records.tsx`). A reader
+ * whose profile is no one's, or is not known yet, may change an entry only as
+ * an OWNER. A reader whose access to the store's space is not known yet may
+ * do nothing: a handler leaves an unknown level to the space's access list,
+ * which a reader can't consult.
  */
 const entryRightsOf = (
   entries: Cell<StoredEntry[]>,

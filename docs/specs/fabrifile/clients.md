@@ -77,8 +77,8 @@ doesn't fetch it (see [removed entries](FileEntry.md#removed-entries)).
 
 A client offers a person a removal or a rename of an entry where the store's
 `entryRights` says the store would admit it (see
-[`FileStoreOutput`](FileStoreOutput.md#facts)), so that it offers what the
-store would admit, under the condition stated there. Where `entryRights` is
+[`FileStoreOutput`](FileStoreOutput.md#facts)), so that it offers nothing the
+store would refuse and hides nothing it would allow. Where `entryRights` is
 absent, the client offers a change by its own rule, and shows what the store
 refuses.
 

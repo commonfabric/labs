@@ -32,10 +32,9 @@ when it shows its files. A client that draws natively never instantiates it.
   refusal's reason beside the name. Which entries those are is what the store's
   `entryRights` says (see [`FileStoreOutput`](FileStoreOutput.md#facts)), each
   control by its own right, so the view offers the changes the store would
-  admit, under the condition `entryRights` states. A store that doesn't say
-  has the view offer both controls to an OWNER of the store's space, and to a
-  viewer the space admits with WRITE on the entries whose `addedBy` is the
-  viewer's profile.
+  admit. A store that doesn't say has the view offer both controls to an OWNER
+  of the store's space, and to a viewer the space admits with WRITE on the
+  entries whose `addedBy` is the viewer's profile.
 
 ## Outputs
 
