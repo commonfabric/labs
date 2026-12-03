@@ -119,7 +119,7 @@ export async function joinSocialSpaceOf(
       "addParticipant",
       { profile: joinedWith.getAsLink() },
     );
-    listed = listing.status === "settled" || listing.status === "withheld";
+    listed = listing.status === "settled";
   }
   return { decision: status.decision, listed };
 }
