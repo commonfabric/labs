@@ -194,6 +194,7 @@ ${LIVE_PAGE_STYLES}
   .status .chart i{position:absolute;right:0;bottom:0;width:2px;min-height:1.5px;background:linear-gradient(to top,var(--text-faint) ${
     LATENCY_ON_TIME_MS / LATENCY_TOP_MS * 100
   }%,var(--status-warn) ${LATENCY_LATE_MS / LATENCY_TOP_MS * 100}%,var(--status-bad)) bottom/100% var(--height)}
+  @media (prefers-reduced-motion:reduce){.status .chart{display:none}}
   .status .latency{min-width:3.5em}
   .status .latency.late{color:var(--status-warn-text)}
   .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px;cursor:help}

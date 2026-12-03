@@ -913,18 +913,21 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
  * chart and off it over `LATENCY_SHOWN_MS`, and how late it was, beside the
  * chart, in the warning color when it was later than `LATENCY_LATE_MS`, that
  * fades away as its bar crosses the chart. The browser moves and fades them
- * without the page drawing anything between deliveries.
+ * without the page drawing anything between deliveries. While the system
+ * asks for reduced motion, there are no bars.
  */
 export function showLatency(elements: RunnersElements, latency: number): void {
-  // Each bar is at the right of a track as wide as the chart, and the track
-  // moves its own width to the left.
-  const track = document.createElement("span");
-  const bar = document.createElement("i");
-  bar.style.height = `${Math.min(latency, LATENCY_TOP_MS) / LATENCY_TOP_MS * 100}%`;
-  track.append(bar);
-  elements.chart.append(track);
-  track.animate([{ transform: "translateX(0)" }, { transform: "translateX(-100%)" }], LATENCY_SHOWN_MS)
-    .finished.then(() => track.remove(), () => track.remove());
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    // Each bar is at the right of a track as wide as the chart, and the track
+    // moves its own width to the left.
+    const track = document.createElement("span");
+    const bar = document.createElement("i");
+    bar.style.height = `${Math.min(latency, LATENCY_TOP_MS) / LATENCY_TOP_MS * 100}%`;
+    track.append(bar);
+    elements.chart.append(track);
+    track.animate([{ transform: "translateX(0)" }, { transform: "translateX(-100%)" }], LATENCY_SHOWN_MS)
+      .finished.then(() => track.remove(), () => track.remove());
+  }
   // Whole seconds from ten, as a tenth then says nothing.
   const tenths = (latency / 1000).toFixed(1);
   elements.latency.textContent = tenths.length > 3 ? `${Math.round(latency / 1000)}s` : `${tenths}s`;

@@ -1307,6 +1307,13 @@ describe("runner-view", () => {
       browser.setHidden(false);
       expect(bars()).toEqual(["5%", "100%", "100%", "62.5%"]);
       expect(latency()).toEqual(["5.0s", false]);
+      // While the system asks for reduced motion, there are no bars to move,
+      // but the latency is still said.
+      browser.reducedMotion = true;
+      socket.deliver({ type: "delivery", latency: 3_000 });
+      browser.reducedMotion = false;
+      expect(bars()).toEqual(["5%", "100%", "100%", "62.5%"]);
+      expect(latency()).toEqual(["3.0s", false]);
 
       const [first] = elements.chart.children;
       const [crossing] = first.getAnimations();

@@ -1009,8 +1009,9 @@ made a delivery through the time-based UUID in its `X-GitHub-Delivery` header,
 so a late delivery may mean that GitHub or the relay is slow, that the
 dashboard's clock is wrong, or that someone had GitHub make it again. A delivery
 that seems to arrive before it was made arrived on time. The browser moves and
-fades all of this without the page drawing anything between deliveries, and a
-page no reader can see charts nothing. While the relay is silent, the status
+fades all of this without the page drawing anything between deliveries. A page
+no reader can see charts nothing, and while the system asks for reduced motion,
+there is no chart. While the relay is silent, the status
 line says so in red, since jobs may have started or ended unseen. When requests
 to GitHub's API failed in the last hour, the status line says how many, and
 pointing at that says what the latest failure was. The server tells pages again
