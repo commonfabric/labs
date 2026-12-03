@@ -170,10 +170,20 @@ describe("browser-host", () => {
             hosts: Array(BROWSER_HOST_SITE_OF_MAX_HOSTS).fill("shop.example"),
           },
         },
+        { operation: { action: "handoff", reason: "choice" } },
       ];
       for (const request of requests) {
         expect(browserHostRequestProblem(request)).toBeUndefined();
       }
+    });
+
+    it("returns the problem with a handoff that names a session, since no named session is handed to the owner", () => {
+      expect(
+        browserHostRequestProblem({
+          session: "shop",
+          operation: { action: "handoff", reason: "choice" },
+        }),
+      ).toBe("`handoff` is sent with no session");
     });
 
     it("returns the problem with a site-of that names a session or asks about too many hosts", () => {
@@ -449,22 +459,6 @@ describe("browser-host", () => {
             RELOAD,
           ),
         ).toBe(true);
-      });
-
-      it("returns true for a hand-off in a session that says how the person ended it, and false for one that does not", () => {
-        const request = {
-          session: "shop",
-          operation: { action: "handoff", reason: "choice" },
-        } as const;
-
-        expect(
-          isBrowserHostResult(
-            { status: "ok", page: LOCKED, handoff: "declined" },
-            request,
-          ),
-        ).toBe(true);
-        expect(isBrowserHostResult({ status: "ok", page: LOCKED }, request))
-          .toBe(false);
       });
 
       it("returns false without a page, for a page missing its title, or for text, pixels, or a hand-off of the wrong type", () => {

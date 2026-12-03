@@ -1,6 +1,6 @@
 # Agent browsing with separate WebKit sessions
 
-**Status:** active · **Updated:** 2026-11-30
+**Status:** active · **Updated:** 2026-12-02
 
 ## Why
 
@@ -124,8 +124,9 @@ gains a source that a declassifier reports as missing today.
    kind at the same time. Operations on different sessions run concurrently.
    Operations on one session still run one at a time, in order.
 2. **Only the main agent manages sessions.** The main agent opens, lists,
-   closes and signs in sessions, and hands their pages to the person. It hands a
-   session to a subagent by naming
+   closes and signs in sessions. No agent of a run that browses in sessions
+   hands a page to the person (rule 14). The main agent hands a session to a
+   subagent by naming
    it when it starts that subagent. The harness enforces every point below in
    code, not in prompts:
    - The main agent has no tool that reads a page. Of a browser result it is
@@ -151,8 +152,8 @@ gains a source that a declassifier reports as missing today.
      on a page. The harness chooses the name of a session at random.
 - Only the main agent opens sessions. A research agent's browser tool
      addresses only the read-only sessions it was handed, in which it may go
-     to any site. That tool has every operation but `handoff`, including the `evaluate`
-     operation, which runs a script in the page.
+     to any site. That tool has every operation but `handoff`, including the
+     `evaluate` operation, which runs a script in the page.
    - A logged-in agent's browser tool addresses only its one session, and
      has only these operations: `snapshot`, `get`, `screenshot`, `scroll`,
      `wait` and `describe`.
@@ -206,7 +207,12 @@ gains a source that a declassifier reports as missing today.
       which it is shown: the operation, the site, the address or a URL
       reference's site, and the value (rule 7).
    3. The Weaver's `describe` operation reports facts about the target, and
-      from those facts the code picks the checkers (rule 8).
+      from those facts the code picks the checkers (rule 8). From the same
+      facts, the code refuses an input that enters a value into a password
+      field, or into any field of a form that has a field for card details,
+      as the page marks them: `type="password"`, an `autocomplete` of
+      `current-password` or `new-password`, or an `autocomplete` token that
+      starts with `cc-` (agent-browser §7.3).
    4. Every checker picked answers true. The checkers run concurrently.
 
    Each proposed action gets an identifier of its own. Its receipt holds the
@@ -224,9 +230,7 @@ gains a source that a declassifier reports as missing today.
    the session is away. A sign-in has no target
    element, so it skips step 3. It runs step 2, and then the goal, scam and
    side-effect checkers on the session's current page, with the goal "sign in
-   to <site> to <the stated purpose>". A hand-off (rule 14) is taken in the same
-   way, with the goal "have the person act on <site> (<reason>) to <the stated
-   purpose>".
+   to <site> to <the stated purpose>".
 7. **Consent comes from the person, never from a dialog.** There are two
    sources of consent:
    - The run's `authorizedBy` intent, which the labs runner mints from the
@@ -304,7 +308,7 @@ gains a source that a declassifier reports as missing today.
      operation that reaches the site with `released-to-site` or
      `web-account-data` in its label; an input that enters a value, or any at an
      element whose form has a password, one-time-code or card field; the
-     person's own input or a hand-off; an answer by the Weaver to a request for a
+     person's own input; an answer by the Weaver to a request for a
      credential; and adoption by a later job. The harness sees these but the
      person's input and the Weaver's answers, of which the Weaver tells
      (contract B, `account`).
@@ -403,8 +407,8 @@ gains a source that a declassifier reports as missing today.
       opens only while that context holds no account data and no released value.
       A read-only session opens only when it holds nothing beyond `browser-task`
       and the caveats. A locked-down session opens under rule 6, steps 1 and 2.
-   10. **A sign-in and a hand-off are always elevated.** Each runs steps 1, 2
-       and 4 of rule 6, always with the elevated set of checkers.
+   10. **A sign-in is always elevated.** It runs steps 1, 2 and 4 of rule 6,
+       always with the elevated set of checkers.
 10. **Signing in.** The main agent signs a locked-down session in by one of
     three routes, in whichever order it chooses:
     1. **`sign-in` from `weaver-profile`.** The Weaver copies the cookies, and
@@ -462,33 +466,46 @@ gains a source that a declassifier reports as missing today.
     label allows. Making `loom search` find data it cannot find today is out
     of scope. Where a source is missing, the harness reports that the source
     is missing, never an empty result.
-14. **The person can be asked to act.** Some steps are the person's alone: a
-    payment card in another site's frame, a hosted checkout, a 3-D Secure
-    challenge, a proof of being a person, or a choice. The main agent may ask
-    for a hand-off of a locked-down session that is not away. It gives a reason,
-    one of the Weaver's fixed four (`sign-in`, `one-time-code`, `challenge`,
-    `choice`), and a purpose that the judges see and the person does not.
+14. **The person is asked only to sign in.** No agent of a run that browses in
+    sessions hands a page to the person, and the person takes over no step of
+    the run on a page. The one request a run makes of the person is a `sign-in`
+    from `owner` (rule 10,
+    route 3), which has them sign in to the site in their own Weaver browser
+    profile, never in the session.
     - The steps of a sign-in (rule 6, steps 1, 2 and 4) pass before the person
       is asked, and the session holds the person's account data before the
       checkers start (rule 9).
     - The Weaver then asks the person, in its own fixed words and the site, and
-      waits for them. The harness sends the reason and no words, and the main
-      agent learns only whether they finished (`done`) or declined.
+      waits for them. The harness sends no words, and the main agent learns
+      only whether they finished (`done`) or declined.
     - From the request until the answer, no agent of the run uses the session:
       a read of one waits, and the harness sends no other operation. An
       operation of another job of the scope waits in the Weaver, which
       performs a session's operations one at a time. The request ends with the
       job, which withdraws it.
-    - Once the person declined, the harness refuses another hand-off on that site
-      for the rest of the job, at the code checks, under the label of their
-      answer.
-    - A page with a frame of another site is one no agent may read after that
-      (rule 9), so no further hand-off happens on it, and the person finishes
-      what it shows. The main agent asks while the page is still on the
-      session's site, or opens another address on that site first.
+    - Once the person declined, the harness refuses another `sign-in` from
+      `owner` on that site for the rest of the job, at the code checks, under
+      the label of their answer. A `sign-in` from `weaver-profile` is still
+      made.
 
-    A `sign-in` from `owner` is a request in the same way, and is declined apart
-    from hand-offs.
+    So some pages cannot be completed in a locked-down session. The code refuses
+    a value entered into a password field, or into any field of a form with a
+    field for card details (rule 6, step 3), an input at an element in another
+    site's frame (rule 9, ruling 8), and nearly every operation while the
+    session is away (rule 5). So no agent completes a page there that needs a
+    password, card details, a payment form in another site's frame, or input to
+    a check by the card's issuer, such as 3-D Secure, in a frame or on the
+    issuer's site. A site that asks for a one-time code in a password field
+    cannot be signed in to by entering the code. A field that the page does not
+    mark as a password or card field is not refused, and the checkers judge an
+    input into it. A page that asks for proof that a person is there blocks the
+    run, and nothing in the harness helps an agent past one. The main agent
+    stops at such a step, and its final answer to the person says what it could
+    not do; the person can do the task in their own browser.
+
+    A read-only session refuses none of this, and a research agent can enter
+    the person's words on any site. So words that hold a payment card number
+    never browse ("Which runs browse").
 
 ## Contracts between repositories
 
@@ -559,9 +576,10 @@ refuses it as `invalid`. `withdraw` keeps its shape.
 - `{ "action": "sign-in", "from": "weaver-profile" | "owner" }` works on
   locked-down sessions only. It returns `ok` with
   `"signIn": { "copied": <number of cookies> }`, plus
-  `"handoff": "done" | "declined"` when `from` is `owner`. The `owner` route
-  waits for the person in the same way a hand-off waits today. A withdrawal
-  ends it as `failed` with the message `withdrawn`.
+  `"handoff": "done" | "declined"` when `from` is `owner`, which says how the
+  person ended the request. The `owner` route waits for the person until they
+  answer or the job withdraws it. A withdrawal ends it as `failed` with the
+  message `withdrawn`.
 - `{ "action": "evaluate", "script": string }` works on read-only sessions
   only. It runs `script` in the page's own world, in the main frame. It
   returns `text`, which holds the JSON encoding of the completion value, or
@@ -589,15 +607,15 @@ refuses it as `invalid`. `withdraw` keeps its shape.
 - Every result of an operation in a locked-down session, a refusal included,
   carries `"account": { "input": boolean, "signOn": boolean, "sites": string[] }`,
   beside `status`. Nothing in it is ever taken back while the session lives.
-  - `input` is `true` once the person has had input in the session, by a
-    hand-off or in the window that Activity opens for it, or the Weaver has
+  - `input` is `true` once the person has had input in the session, in the
+    window that Activity opens for it, or the Weaver has
     answered a request for a credential in it. The Weaver sets it before the
     input or the answer has any effect.
   - `signOn` is `true` once a navigation in the session went to an address that
     the device's enterprise sign-on may authorize. A read-only session refuses
     such an address.
   - `sites` holds, as `page.sites` does, the sites of the frames shown while the
-    person had input or a hand-off, and every site the session was away at since
+    person had input, and every site the session was away at since
     it held account data: since `input`, `signOn`, or a request marked
     `"holdsAccount": true`.
 
@@ -620,9 +638,10 @@ refuses it as `invalid`. `withdraw` keeps its shape.
   one to an agent only from a read-only session, under the label of the page
   beside it. It replaces any other with fixed words of its own for the
   refusal, since a locked-down session's address goes to no agent.
-- `handoff` keeps working in locked-down sessions. A read-only session refuses
-  it as `wrong-kind`. The harness sends it for the main agent alone, under
-  rule 14, and reports `"handoff": "done" | "declined"` to it.
+- No named session takes `handoff`, and the Weaver refuses it there as
+  `wrong-kind`. The harness never sends it to one: it refuses a `handoff`
+  request that names a session as `invalid`, without sending it. Only the
+  unnamed session, which the `browser` child drives, keeps `handoff`.
 - A locked-down session sends no `http` or `ws` request to any host.
 - An input in a locked-down session is refused as `stale-ref`, before every event
   of it, unless the element receives the input: at its center, or with the focus,
@@ -652,8 +671,8 @@ refuses it as `invalid`. `withdraw` keeps its shape.
     harness then attaches the caveat pair with the source
     `Resource{class:"WebPage", subject:"null"}`. `page.site` stays `null`
     when the main frame has no site.
-  - `handoff` is present on every ok `handoff`, and on an ok `sign-in` exactly when
-    it is `from: "owner"`.
+  - `handoff` is present on an ok `sign-in` exactly when it is
+    `from: "owner"`.
 
   The Weaver checks a session name against the pattern anchored with `\z`,
   because ICU's `$` also matches before a final line feed.
@@ -818,7 +837,7 @@ which the Weaver reads through `agent.job-status`:
 - each subagent it starts, with the role, the session, the question and the
   schema;
 - each typed answer;
-- each sign-in and each hand-off;
+- each sign-in;
 - each proposed action, with every verdict and the outcome.
 
 The definition that counts is labs
@@ -835,20 +854,18 @@ Labs and CFS agree on this shape:
   harness run that emitted it), and is one of:
   - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker", session?, question, schema }`
   - `{ type: "answer", subagent, status: "answered" | "no-answer", value? }`
-  - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
+  - `{ type: "action", id, session, site, action, from?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
 
     `proposalDigest` is the SHA-256, as hex, of what the consent checker judged:
     the receipt's `id`, which no other action shares, with the goal, operation, a
-    sign-in's `from`, a hand-off's `reason`, session, site, address, element, key
-    and value. `actionDigest` is that of `proposalDigest` with the facts
+    sign-in's `from`, session, site, address, element, key and value. `actionDigest` is that of `proposalDigest` with the facts
     `describe` reported, which the checkers judged. A `subagent` receipt whose
     question quotes a released value holds fixed words in place of the question.
 
-    A sign-in, a hand-off and a `session-open` are actions too: `action` is
-    `"sign-in"`, `"hand-off"` or `"session-open"`. A sign-in names its route in
-    `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
-    the `handoff` operation does. `handoff` says how the person ended a hand-off,
-    or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
+    A sign-in and a `session-open` are actions too: `action` is `"sign-in"` or
+    `"session-open"`. A sign-in names its route in `from`, `"weaver-profile"`
+    or `"owner"`. `handoff` says how the person ended a sign-in from `owner`.
+    There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
 - A receipt never holds a checker's reasoning.
 
 The Weaver renders the receipts.
@@ -981,6 +998,15 @@ from nothing else of theirs, by a strict rule of its own
     sign, nor are words such as "ship it to me". "Sign in to
     https://shop.example and check my messages" browses. "What reviews did my
     manager write about me this year?" does not.
+  - Words that hold a payment card number never browse, whatever else they
+    hold: 13 to 19 digits that start with a digit from 2 to 6, as the major
+    card networks' numbers do, and pass the Luhn check, written in groups with
+    white space, dots, hyphens or dashes between them, where the digits are
+    whole groups of such a run, so that a number written with its security
+    code after it counts. A follow-up's words, and a message's, are read
+    after every word said before them in the conversation's jobs that browsed,
+    tasks and delivered messages alike, so that a number split between two of
+    them counts too.
   - Nothing a caller states of the task, and no name of a piece, pattern, skill
     or attachment, has any part in it.
 - Any other run is **ordinary**, and so is one the rule is unsure of. Where its job browses in sessions as the opening section says, it holds no
@@ -1246,8 +1272,6 @@ open problem until the code or the specification changes:
   long, or of the person's scopes that displaced it. The pages of one site can
   make it too long. No agent can list or close the sessions the scope had, which
   the Weaver keeps until the scope ends or the person ends them.
-- **A hand-off has no reason for paying.** The reasons are the Weaver's, and
-  `choice`, the next step being the person's, is the one for a payment.
 - **Withheld hits can take a released hit's place.** The harness releases
   from the hits that search returns, at most 100. When more match, which
   hits those are depends on hits that are withheld, so the released hits can
@@ -1276,7 +1300,7 @@ open problem until the code or the specification changes:
   latent until search has a source of the person's identifiers or address.
 
 SPEC-PENDING: [specs#113](https://github.com/commonfabric/specs/pull/113), whose
-head `91e00514` this design follows.
+head `c74e56d9` this design follows.
 
 ## Where this departs from the web-substrate proposal
 

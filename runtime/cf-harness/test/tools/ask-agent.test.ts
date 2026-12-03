@@ -232,7 +232,7 @@ describe("ask-agent", () => {
   describe("while the person is asked to act in a session", () => {
     let shop: string;
     let person: { answer: () => void };
-    let handOff: Promise<unknown>;
+    let signIn: Promise<unknown>;
 
     /** What the main agent holds: the person's account data on the shop. */
     const holding = [webAccountDataAtom(PERSON, SHOP)];
@@ -244,13 +244,13 @@ describe("ask-agent", () => {
       await sessions.perform(shop, { action: "get", kind: "url" });
       const waiting = host.keepPersonWaiting();
       person = waiting;
-      handOff = engineFor(main(), { runner: passing }).invokeBuiltinTool(
+      signIn = engineFor(main(), { runner: passing }).invokeBuiltinTool(
         "browser_sessions",
         {
-          action: "hand-off",
+          action: "sign-in",
           session: shop,
-          reason: "choice",
-          purpose: "pay for the socks",
+          from: "owner",
+          purpose: "see my orders",
         },
       );
       await waiting.asked;
@@ -287,7 +287,7 @@ describe("ask-agent", () => {
       host.setTls(shop, false);
       person.answer();
 
-      await handOff;
+      await signIn;
       expect((await asking).output).toMatchObject({
         status: "error",
         code: "not_allowed",
@@ -299,7 +299,7 @@ describe("ask-agent", () => {
       const { asking } = await askAboutShop();
       person.answer();
 
-      await handOff;
+      await signIn;
       expect((await asking).output).toMatchObject({
         status: "answered",
         value: 7,
@@ -314,9 +314,9 @@ describe("ask-agent", () => {
 
       expect(output).toMatchObject({ status: "answered" });
       expect(asked).toMatchObject([{ session: bank }]);
-      expect(host.actionsOn(shop).at(-1)).toBe("handoff");
+      expect(host.actionsOn(shop).at(-1)).toBe("sign-in");
       person.answer();
-      await handOff;
+      await signIn;
     });
   });
 });

@@ -72,7 +72,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
   >();
   #refusals = new Map<string, BrowserHostResult>();
   #touched: boolean;
-  #handoffEnds: "done" | "declined" = "done";
+  #signInEnds: "done" | "declined" = "done";
   #person: { asked: () => void; answered: Promise<void> } | undefined;
 
   /**
@@ -148,12 +148,9 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     return { asked: asked.promise, answer: answered.resolve };
   }
 
-  /**
-   * Sets how the person ends each hand-off, and each sign-in they are asked
-   * for, from now on.
-   */
-  setHandoffEnds(ends: "done" | "declined"): void {
-    this.#handoffEnds = ends;
+  /** Sets how the person ends each sign-in they are asked for, from now on. */
+  setSignInEnds(ends: "done" | "declined"): void {
+    this.#signInEnds = ends;
   }
 
   /** Has the device sign in to the locked-down session `name`. */
@@ -180,8 +177,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     const person = this.#person;
     if (
       person !== undefined &&
-      (operation.action === "handoff" ||
-        (operation.action === "sign-in" && operation.from === "owner"))
+      operation.action === "sign-in" && operation.from === "owner"
     ) {
       person.asked();
       await new Promise<void>((resolve, reject) => {
@@ -337,19 +333,11 @@ export class FakeBrowserHost implements HarnessBrowserHost {
             page: this.#page(name),
             signIn: { copied: 3 },
             ...(operation.from === "owner"
-              ? { handoff: this.#handoffEnds }
+              ? { handoff: this.#signInEnds }
               : {}),
           };
       case "handoff":
-        if (session.kind !== "locked-down") {
-          return { status: "wrong-kind", message: "read-only" };
-        }
-        this.touch(name, session.frames);
-        return {
-          status: "ok",
-          page: this.#page(name),
-          handoff: this.#handoffEnds,
-        };
+        return { status: "wrong-kind", message: "no session is handed off" };
       case "evaluate":
         return session.kind !== "read-only"
           ? { status: "wrong-kind", message: "locked-down" }

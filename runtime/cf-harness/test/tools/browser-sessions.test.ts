@@ -150,7 +150,7 @@ describe("browser-sessions", () => {
       expect(
         outputs.map((output) => output.status === "error" && output.message),
       ).toEqual([
-        "action must be one of: open, list, locate, close, sign-in, hand-off",
+        "action must be one of: open, list, locate, close, sign-in",
         "open requires kind read-only or locked-down",
         "opening a locked-down session states its purpose",
         "opening a locked-down session states its purpose",

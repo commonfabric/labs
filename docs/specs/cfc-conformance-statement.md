@@ -1273,7 +1273,7 @@ A run of the harness may browse through a trusted browser host's sessions, as
 [`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
 specification has no text for this arrangement: §13.13.19 is
 commonfabric/specs#113, open and unruled, and the implementation follows its head
-`91e00514`. The arrangement admits more in the agents' observing the person's account data
+`c74e56d9`. The arrangement admits more in the agents' observing the person's account data
 and released values and in the main agent's acting. It is on wherever a job's
 browser host declares that it keeps sessions and the command host names the
 person, with no default-off dial, as `cfc-spec-correspondence.md` records.

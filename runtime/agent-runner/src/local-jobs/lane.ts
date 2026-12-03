@@ -191,7 +191,10 @@ export const browsingInputsOf = (
  * and they consented to it, by an intent or as the want a standing grant
  * names, and the words, which are all it starts with, ask for the web and hold
  * no sign of the person's own. A follow-up to a job that browsed
- * (`followsBrowsing`) inherits that job's sign. Any other job is ordinary.
+ * (`followsBrowsing`) inherits that job's sign. The words said before the
+ * task in the conversation's jobs that browsed (`earlier`) are read with it,
+ * so that a payment card number split between them is found. Any other job is
+ * ordinary.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const jobBrowses = (
@@ -201,13 +204,24 @@ export const jobBrowses = (
     "authorizedBy" | "person" | "standingGrants"
   >,
   followsBrowsing = false,
+  earlier: readonly string[] = [],
 ): boolean => {
   const { authorizedBy, person, standingGrants = [] } = consent;
   return person !== undefined &&
     (authorizedBy !== undefined ||
       standingGrants.some((grant) => grant.text === task)) &&
-    isBrowsingTask(task, followsBrowsing);
+    isBrowsingTask(task, followsBrowsing, earlier);
 };
+
+/** The person's words to `job`: its task, and each message delivered to it. */
+const wordsOf = ({ id, request, messages }: LocalJob): string[] => [
+  request.task,
+  ...messages.flatMap((message) =>
+    message.delivery === "delivered" && message.jobId === id
+      ? [message.message]
+      : []
+  ),
+];
 
 /**
  * What a job that browses keeps of its profile: the model, its limits, and
@@ -790,6 +804,7 @@ export class LocalJobLane {
         : store.get(job.continues);
       const root = store.conversation(job.id)!.root;
       const followsBrowsing = predecessor?.browses === true;
+      const earlier = this.#browsedBefore(predecessor).flatMap(wordsOf);
       const browsing = browsingInputsOf(job, root.id);
       // A job's way of browsing is chosen here, once: in sessions when the
       // runner read the person's consent as it added the job, and otherwise
@@ -799,7 +814,7 @@ export class LocalJobLane {
       const inSessions = job.readsConsent === true;
       const browses = hosted === true && inSessions &&
         narrowed.profile.taskRole === "direct-command" &&
-        jobBrowses(job.request.task, browsing, followsBrowsing);
+        jobBrowses(job.request.task, browsing, followsBrowsing, earlier);
       const profile: LocalJobProfile = inSessions ? hostless : narrowed.profile;
       const host = browses || profile.browserHost === true
         ? this.browserHost(job.id)
@@ -816,7 +831,8 @@ export class LocalJobLane {
           model: this.#options.model,
           ...(predecessor === undefined
             ? {}
-            : await this.#browsingGoesOn(job, predecessor, browsing)),
+            : await this.#browsingGoesOn(job, predecessor, browsing) ??
+              { earlierPrompts: earlier }),
         })
         : await this.#ordinarySpecOf(job, profile, predecessor, inSessions);
       result = await (this.#options.runJob ?? runHarnessJob)(
@@ -832,18 +848,24 @@ export class LocalJobLane {
           ),
           signal,
           // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
-          // A message to a job that browses is decided as its task was. One
-          // that is ordinary waits, and opens a follow-up.
+          // A message to a job that browses is decided as its task was, after
+          // every word before it. One that is ordinary waits, and opens a
+          // follow-up.
           takeMessages: (turn: number) =>
             browses
               ? store.takeMessages(
                 job.id,
                 turn,
                 ({ message, authorizedBy }) =>
-                  jobBrowses(message, {
-                    person: browsing.person,
-                    authorizedBy,
-                  }, true),
+                  jobBrowses(
+                    message,
+                    {
+                      person: browsing.person,
+                      authorizedBy,
+                    },
+                    true,
+                    [...earlier, ...wordsOf(store.get(job.id) ?? job)],
+                  ),
               )
               : store.takeMessages(job.id, turn),
           ...(host !== undefined
@@ -1032,10 +1054,10 @@ export class LocalJobLane {
   }
 
   /**
-   * Helper for `#run`, which says how `job`, which browses as `browsing` says,
-   * goes on from its `predecessor`: from its run, when that browsed and may be
-   * gone on from, and the job's words need it; or else with the words of the
-   * conversation's jobs that browsed, all in its scope and for its person.
+   * Helper for `#run`, which says whether `job`, which browses as `browsing`
+   * says, goes on from the run of its `predecessor`: when that browsed and may
+   * be gone on from, and the job's words need it. Otherwise it starts with the
+   * words of the conversation's jobs that browsed.
    * Words need the run when they would not browse without it. What the run's
    * label holds has no part in it.
    */
@@ -1044,9 +1066,8 @@ export class LocalJobLane {
     job: LocalJob,
     predecessor: LocalJob,
     { person, browsingScope }: ReturnType<typeof browsingInputsOf>,
-  ): Promise<{ continueFrom?: string; earlierPrompts?: string[] }> {
-    const { store, canContinueBrowsing = canContinueBrowsingRun } =
-      this.#options;
+  ): Promise<{ continueFrom: string } | undefined> {
+    const { canContinueBrowsing = canContinueBrowsingRun } = this.#options;
     const runRef = predecessor.report?.runRef;
     if (
       !isBrowsingTask(job.request.task) && predecessor.browses === true &&
@@ -1056,25 +1077,25 @@ export class LocalJobLane {
     ) {
       return { continueFrom: runRef };
     }
+    return undefined;
+  }
+
+  /**
+   * Helper for `#run`, which returns the jobs that browsed of the
+   * conversation up to `last`, oldest first.
+   */
+  #browsedBefore(last: LocalJob | undefined): LocalJob[] {
     const browsed: LocalJob[] = [];
     for (
-      let earlier: LocalJob | undefined = predecessor;
+      let earlier = last;
       earlier !== undefined;
       earlier = earlier.continues === undefined
         ? undefined
-        : store.get(earlier.continues)
+        : this.#options.store.get(earlier.continues)
     ) {
       if (earlier.browses === true) browsed.unshift(earlier);
     }
-    const earlierPrompts = browsed.flatMap(({ id, request, messages }) => [
-      request.task,
-      ...messages.flatMap((message) =>
-        message.delivery === "delivered" && message.jobId === id
-          ? [message.message]
-          : []
-      ),
-    ]);
-    return { earlierPrompts };
+    return browsed;
   }
 
   /**

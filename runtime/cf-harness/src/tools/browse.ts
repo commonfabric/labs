@@ -2,8 +2,8 @@
  * The research agent's browser: every operation, `evaluate` included, but
  * `handoff`, on the one read-only session it was handed, in which it may go to
  * any site. Only the main agent opens sessions. A read-only session keeps no
- * state, so nothing a page here does reaches the person's accounts, and it is
- * never handed to the person, so it never comes to.
+ * state, so nothing a page here does reaches the person's accounts, and no
+ * session is ever handed to the person.
  */
 
 import type { JSONSchema } from "@commonfabric/api";

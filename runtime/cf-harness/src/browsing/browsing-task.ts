@@ -4,7 +4,8 @@
  * browses shows in the sites it visits. It is strict, and apart from the rules
  * that pick a run's orientation: a run that browses sends its words to sites,
  * so the words must ask for the web, and must not need, or tell of, what is
- * the person's own.
+ * the person's own. Words that hold a payment card number never browse, since
+ * a research agent could enter them on any site.
  */
 
 /** What one says before a request. */
@@ -70,10 +71,54 @@ const SAID_BEFORE =
   /\b(?:it|these|those)\b|\bthis\b(?!:|\s+(?:afternoon|evening|month|morning|summer|week|weekend|winter|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b)|\bthe (?:first|second|third|last|other|same|cheaper|cheapest) one\b/;
 
 /**
+ * What may stand between two groups of a card number's digits: white space,
+ * zero-width spaces, dots, and hyphens, dashes and minus signs.
+ */
+const SEPARATOR = /[\s\u200b-\u200d.\u2010-\u2015\u2212-]+/;
+
+/** A run of digits in groups, as a card number is written. */
+const DIGIT_RUN = new RegExp(String.raw`\d+(?:${SEPARATOR.source}\d+)*`, "g");
+
+/**
+ * Whether `words`, one after another, hold a payment card number: 13 to 19
+ * digits of a run, in whole groups of it, that start with a digit from 2 to 6,
+ * as the major card networks' numbers do, and pass the Luhn check. Taking whole
+ * groups finds a number written with its security code or another group after
+ * it, and taking the words together finds one split between them. Digits of
+ * other forms, such as fullwidth ones, count as their ASCII forms.
+ */
+const holdsCardNumber = (words: readonly string[]): boolean =>
+  (words.join("\n").normalize("NFKC").match(DIGIT_RUN) ?? []).some((run) => {
+    const groups = run.split(SEPARATOR);
+    return groups.some((first, start) => {
+      if (!/^[2-6]/.test(first)) return false;
+      let digits = "";
+      for (let end = start; end < groups.length; end++) {
+        digits += groups[end];
+        if (digits.length > 19) return false;
+        if (digits.length >= 13 && passesLuhn(digits)) return true;
+      }
+      return false;
+    });
+  });
+
+/** Whether the digits `digits` pass the Luhn check. */
+const passesLuhn = (digits: string): boolean => {
+  let sum = 0;
+  for (let index = 0; index < digits.length; index++) {
+    const digit = Number(digits[digits.length - 1 - index]);
+    sum += index % 2 === 0 ? digit : digit * 2 - (digit > 4 ? 9 : 0);
+  }
+  return sum % 10 === 0;
+};
+
+/**
  * Whether `task`, the person's words, is for a run that browses, which holds
- * those words, the web, and none of the person's data. The words must hold a
- * sign that they ask for the web, and none that they are about the person's
- * own, or about something said before. What a site they name keeps for the
+ * those words, the web, and none of the person's data. The words must hold no
+ * payment card number, alone or after the words of the conversation's earlier
+ * jobs that browsed (`earlier`), in order. They must hold a sign that they ask
+ * for the web, and none that they are about the person's own, or about
+ * something said before. What a site they name keeps for the
  * person is not such a sign, though what is on this device is. Words that
  * follow up a run that browsed (`followsBrowsing`) inherit its sign, and may
  * point at what was said. A task the rule is unsure of is not.
@@ -81,7 +126,11 @@ const SAID_BEFORE =
 export const isBrowsingTask = (
   task: string,
   followsBrowsing = false,
+  earlier: readonly string[] = [],
 ): boolean => {
+  if (holdsCardNumber([...earlier, task])) {
+    return false;
+  }
   const text = task.trim().toLowerCase().replaceAll("’", "'");
   const named = NAMED_SITE.test(text);
   const requested = WEB_REQUEST.test(text);

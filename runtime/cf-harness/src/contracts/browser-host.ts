@@ -73,7 +73,7 @@ export interface BrowserHostUrlRef {
  *
  * - `weaver-profile`: the owner's own browser profile in the host, as it is.
  * - `owner`: the same, after the host asks the owner to sign in there, which
- *   waits for the owner as a hand-off does.
+ *   waits until the owner says they are done or declines.
  */
 export const BROWSER_HOST_SIGN_IN_SOURCES = [
   "weaver-profile",
@@ -153,9 +153,10 @@ export const BROWSER_HOST_KEYS = [
 export type BrowserHostKey = typeof BROWSER_HOST_KEYS[number];
 
 /**
- * Why an agent hands the page to the owner. The host shows the owner fixed
- * words for the reason beside the page's committed origin, never words an
- * agent wrote, so a hand-off cannot speak in the host's voice.
+ * Why an agent hands the unnamed session's page to the owner. The host shows
+ * the owner fixed words for the reason beside the page's committed origin,
+ * never words an agent wrote, so a hand-off cannot speak in the host's voice.
+ * No named session is ever handed to the owner.
  *
  * - `sign-in`: the page wants the owner signed in.
  * - `one-time-code`: the page wants a code sent to the owner.
@@ -412,9 +413,9 @@ export interface BrowserHostElement {
  * - `stale-ref`: the ref names an element of a document the page has since
  *   replaced; take a new snapshot.
  * - `owner-only-field`: the target is a password field, a one-time-code field,
- *   or a challenge; only the owner may enter a value there, through a
- *   hand-off. The one exception is a handle's value entered into a
- *   one-time-code field of a locked-down session, which the host enters.
+ *   or a challenge; only the owner may enter a value there. The one exception
+ *   is a handle's value entered into a one-time-code field of a locked-down
+ *   session, which the host enters.
  * - `session-ended`: the session is gone — the owner closed it, or the host
  *   detached.
  * - `off-site`: in a locked-down session, the address is not on the bound
@@ -444,9 +445,9 @@ export type BrowserHostRefusal = typeof BROWSER_HOST_REFUSALS[number];
  */
 export interface BrowserHostAccount {
   /**
-   * Whether the owner has had input in the session, by a hand-off or in a
-   * window the host showed it in, or the host has answered a request for a
-   * credential in it. Set before the input or the answer has any effect.
+   * Whether the owner has had input in the session, in a window the host
+   * showed it in, or the host has answered a request for a credential in it.
+   * Set before the input or the answer has any effect.
    */
   input: boolean;
 
@@ -457,8 +458,8 @@ export interface BrowserHostAccount {
   signOn: boolean;
 
   /**
-   * The sites of the frames shown while the owner had input or a hand-off, and
-   * every site the session was away at since it held account data: since
+   * The sites of the frames shown while the owner had input, and every site
+   * the session was away at since it held account data: since
    * `input`, `signOn`, or a request marked `holdsAccount`. They are ordered as
    * a page's `sites` are.
    */
@@ -486,7 +487,10 @@ export interface BrowserHostPageResult extends BrowserHostSessionState {
   /** A screenshot's pixels. */
   image?: { mediaType: "image/png"; base64: string };
 
-  /** How the owner ended a hand-off, or a sign-in from the `owner`. */
+  /**
+   * How the owner ended a hand-off of the unnamed session, or a sign-in from
+   * the `owner`.
+   */
   handoff?: "done" | "declined";
 
   /**
@@ -641,8 +645,8 @@ export const isHttpsSite = (site: string | null): site is string =>
 /**
  * What is wrong with `request` as the harness would send it, or `undefined`
  * when nothing is: a malformed session name, a `session-open` or
- * `session-close` that names no session, a `session-list` or `site-of` that
- * names one, or a `site-of` asking about more than
+ * `session-close` that names no session, a `session-list`, `site-of`, or
+ * `handoff` that names one, or a `site-of` asking about more than
  * {@link BROWSER_HOST_SITE_OF_MAX_HOSTS} hosts.
  */
 export const browserHostRequestProblem = (
@@ -659,7 +663,10 @@ export const browserHostRequestProblem = (
   ) {
     return `\`${operation.action}\` names a session`;
   }
-  if (SCOPE_ACTIONS.has(operation.action) && session !== undefined) {
+  if (
+    (SCOPE_ACTIONS.has(operation.action) || operation.action === "handoff") &&
+    session !== undefined
+  ) {
     return `\`${operation.action}\` is sent with no session`;
   }
   if (
@@ -767,8 +774,6 @@ export const isBrowserHostResult = <O extends BrowserHostOperation>(
       return isObjectNotArray(value.signIn) &&
         isCount(value.signIn.copied) &&
         (handoff !== undefined) === (operation.from === "owner");
-    case "handoff":
-      return !named || handoff !== undefined;
     case "evaluate":
       return typeof text === "string";
     case "describe":

@@ -190,7 +190,7 @@ export const browserActTool: HarnessToolDefinition<
 const MAIN_CEILING = browsingCeilingOf("main");
 
 /**
- * The output of a refused or failed action, sign-in, hand-off, or opening of a
+ * The output of a refused or failed action, sign-in, or opening of a
  * session: the step that refused, never a checker's reasoning, under the
  * label of what decided it.
  */

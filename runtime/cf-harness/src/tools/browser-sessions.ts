@@ -1,8 +1,8 @@
 /**
  * The main agent's management of its browsing sessions: it opens, lists,
- * closes, and signs in sessions, and hands their pages to the person, and learns
- * of each it opened and did not close its name, kind, and site, which come from
- * the addresses it wrote. Whether a
+ * closes, and signs in sessions, and learns of each it opened and did not
+ * close its name, kind, and site, which come from the addresses it wrote. It
+ * never hands a session's page to the person. Whether a
  * session is away, or has ended, is the page's, the person's, or the browser's
  * doing, so the main agent learns it only by asking where the session is, under
  * the session's label. It never sees a page.
@@ -12,7 +12,6 @@ import type { JSONSchema } from "@commonfabric/api";
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 
 import {
-  BROWSER_HOST_HANDOFF_REASONS,
   BROWSER_HOST_LOAD_STATES,
   BROWSER_HOST_SESSION_KINDS,
   BROWSER_HOST_SIGN_IN_SOURCES,
@@ -20,8 +19,6 @@ import {
   type BrowserHostSessionKind,
 } from "../contracts/browser-host.ts";
 import {
-  type BlindActionDeps,
-  performHandOff,
   performSessionClose,
   performSessionOpen,
   performSignIn,
@@ -41,7 +38,6 @@ export interface BrowserSessionsToolInput {
   session?: string;
   loadState?: string;
   from?: string;
-  reason?: string;
   purpose?: string;
 }
 
@@ -67,7 +63,6 @@ export type BrowserSessionsToolOutput =
     /** For `locate`: the committed address, as a URL reference. */
     urlRef?: string;
     signIn?: { handoff?: "done" | "declined" };
-    handOff?: { handoff?: "done" | "declined" };
     cfc?: { observedLabel: IFCLabel };
   }
   | {
@@ -90,7 +85,6 @@ const ACTIONS = [
   "locate",
   "close",
   "sign-in",
-  "hand-off",
 ] as const;
 
 /** The fields each action reads, beyond the action. */
@@ -100,7 +94,6 @@ const ACTION_FIELDS: Record<typeof ACTIONS[number], readonly string[]> = {
   locate: ["session", "loadState"],
   close: ["session"],
   "sign-in": ["session", "from", "purpose"],
-  "hand-off": ["session", "reason", "purpose"],
 };
 
 const INPUT_SCHEMA: JSONSchema = {
@@ -128,8 +121,7 @@ const INPUT_SCHEMA: JSONSchema = {
     },
     session: {
       type: "string",
-      description:
-        "For locate, close, sign-in, and hand-off: the session's name.",
+      description: "For locate, close, and sign-in: the session's name.",
     },
     loadState: {
       type: "string",
@@ -143,16 +135,10 @@ const INPUT_SCHEMA: JSONSchema = {
       description:
         "For sign-in: weaver-profile copies the person's existing sign-in for the site; owner asks the person to sign in first, and waits for them.",
     },
-    reason: {
-      type: "string",
-      enum: [...BROWSER_HOST_HANDOFF_REASONS],
-      description:
-        "For hand-off: why the person is asked. sign-in: the page wants them signed in; one-time-code: it wants a code sent to them; challenge: it wants a person to prove they are one; choice: the next step is theirs, as paying is.",
-    },
     purpose: {
       type: "string",
       description:
-        "For sign-in, for hand-off, and for opening a locked-down session: what it is for, which the consent and checker agents judge.",
+        "For sign-in, and for opening a locked-down session: what it is for, which the consent and checker agents judge.",
     },
   },
   required: ["action"],
@@ -168,7 +154,7 @@ export const browserSessionsTool: HarnessToolDefinition<
     toolId: "browser_sessions",
     title: "Browser Sessions",
     description:
-      "Manage this run's browser sessions, which you never see: open one (read-only, which keeps nothing and may visit any site, or locked-down, bound to one https site and able to hold the person's sign-in), list them, locate one (where its page is, and whether it is away from its site), close one, sign a locked-down one in, or hand a locked-down one's page to the person and wait for them. Opening a locked-down session, signing one in, and handing one off are checked by agents before they happen, and sessions open and close only while you hold nothing of the person's accounts and nothing released to a site. Hand a session to an agent with ask_agent.",
+      "Manage this run's browser sessions, which you never see: open one (read-only, which keeps nothing and may visit any site, or locked-down, bound to one https site and able to hold the person's sign-in), list them, locate one (where its page is, and whether it is away from its site), close one, or sign a locked-down one in. Opening a locked-down session and signing one in are checked by agents before they happen, and sessions open and close only while you hold nothing of the person's accounts and nothing released to a site. Hand a session to an agent with ask_agent.",
     effectClass: "side-effect",
     inputSchema: INPUT_SCHEMA,
     tags: ["browser", "browsing"],
@@ -416,56 +402,42 @@ export const browserSessionsTool: HarnessToolDefinition<
             outcome.confidentiality,
           );
       }
-      case "sign-in":
-      case "hand-off": {
+      case "sign-in": {
         const { session, purpose } = input;
         if (
           session === undefined || typeof purpose !== "string" ||
           purpose.trim() === ""
         ) {
-          return refuse(`${action} requires a session and a purpose`);
+          return refuse("sign-in requires a session and a purpose");
         }
         const from = BROWSER_HOST_SIGN_IN_SOURCES.find((known) =>
           known === input.from
         );
-        const reason = BROWSER_HOST_HANDOFF_REASONS.find((known) =>
-          known === input.reason
-        );
-        const perform = from !== undefined
-          ? (deps: BlindActionDeps) =>
-            performSignIn(deps, { session, from, purpose })
-          : reason !== undefined
-          ? (deps: BlindActionDeps) =>
-            performHandOff(deps, { session, reason, purpose })
-          : undefined;
-        if (perform === undefined) {
-          return refuse(
-            action === "sign-in"
-              ? "sign-in requires from, weaver-profile or owner"
-              : `hand-off requires a reason: ${
-                BROWSER_HOST_HANDOFF_REASONS.join(", ")
-              }`,
-          );
+        if (from === undefined) {
+          return refuse("sign-in requires from, weaver-profile or owner");
         }
         const deps = browsingActionDeps(context, access, true);
         if (deps.error !== undefined) {
           return refuse(deps.error, "not_allowed");
         }
-        const outcome = await perform(deps.deps);
+        const outcome = await performSignIn(deps.deps, {
+          session,
+          from,
+          purpose,
+        });
         if (outcome.outcome !== "performed") {
           return browsingRefusalOutput(sessions, outputId, outcome);
         }
         const { handoff, confidentiality } = outcome;
-        const ended = handoff !== undefined ? { handoff } : {};
         return fits(confidentiality)
           ? {
             outputId,
             status: "ok",
-            ...(action === "sign-in" ? { signIn: ended } : { handOff: ended }),
+            signIn: handoff !== undefined ? { handoff } : {},
             cfc: { observedLabel: browsingInertLabel(confidentiality) },
           }
           : above(
-            `the ${action} ran, but your ceiling does not admit what decided it`,
+            "the sign-in ran, but your ceiling does not admit what decided it",
             confidentiality,
           );
       }

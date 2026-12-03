@@ -282,11 +282,6 @@ export const planSessionOperation = (
         }
         : { error: `${action} takes a value; this tool takes no handle` };
     }
-    case "handoff":
-      return {
-        error:
-          "a read-only session is never handed to the person: it holds no sign-in, and must not come to",
-      };
     default:
       return { operation: call };
   }
@@ -314,8 +309,8 @@ const READS: ReadonlySet<BrowserHostPageOperation["action"]> = new Set([
  * subagent owes, records what the result reported, which is what that answer
  * may name.
  *
- * The call waits for the host however long it takes, since a hand-off waits
- * for the person, and ends early only when the run's signal aborts.
+ * The call waits for the host however long it takes, and ends early only when
+ * the run's signal aborts.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performOnSession = async (

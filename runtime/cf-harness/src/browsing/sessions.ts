@@ -163,11 +163,15 @@ export class BrowsingSessions {
   #record: BrowsingScopeRecord;
 
   /**
-   * The operation that asks the person to act in each session, until it ends.
+   * The `sign-in` from `owner` that asks the person to sign in to each
+   * session's site, until it ends.
    */
   #asked = new Map<string, Promise<unknown>>();
 
-  /** What the person declined in this run, with the labels of their answers. */
+  /**
+   * The sites where the person declined to sign in in this run, with the
+   * labels of their answers.
+   */
   #declined = new Map<string, readonly CfcConfClause[]>();
   #task: BrowsingTask;
 
@@ -318,7 +322,7 @@ export class BrowsingSessions {
     if (this.#asked.has(session)) {
       return {
         status: "failed",
-        message: "the person has been asked to act in the session",
+        message: "the person has been asked to sign in to the session's site",
       };
     }
     const sent = this.#host.perform(
@@ -331,7 +335,9 @@ export class BrowsingSessions {
       },
       signal,
     );
-    if (asksThePerson(operation)) this.#asked.set(session, sent);
+    if (operation.action === "sign-in" && operation.from === "owner") {
+      this.#asked.set(session, sent);
+    }
     let result: BrowserHostResult<O>;
     try {
       result = await sent;
@@ -529,24 +535,20 @@ export class BrowsingSessions {
   }
 
   /**
-   * Records that the person, whose answer is labeled `confidentiality`, declined
-   * a request of `kind` on `site`.
+   * Records that the person, whose answer is labeled `confidentiality`,
+   * declined to sign in to `site` when asked.
    */
   // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
-  noteDeclined(
-    kind: string,
-    site: string,
-    confidentiality: readonly CfcConfClause[],
-  ): void {
-    this.#declined.set(`${kind} ${site}`, confidentiality);
+  noteDeclined(site: string, confidentiality: readonly CfcConfClause[]): void {
+    this.#declined.set(site, confidentiality);
   }
 
   /**
-   * The label of the person's answer, when they declined a request of `kind`
-   * on `site` in this run.
+   * The label of the person's answer, when they declined to sign in to `site`
+   * in this run.
    */
-  declined(kind: string, site: string): readonly CfcConfClause[] | undefined {
-    return this.#declined.get(`${kind} ${site}`);
+  declined(site: string): readonly CfcConfClause[] | undefined {
+    return this.#declined.get(site);
   }
 
   /** Records `receipt` for the person to inspect. */
@@ -581,11 +583,6 @@ export class BrowsingSessions {
     });
   }
 }
-
-/** Whether `operation` asks the person to do something, and waits for them. */
-export const asksThePerson = (operation: BrowserHostOperation): boolean =>
-  operation.action === "handoff" ||
-  (operation.action === "sign-in" && operation.from === "owner");
 
 /** Helper for {@link BrowsingSessions}, which describes a session just found. */
 const newRecord = (

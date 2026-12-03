@@ -38,6 +38,7 @@ import {
   RELEASE_DECIDED,
 } from "../../src/browsing/declassifiers.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
+import { browserSessionsTool } from "../../src/tools/browser-sessions.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { startCommandHost } from "../support/command-host.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "../browsing/fake-browser-host.ts";
@@ -1129,10 +1130,62 @@ describe("browsing tools", () => {
       ]);
     });
 
+    it("signs no session in without a session, a known source, or a purpose, or for any agent but the main one", async () => {
+      const engine = engineFor(main());
+      engine.setBrowsingAgentRunner(passing);
+      const shop = await open("locked-down", `${SHOP}/`);
+      const signIn = { session: shop, from: "owner", purpose: "see my orders" };
+      const { session: _session, ...noSession } = signIn;
+      const { from: _from, ...noSource } = signIn;
+      const { purpose: _purpose, ...noPurpose } = signIn;
+      const refusals = [];
+      for (
+        const input of [
+          noSession,
+          noPurpose,
+          { ...signIn, purpose: " " },
+          { ...signIn, purpose: 5 as never },
+          noSource,
+          { ...signIn, from: "the person's password manager" },
+        ]
+      ) {
+        refusals.push(
+          (await engine.invokeBuiltinTool("browser_sessions", {
+            action: "sign-in",
+            ...input,
+          })).output,
+        );
+      }
+      const elsewhere = (await engineFor(loggedIn(shop)).invokeBuiltinTool(
+        "browser_sessions",
+        { action: "sign-in", ...signIn },
+      )).output;
+      const performed = (await engine.invokeBuiltinTool("browser_sessions", {
+        action: "sign-in",
+        ...signIn,
+      })).output;
+
+      expect(refusals).toEqual(
+        [
+          ...Array(4).fill("sign-in requires a session and a purpose"),
+          ...Array(2).fill("sign-in requires from, weaver-profile or owner"),
+        ].map((message) =>
+          expect.objectContaining({
+            status: "error",
+            code: "invalid_input",
+            message,
+          })
+        ),
+      );
+      expect(elsewhere).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(performed).toMatchObject({ status: "ok" });
+      expect(host.actionsOn(shop)).toEqual(["session-open", "sign-in"]);
+    });
+
     for (const ended of ["done", "declined"] as const) {
-      it(`hands a page to the person through the checks, and says they ended it as ${ended}`, async () => {
+      it(`asks the person to sign in through the checks, and says they ended it as ${ended}`, async () => {
         host = new FakeBrowserHost({ touched: false });
-        host.setHandoffEnds(ended);
+        host.setSignInEnds(ended);
         sessions = scope();
         const engine = engineFor(main());
         const asked: string[] = [];
@@ -1143,15 +1196,15 @@ describe("browsing tools", () => {
         const shop = await open("locked-down", `${SHOP}/`);
 
         const output = (await engine.invokeBuiltinTool("browser_sessions", {
-          action: "hand-off",
+          action: "sign-in",
           session: shop,
-          reason: "choice",
-          purpose: "pay for the socks",
+          from: "owner",
+          purpose: "see my orders",
         })).output;
 
         expect(output).toMatchObject({
           status: "ok",
-          handOff: { handoff: ended },
+          signIn: { handoff: ended },
           cfc: {
             observedLabel: {
               confidentiality: expect.arrayContaining([
@@ -1160,7 +1213,6 @@ describe("browsing tools", () => {
             },
           },
         });
-        expect(output).not.toHaveProperty("signIn");
         expect(asked).toEqual([
           "consent-checker",
           "goal",
@@ -1168,51 +1220,58 @@ describe("browsing tools", () => {
           "side-effect",
         ]);
         expect(host.operationsOn(shop).at(-1)).toEqual({
-          action: "handoff",
-          reason: "choice",
+          action: "sign-in",
+          from: "owner",
         });
       });
     }
 
-    it("hands no page over for a reason of the agent's own, without a session, a reason, or a purpose, or from any agent but the main one", async () => {
+    it("offers no hand-off of a session's page to the person, and refuses a request for one", async () => {
       const engine = engineFor(main());
       engine.setBrowsingAgentRunner(passing);
       const shop = await open("locked-down", `${SHOP}/`);
-      const handOff = { session: shop, reason: "choice", purpose: "pay" };
-      const { session: _session, ...noSession } = handOff;
-      const { reason: _reason, ...noReason } = handOff;
-      const { purpose: _purpose, ...noPurpose } = handOff;
-      for (
-        const input of [
-          { ...handOff, reason: "enter your password" },
-          noSession,
-          noReason,
-          noPurpose,
-          { ...handOff, purpose: " " },
-          { ...handOff, purpose: 5 as never },
-          { ...handOff, from: "owner" },
-        ]
-      ) {
-        expect(
-          (await engine.invokeBuiltinTool("browser_sessions", {
-            action: "hand-off",
-            ...input,
-          })).output,
-        ).toMatchObject({ status: "error", code: "invalid_input" });
-      }
-      const elsewhere = (await engineFor(loggedIn(shop)).invokeBuiltinTool(
-        "browser_sessions",
-        { action: "hand-off", ...handOff },
-      )).output;
+      const recorded = receipts.length;
+      const { inputSchema } = browserSessionsTool.descriptor;
+      const handOff = (input: Record<string, unknown>) =>
+        engine.invokeBuiltinTool("browser_sessions", input);
+      const asked = await handOff({
+        action: "hand-off",
+        session: shop,
+        reason: "choice",
+        purpose: "pay for the socks",
+      });
+      const signInWithReason = await handOff({
+        action: "sign-in",
+        session: shop,
+        from: "owner",
+        reason: "choice",
+        purpose: "pay for the socks",
+      });
 
-      expect(elsewhere).toMatchObject({ status: "error", code: "not_allowed" });
-      expect(host.actionsOn(shop)).not.toContain("handoff");
+      expect(inputSchema).toMatchObject({
+        properties: {
+          action: { enum: ["open", "list", "locate", "close", "sign-in"] },
+        },
+      });
+      expect(inputSchema).not.toHaveProperty("properties.reason");
+      expect(asked.output).toMatchObject({
+        status: "error",
+        code: "invalid_input",
+        message: "action must be one of: open, list, locate, close, sign-in",
+      });
+      expect(signInWithReason.output).toMatchObject({
+        status: "error",
+        code: "invalid_input",
+        message: "reason does not apply to sign-in",
+      });
+      expect(host.actionsOn(shop)).toEqual(["session-open"]);
+      expect(receipts).toHaveLength(recorded);
     });
 
     describe("while the person is asked to act in a session", () => {
       let shop: string;
       let person: { answer: () => void };
-      let handOff: Promise<{ output: unknown }>;
+      let signIn: Promise<{ output: unknown }>;
 
       /**
        * Starts each way in which a logged-in agent uses the session, then reads
@@ -1249,11 +1308,11 @@ describe("browsing tools", () => {
         person = waiting;
         const engine = engineFor(main());
         engine.setBrowsingAgentRunner(passing);
-        handOff = engine.invokeBuiltinTool("browser_sessions", {
-          action: "hand-off",
+        signIn = engine.invokeBuiltinTool("browser_sessions", {
+          action: "sign-in",
           session: shop,
-          reason: "choice",
-          purpose: "pay for the socks",
+          from: "owner",
+          purpose: "see my orders",
         });
         await waiting.asked;
       });
@@ -1264,14 +1323,14 @@ describe("browsing tools", () => {
         host.setText(shop, "Order placed");
         person.answer();
 
-        expect((await handOff).output).toMatchObject({ status: "ok" });
+        expect((await signIn).output).toMatchObject({ status: "ok" });
         expect((await using.snapshot).output).toMatchObject({
           status: "ok",
           output: "Order placed",
         });
         expect((await using.scroll).output).toMatchObject({ status: "ok" });
         expect((await using.describe).output).toMatchObject({ status: "ok" });
-        expect(during.at(-1)).toBe("handoff");
+        expect(during.at(-1)).toBe("sign-in");
         expect(host.actionsOn(shop).slice(during.length).toSorted()).toEqual(
           Object.keys(using).toSorted(),
         );
@@ -1280,9 +1339,10 @@ describe("browsing tools", () => {
       it("shows it nothing that the person's state on another site is then in", async () => {
         const using = await uses();
         host.setFrames(shop, ["https://pay.example"]);
+        host.touch(shop, ["https://pay.example"]);
         person.answer();
 
-        await handOff;
+        await signIn;
         for (const name of ["snapshot", "scroll"]) {
           expect((await using[name]).output).toMatchObject({
             status: "error",
@@ -1292,7 +1352,7 @@ describe("browsing tools", () => {
         expect((await using.describe).output).toMatchObject({
           status: "error",
         });
-        expect(host.actionsOn(shop).at(-1)).toBe("handoff");
+        expect(host.actionsOn(shop).at(-1)).toBe("sign-in");
       });
 
       it("scrolls no page that has not then loaded over verified TLS", async () => {
@@ -1300,7 +1360,7 @@ describe("browsing tools", () => {
         host.setTls(shop, false);
         person.answer();
 
-        await handOff;
+        await signIn;
         const [snapshot, scroll, described] = await Promise.all([
           using.snapshot,
           using.scroll,

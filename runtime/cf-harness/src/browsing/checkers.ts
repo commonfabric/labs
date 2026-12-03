@@ -83,6 +83,19 @@ export const browsingActionTier = (
     : "elevated";
 };
 
+/**
+ * Whether an agent may enter no value into `element`, as the page marks it: a
+ * password field, by its type or its `autocomplete`, or a field for card
+ * details, or any field of a form that has one, by the `cc-` tokens of
+ * `autocomplete`.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const browsingRefusesValue = (element: BrowserHostElement): boolean =>
+  element.inputType?.toLowerCase() === "password" || element.formHas.card ||
+  /(^|\s)(current-password|new-password|cc-[a-z-]+)(\s|$)/i.test(
+    element.autocomplete ?? "",
+  );
+
 /** The checkers an action of `tier` gets. */
 export const browsingCheckersFor = (
   tier: BrowsingActionTier,

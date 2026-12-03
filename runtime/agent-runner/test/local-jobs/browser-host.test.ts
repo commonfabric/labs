@@ -315,7 +315,7 @@ describe("LocalJobBrowserHost", () => {
       );
       const delivered = host.perform({
         session: "b",
-        operation: { action: "handoff", reason: "sign-in" },
+        operation: { action: "sign-in", from: "owner" },
       });
       const unnamed = host.perform({ operation: { action: "reload" } });
       await stream.next();
@@ -412,7 +412,7 @@ describe("LocalJobBrowserHost", () => {
       const stream = reader(host.attach());
       const slow = host.perform({
         session: "a",
-        operation: { action: "handoff", reason: "sign-in" },
+        operation: { action: "sign-in", from: "owner" },
       });
       const fast = host.perform({
         session: "b",
@@ -424,8 +424,13 @@ describe("LocalJobBrowserHost", () => {
       expect(host.acceptResult("2", NAMED_OK)).toBe("accepted");
       expect(await fast).toEqual(NAMED_OK);
       expect(await settled(slow)).toBe(false);
-      host.acceptResult("1", { ...NAMED_OK, handoff: "done" });
-      expect(await slow).toEqual({ ...NAMED_OK, handoff: "done" });
+      const signedIn = {
+        ...NAMED_OK,
+        signIn: { copied: 2 },
+        handoff: "done",
+      } as const;
+      host.acceptResult("1", signedIn);
+      expect(await slow).toEqual(signedIn);
       await stream.cancel();
     });
 

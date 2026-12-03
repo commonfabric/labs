@@ -7,7 +7,6 @@ import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
 import {
   type BlindActionDeps,
   performBlindAction,
-  performHandOff,
   performSessionClose,
   performSessionOpen,
   performSignIn,
@@ -720,6 +719,82 @@ describe("actions", () => {
         expect(checkersAsked()).toEqual([]);
         expect(host.actionsOn(shop)).toEqual(["session-open", "describe"]);
       });
+
+      describe("a field the page marks as a password or card field", () => {
+        const NO_FORM = { password: false, oneTimeCode: false, card: false };
+        const fields = {
+          "@e5": { ...EMAIL_FIELD, inputType: "password", name: "Password" },
+          "@e6": {
+            ...EMAIL_FIELD,
+            inputType: "text",
+            autocomplete: "current-password",
+          },
+          "@e7": {
+            ...EMAIL_FIELD,
+            autocomplete: "section-pay billing cc-number",
+          },
+          "@e8": { ...EMAIL_FIELD, formHas: { ...NO_FORM, card: true } },
+          "@e9": { ...EMAIL_FIELD, formHas: { ...NO_FORM, password: true } },
+        };
+        const enter = (
+          ref: keyof typeof fields,
+          action: "fill" | "type" | "select" = "fill",
+        ) =>
+          performBlindAction(deps(), {
+            action,
+            session: shop,
+            node: nodeOn(shop, ref),
+            value: { kind: "composed", text: "4111 1111 1111 1111" },
+            goal: "pay for the socks",
+          });
+
+        beforeEach(() => {
+          for (const [ref, element] of Object.entries(fields)) {
+            host.setElement(shop, ref, element);
+          }
+        });
+
+        it("refuses a value entered into a password field, a card field, or any field of a form with a card field, and runs no checker", async () => {
+          const outcomes = [
+            await enter("@e5"),
+            await enter("@e6", "type"),
+            await enter("@e7"),
+            await enter("@e8", "select"),
+          ];
+
+          for (const outcome of outcomes) {
+            expect(outcome).toMatchObject({
+              outcome: "refused",
+              step: "describe",
+              reason: expect.stringContaining("password field"),
+            });
+          }
+          expect(checkersAsked()).toEqual([]);
+          expect(host.actionsOn(shop).filter((action) => action !== "describe"))
+            .toEqual(["session-open"]);
+          expect(
+            receipts.map((receipt) =>
+              receipt.type === "action" && receipt.refusedAt
+            ),
+          )
+            .toEqual(Array(4).fill("describe"));
+        });
+
+        it("enters a value into a field of a form with a password field, and clicks in a form with a card field", async () => {
+          const username = await enter("@e9");
+          const click = await performBlindAction(deps(), {
+            action: "click",
+            session: shop,
+            node: nodeOn(shop, "@e8"),
+            goal: "choose to pay by card",
+          });
+
+          expect(username).toMatchObject({ outcome: "performed" });
+          expect(click).toMatchObject({ outcome: "performed" });
+          expect(host.actionsOn(shop).filter((action) => action !== "describe"))
+            .toEqual(["session-open", "fill", "click"]);
+        });
+      });
     });
 
     describe("checkers", () => {
@@ -976,21 +1051,21 @@ describe("actions", () => {
     });
   });
 
-  describe("performHandOff()", () => {
-    const handOff = (
+  describe("performSignIn() from the owner", () => {
+    const signIn = (
       session: string,
       overrides: Partial<BlindActionDeps> = {},
     ) =>
-      performHandOff(deps(overrides), {
+      performSignIn(deps(overrides), {
         session,
-        reason: "choice",
-        purpose: "pay for the socks",
+        from: "owner",
+        purpose: "check my order",
       });
 
     for (const ended of ["done", "declined"] as const) {
       it(`asks the person once consent and every checker of an elevated action agree, and says they ended it as ${ended}`, async () => {
-        host.setHandoffEnds(ended);
-        const outcome = await handOff(shop);
+        host.setSignInEnds(ended);
+        const outcome = await signIn(shop);
 
         expect(outcome).toMatchObject({
           outcome: "performed",
@@ -1008,21 +1083,15 @@ describe("actions", () => {
         ]);
         expect(checkersAsked()).toEqual(["goal", "scam", "side-effect"]);
         for (const { question } of asked) {
-          expect(question).toContain(
-            `have the person act on ${SHOP} (choice) to pay for the socks`,
-          );
+          expect(question).toContain(`sign in to ${SHOP} to check my order`);
         }
-        expect(host.operationsOn(shop).at(-1)).toEqual({
-          action: "handoff",
-          reason: "choice",
-        });
         expect(receipts).toEqual([expect.objectContaining({
           type: "action",
           session: shop,
           site: SHOP,
-          action: "hand-off",
-          reason: "choice",
-          goal: `have the person act on ${SHOP} (choice) to pay for the socks`,
+          action: "sign-in",
+          from: "owner",
+          goal: `sign in to ${SHOP} to check my order`,
           tier: "elevated",
           verdicts: [
             { by: "consent", verdict: true },
@@ -1035,6 +1104,7 @@ describe("actions", () => {
           proposalDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
           actionDigest: expect.stringMatching(/^[0-9a-f]{64}$/),
         })]);
+        expect(receipts[0]).not.toHaveProperty("reason");
       });
     }
 
@@ -1045,12 +1115,12 @@ describe("actions", () => {
       const held = () => sessions.sessionLabelOf(quiet);
       const before = held();
       verdicts.consent = false;
-      await handOff(quiet);
+      await signIn(quiet);
       const unconsented = held();
       verdicts.consent = true;
       verdicts.scam = true;
       const during: (readonly CfcConfClause[])[] = [];
-      await handOff(quiet, {
+      await signIn(quiet, {
         runAgent: (spec) => {
           if (spec.role === "checker") during.push(held());
           return runAgent(spec);
@@ -1071,22 +1141,22 @@ describe("actions", () => {
       const web = await open("read-only", "https://news.example/");
       const outcomes = [];
       verdicts.consent = false;
-      outcomes.push(await handOff(shop));
+      outcomes.push(await signIn(shop));
       verdicts.consent = true;
       verdicts["side-effect"] = true;
-      outcomes.push(await handOff(shop));
+      outcomes.push(await signIn(shop));
       verdicts["side-effect"] = false;
       outcomes.push(
-        await handOff(shop, {
+        await signIn(shop, {
           pcConfidentiality: [
             webAccountDataAtom(PERSON, "https://bank.example"),
           ],
         }),
       );
-      outcomes.push(await handOff(web));
+      outcomes.push(await signIn(web));
       host.setAway(shop, "https://pay.example");
       await sessions.perform(shop, { action: "get", kind: "url" });
-      outcomes.push(await handOff(shop));
+      outcomes.push(await signIn(shop));
 
       expect(outcomes.map((outcome) => "step" in outcome && outcome.step))
         .toEqual([
@@ -1097,19 +1167,20 @@ describe("actions", () => {
           "code-checks",
         ]);
       expect(
-        host.requests.filter(({ operation }) => operation.action === "handoff"),
+        host.requests.filter(({ operation }) => operation.action === "sign-in"),
       ).toEqual([]);
       expect(
         receipts.map((receipt) =>
           receipt.type === "action" && [receipt.action, receipt.outcome]
         ),
-      ).toEqual(outcomes.map(() => ["hand-off", "refused"]));
+      ).toEqual(outcomes.map(() => ["sign-in", "refused"]));
     });
 
-    it("leaves a page with another site's frame to no checker, so that no hand-off or other checked action follows on it", async () => {
+    it("leaves a page with another site's frame the person used to no checker, so that no sign-in or other checked action follows on it", async () => {
       host.setFrames(shop, ["https://pay.example"]);
-      const first = await handOff(shop);
-      const again = await handOff(shop);
+      host.touch(shop, ["https://pay.example"]);
+      const first = await signIn(shop);
+      const again = await signIn(shop);
       host.setFrames(shop, []);
       await performBlindAction(deps(), {
         action: "open",
@@ -1117,33 +1188,29 @@ describe("actions", () => {
         url: { address: `${SHOP}/orders` },
         goal: "see the order",
       });
-      const elsewhere = await handOff(shop);
+      const elsewhere = await signIn(shop);
 
       expect(first).toMatchObject({ outcome: "performed" });
       expect(again).toMatchObject({ outcome: "refused", step: "checkers" });
       expect(elsewhere).toMatchObject({ outcome: "performed" });
     });
 
-    for (const step of ["handoff", "sign-in"] as const) {
-      it(`takes no ${step} on a page that lost its verified TLS while the checkers ran`, async () => {
-        const overrides: Partial<BlindActionDeps> = {
-          pcConfidentiality: [webAccountDataAtom(PERSON, SHOP)],
-          runAgent: async (spec) => {
-            if (spec.role === "checker") {
-              host.setTls(shop, false);
-              await sessions.perform(shop, { action: "get", kind: "title" });
-            }
-            return runAgent(spec);
-          },
-        };
+    for (const from of ["owner", "weaver-profile"] as const) {
+      it(`takes no sign-in from ${from} on a page that lost its verified TLS while the checkers ran`, async () => {
         await sessions.perform(shop, { action: "get", kind: "title" });
-        const outcome = step === "handoff"
-          ? await handOff(shop, overrides)
-          : await performSignIn(deps(overrides), {
-            session: shop,
-            from: "weaver-profile",
-            purpose: "check my order",
-          });
+        const outcome = await performSignIn(
+          deps({
+            pcConfidentiality: [webAccountDataAtom(PERSON, SHOP)],
+            runAgent: async (spec) => {
+              if (spec.role === "checker") {
+                host.setTls(shop, false);
+                await sessions.perform(shop, { action: "get", kind: "title" });
+              }
+              return runAgent(spec);
+            },
+          }),
+          { session: shop, from, purpose: "check my order" },
+        );
 
         expect(outcome).toMatchObject({
           outcome: "refused",
@@ -1151,189 +1218,175 @@ describe("actions", () => {
           confidentiality: expect.arrayContaining(READ_BY_CHECKER),
         });
         expect(checkersAsked()).toEqual(["goal", "scam", "side-effect"]);
-        expect(host.actionsOn(shop)).not.toContain(step);
+        expect(host.actionsOn(shop)).not.toContain("sign-in");
       });
     }
 
     it("reports the host's refusal, and records it", async () => {
-      host.refuseNext("handoff", { status: "failed", message: "withdrawn" });
+      host.refuseNext("sign-in", { status: "failed", message: "withdrawn" });
 
-      expect(await handOff(shop)).toMatchObject({
+      expect(await signIn(shop)).toMatchObject({
         outcome: "failed",
         code: "failed",
         confidentiality: expect.arrayContaining(READ_BY_CHECKER),
       });
       expect(receipts.at(-1)).not.toHaveProperty("handoff");
       expect(receipts.at(-1)).toMatchObject({
-        action: "hand-off",
+        action: "sign-in",
         outcome: "failed",
       });
     });
   });
 
   describe("a request that asks the person", () => {
-    const kinds = {
-      "hand-off": (session: string, overrides: Partial<BlindActionDeps> = {}) =>
-        performHandOff(deps(overrides), {
-          session,
-          reason: "choice",
-          purpose: "pay for the socks",
-        }),
-      "sign-in": (session: string, overrides: Partial<BlindActionDeps> = {}) =>
-        performSignIn(deps(overrides), {
-          session,
-          from: "owner",
-          purpose: "check my order",
-        }),
-    };
+    const ask = (session: string, overrides: Partial<BlindActionDeps> = {}) =>
+      performSignIn(deps(overrides), {
+        session,
+        from: "owner",
+        purpose: "check my order",
+      });
     const asksOf = () =>
-      host.requests.filter(({ operation }) =>
-        operation.action === "handoff" || operation.action === "sign-in"
-      );
+      host.requests.filter(({ operation }) => operation.action === "sign-in");
 
-    for (const [kind, ask] of Object.entries(kinds)) {
-      it(`keeps every agent off the session until they answer a ${kind}, and off no other`, async () => {
-        const other = await open("locked-down", "https://bank.example/");
-        const person = host.keepPersonWaiting();
-        const requests = host.requests.length;
-        const waiting = ask(shop);
-        await person.asked;
-        const meanwhile = [
-          await sessions.perform(shop, {
-            action: "snapshot",
-            interactive: true,
-          }),
-          await sessions.perform(shop, { action: "get", kind: "url" }),
-          await sessions.perform(shop, { action: "session-close" }),
-        ];
-        const elsewhere = await sessions.perform(other, {
+    it(`keeps every agent off the session until they answer a sign-in, and off no other`, async () => {
+      const other = await open("locked-down", "https://bank.example/");
+      const person = host.keepPersonWaiting();
+      const requests = host.requests.length;
+      const waiting = ask(shop);
+      await person.asked;
+      const meanwhile = [
+        await sessions.perform(shop, {
           action: "snapshot",
           interactive: true,
-        });
-        const sent = host.requests.slice(requests).map(({ session }) =>
-          session
-        );
-        person.answer();
-        const outcome = await waiting;
-        const after = await sessions.perform(shop, {
-          action: "snapshot",
-          interactive: true,
-        });
-
-        expect(meanwhile.map(({ status }) => status))
-          .toEqual(["failed", "failed", "failed"]);
-        expect(sessions.session(shop)).toBeDefined();
-        expect(elsewhere.status).toBe("ok");
-        expect(sent).toEqual([shop, other]);
-        expect(outcome).toMatchObject({ outcome: "performed" });
-        expect(after.status).toBe("ok");
+        }),
+        await sessions.perform(shop, { action: "get", kind: "url" }),
+        await sessions.perform(shop, { action: "session-close" }),
+      ];
+      const elsewhere = await sessions.perform(other, {
+        action: "snapshot",
+        interactive: true,
+      });
+      const sent = host.requests.slice(requests).map(({ session }) => session);
+      person.answer();
+      const outcome = await waiting;
+      const after = await sessions.perform(shop, {
+        action: "snapshot",
+        interactive: true,
       });
 
-      it(`ends, for a ${kind}, with the run, and leaves the session to be used`, async () => {
-        const abort = new AbortController();
-        const person = host.keepPersonWaiting();
-        const waiting = ask(shop, { signal: abort.signal });
-        await person.asked;
-        abort.abort(new Error("withdrawn"));
+      expect(meanwhile.map(({ status }) => status))
+        .toEqual(["failed", "failed", "failed"]);
+      expect(sessions.session(shop)).toBeDefined();
+      expect(elsewhere.status).toBe("ok");
+      expect(sent).toEqual([shop, other]);
+      expect(outcome).toMatchObject({ outcome: "performed" });
+      expect(after.status).toBe("ok");
+    });
 
-        await expect(waiting).rejects.toThrow("withdrawn");
-        expect(receipts.at(-1)).toMatchObject({
-          action: kind,
-          outcome: "failed",
-        });
-        expect(receipts.at(-1)).not.toHaveProperty("handoff");
-        expect(
-          (await sessions.perform(shop, { action: "get", kind: "title" }))
-            .status,
-        ).toBe("ok");
+    it(`ends, for a sign-in, with the run, and leaves the session to be used`, async () => {
+      const abort = new AbortController();
+      const person = host.keepPersonWaiting();
+      const waiting = ask(shop, { signal: abort.signal });
+      await person.asked;
+      abort.abort(new Error("withdrawn"));
+
+      await expect(waiting).rejects.toThrow("withdrawn");
+      expect(receipts.at(-1)).toMatchObject({
+        action: "sign-in",
+        outcome: "failed",
       });
+      expect(receipts.at(-1)).not.toHaveProperty("handoff");
+      expect(
+        (await sessions.perform(shop, { action: "get", kind: "title" }))
+          .status,
+      ).toBe("ok");
+    });
 
-      it(`is not made again for the site, on any session of it, once they declined a ${kind}`, async () => {
-        const again = await open("locked-down", `${SHOP}/orders`);
-        const bank = await open("locked-down", "https://bank.example/");
-        host.setHandoffEnds("declined");
-        const declined = await ask(shop);
-        host.setHandoffEnds("done");
-        const asks = asksOf().length;
-        const judged = asked.length;
-        const refused = [await ask(shop), await ask(again)];
+    it(`is not made again for the site, on any session of it, once they declined a sign-in`, async () => {
+      const again = await open("locked-down", `${SHOP}/orders`);
+      const bank = await open("locked-down", "https://bank.example/");
+      host.setSignInEnds("declined");
+      const declined = await ask(shop);
+      host.setSignInEnds("done");
+      const asks = asksOf().length;
+      const judged = asked.length;
+      const refused = [await ask(shop), await ask(again)];
 
-        expect(declined).toMatchObject({
-          outcome: "performed",
-          handoff: "declined",
-        });
-        for (const outcome of refused) {
-          expect(outcome).toMatchObject({
-            outcome: "refused",
-            step: "code-checks",
-          });
-        }
-        expect(asksOf().length).toBe(asks);
-        expect(asked.length).toBe(judged);
-        expect(await ask(bank)).toMatchObject({ outcome: "performed" });
-        // Another run asks again.
-        sessions = scope();
-        expect(await ask(await open("locked-down", `${SHOP}/`)))
-          .toMatchObject({ outcome: "performed" });
+      expect(declined).toMatchObject({
+        outcome: "performed",
+        handoff: "declined",
       });
-
-      it(`tells, once they declined a ${kind}, what their answer and the session tell`, async () => {
-        host = new FakeBrowserHost({ touched: false });
-        sessions = scope();
-        shop = await open("locked-down", `${SHOP}/`);
-        const again = await open("locked-down", `${SHOP}/orders`);
-        const bank = await open("locked-down", "https://bank.example/");
-        const [sent] = caveats("https://sent.example");
-        sessions.noteSent(again, [sent]);
-        host.setHandoffEnds("declined");
-        await ask(shop, {
-          runAgent: async (spec) => ({
-            ...await runAgent(spec),
-            ...(spec.role === "checker"
-              ? { confidentiality: [CONNECTOR_CAVEAT] }
-              : {}),
-          }),
-        });
-        const refused = await ask(again);
-        const elsewhere = await ask(bank);
-
-        expect(refused).toMatchObject({ step: "code-checks" });
-        expect(refused.confidentiality).toEqual(
-          expect.arrayContaining([CONNECTOR_CAVEAT, sent]),
-        );
-        expect(elsewhere.confidentiality).not.toContainEqual(CONNECTOR_CAVEAT);
-        expect(elsewhere.confidentiality).not.toContainEqual(sent);
-      });
-
-      it(`is made only once the page has loaded over verified TLS, for a ${kind}`, async () => {
-        host.setTls(shop, false);
-        await sessions.perform(shop, { action: "snapshot", interactive: true });
-        const before = asksOf().length;
-        const unverified = await ask(shop);
-        host.setTls(shop, true);
-        await sessions.perform(shop, { action: "snapshot", interactive: true });
-        const verified = await ask(shop);
-
-        expect(unverified).toMatchObject({
+      for (const outcome of refused) {
+        expect(outcome).toMatchObject({
           outcome: "refused",
           step: "code-checks",
-          reason: expect.stringContaining("verified TLS"),
         });
-        expect(verified).toMatchObject({ outcome: "performed" });
-        expect(asksOf()).toHaveLength(before + 1);
+      }
+      expect(asksOf().length).toBe(asks);
+      expect(asked.length).toBe(judged);
+      expect(await ask(bank)).toMatchObject({ outcome: "performed" });
+      // Another run asks again.
+      sessions = scope();
+      expect(await ask(await open("locked-down", `${SHOP}/`)))
+        .toMatchObject({ outcome: "performed" });
+    });
+
+    it(`tells, once they declined a sign-in, what their answer and the session tell`, async () => {
+      host = new FakeBrowserHost({ touched: false });
+      sessions = scope();
+      shop = await open("locked-down", `${SHOP}/`);
+      const again = await open("locked-down", `${SHOP}/orders`);
+      const bank = await open("locked-down", "https://bank.example/");
+      const [sent] = caveats("https://sent.example");
+      sessions.noteSent(again, [sent]);
+      host.setSignInEnds("declined");
+      await ask(shop, {
+        runAgent: async (spec) => ({
+          ...await runAgent(spec),
+          ...(spec.role === "checker"
+            ? { confidentiality: [CONNECTOR_CAVEAT] }
+            : {}),
+        }),
+      });
+      const refused = await ask(again);
+      const elsewhere = await ask(bank);
+
+      expect(refused).toMatchObject({ step: "code-checks" });
+      expect(refused.confidentiality).toEqual(
+        expect.arrayContaining([CONNECTOR_CAVEAT, sent]),
+      );
+      expect(elsewhere.confidentiality).not.toContainEqual(CONNECTOR_CAVEAT);
+      expect(elsewhere.confidentiality).not.toContainEqual(sent);
+    });
+
+    it(`is made only once the page has loaded over verified TLS, for a sign-in`, async () => {
+      host.setTls(shop, false);
+      await sessions.perform(shop, { action: "snapshot", interactive: true });
+      const before = asksOf().length;
+      const unverified = await ask(shop);
+      host.setTls(shop, true);
+      await sessions.perform(shop, { action: "snapshot", interactive: true });
+      const verified = await ask(shop);
+
+      expect(unverified).toMatchObject({
+        outcome: "refused",
+        step: "code-checks",
+        reason: expect.stringContaining("verified TLS"),
+      });
+      expect(verified).toMatchObject({ outcome: "performed" });
+      expect(asksOf()).toHaveLength(before + 1);
+    });
+
+    it(`is made again after a sign-in they finished, and after a failure`, async () => {
+      host.refuseNext("sign-in", {
+        status: "failed",
+        message: "no",
       });
 
-      it(`is made again after a ${kind} they finished, and after a failure`, async () => {
-        host.refuseNext(kind === "hand-off" ? "handoff" : "sign-in", {
-          status: "failed",
-          message: "no",
-        });
-
-        expect(await ask(shop)).toMatchObject({ outcome: "failed" });
-        expect(await ask(shop)).toMatchObject({ handoff: "done" });
-        expect(await ask(shop)).toMatchObject({ handoff: "done" });
-      });
-    }
+      expect(await ask(shop)).toMatchObject({ outcome: "failed" });
+      expect(await ask(shop)).toMatchObject({ handoff: "done" });
+      expect(await ask(shop)).toMatchObject({ handoff: "done" });
+    });
 
     it("is not one that copies a sign-in the person made", async () => {
       let meanwhile: Promise<{ status: string }> | undefined;
@@ -1369,7 +1422,7 @@ describe("actions", () => {
     });
 
     it("tells the checkers of a sign-in whether the person is asked for it", async () => {
-      await kinds["sign-in"](shop);
+      await ask(shop);
       const owner = asked.find(({ role }) => role === "checker")?.question;
       asked = [];
       await performSignIn(deps(), {
@@ -1388,15 +1441,15 @@ describe("actions", () => {
 
     it("is not made, of two judged at once for a site, once the person declined the other", async () => {
       const again = await open("locked-down", `${SHOP}/orders`);
-      host.setHandoffEnds("declined");
+      host.setSignInEnds("declined");
       const judged = Promise.withResolvers<void>();
-      const second = kinds["hand-off"](again, {
+      const second = ask(again, {
         runAgent: async (spec) => {
           if (spec.role === "checker") await judged.promise;
           return await runAgent(spec);
         },
       });
-      const first = await kinds["hand-off"](shop);
+      const first = await ask(shop);
       judged.resolve();
 
       expect(first).toMatchObject({ handoff: "declined" });
@@ -1407,34 +1460,27 @@ describe("actions", () => {
       expect(asksOf()).toHaveLength(1);
     });
 
-    it("is declined by kind: a declined hand-off leaves a sign-in, and a declined sign-in a hand-off and a copy", async () => {
+    it("is declined for the owner's sign-in alone: a declined one leaves a copy from the profile", async () => {
       const copy = () =>
         performSignIn(deps(), {
           session: shop,
           from: "weaver-profile",
           purpose: "check my order",
         });
-      host.setHandoffEnds("declined");
-      await kinds["hand-off"](shop);
-      expect(await kinds["sign-in"](shop)).toMatchObject({
-        handoff: "declined",
+      host.setSignInEnds("declined");
+      await ask(shop);
+
+      expect(await ask(shop)).toMatchObject({
+        outcome: "refused",
+        step: "code-checks",
       });
       expect(await copy()).toMatchObject({ outcome: "performed" });
-
-      sessions = scope();
-      const fresh = await open("locked-down", `${SHOP}/`);
-      await kinds["sign-in"](fresh);
-      expect(await kinds["hand-off"](fresh)).toMatchObject({
-        handoff: "declined",
-      });
     });
 
     it("reaches the host in no words of an agent", async () => {
-      await kinds["hand-off"](shop);
-      await kinds["sign-in"](shop);
+      await ask(shop);
 
       expect(asksOf().map(({ operation }) => operation)).toEqual([
-        { action: "handoff", reason: "choice" },
         { action: "sign-in", from: "owner" },
       ]);
     });
@@ -1480,8 +1526,6 @@ describe("actions", () => {
           from: "owner",
           purpose: "check my order",
         }),
-      "a hand-off": (d) =>
-        performHandOff(d, { session: shop, reason: "choice", purpose: "pay" }),
     };
 
     beforeEach(async () => {
@@ -1533,22 +1577,22 @@ describe("actions", () => {
       });
     });
 
-    it("is of a hand-off in words that say so", async () => {
-      await actions["a hand-off"](deps());
+    it("is of a sign-in in words that say so", async () => {
+      await actions["a sign-in"](deps());
 
       expect(asked[0].question).toContain(
-        `on ${SHOP}: hand the page to the person to act on (choice)`,
+        `on ${SHOP}: sign-in, from the person, who is asked to sign in`,
       );
       expect(asked[1].question).toContain(
-        "ask the person to act on this page themself (choice), as it stands now. The action is elevated.",
+        "copy the person's sign-in for this site into the session, as it stands now. The action is elevated.",
       );
     });
   });
 
   describe("a run that was stopped", () => {
-    it("leaves a receipt of the hand-off it was waiting on", async () => {
+    it("leaves a receipt of the sign-in it was waiting on", async () => {
       const abort = new AbortController();
-      const waiting = performHandOff(
+      const waiting = performSignIn(
         deps({
           signal: abort.signal,
           runAgent: (spec) => {
@@ -1558,16 +1602,16 @@ describe("actions", () => {
             return runAgent(spec);
           },
         }),
-        { session: shop, reason: "choice", purpose: "pay" },
+        { session: shop, from: "owner", purpose: "check my order" },
       );
 
       await expect(waiting).rejects.toThrow("withdrawn");
       expect(receipts).toEqual([expect.objectContaining({
-        action: "hand-off",
-        reason: "choice",
+        action: "sign-in",
+        from: "owner",
         outcome: "failed",
       })]);
-      expect(host.actionsOn(shop)).not.toContain("handoff");
+      expect(host.actionsOn(shop)).not.toContain("sign-in");
     });
 
     it("sends the host nothing more, even for an action whose checks passed", async () => {

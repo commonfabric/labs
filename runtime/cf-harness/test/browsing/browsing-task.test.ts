@@ -194,5 +194,61 @@ describe("browsing-task", () => {
         expect([words, isBrowsingTask(words, true)]).toEqual([words, false]);
       }
     });
+
+    it("returns `false` for words that hold a payment card number, in a task or in words that follow up a run that browsed, and `true` for the same words without it", () => {
+      for (
+        const [words, card] of [
+          [
+            "buy the blue socks on amazon.com with card ",
+            "4111 1111 1111 1111",
+          ],
+          ["buy socks at amazon.com, paying with ", "4111-1111-1111-1111"],
+          ["buy the lamp on amazon.com: ", "4111 1111 1111 1111 123"],
+          ["book a table at resy.com, card ", "378282246310005"],
+          ["buy the socks on ebay with ", "5555555555554444"],
+          ["buy the socks on ebay with ", "5555.5555.5555.4444"],
+          ["buy the socks on ebay with ", "5555 - 5555 - 5555 - 4444"],
+          ["buy the socks on ebay with ", "5555\n5555\n5555\n4444"],
+          ["buy the socks on ebay with ", "5555\u00a05555\u20135555\u20134444"],
+          ["buy the socks on ebay, size ", "10 4111 1111 1111 1111"],
+          [
+            "buy the socks on ebay with ",
+            "\uff14\uff11\uff11\uff11 1111 1111 1111",
+          ],
+          ["buy the socks on ebay with ", "4111\u22121111\u22121111\u22121111"],
+        ]
+      ) {
+        expect([words, isBrowsingTask(words)]).toEqual([words, true]);
+        expect([card, isBrowsingTask(words + card)]).toEqual([card, false]);
+        expect([card, isBrowsingTask(words + card, true)]).toEqual([
+          card,
+          false,
+        ]);
+      }
+    });
+
+    it("returns `false` for words that complete a payment card number begun in the earlier words, and `true` for words that do not", () => {
+      const earlier = ["wool ones", "buy the socks on ebay with 4111 1111"];
+
+      expect(isBrowsingTask("1111 1111", true, earlier)).toBe(false);
+      expect(isBrowsingTask("1111 1112", true, earlier)).toBe(true);
+      expect(isBrowsingTask("1111 1111", true)).toBe(true);
+    });
+
+    it("returns `true` for words that hold a number of a card's length that fails the Luhn check or starts with no card network's digit, or a shorter one that passes it", () => {
+      for (
+        const words of [
+          "track order 1234567812345678 on amazon.com",
+          "track order 1234-5678-1234-5678 on amazon.com",
+          "track order 1234.5678.1234.5678 on amazon.com",
+          "track order 114-2948571-6619302 on amazon.com",
+          "buy a 1 000 000 000 000 000 dollar coin on ebay",
+          "find flight 4111 1111 1111 on google",
+          "buy 2 pairs of socks on amazon.com, size 10",
+        ]
+      ) {
+        expect([words, isBrowsingTask(words)]).toEqual([words, true]);
+      }
+    });
   });
 });

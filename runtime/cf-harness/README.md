@@ -3779,18 +3779,17 @@ The agents of such a run have fixed roles, and each role's tools are decided in
 code (`src/browsing/`, and the tools named below):
 
 - The **main agent** never sees a page. It opens, lists, locates, closes and
-  signs in sessions, and hands their pages to the person, with
-  `browser_sessions`; asks agents questions with `ask_agent`; acts on a
-  locked-down session with `browser_act`; and searches the person's data for a
-  value to enter on a site with `loom_search_released`. It holds no tool that
-  reads a page, none that reaches the web outside a session, and none that reads
-  the person's data: a run that browses offers only the tools
-  `BROWSING_RUN_TOOL_IDS` (`src/contracts/tool-descriptor.ts`) lists. So it has
-  no shell, script or file tool, since a sandbox with no network still reaches a
-  host's mounted directories and the file queue of its data broker. Of the
-  host's data, it reads only what `loom_search_released` releases. It delegates
-  to no other subagent. A tool result outside the browsing tools that carries
-  the unscreened prompt-injection caveat is withheld from it as
+  signs in sessions with `browser_sessions`; asks agents questions with
+  `ask_agent`; acts on a locked-down session with `browser_act`; and searches
+  the person's data for a value to enter on a site with `loom_search_released`.
+  It holds no tool that reads a page, none that reaches the web outside a
+  session, and none that reads the person's data: a run that browses offers only
+  the tools `BROWSING_RUN_TOOL_IDS` (`src/contracts/tool-descriptor.ts`) lists.
+  So it has no shell, script or file tool, since a sandbox with no network still
+  reaches a host's mounted directories and the file queue of its data broker. Of
+  the host's data, it reads only what `loom_search_released` releases. It
+  delegates to no other subagent. A tool result outside the browsing tools that
+  carries the unscreened prompt-injection caveat is withheld from it as
   `observation_refused`. Among the browsing tools' results, that caveat reaches
   it only beside a site: one a typed answer names, or behind a URL reference, or
   where a session is.
@@ -3870,7 +3869,11 @@ step refused and never why a checker did:
    checkers too, on different model families where the provider offers more than
    one. Every action is elevated except a number or date typed into a plain text
    field, outside any form that has a password, one-time-code or card field, by
-   a main agent that holds nothing released to a site.
+   a main agent that holds nothing released to a site. From the same facts, code
+   refuses a value entered into a password field, or into any field of a form
+   that has a field for card details, as the page marks them (`type="password"`,
+   or an `autocomplete` of `current-password`, `new-password`, or a `cc-`
+   token).
 4. **Checkers.** The checkers run at once. The goal checker passes the action by
    answering true, and the scam and side-effect checkers by answering false.
 
@@ -3878,13 +3881,13 @@ Each action's receipt holds the digests of what the consent checker judged and
 of what the checkers judged, with an identifier no other action shares. No
 action a checker judges is taken on a page no checker may read. A refusal
 carries the label of what decided it: the session's page, or what the checkers
-read. So does an action, sign-in or hand-off that happened, which reports
-nothing of the cookies a sign-in copied. Both are told in words the harness
-fixes, so they drop the injection caveat and are marked `InjectionSafe`. What
-the main agent may not observe it does not learn, not even which step refused:
-it is told only that its ceiling does not admit why, under the label of what it
-may not. An agent that may not observe a session learns nothing else of it, the
-host's refusals included, and the host is not asked.
+read. So does an action or sign-in that happened, which reports nothing of the
+cookies a sign-in copied. Both are told in words the harness fixes, so they drop
+the injection caveat and are marked `InjectionSafe`. What the main agent may not
+observe it does not learn, not even which step refused: it is told only that its
+ceiling does not admit why, under the label of what it may not. An agent that
+may not observe a session learns nothing else of it, the host's refusals
+included, and the host is not asked.
 
 An `open` on the session's site needs the first two steps, and every checker
 when what it sends holds something released to the site, and then not while the
@@ -3894,16 +3897,21 @@ read-only one needs the main agent's context to hold nothing of the person's,
 since the session sends its sites everything the agent knows. A sign-in has no
 target, so it skips the third step and is always elevated; it copies the
 person's cookies and local storage for the site from their own Weaver profile
-(`weaver-profile`), or first asks them to sign in there (`owner`). A hand-off is
-checked as a sign-in is, before the person is asked to act on the page themself,
-for one of the host's reasons (`sign-in`, `one-time-code`, `challenge`,
-`choice`); it ends when they say they are done or decline, or with the run. The
-host asks in its own words. No agent of the run uses the session until they
-answer, and once they decline, they are not asked for a hand-off on that site
-again in the run. A sign-in from `owner` is asked for in the same way. It is how
-a run gets past what it never does itself, such as paying in another site's
-frame, and it is asked for while the page is still on the session's site and
-shows no frame of a site where the person's state may be.
+(`weaver-profile`), or first asks them to sign in there (`owner`). A sign-in
+from `owner` passes its checks before the person is asked, and ends when they
+say they are done or decline, or with the run. The host asks in its own words.
+No agent of the run uses the session until they answer, and once they decline,
+they are not asked to sign in to that site again in the run.
+
+No agent of a run that browses in sessions hands a page to the person:
+`browser_sessions` has no such action, and both host channels refuse a `handoff`
+operation that names a session, without sending it. So no agent completes a page
+in a locked-down session that needs a password, card details, a payment form in
+another site's frame, or input to a check by the card's issuer, such as 3-D
+Secure; a page that asks for proof that a person is there blocks the run. The
+main agent stops there, and its final answer says what it could not do. A
+read-only session refuses none of this, so words that hold a payment card number
+never browse.
 
 The person's consent, an intent over their own words and the standing grant of
 the want the job runs, comes from the job, never from a dialog. The runner reads
@@ -3936,14 +3944,19 @@ ask for the web (an address, a domain, a site's name, a word such as "online",
 or a request that opens with an act such as "buy"), and they hold no sign of the
 person's own: themself, their data on this device, or what others told them.
 What a site they name keeps for them, such as their orders, is not such a sign.
-When the rule is unsure, the run is ordinary: it holds no browsing tool, and is
-as a run without a host. A job that browses is given its task and the harness's
-own instructions, and none of the job's instructions, context, pieces,
-attachments, result schema, tags, domains or depth, nor an ordinary run's
-transcript, since nothing labels them. Its tools are the same for every job, its
-result is its final answer's text, and its workspace is shared with no job that
-does not browse. A message to it is delivered only when the person consented to
-it and the rule lets it follow; otherwise it waits and opens a follow-up job.
+Words that hold a payment card number (13 to 19 digits that start with a digit
+from 2 to 6 and pass the Luhn check, in whole groups of a run written with white
+space, dots, hyphens or dashes) never browse, read after the words of the
+conversation's earlier jobs that browsed, so that a number split between two
+messages counts. When the rule is unsure, the run is ordinary: it holds no
+browsing tool, and is as a run without a host. A job that browses is given its
+task and the harness's own instructions, and none of the job's instructions,
+context, pieces, attachments, result schema, tags, domains or depth, nor an
+ordinary run's transcript, since nothing labels them. Its tools are the same for
+every job, its result is its final answer's text, and its workspace is shared
+with no job that does not browse. A message to it is delivered only when the
+person consented to it and the rule lets it follow; otherwise it waits and opens
+a follow-up job.
 
 A follow-up to a job that browsed inherits its sign of the web. When its words
 would not browse without that, it holds the job's transcript and labels, if the
@@ -3970,29 +3983,29 @@ unscreened prompt-injection caveat and the prompt-influence caveat, sourced to
 the task's words and the caveats of everything sent to the session, and, for a
 locked-down one, from the moment it may hold the person's state,
 `Resource{class="web-account-data", subject=<person>, scope.site=<bound site>}`.
-That moment is the start of a sign-in or a hand-off, of an operation that sends
-account data or a released value, of an input that enters a value or is aimed at
-a form with a password, one-time-code or card field, or of the person's own
-input or a credential request in the session, which the host reports as
-`account`; or a later job's finding the session left open. Until then the
-session shows what a stranger would see. Page content with a frame of another
-site where the person's state may be, by the host's report, carries that site's
-account data too, so no agent of the session's site reads it. The agent runner
-keeps the record of a browsing scope, its open locked-down sessions and their
-labels, for the scope's later jobs. It keeps 100 of a person's records, and any
-more that jobs hold, those with an open session first and then those last
-written, each up to 2^20 characters of JSON; a later job of a scope whose record
-was dropped starts with no session. A typed answer carries the label of
-everything its agent read; an answer whose every path is inert, which is every
-answer without a site or a URL reference (whose holder learns its site), drops
-the injection caveat and is marked `InjectionSafe`, and keeps the influence
-caveat. Beyond page caveats, which answer to what an agent may read rather than
-to its ceiling, each agent's ceiling admits the task's words, and the person's
-account data and released values on its own sites, and nothing else of the
-person's. The main agent's sites, for both, are all sites; a logged-in agent's
-are its own session's, for account data; a reader's, a checker's and a consent
-checker's are their own, for both; and a research agent has none. A result the
-agent may not observe is reported as having run, with nothing of the page.
+That moment is the start of a sign-in, of an operation that sends account data
+or a released value, of an input that enters a value or is aimed at a form with
+a password, one-time-code or card field, or of the person's own input or a
+credential request in the session, which the host reports as `account`; or a
+later job's finding the session left open. Until then the session shows what a
+stranger would see. Page content with a frame of another site where the person's
+state may be, by the host's report, carries that site's account data too, so no
+agent of the session's site reads it. The agent runner keeps the record of a
+browsing scope, its open locked-down sessions and their labels, for the scope's
+later jobs. It keeps 100 of a person's records, and any more that jobs hold,
+those with an open session first and then those last written, each up to 2^20
+characters of JSON; a later job of a scope whose record was dropped starts with
+no session. A typed answer carries the label of everything its agent read; an
+answer whose every path is inert, which is every answer without a site or a URL
+reference (whose holder learns its site), drops the injection caveat and is
+marked `InjectionSafe`, and keeps the influence caveat. Beyond page caveats,
+which answer to what an agent may read rather than to its ceiling, each agent's
+ceiling admits the task's words, and the person's account data and released
+values on its own sites, and nothing else of the person's. The main agent's
+sites, for both, are all sites; a logged-in agent's are its own session's, for
+account data; a reader's, a checker's and a consent checker's are their own, for
+both; and a research agent has none. A result the agent may not observe is
+reported as having run, with nothing of the page.
 
 `loom_search_released` searches the person's data for something to enter on one
 locked-down session's site. `loom search` returns each hit with its label and
@@ -4035,10 +4048,9 @@ in it, or an unlabeled hit, is withheld whole.
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question
 (unless that quotes a released value) and schema; each answer, with its value
-when the main agent's ceiling admits it; and each proposed action, sign-in,
-hand-off and session opening, with every verdict and the outcome. The agent
-runner keeps each in the job's `receipts`, and reports it as a `receipt` event
-of the job.
+when the main agent's ceiling admits it; and each proposed action, sign-in and
+session opening, with every verdict and the outcome. The agent runner keeps each
+in the job's `receipts`, and reports it as a `receipt` event of the job.
 
 No operation names this device, its network, or an address written as an IP
 literal: an address and a `urlPattern` naming a host are refused here, and the

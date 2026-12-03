@@ -495,6 +495,14 @@ describe("local-jobs/lane", () => {
       expect(jobBrowses("Did my sister order the cake?", consent, true))
         .toBe(false);
     });
+
+    it("returns `false` for words that complete a payment card number begun in the earlier words, and `true` for words that do not", () => {
+      const earlier = ["Wool ones.", "Buy me blue socks, card 4111 1111."];
+
+      expect(jobBrowses("1111 1111.", consent, true, earlier)).toBe(false);
+      expect(jobBrowses("1111 1112.", consent, true, earlier)).toBe(true);
+      expect(jobBrowses("1111 1111.", consent, true)).toBe(true);
+    });
   });
 
   describe("browsingJobSpecOf()", () => {
@@ -2605,6 +2613,43 @@ describe("local-jobs/lane", () => {
         const next = await nextRun(1);
         expect(next.spec.task).toBe("Did my sister order the cake?");
         expect(next.options.browserHost).toBeUndefined();
+      });
+
+      it("gives a job that browses no message that completes a payment card number begun in a message it took, and makes the follow-up it opens ordinary", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const id = enqueue("a", { ...DECLARED, task: "Buy me blue socks." });
+        const run = await nextRun(0);
+        const send = (key: string, message: string) =>
+          store.acceptMessage(id, {
+            caller: "cfs:weaver",
+            idempotencyKey: key,
+            message,
+            directCommand: { person: "did:key:zPerson" },
+          });
+        send("m1", "Card 4111 1111.");
+        send("m2", "1111 1111.");
+        const taken = await run.options.takeMessages!(2);
+
+        expect(taken).toEqual([{
+          content: "Card 4111 1111.",
+          authorizedBy: expect.stringMatching(/^intent_/),
+        }]);
+        expect(run.options.browserHost).toBeDefined();
+        run.settle({
+          outcome: "completed",
+          structuredResult: {},
+          handleTable: {} as never,
+          recordedRun: true,
+        });
+        await reached(store, id, "completed");
+        lane.kick();
+        const next = await nextRun(1);
+        expect(next.spec.task).toBe("1111 1111.");
+        expect(next.options.browserHost).toBeUndefined();
+        expect(store.get(store.get(id)!.continuedBy!)?.browses).toBeUndefined();
       });
 
       it("gives a job that browses no message the person did not consent with", async () => {

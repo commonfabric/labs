@@ -6,10 +6,7 @@
  * reasoning, which was written after reading a page.
  */
 
-import type {
-  BrowserHostHandoffReason,
-  BrowserHostSignInSource,
-} from "./browser-host.ts";
+import type { BrowserHostSignInSource } from "./browser-host.ts";
 
 /** The roles of the agents a browsing run starts. */
 export type BrowsingAgentRole =
@@ -74,10 +71,7 @@ export interface BrowsingAnswerReceipt extends BrowsingReceiptBase {
   value?: unknown;
 }
 
-/**
- * A proposed action on a locked-down session, a sign-in or a hand-off to the
- * person included.
- */
+/** A proposed action on a locked-down session, a sign-in included. */
 export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   type: "action";
 
@@ -88,14 +82,12 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   /** The session's bound site. */
   site: string | null;
 
-  /** The action, `sign-in`, or `hand-off`. */
+  /** The action, or `sign-in`. */
   action: string;
 
   /** For a sign-in, where the sign-in was copied from. */
   from?: BrowserHostSignInSource;
 
-  /** For a hand-off, why the person is asked. */
-  reason?: BrowserHostHandoffReason;
   goal: string;
   tier?: "ordinary" | "elevated";
 
@@ -116,7 +108,7 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   verdicts: { by: BrowsingVerdictSource; verdict: boolean | null }[];
   outcome: "performed" | "refused" | "failed";
 
-  /** How the person ended a hand-off, or a sign-in from `owner`. */
+  /** How the person ended a sign-in from `owner`. */
   handoff?: "done" | "declined";
 
   /** The step that refused the action. */

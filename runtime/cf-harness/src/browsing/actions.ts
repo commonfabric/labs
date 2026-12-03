@@ -1,6 +1,6 @@
 /**
  * What the main agent does to a locked-down session without seeing it:
- * actions, sign-ins, hand-offs to the person, and opening sessions.
+ * actions, sign-ins, and opening sessions.
  *
  * The main agent never sees a page. It names an element by a node reference a
  * logged-in agent returned, states a goal, and gives a typed value or a
@@ -16,7 +16,8 @@
  * 2. `consent`: the consent checker, shown the goal and the whole action,
  *    answers that they fall within the person's consent.
  * 3. `describe`: the browser host reports facts about the target, from which
- *    the code picks the checkers.
+ *    the code picks the checkers, and refuses a value entered into a password
+ *    field, a field for card details, or any field of a form that has one.
  * 4. `checkers`: every checker picked gives the verdict that lets the action
  *    go ahead. They run concurrently.
  *
@@ -26,13 +27,14 @@
  * locked-down session needs the first two, and closing a session only the
  * first. Sessions open and close only while the main agent holds nothing of the
  * person's accounts and nothing released to a site, since a later run can see
- * which sessions there are. A sign-in or a hand-off has no target to describe,
- * and is always elevated. One that asks the person, as a hand-off or a sign-in
- * from `owner` does, is refused for the rest of the run once they declined one
- * of its kind on the site, and no agent uses the session until they answer. The
- * main agent learns which step refused, and never a checker's reasoning. Each
- * action, sign-in, hand-off, and opening of a locked-down session is recorded
- * as a receipt, with the digests of exactly what its verdicts judged.
+ * which sessions there are. A sign-in has no target to describe, and is always
+ * elevated. A sign-in from `owner`, which asks the person to sign in, is
+ * refused for the rest of the run once they declined one on the site, and no
+ * agent uses the session until they answer. No agent ever hands a session's
+ * page to the person. The main agent learns which step refused, and never a
+ * checker's reasoning. Each action, sign-in, and opening of a locked-down
+ * session is recorded as a receipt, with the digests of exactly what its
+ * verdicts judged.
  *
  * What an action sends becomes part of its session's label once consent has
  * passed, before anything of it reaches the page, and an action that enters a
@@ -53,8 +55,6 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   BROWSER_HOST_KEYS,
   type BrowserHostElement,
-  type BrowserHostHandoffReason,
-  type BrowserHostOperation,
   type BrowserHostPageOperation,
   type BrowserHostRefusal,
   type BrowserHostSessionKind,
@@ -86,12 +86,9 @@ import {
   browsingCheckerModels,
   browsingCheckerQuestion,
   browsingCheckersFor,
+  browsingRefusesValue,
 } from "./checkers.ts";
-import {
-  asksThePerson,
-  type BrowsingSessionRecord,
-  type BrowsingSessions,
-} from "./sessions.ts";
+import type { BrowsingSessionRecord, BrowsingSessions } from "./sessions.ts";
 
 /** The actions the main agent may take on a locked-down session. */
 export const BLIND_ACTIONS = [
@@ -171,7 +168,7 @@ export interface BlindActionDeps {
   signal?: AbortSignal;
 }
 
-/** How a proposed action, sign-in, hand-off, or opening refused or failed. */
+/** How a proposed action, sign-in, or opening refused or failed. */
 export type BrowsingRefusal =
   | {
     outcome: "refused";
@@ -219,23 +216,12 @@ export interface SignInRequest {
   purpose: string;
 }
 
-/** What a hand-off asks for. */
-export interface HandOffRequest {
-  session: string;
-
-  /** Why the person is asked, which the host tells them in fixed words. */
-  reason: BrowserHostHandoffReason;
-
-  /** What the hand-off is for, in the main agent's words. */
-  purpose: string;
-}
-
-/** How a sign-in or a hand-off ended. */
-export type ElevatedOutcome =
+/** How a sign-in ended. */
+export type SignInOutcome =
   | {
     outcome: "performed";
 
-    /** How the person ended a hand-off, or a sign-in from `owner`. */
+    /** How the person ended a sign-in from `owner`. */
     handoff?: "done" | "declined";
 
     /**
@@ -426,6 +412,13 @@ export const performBlindAction = (
       if (password || oneTimeCode || card) {
         deps.sessions.holdAccountData(locked.session);
       }
+      if (value !== undefined && browsingRefusesValue(described.element)) {
+        return refused(
+          "describe",
+          "no agent enters a value into a password field, a field for card details, or any field of a form with one",
+          read,
+        );
+      }
       const checked = await checkerStep(
         deps,
         locked.session,
@@ -496,77 +489,23 @@ export const performBlindAction = (
  * Signs a locked-down session in under consent: the code checks, the consent
  * checker, and the checkers of an elevated action judge the goal "sign in to
  * <site> to <purpose>" on the session's current page, and then the host
- * copies the person's sign-in. A receipt is recorded either way.
+ * copies the person's sign-in. From `owner`, the host first asks the person to
+ * sign in to the site in their own browser profile, and waits for them to say
+ * they are done or to decline, or for the run to end; once they declined, the
+ * run asks them no more on that site. A receipt is recorded either way.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const performSignIn = (
   deps: BlindActionDeps,
-  { session, from, purpose }: SignInRequest,
-): Promise<ElevatedOutcome> =>
-  performElevated(deps, {
-    session,
-    receipt: { action: "sign-in", from },
-    goalOn: (site) => `sign in to ${site} to ${purpose}`,
-    action: `sign-in, from ${
-      from === "owner"
-        ? "the person, who is asked to sign in"
-        : "the person's own browser profile"
-    }`,
-    text: `${
-      from === "owner"
-        ? "ask the person to sign in to this site in their own browser profile, and then "
-        : ""
-    }copy the person's sign-in for this site into the session`,
-    operation: { action: "sign-in", from },
-  });
-
-/**
- * Hands a locked-down session's page to the person under consent, for one of
- * the host's reasons, and waits for them to say they are done or to decline,
- * or for the run to end. The host is sent the reason, and no words.
- * It passes the steps of a sign-in before the person is asked, with the goal
- * "have the person act on <site> (<reason>) to <purpose>". A receipt is
- * recorded either way.
- */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
-export const performHandOff = (
-  deps: BlindActionDeps,
-  { session, reason, purpose }: HandOffRequest,
-): Promise<ElevatedOutcome> =>
-  performElevated(deps, {
-    session,
-    receipt: { action: "hand-off", reason },
-    goalOn: (site) =>
-      `have the person act on ${site} (${reason}) to ${purpose}`,
-    action: `hand the page to the person to act on (${reason})`,
-    text: `ask the person to act on this page themself (${reason})`,
-    operation: { action: "handoff", reason },
-  });
-
-/** Helper for the sign-in and the hand-off, which takes one through its steps. */
-const performElevated = (
-  deps: BlindActionDeps,
-  request: {
-    session: string;
-    receipt: Pick<BrowsingActionReceipt, "action" | "from" | "reason">;
-    goalOn: (site: string) => string;
-
-    /** What the consent checker is told of the action, less its site. */
-    action: string;
-
-    /** What the checkers are told of it. */
-    text: string;
-    operation: Extract<
-      BrowserHostOperation,
-      { action: "sign-in" | "handoff" }
-    >;
-  },
-): Promise<ElevatedOutcome> => {
-  const session = deps.sessions.session(request.session);
-  const goal = request.goalOn(session?.site ?? "the site");
+  { session: name, from, purpose }: SignInRequest,
+): Promise<SignInOutcome> => {
+  const session = deps.sessions.session(name);
+  const goal = `sign in to ${session?.site ?? "the site"} to ${purpose}`;
+  const owner = from === "owner";
   return withReceipt(deps, {
-    session: request.session,
-    ...request.receipt,
+    session: name,
+    action: "sign-in",
+    from,
     goal,
     tier: "elevated",
   }, async (receipt) => {
@@ -574,11 +513,8 @@ const performElevated = (
     if (locked.error !== undefined) {
       return refused("code-checks", locked.error, locked.label);
     }
-    const { operation } = request;
     const declinedBefore = (): BrowsingRefusal | undefined => {
-      const answer = asksThePerson(operation)
-        ? deps.sessions.declined(operation.action, locked.site)
-        : undefined;
+      const answer = owner ? deps.sessions.declined(locked.site) : undefined;
       return answer === undefined ? undefined : refused(
         "code-checks",
         "the person has declined this for the site, so they are not asked again",
@@ -607,7 +543,11 @@ const performElevated = (
       deps,
       {
         goal,
-        action: `on ${locked.site}: ${request.action}`,
+        action: `on ${locked.site}: sign-in, from ${
+          owner
+            ? "the person, who is asked to sign in"
+            : "the person's own browser profile"
+        }`,
         site: locked.site,
         shown: [],
       },
@@ -616,7 +556,7 @@ const performElevated = (
     if (consented.refusal !== undefined) {
       return consented.refusal;
     }
-    deps.sessions.noteSent(request.session, deps.pcConfidentiality);
+    deps.sessions.noteSent(name, deps.pcConfidentiality);
     deps.sessions.holdAccountData(locked.session);
     const checked = await checkerStep(
       deps,
@@ -624,14 +564,17 @@ const performElevated = (
       browsingCheckersFor("elevated"),
       goal,
       {
-        text: `${request.text}, as it stands now. The action is elevated.`,
+        text: `${
+          owner
+            ? "ask the person to sign in to this site in their own browser profile, and then "
+            : ""
+        }copy the person's sign-in for this site into the session, as it stands now. The action is elevated.`,
         shown: [],
       },
       receipt,
     );
     const read = [...consented.read, ...checked.read];
-    const current = () =>
-      deps.sessions.session(request.session) ?? locked.session;
+    const current = () => deps.sessions.session(name) ?? locked.session;
     // The page may have changed while the checkers ran.
     const refusal = checked.refusal ??
       releaseProblem(deps.sessions, sent, current()) ??
@@ -642,10 +585,10 @@ const performElevated = (
         confidentiality: [...refusal.confidentiality, ...read],
       };
     }
-    noteJudged(deps.sessions, request.session, read);
+    noteJudged(deps.sessions, name, read);
     const result = await deps.sessions.perform(
-      request.session,
-      operation,
+      name,
+      { action: "sign-in", from },
       deps.signal,
     );
     const confidentiality = [
@@ -660,11 +603,7 @@ const performElevated = (
       receipt.handoff = handoff;
     }
     if (handoff === "declined") {
-      deps.sessions.noteDeclined(
-        operation.action,
-        locked.site,
-        confidentiality,
-      );
+      deps.sessions.noteDeclined(locked.site, confidentiality);
     }
     return {
       outcome: "performed",
@@ -890,7 +829,7 @@ const withReceipt = async <T extends { outcome: string }>(
   deps: BlindActionDeps,
   base:
     & Pick<BrowsingActionReceipt, "session" | "action" | "goal">
-    & Partial<Pick<BrowsingActionReceipt, "from" | "reason" | "tier">>,
+    & Partial<Pick<BrowsingActionReceipt, "from" | "tier">>,
   steps: (receipt: BrowsingActionReceipt) => Promise<T | BrowsingRefusal>,
 ): Promise<T | BrowsingRefusal> => {
   const receipt: BrowsingActionReceipt = {
@@ -1193,7 +1132,6 @@ const propose = (
     receipt.goal,
     receipt.action,
     receipt.from ?? null,
-    receipt.reason ?? null,
     receipt.session,
     receipt.site,
     address ?? null,

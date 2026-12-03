@@ -271,9 +271,7 @@ describe("browsing-backend", () => {
       ).toEqual({ error: "open takes a url; this tool takes no handle" });
     });
 
-    it("returns an error for a hand-off, and the call itself for a read", () => {
-      expect(planSessionOperation({ action: "handoff", reason: "sign-in" }))
-        .toMatchObject({ error: expect.stringContaining("never handed") });
+    it("returns the call itself for a read", () => {
       expect(planSessionOperation({ action: "back" })).toEqual({
         operation: { action: "back" },
       });
