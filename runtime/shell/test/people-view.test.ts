@@ -1,0 +1,406 @@
+// deno-lint-ignore-file cf-imports/no-inline-module-import -- the view's module
+// graph reaches @commonfabric/ui, whose components extend a bare HTMLElement as
+// they load, so it can only load once the test has installed one.
+
+import { expect } from "@std/expect";
+import type { DID } from "@commonfabric/identity";
+import type {
+  SocialSpaceDescribeResponse,
+  SocialSpaceInviteResponse,
+  SocialSpaceOfferResponse,
+} from "@commonfabric/runtime-client";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+
+import type { Command } from "../src/views/BaseView.ts";
+import type { XPeopleView } from "../src/views/PeopleView.ts";
+import { installBrowserGlobals } from "./browser-globals.ts";
+import { templateListeners, templateMarkup } from "./lit-template-markup.ts";
+
+describe("XPeopleView", () => {
+  const space = "did:key:z6Mk-shell-people-view-space" as DID;
+  const owner = "did:key:z6Mk-shell-people-view-owner" as DID;
+  const member = "did:key:z6Mk-shell-people-view-member" as DID;
+  const profile = "did:key:z6Mk-shell-people-view-profile" as DID;
+
+  /** Each request the view made of its runtime, by name, with its arguments. */
+  type Request = [string, ...unknown[]];
+
+  /** A view under test, and what it has asked of the world around it. */
+  interface Mounted {
+    view: XPeopleView;
+
+    /** The requests the view made of its runtime. */
+    requests: Request[];
+
+    /** The commands the view sent. */
+    commands: Command[];
+
+    /** Hands the view the members its subscription to the root delivers. */
+    deliver(members: unknown): void;
+
+    /**
+     * Calls `act`, and resolves with the markup of the first render `holds`
+     * is true of.
+     */
+    until(act: () => void, holds: (markup: string) => boolean): Promise<string>;
+  }
+
+  let restoreGlobals: () => void;
+  let PeopleView: typeof XPeopleView;
+  let commandEvent: string;
+
+  beforeEach(async () => {
+    restoreGlobals = installBrowserGlobals("http://localhost:8000/");
+    ({ XPeopleView: PeopleView } = await import(
+      "../src/views/PeopleView.ts"
+    ));
+    ({ SHELL_COMMAND: commandEvent } = await import(
+      "../src/views/BaseView.ts"
+    ));
+  });
+
+  afterEach(() => restoreGlobals());
+
+  /**
+   * Builds a view of `space`, read by `principal`, over a runtime that
+   * describes the space as `described`, and answers each act with what
+   * `answers` gives. The view is never connected, so nothing renders it:
+   * Lit's request for an update is where a case learns that its state moved.
+   */
+  function mount(
+    principal: DID,
+    described: SocialSpaceDescribeResponse = { kind: "fabrichat-room" },
+    answers: {
+      offer?: SocialSpaceOfferResponse;
+      invite?: SocialSpaceInviteResponse;
+    } = {},
+  ): Mounted {
+    const requests: Request[] = [];
+    let subscriber: ((value: unknown) => void) | undefined;
+    let moved = () => {};
+    class Observed extends PeopleView {
+      override requestUpdate(...args: unknown[]): void {
+        super.requestUpdate(...args as []);
+        moved();
+      }
+    }
+    const view = new Observed();
+    const handle = {
+      asSchema: () => handle,
+      subscribe: (callback: (value: unknown) => void) => {
+        requests.push(["subscribe"]);
+        subscriber = callback;
+        return () => {};
+      },
+      sync: () => Promise.resolve(undefined),
+    };
+    // The kind of space, its root, and the acts are all these cases ask of
+    // the runtime.
+    view.rt = {
+      runtime: () => ({
+        describeSocialSpace: (asked: DID) => {
+          requests.push(["describeSocialSpace", asked]);
+          return Promise.resolve(described);
+        },
+        offerSocialSpace: (...args: unknown[]) => {
+          requests.push(["offerSocialSpace", ...args]);
+          return Promise.resolve(
+            answers.offer ??
+              { granted: true, listed: true, delivered: true },
+          );
+        },
+        removeFromSocialSpace: (...args: unknown[]) => {
+          requests.push(["removeFromSocialSpace", ...args]);
+          return Promise.resolve({ removed: true });
+        },
+        inviteToSocialSpace: (...args: unknown[]) => {
+          requests.push(["inviteToSocialSpace", ...args]);
+          return Promise.resolve(
+            answers.invite ?? { link: "http://localhost:8000/join?x#code=y" },
+          );
+        },
+      }),
+      getSpaceRootPattern: (asked: DID) => {
+        requests.push(["getSpaceRootPattern", asked]);
+        return Promise.resolve({ cell: () => handle });
+      },
+    } as unknown as XPeopleView["rt"];
+    view.space = space;
+    view.principal = principal;
+    const commands: Command[] = [];
+    view.addEventListener(commandEvent, (event) => {
+      commands.push((event as CustomEvent<Command>).detail);
+    });
+    const markup = () =>
+      templateMarkup(view.render(), { elideListeners: true });
+    const until: Mounted["until"] = (act, holds) => {
+      const held = Promise.withResolvers<string>();
+      moved = () => {
+        const now = markup();
+        if (holds(now)) held.resolve(now);
+      };
+      act();
+      moved();
+      return held.promise;
+    };
+    return {
+      view,
+      requests,
+      commands,
+      until,
+      deliver: (members) => subscriber!({ members }),
+    };
+  }
+
+  /** Tells `view` that `names` changed, as Lit does before an update. */
+  function changed(view: XPeopleView, names: string[]): void {
+    (view as unknown as {
+      willUpdate(changed: Map<string, unknown>): void;
+    }).willUpdate(new Map(names.map((name) => [name, undefined])));
+  }
+
+  /**
+   * Mounts a view read by `principal`, and resolves once it lists the room's
+   * owner as an `OWNER` and `member` as a member with `WRITE`.
+   */
+  async function listed(principal: DID): Promise<Mounted> {
+    const mounted = mount(principal);
+    await mounted.until(
+      () => changed(mounted.view, ["rt", "space"]),
+      () => mounted.requests.some(([name]) => name === "subscribe"),
+    );
+    await mounted.until(
+      () =>
+        mounted.deliver([
+          { principal: owner, level: "OWNER", profiles: [] },
+          { principal: member, level: "WRITE", profiles: [] },
+        ]),
+      (markup) => markup.includes(`data-principal="${member}"`),
+    );
+    return mounted;
+  }
+
+  /** Fires the listener `name` binds on the element whose tag has `mark`. */
+  function fire(
+    view: XPeopleView,
+    name: string,
+    mark: string,
+    event: Event = new Event(name),
+  ): void {
+    const [listener] = templateListeners(view.render(), name, view).filter((
+      { tag },
+    ) => tag.includes(mark));
+    listener.dispatch(event);
+  }
+
+  /** An `input` or `change` event from the field `name`, holding `value`. */
+  function fieldEvent(type: string, name: string, value: string): Event {
+    const event = new Event(type);
+    Object.defineProperty(event, "target", { value: { name, value } });
+    return event;
+  }
+
+  describe("the member list", () => {
+    it("lists each member the space's root derives, marking the reader", async () => {
+      const { view } = await listed(member);
+
+      const markup = templateMarkup(view.render(), { elideListeners: true });
+
+      expect(markup).toContain(`data-principal="${owner}"`);
+      expect(markup).toContain(`data-principal="${member}"`);
+      expect(markup).toContain("(you)");
+    });
+
+    it("says only a chat room or a Loom has people, following no root, for a space that is no social space", async () => {
+      const mounted = mount(owner, { refusal: "space-not-social" });
+
+      const markup = await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        (markup) => markup.includes('id="people-not-social"'),
+      );
+
+      expect(markup).toContain("Only a chat room or a Loom");
+      expect(mounted.requests).toEqual([["describeSocialSpace", space]]);
+    });
+
+    it("asks nothing of a runtime it doesn't have", async () => {
+      const mounted = mount(owner);
+      mounted.view.rt = undefined;
+
+      changed(mounted.view, ["rt", "space"]);
+      await Promise.resolve();
+
+      expect(mounted.requests).toEqual([]);
+    });
+  });
+
+  describe("an owner's controls", () => {
+    it("shows an owner the controls to add a person, make a link, and remove anyone but themself", async () => {
+      const { view } = await listed(owner);
+
+      const markup = templateMarkup(view.render(), { elideListeners: true });
+
+      expect(markup).toContain('id="people-add"');
+      expect(markup).toContain('id="people-link"');
+      expect(markup.split('class="remove"')).toHaveLength(2);
+      const memberRow = markup.slice(
+        markup.indexOf(`data-principal="${member}"`),
+      );
+      expect(memberRow).toContain('class="remove"');
+    });
+
+    it("shows a member who is no owner no control to add a person, make a link, or remove anyone", async () => {
+      const { view } = await listed(member);
+
+      const markup = templateMarkup(view.render(), { elideListeners: true });
+
+      expect(markup).not.toContain('id="people-add"');
+      expect(markup).not.toContain('id="people-link"');
+      expect(markup).not.toContain('class="remove"');
+    });
+
+    it("offers the space to the profile its field holds, at the access its select holds, and says it was added", async () => {
+      const mounted = await listed(owner);
+      const { view } = mounted;
+      fire(
+        view,
+        "input",
+        'name="add-profile"',
+        fieldEvent("input", "add-profile", profile),
+      );
+      fire(
+        view,
+        "change",
+        'name="add-access"',
+        fieldEvent("change", "add-access", "OWNER"),
+      );
+
+      const markup = await mounted.until(
+        () => fire(view, "click", 'id="people-add-button"'),
+        (markup) => markup.includes("Added. The offer is in their inbox."),
+      );
+
+      expect(mounted.requests).toContainEqual([
+        "offerSocialSpace",
+        space,
+        profile,
+        "OWNER",
+      ]);
+      expect(markup).toContain('id="people-outcome"');
+    });
+
+    it("says why an offer failed, with what the runtime said of it", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        offer: {
+          granted: true,
+          listed: false,
+          delivered: false,
+          error: "roster",
+          detail: "the root refused it",
+        },
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([{ principal: owner, level: "OWNER", profiles: [] }]),
+        (markup) => markup.includes('id="people-add"'),
+      );
+      const { view } = mounted;
+      fire(
+        view,
+        "input",
+        'name="add-profile"',
+        fieldEvent("input", "add-profile", profile),
+      );
+
+      const markup = await mounted.until(
+        () => fire(view, "click", 'id="people-add-button"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(markup).toContain(
+        "They were granted access, but couldn't be listed here. the root refused it",
+      );
+    });
+
+    it("offers nothing for a profile field that holds no DID", async () => {
+      const { view, requests, until } = await listed(owner);
+      fire(
+        view,
+        "input",
+        'name="add-profile"',
+        fieldEvent("input", "add-profile", "Grace"),
+      );
+
+      await until(
+        () => fire(view, "click", 'id="people-add-button"'),
+        (markup) => markup.includes("Name a profile by its space DID."),
+      );
+
+      expect(requests.some(([name]) => name === "offerSocialSpace")).toBe(
+        false,
+      );
+    });
+
+    it("removes the member whose Remove it was given", async () => {
+      const mounted = await listed(owner);
+
+      await mounted.until(
+        () => fire(mounted.view, "click", 'class="remove"'),
+        (markup) => markup.includes("Removed."),
+      );
+
+      expect(mounted.requests).toContainEqual([
+        "removeFromSocialSpace",
+        space,
+        member,
+      ]);
+    });
+
+    it("makes a link on the page's origin, for the profile its field holds, and shows it", async () => {
+      const mounted = await listed(owner);
+      const { view } = mounted;
+      fire(
+        view,
+        "input",
+        'name="link-profile"',
+        fieldEvent("input", "link-profile", profile),
+      );
+
+      const markup = await mounted.until(
+        () => fire(view, "click", 'id="people-link-button"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(mounted.requests).toContainEqual([
+        "inviteToSocialSpace",
+        space,
+        "WRITE",
+        "http://localhost:8000",
+        { profile },
+      ]);
+      expect(markup).toContain("http://localhost:8000/join?x#code=y");
+      expect(markup).toContain(
+        "Only that profile's owner can join with this link.",
+      );
+    });
+
+    it("sends the command that hides the panel from its close button", async () => {
+      const { view, commands } = await listed(owner);
+
+      fire(view, "click", 'aria-label="Close people"');
+
+      expect(commands).toEqual([
+        { type: "set-config", key: "showPeopleView", value: false },
+      ]);
+    });
+  });
+});

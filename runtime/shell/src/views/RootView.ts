@@ -1145,6 +1145,16 @@ export class XRootView extends BaseView implements ShellApp {
             ></x-history-view>
           `
           : undefined}
+        ${this.app.identity !== undefined &&
+            this.app.config.showPeopleView === true
+          ? html`
+            <x-people-view
+              .rt="${this.#rt.value}"
+              .space="${this.space}"
+              .principal="${this.app.identity.did()}"
+            ></x-people-view>
+          `
+          : undefined}
         ${this._clientUpdateRequired === undefined ? undefined : html`
           <aside id="client-update-required" class="attention-card" role="alert">
             <h2>Update required</h2>

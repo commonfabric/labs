@@ -479,6 +479,22 @@ describe("XHeaderView menu", () => {
       }
     });
 
+    it("asks for the people panel to be shown when hidden, and hidden when shown", async () => {
+      const { view, state } = await header();
+      for (const shown of [false, true]) {
+        view.showPeopleView = shown;
+        state.menuOpen = true;
+        const commands = await commandsDuring(
+          view,
+          () => click(view, "button", "People"),
+        );
+        expect(commands).toEqual([
+          { type: "set-config", key: "showPeopleView", value: !shown },
+        ]);
+        expect(state.menuOpen).toBe(false);
+      }
+    });
+
     it("switches the page to the other theme and offers the way back", async () => {
       const { view, state } = await header();
       state.menuOpen = true;
