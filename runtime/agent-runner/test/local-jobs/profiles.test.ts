@@ -222,6 +222,20 @@ describe("local-jobs/profiles", () => {
       ).toEqual(CARRY);
     });
 
+    it("returns the profile without the field for a fabric session that still sets admitsAccountData", async () => {
+      // A host file written for a runner that read the field still reads:
+      // the person's own account data is labeled with their principal and
+      // fits the ceiling with no grant, so the field has nothing to set.
+      expect(
+        (await read({
+          carry: {
+            ...CARRY,
+            fabric: { ...CARRY.fabric, admitsAccountData: true },
+          },
+        })).get("carry"),
+      ).toEqual(CARRY);
+    });
+
     it("publishes to the pattern index unless the file says not to", async () => {
       expect(
         (await read({ carry: carryWithout("patternIndexPublish") })).get(
