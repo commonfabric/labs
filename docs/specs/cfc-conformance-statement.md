@@ -1273,7 +1273,7 @@ A run of the harness may browse through a trusted browser host's sessions, as
 [`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
 specification has no text for this arrangement: §13.13.19 is
 commonfabric/specs#113, open and unruled, and the implementation follows its head
-`7bb32e37`. The arrangement admits more in the agents' observing the person's account data
+`2e61a4da`. The arrangement admits more in the agents' observing the person's account data
 and released values and in the main agent's acting. It is on wherever a job's
 browser host declares that it keeps sessions and the command host names the
 person, with no default-off dial, as `cfc-spec-correspondence.md` records.
@@ -1290,14 +1290,6 @@ Where the implementation departs from that text:
   rather than in the first step. A refusal there delivers nothing.
 - A standing grant is the command host's to vouch for. The harness does not see
   one withdrawn while its job runs; a job withdrawn stops at once.
-- The main agent asks for a hand-off with one of four reasons (`sign-in`,
-  `one-time-code`, `challenge`, `choice`; `BROWSER_HOST_HANDOFF_REASONS` in
-  `runtime/cf-harness/src/contracts/browser-host.ts`), and the browser host
-  shows the person fixed words for that reason beside the site. §13.13.19.7 of
-  the head (BD30) fixes the request's words with only the site varying, so an
-  agent or a page chooses the site and nothing else. This admits more than the
-  head: the agent also chooses which of four texts the person reads. It is an
-  open problem, which a reason-free request resolves.
 - An input that enters a value into a field of a form with a card field is
   judged by the elevated checkers, and leaves the session holding account data.
   Step 3 of §13.13.19.9 of the head has code refuse it. The browser host

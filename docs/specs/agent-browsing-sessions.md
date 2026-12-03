@@ -1284,13 +1284,6 @@ open problem until the code or the specification changes:
   release the postal address to another site. CFC §3.8.4 asks that a
   destination carry integrity; the CFC specifications list this point. It is
   latent until search has a source of the person's identifiers or address.
-- **A hand-off's words vary with its reason.** §13.13.19.7 of the head (BD30)
-  fixes the words of a request to the person, with only the site varying, so
-  an agent or a page chooses the site and nothing else. In rule 14 the main
-  agent gives one of the Weaver's four reasons, and the Weaver shows fixed
-  words for that reason beside the site, so the agent also chooses which of
-  four texts the person reads. This admits more than the head. It is an open
-  problem, which a reason-free request resolves.
 - **Card fields are judged, not refused.** Step 3 of §13.13.19.9 of the head
   has code refuse an input that enters a value into a password field, or into
   any field of a form that has a field for card details. The Weaver refuses a
@@ -1301,7 +1294,7 @@ open problem until the code or the specification changes:
   refusal resolves.
 
 SPEC-PENDING: [specs#113](https://github.com/commonfabric/specs/pull/113), whose
-head `7bb32e37` this design follows.
+head `2e61a4da` this design follows.
 
 ## Where this departs from the web-substrate proposal
 
