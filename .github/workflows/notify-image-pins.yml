@@ -1,0 +1,58 @@
+# Wakes infra's image pin roller (infra scripts/image-pins) once the Dashboard
+# workflow has published an image for a push to main, so the stage overlay
+# moves to it. The roller has no timer; this is what starts it. It runs after
+# the Dashboard run has finished, because the roller selects only images whose
+# publishing run has succeeded. The dispatch carries nothing: the roller reads
+# every piece of evidence again from GitHub and the registry.
+name: Notify image pins
+
+on:
+  workflow_run:
+    workflows: [Dashboard]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  notify-infra:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.path == '.github/workflows/dashboard-image.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 📋 Check notification configuration
+        id: config
+        env:
+          APP_ID: ${{ vars.RAPIDS_APP_ID }}
+          APP_KEY: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Image pin notifications need RAPIDS_APP_ID and RAPIDS_APP_PRIVATE_KEY; see commonfabric/infra scripts/image-pins/README.md.'
+          fi
+      - name: 🔑 Create infra-only dispatch token
+        if: steps.config.outputs.enabled == 'true'
+        id: token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RAPIDS_APP_ID }}
+          private-key: ${{ secrets.RAPIDS_APP_PRIVATE_KEY }}
+          owner: commonfabric
+          repositories: infra
+          permission-actions: write
+          permission-contents: read
+      - name: 📤 Wake the infra image pin roller
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          gh api --method POST \
+            repos/commonfabric/infra/actions/workflows/roll-image-pins.yml/dispatches \
+            -f ref=main

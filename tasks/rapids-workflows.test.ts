@@ -897,4 +897,76 @@ describe("rapids-workflows", () => {
       }
     }
   });
+
+  it("wakes infra's image pin roller only after a push to main publishes the dashboard image", async () => {
+    const notify = await workflow("notify-image-pins.yml");
+    expect(notify.permissions).toEqual({});
+    expect(notify.on).toEqual({
+      workflow_run: {
+        workflows: ["Dashboard"],
+        types: ["completed"],
+        branches: ["main"],
+      },
+    });
+    const job = notify.jobs["notify-infra"];
+    // These guards use the shared boolean/property subset of Actions and JS.
+    const accepts = new Function(
+      "github",
+      `return (${z.string().parse(job.if)});`,
+    );
+    const published = {
+      path: ".github/workflows/dashboard-image.yml",
+      event: "push",
+      conclusion: "success",
+      head_branch: "main",
+      head_repository: { full_name: "commonfabric/labs" },
+    };
+    const allowed = (run: typeof published) =>
+      accepts({
+        repository: "commonfabric/labs",
+        event: { workflow_run: run },
+      });
+    expect(allowed(published)).toBe(true);
+    for (
+      const changes of [
+        { conclusion: "failure" },
+        { conclusion: "cancelled" },
+        { conclusion: "skipped" },
+        // A manual run's image is never pinned.
+        { event: "workflow_dispatch" },
+        { head_branch: "feature" },
+        { head_repository: { full_name: "contributor/labs" } },
+        { path: ".github/workflows/deno.yml" },
+      ]
+    ) {
+      expect(allowed({ ...published, ...changes })).toBe(false);
+    }
+    const token = oneStep(
+      job.steps,
+      (step) =>
+        step.uses?.startsWith("actions/create-github-app-token@") ?? false,
+    );
+    expect(token.with.repositories).toBe("infra");
+    expect(token.with["permission-actions"]).toBe("write");
+    expect(token.with["permission-contents"]).toBe("read");
+    expect(job.steps.some((step) => step.uses?.includes("checkout@")))
+      .toBe(false);
+    const send = oneStep(
+      job.steps,
+      (step) => step.run?.includes("gh api") ?? false,
+    );
+    expect(send.env.GH_TOKEN).toBe("${{ steps.token.outputs.token }}");
+    const result = await runStep(send, {}, {
+      gh: 'printf "%s\\n" "$@" > "$CALLS"',
+    });
+    expect(result.code).toBe(0);
+    expect(result.calls.split("\n")).toEqual([
+      "api",
+      "--method",
+      "POST",
+      "repos/commonfabric/infra/actions/workflows/roll-image-pins.yml/dispatches",
+      "-f",
+      "ref=main",
+    ]);
+  });
 });
