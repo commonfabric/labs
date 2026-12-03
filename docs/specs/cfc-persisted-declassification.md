@@ -223,11 +223,20 @@ new copy after a trusted host confirmation. The host-only runner module
 and streams cannot issue them. The source value and its labels stay unchanged.
 This operation does not create a standing `ShareGrant` or complete item 4 above.
 
-The copy may widen only a direct `User(actor)` clause owned by the authenticated
-confirming principal. Every other source clause must already contain the
-requested audience as a literal atom or alternative and remains in the copy's
-label. The copy also carries an alternative admitting the actor or requested
-audience. The audience comes from the destination cell's resolved space or its
+`shareCopyRetainedClauses` decides each normalized source clause on its own. A
+clause that has the authenticated confirming principal's `User(actor)` as one of
+its alternatives, and no `Caveat` or `Expires` alternative, is released, and its
+other alternatives are not carried to the copy. This is the actor's release path
+for that clause (specs §3.1.8 requirement 3, "Each alternative of an OR-clause
+is an independent release path *for that clause only*"), taken by a new value
+while the source keeps its label, not §8.12.7 route 2c's removal in place.
+Releasing one clause discharges no other (invariant 11). A clause whose every
+alternative is a `Caveat` names no reader and is kept on the copy unchanged; it
+also takes no part in the preview's fit to the actor's own ceiling. Every other
+source clause must already contain the requested audience as a literal atom or
+alternative and remains in the copy's label, and any clause that does not
+refuses the share. The copy also carries an alternative admitting the actor or
+requested audience. The audience comes from the destination cell's resolved space or its
 persisted principal attestation, never a caller-supplied DID or schema claim.
 
 Commit checks the reviewed value, resolved addresses, audience, and acting
