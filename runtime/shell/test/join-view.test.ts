@@ -231,6 +231,43 @@ describe("XJoinView", () => {
     );
   });
 
+  it("offers to close while the preview is still being read, and closes", () => {
+    const mounted = mount(roomPreview);
+    mounted.view.rt = {
+      runtime: () => ({ previewSpaceInvite: () => new Promise(() => {}) }),
+    } as unknown as XJoinView["rt"];
+    changed(mounted.view, ["rt", "link"]);
+
+    expect(templateMarkup(mounted.view.render(), { elideListeners: true }))
+      .toContain("Reading the invitation");
+    click(mounted.view, "join-decline");
+
+    expect(mounted.commands).toEqual([{ type: "close-join" }]);
+  });
+
+  it("shows its dialog in the top layer once, and puts itself away on Escape", () => {
+    const { view, commands } = mount(roomPreview);
+    const listeners = new Map<string, (event: Event) => void>();
+    let shows = 0;
+    const dialog = {
+      showModal: () => void shows++,
+      setAttribute: () => {},
+      addEventListener: (type: string, listener: (event: Event) => void) =>
+        listeners.set(type, listener),
+    };
+    Object.defineProperty(view, "renderRoot", {
+      value: { querySelector: () => dialog },
+    });
+    const updated = () => (view as unknown as { updated(): void }).updated();
+
+    updated();
+    updated();
+    listeners.get("cancel")!(new Event("cancel"));
+
+    expect(shows).toBe(1);
+    expect(commands).toEqual([{ type: "close-join" }]);
+  });
+
   it("calls a space the invitation names no kind of a Loom", async () => {
     const { markup } = await shown({
       space,

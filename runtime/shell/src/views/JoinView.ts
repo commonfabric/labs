@@ -7,6 +7,7 @@ import { property, state } from "lit/decorators.js";
 
 import type { RuntimeInternals } from "../lib/runtime.ts";
 import { BaseView } from "./BaseView.ts";
+import { activateModalDialog } from "./pairing-dialog.ts";
 
 /** The words the dialog says for each way an invitation can be refused. */
 const REFUSALS: Readonly<Record<string, string>> = {
@@ -51,16 +52,7 @@ export class XJoinView extends BaseView {
       display: contents;
     }
 
-    .overlay {
-      position: fixed;
-      z-index: 1000;
-      inset: 0;
-      display: grid;
-      place-items: center;
-      background: rgb(0 0 0 / 35%);
-    }
-
-    section {
+    dialog {
       display: grid;
       gap: 0.75rem;
       width: min(24rem, calc(100vw - 2rem));
@@ -72,6 +64,14 @@ export class XJoinView extends BaseView {
       background: var(--shell-surface, var(--cf-theme-color-surface, #fff));
       box-shadow: 0 0.5rem 1.5rem rgb(0 0 0 / 18%);
       font-size: 0.875rem;
+    }
+
+    dialog:not([open]) {
+      display: none;
+    }
+
+    dialog::backdrop {
+      background: rgb(0 0 0 / 35%);
     }
 
     h2 {
@@ -102,6 +102,9 @@ export class XJoinView extends BaseView {
   /** The invitation link the page was opened on, secret included. */
   @property({ attribute: false })
   accessor link: string | undefined = undefined;
+
+  /** The `<dialog>` this element has shown in the top layer, if any. */
+  #shown: HTMLDialogElement | null = null;
 
   /** Whether a join the user asked for has yet to be answered. */
   @state()
@@ -223,6 +226,11 @@ export class XJoinView extends BaseView {
     if (read === undefined) {
       return html`
         <p>Reading the invitation…</p>
+        <div class="actions">
+          <cf-button id="join-decline" variant="outline"
+            @click="${this
+              .#close}">Close</cf-button>
+        </div>
       `;
     }
     if ("refused" in read) return this.#renderRefusal(refusalOf(read.refused));
@@ -239,16 +247,25 @@ export class XJoinView extends BaseView {
     `;
   }
 
+  /**
+   * Shows the dialog this element renders in the top layer, as the shell's
+   * pairing dialogs are shown (`activateModalDialog()`), once for each
+   * `<dialog>` it renders: the page behind it is then inert, focus starts and
+   * stays inside it, and Escape puts it away, as Not now does.
+   */
+  protected override updated(): void {
+    const dialog = this.renderRoot?.querySelector("dialog") ?? null;
+    if (dialog === null || dialog === this.#shown) return;
+    this.#shown = dialog;
+    activateModalDialog(dialog, this.#close);
+  }
+
   override render() {
     // One mounted with no runtime or no link, as a pattern can mount one,
     // shows nothing at all.
     if (this.rt === undefined || this.link === undefined) return nothing;
     return html`
-      <div class="overlay">
-        <section role="dialog" aria-modal="true" aria-label="Invitation">
-          ${this.#renderBody()}
-        </section>
-      </div>
+      <dialog aria-label="Invitation">${this.#renderBody()}</dialog>
     `;
   }
 }
