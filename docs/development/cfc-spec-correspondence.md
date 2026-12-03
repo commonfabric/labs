@@ -636,29 +636,30 @@ The labels and release rules of agent browsing in separate sessions
 (`runtime/cf-harness/src/cfc-browsing.ts` and
 `runtime/cf-harness/src/browsing/`) implement
 [specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
-its ruling, as its head `20ebe81d` has it. Their deciding sites carry the
-`SPEC-PENDING` marker. Two parts admit more than that head: the main agent can
-still hand a session's page to the person, and an input that enters a value
-into a password field, or into a form with a card field, is judged by checkers
-where the head has code refuse it. The conformance statement's §12 records both
-as open problems. What labels a result, a session, a browsing scope or the
-person's words adds clauses, and what a site may receive is refused unless a
-rule names it, so each is fail-closed at the strict default. The agents'
-observing the person's account data and released values, and the main agent's
-acting, admit more at the strict default, with no default-off dial, so they do
-not satisfy step 4 above. They run only for a job whose browser host declares that it keeps sessions,
-whose command host names the person, and which the runner added reading that
-consent, and only when the person consented to its words, by an intent the
-runner minted over them or a standing grant with exactly those words, and those
-words plainly ask for the web and for nothing of the person's own. That condition keeps a
-browser host or command host that predates sessions working as before, and is
-not a dial. Ian Hickson directed landing it this way, recorded here as a
-nonconforming semantic gap pending specs#113, on 2026-12-01, in these words as
-given to the agent session coordinating the work: "you may assume specs#113 is
-going to be approved eventually; work under that assumption. do not put
-anything behind experimental flags." That direction does not supply a ruling: the
-deciding sites keep their `SPEC-PENDING` markers, and the conformance statement's
-§12 records the gap until specs#113 merges and a reconciled pin addresses it.
+its ruling, as its head `7bb32e37` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. Two parts admit more than that head: the words a hand-off
+shows the person vary with a reason the main agent chooses, where the head lets
+only the site vary, and an input that enters a value into a field of a form with
+a card field is judged by checkers where the head has code refuse it. The
+conformance statement's §12 records both as open problems. What labels a result,
+a session, a browsing scope or the person's words adds clauses, and what a site
+may receive is refused unless a rule names it, so each is fail-closed at the
+strict default. The agents' observing the person's account data and released
+values, and the main agent's acting, admit more at the strict default, with no
+default-off dial, so they do not satisfy step 4 above. They run only for a job
+whose browser host declares that it keeps sessions, whose command host names the
+person, and which the runner added reading that consent, and only when the
+person consented to its words, by an intent the runner minted over them or a
+standing grant with exactly those words, and those words plainly ask for the web
+and for nothing of the person's own. That condition keeps a browser host or
+command host that predates sessions working as before, and is not a dial. Ian
+Hickson directed landing it this way, recorded here as a nonconforming semantic
+gap pending specs#113, on 2026-12-01, in these words as given to the agent
+session coordinating the work: "you may assume specs#113 is going to be approved
+eventually; work under that assumption. do not put anything behind experimental
+flags." That direction does not supply a ruling: the deciding sites keep their
+`SPEC-PENDING` markers, and the conformance statement's §12 records the gap
+until specs#113 merges and a reconciled pin addresses it.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
