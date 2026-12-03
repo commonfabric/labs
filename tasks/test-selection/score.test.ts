@@ -294,6 +294,26 @@ describe("score", () => {
       }
     });
 
+    it("stores one run for a job its outcomes at one commit name across batches", () => {
+      const second = { ...TEST, n: "space > reads a fact" };
+      const ci = { runId: "7", runAttempt: 1, job: "Test (1/8)" };
+      const prior = holding([TEST, second]);
+      const context = emptyContext();
+      foldObservations([saw("pass", { test: TEST, ci: { ...ci } })], {
+        prior,
+        context,
+      });
+      const carried = parseContext(serializeContext(context));
+      foldObservations([saw("pass", { test: second, ci: { ...ci } })], {
+        prior,
+        context: carried,
+      });
+      const stored = serializeContext(carried);
+      expect(stored.outcomesAtCommit.map(([, seen]) => seen.runs)).toEqual([[
+        { place: "main", ci },
+      ]]);
+    });
+
     it("keeps a failure the default branch explained as explained", () => {
       const context = emptyContext();
       context.failures.set("k", [
