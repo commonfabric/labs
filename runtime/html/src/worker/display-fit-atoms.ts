@@ -9,13 +9,17 @@
 
 import { CFC_ATOM_TYPE, type CfcAtom } from "@commonfabric/api/cfc";
 import { uniqueCfcAtoms } from "@commonfabric/memory/v2/cfc-clause-identity";
+import { clauseAlternatives } from "@commonfabric/memory/v2/cfc-release-authority";
 import type {
   CfcConfClause,
   CfcLabelView,
   IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { defaultDisplayCeiling } from "@commonfabric/runner/cfc/default-display-ceiling";
-import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc/observation";
+import {
+  atomsOutsideCeiling,
+  CFC_LABEL_READ_FAILED_ATOM,
+} from "@commonfabric/runner/cfc/observation";
 import { readConsumesEntry } from "@commonfabric/runner/cfc/observation-classes";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -114,19 +118,65 @@ export function integrityLabels(labelView: CfcLabelView): readonly CfcAtom[] {
   );
 }
 
+/**
+ * Whether `policy` admits `confidentiality`, fitted by clause subsumption
+ * (spec §8.10.3, `atomsOutsideCeiling`): a clause of alternatives fits when
+ * one of its alternatives sits under the ceiling, so `anyOf(User(p), X)` fits
+ * a ceiling naming `p`. Each clause still outside the ceiling gets a
+ * last-chance check: the read-failure marker is ungrantable, and author
+ * declassification and the caveat-kind allowance admit only bare atoms, which
+ * a clause of alternatives never matches, except that declassifying one
+ * alternative releases the clause. A render fits a label by this once the
+ * exchange rules have resolved it, and a display no authored policy covers
+ * fits a label by it as stored.
+ */
+export function confidentialityFitsPolicy(
+  confidentiality: readonly CfcConfClause[],
+  policy: RenderPolicy,
+): boolean {
+  const offending = atomsOutsideCeiling(
+    confidentiality,
+    policy.maxConfidentiality,
+  );
+  for (const clause of offending) {
+    if (
+      clauseAlternatives(clause).some((alternative) =>
+        deepEqual(alternative, CFC_LABEL_READ_FAILED_ATOM)
+      )
+    ) {
+      return false;
+    }
+    if (
+      policy.declassifyConfidentiality.some((declassified) =>
+        deepEqual(declassified, clause) ||
+        clauseAlternatives(clause).some((alternative) =>
+          deepEqual(declassified, alternative)
+        )
+      )
+    ) {
+      continue;
+    }
+    if (canRenderConfidentialityAtom(clause, policy)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 /** Whether a value with a label may be shown on a display. */
 export type LabelDisplayFit = (label: IFCLabel) => boolean;
 
 /**
  * The fit of a display that no authored policy covers, whose audience is
  * `owner` (§8.10.6): a label fits the default display ceiling built for
- * that audience, atom by atom, without the exchange rules that would admit
- * a space the owner reads, so it is never wider than a render's. A clause
- * of alternatives fits only as a whole, as an atom of the ceiling, not as
- * one of its alternatives would, so such a clause naming the owner among
- * others is withheld where a render with a resolver could show it. With no
- * owner, only a label naming no one fits, which any display may show. A
- * label too malformed to fit at all does not fit.
+ * that audience by clause subsumption ({@link confidentialityFitsPolicy}), so
+ * a clause of alternatives fits when one of them names the owner. It runs no
+ * exchange rule, so a space the owner reads is not admitted, and the fit is
+ * never wider than a render's, which runs those rules first. A clause with an
+ * alternative that is the read-failure marker never fits. With no owner,
+ * only a label naming no one fits, which any display may show. A label too
+ * malformed to fit at all does not fit.
  */
 export function defaultDisplayFit(owner?: string): LabelDisplayFit {
   const policy = rootRenderPolicyFor(
@@ -137,9 +187,7 @@ export function defaultDisplayFit(owner?: string): LabelDisplayFit {
   return (label) => {
     try {
       return policy !== undefined &&
-        (label.confidentiality ?? []).every((atom) =>
-          atomRenderableUnderPolicy(atom, policy)
-        );
+        confidentialityFitsPolicy(label.confidentiality ?? [], policy);
     } catch {
       return false;
     }
