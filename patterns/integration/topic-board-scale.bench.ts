@@ -4,17 +4,18 @@
  * `topic-board-navigation.bench.ts` measures one board of one size, which
  * catches a regression but says nothing about shape: a change that is flat at
  * thirty topics and quadratic at three hundred looks the same there. This file
- * measures the same thing — a signed-in cold load, timed until every card has
- * rendered — across several board sizes, so the shape of the curve is a thing
- * the dashboard charts rather than a thing somebody has to go and measure.
+ * measures the same thing — a signed-in cold load, timed until the board's
+ * first page of cards has rendered — across several board sizes, so the shape
+ * of the curve is a thing the dashboard charts rather than a thing somebody has
+ * to go and measure. Every size here is larger than a page, so each load shows
+ * the same number of cards and what grows is the board behind them.
  *
  * The boards carry no crossrefs. Citations are what the board can least afford
  * (see `DEFAULT_CITING_TOPICS` in `topic-board-fixture.ts`), and a scaling
  * measurement wants the cost of the list itself, not of the join over it.
  *
- * A second series per size measures a reopen, for the browser tier of
- * `docs/plans/topics-computation-cost.md`: a topic that this page has already
- * opened once, opened again. It asks whether reaching one topic costs more as
+ * A second series per size measures a reopen: a topic that this page has
+ * already opened once, opened again. It asks whether reaching one topic costs more as
  * the board behind it grows, which is the question this file exists for and
  * which the navigation benchmark's single board cannot answer. Reopening writes
  * nothing, so both series share each size's one seeded board.

@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { deepFreeze, isDeepFrozen } from "@commonfabric/data-model";
 import { linkRefPayload } from "@commonfabric/data-model/cell-rep";
@@ -15,6 +14,7 @@ import {
   areNormalizedLinksSameIgnoringScope,
   createLLMFriendlyLink,
   createSigilLinkFromParsedLink,
+  declaresOpaqueReference,
   declareStreamSchema,
   decodeJsonPointer,
   encodeJsonPointer,
@@ -42,6 +42,12 @@ import { areLinksSame } from "../src/link-equality.ts";
 import { externalRefTo, resolvedSchema } from "./schema-ref-helpers.ts";
 import { registerSchemaDocument } from "../src/schema-registry.ts";
 import { internSchemaAsTaggedHashString } from "@commonfabric/data-model-schema";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { Runtime } from "../src/runtime.ts";
 import { ContextualFlowControl } from "../src/cfc.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
@@ -1681,6 +1687,28 @@ describe("link-utils", () => {
       });
     });
 
+    it("keeps an opaque entry and the entries after it under `KeepAsCell.Unread`", () => {
+      const schema = {
+        type: "object",
+        properties: {
+          direct: { type: "object", asCell: ["opaque"] },
+          wrapped: { type: "object", asCell: ["cell", "opaque"] },
+          read: { type: "object", asCell: ["cell"] },
+          verb: { type: "object", asCell: ["stream"] },
+        },
+      } as const satisfies JSONSchema;
+
+      expect(sanitizeSchemaForLinks(schema, KeepAsCell.Unread)).toEqual({
+        type: "object",
+        properties: {
+          direct: { type: "object", asCell: ["opaque"] },
+          wrapped: { type: "object", asCell: ["opaque"] },
+          read: { type: "object" },
+          verb: { type: "object", asCell: ["stream"] },
+        },
+      });
+    });
+
     it("respects KeepAsCell modes for mixed cell wrappers", () => {
       const schema = {
         type: "object",
@@ -2149,6 +2177,60 @@ describe("link-utils", () => {
       // With keepAsCell: All, it should be preserved
       const resultKept = sanitizeSchemaForLinks(schema, KeepAsCell.All);
       expect((resultKept as any).asCell).toEqual(["opaque"]);
+    });
+  });
+
+  describe("declaresOpaqueReference()", () => {
+    const opaque = { type: "unknown", asCell: ["opaque"] } as const;
+
+    it("returns `true` for a schema whose outermost handle is opaque", () => {
+      expect(declaresOpaqueReference(opaque)).toBe(true);
+    });
+
+    it("returns `false` for a handle of another kind, and for no handle", () => {
+      expect(declaresOpaqueReference({ type: "unknown", asCell: ["cell"] }))
+        .toBe(false);
+      expect(declaresOpaqueReference({ type: "unknown" })).toBe(false);
+      expect(declaresOpaqueReference(true)).toBe(false);
+      expect(declaresOpaqueReference(undefined)).toBe(false);
+    });
+
+    it("returns `true` for a reference to a definition that declares one", () => {
+      expect(
+        declaresOpaqueReference({ $ref: "#/$defs/Held" }, { Held: opaque }),
+      ).toBe(true);
+      expect(
+        declaresOpaqueReference({
+          $ref: "#/$defs/Held",
+          $defs: { Held: opaque },
+        }),
+      ).toBe(true);
+    });
+
+    it("returns `true` for an opaque handle beside a reference", () => {
+      expect(
+        declaresOpaqueReference(
+          { $ref: "#/$defs/Shape", asCell: ["opaque"] },
+          { Shape: { type: "object" } },
+        ),
+      ).toBe(true);
+    });
+
+    it("returns `true` for a union whose every option declares one", () => {
+      expect(
+        declaresOpaqueReference(
+          { anyOf: [opaque, { $ref: "#/$defs/Held" }] },
+          { Held: opaque },
+        ),
+      ).toBe(true);
+    });
+
+    it("returns `false` for a union with an option that declares none", () => {
+      expect(declaresOpaqueReference({ anyOf: [opaque, { type: "null" }] }))
+        .toBe(false);
+      expect(declaresOpaqueReference({ oneOf: [opaque, { type: "unknown" }] }))
+        .toBe(false);
+      expect(declaresOpaqueReference({ anyOf: [] })).toBe(false);
     });
   });
 

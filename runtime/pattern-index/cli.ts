@@ -8,7 +8,8 @@
  * A completed request, including a refusal, exits zero. Host failures exit
  * nonzero with detail on stderr and nothing on stdout. Malformed stdin
  * produces a 400 JSON answer.
- * Index 401 (signature failure) and 403 (DID not allowlisted) remain distinct.
+ * Index 401 (signature failure) and 403 (a key that acts for no member) remain
+ * distinct.
  *
  * CFS invocation: `deno run --no-lock --config <labs deno.json[c]>
  * --allow-read=<identity path> --allow-net=<base URL hostname>
@@ -241,7 +242,7 @@ const answerSource = async (
         };
       } catch (error) {
         // Only "no such pattern" is about the one pattern; any other refusal
-        // (a signature, an allowlist, a rate) is the request's, and answers it.
+        // (a signature, membership, a rate) is the request's, and answers it.
         if (!(error instanceof PatternIndexError && error.status === 404)) {
           throw error;
         }

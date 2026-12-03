@@ -175,15 +175,6 @@ export const participantsOf = (
     [],
   );
 
-/** One of a member's profiles, with the member's principal. */
-export interface ParticipantEntry {
-  /** One of the member's own profiles. */
-  profile: ProfileCell;
-
-  /** The member's principal, whose own profile `profile` is. */
-  principal?: string;
-}
-
 /** What joining a room asks: the profile to add to its participants. */
 export interface JoinRoomEvent {
   /** The profile, as the live cell in its own space. */
@@ -1215,27 +1206,6 @@ export interface ChatRoomView {
   members?: PerUser<SpaceMember[]>;
 
   /**
-   * One entry for each of the profiles `members` holds, in the order
-   * `members` holds them, each with its member's principal.
-   *
-   * @deprecated A room's membership is its space's: read `members`, the
-   * member set its space's social-space root offers, which for a room that is
-   * its space's root is the room's own. This will be retired once clients
-   * read that instead.
-   */
-  participantEntries: PerUser<ParticipantEntry[]>;
-
-  /**
-   * The principals `members` holds, in its order.
-   *
-   * @deprecated A room's membership is its space's: read `members`, the
-   * member set its space's social-space root offers, which for a room that is
-   * its space's root is the room's own. This will be retired once clients
-   * read that instead.
-   */
-  participantPrincipals: PerUser<string[]>;
-
-  /**
    * Adds a profile to those who joined the room, once. Any participant may add
    * any profile, so an entry is a claim: it does not say that the profile's
    * principal holds access to the room's space.
@@ -1677,16 +1647,6 @@ export const FabriChatRoomCore = pattern<
   const membersForUser = computed((): PerUser<SpaceMember[]> | undefined =>
     memberSet(listed, spaceMembers(messages))
   );
-  // The membership `members` holds, in the shapes clients read before it.
-  // Each binding's name is its value's cause, so renaming one moves its data.
-  const participantEntriesForUser = computed((): PerUser<ParticipantEntry[]> =>
-    (membersForUser ?? []).flatMap(({ principal, profiles }) =>
-      profiles.map((profile) => ({ profile, principal }))
-    )
-  );
-  const participantPrincipalsForUser = computed((): PerUser<string[]> =>
-    (membersForUser ?? []).map(({ principal }) => principal)
-  );
   const join = addParticipant({ roster });
   // What the room says about its reader, and every value derived from it, is
   // each session's own. A session's profile can resolve later than another
@@ -2062,8 +2022,6 @@ export const FabriChatRoomCore = pattern<
     participants,
     roster: roster.key("items"),
     members: membersForUser,
-    participantEntries: participantEntriesForUser,
-    participantPrincipals: participantPrincipalsForUser,
     addParticipant: join,
     messages: {
       count: facts.list.count,
@@ -2463,8 +2421,6 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       participants: room.participants,
       roster: room.roster,
       members: room.members,
-      participantEntries: room.participantEntries,
-      participantPrincipals: room.participantPrincipals,
       addParticipant: room.addParticipant,
       messages: room.messages,
       canSend: room.canSend,

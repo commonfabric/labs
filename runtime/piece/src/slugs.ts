@@ -111,24 +111,17 @@ const SLUG_INDEX_SCHEMA = {
  * throw — so without it a forced assignment could not repoint the very state
  * an operator forces to escape.
  *
- * It costs one sync, and the cost is worth stating precisely because the
- * obvious summary overstates the equivalence. `asSchema` resets the handle's
- * synced flag, so the write kicks a second provider sync of the slug
- * document: two calls where a schemaless write makes one, both for that same
- * document.
- *
- * What it does not do is widen what a sync reaches. An object with no
- * properties describes the shape a redirect payload has and names nothing to
- * follow. What a sync of the name reaches beyond that document is the
- * server's doing rather than the schema's: serving a document whose value is
- * a redirect, it resolves the redirect through the links on its path under
- * whichever schema the selector carries, so both syncs reach the same
- * documents and the stored bytes are identical either way. Measured with a
- * five-document chain behind the name: those five arrive with the sync
- * `setSlugLink` performs before its transaction, which runs with or without
- * this schema, so none of them are this schema's doing.
+ * It is the rejecting schema because of what the write's own sync reaches.
+ * `asSchema` resets the handle's synced flag, so the write starts a second
+ * sync of the slug document, under this schema. Serving a document whose
+ * value is a redirect, the server resolves the redirect and reads what it
+ * reaches under the selector's schema. Under an open object schema that is
+ * everything the target holds: for a name bound to a collection, every
+ * member, and with server execution on each member read is demand that
+ * starts the member. The rejecting schema names nothing to read, so the sync
+ * is of the slug document.
  */
-const SLUG_REDIRECT_SCHEMA = { type: "object" } as const satisfies JSONSchema;
+const SLUG_REDIRECT_SCHEMA = false as const satisfies JSONSchema;
 
 /** The document a name's redirect lives in, whose id derives from the name. */
 function slugCellFor(pieces: PiecesController, validSlug: string) {
@@ -192,8 +185,10 @@ function targetKindOf(
   base: Cell<unknown>,
 ): string {
   try {
-    const target = pieces.runtime.getCellFromLink(held, undefined, cellTx(base))
-      .resolveAsCell();
+    const target = documentOnly(
+      pieces.runtime.getCellFromLink(held, undefined, cellTx(base))
+        .resolveAsCell(),
+    );
     return isPieceDocument(pieces.runtime, target) ? "piece" : "not-piece";
   } catch {
     return "unresolvable";
@@ -216,8 +211,21 @@ function targetKindOf(
 function slugStampRoot(cell: Cell<unknown>): Cell<unknown> | undefined {
   const resolved = cell.resolveAsCell();
   return resolved.getAsNormalizedFullLink().path.length === 0
-    ? resolved
+    ? documentOnly(resolved)
     : undefined;
+}
+
+/**
+ * `cell` under the rejecting schema: a view whose load is the cell's document
+ * and nothing the document links to. A cell starts a load under its own
+ * schema at its first read, a read or write of the document's metadata
+ * included, and the cells this module handles name a position by a link that
+ * can carry the schema of what the position holds. Everything here reads a
+ * redirect, a `slug` entry or a pattern pointer, all of which are in the
+ * document itself.
+ */
+function documentOnly(cell: Cell<unknown>): Cell<unknown> {
+  return cell.asSchema(false);
 }
 
 /**
@@ -291,7 +299,7 @@ export async function readSlugBinding(
   // rather than from whatever this client happens to have. A name that
   // resolves nowhere has no target to load, and reads as that state.
   try {
-    await slugCell.resolveAsCell().sync();
+    await documentOnly(slugCell.resolveAsCell()).sync();
   } catch {
     // Nothing to load, which `targetKindOf` records as its own state.
   }
@@ -414,13 +422,18 @@ export async function prepareSlugClaim(
   options?: { resolveBeforeLinking?: boolean; writeTargetMetadata?: boolean },
 ): Promise<PreparedSlugClaim> {
   const validSlug = validateSlug(slug);
-  const target = options?.resolveBeforeLinking
-    ? source.resolveAsCell()
-    : source;
+  // The claim writes a redirect to the target's address and a name on the
+  // target's document, and reads neither's value, so each is loaded as its
+  // document alone ({@link documentOnly}). `source` often carries the schema
+  // of the position it names, a collection's among them, and a load under
+  // that reads every member.
+  const target = documentOnly(
+    options?.resolveBeforeLinking ? source.resolveAsCell() : source,
+  );
   await target.sync();
   const metadataTarget = options?.writeTargetMetadata ||
       options?.resolveBeforeLinking
-    ? target.resolveAsCell()
+    ? documentOnly(target.resolveAsCell())
     : undefined;
   await metadataTarget?.sync();
   const indexCell = slugIndexCell(pieces);
@@ -529,8 +542,7 @@ export interface SlugTarget {
  * names, with the path returned whole, or through the collection it names to
  * the member the path's first segment selects, with the rest of the path.
  *
- * Fails as `resolveSlugReference` fails, and with `missing-piece-id` when the
- * piece reached has no id.
+ * Fails as `resolveSlugReference` fails.
  */
 export async function resolvePieceReference(
   pieces: PiecesController,
@@ -552,7 +564,7 @@ export async function resolvePieceReference(
   // landing on the space-wide instance instead.
   const { scope } = target.piece.getAsNormalizedFullLink();
   return {
-    piece: pieceIdOrThrow(token, target.piece),
+    piece: pieceId(target.piece),
     ...(scope !== undefined && scope !== DEFAULT_CELL_SCOPE && { scope }),
     pathAfter: target.pathAfter,
   };
@@ -572,8 +584,7 @@ export async function resolvePieceAddress(
 
 /**
  * Resolves a slug to the piece its target sits in and the path to the target
- * inside it. Fails with `not-piece` when that document is no piece, and with
- * `missing-piece-id` when it has no id.
+ * inside it. Fails with `not-piece` when that document is no piece.
  */
 export async function resolveSlugTarget(
   pieces: PiecesController,
@@ -585,24 +596,9 @@ export async function resolveSlugTarget(
     token,
   );
   return {
-    piece: pieceIdOrThrow(token, target.piece),
+    piece: pieceId(target.piece),
     pathInside: target.pathInside,
   };
-}
-
-/**
- * Helper for `resolvePieceReference()` and `resolveSlugTarget()`, which reads
- * a piece's id off its root cell and refuses a cell that has none.
- */
-function pieceIdOrThrow(token: string, piece: Cell<unknown>): string {
-  const id = pieceId(piece);
-  if (!id) {
-    throw new SlugResolutionError(
-      `Slug "${token}" redirects to a document without a piece id.`,
-      "missing-piece-id",
-    );
-  }
-  return id;
 }
 
 export async function resolveSlugTargetCell(

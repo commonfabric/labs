@@ -11,7 +11,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { type DiffFile, type DiffLine, parseDiff } from "./diff.ts";
 import { type DiffFileLanguages, diffLanguages } from "./diffdoc.ts";
 import type { Language } from "./languages/language.ts";
-import type { Line, TokenClass } from "./model.ts";
+import { isCommentClass, type Line, type TokenClass } from "./model.ts";
 
 /** The line-count policies available in the diff jump list. */
 export type DiffCountMode = "normal" | "whitespace" | "comments";
@@ -43,13 +43,15 @@ export interface DiffCounts {
 
 /**
  * What the diff view knows about one file beyond the diff text: the languages
- * of its sides, and complete file text to resolve syntax across omitted diff
- * lines.
+ * of its sides, and the highlighted lines of each complete side to resolve
+ * syntax across omitted diff lines. A side's lines may be computed afresh on
+ * each call, so a caller asks for them once per file and keeps them only while
+ * it reads that file.
  */
 export interface DiffCountFileContext {
   readonly languages: DiffFileLanguages;
-  readonly oldLines?: readonly Line[];
-  readonly newLines?: readonly Line[];
+  oldLines?(): readonly Line[] | undefined;
+  newLines?(): readonly Line[] | undefined;
 }
 
 interface ChangedLine {
@@ -172,7 +174,7 @@ export function commentOnlyFiles(
     const [hunk] = file.hunks;
     const context = contexts[fileIndex];
     if (
-      !hunk || !context?.oldLines || !context.newLines ||
+      !hunk || !context ||
       file.oldObject === undefined || file.newObject === undefined ||
       file.oldPath !== file.newPath ||
       !raw.slice(file.headerLine, hunk.headerLine).every((line) =>
@@ -181,17 +183,20 @@ export function commentOnlyFiles(
     ) {
       return false;
     }
-    const oldMark = byteOrderMark(context.oldLines, file.oldObject);
+    const oldLines = context.oldLines?.();
+    const newLines = oldLines && context.newLines?.();
+    if (!oldLines || !newLines) return false;
+    const oldMark = byteOrderMark(oldLines, file.oldObject);
     if (
       oldMark === undefined ||
-      oldMark !== byteOrderMark(context.newLines, file.newObject)
+      oldMark !== byteOrderMark(newLines, file.newObject)
     ) {
       return false;
     }
     const { oldLanguage, newLanguage } = context.languages;
-    const oldCode = sideCode(context.oldLines, oldLanguage);
+    const oldCode = sideCode(oldLines, oldLanguage);
     return oldCode !== undefined &&
-      oldCode === sideCode(context.newLines, newLanguage);
+      oldCode === sideCode(newLines, newLanguage);
   });
 }
 
@@ -240,6 +245,22 @@ function sideCode(
   language: Language,
 ): string | undefined {
   const code: string[] = [];
+  let header = "";
+  let documented = false;
+  // Reads a doc comment that is all that a block holds as a line of code.
+  const push = (text: string) => {
+    if (text.trim() !== "") {
+      if (
+        documented && indentation(text) <= indentation(header) &&
+        header.replaceAll(COMMENT_CODE, "").trimEnd().endsWith(":")
+      ) {
+        code.push(COMMENT_CODE);
+      }
+      header = text;
+      documented = false;
+    }
+    code.push(text);
+  };
   let verbatim = lines[0]?.text.startsWith("#!") ?? false;
   for (const line of lines) {
     if (
@@ -249,7 +270,7 @@ function sideCode(
       return undefined;
     }
     if (verbatim) {
-      code.push(line.text);
+      push(line.text);
       verbatim = /\\\r?$/.test(line.text);
       continue;
     }
@@ -260,11 +281,14 @@ function sideCode(
       ),
     );
     if (
-      language.commentLinesAreInert && comments.size > 0 &&
+      language.commentLinesAreInert && !line.commentIsCode &&
+      comments.size > 0 &&
       line.spans.every((span) =>
         comments.has(span) || span.cls === "whitespace"
       )
     ) {
+      documented ||= language.docCommentsAreStatements === true &&
+        line.spans.some((span) => span.cls === "docComment");
       continue;
     }
     const text = line.spans.map((span) =>
@@ -272,10 +296,16 @@ function sideCode(
         ? COMMENT_CODE + span.text.slice(span.text.trimEnd().length)
         : span.text
     ).join("");
-    code.push(text);
+    push(text);
     verbatim = /\\\r?$/.test(text);
   }
+  push(COMMENT_CODE);
   return code.join("\n");
+}
+
+/** How far `text` is indented, in characters. */
+function indentation(text: string): number {
+  return text.length - text.trimStart().length;
 }
 
 /** Short label for a count policy in the jump-list summary. */
@@ -375,7 +405,7 @@ function withoutComments(line: ChangedLine): string {
 }
 
 function isCommentSpan(cls: TokenClass, text: string): boolean {
-  return cls === "comment" || cls === "docComment" ||
+  return isCommentClass(cls) ||
     (cls === "sectionHeader" && /^\s*\/\/\s*transformed:/.test(text));
 }
 
@@ -433,22 +463,24 @@ function fallbackCommentLines(
   if (!oldSyntax && !newSyntax) return new Map();
 
   const result = new Map<number, string>();
+  const oldLines = oldSyntax && context?.oldLines?.();
+  const newLines = newSyntax && context?.newLines?.();
   const firstLine = (side: "oldStart" | "newStart") =>
     file.hunks[0]?.[side] === 1;
   const oldState: CommentState = {
-    inStep: Boolean(context?.oldLines) || firstLine("oldStart"),
+    inStep: Boolean(oldLines) || firstLine("oldStart"),
   };
   const newState: CommentState = {
-    inStep: Boolean(context?.newLines) || firstLine("newStart"),
+    inStep: Boolean(newLines) || firstLine("newStart"),
   };
   let oldNextLine = 0;
   let newNextLine = 0;
   for (const [hunkIndex, hunk] of file.hunks.entries()) {
     const oldStart = sideStart(hunk.oldStart, hunk.oldCount);
     const newStart = sideStart(hunk.newStart, hunk.newCount);
-    if (context?.oldLines && oldSyntax) {
+    if (oldSyntax && oldLines) {
       scanCompleteLines(
-        context.oldLines,
+        oldLines,
         oldNextLine,
         oldStart,
         oldSyntax,
@@ -467,9 +499,9 @@ function fallbackCommentLines(
         "old",
       );
     }
-    if (context?.newLines && newSyntax) {
+    if (newSyntax && newLines) {
       scanCompleteLines(
-        context.newLines,
+        newLines,
         newNextLine,
         newStart,
         newSyntax,
@@ -875,7 +907,6 @@ function commentSyntaxFor(path: string, language: Language): CommentSyntax {
     addLine("//");
     addBlock("/*", "*/");
   }
-  if (/\.css$/.test(lower)) addBlock("/*", "*/");
   if (/\.(?:html?|xml|svg|md|markdown|mdown|mkd|mdx|vue|svelte)$/.test(lower)) {
     addBlock("<!--", "-->");
   }

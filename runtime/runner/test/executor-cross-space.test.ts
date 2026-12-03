@@ -15,7 +15,6 @@
 //   design — delegated scoped reads are fail-closed until grant
 //   resolution lands).
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
@@ -74,6 +73,13 @@ import { parseLink } from "../src/link-utils.ts";
 import { toURI } from "../src/uri-utils.ts";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
+import {
   newSharedServer,
   TEST_MEMORY_SERVER_AUTH,
   writeDeletionTombstone,
@@ -83,6 +89,13 @@ import {
   seedStoredEnvelope,
   writeSeedEnvelopeDoc,
 } from "./cfc-seed-envelope.ts";
+
+// This file runs on the real clock because it drives a live ExecutorHost whose
+// consequence-flush deadline and idle park are real-time policies; auto-advance
+// would fire those timers as fast as they arm, which changes what the test
+// observes rather than speeding it up. Auto-advance turns its reactivation
+// backoff into a runaway.
+useRealClock();
 
 // The route the toolshed serves the profile-create surface from, which is what
 // the surface's `system:` origin resolves against.
@@ -3021,6 +3034,60 @@ export default pattern<
         "deleted false, count 1",
         "deleted true, count undefined",
       ]);
+    });
+
+    describe("a space reached through a bound list", () => {
+      // The preflight loads the list but not the piece it holds, so the
+      // handler's own resolution is what reaches the piece's space.
+
+      const standUpBoundList = (suffix: string, body: string) =>
+        standUpServed(
+          `bound-list-${suffix}`,
+          `
+import { action, pattern, spaceDeleted, type Writable } from "commonfabric";
+export default pattern<
+  { pieces: Writable<{ count?: number }[]>; answers: Writable<string[]> }
+>(({ pieces, answers }) => ({
+  check: action(() => { ${body} }),
+}));`,
+          async (client) => ({
+            pieces: [
+              await foreignDocument(
+                client,
+                `bound-list-${suffix}-piece`,
+                "space",
+                { count: 1 },
+              ),
+            ],
+            answers: [],
+          }),
+        );
+
+      it("reports the space deleted in a fresh runtime once it is", async () => {
+        const { result, entries, stored } = await standUpBoundList(
+          "deleted",
+          "answers.push(String(spaceDeleted(pieces.key(0))));",
+        );
+        await deleteForeignSpace();
+        result.key("check").send(undefined);
+        await clientManager.synced();
+        await host!.whenQuiescent();
+
+        expect(entries()[0].status).toBeUndefined();
+        expect(stored()?.answers).toEqual(["true"]);
+      });
+
+      it("reports the space live while it is", async () => {
+        const { result, stored } = await standUpBoundList(
+          "live",
+          "answers.push(String(spaceDeleted(pieces.key(0))));",
+        );
+        result.key("check").send(undefined);
+        await clientManager.synced();
+        await host!.whenQuiescent();
+
+        expect(stored()?.answers).toEqual(["false"]);
+      });
     });
 
     it("runs the handler, which reads the document as absent and the space as deleted, when the memory server refuses the serving runtime's open of the space", async () => {

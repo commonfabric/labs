@@ -809,9 +809,10 @@ export const identityOfScopeKey = (
  *   to prevent).
  * - ATTRIBUTION — `actingUser`/`actingSession`, the acting identity of the
  *   action RUN that produced the write (`action × instance`, never the
- *   action). Recorded, not read: no enforcement path consumes it today
- *   (protocol.md §1 — audit/forensics, and the anticipated signature
- *   graduation).
+ *   action). No enforcement path consumes it (protocol.md §1 —
+ *   audit/forensics, and the anticipated signature graduation). Its one
+ *   reader is the currency index's count of false cleans, which decides
+ *   nothing (serving-loop.md §3b).
  * - PRODUCER — `action`, the durable identity of the action whose run
  *   made the write, the one the run's basis rows are keyed by
  *   (serving-loop.md §3b). With the attribution it names the run, so a
@@ -1146,13 +1147,10 @@ export type ConfirmedRead = {
   seq: number;
 
   /**
-   * When true, this is a SHALLOW (shape-only) read — the reader observed the
-   * container at `path` (its key set / existence) but did NOT depend on the deep
-   * values of its descendants. The engine then conflicts only with writes
-   * AT-OR-ABOVE `path` (including key add/remove, whose patch injects the parent
-   * path), not with disjoint deep-value writes strictly below `path`. Strict
-   * subset of the recursive overlap ⇒ never a false-negative. Absent/false ⇒
-   * recursive read (the historical behavior).
+   * A shallow read checks for writes at or above `path`. A patch that
+   * adds or removes a key also touches its parent for this check. A recursive
+   * read (absent or false) checks the written paths for overlap in either
+   * direction. Both modes can observe replacement of the value at `path`.
    */
   nonRecursive?: boolean;
 };
@@ -1314,6 +1312,17 @@ export type SessionOpenResult = {
   /** The kind the space's genesis commit declares, when it declares one. */
   spaceKind?: string;
 
+  /**
+   * Present when the server refuses every write to this space that the
+   * space's access list does not grant (`MEMORY_ACL_MODE=enforce`), so the
+   * list names everyone who may write it, apart from the deployment's service
+   * principals, which hold OWNER on every space. Absent otherwise, and from a
+   * server that predates the field. A pattern reclassification, whose release
+   * rests on the creator alone being able to write, is honored only in a
+   * session whose latest open reported it.
+   */
+  accessListsEnforced?: true;
+
   /** A challenge the connection's next signed request may carry. */
   sessionOpen: SessionOpenAuthMetadata;
 
@@ -1368,6 +1377,8 @@ export type MemoryProtocolFlags = {
 
   /** Request/acknowledgment label/path tables, enabled by both peers' offers. */
   readonly commitLabelTableV1: boolean;
+  /** Ordered commit read lists sharing a basis and path prefix. */
+  readonly groupedCommitReadsV1?: boolean;
 
   /**
    * Server capability: a session sync payload carries the links the
@@ -1703,6 +1714,8 @@ export type WireMemoryProtocolFlags = {
 
   /** Optional advertisement of commit request/acknowledgment metadata tables. */
   readonly commitLabelTableV1?: boolean;
+  /** Ordered commit read lists sharing a basis and path prefix. */
+  readonly groupedCommitReadsV1?: boolean;
   syncCrossingsV1?: boolean;
   watchRemoveV1?: boolean;
   syncPartsV1?: boolean;
@@ -1750,6 +1763,14 @@ export type HelloOkMessage = {
   protocol: typeof MEMORY_PROTOCOL;
   flags: WireMemoryProtocolFlags;
   sessionOpen?: SessionOpenAuthMetadata;
+
+  /**
+   * The most slots the server reads in one message from this connection's
+   * client, when it was given a limit other than
+   * {@link MAX_UNTRUSTED_MESSAGE_SLOTS}. Absent, the limit is that default.
+   * A direct client holds its own requests to it.
+   */
+  messageSlots?: number;
 };
 
 export type SessionOpenChallenge = {
@@ -1930,8 +1951,11 @@ export type SessionOpenRequest = {
 
   /**
    * The authenticated principal of the connection the session opens as. A
-   * request naming one carries no signature of its own, and the server reads
-   * neither `invocation` nor `authorization` from it.
+   * request naming one carries no signature of its own: the server reads no
+   * `invocation` from it, and from `authorization` only `proofs`, a proof
+   * chain the request may present (04-protocol.md section 4.5.1), which is
+   * also the one `authorization` a routed open may carry
+   * (`carriesOnlySessionOpenProofs`).
    */
   principal?: string;
 
@@ -2163,6 +2187,15 @@ export type SessionSync = {
   more?: true;
 };
 
+/**
+ * Why no serving loop serves a space (`ViewPlan.unserved`). `heap-limit`: the
+ * worker that served the space alone reached its heap limit, and the space is
+ * placed on another only when a commit that would start a tenure is admitted
+ * for it or a pattern-lifecycle verb names it. A reader takes a reason it
+ * does not know as the same fact, with that reason.
+ */
+export type UnservedReason = "heap-limit";
+
 /** Local execution eligibility for one current renderer interest. */
 export type ViewPlan = {
   id: string;
@@ -2175,6 +2208,17 @@ export type ViewPlan = {
    * derived for them.
    */
   settled?: true;
+
+  /**
+   * While no serving loop serves the view's space and none will start for
+   * the view: why not (`Server.setSpaceUnserved()`). Nothing settles the
+   * view's demand meanwhile, so a client waiting on the serving loop for it
+   * stops waiting and takes what the store holds, which may be stale. A plan
+   * without the field, after one with it, says the space may be served
+   * again. A server that does not set the field leaves such a view with no
+   * plan from the serving loop at all.
+   */
+  unserved?: UnservedReason;
 
   eligibleActions: string[];
   pieces: { id: string; scope: CellScope; patternIdentity?: string }[];
@@ -3324,12 +3368,15 @@ export function resetMessageCompressionConfig(): void {
 
 /**
  * Ambient server behavior for own-write echo on sync frames (CT-1965): a
- * session's own accepted patch-produced heads ride the covering frame as full
- * post-apply documents, so promotion retires the pending overlay against
- * delivered truth instead of extrapolating merged state it never saw. Set- and
- * delete-produced heads stay elided — the client provably holds their outcome.
- * Off restores full echo suppression (the pre-CT-1965 behavior). Not a
- * protocol capability: every client generation handles the echoed frames.
+ * session's own accepted patch-produced head rides the covering frame as the
+ * full post-apply document, so promotion retires the pending overlay against
+ * delivered truth instead of extrapolating merged state it never saw. The
+ * head is left out where the server can show the session holds the revision
+ * its patches were applied over, since replaying them there yields the head.
+ * Set- and delete-produced heads stay elided — the client provably holds
+ * their outcome. Off restores full echo suppression (the pre-CT-1965
+ * behavior). Not a protocol capability: every client generation handles a
+ * frame with the document and a frame without it.
  */
 export function setOwnWriteEchoConfig(enabled?: boolean): void {
   ownWriteEchoEnabled = enabled ?? true;
@@ -3426,6 +3473,7 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   syncSchemaTableV2: getSyncSchemaTableConfig(),
   syncLabelTableV1: true,
   commitLabelTableV1: true,
+  groupedCommitReadsV1: true,
   // Build-inherent: this build's query walk reports the links it follows
   // out of a space, and its session frames carry them.
   syncCrossingsV1: true,
@@ -3476,6 +3524,7 @@ const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   syncSchemaTableV2: true,
   syncLabelTableV1: true,
   commitLabelTableV1: true,
+  groupedCommitReadsV1: true,
   messageCompressionV1: true,
   sqliteCommitRowLabelEval: true,
   pendingReadStacks: true,
@@ -3551,6 +3600,7 @@ export const parseMemoryProtocolFlags = (
     syncSchemaTableV2: value.syncSchemaTableV2 === true,
     syncLabelTableV1: value.syncLabelTableV1 === true,
     commitLabelTableV1: value.commitLabelTableV1 === true,
+    groupedCommitReadsV1: value.groupedCommitReadsV1 === true,
     messageCompressionV1: value.messageCompressionV1 === true,
     // Absent (an older peer) parses to false: the capability must be
     // POSITIVELY advertised for the runner to relax its write gate.
@@ -3660,6 +3710,7 @@ export const wireMemoryProtocolFlags = (
   syncSchemaTableV2: flags.syncSchemaTableV2,
   syncLabelTableV1: flags.syncLabelTableV1,
   commitLabelTableV1: flags.commitLabelTableV1,
+  groupedCommitReadsV1: flags.groupedCommitReadsV1,
   messageCompressionV1: flags.messageCompressionV1,
   sqliteCommitRowLabelEval: flags.sqliteCommitRowLabelEval,
   sqliteQueryReader: flags.sqliteQueryReader,

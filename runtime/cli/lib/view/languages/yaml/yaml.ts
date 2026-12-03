@@ -9,21 +9,50 @@ import type { Document, Line, Span, TokenClass } from "../../model.ts";
 import { cpLen } from "../../ansi.ts";
 import type { Highlighter } from "../language.ts";
 
+/** What a block scalar does with the line breaks that end it: keep them all,
+ * strip them all, or, when its header does not say, keep one. */
+type Chomping = "+" | "-" | "";
+
+/** A comment that makes cloud-init read its file as a template. */
+const CLOUD_INIT_TEMPLATE = /^\s*##\s*template:/i;
+
+/** A comment that tells cloud-init what kind of file it starts. The white space
+ * before it may include a byte order mark. */
+const CLOUD_INIT_KIND = /^\s*#cloud-config/i;
+
+/**
+ * The start of a Helm or Jinja tag, which takes effect before the YAML around
+ * it is read, even in a comment. A `${{ … }}` expression of a GitHub workflow
+ * is not one.
+ */
+const TEMPLATE_TAG = /(?<!\$)\{[{%#]/;
+
 interface QuoteState {
   readonly quote: "'" | '"';
   readonly cls: TokenClass;
 }
 
-interface BlockScalarState {
-  readonly baseIndent: number;
+/** A scalar that the lines after it can continue. */
+interface ScalarState {
+  /**
+   * The indentation that a line continuing a block-context scalar exceeds, or
+   * -1 when nothing holds the scalar, whose lines then need none.
+   */
+  readonly parentIndent: number;
+  readonly flowDepth?: number;
   readonly key?: boolean;
+
+  /** How a block scalar ends. Absent for a plain scalar. */
+  readonly chomping?: Chomping;
+}
+
+interface BlockScalarState extends ScalarState {
   contentIndent?: number;
 }
 
-interface PlainScalarState {
+interface PlainScalarState extends ScalarState {
+  /** The indentation that a line highlighted as a continuation exceeds. */
   readonly baseIndent: number;
-  readonly flowDepth?: number;
-  readonly key?: boolean;
 }
 
 interface ExplicitKeyState {
@@ -39,6 +68,9 @@ interface HighlightState {
 
   readonly explicitKeys: ExplicitKeyState[];
   documentPrefix: boolean;
+
+  /** Whether the document's first node has yet to start. */
+  documentEmpty: boolean;
   quote?: QuoteState;
   block?: BlockScalarState;
   plain?: PlainScalarState;
@@ -56,10 +88,40 @@ export function yamlHighlightLines(text: string): Line[] {
     flow: [],
     explicitKeys: [],
     documentPrefix: true,
+    documentEmpty: true,
   };
-  return rawLines.map((line, index) =>
-    highlightLine(line, state, rawLines, index)
-  );
+  let opensFile = true;
+  return rawLines.map((line, index) => {
+    const highlighted = withActingComment(
+      highlightLine(line, state, rawLines, index),
+      opensFile,
+    );
+    opensFile &&= line.trim() === "" || CLOUD_INIT_TEMPLATE.test(line);
+    return highlighted;
+  });
+}
+
+/**
+ * `line` with the part of its comment that cloud-init or a template processor
+ * acts on colored as a keyword: a cloud-init header, which only a line that
+ * opens the file can hold, or what follows the start of a template tag.
+ */
+function withActingComment(line: Line, opensFile: boolean): Line {
+  const comment = line.spans.at(-1);
+  if (comment?.cls !== "comment") return line;
+  const header = opensFile &&
+    (CLOUD_INIT_TEMPLATE.test(line.text) || CLOUD_INIT_KIND.test(line.text));
+  const start = header ? 0 : comment.text.search(TEMPLATE_TAG);
+  if (start < 0) return line;
+  const before = comment.text.slice(0, start);
+  const spans = line.spans.slice(0, -1);
+  if (before !== "") spans.push({ ...comment, text: before });
+  spans.push({
+    col: comment.col + cpLen(before),
+    text: comment.text.slice(start),
+    cls: "keyword",
+  });
+  return { ...line, spans };
 }
 
 /** A full YAML document. YAML currently contributes syntax color only. */
@@ -96,6 +158,7 @@ function highlightLine(
   if (state.flowKeyCandidate?.depth === 0) {
     state.flowKeyCandidate = undefined;
   }
+  const scalar = state.block ?? state.plain;
   const blockLine = highlightBlockScalarLine(line, state);
   if (blockLine) return blockLine;
   const plainLine = highlightPlainScalarContinuationLine(line, state);
@@ -157,7 +220,7 @@ function highlightLine(
   const pendingExplicitKey = substantive
     ? state.explicitKeys.at(-1)
     : undefined;
-  const pendingNodeIndent = substantive ? state.pendingNodeIndent : undefined;
+  let pendingNodeIndent = substantive ? state.pendingNodeIndent : undefined;
   const propertyOnly = substantive &&
     isPropertyOnlyLine(line, firstContent);
   const continuesExplicitKey = pendingExplicitKey?.expectsNode === true &&
@@ -196,9 +259,7 @@ function highlightLine(
       true,
     );
     i = scalarEnd;
-    const continues = end === line.length &&
-      flowPlainScalarContinues(rawLines, lineIndex, state.flow.length);
-    state.plain = continues ? flowPlain : undefined;
+    state.plain = end === line.length ? flowPlain : undefined;
   }
 
   let explicitKey = continuesExplicitKey;
@@ -216,15 +277,16 @@ function highlightLine(
 
     if (
       i === documentStart &&
-      (isDocumentMarker(line, i, "---") ||
-        isDocumentMarker(line, i, "..."))
+      isAnyDocumentMarker(line, i)
     ) {
       state.flow.length = 0;
       state.explicitKeys.length = 0;
       state.flowKeyCandidate = undefined;
       state.pendingNodeIndent = undefined;
+      pendingNodeIndent = undefined;
       push(i, i + 3, "sectionHeader");
       state.documentPrefix = line.startsWith("...", i);
+      state.documentEmpty = true;
       i += 3;
       continue;
     }
@@ -257,8 +319,17 @@ function highlightLine(
       isLineCommentStart(line, i, documentStart)
     ) {
       push(i, line.length, "comment");
+      if (
+        !substantive && scalar &&
+        commentCutsScalar(scalar, rawLines, lineIndex)
+      ) {
+        return { text: line, spans, commentIsCode: true };
+      }
       break;
     }
+
+    const firstNode = state.documentEmpty;
+    if (line[i] !== "!" && line[i] !== "&") state.documentEmpty = false;
 
     if (line[i] === "'" || line[i] === '"') {
       state.flowKeyCandidate = undefined;
@@ -292,14 +363,15 @@ function highlightLine(
       const explicitBaseIndent = blockKey
         ? state.explicitKeys.at(-1)?.indent
         : undefined;
-      const baseIndent = explicitBaseIndent ?? mappingIndent ??
-        sequenceIndent ?? pendingNodeIndent ?? firstIndent;
+      const parentIndent = explicitBaseIndent ?? mappingIndent ??
+        sequenceIndent ?? pendingNodeIndent ?? (firstNode ? -1 : firstIndent);
       state.block = {
-        baseIndent,
+        parentIndent,
+        chomping: block.chomping,
         key: blockKey || undefined,
         contentIndent: block.indent === undefined
           ? undefined
-          : baseIndent + block.indent,
+          : Math.max(parentIndent, 0) + block.indent,
       };
       i = block.end;
       continue;
@@ -390,6 +462,9 @@ function highlightLine(
       ) {
         state.pendingNodeIndent = valueIndent;
       }
+      if (explicitKeyState) {
+        nodeIndent = after - documentStart;
+      }
       i++;
       continue;
     }
@@ -419,6 +494,7 @@ function highlightLine(
         ) {
           pendingExplicitKey.indentlessSequence = true;
         }
+        mappingIndent = undefined;
         sequenceIndent = i - documentStart;
         nodeStart = skipWhitespace(line, i + 1);
         nodeIndent = nodeStart - documentStart;
@@ -463,9 +539,10 @@ function highlightLine(
     const explicitBaseIndent = wasExplicitKey
       ? state.explicitKeys.at(-1)?.indent
       : undefined;
-    const baseIndent = explicitBaseIndent ?? mappingIndent ?? sequenceIndent ??
-      pendingNodeIndent ?? firstIndent;
-    const multiline = (!key || wasExplicitKey) && end === line.length &&
+    const parentIndent = explicitBaseIndent ?? mappingIndent ??
+      sequenceIndent ?? pendingNodeIndent;
+    const baseIndent = parentIndent ?? firstIndent;
+    const multiline = end === line.length &&
       (state.flow.length === 0
         ? plainScalarContinues(rawLines, lineIndex, baseIndent)
         : flowPlainScalarContinues(
@@ -474,9 +551,10 @@ function highlightLine(
           state.flow.length,
         ));
     emitPlainScalar(line, i, scalarEnd, key, push, multiline);
-    if (multiline) {
+    if (end === line.length) {
       state.plain = {
         baseIndent,
+        parentIndent: parentIndent ?? -1,
         flowDepth: state.flow.length > 0 ? state.flow.length : undefined,
         key: wasExplicitKey || undefined,
       };
@@ -486,6 +564,41 @@ function highlightLine(
   }
 
   return { text: line, spans };
+}
+
+/**
+ * Whether the comment line at `commentIndex`, the first after `scalar`, ends
+ * the scalar before text or blank lines that would otherwise belong to it, or
+ * decides whether a block scalar's last line has a line break.
+ */
+function commentCutsScalar(
+  scalar: ScalarState,
+  rawLines: readonly string[],
+  commentIndex: number,
+): boolean {
+  for (let index = commentIndex + 1; index < rawLines.length; index++) {
+    const line = rawLines[index];
+    if (line.trim().length === 0) {
+      // The empty string after the last line break is not a line.
+      if (line.length === 0 && index === rawLines.length - 1) return false;
+      if (
+        scalar.chomping === "+" ||
+        (scalar.chomping !== undefined &&
+          leadingIndent(line) > scalar.parentIndent)
+      ) {
+        return true;
+      }
+      continue;
+    }
+    const firstContent = skipWhitespace(line, 0);
+    if (line[firstContent] === "#") continue;
+    if (isAnyDocumentMarker(line, 0)) return false;
+    return scalar.flowDepth !== undefined
+      ? scanPlainScalar(line, firstContent, scalar.flowDepth) > firstContent
+      : leadingIndent(line) > scalar.parentIndent;
+  }
+  // The comment gives a block scalar's last line the line break it lacks.
+  return scalar.chomping === "+" || scalar.chomping === "";
 }
 
 function highlightPlainScalarContinuationLine(
@@ -562,14 +675,6 @@ function flowPlainScalarContinues(
     const line = rawLines[index];
     if (line.trim().length === 0) continue;
     const firstContent = skipWhitespace(line, 0);
-    if (
-      line[firstContent] === "#" ||
-      line[firstContent] === "," ||
-      line[firstContent] === "]" ||
-      line[firstContent] === "}"
-    ) {
-      return false;
-    }
     return scanPlainScalar(line, firstContent, flowDepth) > firstContent;
   }
   return false;
@@ -604,14 +709,20 @@ function highlightBlockScalarLine(
     };
   }
 
+  if (isAnyDocumentMarker(line, 0)) {
+    state.block = undefined;
+    return null;
+  }
+  // A Helm or Jinja tag produces text of its own or none, whatever its indent.
+  const template = /^\s*\{[{%]/.test(line);
   if (block.contentIndent === undefined) {
-    if (indent <= block.baseIndent) {
-      state.block = undefined;
+    if (indent <= block.parentIndent) {
+      if (!template) state.block = undefined;
       return null;
     }
     block.contentIndent = indent;
   } else if (indent < block.contentIndent) {
-    state.block = undefined;
+    if (!template) state.block = undefined;
     return null;
   }
 
@@ -665,6 +776,7 @@ function scanQuoted(
 interface BlockHeader {
   readonly end: number;
   readonly indent?: number;
+  readonly chomping: Chomping;
 }
 
 function scanBlockScalarHeader(
@@ -674,11 +786,11 @@ function scanBlockScalarHeader(
   if (line[start] !== "|" && line[start] !== ">") return null;
   let i = start + 1;
   let indent: number | undefined;
-  let chomping = false;
+  let chomping: Chomping = "";
   for (let count = 0; count < 2 && i < line.length; count++) {
     const c = line[i];
     if (!chomping && (c === "+" || c === "-")) {
-      chomping = true;
+      chomping = c;
       i++;
       continue;
     }
@@ -695,7 +807,7 @@ function scanBlockScalarHeader(
   ) {
     return null;
   }
-  return { end: i, indent };
+  return { end: i, indent, chomping };
 }
 
 function scanPlainScalar(
@@ -844,6 +956,11 @@ function isDocumentMarker(
   return next === undefined || isWhitespace(next);
 }
 
+function isAnyDocumentMarker(line: string, start: number): boolean {
+  return isDocumentMarker(line, start, "---") ||
+    isDocumentMarker(line, start, "...");
+}
+
 function isCollectionIndicator(
   line: string,
   index: number,
@@ -941,7 +1058,7 @@ function scanUntilSeparation(line: string, start: number): number {
 
 function leadingIndent(line: string): number {
   let i = 0;
-  while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+  while (line[i] === " ") i++;
   return i;
 }
 

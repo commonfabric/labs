@@ -6,12 +6,19 @@
  * the links between them the way the runtime resolves a link, without running
  * the Topics pattern, so a read costs no pattern execution and writes nothing.
  *
- * The layout read here is the one `patterns/apps/topics/main.tsx` and
- * `patterns/apps/topics/topic.tsx` store: the board's input document maps each
- * Topic number to its piece under `names`, a piece document links its
- * input document as `argument`, and a Topic's input document holds the title,
- * the body, and the comment and link records, each record usually a document
- * of its own.
+ * The layout read here is the one `patterns/apps/topics/topic.tsx` stores: a
+ * piece document links its input document as `argument`, and a Topic's input
+ * document holds the title, the body, and the comment and link records, each
+ * record usually a document of its own.
+ *
+ * A board says which pieces are its Topics in one of two ways, and the copy
+ * reads both. A board that keeps a list holds a `names` map in its input
+ * document, from each Topic number to a document that leads to the Topic's
+ * piece. A board that keeps a collection, as `patterns/apps/topics/main.tsx`
+ * does, holds its Topics in a SQLite database, whose table `topics` has a row
+ * for each with its `number` and the reference of its piece; the board's
+ * `board` output links the document that names the database, and its input
+ * document holds the last number it gave out as `lastNumber`.
  */
 
 import { isKeyableObjectOrArray } from "@commonfabric/data-model";
@@ -73,9 +80,24 @@ export interface MirrorData {
   boardInput?: string;
 
   /**
-   * The piece and input document each entry of the board's `names` map leads
-   * to, keyed by the document the entry links. An entry usually links a
-   * document that only links onward to the piece.
+   * The document the board's `board` output links, which leads to the handle
+   * document of the board's collection, once read from the board's piece:
+   * `null` for a board with no such output. Read for a board that keeps a
+   * collection, and fixed as the board's input document is.
+   */
+  handle?: string | null;
+
+  /**
+   * The Topics of a board that keeps a collection, as its database last
+   * listed them, which is what the copy reads them from offline.
+   */
+  collection?: HeldCollection;
+
+  /**
+   * The piece and input document each document the board names for a Topic
+   * leads to, keyed by that document: the one an entry of a `names` map
+   * links, which usually only links onward to the piece, or the one a
+   * collection's member reference names, which is the piece.
    */
   pieces: Record<string, PieceInput>;
 
@@ -83,23 +105,48 @@ export interface MirrorData {
 }
 
 /**
- * Where a `names` entry leads: the Topic piece's document, and its input
- * document.
+ * What the copy keeps of a board's collection: the rows of its table
+ * `topics`, and what they were read at.
  *
- * The documents between an entry and its piece are watched for their labels,
- * and the piece, which the server sends along with them, is held for its
- * revision alone, so that it is sent again only when it moves. Where an
- * entry leads is not followed again: the board's namespace never moves a
- * number to another Topic, and a write names the entry rather than the
- * piece, so it reaches whatever piece the entry leads to when it is made.
+ * The board's handle document is written by every change of membership, in
+ * the commit that changes the rows, and by nothing that only fills a row in.
+ * So the rows are read again when that document's revision has moved, and a
+ * refresh that finds it where it was asks the database nothing.
+ */
+export interface HeldCollection {
+  /** The database's id, as the handle document names it. */
+  db: string;
+
+  /** The revision of the handle document the rows were read at. */
+  seq: number;
+
+  /**
+   * The number of each member, as a decimal string, by the document the
+   * member's reference names: `null` for a row holding no number, which is
+   * how a Topic's row reads until it has been filled in.
+   */
+  members: Record<string, string | null>;
+}
+
+/**
+ * Where a document the board names for a Topic leads: the Topic piece's
+ * document, and its input document.
+ *
+ * The documents between an entry of a `names` map and its piece are watched
+ * for their labels, and the piece, which the server sends along with them, is
+ * held for its revision alone, so that it is sent again only when it moves.
+ * Where an entry leads is not followed again: the board's namespace never
+ * moves a number to another Topic, and a write names the entry rather than
+ * the piece, so it reaches whatever piece the entry leads to when it is made.
+ * A collection's member reference names the piece, so nothing lies between.
  */
 export interface PieceInput {
   piece: string;
   input: string;
 
   /**
-   * The documents between the entry and the piece, each only a link onward,
-   * whose labels restrict the Topic, as the copy holds them now.
+   * The documents between the named document and the piece, each only a link
+   * onward, whose labels restrict the Topic, as the copy holds them now.
    */
   via: string[];
 }
@@ -110,8 +157,9 @@ export interface Topic {
   number: string;
 
   /**
-   * The document the board's `names` map links for the Topic, `of:` and all:
-   * the address the board hands out for it.
+   * The document a write to the Topic names, `of:` and all: on a board that
+   * keeps a list, the document its `names` map links for the Topic, and on
+   * one that keeps a collection, the Topic's piece.
    */
   address: string;
 
@@ -431,6 +479,52 @@ function references(value: Plain | null | undefined): string[] {
     : Object.values(value).flatMap(references);
 }
 
+/** A Topic number as a board writes one: decimal, with no leading zero. */
+const NUMBER = /^(0|[1-9][0-9]*)$/;
+
+/**
+ * Whether the board whose input document is `boardInput` keeps its Topics in
+ * a collection, and not as a list: it does unless its input holds a `names`
+ * map and no `lastNumber`. A board that gives out numbers from `lastNumber`
+ * keeps a collection whatever else its input holds, so a `names` map beside
+ * a `lastNumber` is not read.
+ */
+export function keepsCollection(
+  reader: DocReader,
+  boardInput: string,
+): boolean {
+  const root = reader.root(boardInput);
+  const names = reader.follow(reader.child(root, "names")).value;
+  return !isObjectNotArray(names) ||
+    reader.number(root, "lastNumber") !== undefined;
+}
+
+/**
+ * The documents the members `collection` holds name, by Topic number. A
+ * member whose row holds no number has the one its Topic stores as
+ * `shortName`, read from the input document `pieces` says the member leads
+ * to; a member that has neither names no Topic. A number a row holds is not
+ * given to a member that only stores it.
+ */
+export function memberPieces(
+  reader: DocReader,
+  collection: HeldCollection | undefined,
+  pieces: Readonly<Record<string, PieceInput>>,
+): Map<string, string> {
+  const members = Object.entries(collection?.members ?? {});
+  const named = new Map<string, string>();
+  for (const [member, number] of members) {
+    if (number !== null) named.set(number, member);
+  }
+  for (const [member, number] of members) {
+    const input = pieces[member]?.input;
+    if (number !== null || input === undefined) continue;
+    const stored = reader.text(reader.root(input), "shortName");
+    if (NUMBER.test(stored) && !named.has(stored)) named.set(stored, member);
+  }
+  return named;
+}
+
 /**
  * The documents the board's `names` map links, by Topic number. The links are
  * not followed: the copy keeps no piece documents. A key that is not a number
@@ -445,7 +539,7 @@ export function topicPieces(
   if (!isObjectNotArray(names.value)) return pieces;
   for (const [number, entry] of Object.entries(names.value)) {
     const link = linkOf(entry);
-    if (/^(0|[1-9][0-9]*)$/.test(number) && link?.id !== undefined) {
+    if (NUMBER.test(number) && link?.id !== undefined) {
       pieces.set(number, link.id);
     }
   }

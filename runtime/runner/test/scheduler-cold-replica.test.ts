@@ -1,14 +1,21 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type { RuntimeProgram } from "../src/harness/types.ts";
 import { Runtime } from "../src/runtime.ts";
-import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
-import { TEST_MEMORY_SERVER_AUTH } from "./memory-v2-test-utils.ts";
+import {
+  EmulatedStorageManager,
+  newLoopbackServer,
+} from "../src/storage/v2-emulate.ts";
 
 const signer = await Identity.fromPassphrase("scheduler cold replica");
 const space = signer.did();
@@ -40,8 +47,10 @@ const PROGRAM: RuntimeProgram = {
   }],
 };
 
-const newSharedServer = () =>
-  new MemoryV2Server.Server(TEST_MEMORY_SERVER_AUTH);
+// The loopback authorizer admits each session as the key that signed it, as a
+// deployed memory server does, so the store admits the creator record the
+// writer's runtime writes on the piece it creates.
+const newSharedServer = () => newLoopbackServer();
 
 const newRuntime = (storageManager: EmulatedStorageManager) =>
   new Runtime({

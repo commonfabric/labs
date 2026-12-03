@@ -21,6 +21,7 @@ import { type ACL, aclDocId } from "@commonfabric/memory/acl";
 import type { MemorySpace, URI } from "@commonfabric/memory/interface";
 
 import {
+  accessChangeRefusal,
   applyAccessListChanges,
   validateStoredAcl,
   writeAcl,
@@ -227,27 +228,26 @@ function stageChange(
   if (actor === undefined) {
     throw new Error(`\`${call}\` requires an event with an actor.`);
   }
-  if (space === actor) {
-    throw new Error(
-      `\`${call}\` cannot change the access list of the Home space of the ` +
-        "principal it acts for.",
-    );
-  }
   if (!isWellFormedDID(principal)) {
     throw new Error(
       `\`${call}\` takes a principal's DID, never \`*\`; ` +
         debugStr`got $quote${principal}.`,
     );
   }
-  if (principal === space) {
-    throw new Error(
-      `\`${call}\` cannot change the entry of the space's own DID.`,
-    );
-  }
-  if (principal === actor) {
-    throw new Error(
-      `\`${call}\` cannot change the entry of the principal it acts for.`,
-    );
+  switch (accessChangeRefusal(space, principal, actor)) {
+    case "home-space":
+      throw new Error(
+        `\`${call}\` cannot change the access list of the Home space of the ` +
+          "principal it acts for.",
+      );
+    case "space-entry":
+      throw new Error(
+        `\`${call}\` cannot change the entry of the space's own DID.`,
+      );
+    case "actor-entry":
+      throw new Error(
+        `\`${call}\` cannot change the entry of the principal it acts for.`,
+      );
   }
 
   const change: SpaceAccessChange = { principal, level, actor };

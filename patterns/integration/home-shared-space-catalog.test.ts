@@ -1,10 +1,13 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
-import { beforeAll, describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 
 import { createSession, Identity } from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
+import {
+  patternCoverageCollector,
+  writeProcessPatternCoverage,
+} from "@commonfabric/integration/pattern-coverage";
 import {
   sharedSpaceCollectionViewSchema,
   sharedSpaceCommandsSchema,
@@ -48,6 +51,7 @@ import {
   namesInstancesByDefault,
 } from "@commonfabric/runner/storage/cache.deno";
 import { defer } from "@commonfabric/async/defer";
+import { beforeAll, describe, it } from "@commonfabric/test-support/test";
 
 import { createTransactionCommitReceipt } from "../../runtime/runner/src/storage/commit-receipt.ts";
 import { interceptTransaction } from "../../runtime/runner/test/support/intercept-transaction.ts";
@@ -419,6 +423,7 @@ async function withHome(
     });
     const runtime = new Runtime({
       moduleByteCache,
+      patternCoverage: patternCoverageCollector(),
       apiUrl: new URL("https://home.example"),
       storageManager: storage,
       experimental: { serverExecution: executeOnServer },
@@ -449,6 +454,7 @@ async function withHome(
           });
           const runtime = new Runtime({
             moduleByteCache,
+            patternCoverage: patternCoverageCollector(),
             apiUrl: new URL("https://home.example"),
             storageManager: storage,
             servingPosture: true,
@@ -485,6 +491,7 @@ async function withHome(
       await storage.close();
     }
     await server.close();
+    await writeProcessPatternCoverage();
   }
 }
 
@@ -1436,6 +1443,7 @@ describe("Home shared-space catalog", () => {
         const storage = EmulatedStorageManager.connectTo(server, { as: owner });
         const reader = new Runtime({
           moduleByteCache,
+          patternCoverage: patternCoverageCollector(),
           apiUrl: new URL("https://home.example"),
           storageManager: storage,
           experimental: { serverExecution: serving },
@@ -1497,6 +1505,7 @@ describe("Home shared-space catalog", () => {
         });
         const reader = new Runtime({
           moduleByteCache,
+          patternCoverage: patternCoverageCollector(),
           apiUrl: new URL("https://home.example"),
           storageManager: storage,
           experimental: { serverExecution: serving },
@@ -2718,101 +2727,6 @@ describe("Home chat manager and a deleted room", () => {
   });
 });
 
-describe("Home chat manager's people", () => {
-  /** How many of `runtime`'s scheduler nodes read the roster of `spaces`. */
-  const rosterReaders = (runtime: Runtime, spaces: readonly string[]) =>
-    runtime.scheduler.getGraphSnapshot().nodes.filter((node) =>
-      (node.reads ?? []).some((read) =>
-        spaces.some((space) => read.startsWith(`${space}/`)) &&
-        read.includes("/roster")
-      )
-    ).length;
-
-  /** How many documents of `spaces` `runtime` holds. */
-  const roomDocuments = (runtime: Runtime, spaces: readonly string[]) =>
-    (runtime.getSizes().storage?.bySpace ?? [])
-      .filter((entry) => spaces.includes(entry.space))
-      .reduce((sum, entry) => sum + entry.documents, 0);
-
-  // Each case compiles Home, and only the first compile in a process is slow.
-  beforeAll(compileHomeOnce);
-
-  it.ignore("runs no reader of a room's roster, and holds none of its documents, in Home's serving runtime while no session has asked for the people", async () => {
-    // A client demands every derivation its runtime builds, so a reader of
-    // each listed room's roster that ran without being asked for would hold
-    // every room's documents in Home's serving runtime. The rooms are created
-    // by a session that runs its own events, so that Home's serving runtime
-    // holds only what its derivations read.
-    //
-    // Ignored because the document count does not hold. The memory server
-    // walks the owner's instances under the owner's identity, so its walk
-    // reaches each listed room's entry and reports the entry's link into the
-    // room's space, and Home's serving runtime loads every link so reported.
-    // TODO(ubik2): Run this again once a serving runtime loads nothing
-    // through a room's entry that no run reads through.
-
-    const serving = new Map<string, Runtime>();
-    await withHome(
-      true,
-      async (runtime, home, fresh) => {
-        await sendReviewed(
-          runtime,
-          home.key("createProfile"),
-          { name: "Ada" },
-          "ProfileCreateSurface",
-          "CreateProfile",
-        );
-        await waitForCellValue<unknown[]>(
-          runtime,
-          home.key("profiles"),
-          (value) => (value?.length ?? 0) > 0,
-          { stuckLabel: "the profile" },
-        );
-        const creator = await fresh(false);
-        const manager = creator.home.key("chatManager");
-        const spaces: string[] = [];
-        for (const name of ["one", "two", "three"]) {
-          const requestId = `g-${name}`;
-          await sendReviewed(
-            creator.runtime,
-            manager.key("createGroup"),
-            { requestId, title: name, members: [] },
-            "ChatStartSurface",
-            "ChatStart",
-          );
-          const outcome = await waitForCellValue<{ status: string }>(
-            creator.runtime,
-            manager.key("requests").key(requestId),
-            (value) => value !== undefined && value.status !== "pending",
-            { stuckLabel: `the ${requestId} request` },
-          );
-          expect(outcome.status).toBe("done");
-          spaces.push(
-            manager.key("requests").key(requestId).key("entry").key("room")
-              .resolveAsCell().space,
-          );
-        }
-        const rooms = home.key("chatManager").key("rooms");
-        await waitForCellValue<unknown[]>(
-          runtime,
-          rooms,
-          (value) => value?.length === spaces.length,
-          { stuckLabel: "every room listed" },
-        );
-        expect(await pullFromServer(runtime, rooms)).toBe(true);
-        const homeRuntime = serving.get(owner.did())!;
-        await homeRuntime.idle();
-
-        expect(rosterReaders(homeRuntime, spaces)).toBe(0);
-        expect(roomDocuments(homeRuntime, spaces)).toBe(0);
-      },
-      undefined,
-      undefined,
-      (space, runtime) => serving.set(space, runtime),
-    );
-  });
-});
-
 describe("Home's Social spaces list", () => {
   /** Registers a saved entry for each of `spaces`. */
   async function registerAll(
@@ -2885,11 +2799,15 @@ describe("Home's Social spaces list", () => {
           `did:key:social-list-${name}`
         );
         await registerAll(runtime, home, spaces.slice(0, 1));
-        expect(await pullFromServer(runtime, list)).toBe(true);
+        expect(await pullFromServer(runtime, list)).toEqual({
+          outcome: "settled",
+        });
         const homeRuntime = serving.get(owner.did())!;
         const forOne = nodeCount(homeRuntime);
         await registerAll(runtime, home, spaces.slice(1));
-        expect(await pullFromServer(runtime, list)).toBe(true);
+        expect(await pullFromServer(runtime, list)).toEqual({
+          outcome: "settled",
+        });
         const saved = await home.key("sharedSpaces").key("view").pull();
 
         expect(saved.status === "ready" ? saved.saved.length : 0).toBe(3);
@@ -2919,7 +2837,9 @@ describe("Home's Social spaces list", () => {
         tab!.withTx(tx).set("social-spaces");
       });
       expect(error).toBeUndefined();
-      expect(await pullFromServer(runtime, list)).toBe(true);
+      expect(await pullFromServer(runtime, list)).toEqual({
+        outcome: "settled",
+      });
       const text = await renderedText(runtime, list);
 
       for (const space of spaces) expect(text).toContain(space);

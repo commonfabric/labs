@@ -25,8 +25,11 @@ import {
   type RunCfHarnessCliDependencies,
   selectCfHarnessCliSandboxRuntime,
 } from "@commonfabric/cf-harness/cli";
+import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/access";
+import type { BrowsingTask } from "@commonfabric/cf-harness/cfc-browsing";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
+import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
@@ -46,6 +49,7 @@ import {
   type CreateHarnessPromptLoopOptions,
   type HarnessModelUsageUpdate,
   type HarnessPromptLoopResult,
+  type HarnessTakenMessage,
   promptLoopModelTurnsFromError,
   type RunHarnessPromptOptions,
   type RunHarnessTranscriptOptions,
@@ -66,7 +70,9 @@ import {
 import {
   type CfcObservationMaxConfidentiality,
   CfcReadCeilingError,
+  type IFCLabel,
 } from "@commonfabric/runner/cfc";
+import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import type { AgentRunReport } from "./agent-runner.ts";
@@ -118,6 +124,12 @@ export interface HarnessJobFabric {
   /** The fabric session's read ceiling. */
   maxConfidentiality: CfcObservationMaxConfidentiality;
 
+  /**
+   * The caveat kinds the run's observation policy admits beside that ceiling,
+   * from any source (CFC §18.3).
+   */
+  caveatKinds?: readonly string[];
+
   /** Input cells the model holds as handles: name to rendered reference. */
   inputs: Readonly<Record<string, string>>;
 
@@ -130,8 +142,11 @@ export interface HarnessJobFabric {
 
 /** One job, as plain data. */
 export interface HarnessJobSpec extends HarnessModelLimits {
-  /** The task text, given to the model as the prompt. */
+  /** The submitted task text. */
   task: string;
+
+  /** Gives the opening task to the model by file. Follow-ups keep their message inline. */
+  taskDelivery?: "file";
 
   /** The predecessor's run root, whose checkpoint seeds this follow-up. */
   continueFrom?: { runRoot: string };
@@ -290,11 +305,12 @@ export interface HarnessJobOptions {
 
   /**
    * Takes caller messages for the next model turn, in acceptance order.
-   * Each returned string becomes a user message at that turn's boundary.
+   * Each becomes a user message at that turn's boundary, and an intent the
+   * command host minted over one is consent for what follows it.
    */
   takeMessages?: (
     turn: number,
-  ) => readonly string[] | Promise<readonly string[]>;
+  ) => readonly HarnessTakenMessage[] | Promise<readonly HarnessTakenMessage[]>;
 
   /** Aborts the job. */
   signal: AbortSignal;
@@ -320,6 +336,13 @@ export interface HarnessJobOptions {
   /** The client hosting the job's browser, for a job that declared one. */
   browserHost?: HarnessBrowserHost;
 
+  /**
+   * What the job knows about the person for its main agent's browsing: its
+   * consent, the person's DID, and where receipts go. Read only with
+   * {@link browserHost}.
+   */
+  browsing?: MainBrowsingInputs;
+
   /** Operator-facing lines the harness prints. */
   report?: (message: string) => void;
 }
@@ -339,6 +362,9 @@ export type HarnessJobResult =
       /** Validated JSON for a schema, or the final assistant text without one. */
       structuredResult: unknown;
 
+      /** The label of all the run read, and so of its result. */
+      label?: IFCLabel;
+
       /** The handles the job held, for resolving those the result names. */
       handleTable: ReturnType<typeof createHarnessHandleTable>;
     }
@@ -357,6 +383,20 @@ export type HarnessJobResult =
     }
     | { outcome: "cancelled" }
   );
+
+/** Helper for the job, which reports the tool calls and artifacts of a run. */
+const runStateReport = (
+  runState: HarnessPromptLoopResult["runState"],
+): AgentRunReport => ({
+  toolCalls: runState.toolOutputs.length,
+  ...harnessCfcModelContextReads(
+    runState.cfcModelContext,
+    runState.toolOutputs,
+  ),
+  ...(runState.artifactRoot !== undefined
+    ? { runRef: runState.artifactRoot }
+    : {}),
+});
 
 /** Helper for the job, which turns a loop result into a report. */
 const reportOf = (result: HarnessPromptLoopResult): AgentRunReport => {
@@ -378,10 +418,7 @@ const reportOf = (result: HarnessPromptLoopResult): AgentRunReport => {
         modelAttributionComplete: result.modelAttributionComplete,
       }
       : {}),
-    toolCalls: result.runState.toolOutputs.length,
-    ...(result.runState.artifactRoot !== undefined
-      ? { runRef: result.runState.artifactRoot }
-      : {}),
+    ...runStateReport(result.runState),
   };
 };
 
@@ -432,6 +469,9 @@ const argvOf = (
       spec.fabric.space,
       "--max-confidentiality",
       JSON.stringify(spec.fabric.maxConfidentiality),
+      ...(spec.fabric.caveatKinds !== undefined
+        ? ["--admit-caveat-kinds", JSON.stringify(spec.fabric.caveatKinds)]
+        : []),
       ...(Object.keys(spec.fabric.foreignSpaces ?? {}).length > 0
         ? [
           "--fabric-foreign-spaces",
@@ -542,6 +582,21 @@ export const canContinueRecordedRun = async (
 };
 
 /**
+ * Whether a run that browses as `task` says may go on from the one recorded at
+ * `runRoot`: that one browsed for the same person in the same scope, and its
+ * whole transcript is labeled.
+ *
+ * @throws Error when the run's artifacts are there but cannot be read.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+export const canContinueBrowsingRun = async (
+  runRoot: string,
+  task: BrowsingTask,
+): Promise<boolean> =>
+  await canContinueRecordedRun(runRoot) &&
+  deepEqual((await readHarnessRunArtifacts(runRoot)).runState.browses, task);
+
+/**
  * Runs one job. It ends `completed` with the submitted value or final text and
  * the handles the job held; `cancelled` when its signal aborted; `failed` as
  * `LIMIT_REACHED` when the model-turn limit ended it, as `INVALID_RESULT`,
@@ -570,6 +625,15 @@ export const runHarnessJob = async (
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
+  }
+  let filePrompt: string | undefined;
+  if (spec.taskDelivery === "file" && spec.continueFrom === undefined) {
+    await Deno.writeTextFile(join(workspace, ".job-task"), spec.task, {
+      createNew: true,
+      mode: 0o400,
+    });
+    filePrompt =
+      "Your task is in .job-task in the workspace. Follow the job instructions to use it.";
   }
   const argv = argvOf(
     spec,
@@ -627,10 +691,16 @@ export const runHarnessJob = async (
   const deps: RunCfHarnessCliDependencies = {
     ...options.harnessDeps,
     ...SANDBOX_SELECTION,
+    controlSignal: options.signal,
     reportProgress: spec.progress === true ? options.onProgress : undefined,
     env,
     ...(options.browserHost !== undefined
-      ? { browserHost: options.browserHost }
+      ? {
+        browserHost: options.browserHost,
+        ...(options.browsing !== undefined
+          ? { browsing: options.browsing }
+          : {}),
+      }
       : {}),
     io: {
       stdout: (text) => options.report?.(text.trimEnd()),
@@ -702,11 +772,18 @@ export const runHarnessJob = async (
       };
       return {
         runPrompt: (promptOptions) =>
-          run(promptOptions, (wrapped) => loop.runPrompt(wrapped)),
+          run(
+            promptOptions,
+            (wrapped) =>
+              loop.runPrompt(
+                filePrompt === undefined
+                  ? wrapped
+                  : { ...wrapped, prompt: filePrompt },
+              ),
+          ),
         runTranscript: (transcriptOptions) =>
           run(transcriptOptions, (wrapped) => loop.runTranscript(wrapped)),
-        // The harness classifies the task before it assembles the prompt; a
-        // wrapper without this seam runs every job with full orientation.
+        // The harness classifies the submitted task before it assembles the prompt.
         ...(loop.classifyTask !== undefined
           ? {
             classifyTask: (task: string) => loop.classifyTask!(task),
@@ -720,25 +797,21 @@ export const runHarnessJob = async (
   const failedTurns = promptLoopModelTurnsFromError(loopError);
   const failedState = readRunState?.();
   // These are partial measurements, not a completeness claim. A failed
-  // provider call may have spent tokens it never reported.
-  const failedReport: AgentRunReport | undefined =
-    failedTurns !== undefined || reportedUsage !== undefined
-      ? {
-        ...(reportedUsage !== undefined
-          ? {
-            usage: { ...reportedUsage },
-            usageCoverage: reportedUsageCoverage,
-          }
-          : {}),
-        ...(failedTurns !== undefined ? { modelTurns: failedTurns } : {}),
-        ...(failedState !== undefined
-          ? { toolCalls: failedState.toolOutputs.length }
-          : {}),
-        ...(failedState?.artifactRoot !== undefined
-          ? { runRef: failedState.artifactRoot }
-          : {}),
-      }
-      : undefined;
+  // provider call may have spent tokens it never reported. Only a loop the
+  // harness built counts turns and usage, and that loop has run state.
+  const failedReport: AgentRunReport | undefined = failedState !== undefined &&
+      (failedTurns !== undefined || reportedUsage !== undefined)
+    ? {
+      ...(reportedUsage !== undefined
+        ? {
+          usage: { ...reportedUsage },
+          usageCoverage: reportedUsageCoverage,
+        }
+        : {}),
+      ...(failedTurns !== undefined ? { modelTurns: failedTurns } : {}),
+      ...runStateReport(failedState),
+    }
+    : undefined;
   const runRef = loopResult?.runState.artifactRoot ?? failedState?.artifactRoot;
   const recordedRun = runRef !== undefined &&
     await canContinueRecordedRun(runRef);
@@ -807,6 +880,9 @@ export const runHarnessJob = async (
     outcome: "completed",
     recordedRun,
     structuredResult,
+    ...(loopResult.runState.cfcModelContext !== undefined
+      ? { label: loopResult.runState.cfcModelContext.label }
+      : {}),
     handleTable: loopResult.runState.handleTable ??
       createHarnessHandleTable(loopResult.runState.runId),
     report,

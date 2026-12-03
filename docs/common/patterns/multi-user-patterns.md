@@ -220,8 +220,8 @@ the [shared-profile roster guide](../../specs/shared-profile-rosters.md);
 canonical live-link demo:
 `patterns/examples/profile-roster-live-demo/profile-roster-live-demo.tsx`;
 worked examples: `patterns/examples/profile-group-chat/main.tsx`,
-`patterns/showcase/scrabble/scrabble.tsx`,
-`patterns/showcase/battleship/multiplayer/lobby.tsx`,
+`patterns/showcase/scrabble/main.tsx`,
+`patterns/showcase/battleship/multiplayer/main.tsx`,
 `patterns/apps/lunch-poll/main.tsx`.
 
 **`<cf-profile-badge>` is the one idiomatic way to render an identity** — avatar +
@@ -257,7 +257,7 @@ the badge. Keep that shared state **object-wrapped** (`{ items: [...] }`, like t
 roster's `Roster` or scrabble's `PlayerRoster`) rather than a bare
 `Writable<T[]>`: a bare array with a nested live cell unwraps to a weak object and
 breaks CTS handler-state / `.get()`-snapshot output typing. Two rules make it
-work (see `scrabble.tsx`): type the **input** value-side — `PerSpace<Roster>`,
+work (see `scrabble/main.tsx`): type the **input** value-side — `PerSpace<Roster>`,
 not `PerSpace<Writable<Roster>>` (handlers still take `Writable<Roster>` state, so
 the body uses field access `players.list` while handlers use `.get()`/`.key()`);
 and type the **output** as a profile-less view (`Omit<Player, "profile">`) so the
@@ -287,11 +287,17 @@ user's home space):
 ```tsx
 // Shown inside a pattern body.
 const profileWish = wish<
-  Writable<{ name?: string; picture?: FabricBytes; avatar?: string }>
+  Writable<{
+    name?: string;
+    pictureBlob?: { space?: string; id?: string };
+    picture?: FabricBytes;
+    avatar?: string;
+  }>
 >({ query: "#profile" }); // the viewer's profile CELL
 const profileNameWish = wish<string>({ query: "#profileName" });
 const myName = computed(() => (profileNameWish.result ?? "").trim());
-const myFace = computed(() => profileFace(profileWish.result)); // { picture } or { avatar } or {}
+// { pictureBlob }, { picture }, { avatar } or {}
+const myFace = computed(() => profileFace(profileWish.result));
 const hasProfile = computed(() => profileWish.result !== undefined);
 ```
 
@@ -312,9 +318,11 @@ The viewer is whoever the runtime says they are; `#profile` is how you read it.
 `cf-profile-badge` renders **any** participant, not just the viewer: bind the live
 profile cell you stored for them on join. Cross-space profile reads resolve for
 every authorized viewer (CT-1667/1687), so each badge stays current and carries the
-verified seal. Fall back to `<cf-avatar bytes={p.picture} src={p.avatar} name={p.name} />` only when
+verified seal. Fall back to `<cf-avatar blob={p.pictureBlob} bytes={p.picture} src={p.avatar} name={p.name} />` only when
 you deliberately hold just a snapshot — a self-contained piece, or a participant
-whose remote profile space is offline.
+whose remote profile space is offline. A snapshot of a picture held as a blob is
+its reference, not its bytes, so it draws only while the blob's space's host is
+reachable, and shows initials otherwise.
 
 > ⚠️ **`$profile` must be at a STATIC `[UI]` position** — like every `$`-binding
 > (`$value` / `$checked`). Bind it where the JSX is built once; **never inside a
@@ -1048,9 +1056,9 @@ See:
 
 ## Good Examples
 
-- `patterns/examples/scoped-group-chat/main-plain-inputs.tsx`: data-shaped
+- `patterns/examples/scoped-group-chat/plain-inputs/main.tsx`: data-shaped
   scoped inputs.
-- `patterns/examples/scoped-group-chat/main-with-writable-inputs.tsx`: scoped
+- `patterns/examples/scoped-group-chat/writable-inputs/main.tsx`: scoped
   writable aliases for mutation-heavy UI.
 - `patterns/examples/scoped-user-directory/`: per-user pointer into a shared
   directory.
@@ -1061,7 +1069,7 @@ See:
 - `patterns/examples/profile-roster-live-demo/profile-roster-live-demo.tsx`: the
   canonical identity presentation — `#profile` viewer resolution, join stores
   each participant's live profile cell, and **every** member renders with
-  `<cf-profile-badge $profile={p.profile}>`. `patterns/showcase/scrabble/scrabble.tsx`
+  `<cf-profile-badge $profile={p.profile}>`. `patterns/showcase/scrabble/main.tsx`
   is the worked multi-user example (object-wrapped roster, per-player live badges).
 - `patterns/examples/fair-share/`: the snapshot-fallback style — a
   `cf-profile-badge` "You" card with `cf-avatar` for other members (use only when a

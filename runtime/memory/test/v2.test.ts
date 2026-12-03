@@ -1,6 +1,5 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import {
   type EntityRef,
@@ -8,6 +7,7 @@ import {
   resetModernCellRepConfig,
   setModernCellRepConfig,
 } from "@commonfabric/data-model/cell-rep";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   acquireServerExecutionEnabler,
@@ -264,6 +264,7 @@ describe("memory v2 flags", () => {
       syncSchemaTableV2: false,
       syncLabelTableV1: true,
       commitLabelTableV1: true,
+      groupedCommitReadsV1: true,
     });
 
     setModernCellRepConfig(true);
@@ -316,6 +317,7 @@ describe("memory v2 flags", () => {
       syncSchemaTableV2: true,
       syncLabelTableV1: true,
       commitLabelTableV1: true,
+      groupedCommitReadsV1: true,
     });
 
     resetModernCellRepConfig();
@@ -335,6 +337,7 @@ describe("memory v2 flags", () => {
         syncSchemaTableV2: true,
         syncLabelTableV1: true,
         commitLabelTableV1: true,
+        groupedCommitReadsV1: true,
         messageCompressionV1: true,
         sqliteCommitRowLabelEval: true,
         sqliteQueryReader: true,
@@ -374,6 +377,7 @@ describe("memory v2 flags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         // A peer without commit-time sqlite row-label evaluation stays
         // compatible — the capability only gates the runner's write-gate
@@ -554,6 +558,7 @@ describe("parseMemoryProtocolFlags", () => {
       syncSchemaTableV2: false,
       syncLabelTableV1: false,
       commitLabelTableV1: false,
+      groupedCommitReadsV1: false,
       messageCompressionV1: false,
       sqliteCommitRowLabelEval: false,
       sqliteQueryReader: false,
@@ -599,6 +604,7 @@ describe("parseMemoryProtocolFlags", () => {
       syncSchemaTableV2: false,
       syncLabelTableV1: false,
       commitLabelTableV1: false,
+      groupedCommitReadsV1: false,
       messageCompressionV1: false,
       sqliteCommitRowLabelEval: false,
       sqliteQueryReader: false,
@@ -651,6 +657,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,
@@ -775,6 +782,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: true,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sessionHoldings: false,
         viewScopedReplicationV1: false,
@@ -826,6 +834,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: true,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,
@@ -879,6 +888,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: true,
         sqliteQueryReader: false,
@@ -940,6 +950,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,
@@ -994,6 +1005,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,
@@ -1045,6 +1057,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,
@@ -1125,6 +1138,7 @@ describe("parseMemoryProtocolFlags", () => {
         syncSchemaTableV2: false,
         syncLabelTableV1: false,
         commitLabelTableV1: false,
+        groupedCommitReadsV1: false,
         messageCompressionV1: false,
         sqliteCommitRowLabelEval: false,
         sqliteQueryReader: false,

@@ -1,4 +1,3 @@
-import { beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { fromFileUrl, join, resolve, toFileUrl } from "@std/path";
 import { PatternIndexClient } from "@commonfabric/pattern-index/client";
@@ -11,6 +10,7 @@ import { urlToAppView } from "@commonfabric/navigation";
 import { pieceUrl } from "../../src/piece-url.ts";
 import { cfcAtom } from "@commonfabric/api/cfc";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { beforeEach, describe, it } from "@commonfabric/test-support/test";
 import {
   answerWhenReady,
   closeConsole,
@@ -75,6 +75,8 @@ import type {
   HarnessPromptLoopResult,
   RunHarnessTranscriptOptions,
 } from "../../src/prompt-loop.ts";
+import { DEFAULT_HARNESS_MODEL } from "../../src/config.ts";
+import type { HarnessCredentialStatus } from "../../src/auth/types.ts";
 import type {
   BrowserHostResult,
   HarnessBrowserHost,
@@ -273,6 +275,22 @@ const getRequest = (
   path: string,
   headers: Record<string, string> = {},
 ): Request => new Request(`http://127.0.0.1:8100${path}`, { headers });
+
+/**
+ * Connects Codex for the console's credential owner in the store under
+ * `harnessHome`, as `cf-harness auth login` does.
+ */
+const connectCodex = (harnessHome: string): Promise<void> =>
+  new FileHarnessCredentialStore({
+    path: defaultHarnessCredentialStorePath(harnessHome),
+  }).set("local", "openai-codex", {
+    type: "oauth",
+    providerId: "openai-codex",
+    accessToken: "test-access",
+    refreshToken: "test-refresh",
+    expiresAt: Date.now() + 3_600_000,
+    accountId: "test-account",
+  });
 
 const writeTurnTranscript = async (
   artifactRoot: string,
@@ -1537,6 +1555,61 @@ describe("console/server", () => {
         await health.refresh();
       }
     });
+
+    it("reports the Codex credential's status as the store holds it when observed", async () => {
+      const harnessHome = await Deno.makeTempDir();
+      const time = new FakeTime();
+      try {
+        const configured = { ...await config(), harnessHome };
+        const health = createConsoleHealth(configured, undefined, {
+          modelProvider: "openai-codex",
+          modelAuthSource: "cf-harness-local-store",
+        }, {});
+        const healthServer = new ConsoleServer(
+          configured,
+          () => server.service,
+          undefined,
+          health,
+        );
+        const authRow = async (): Promise<ConsoleHealthRow | undefined> => {
+          await health.refresh();
+          const snapshot = await (await healthServer.handle(
+            getRequest("/api/health/detail"),
+          )).json();
+          return snapshot.rows.find((row: ConsoleHealthRow) =>
+            row.id === "model.auth"
+          );
+        };
+        const store = {
+          label: "Model Authentication",
+          source: "harness credential store",
+          detail: defaultHarnessCredentialStorePath(harnessHome),
+        };
+
+        expect(await authRow()).toMatchObject({
+          ...store,
+          state: "failed",
+          value: "cf-harness-local-store disconnected",
+          remedy:
+            "Run `cf-harness auth login openai-codex`; the next task uses the credential without a restart.",
+        });
+
+        // An observation is held for its maximum age, after which the next
+        // read of the snapshot asks the store again.
+        await connectCodex(harnessHome);
+        await time.tickAsync(30_000);
+        const connected = await authRow();
+        expect(connected).toMatchObject({
+          ...store,
+          state: "ok",
+          value: "cf-harness-local-store connected",
+        });
+        expect(connected).not.toHaveProperty("remedy");
+      } finally {
+        time.restore();
+        await Deno.remove(harnessHome, { recursive: true });
+      }
+    });
   });
 
   describe("consoleHealthRows()", () => {
@@ -1830,30 +1903,21 @@ describe("console/server", () => {
       ).toEqual(["unknown", "unknown"]);
     });
 
-    for (const mode of ["missing", "key", "none", "codex"] as const) {
+    for (const mode of ["missing", "key", "none"] as const) {
       it(`reports ${mode} credential provenance without publishing a credential`, async () => {
-        const options: CreateHarnessPromptLoopOptions = mode === "codex"
-          ? {
-            modelProvider: "openai-codex",
-            modelAuthSource: "cf-harness-local-store",
-          }
-          : {
-            modelProvider: "openai-compatible-gateway",
-            gatewayAuthMode: mode === "none" ? "none" : "bearer",
-            ...(mode === "key" ? { apiKey: "secret-test-value" } : {}),
-          };
+        const options: CreateHarnessPromptLoopOptions = {
+          modelProvider: "openai-compatible-gateway",
+          gatewayAuthMode: mode === "none" ? "none" : "bearer",
+          ...(mode === "key" ? { apiKey: "secret-test-value" } : {}),
+        };
         const rows = consoleHealthRows(await config(), undefined, options, {
           CF_HARNESS_API_KEY: mode === "key" ? "secret-test-value" : undefined,
         });
         expect(rows.find((row) => row.id === "model.auth")).toMatchObject({
           label: "Model Authentication",
           state: mode === "missing" ? "failed" : "ok",
-          source: mode === "codex"
-            ? "harness credential store"
-            : "console environment",
-          detail: mode === "codex"
-            ? "/console/.cf-harness/auth.json"
-            : mode === "none"
+          source: "console environment",
+          detail: mode === "none"
             ? "CF_HARNESS_GATEWAY_AUTH_MODE"
             : mode === "key"
             ? "CF_HARNESS_API_KEY"
@@ -2746,6 +2810,59 @@ describe("console/server", () => {
         error: "connect a provider first",
         code: "provider-auth-required",
       });
+    });
+
+    it("refuses a task while the Codex credential must be reconnected or its status cannot be read, and starts one once it is connected", async () => {
+      let read = (): Promise<HarnessCredentialStatus> =>
+        Promise.resolve({
+          providerId: "openai-codex",
+          status: "reconnect-required",
+          refreshHealth: "reconnect-required",
+          reason: "revoked",
+        });
+      const codexServer = new ConsoleServer(
+        await config(),
+        (onEvent) =>
+          new HarnessInteractiveChatService({
+            createPromptLoop: answeringLoop,
+            now: advancingClock(),
+            onEvent,
+          }),
+        undefined,
+        undefined,
+        () => read(),
+      );
+      const task = () =>
+        codexServer.handle(jsonRequest("/api/task", { text: "build it" }));
+
+      const reconnect = await task();
+      expect(reconnect.status).toBe(503);
+      expect(await reconnect.json()).toEqual({
+        error:
+          "cf-harness Codex is reconnect-required; connect it with `cf-harness auth`",
+        code: "provider-auth-required",
+      });
+
+      read = () => Promise.reject(new Error("the store is unreadable"));
+      const unread = await task();
+      expect(unread.status).toBe(503);
+      expect(await unread.json()).toEqual({
+        error:
+          "cf-harness Codex credential status could not be read: the store is unreadable",
+        code: "provider-unavailable",
+      });
+      expect(codexServer.service.status().sessions).toEqual([]);
+
+      read = () =>
+        Promise.resolve({
+          providerId: "openai-codex",
+          status: "connected",
+          refreshHealth: "ready",
+        });
+      const started = await task();
+      expect(started.status).toBe(200);
+      const { sessionId, turnId } = await started.json();
+      await codexServer.service.waitForTurn(sessionId, turnId);
     });
 
     it("returns 400 for malformed JSON before starting or settling a turn", async () => {
@@ -5131,25 +5248,9 @@ describe("console/server", () => {
       }
     });
 
-    it("throws for a Codex provider that is not connected, and binds one that is", async () => {
+    it("binds a Codex provider that is not connected, to a client that reads the credential store on each call", async () => {
       const configured = await homed("openai-codex");
       try {
-        await expect(resolveConsoleModelOptions(configured, {})).rejects
-          .toThrow(
-            "cf-harness Codex is disconnected; connect it with " +
-              "`cf-harness auth` before starting the console server",
-          );
-
-        await new FileHarnessCredentialStore({
-          path: defaultHarnessCredentialStorePath(configured.harnessHome),
-        }).set("local", "openai-codex", {
-          type: "oauth",
-          providerId: "openai-codex",
-          accessToken: "test-access",
-          refreshToken: "test-refresh",
-          expiresAt: Date.now() + 3_600_000,
-          accountId: "test-account",
-        });
         const options = await resolveConsoleModelOptions(configured, {});
         expect(options).toMatchObject({
           modelProvider: "openai-codex",
@@ -5158,6 +5259,32 @@ describe("console/server", () => {
           credentialOwner: { ownerKey: "local" },
         });
         expect(options.modelClient).toBeInstanceOf(OpenAICodexResponsesClient);
+        const call = () =>
+          options.modelClient?.complete({
+            model: DEFAULT_HARNESS_MODEL,
+            transcript: [{ role: "user", content: "hello" }],
+            tools: [],
+            nativeModelToolIds: [],
+            runId: "run-1",
+          });
+
+        await expect(call()).rejects.toThrow(
+          "OpenAI Codex is not connected for this credential owner",
+        );
+
+        // A record written after binding is the one the next call reads. One
+        // marked for reconnection is refused before the provider is reached,
+        // which keeps this call off the network.
+        await connectCodex(configured.harnessHome);
+        await new FileHarnessCredentialStore({
+          path: defaultHarnessCredentialStorePath(configured.harnessHome),
+        }).updateRecord("local", "openai-codex", (record) => ({
+          ...record,
+          health: { status: "reconnect-required", reason: "revoked" },
+        }));
+        await expect(call()).rejects.toThrow(
+          "OpenAI Codex must be reconnected (revoked)",
+        );
       } finally {
         await Deno.remove(configured.harnessHome, { recursive: true });
       }
@@ -5165,12 +5292,18 @@ describe("console/server", () => {
   });
 
   describe("startConsoleServer()", () => {
-    /** A home whose provider settings name a gateway that needs no key. */
-    const consoleBase = async (): Promise<string> => {
+    /**
+     * A home whose provider settings name `provider`, by default a gateway
+     * that needs no key.
+     */
+    const consoleBase = async (
+      provider: "openai-codex" | "openai-compatible-gateway" =
+        "openai-compatible-gateway",
+    ): Promise<string> => {
       const base = await Deno.realPath(await Deno.makeTempDir());
       await new FileHarnessProviderSettingsStore({
         path: defaultHarnessProviderSettingsPath(join(base, "home")),
-      }).set("openai-compatible-gateway");
+      }).set(provider);
       return base;
     };
 
@@ -5411,6 +5544,111 @@ describe("console/server", () => {
         holder.close();
         await Deno.remove(base, { recursive: true });
       }
+    });
+
+    describe("with a Codex provider", () => {
+      /** Asks the console at `origin` for a task. */
+      const postTask = (origin: string, text: string) =>
+        fetch(`${origin}/api/task`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+
+      /**
+       * Starts a console whose provider is Codex, connected or not as the
+       * store under `base` says, and runs `body` against it. A turn the
+       * console starts is recorded by its text rather than run, since running
+       * one would reach the provider.
+       */
+      const withCodexConsole = async (
+        body: (
+          serving: { origin: string; base: string; turns: string[] },
+        ) => Promise<void>,
+      ) => {
+        const base = await consoleBase("openai-codex");
+        const log = stub(console, "log");
+        const turns: string[] = [];
+        const startTurn = stub(
+          HarnessInteractiveChatService.prototype,
+          "startTurn",
+          (requestId: string, params: HarnessChatStartTurnParams) => {
+            turns.push(params.input.text);
+            const now = new Date().toISOString();
+            const status: HarnessChatTurnStatus = {
+              turnId: params.turnId ?? "turn-1",
+              status: "running",
+              startedAt: now,
+              updatedAt: now,
+            };
+            return Promise.resolve(
+              createHarnessChatOkResponse(requestId, status),
+            );
+          },
+        );
+        let served: ConsoleServing | undefined;
+        try {
+          served = await start(base);
+          if (served === undefined) {
+            throw new Error(
+              "the console printed its usage rather than serving",
+            );
+          }
+          await body({
+            origin: `http://127.0.0.1:${served.addr.port}`,
+            base,
+            turns,
+          });
+        } finally {
+          await served?.shutdown();
+          startTurn.restore();
+          log.restore();
+          await Deno.remove(base, { recursive: true });
+        }
+      };
+
+      it("serves while the credential is not connected", async () => {
+        await withCodexConsole(async ({ origin }) => {
+          const health = await fetch(`${origin}/api/health`);
+          expect(health.status).toBe(200);
+          expect(await health.json()).toMatchObject({ ok: true });
+        });
+      });
+
+      it("refuses a task while the credential is not connected, and starts no session or turn", async () => {
+        await withCodexConsole(async ({ origin, turns }) => {
+          const refused = await postTask(origin, "build it");
+
+          expect(refused.status).toBe(503);
+          expect(await refused.json()).toEqual({
+            error:
+              "cf-harness Codex is disconnected; connect it with `cf-harness auth`",
+            code: "provider-auth-required",
+          });
+          const sessions = await (await fetch(`${origin}/api/sessions`))
+            .json();
+          expect(sessions.sessions).toEqual([]);
+          expect(turns).toEqual([]);
+        });
+      });
+
+      it("takes the next task once a credential is written, without a restart", async () => {
+        await withCodexConsole(async ({ origin, base, turns }) => {
+          const refused = await postTask(origin, "before");
+          expect(refused.status).toBe(503);
+          await refused.body?.cancel();
+
+          await connectCodex(join(base, "home"));
+          const accepted = await postTask(origin, "after");
+
+          expect(accepted.status).toBe(200);
+          expect(await accepted.json()).toMatchObject({
+            sessionId: expect.any(String),
+            turnId: expect.any(String),
+          });
+          expect(turns).toEqual(["after"]);
+        });
+      });
     });
   });
 
@@ -5741,8 +5979,10 @@ describe("console/server", () => {
               return {
                 runTranscript: async (run) => {
                   const result = await options.browserHost?.perform({
-                    action: "snapshot",
-                    interactive: true,
+                    operation: {
+                      action: "snapshot",
+                      interactive: true,
+                    },
                   });
                   results.push(result);
                   const answer = {
@@ -6254,10 +6494,11 @@ describe("console/server", () => {
       expect(refused.response.ok).toBe(false);
       expect(attached).toHaveLength(3);
       for (const host of attached) {
-        expect(await host?.perform({ action: "reload" })).toEqual({
-          status: "session-ended",
-          message: "the turn has ended",
-        });
+        expect(await host?.perform({ operation: { action: "reload" } }))
+          .toEqual({
+            status: "session-ended",
+            message: "the turn has ended",
+          });
       }
     });
 

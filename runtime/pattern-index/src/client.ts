@@ -174,6 +174,20 @@ export interface PatternIndexSearchResult {
   /** Whether the published argument schema classifies this as a part or app. */
   kind: PatternIndexPatternKind;
 
+  /**
+   * Whether its author offers it to a person choosing what to place, on its
+   * own at the top of a loom. Unlike `kind`, which reads only the argument
+   * schema, this is the author's answer, set when published. Absent from
+   * deployments that predate the field.
+   */
+  standalone?: boolean;
+
+  /**
+   * The required input with no default that keeps it from standing alone,
+   * when that is why `standalone` is false.
+   */
+  standaloneFloor?: string;
+
   /** Evidence tier computed by the index from recorded run outcomes. */
   quality: PatternIndexQuality;
 
@@ -232,6 +246,13 @@ export interface PatternIndexSearchRequest {
    * index returns unvetted hits only when nothing vetted matched.
    */
   includeUnvetted?: boolean;
+
+  /**
+   * `true` returns only patterns whose current version is standalone (it
+   * works as the top of a loom on its own). Without it the index returns
+   * every pattern, parts included, as an agent building from parts needs.
+   */
+  standalone?: boolean;
 }
 
 /**
@@ -950,6 +971,18 @@ export interface PatternIndexPublishRequest {
   lineageId?: string;
 
   /**
+   * Whether this pattern is offered to a person choosing what to place, on
+   * its own at the top of a loom, rather than only as a part other patterns
+   * build from. Sent only when the publisher knows: absent, the index takes
+   * it from the version this one follows (`priorPatternId`), else from the
+   * pattern this remixes (`remixedFrom`: only this answer carries over from
+   * a remix's source), and otherwise from the entry file being named
+   * `main.tsx`. A pattern with a required input and no default is
+   * stored as a part whatever this says.
+   */
+  standalone?: boolean;
+
+  /**
    * A key the caller chooses for the lineage, unique per owner, such as an
    * entry file's path; finds the lineage when no id or predecessor does.
    */
@@ -1014,6 +1047,14 @@ export interface PatternIndexRepoSource {
    * compares it to decide whether the source changed, without compiling.
    */
   sourceHash: string;
+
+  /**
+   * The path in the same repository this file moved from: the index moves
+   * that path's lineage here, history and all. It refuses a move it cannot
+   * make (no lineage there, or a live one here) with `move_refused`, writing
+   * nothing.
+   */
+  movedFrom?: string;
 }
 
 /** Asks for the newest version of every lineage a repository holds. */
@@ -1069,6 +1110,26 @@ export interface PatternIndexPublishResponse {
 
   /** Request fields this deployment no longer stores and dropped. */
   ignored?: readonly string[];
+
+  /**
+   * Whether the version stands alone, which may differ from what was
+   * asked: a required input with no default makes it a part. Absent from
+   * deployments that predate the field.
+   */
+  standalone?: boolean;
+
+  /**
+   * The required input with no default that made it a part, when that is
+   * why `standalone` is false.
+   */
+  standaloneFloor?: string;
+
+  /**
+   * For a repository sync that sent `source.movedFrom`: the path whose
+   * lineage the index moved here, as it stores it. Absent when no lineage
+   * moved, including from deployments that predate moves.
+   */
+  movedFrom?: string;
 
   /**
    * The version recorded, or the head that already had this source. Absent
@@ -1156,14 +1217,21 @@ export interface PatternIndexRedeemInviteRequest {
 
 /**
  * A member of the index: the caller (`whoami`) or one just admitted or moved.
- * A member is a delegation-chain root; the index keeps no list of the other
- * keys a person acts through.
+ * A member is a delegation-chain root, plus the linked and legacy keys that
+ * sign only for themselves. `role` is the role of the key the answer is
+ * about: from `whoami`, the calling key's (a linked key is always `user`,
+ * whatever its member's role); from `admitKey` and the like, the member's.
  */
 export interface PatternIndexMember {
   handle: string;
   role: "admin" | "user";
 
-  /** @deprecated Always 1: the index knows only a member's root. */
+  /**
+   * The member's own keys: its root, linked keys (one per further key the
+   * person presented when they signed in to enroll) and legacy keys. Keys
+   * that act through delegations are not counted; the index keeps no list
+   * of them. Absent from deployments that predate linked keys.
+   */
   keys?: number;
 }
 
@@ -1184,8 +1252,9 @@ export interface PatternIndexMoveMemberRootRequest {
 
 /**
  * Refuses a delegation in the caller's member's chains from now on, or
- * removes one of the caller's legacy keys (one admitted before chains, which
- * has no delegation to revoke).
+ * removes one of the caller's own keys that has no delegation to revoke: a
+ * linked key (one the person added by signing in to enroll) or a legacy key
+ * (one admitted before chains). An admin may remove anyone's.
  */
 export type PatternIndexRevokeRequest =
   | { delegation: string }
@@ -1198,6 +1267,47 @@ export type PatternIndexRevokeResponse =
 /** An admin admits a key as a new member, invited by that admin. */
 export interface PatternIndexAdmitKeyRequest {
   did: string;
+}
+
+/** Where an address outside the always-allowed domain stands. */
+export type PatternIndexEmailAccessStatus = "pending" | "allowed" | "rejected";
+
+/** The addresses with one status; `pending` when absent. */
+export interface PatternIndexListEmailAccessRequest {
+  status?: PatternIndexEmailAccessStatus;
+}
+
+/**
+ * An address and its status, oldest first. `at` is when a pending address
+ * first asked to enroll, or when an allowed or rejected one was decided.
+ */
+export interface PatternIndexEmailAccessEntry {
+  email: string;
+  status: PatternIndexEmailAccessStatus;
+  at: string | null;
+}
+
+export interface PatternIndexListEmailAccessResponse {
+  entries: PatternIndexEmailAccessEntry[];
+}
+
+/**
+ * An admin allows or rejects an address, whether or not it has asked yet; a
+ * later call changes the decision.
+ */
+export interface PatternIndexDecideEmailRequest {
+  email: string;
+  allow: boolean;
+}
+
+/**
+ * The decision. `enrolled` counts the keys a pending request had presented
+ * that allowing it enrolled, so the person has nothing more to do.
+ */
+export interface PatternIndexDecideEmailResponse {
+  email: string;
+  status: "allowed" | "rejected";
+  enrolled: number;
 }
 
 /**
@@ -1520,6 +1630,9 @@ export class PatternIndexClient {
       ...(request.includeUnvetted !== undefined
         ? { includeUnvetted: request.includeUnvetted }
         : {}),
+      ...(request.standalone !== undefined
+        ? { standalone: request.standalone }
+        : {}),
     });
   }
 
@@ -1657,6 +1770,9 @@ export class PatternIndexClient {
         ? { lineageId: request.lineageId }
         : {}),
       ...(request.slot !== undefined ? { slot: request.slot } : {}),
+      ...(request.standalone !== undefined
+        ? { standalone: request.standalone }
+        : {}),
       ...(request.origin !== undefined ? { origin: request.origin } : {}),
       ...(request.keepPrivate === true ? { keepPrivate: true } : {}),
       ...(request.deployedTo !== undefined
@@ -1758,7 +1874,7 @@ export class PatternIndexClient {
     return this.#call("moveMemberRoot", { ...request });
   }
 
-  /** Revokes a delegation in the caller's chains, or removes a legacy key. */
+  /** Revokes a delegation in the caller's chains, or removes a linked or legacy key. */
   revoke(
     request: PatternIndexRevokeRequest,
   ): Promise<PatternIndexRevokeResponse> {
@@ -1768,6 +1884,20 @@ export class PatternIndexClient {
   /** Admits a key as a new member. Admin only. */
   admitKey(request: PatternIndexAdmitKeyRequest): Promise<PatternIndexMember> {
     return this.#call("admitKey", { ...request });
+  }
+
+  /** Addresses waiting to enroll, or those allowed or rejected. Admin only. */
+  listEmailAccess(
+    request: PatternIndexListEmailAccessRequest = {},
+  ): Promise<PatternIndexListEmailAccessResponse> {
+    return this.#call("listEmailAccess", { ...request });
+  }
+
+  /** Allows or rejects an address, enrolling the keys it presented. Admin only. */
+  decideEmail(
+    request: PatternIndexDecideEmailRequest,
+  ): Promise<PatternIndexDecideEmailResponse> {
+    return this.#call("decideEmail", { ...request });
   }
 
   /** Who this client's key acts as. */

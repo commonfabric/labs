@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import { parseCfHarnessCliArgs } from "./support/on-linux.ts";
 import { startCommandHost } from "./support/command-host.ts";
@@ -21,6 +20,7 @@ import {
   runLoomCommand,
   validateLoomCommandsConfig,
 } from "../src/loom-commands.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 /** A host configuration whose endpoint is `url`. */
 const configFor = (url: string): HarnessLoomCommandsConfig => ({
@@ -443,6 +443,7 @@ describe("loom-commands", () => {
           args: { ref: "page:A.md" },
           context: { loom_id: "loom-0123456789abcdef", expected_version: 3 },
           actor: "agent:agent-runner",
+          reads: true,
         },
       }]);
     });
@@ -457,6 +458,7 @@ describe("loom-commands", () => {
         id: "search.run",
         args: {},
         actor: "agent:agent-runner",
+        reads: true,
       });
     });
 

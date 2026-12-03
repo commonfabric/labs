@@ -27,7 +27,8 @@ A](routed-mode-a.md) step 4):
   `WebSocketTransport` and a `Client` of its own, dialed at an address that
   names the space in its `space` query parameter. Authentication follows
   the server's capabilities: `connection.auth` when advertised, otherwise
-  a signed `session.open`. Ending the session closes the connection. This is
+  a signed `session.open`. Ending the session sends `session.close` where
+  the server advertises `sessionClose`, and then closes the connection. This is
   what a deployment that routes a connection to a toolshed by the space its
   address names requires.
 - **One connection per host**, under the flag. The factory dials one
@@ -137,8 +138,10 @@ it, which is what lets a client hand over a `session.open` behind the
 `connection.auth` it depends on without waiting for the response.
 
 **`session.close`** (section 4.3.7 there). Ends one session and leaves the
-connection open. The session stays resumable for the detach grace a session
-keeps after its connection closes.
+connection open. On a server that ends a closed session's demand (section
+4.3.7 there says which do), the session is no longer client demand from then
+on; it stays resumable for the detach grace a session keeps after its
+connection closes.
 
 **Presence membership per session** (section 4.13.1 there). Two sessions on
 one connection each hold a membership of their own in a room.
@@ -163,16 +166,22 @@ slow delays no other space's requests. A permanent authorization failure of a
 `connection.auth` terminates the sessions of that key; one of a `session.open`
 terminates that session alone.
 
-`SpaceSession.close()` sends `session.close` where the server supports it, and
-otherwise leaves the session attached until the connection closes.
+`SpaceSession.close()` sends `session.close` where the server supports it,
+without waiting for the answer, and otherwise leaves the session attached until
+the connection closes. `SpaceSession.endOnServer()` sends the same request once
+and resolves with its answer, for a holder that closes the session's connection
+next: `Client.close()` sends nothing itself, and a session whose connection
+closes stays client demand on the server for its detach grace.
 
 ### 3.3 Runner
 
 Under the flag, `RemoteSessionFactory` keeps one `Client` per storage address
 and mounts every session on it. The connection a session was opened on is
 handed to the storage manager as a `SessionConnection`, whose `close()` ends
-that session and nothing else; the manager's own `close()` closes the
-factory's connections. A pooled client that has failed or closed is replaced
+that session and nothing else; a replica that closes ends its session on the
+server (`SpaceSession.endOnServer()`) before it closes that connection, under
+the flag or not. The manager's own `close()` closes the factory's
+connections. A pooled client that has failed or closed is replaced
 on the next session. The choice is made per session as it is created, so the
 `Runtime` declares the flag to its storage manager at construction, before any
 session opens.
@@ -320,7 +329,7 @@ it holds and can keep current. A compromised router can therefore act as every
 client connected to it, in every space those clients' keys can reach, for as
 long as they stay connected and sign renewals, and for one lease after the
 last signature it obtained. It cannot act as a key whose client has not signed
-within a lease. This exposure is accepted.
+within a lease. This exposure is an open problem.
 
 **Parsing untrusted frames.** A router on public ingress reads what any
 client sends. Expanding and parsing a frame — JSON, and the gzip member of a

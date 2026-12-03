@@ -1,7 +1,9 @@
 # Serving a stored output that depends on another space or on a wish
 
 Status: In progress. Steps 1 to 4, 7 and 8 are done and step 5 is partly
-built; the rest is a design, with the steps to build it. It
+built; the rest is a design, with the steps to build it. Step 9, a read
+registered with its paths, is built in the index and the memory server, on
+part 9a of the first plan's marking by path, which is built too. It
 continues [`stored-output-currency.md`](stored-output-currency.md), whose
 stages 1 to 4 are built, and its steps 1 to 3 come before that plan's
 stage 5.
@@ -130,8 +132,14 @@ nothing of it yet.
 The source decides "stale upstream" with the predicate it already applies
 to a local reader's input: a recorded piece computes the instance, and a
 slice that decides it is marked or no piece vouches for it, or the instance
-is a derived document no recorded piece writes. An instance nothing
-computes is plain data, and only a commit moves it.
+is a derived document no recorded piece writes that no computation may
+have produced yet, as the first plan's list says. An instance no recorded
+piece writes is otherwise plain data, and only a commit moves it. For a
+read in its own space, the recording runtime's mark on the read says
+whether the document is derived. For an instance another space
+registered, which carries no such mark, the source takes it for a derived
+document where its id has the form of one, or a serving loop's commit
+wrote it.
 
 Those rows change in two places the index already has. An advance that
 finds a registered instance changed records its new head. And wherever a
@@ -167,12 +175,151 @@ A change to the source's access list disarms every space armed with it, so
 each pulls again before it rests on, and a grant that was withdrawn ends
 the rest of the slices that depended on it.
 
-Two reads are left out, and a slice with either is not vouched for: one
-that names no one instance of a document, and one whose seq the serving
-replica cannot name.
+A slice is not vouched for where it read an instance in another space whose
+seq the serving replica cannot name, or read a document there without
+naming one instance of it. The first read is registered for the whole
+document ("A read registered with its paths"); the second is not
+registered, since its scope key names no actor whose grant could admit it.
 
 A reading space that no longer holds a row for an instance names it in its
 next request, and the source drops the registration.
+
+### A read registered with its paths
+
+Built, with paths of one component. This is the half across spaces of
+"Marking by path" in the first plan, which says what paths a read row
+holds, what a revision touched, and when a revision is ahead of a row.
+Step 9 and acceptance tests 24 to 28 are how it is built.
+
+With a source reporting one head for an instance to every space that
+registered it, moved at every revision of the instance, a revision that
+wrote no path any reader read would mark every slice in every reading
+space that read the instance, and tell each of those spaces to pull. The
+head a reader is told moves only at a revision that touched a path that
+reader registered.
+
+**The source decides, from the paths each reader registered.** A
+registration names, for each instance, the paths the reading space's
+slices read in it and the lowest sequence number any of them read it at:
+
+```ts
+// Shown at module scope.
+
+/** The paths of one document instance that were read. */
+type CurrencyReadPaths = {
+  deep: readonly (readonly string[])[];
+  shallow: readonly (readonly string[])[];
+};
+
+/** One instance a reading space registers with its source. */
+type CurrencyRegisteredRead =
+  & {
+    /** The document's id. */
+    id: string;
+
+    /** The instance's scope key. */
+    scopeKey: string;
+  }
+  & (
+    /** A read of the whole document, which every revision is ahead of. */
+    | { paths?: undefined; seq?: undefined }
+    | {
+      /**
+       * The paths the reading space's slices read in the instance, taken
+       * together.
+       */
+      paths: CurrencyReadPaths;
+
+      /**
+       * The lowest seq of the source that a slice of the reading space
+       * read the instance at. The source decides over every revision
+       * above it, which can lie below the source's own cursor.
+       */
+      seq: number;
+    }
+  );
+```
+
+The type is `CurrencyRegisteredRead` in
+`runtime/memory/v2/currency-index.ts`, and `currencyRegistrationsOf()` there
+gathers a reading space's registrations for a batch of records: the paths
+the batch's slices read in each instance, taken together with those the
+reading index holds for it already, and the lowest seq among them, bounded
+as a read row's paths are. Rows the batch is to replace are among those
+taken, so a registration can name paths no slice reads any longer, which
+tells the reader of more revisions and of none fewer. An instance one of
+them read whole, or at no seq, is registered whole.
+
+A registration that names paths names the sequence number too, and the
+type allows no other: without it the source could decide only from its
+cursor, and would miss a revision between the read and the cursor that
+touched a registered path. A source that receives paths with no sequence
+number registers the whole document. A read that names no one instance is
+not registered, so every registration is of one instance.
+
+The source keeps the paths in the row that says who reads what
+(`currency_reader.paths`), and beside them the sequence number of the
+newest revision that is ahead of that reader, by the first plan's rule
+(`seq`), and the position at which that last moved (`position`). What a
+reader is told as the instance's head is that sequence number. An advance
+in the source that finds a registered instance changed asks, for each
+reader of it, whether a revision above the cursor touched a path the
+reader registered. Where none did, nothing the reader is told moves: no
+position, no trigger and no pull. Whether an instance is stale upstream
+stays one value for every reader, with a position of its own
+(`currency_export.stale_position`), so a reader is told when its
+instance's producer is marked whatever paths it registered. A build that
+does not keep that position can still move the instance's row, and the
+row says which build moved it last (`known_position`): a reader that
+registered paths is told at the row's position where the position of its
+staleness is not known.
+
+At registration the source decides over the revisions between the
+sequence number the registration names and its head. Those can lie below
+its cursor, so it reads them then. Where they pass the first plan's bound
+on revisions, it reports the head.
+
+The reading space's rule does not change: a slice whose read row is below
+what the source reported is marked `2`. The paths are taken together for
+all of a reading space's slices, so a revision that touched a path one
+slice read marks every slice of that space that read the instance below
+it. *(RULED 2026-11-26.)* That is accepted for step 9. Telling the slices
+apart needs what was touched carried in a pull.
+
+**A source or a reader of an earlier build.** Nothing is negotiated. A
+source that does not know the registration's paths stores a registration
+of the whole document and reports its head at every revision, and the
+reader marks as it does today. A reader that names no paths is registered
+for the whole document. A row of the source's that an earlier build stored
+holds no paths and no sequence number of its own, and is told the head of
+its instance at the position that head last moved, which is what that row
+means today.
+
+Two builds can serve one source's store, as during a deployment. A build
+from before this advances the cursor without bringing the readers' own
+sequence numbers up to date. So the source keeps a second cursor, the
+sequence number those rows are complete through
+(`currency_cursor.readers_seq`), and an advance that finds it below the
+first decides the readers' rows from there. Where the second cursor is not
+known, as where the index starts over with no cursor, each reader that
+registered paths is told its instance's head.
+
+*(RULED 2026-11-29.)* A reading slice that read the document's root
+shallow, as a test of whether the document is there does, registers that
+read as a shallow path of the root beside its other paths, and the source
+decides it by the match of a shallow read (the first plan, "What a row
+holds"). Every read a wish makes of the viewer's home space is one. A
+follow's write inside the Home piece's reconciliation record touches no
+path such a reader registered, so it is not told to the reading space and
+the piece stays unstarted (test 28). A write that adds or removes a root
+field of the document is told.
+
+Rejected: **a pull that returns the paths each instance changed at.** The
+source would have to keep what changed for each reader's position, or work
+it out again from the sequence number each reader read at, on every pull.
+A source of an earlier build would return none, so a reader would need a
+rule for their absence. And a source would still tell every reader of
+every revision, since it could not know which of them it concerns.
 
 ### How a change reaches a reader
 
@@ -192,6 +339,16 @@ The trigger and the transfer are separate.
   source until its next pull. The trigger carries no position and no data,
   so nothing in it has to be trusted, and a late or repeated one changes
   nothing.
+- **A shortened arming is told the same way, and stays armed.** Where the
+  time the source may be rested on until comes earlier ("The interval
+  clock"), the source shortens the arming of each reader armed for longer
+  to that time and tells it as it would of a change, but does not disarm
+  it: nothing moved. The telling carries no time either. The reader's loop
+  judges again, and the judgment returns the time from the arming, which
+  the memory server holds. A shortened reader shortens its own readers in
+  turn, and a reader whose arming was already that short or shorter passes
+  nothing on, so round a circle of spaces the shortening ends after one
+  round.
 
 What a reader does with a trigger depends on what is waiting on it:
 
@@ -245,10 +402,9 @@ so finding the readers to tell is one read of the rows that moved. A row
 takes a position when it changes, and none when its instance is first
 registered, since the space registering it is handed the row. An index
 that starts over with its records dropped keeps these rows, and the first
-call that changes it brings every one of them up to date. A reader that
-kept its records then hears that an instance a piece here computes is no
-longer vouched for. An instance nothing computes is plain data, and its
-row stays as it was.
+call that changes it brings every one of them up to date. An instance a
+piece here computed is then a cell of a piece the index holds no record
+of, reported stale until a record of that piece is stored.
 
 ### A circle of triggers
 
@@ -384,8 +540,9 @@ root, and a demanding pair, which is the actor's principal and session. It
 differs from a client's row in where it comes from, which the row names as
 its origin: the space where that session is a client's, and the session.
 The source's loop treats it as it treats any row. It loads the piece that
-computes the instance, runs it for that pair, and under `skip` judges it
-first and leaves it unstarted while its record proves it current.
+computes the instance, runs it for that pair, and under `skip` or
+`start-upstream` judges it first and leaves it unstarted while its record
+proves it current.
 
 **Which pair a read carries.** The slice of the run that read says whose
 it is. A read in a `session` slice carries that slice's pair. A read in a
@@ -454,7 +611,10 @@ watermark spans spaces.
 **Not in this step.** A source whose store another memory server holds
 receives no carried demand, as it receives no registration. A loop that
 keeps no index carries nothing, since its records are where it finds what
-a run read. A piece that only a warm request or an anonymous session
+a run read, and a loop in the `skip` mode carries nothing either: a piece
+that runs there derives from what the source holds, and the judgment holds
+the reading slice stale until the source's index proves the instance
+current. A piece that only a warm request or an anonymous session
 demands carries nothing, since neither names an actor to carry.
 
 ## Wish
@@ -511,8 +671,16 @@ again, which marks the expired slice in the source and returns what is
 downstream of it as stale. The time a judgment returns is the same one for
 its own space, so the loop of a space that reads an expiring slice two
 spaces along sets its timer for that slice. A record stored in a space that
-makes that time earlier, or gives it one where it had none, tells each
-space armed with it for longer, which pulls again.
+makes that time earlier, or gives it one where it had none, shortens the
+arming of each space armed with it for longer to that time, and tells it,
+so that its loop judges again and sets its timer for the earlier time.
+Nothing in the space moved, so the reading space stays armed and pulls
+nothing, and the spaces armed with it are shortened in turn, which ends at
+the first space whose readers are armed until then or sooner. Disarming it
+would not do: where the two read each other, round a circle of spaces, the
+trigger would disarm the space the time came from, the pulls that followed
+could arm the reading space for longer again, and the circle would go round
+with nothing moving in it.
 
 ## Computations that run without demand
 
@@ -645,7 +813,8 @@ What to weigh, once there are numbers:
   can load nothing.
 - `protocol.md` §2 and §2b: a registration is admitted with the read it is
   for, and a pull returns sequence numbers and states of registered
-  instances only.
+  instances only. A registration that names paths names paths of the read
+  it is admitted with, and a pull returns nothing more for it.
 - `verification-coverage.md` OW35 (b): the demand rule, ruled, and (a): a
   registration under a grant that was revoked is reported as refused, which
   marks the reader's slice.
@@ -751,7 +920,8 @@ A third is ruled:
    access check, their end and the rows the source's index proves current
    left out; the reading loop's set, sent when it changes and withdrawn at
    a park; and activation and parking of the source, which follow from the
-   rows being held among the source's sessions. Measured:
+   rows being held among the source's sessions. A loop carries demand in
+   the `record` and `start-upstream` modes and not in `skip`. Measured:
    [the record](../history/development/performance/2026-11-21-carried-demand-cost.md).
    A return with nothing changed hands the source no demand. A carried
    demand costs the source the admission of its rows and the start of its
@@ -780,6 +950,16 @@ A third is ruled:
    A return starts nothing. A judgment is repeated for every unstarted root
    on each change of demand, and one watching viewer's change starts each
    piece they watch for every viewer; both are costs still to take out.
+
+9. **A read registered with its paths.** Built, as part 9b of the first
+   plan's stage 9 on 9a, with paths of one component: the registration's
+   paths and sequence number, the reader rows' own sequence number and
+   position, the position of an instance's staleness, the second cursor,
+   and what a registration is told. Together with 9a in the source this is
+   what leaves a piece unstarted when a deploy moves the release time
+   recorded on a result document it reads in another space, where its
+   reads there name paths, a wish's reads of the viewer's home space among
+   them ("A read registered with its paths"). Tests 24 to 28.
 
 ## Acceptance tests
 
@@ -823,7 +1003,10 @@ For the serving loop, in `runtime/runner/test/executor/`:
    viewer returns and their home space has not changed. This exists in
    `space-server-currency-wish.test.ts`, with the root refused, and under
    `skip` the piece started, once the home space changed while nothing
-   served the piece.
+   served the piece. The same file holds the case of a home space whose
+   own serving loop made its root, whose documents no recorded piece
+   writes: the viewer's slice is stored clean, and a change to the list of
+   favorites the root's setup wrote starts the piece.
 10. A change to that viewer's home space while the piece is unstarted and
     their session is live starts the piece, and the viewer reads the new
     value. A change to the home space of a viewer who is no longer watching
@@ -895,11 +1078,45 @@ change to a shared input of the other space, which reaches both viewers:
     the second. A grant withdrawn afterward marks the slice `2` and drops
     its registration, at the next record and at the judgment that follows
     the change to the access list
-    (`v2-server-currency-across-spaces.test.ts`). Under `skip`
+    (`v2-server-currency-across-spaces.test.ts`). Under `start-upstream`
     the piece of test 22 is left unstarted, and carries nothing, while
     each viewer's instance is unchanged, and is started when an input of
     the other space's piece changes, which brings each viewer the new
-    value (`space-server-carried-demand.test.ts`).
+    value. Under `skip` the loop carries nothing into the other space,
+    which computes no instance for a viewer with no session there
+    (`space-server-carried-demand.test.ts`).
+
+For a read registered with its paths. Tests 24 to 27 exist in
+`v2-currency-index.test.ts`, under "a read registered with its paths", and
+`v2-server-currency-across-spaces.test.ts` registers a slice's paths through
+the memory server. Test 28 exists in `space-server-currency-wish.test.ts`,
+under "recording a piece whose wish reads a home space its serving loop
+created":
+
+24. A revision of a registered instance that touches no path its reader
+    registered moves no position of the source, sends no trigger, and
+    leaves the reader's slices as they are after a pull. A revision that
+    touches one reports its sequence number as the head, and the reader's
+    slice is marked `2`. A reader that registered no paths is told of
+    both, and so is one whose registration named paths and no sequence
+    number.
+25. A write to the reconciliation record of a piece's result document in
+    the source leaves a reading slice that registered a path under `value`
+    of that document, and a reading slice that registered an instance the
+    piece writes, clean: neither `2` nor `1`.
+26. A registration that names a sequence number below the source's cursor
+    is told the sequence number of the newest revision since that touched
+    a registered path, the sequence number it named where none did, and
+    the head where the revisions between pass the bound.
+27. A reader row stored with no paths is told of every revision. After an
+    advance that moved the cursor and not the readers' second cursor, the
+    next advance reports a revision in between that touched a registered
+    path.
+28. A piece whose wish reads the viewer's profile in their home space,
+    recorded for that viewer: under `skip` it is left unstarted after a
+    demand in the home space has had that space's serving loop follow the
+    Home piece's origin and record a later release time for the same
+    source, and is started when the profile's name changes.
 
 ## Related
 

@@ -81,6 +81,7 @@ The client MUST declare its protocol version in the first WebSocket message:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -109,6 +110,7 @@ If the server accepts the protocol, it returns:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -144,6 +146,24 @@ If the server accepts the protocol, it returns:
 If the server does not support the requested version or the required data-model
 flags do not match what it implements, it returns a typed error response and
 does not mark the connection ready.
+
+A server given a limit on client messages other than the default also sends
+`messageSlots` in `hello.ok`: the most slots it reads in one message from this
+connection's client. A slot is a place a value fills or leaves absent, an array
+counting as its length and a record as its number of members, and the default
+is 1,000,000. A direct client holds each request to the advertised limit in
+place of the default: it stages a watch set in parts that fit it, and refuses,
+unsent, a commit that does not. The client measures a request by the values it
+writes out, and the server by the slots those values stand for, and the two
+counts differ. The client counts values that fill no slot, the request's root
+among them, so it can refuse a dense request at the limit that the server would
+read. A sparse array's absent places count for the server alone, so a commit
+whose array holds few values at indices past the limit passes the client and is
+refused by the server on receipt. A client that does not read the field keeps
+to the default, which a server's limit is never below. A `messageSlots` that is
+not a safe integer at or above the default fails the handshake. A routed
+connection takes its bounds from the router instead (`routerFrameSlots`,
+[routed Mode A](routed-mode-a.md)).
 
 `stableExpressionResultIds` declares the expression result identity contract:
 `ifElse`, `when`, and `unless` key their result stores on the owning piece and
@@ -305,6 +325,9 @@ either endpoint compacts transaction metadata.
 `syncLabelTableV1` authorizes only server sync encoding and does not authorize
 compact commits. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
 
+`groupedCommitReadsV1` independently advertises shared read headers and path
+prefixes for client transact requests. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
+
 `syncCrossingsV1` is a server capability: its session sync payloads carry
 `crossings`, the links its schema traversals followed out of the space, as
 described in [Session Sync Payload](#423-session-sync-payload). It defaults to
@@ -382,7 +405,13 @@ presence as unavailable to whatever asked for it.
 `session.close` request (section 4.3.7) and leaves the connection and its other
 sessions open. It is build-inherent and defaults to `false` when absent: a
 client connected to an older server closes a session locally, and the server
-keeps the session attached until the connection closes.
+keeps the session attached until the connection closes, and as client demand
+for its detach grace after that. A client closing a session sends
+`session.close` where the server advertises `sessionClose`. One that closes
+the session's connection too waits for the answer first: a request still
+unsent when the connection closes is lost, and the server then holds the
+session as one whose connection dropped, which stays client demand for its
+detach grace.
 
 `connectionAuth` advertises that the server verifies `connection.auth`, and
 that a `session.open` may name an authenticated principal of its connection
@@ -703,9 +732,9 @@ Rules:
 - a connection may hold sessions for several spaces, and several sessions for
   one space, each opened as the principal its own `session.open` was
   authorized as
-- `sessionId` is caller-supplied in the current pass when the client wants to
-  resume an existing logical session; server-issued, principal-bound ids remain
-  deferred
+- the client supplies `sessionId` to resume an existing logical session; the
+  server issues one to an open that names none. A resume by a principal other
+  than the one the session is bound to is refused
 - `sessionToken` is a server-issued opaque resume capability; clients MUST
   present the latest token when resuming an existing session
 - `seenSeq` is the highest canonical seq the client has fully integrated into
@@ -810,6 +839,17 @@ Rules:
 - a successful resume transfers ownership to the new connection, invalidates the
   old owner for that session, and MAY emit `session/revoked` to the previous
   owner with reason `"taken-over"`
+- a successful `session.open` result carries `accessListsEnforced: true` when
+  the server refuses every write to the space that its access list does not
+  grant, which it does when its access-list mode is `enforce`, and omits it
+  otherwise. The deployment's service principals hold OWNER on every space
+  whatever its list says, so the list names every other principal who may
+  write. The answer is per space and describes the server's configuration, so
+  it rides on each open rather than in `hello.ok`, and a routed connection
+  passes it on unchanged. A client keeps the latest open's answer while its
+  connection is down and replaces it on each reopen. A pattern
+  reclassification, whose release requires that the piece's creator alone may
+  write, is honored only in a session whose latest open carried it
 - a successful `session.open` returns a new challenge in `sessionOpen` for
   signed-open clients; a connection-auth client does not replace its audience
   or held challenge from that response
@@ -885,6 +925,7 @@ interface HelloMessage {
     syncSchemaTableV2?: boolean;
     syncLabelTableV1?: boolean;
     commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
     syncCrossingsV1?: boolean;
     watchRemoveV1?: boolean;
     entityIdListing?: boolean;
@@ -1268,9 +1309,10 @@ capability of its own.
 The first part goes where the whole sync would have gone, as `response.ok.sync`
 or `session/effect.effect`; each later part is a `session/effect` for the same
 space and session. The server sends a sync's parts one after another, with no
-other message for that session between them. Messages for other sessions may
-come between them on the way to the client, and so may a router's own answer
-to another request of the session (a refusal), which carries no sync. Each
+other message carrying a sync for that session between them. Messages for other
+sessions may come between them on the way to the client, and so may a message
+for the session that carries no sync: a router's own answer to another request
+of the session (a refusal), or the server's. Each
 part is a message of its own: it carries its own schema and label tables, and
 each bound on a message applies to each part. An entry larger than those
 bounds goes alone, in a part of its own.
@@ -1293,7 +1335,8 @@ the largest message it still sends compressed (256 MiB), or one too long for
 the server to encode whole, into parts of at most 32 MiB
 (`MEMORY_SOCKET_SYNC_PARTS`); an entry larger than that goes alone, in a part
 of its own, as above. A direct connection given no part bounds sends every
-sync whole.
+sync whole. A server that gives up the thread between the parts of a watch
+request's response cuts those parts to 1 MiB (section 4.11.2).
 
 #### Negotiated schema-table encoding
 
@@ -1521,6 +1564,21 @@ Path conventions on the wire:
   traversal layer.
 
 #### Negotiated commit metadata encoding
+
+When both peers advertise `groupedCommitReadsV1`, a transact request can
+carry `groupedReads: true`. In each of its confirmed and pending read lists,
+a run of 2–16 consecutive reads with identical basis metadata can be sent
+as `[header, prefix, ...suffixes]`. The header holds the shared read fields
+other than `path` and `nonRecursive`. Each suffix is `[mode, ...segments]`:
+0 omits `nonRecursive`, 1 sets it true, and 2 sets it false. All path
+components are literal strings. Other reads stay inline and in order.
+The receiver reconstructs the original commit before admission and replay.
+The expanded request must fit its slot limit, and repeated encoded headers
+and prefixes together may account for at most 16 MiB per request.
+Before a first send, the client checks the grouped frame against its transport
+bounds and the expanded read list against the endpoint slot limit when known.
+A routed hello that carries only the router's frame limit leaves the expanded
+read check to the endpoint. Replays are encoded for the current connection.
 
 When both peers advertise `commitLabelTableV1`, a `transact` may carry dense
 `commit.labelTable` and `commit.labelPathTable` arrays. Each table is local to
@@ -1863,7 +1921,9 @@ Semantics:
   `session.watch.set`, `session.watch.add` and `session.watch.remove`
 - a session's frames reach the wire in the order the server records their
   documents as delivered: a response to a watch mutation or a resume and a
-  `session/effect` each go out in the step that records them, so a frame that
+  `session/effect` each go out in the step that records them, or, for a
+  response sent in parts across turns (section 4.11.2), begin to, with every
+  later effect held behind its last part, so a frame that
   leaves out a `cid:` document because the session holds it never precedes the
   frame carrying that document, with its body or by reference. A session's
   own accepted write is the one document no frame carries, and the marker
@@ -1899,9 +1959,19 @@ Semantics:
   `SessionError`, and the server sends it no further `session/effect`
 - the session's presence memberships end, and the rooms' other members are
   told (section 4.13.1)
+- the session is no longer client demand: under server execution no serving
+  loop derives values for it, and it no longer counts as a live client
+  session of its space (`docs/specs/server-side-execution/serving-loop.md`
+  §1). A session whose connection closes with no `session.close` stays client
+  demand for its detach grace, since its client may come back. A server that
+  advertises `sessionClose` but predates this rule keeps a closed session as
+  client demand for the grace as well; the handshake does not tell the two
+  apart, and a client sends the same request to either
 - the session stays resumable for the detach grace a session keeps after its
   connection closes, so a client that opens it again soon after, presenting
-  its latest `sessionToken`, resumes it
+  its latest `sessionToken`, resumes it. Its read ceiling stays recorded
+  meanwhile, and the open that resumes it decides again, from what that open
+  declares, whether it is demand
 - the connection's other sessions are unaffected
 - a `session.close` naming a session the connection does not hold gets a
   `SessionError`
@@ -2892,7 +2962,57 @@ orders transactions and fan-out: the server sends the verdict while holding the
 lock, completes the transaction's post-commit scheduler bookkeeping, and then
 releases the lock for fan-out. Locks for other spaces remain independent. The
 lock covers each complete turn, so a transaction arriving during fan-out for
-its space waits for that fan-out to finish. The remaining ordering contract is
+its space waits for that fan-out to finish.
+
+A server may walk a `session.watch.set` in slices (the experimental
+[`MEMORY_WATCH_WALK_YIELD`](../../development/EXPERIMENTAL_OPTIONS.md#memory_watch_walk_yield)),
+and with it the roots a `session.watch.add` adds to a session that holds
+views and the delivery a planner's selection resolves.
+The request then holds its space's publication lock from before its walk to its
+response, whether or not its session holds views, and gives up the thread
+between slices: frames for other spaces are handled while it waits, and
+transactions and fan-out for its own space wait for it as they wait for any
+other turn. The request's response is the one it gets walked in one piece,
+with three differences that follow from other work running part way through it:
+
+- a commit that takes no turn for the space, as a serving loop's does, can land
+  while the walk waits. The walk reads each document as it stands when the walk
+  reaches it, so before the request builds its sync it refreshes what it walked
+  by the documents marked dirty since, and the sync it sends is of the store
+  after that commit. A graph the session already held, which an addition
+  leaves as it is, is not refreshed by the request: what the commit changed in
+  it is delivered by the next fan-out, as it is for any other session. A
+  commit whose marks arrive later is delivered by the fan-out those marks
+  schedule
+- a session replaced, closed, or left without its authority or its `READ`
+  capability while the walk waited is refused, with `SessionError` for the
+  first two, and nothing of the walk is kept. A selection is not installed once its
+  session is replaced or closed, or its view is no longer the one it was made
+  for
+- a graph walked across such a commit is not kept for other sessions to share
+
+Such a server also sends the response to a `session.watch.set`,
+`session.watch.add` or `session.watch.remove` in parts where its sync takes
+more than one part of 1 MiB, to a client that advertised `syncPartsV1` on a
+connection that is not a routed host's, and gives up the thread between the
+parts. A routed host takes a split sync's parts back to back, so a routed
+session's response goes out in one pass. The first part goes out in the step
+that records the sync's documents as delivered, and the rest over the turns
+that follow, each cut and encoded as it goes. The request holds the space's
+publication lock to that step and no further, so transactions and fan-out for
+the space go on while the rest of the parts do. Until the last has gone, the
+server holds every effect it builds for the session, so the session's syncs
+still reach the wire in the order they were recorded (section 4.3.6), and the
+request's handling does not end, so the session's next request waits for the
+sync as it would for one sent whole. A part that fails to send fails the
+request as a response that fails to send does: the connection closes, the
+client drops the parts it held, and the session's resume delivers against what
+the client then declares. An effect is sent only after a sync whose last part
+has gone: one held behind a sync that failed or stopped part way is rolled
+back, since a client would take it for the sync's next part, and so is a held
+effect that cannot be sent, like any effect that cannot.
+
+The remaining ordering contract is
 enforced through the catch-up marker and CLIENT-side verdict parking (CT-1927):
 
 - the server MAY coalesce multiple successful commits into one `SessionSync`
@@ -2911,22 +3031,37 @@ enforced through the catch-up marker and CLIENT-side verdict parking (CT-1927):
   The frame includes a doc unless the session provably holds it (CT-1965,
   decided per doc by the LAST op the session's accepted commit applied):
   own `set`- and `delete`-produced heads are elided — the writer supplied
-  the bytes (or the absence), and the verdict plus marker promote them —
-  while own `patch`-produced heads are delivered as full post-apply
-  documents, since merged state is truth the writer cannot extrapolate. A
-  head moved past the session's own write, and all foreign novelty, is
-  delivered in full. REJECTED commits' docs are staged origin-less, so
-  repair frames DO cover them, and a frame lost in flight re-stages its
-  docs origin-less, so the retry delivers full documents.
+  the bytes (or the absence), and the verdict plus marker promote them. An
+  own `patch`-produced head can hold merged state the writer cannot
+  extrapolate, so it is delivered as the full post-apply document unless
+  every condition below holds, in which case it is elided:
+  - the commit wrote the document once, by a `patch` the engine applied
+    exactly as the session sent it. A patch the engine rewrote first, as it
+    stamps an appended event, is not one, and neither is any write of a
+    commit that carries an `apply-op`
+  - every revision between the one the session holds and the head is such a
+    patch of the session's own, each applied over the one before. The
+    session holds the revision the server last sent it or last elided for
+    it, and its own `set` or `delete` earlier in the same fan-out batch
+  - no other session's write to the document shares the fan-out batch
+
+  The writer's replay of the patches it sent, over the revision it holds, is
+  then the head: the client and the engine apply a patch with the same
+  function. A head moved past the session's own write, and all foreign
+  novelty, is delivered in full. REJECTED commits' docs are staged
+  origin-less, so repair frames DO cover them, and a frame lost in flight
+  re-stages its docs origin-less, so the retry delivers full documents.
 - the CLIENT MUST NOT apply a verdict's state effects ahead of the marker
   that covers it: an accept's promotion (pending overlay to confirmed
   mirror, removing the pending local copy) is PARKED until
   `caughtUpLocalSeq` reaches its localSeq. For an elided `set` head the
   promotion installs the client's own value; for a `patch` head the
-  covering frame has already delivered the post-apply document, so
-  promotion retires the overlay against delivered truth. Extrapolating the
-  post-apply state from the client's own ops remains the fallback where no
-  frame channel exists — unwatched docs, servers that still suppress; a
+  covering frame has delivered the post-apply document, so promotion
+  retires the overlay against delivered truth, or has left the document
+  out, and promotion replays the commit's patches over the confirmed
+  document. That replay is exact for a head the server elided under the
+  conditions above, and it remains the fallback where no frame channel
+  exists — unwatched docs, servers that still suppress; a
   conflict rejection's drop/revert is held by the read-repair gate
   (`finalizeRejection`, with a timeout backstop for lost connections).
   Visible state is unaffected by parking — the pending overlay already

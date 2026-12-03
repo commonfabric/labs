@@ -19,7 +19,13 @@ export {
   speculationSettledFor,
 } from "./confirmed-read.ts";
 export { handlingCommittedBy } from "./handling-commit.ts";
-export { pullFromServer } from "./served-read.ts";
+export {
+  pullFromServer,
+  registerServedRead,
+  type ServedRead,
+  type ServedReadView,
+  SpaceUnservedError,
+} from "./served-read.ts";
 export { ensureSESLockdown } from "./sandbox/ses-runtime.ts";
 export {
   fabricAuthorityMatchesSpaceHost,
@@ -45,6 +51,7 @@ export type {
   SpaceCellContents,
 } from "./runtime.ts";
 export type { EventIntentOutcome } from "./speculation/overlay-destination.ts";
+export type { IndexedCollectionMaintenance } from "./builtins/indexed-collection/maintainer.ts";
 export {
   ADOPT_SERVER_FLAGS_ENV,
   type BrowserWorkerPresetParams,
@@ -248,7 +255,10 @@ export {
 export {
   currentPatternKey,
   formerPatternKey,
+  formerPatternKeys,
   mainNamesPattern,
+  type PatternKeyMoves,
+  patternKeyMovesIn,
 } from "./pattern-key-moves.ts";
 export { DocumentLoadError, loadDocument } from "./document-readiness.ts";
 export {
@@ -312,6 +322,7 @@ export {
   setPatternRepository,
   setPatternSource,
   setPieceReconciliation,
+  stampCreatedFromOrigin,
   STORED_ARGUMENT_SCHEMA_REFUSAL,
 } from "./runner.ts";
 export {
@@ -375,6 +386,7 @@ export {
   schema,
   type SchemaWithoutCell,
   type StreamValue,
+  SUGGESTIONS,
   TESTS,
   TILE_UI,
   type toJSON,
@@ -429,7 +441,13 @@ export { deepEqual } from "@commonfabric/js-values/deep-equal";
 export { getValueAtPath, setValueAtPath } from "./path-utils.ts";
 export { schemaToTypeString } from "./schema-format.ts";
 export type { SchemaFormatOptions } from "./schema-format.ts";
-export { ACLManager, SpaceMembersRemainError } from "./acl-manager.ts";
+export {
+  type AccessChangeRefusal,
+  accessChangeRefusal,
+  AccessChangeRefusedError,
+  ACLManager,
+  SpaceMembersRemainError,
+} from "./acl-manager.ts";
 export {
   cellEntityIdString,
   type CellPath,
@@ -445,6 +463,10 @@ export {
 } from "./result-schema-meta.ts";
 export type { ModuleByteCache } from "./runtime.ts";
 export type { CompiledModuleArtifact } from "./harness/types.ts";
+export {
+  type CompileClaims,
+  CompileTurns,
+} from "./harness/compile-interleave.ts";
 export {
   getCompileCacheRuntimeVersion,
   sourceDocKey,
@@ -485,8 +507,10 @@ export {
 export { schemaPathSelection } from "./schema-path.ts";
 export {
   acceptsOpaqueCellOrUnresolvedLink,
+  isStoredArgumentOwnData,
   materializeStoredValueForValidation,
   overlayUnreadableLinkPlaceholders,
+  readStoredLinkChainRaw,
   storedArgumentValidationIssue,
 } from "./stored-argument-validation.ts";
 

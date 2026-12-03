@@ -70,8 +70,7 @@ the ingest stamp, independent of the `flowLabels` dial:
 2. **Clear-by-origin:** drop any prior entry with the ingest origin at the
    anchor, then append the fresh one. The target carries the **latest** ingest's
    provenance (channel, time, payload digest). Per-element historical digests are
-   **explicitly out of scope for v1** (operator-trusted ingest; the inspect-UI
-   per-entry view is future work).
+   not kept (the inspect-UI per-entry view is future work).
 3. **Survives the gate** the same way the flow-derived component does: pushed
    directly into `persistedLabelEntries` with a runtime origin, never passed
    through `gateRuntimeMintedIntegrity`; the member-authored *payload* label is

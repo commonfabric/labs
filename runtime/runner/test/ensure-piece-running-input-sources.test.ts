@@ -1,8 +1,13 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { getLogger } from "@commonfabric/logger";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type { Cell } from "../src/cell.ts";
 
@@ -17,7 +22,11 @@ import type { NormalizedFullLink } from "../src/link-types.ts";
 import { getMetaLink, parseLink } from "../src/link-utils.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { systemPatternSource } from "../src/pattern-source-scheme.ts";
-import { getPatternIdentityRef, setPatternSource } from "../src/runner.ts";
+import {
+  getPatternIdentityRef,
+  type RunnerStartOptions,
+  setPatternSource,
+} from "../src/runner.ts";
 import { setResultCell } from "../src/result-utils.ts";
 import { type ExperimentalOptions, Runtime } from "../src/runtime.ts";
 import type { RuntimeProgram } from "../src/harness/types.ts";
@@ -339,6 +348,43 @@ const IF_ELSE_PROGRAM: RuntimeProgram = {
 const ARGUMENT_CAUSE = "input sources argument";
 const RESULT_CAUSE = "input sources result";
 
+// A piece holding a map of references it never reads through: its argument
+// types each entry `unknown`, as a map a handler fills with the pieces it
+// names does.
+const HOLDER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, Default, pattern } from 'commonfabric';",
+      "",
+      "export default pattern<",
+      "  { value: number; held?: Default<Record<string, unknown>, {}> },",
+      "  { doubled: number }",
+      ">(({ value }) => ({ doubled: computed(() => value * 2) }));",
+    ].join("\n"),
+  }],
+};
+
+// `HOLDER_PROGRAM` with each entry of the map typed an opaque cell, which is
+// how a pattern declares a reference it stores and names the type of.
+const OPAQUE_HOLDER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, Default, OpaqueCell, pattern } from 'commonfabric';",
+      "",
+      "type Held = Record<string, OpaqueCell<{ doubled: number }>>;",
+      "",
+      "export default pattern<",
+      "  { value: number; held?: Default<Held, {}> },",
+      "  { doubled: number }",
+      ">(({ value }) => ({ doubled: computed(() => value * 2) }));",
+    ].join("\n"),
+  }],
+};
+
 describe("ensure-piece-running", () => {
   let storageManager: ReturnType<typeof StorageManager.emulate>;
   let runtimes: Runtime[];
@@ -559,12 +605,7 @@ describe("ensure-piece-running", () => {
       options?: StartWithInputSourcesOptions,
     ) => {
       const owner = await nestedOwner(opener, stream);
-      const started = await startWithInputSources(
-        opener,
-        owner,
-        () => opener.start(owner),
-        options,
-      );
+      const started = await startWithInputSources(opener, owner, options);
       opener.scheduler.queueEvent(stream, {});
       await opener.idle();
       return { owner, started, seen: await seenIn(opener) };
@@ -606,6 +647,32 @@ describe("ensure-piece-running", () => {
       );
     });
 
+    it("calls the opened piece's start before the enclosing piece runs, with work to wait for that settles once it runs", async () => {
+      const { stream, enclosing } = await stopAfterInputChanges(PROGRAM);
+      const opener = newRuntime();
+      const owner = await nestedOwner(opener, stream);
+      const enclosingCell = opener.getCellFromLink(enclosing);
+      const start = opener.start.bind(opener);
+      let enclosingRanAtStart: boolean | undefined;
+      let enclosingRanAtRelease: boolean | undefined;
+      opener.start = ((cell, options) => {
+        enclosingRanAtStart = opener.runner.isRunning(enclosingCell);
+        return start(cell, {
+          ...options,
+          instantiateAfter: options?.instantiateAfter?.then(() => {
+            enclosingRanAtRelease = opener.runner.isRunning(enclosingCell);
+          }),
+        });
+      }) as typeof start;
+
+      const started = await startWithInputSources(opener, owner);
+
+      expect(started).toBe(true);
+      expect(enclosingRanAtStart).toBe(false);
+      expect(enclosingRanAtRelease).toBe(true);
+      expect(opener.runner.isRunning(owner)).toBe(true);
+    });
+
     it("leaves the opened nested piece running when its enclosing piece stops", async () => {
       const { stream, enclosing } = await stopAfterInputChanges(PROGRAM);
       const opener = newRuntime();
@@ -645,11 +712,7 @@ describe("ensure-piece-running", () => {
       const owner = await nestedOwner(opener, stream);
       const warned = openWarnings();
 
-      const started = await startWithInputSources(
-        opener,
-        owner,
-        () => opener.start(owner),
-      );
+      const started = await startWithInputSources(opener, owner);
 
       expect(started).toBe(true);
       expect(opener.runner.isRunning(owner)).toBe(true);
@@ -676,7 +739,7 @@ describe("ensure-piece-running", () => {
             : load(identity, symbol, ...rest)) as typeof load;
       const warned = openWarnings();
 
-      await startWithInputSources(opener, owner, () => opener.start(owner));
+      await startWithInputSources(opener, owner);
 
       expect(opener.runner.isRunning(opener.getCellFromLink(enclosing))).toBe(
         false,
@@ -701,11 +764,7 @@ describe("ensure-piece-running", () => {
             : load(identity, symbol, ...rest)) as typeof load;
       const warned = openWarnings();
 
-      const started = await startWithInputSources(
-        opener,
-        owner,
-        () => opener.start(owner),
-      );
+      const started = await startWithInputSources(opener, owner);
 
       expect(started).toBe(true);
       expect(opener.runner.isRunning(opener.getCellFromLink(enclosing))).toBe(
@@ -726,14 +785,16 @@ describe("ensure-piece-running", () => {
         return sync(cell, options);
       }) as typeof storageManager.syncCell;
 
-      let calledStart = false;
-      const started = await startWithInputSources(opener, owner, () => {
-        calledStart = true;
+      const calls: (RunnerStartOptions | undefined)[] = [];
+      opener.start = ((_cell, options) => {
+        calls.push(options);
         return Promise.resolve(true);
-      });
+      }) as typeof opener.start;
+
+      const started = await startWithInputSources(opener, owner);
 
       expect(started).toBe(true);
-      expect(calledStart).toBe(true);
+      expect(calls).toEqual([undefined]);
       expect(walked).toEqual([]);
     });
 
@@ -743,9 +804,7 @@ describe("ensure-piece-running", () => {
       const owner = await nestedOwner(opener, stream);
 
       const opened = await Promise.all(
-        [0, 1].map(() =>
-          startWithInputSources(opener, owner, () => opener.start(owner))
-        ),
+        [0, 1].map(() => startWithInputSources(opener, owner)),
       );
       opener.scheduler.queueEvent(stream, {});
       await opener.idle();
@@ -865,7 +924,7 @@ describe("ensure-piece-running", () => {
         const opened = opener.getCellFromLink({ ...child, path: [] });
         await opened.sync();
 
-        await startWithInputSources(opener, opened, () => opener.start(opened));
+        await startWithInputSources(opener, opened);
 
         expect(opener.runner.isRunning(opened)).toBe(true);
         expect(
@@ -874,6 +933,30 @@ describe("ensure-piece-running", () => {
           ),
         ).toBe(startsCreator);
       }
+    });
+
+    it("loads the piece a linked document's `result` backlink names as that document alone, through no schema", async () => {
+      // A backlink can carry the schema of the piece's result, and a load
+      // through it reads everything the result links to.
+
+      const { stream, enclosing } = await stopAfterInputChanges(PROGRAM);
+      const opener = newRuntime();
+      const owner = await nestedOwner(opener, stream);
+      const rootLoads: unknown[] = [];
+      const sync = storageManager.syncCell.bind(storageManager);
+      storageManager.syncCell = ((cell, options) => {
+        const link = cell.getAsNormalizedFullLink();
+        if (link.id === enclosing.id && link.path.length === 0) {
+          rootLoads.push(link.schema);
+        }
+        return sync(cell, options);
+      }) as typeof storageManager.syncCell;
+      opener.start = () => Promise.resolve(true);
+
+      await startWithInputSources(opener, owner);
+
+      expect(rootLoads.length).toBeGreaterThan(0);
+      expect(rootLoads.filter((schema) => schema !== undefined)).toEqual([]);
     });
 
     it("loads every internal document of a piece the opened piece's inputs come from at once, finding it encloses nothing", async () => {
@@ -896,10 +979,11 @@ describe("ensure-piece-running", () => {
       const opened = opener.getCellFromLink({ ...spawnedLink, path: [] });
       await opened.sync();
 
+      opener.start = () => Promise.resolve(true);
+
       const most = await mostLoadsAtOnce(
         internal,
-        () =>
-          startWithInputSources(opener, opened, () => Promise.resolve(true)),
+        () => startWithInputSources(opener, opened),
       );
 
       expect(most).toBe(internal.length);
@@ -1010,7 +1094,7 @@ describe("ensure-piece-running", () => {
         const opener = newRuntime();
         const owner = await nestedOwner(opener, stream);
 
-        await startWithInputSources(opener, owner, () => opener.start(owner));
+        await startWithInputSources(opener, owner);
         opener.scheduler.queueEvent(stream, {});
         await opener.idle();
 
@@ -1037,11 +1121,7 @@ describe("ensure-piece-running", () => {
         const element = opener.getCellFromLink({ ...elements[0], path: [] });
         await element.sync();
 
-        await startWithInputSources(
-          opener,
-          element,
-          () => opener.start(element),
-        );
+        await startWithInputSources(opener, element);
         await opener.idle();
 
         // The instance's input is the element the enclosing piece derives.
@@ -1159,11 +1239,7 @@ describe("ensure-piece-running", () => {
         const surface = opener.getCellFromLink({ ...surfaceLink, path: [] });
         await surface.sync();
 
-        await startWithInputSources(
-          opener,
-          surface,
-          () => opener.start(surface),
-        );
+        await startWithInputSources(opener, surface);
         opener.scheduler.queueEvent(stream, {});
         await opener.idle();
 
@@ -1223,7 +1299,7 @@ describe("ensure-piece-running", () => {
       const opened = opener.getCellFromLink(row.getAsNormalizedFullLink());
       await opened.sync();
 
-      await startWithInputSources(opener, opened, () => opener.start(opened));
+      await startWithInputSources(opener, opened);
 
       expect(
         [opened, builder, producer, linker].map((piece) =>
@@ -1263,11 +1339,7 @@ describe("ensure-piece-running", () => {
         opener.getCellFromLink(producer.getAsNormalizedFullLink())
       );
       await openedHub.sync();
-      await startWithInputSources(
-        opener,
-        openedHub,
-        () => opener.start(openedHub),
-      );
+      await startWithInputSources(opener, openedHub);
 
       expect(opener.runner.isRunning(openedHub)).toBe(true);
       expect(openedLinked.map((piece) => opener.runner.isRunning(piece)))
@@ -1282,10 +1354,11 @@ describe("ensure-piece-running", () => {
       const openedHub = opener.getCellFromLink(hub.getAsNormalizedFullLink());
       await openedHub.sync();
 
+      opener.start = () => Promise.resolve(true);
+
       const most = await mostLoadsAtOnce(
         linked.map((producer) => producer.getAsNormalizedFullLink().id),
-        () =>
-          startWithInputSources(opener, openedHub, () => Promise.resolve(true)),
+        () => startWithInputSources(opener, openedHub),
       );
 
       expect(most).toBe(linked.length);
@@ -1320,6 +1393,173 @@ describe("ensure-piece-running", () => {
       );
 
       await expect(verdict).rejects.toThrow("first refused");
+    });
+
+    describe("with a map of references the argument holds unread", () => {
+      /**
+       * Runs a piece of `program` and `count` of `PROGRAM`, stores a link to
+       * each of the others in the holder's map, and stops them all. Returns
+       * the runtime, the holder, its argument's address, and the others.
+       */
+      const stoppedHolder = async (
+        count: number,
+        program: RuntimeProgram = HOLDER_PROGRAM,
+      ) => {
+        const { first, producers: linked } = await stoppedProducers(
+          Array.from({ length: count }, (_, n) => `held${n}`),
+        );
+        const compiled = await first.patternManager.compilePattern(
+          program,
+          { space },
+        );
+        const holder = first.getCell<{ doubled: number }>(
+          space,
+          "input sources holder result",
+          compiled.resultSchema,
+        );
+        {
+          const tx = first.edit();
+          first.run(tx, compiled, { value: 1 }, holder);
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        await holder.pull();
+        const argument = getMetaLink(holder, "argument")!;
+        {
+          const tx = first.edit();
+          first.getCellFromLink(argument).withTx(tx).key("held").set(
+            Object.fromEntries(linked.map((piece, n) => [`${n + 1}`, piece])),
+          );
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        for (const piece of [holder, ...linked]) first.runner.stop(piece);
+        await first.idle();
+        await first.storageManager.synced();
+        return { first, holder, argument, linked };
+      };
+
+      /**
+       * Opens `holder` in a runtime of its own, whose `start` does nothing,
+       * and returns the address of each load made meanwhile.
+       */
+      const loadsWhileOpening = async (holder: Cell<unknown>) => {
+        const opener = newRuntime();
+        const opened = opener.getCellFromLink(holder.getAsNormalizedFullLink());
+        await opened.sync();
+        opener.start = () => Promise.resolve(true);
+        const loads: NormalizedFullLink[] = [];
+        const sync = storageManager.syncCell.bind(storageManager);
+        storageManager.syncCell = ((cell, options) => {
+          loads.push(cell.getAsNormalizedFullLink());
+          return sync(cell, options);
+        }) as typeof storageManager.syncCell;
+
+        await startWithInputSources(opener, opened);
+
+        return loads;
+      };
+
+      it("stores the argument's schema on the link the search reads it by", async () => {
+        // The other two tests mean nothing where the link carries no schema.
+
+        const { argument } = await stoppedHolder(1);
+
+        expect(argument.schema).toBeDefined();
+      });
+
+      it("loads none of the documents a map of `unknown` entries links to", async () => {
+        // The piece holds each entry without reading through it, so the
+        // document an entry names says nothing of a piece enclosing this one,
+        // and a map a handler fills holds one for each thing it names.
+
+        const { holder, linked } = await stoppedHolder(3);
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads none of the documents a map of opaque cells links to", async () => {
+        // An entry typed an opaque cell is held unread as one typed `unknown`
+        // is, and it is the declaration that names what the entry refers to.
+
+        const { holder, linked } = await stoppedHolder(
+          3,
+          OPAQUE_HOLDER_PROGRAM,
+        );
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        expect(loads.filter(({ id }) => linkedIds.includes(id))).toEqual([]);
+      });
+
+      it("loads the documents a map of entries typed `unknown` or a string links to", async () => {
+        // A union naming `unknown` beside another type hands its holder a
+        // value where the other type matches, so the position is one the
+        // piece may read through. No pattern type lowers to such a union,
+        // so the link to the argument is rewritten to carry one.
+
+        const { first, holder, argument, linked } = await stoppedHolder(3);
+        {
+          const tx = first.edit();
+          holder.withTx(tx).setMetaRaw(
+            "argument",
+            {
+              "/": {
+                "link@1": {
+                  id: argument.id,
+                  overwrite: "redirect",
+                  path: [],
+                  schema: {
+                    type: "object",
+                    properties: {
+                      value: { type: "number" },
+                      held: {
+                        type: "object",
+                        additionalProperties: { type: ["unknown", "string"] },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            rawMetaWriteAuthorization,
+          );
+          expect((await tx.commit().settled).error).toBeUndefined();
+        }
+        await first.storageManager.synced();
+        const linkedIds = linked.map((piece) =>
+          piece.getAsNormalizedFullLink().id
+        );
+
+        const loads = await loadsWhileOpening(holder);
+
+        const loaded = new Set(
+          loads.map(({ id }) => id).filter((id) => linkedIds.includes(id)),
+        );
+        expect([...loaded].sort()).toEqual([...linkedIds].sort());
+      });
+
+      it("loads the argument document through no schema", async () => {
+        // The link to the argument carries the pattern's authored schema, and
+        // a load through it reads everything the argument's type reaches.
+
+        const { holder, argument } = await stoppedHolder(1);
+
+        const loads = await loadsWhileOpening(holder);
+
+        const ofArgument = loads.filter(({ id, path }) =>
+          id === argument.id && path.length === 0
+        );
+        expect(ofArgument.length).toBeGreaterThan(0);
+        expect(ofArgument.filter(({ schema }) => schema !== undefined))
+          .toEqual([]);
+      });
     });
 
     for (const recordsOrigin of [false, true]) {

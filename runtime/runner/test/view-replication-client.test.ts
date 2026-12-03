@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { spy, stub } from "@std/testing/mock";
 
 import { Identity } from "@commonfabric/identity";
@@ -7,6 +6,8 @@ import {
   resetServerExecutionConfig,
   setServerExecutionConfig,
 } from "@commonfabric/memory/v2";
+import { describe, it } from "@commonfabric/test-support/test";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 
 import type { Pattern } from "../src/builder/types.ts";
 import { COMPONENT_READ_CONTRACT_VERSION } from "../src/component-read-contract.ts";
@@ -21,6 +22,12 @@ import { LocalReadUnavailable } from "../src/storage/local-read-policy.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { viewNodeId } from "../src/view-replication.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
+
+// This file runs on the real clock because it drives a live ExecutorHost whose
+// consequence-flush deadline and idle park are real-time policies; auto-advance
+// would fire those timers as fast as they arm, which changes what the test
+// observes rather than speeding it up. The fixture waits on view-plan events.
+useRealClock();
 
 const signer = await Identity.fromPassphrase("view replication client");
 const space = signer.did();
@@ -567,6 +574,118 @@ describe("view replication client", () => {
       expect(
         replica.hasLocalDocumentCoverage?.(hidden.getAsNormalizedFullLink().id),
       ).toBe(false);
+    } finally {
+      cancel?.();
+      await host?.close();
+      await viewer?.dispose();
+      await author.dispose();
+      await server.close();
+      resetServerExecutionConfig();
+    }
+  });
+  it("lets go of the walk the serving loop's planner holds for a view as its session detaches", async () => {
+    const server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
+    const author = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: EmulatedStorageManager.connectTo(server, { as: signer }),
+    });
+    const service = await Identity.fromPassphrase(
+      "view replication release fixture",
+    );
+    let host: ExecutorHost | undefined;
+    let viewer: Runtime | undefined;
+    let cancel: (() => void) | undefined;
+    try {
+      const compiled = await author.patternManager.compilePattern({
+        main: "/main.tsx",
+        files: [{
+          name: "/main.tsx",
+          contents: `
+        import { computed, NAME, pattern, UI, Writable } from "commonfabric";
+        export default pattern<{ input: Writable<number> }>(({ input }) => {
+          const doubled = computed(() => input.get() * 2);
+          return { [NAME]: "Release test", [UI]: <cf-input $value={input}>{doubled}</cf-input> };
+        });
+      `,
+        }],
+      }, { space });
+      const input = author.getCell<number>(space, "release-input", undefined);
+      const result = author.getCell(
+        space,
+        "release-view",
+        compiled.resultSchema,
+      );
+      await author.editWithRetry((tx) => {
+        input.withTx(tx).set(3);
+        author.run(tx, compiled, { input }, result);
+      });
+      await result.pull();
+      await author.idle();
+      await author.storageManager.synced();
+      author.runner.stopAll();
+      // The end of each cycle of the serving loop settles the promise held
+      // from `cycleEnded()`.
+      let cycle = Promise.withResolvers<void>();
+      const cycleEnded = () => cycle.promise;
+      host = new ExecutorHost({
+        server,
+        serviceIdentity: service.did(),
+        createRuntime: () => {
+          const runtime = new Runtime({
+            apiUrl: new URL(import.meta.url),
+            storageManager: EmulatedStorageManager.connectTo(server, {
+              as: service,
+            }),
+            servingPosture: true,
+            experimental: { serverExecution: true },
+          });
+          return Promise.resolve({ runtime, dispose: () => runtime.dispose() });
+        },
+        policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
+        onWaveCycle: () => {
+          cycle.resolve();
+          cycle = Promise.withResolvers<void>();
+        },
+      });
+      viewer = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: EmulatedStorageManager.connectTo(server, {
+          as: signer,
+        }),
+        clientClass: "web",
+        experimental: { serverExecution: true, viewScopedReplication: true },
+      });
+      const root = viewer.getCellFromLink(result.getAsNormalizedFullLink());
+      await viewer.viewReplication.enable(space);
+      const planned = Promise.withResolvers<void>();
+      const stop = viewer.storageManager.open(space).replica
+        .subscribeViewPlans!((plans) => {
+          if (
+            plans.some((plan) =>
+              plan.id === "held-screen" && plan.generation > 0
+            )
+          ) planned.resolve();
+        });
+      cancel = await viewer.viewReplication.mount(root, "held-screen");
+      await planned.promise;
+      stop();
+      await viewer.idle();
+      const planner = () =>
+        host!.accessForTestingOnly.spaceServer(space)!.accessForTestingOnly
+          .viewPlanPublisher.accessForTestingOnly;
+      const kept = () => {
+        const { walkedViews, publishedViews } = planner();
+        return { walkedViews, publishedViews };
+      };
+      expect(kept()).toEqual({ walkedViews: 1, publishedViews: 1 });
+
+      // Closing the viewer's storage detaches its session, which keeps its
+      // views for a session that resumes. The detach commits nothing and
+      // changes no demand, so the walk goes at the detach itself, or, where
+      // a plan is under way at that moment, as that plan ends.
+      await viewer.storageManager.close();
+      if (planner().planning) await cycleEnded();
+      expect(kept()).toEqual({ walkedViews: 0, publishedViews: 1 });
     } finally {
       cancel?.();
       await host?.close();

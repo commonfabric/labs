@@ -4,7 +4,6 @@
  * names, and asks the server for a derived value with `pullFromServer()`.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
 import { createSession, Identity, type Session } from "@commonfabric/identity";
@@ -22,6 +21,12 @@ import {
   startServingMemoryServer,
 } from "@commonfabric/runner/executor/serving-memory-server.deno";
 import { EmulatedStorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 import {
   confirmServedInstantiate,
@@ -225,7 +230,7 @@ describe("served dispatch and read", () => {
   });
 
   describe("pullFromServer()", () => {
-    it("returns `true` once the value the server derives has arrived", async () => {
+    it("returns `settled` once the value the server derives has arrived", async () => {
       const { pieceId } = await instantiate();
       const sender = await clientPieces();
       const senderResult = await openResult(sender, pieceId);
@@ -261,7 +266,7 @@ describe("served dispatch and read", () => {
 
       release.resolve();
 
-      expect(await pulling).toBe(true);
+      expect(await pulling).toEqual({ outcome: "settled" });
       expect(upper.get()).toBe("ALICE");
     });
 
@@ -299,7 +304,9 @@ describe("served dispatch and read", () => {
       });
 
       try {
-        expect(await pullFromServer(reader.runtime, upper)).toBe(true);
+        expect(await pullFromServer(reader.runtime, upper)).toEqual({
+          outcome: "settled",
+        });
       } finally {
         selecting.restore();
         demanding.restore();
@@ -359,7 +366,9 @@ describe("served dispatch and read", () => {
       holding = true;
 
       try {
-        expect(await pullFromServer(reader.runtime, upper)).toBe(true);
+        expect(await pullFromServer(reader.runtime, upper)).toEqual({
+          outcome: "settled",
+        });
       } finally {
         idling.restore();
         listing.restore();
@@ -405,18 +414,20 @@ describe("served dispatch and read", () => {
       const upper = (await openResult(reader, pieceId))
         .key("upper" as never) as Cell<unknown>;
 
-      expect(await pullFromServer(reader.runtime, upper)).toBe(true);
+      expect(await pullFromServer(reader.runtime, upper)).toEqual({
+        outcome: "settled",
+      });
       expect(upper.get()).toBe("INITIAL");
     });
 
-    it("returns `true` for a value with nothing left to derive", async () => {
+    it("returns `settled` for a value with nothing left to derive", async () => {
       const { pieceId } = await instantiate();
       const reader = await clientPieces();
       const upper = (await openResult(reader, pieceId)).key("upper" as never);
       await pullFromServer(reader.runtime, upper as Cell<unknown>);
 
       expect(await pullFromServer(reader.runtime, upper as Cell<unknown>))
-        .toBe(true);
+        .toEqual({ outcome: "settled" });
       expect(upper.get()).toBe("INITIAL");
     });
 

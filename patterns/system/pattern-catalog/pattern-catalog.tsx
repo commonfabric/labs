@@ -93,6 +93,14 @@ export interface CatalogEntry {
   title: string;
   /** What the pattern does: the index's description. */
   blurb?: string;
+  /**
+   * Whether its author offers it to a person choosing what to place, on its
+   * own at the top of a loom. Every pattern is also a part other patterns
+   * may build from; one that is not standalone is only that. A host copies
+   * the index's answer onto every entry and never fills in its own; a caller
+   * reads an entry without it as not offered on its own.
+   */
+  standalone?: boolean;
   tags?: string[];
   quality?: CatalogQuality;
   /** When the version was published (ISO 8601). */
@@ -153,6 +161,13 @@ export interface CatalogPageRequest {
   text: string;
   /** A `next` from an earlier answer to the same text. */
   after?: string;
+  /**
+   * `true` asks only for entries that are `standalone`, as a person choosing
+   * what to place wants; blank text then asks for the default listing
+   * narrowed to them, answered to this caller only (`entries` stays whole).
+   * Without it a host answers with every entry, parts included.
+   */
+  standalone?: boolean;
   result: Writable<CatalogPage | null>;
 }
 
@@ -374,7 +389,7 @@ export const GetItButton = pattern<GetItButtonInput, GetItButtonOutput>(
       return blocked;
     });
     return {
-      [NAME]: computed(() => "Get it"),
+      [NAME]: "Get it",
       [UI]: (
         <cf-hstack
           gap="2"

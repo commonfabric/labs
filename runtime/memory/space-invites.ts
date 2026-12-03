@@ -7,6 +7,7 @@ import {
 } from "@commonfabric/bytes/base64url";
 import { isLoopbackHostname } from "@commonfabric/platform/loopback";
 import type { Capability } from "./acl.ts";
+import { SPACE_KIND_MAX_LENGTH } from "./v2/space-kind.ts";
 
 /**
  * The admission capabilities an invitation can grant, weakest first.
@@ -71,7 +72,10 @@ export type InviteLedgerRevision = { revision: number };
  * added after version one shipped, as `suggestedProfile` was: a service whose
  * response lacks the field refuses a create carrying `spaceName` or
  * `issuerName` with `invalid-request`, and has no `preview` operation, so a
- * client reads the field before it sends either.
+ * client reads the field before it sends either. `preview.maxKindLength`
+ * bounds the space kind an issuer may name the same way, and was added after
+ * the names: a service whose `preview` lacks it refuses a create carrying
+ * `spaceKind` with `invalid-request`, and shows no kind.
  */
 export const SPACE_INVITE_CAPABILITY = {
   version: 1,
@@ -79,7 +83,7 @@ export const SPACE_INVITE_CAPABILITY = {
   maxTtlSeconds: 30 * 24 * 60 * 60,
   access: INVITE_ACCESS,
   suggestedProfile: { maxNameLength: 128, maxPictureBytes: 64 * 1024 },
-  preview: { maxNameLength: 128 },
+  preview: { maxNameLength: 128, maxKindLength: SPACE_KIND_MAX_LENGTH },
 } as const;
 
 /**
@@ -167,8 +171,10 @@ export function isInvitePreviewName(value: unknown): value is string {
  * Issuance parameters, signed by a current explicit space owner. An
  * invitation that carries a `suggestedProfile` is for one person, so its
  * `maxUses` is 1. `spaceName` and `issuerName` are the names the issuer gives
- * the space and themself for the person opening the invitation to read before
- * they redeem it (see {@link InvitePreview}); any invitation may carry them.
+ * the space and themself, and `spaceKind` the kind it says the space is, a
+ * well-formed kind as `isSpaceKind()` judges one, for the person opening the
+ * invitation to read before they redeem it (see {@link InvitePreview}); any
+ * invitation may carry them.
  */
 export type CreateInvite = {
   inviteId: string;
@@ -179,19 +185,24 @@ export type CreateInvite = {
   suggestedProfile?: InviteProfileSuggestion;
   spaceName?: string;
   issuerName?: string;
+  spaceKind?: string;
 };
 
 /**
  * What the person holding an invitation's code may read before redeeming it:
- * the access it grants, the names its issuer gave the space and themself, and
- * the profile its issuer suggests for them, each while the service holds it.
- * The names are the issuer's claims, as the suggestion is; the service checks
- * only their form. A preview consumes no use and grants nothing.
+ * the access it grants, the names its issuer gave the space and themself, the
+ * kind its issuer says the space is, and the profile its issuer suggests for
+ * them, each while the service holds it. The names and the kind are the
+ * issuer's claims, as the suggestion is; the service checks only their form.
+ * A preview of an invitation made with no kind names none, and a reader that
+ * does not know the field passes over it. A preview consumes no use and grants
+ * nothing.
  */
 export type InvitePreview = {
   access: InviteAccess;
   spaceName?: string;
   issuerName?: string;
+  spaceKind?: string;
   suggestedProfile?: InviteProfileSuggestion;
 };
 

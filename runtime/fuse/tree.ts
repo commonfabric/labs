@@ -717,12 +717,11 @@ export class FsTree {
    */
   #sortCfcEntries(ino: bigint): void {
     if (!this.#unsortedCfcEntryDirectories.delete(ino)) return;
-    const node = this.#inodes.get(ino);
-    if (!node || node.kind !== "dir" || !node.cfc?.entries) return;
-    node.cfc.entries.entries.sort((left, right) =>
+    const annotation = this.#inodes.get(ino)?.cfc;
+    annotation?.entries?.entries.sort((left, right) =>
       left.nameDigest.localeCompare(right.nameDigest)
     );
-    this.#rebuildCfcEntryIndex(ino, node.cfc);
+    this.#rebuildCfcEntryIndex(ino, annotation);
   }
 
   /**

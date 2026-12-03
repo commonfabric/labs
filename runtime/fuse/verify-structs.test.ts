@@ -1,12 +1,14 @@
 /**
  * Compiles and runs `verify-structs.c` to validate that the hardcoded struct
  * offsets in `platform-linux.ts` are correct. It runs only on Linux, where
- * the libfuse3 headers are available.
+ * the libfuse3 headers are available. It compares the parts of each struct
+ * that the bindings use, and leaves out what a release adds after them.
  */
 
 import { fromFileUrl } from "@std/path";
+import { test } from "@commonfabric/test-support/test";
 
-Deno.test({
+test({
   name: "Linux struct offsets match C headers",
   ignore: Deno.build.os !== "linux",
   async fn() {
@@ -150,6 +152,10 @@ Deno.test({
       check("st_mode", values.get("stat_st_mode"), stat.mode);
       check("st_uid", values.get("stat_st_uid"), stat.uid);
       check("st_gid", values.get("stat_st_gid"), stat.gid);
+      check("st_ino", values.get("stat_st_ino"), 8);
+      const mtim = p.STAT_ST_MTIM_OFFSET;
+      check("st_atim", values.get("stat_st_atim"), mtim - 16);
+      check("st_ctim", values.get("stat_st_ctim"), mtim + 16);
 
       // fuse_entry_param
       check(
@@ -157,13 +163,24 @@ Deno.test({
         values.get("entry_param_size"),
         p.ENTRY_PARAM_SIZE,
       );
+      for (
+        const [member, offset] of [
+          ["ino", 0],
+          ["generation", 8],
+          ["attr", 16],
+          ["attr_timeout", 16 + p.STAT_SIZE],
+          ["entry_timeout", 24 + p.STAT_SIZE],
+        ] as const
+      ) {
+        check(
+          `entry_param ${member}`,
+          values.get(`entry_param_${member}`),
+          offset,
+        );
+      }
 
       // fuse_file_info
-      check(
-        "FUSE_FILE_INFO_SIZE",
-        values.get("file_info_size"),
-        p.FUSE_FILE_INFO_SIZE,
-      );
+      check("file_info_flags", values.get("file_info_flags"), 0);
       check("file_info_fh", values.get("file_info_fh"), p.FH_OFFSET);
 
       // fuse_args
@@ -172,22 +189,16 @@ Deno.test({
         values.get("fuse_args_size"),
         p.FUSE_ARGS_STRUCT_SIZE,
       );
+      check("fuse_args argc", values.get("fuse_args_argc"), 0);
+      check("fuse_args argv", values.get("fuse_args_argv"), 8);
+      check("fuse_args allocated", values.get("fuse_args_allocated"), 16);
 
-      // fuse_lowlevel_ops — verify key offsets
-      const opsOffsets = p.OPS_OFFSETS;
-      for (const [opName, expectedOffset] of Object.entries(opsOffsets)) {
-        const key = `ops_${opName}`;
-        const actual = values.get(key);
-        if (actual !== undefined) {
-          check(`OPS_OFFSETS.${opName}`, actual, expectedOffset);
-        }
-      }
-
-      // Verify ops struct is large enough
-      const actualOpsSize = values.get("ops_size")!;
-      if (actualOpsSize > p.OPS_SIZE) {
-        mismatches.push(
-          `OPS_SIZE too small: actual=${actualOpsSize}, configured=${p.OPS_SIZE}`,
+      // fuse_lowlevel_ops, whose end libfuse may add to
+      for (const [opName, expectedOffset] of Object.entries(p.OPS_OFFSETS)) {
+        check(
+          `OPS_OFFSETS.${opName}`,
+          values.get(`ops_${opName}`),
+          expectedOffset,
         );
       }
 

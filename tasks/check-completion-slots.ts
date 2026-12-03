@@ -71,6 +71,11 @@ export const NO_CANDIDATES = new Map<string, string>([
   ],
   ["index admit:did", "a DID being admitted; nothing here enumerates them"],
   [
+    "index allow-email:address",
+    "an email address an admin brings; cf index email-queue lists the waiting ones",
+  ],
+  ["index reject-email:address", "the same address, and the same source"],
+  [
     "index join:link",
     "an invite link pasted from elsewhere, and a secret: never offered",
   ],

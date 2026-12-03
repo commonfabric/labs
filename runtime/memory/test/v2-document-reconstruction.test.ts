@@ -15,7 +15,6 @@
  * patch row a rebuild applies.
  */
 
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 
@@ -30,6 +29,7 @@ import {
   read,
 } from "../v2/engine.ts";
 import { SYNC_SCHEMA_REF_PREFIX } from "../v2/sync-schema-ref.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 /** The one document every test here installs and then patches. */
 const ENTITY = "of:doc";
@@ -148,6 +148,7 @@ describe("v2 document reconstruction", () => {
       installThenPatch(engine);
       const resident = documentCacheDiagnostics(engine).patchReplays;
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       read(engine, { id: ENTITY } as never);
 
       expect(documentCacheDiagnostics(engine).patchReplays - resident).toBe(
@@ -165,6 +166,7 @@ describe("v2 document reconstruction", () => {
     await withEngine((engine) => {
       installThenPatch(engine);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       const floors: unknown[] = [];
       const statement = engine.statement("selectLatestBase");
       const get = statement.get;
@@ -202,6 +204,7 @@ describe("v2 document reconstruction", () => {
         }]),
       } as never);
       evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+      engine.heldDocuments.clear();
       floors.length = 0;
       const rebased = read(engine, { id: ENTITY });
       expect(rebased?.value).toEqual({ rows: [], n: -1, m: 1 });

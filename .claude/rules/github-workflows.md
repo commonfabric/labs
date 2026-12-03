@@ -98,7 +98,7 @@ continuous integration runs the lanes" in `docs/development/test-selection.md`.
 The lanes ship the records. Each lane gathers and marks its batches' records
 itself and ends with a `📤 Ship test records` step using the
 `./.github/actions/test-records-ship` composite action, `if: always()`, with no
-`variant` and no `junit` input. The contract is `docs/specs/test-records.md`.
+`variant` input. The contract is `docs/specs/test-records.md`.
 
 No workflow step records a test by hand. A step that wraps a command in `deno
 task run-recorded <kind> <scope> <name>` records one of two things. Either it
@@ -112,9 +112,10 @@ commit in the same order records nothing: no spool directory, no
 `run-recorded` wrapper, no ship step. Recording there would file each of those
 tests twice against one commit. A run under another shuffle seed is recorded,
 which is why the relay follows the Tomorrow's Test Order workflow.
-The Dashboard workflow's tests job is the one such job, and the test-records
-relay (`.github/workflows/test-records-relay.yml`) does not follow that
-workflow.
+The Dashboard workflow's tests job is such a job, as is the one of the FUSE on
+Linux workflow, which runs tests of `workspace-unit` again on each of several
+Linux distributions. The test-records relay
+(`.github/workflows/test-records-relay.yml`) follows neither workflow.
 
 A check that nothing can be asked to run records nothing either.
 `docs/specs/test-records.md` under "Recording" holds the criterion. Two checks

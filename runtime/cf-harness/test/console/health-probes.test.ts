@@ -1,4 +1,3 @@
-import { describe, it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { expect } from "@std/expect";
 import { PatternIndexClient } from "@commonfabric/pattern-index/client";
@@ -6,6 +5,7 @@ import { Identity } from "@commonfabric/identity";
 import {
   askCfcVmStatus,
   CFC_VM_STATUS_BOUND_MS,
+  consoleCodexAuthHealthProbe,
   type ConsolePathReading,
   consolePatternIndexHealthProbes,
   type ConsolePolicyReading,
@@ -18,7 +18,9 @@ import {
   touchCfcVmDaemon,
 } from "../../console/health-probes.ts";
 import type { RunscSandboxConfig } from "../../src/sandbox/runsc.ts";
+import type { HarnessCredentialStatus } from "../../src/auth/types.ts";
 import type { CfcEnforcementMode } from "@commonfabric/runner/cfc";
+import { describe, it } from "@commonfabric/test-support/test";
 import { join } from "@std/path";
 import { ConsoleHealth } from "../../console/health.ts";
 
@@ -1766,6 +1768,57 @@ describe("health-probes", () => {
       expect(rows.map((row) => row.state)).toEqual(["unknown", "unknown"]);
       expect(rows.every((row) => row.reason?.includes("HTTP 503"))).toBe(true);
       expect(JSON.stringify(rows)).not.toContain("private diagnostic");
+    });
+  });
+
+  describe("consoleCodexAuthHealthProbe()", () => {
+    /** The Model Authentication row once `read` has been observed. */
+    const observed = async (read: () => Promise<HarnessCredentialStatus>) => {
+      const health = new ConsoleHealth([], [
+        consoleCodexAuthHealthProbe(read, "/home/.cf-harness/auth.json"),
+      ]);
+      await health.refresh();
+      return health.snapshot().rows;
+    };
+
+    it("reports a credential that must be reconnected as failed, naming why", async () => {
+      expect(
+        await observed(() =>
+          Promise.resolve({
+            providerId: "openai-codex",
+            status: "reconnect-required",
+            refreshHealth: "reconnect-required",
+            reason: "revoked",
+          })
+        ),
+      ).toEqual([{
+        id: "model.auth",
+        group: "model",
+        label: "Model Authentication",
+        source: "harness credential store",
+        detail: "/home/.cf-harness/auth.json",
+        state: "failed",
+        checkedAt: expect.any(String),
+        value: "cf-harness-local-store reconnect-required",
+        reason:
+          "The stored Codex credential must be reconnected (revoked), so the console refuses each task.",
+        remedy:
+          "Run `cf-harness auth login openai-codex`; the next task uses the credential without a restart.",
+      }]);
+    });
+
+    it("leaves the row unknown when the store cannot be read", async () => {
+      expect(
+        await observed(() =>
+          Promise.reject(new Error("credential store file must be private"))
+        ),
+      ).toMatchObject([{
+        id: "model.auth",
+        state: "unknown",
+        value: "not verified",
+        reason:
+          "The credential store could not be read: credential store file must be private",
+      }]);
     });
   });
 });

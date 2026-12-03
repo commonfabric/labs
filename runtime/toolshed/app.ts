@@ -9,7 +9,6 @@ import aiVoice from "@/routes/ai/voice/voice.index.ts";
 import linkPreview from "@/routes/link-preview/link-preview.index.ts";
 import agentToolsWebSearch from "@/routes/agent-tools/web-search/web-search.index.ts";
 import agentToolsWebRead from "@/routes/agent-tools/web-read/web-read.index.ts";
-import plaidOAuth from "@/routes/integrations/plaid-oauth/plaid-oauth.index.ts";
 import { buildProviderRouters } from "@/routes/integrations/provider-registry.ts";
 import memory from "@/routes/storage/memory/memory.index.ts";
 import memoryDump from "@/routes/storage/memory/memory-dump.index.ts";
@@ -34,7 +33,7 @@ const app = createApp();
 
 configureOpenAPI(app);
 
-// Static routes (non-OAuth2, plus non-standard OAuth like Plaid)
+// Static routes (non-OAuth2)
 const routes = [
   health,
   telemetry,
@@ -44,7 +43,6 @@ const routes = [
   linkPreview,
   agentToolsWebSearch,
   agentToolsWebRead,
-  plaidOAuth,
   memory,
   memoryDump,
   blobs,

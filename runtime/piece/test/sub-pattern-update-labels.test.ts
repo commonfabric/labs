@@ -11,7 +11,6 @@
  * entry at an update that sets the sub-pattern up again without reading it.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { FabricValue } from "@commonfabric/data-model";
 import { createSession, Identity, type Session } from "@commonfabric/identity";
@@ -32,6 +31,12 @@ import {
   StorageManager,
 } from "@commonfabric/runner/storage/cache.deno";
 import { cfcLabelViewForResolvedCell } from "@commonfabric/runner/cfc";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { readStoredCfcMetadata } from "../../runner/src/cfc/metadata.ts";
 import {
   SEED_ENVELOPE_SCHEMA_HASH,
@@ -749,6 +754,9 @@ describe("sub-pattern-update-labels", () => {
       });
       await pieces.ready;
       const cell = (await pieces.get(pieceId, false)).getCell();
+      // The readers of this cell read the piece's result where it sits,
+      // which `get()` does not load.
+      await cell.sync();
       await pullFromServer(runtime, cell.key("$UI"));
       const view = cell.key("$UI").resolveAsCell();
       await runtime.getCellFromLink({
@@ -845,6 +853,9 @@ describe("sub-pattern-update-labels", () => {
             deferSpaceCellSync: true,
           });
           const piece = await pieces.get(created.pieceId, false);
+          // The stamp reads the labels under the piece's `secret`, which
+          // `get()` does not load.
+          await piece.getCell().sync();
           await plantStamp(runtime, piece.getCell(), view);
         },
       });

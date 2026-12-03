@@ -2971,7 +2971,6 @@ interface CFGoogleOAuthElement extends CFHTMLElement {}
 interface CFOAuthElement extends CFHTMLElement {}
 interface CFCanvasElement extends CFHTMLElement {}
 interface CFDraggableElement extends CFHTMLElement {}
-interface CFPlaidLinkElement extends CFHTMLElement {}
 interface CFPieceElement extends CFHTMLElement {}
 interface CFIFrameElement extends CFHTMLElement {}
 interface CFVoiceInputElement extends CFHTMLElement {}
@@ -3063,11 +3062,6 @@ interface CFCanvasAttributes<T> extends CFHTMLAttributes<T> {
   "width"?: string | number;
   "height"?: string | number;
   "oncf-canvas-click"?: EventHandler<any>;
-}
-
-interface CFPlaidLinkAttributes<T> extends CFHTMLAttributes<T> {
-  "$auth"?: any;
-  "products"?: string[];
 }
 
 interface CFGoogleOAuthAttributes<T> extends CFHTMLAttributes<T> {
@@ -3943,8 +3937,6 @@ interface CFCheckboxAttributes<T> extends CFHTMLAttributes<T> {
   "checked"?: boolean;
   "disabled"?: boolean;
   "indeterminate"?: boolean;
-  "name"?: string;
-  "value"?: string;
   "oncf-change"?: EventHandler<any>;
 }
 
@@ -4282,8 +4274,6 @@ interface CFSwitchAttributes<T> extends CFHTMLAttributes<T> {
   "checked"?: boolean | CellLike<boolean>;
   "$checked"?: CellLike<boolean>;
   "disabled"?: boolean | CellLike<boolean>;
-  "name"?: string | CellLike<string>;
-  "value"?: string | CellLike<string>;
   "oncf-change"?: EventHandler<{ checked: boolean }>;
 }
 
@@ -4317,7 +4307,6 @@ interface CFRadioAttributes<T> extends CFHTMLAttributes<T> {
   "checked"?: boolean | CellLike<boolean>;
   "disabled"?: boolean | CellLike<boolean>;
   "value"?: string | CellLike<string>;
-  "name"?: string | CellLike<string>;
   "oncf-change"?: EventHandler<{ checked: boolean; value: string }>;
 }
 
@@ -4408,6 +4397,11 @@ interface CFBadgeAttributes<T> extends CFHTMLAttributes<T> {
 interface CFAvatarAttributes<T> extends CFHTMLAttributes<T> {
   /** The bytes of a raster image, such as a profile's picture. */
   "bytes"?: FabricBytes | CellLike<FabricBytes | undefined>;
+  /** A blob holding the image, by its space and id, where there are no
+   * `bytes`. */
+  "blob"?:
+    | { space: string; id: string }
+    | CellLike<{ space: string; id: string } | undefined>;
   "src"?: string | CellLike<string>;
   "name"?: string | CellLike<string>;
   "alt"?: string | CellLike<string>;
@@ -4417,8 +4411,12 @@ interface CFAvatarAttributes<T> extends CFHTMLAttributes<T> {
 
 interface CFAvatarInputAttributes<T> extends CFHTMLAttributes<T> {
   "disabled"?: boolean | CellLike<boolean>;
-  /** Fired with the picked image, scaled down to avatar size. */
-  "oncf-change"?: EventHandler<{ bytes: FabricBytes }>;
+  /** Fired with the picked image, scaled down to avatar size: its bytes, and
+   * the blob they are stored in, in the blob store of the space it is shown
+   * in. */
+  "oncf-change"?: EventHandler<
+    { bytes: FabricBytes; blob: { space: string; id: string } }
+  >;
   "oncf-error"?: EventHandler<{ message: string }>;
 }
 
@@ -5456,10 +5454,6 @@ declare global {
       "cf-oauth": CFDOM.DetailedHTMLProps<
         CFOAuthAttributes<CFOAuthElement>,
         CFOAuthElement
-      >;
-      "cf-plaid-link": CFDOM.DetailedHTMLProps<
-        CFPlaidLinkAttributes<CFPlaidLinkElement>,
-        CFPlaidLinkElement
       >;
       "cf-webhook": CFDOM.DetailedHTMLProps<
         CFWebhookAttributes<CFWebhookElement>,

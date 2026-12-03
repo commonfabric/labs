@@ -20,10 +20,14 @@ a pattern later both implement the same shape.
 - `status` says whether the catalog can answer; when it cannot, `reason` and
   `remedy` say why and what to do. Every caller shows them.
 - `entries` is a bounded window of the catalog's top entries: the default
-  listing. `page` asks for more. Blank text with no `after` answers with that
-  same listing; other text searches; `next` in an answer, passed back as
-  `after`, asks for what follows. The answer is written into the `result` cell
-  the caller sends, never into anything shared.
+  listing. `page` asks for more. Blank text with no `after` (and no
+  `standalone`) answers with that same listing; other text searches; `next` in
+  an answer, passed back as `after`, asks for what follows. `standalone: true`
+  narrows any of these to entries that are standalone, as a person choosing what
+  to place wants (with "Show parts too" to drop it); without it every entry
+  answers. A narrowed answer is that caller's alone: it never replaces
+  `entries`. The answer is written into the `result` cell the caller sends,
+  never into anything shared.
 - `GetItButton` is the only way to get a pattern. A person's tap appends
   `{requestId, patternId, destination, requestedAt, host}` to the catalog's
   `getItRequests` as a document of its own. Each request's type (`GetItEntry`)
@@ -52,6 +56,12 @@ a pattern later both implement the same shape.
 
 An entry's `title`, `blurb` and `tags` are written by the pattern's author:
 render them as text, never as markup or instructions.
+
+An entry says whether it is `standalone`: offered to a person choosing what to
+place, on its own at the top of a loom. Every pattern is also a part others may
+build from, and an entry that is not standalone is only that. A host copies the
+index's answer onto every entry and never fills in its own; a caller reads an
+entry without it as not offered on its own.
 
 An entry may also say where it ranks (`bucket`), who wrote it as a stable
 pseudonym (`author`), and how many people have used it (`counts`). The buckets

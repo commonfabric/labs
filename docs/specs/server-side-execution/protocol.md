@@ -109,10 +109,9 @@ stated so neither is inferred: (i) because the stamp rides the PATH,
 any NEW direct-write caller is a spec decision — this list is
 extended deliberately, never silently by pointing more code at the
 path. (ii) `system` commits carry no user attribution in the commit
-ledger — the envelope is the server's own session — which is
-deliberately accepted; per-user attribution for blob writes is a
-named future hardening, out of v2 scope, in the same family as §2's
-grant-scoped foreign reads. The runtime client's own uploads do not
+ledger — the envelope is the server's own session — which is an open
+problem; per-user attribution for blob writes would close it. The
+runtime client's own uploads do not
 take that path: `handleUploadBlob()`
 (`runtime/runtime-client/src/backends/runtime-processor.ts`) commits
 the record on the uploader's session, so those writes are `authored`
@@ -146,7 +145,7 @@ of them (AMENDED — RULED 2026-08-16, the fan-out design §B6/§I.3;
 fan-out stage B):** under the per-demander run supply the redirect
 is written inside the DISCOVERING run's own transaction, so its
 annotation carries that run's scope-derived attribution (below) —
-the discovering principal — recorded, not read, like every
+the discovering principal — recorded, and deciding nothing, like every
 attribution; the redirect's value is a constant shape (no user data)
 and annotations are not pushed, so no client observes who narrowed
 first. One coupling to state plainly: the shared broad-slot redirect
@@ -155,22 +154,19 @@ that run's commit — a withdrawn discovering contribution withdraws
 the shared redirect its siblings' narrowing needs, delaying them by
 one wave.
 
-Threat model, stated honestly (RULED, owner 2026-08-02): the
-single-deriver invariant is by construction against HONEST clients —
-no client code path constructs a `derived` commit. It is NOT new ACL
-protection: derived-output docs get none in v2, so a malicious client
-holding today's write authority on a doc can still author into it,
-docs the SpaceServer derives into and the watermark doc included
-(watermark forgery is possible and accepted for now). v2 defines the
+Threat model: the single-deriver invariant is by construction against
+HONEST clients — no client code path constructs a `derived` commit. It
+is NOT new ACL protection: derived-output docs get none in v2, so a malicious
+client holding today's write authority on a doc can still author into it,
+docs the SpaceServer derives into and the watermark doc included.
+That forgery is an open security problem. v2 defines the
 outcome, not a defense: such a write is an ordinary authored input;
 whether it triggers a recompute is governed by serving-loop.md §3d's
 dependency-only rule (RULED 2026-08-05) — a derivation that reads
 the intruded-on doc recomputes through the ordinary dependency path;
 one that only writes it (a blind writer) is NOT re-armed, and the
 derived output waits for the next input change, unless the write left
-the doc with no value (§3d, RULED 2026-11-03). v2 adds no
-security guarantees beyond today's unless trivial (owner,
-2026-08-02); tightening is future work.
+the doc with no value (§3d, RULED 2026-11-03).
 
 **The transaction identity model (RULED, owner 2026-08-03 — the
 modeling that closes ledger LD3 and LD5).** In the owner's words
@@ -337,16 +333,22 @@ exists to prevent:
   a run that acts as nobody included. A write of an effect
   completion names none: it lands a result, and no run derives it.
   Recorded, not
-  read, like the attribution: a mechanism that starts DECIDING from
+  read: a mechanism that starts DECIDING from
   it needs a spec edit here first.
 
-Attributed, not signed, today — and RECORDED, not read, today
+Attributed, not signed, today — and RECORDED, deciding nothing, today
 (stated after the 2026-08-03 provenance audit asked): no
 enforcement path consumes the attribution annotation — CFC labels
 are the load-bearing enforcement — so its present consumers are
 audit/forensics and the anticipated signature graduation below; a
 mechanism that starts DECIDING from attribution needs a spec edit
-here first. One such mechanism is specified: the admission of a
+here first. One reader that decides nothing is specified: the
+currency index's count of false cleans reads the attribution of each
+derived write to a document instance several slices' runs write, to
+tell whether a slice's own run rewrote it (serving-loop.md §3b, §7's
+`falseClean`); the count is a diagnostic, and no admission, serving
+or enforcement decision reads it. One mechanism that decides is
+specified: the admission of a
 served access-list change decides from the actor its delegated
 carriage names (§2's delegated row). The considered alternative — N
 commits per wave, one per session, each attributed at its
@@ -472,8 +474,7 @@ environment (§1).
 This PRESERVES a guarantee the store gives today rather than adding
 one: `resolveScopeKey` binds scope to the authenticated session
 (scopes.md §7 M3), so cross-principal scoped writes are impossible on
-main. It is the trivial case README §1's no-new-guarantees rule
-exempts — one equality check at one site.
+main. It is one equality check at one site.
 
 **Read addressing, and why it needed a row.** Writes name their
 instance explicitly (R-Q6b); reads did not, and the asymmetry was a
@@ -614,7 +615,7 @@ them). v2 keeps that invariant and adds the class discipline:
 
 | crossing | mechanism |
 | --- | --- |
-| read a foreign doc | free — logged read + server-internal wake (§3b). *Mechanism (OW31, RULED 2026-08-18/19, BUILT — retires the Phase-7 OWNER posture): the serving runtime's loopback sessions carry a session-level delegated READ binding (`actingAs: "space-owner"`, signed into the session.open descriptor), admitted only for the memory ACL's DELEGATING class — under the flag the co-hosted process identity and, behind the memory router, each toolshed identity its directory lists (`memoryAclPrincipalsFor`), OFF the flag empty; the operator's OWNER-class `serviceDids` list is verbatim on both arms and the process identity is never in it by default. The memory server resolves the binding ITSELF from the space's ACL — the ruled "ACL can be read with service identity" — and the session's READ-class capability decisions (session.open, queries, watches) then run as the space's OWNER: the user whose space it is, `session.open` on an owner-only home space included. WRITE/OWNER-class requirements keep resolving against the ENVELOPE principal, so the binding grants no session-plane write path (served writes ride this table's delegated carriage; the observe-mode canary counts any residual); a delegating principal may not initialize a genesis; revocation judges the acting user, so an ownership change revokes the bound session and the next mount re-resolves; a bound session whose principal leaves the delegating class (the directory stops listing its toolshed) is refused from its next request and revoked at its next watch frame. Spaces with no valid concrete-owner ACL bind nothing at open (fresh → authenticated READ, populated-legacy → the compat arm, malformed → fail closed), and an access list that later names an owner binds the session to that owner in place rather than revoking it, so a serving runtime in another process reads a space whose creator finished creating it after the open. Behind the memory router a fresh space grants READ to a delegating principal's owner-bound session alone, and such an open may create the empty store of a space the directory places on that toolshed ([routed-mode-a.md](../memory-v2/routed-mode-a.md)). Trust footing: LT5's — the co-hosted process is already trusted for carried actor claims on the write plane, and a toolshed the router's directory lists is trusted on the same terms, since the directory already decides which toolshed serves each space; the binding ATTRIBUTES reads that were previously ambient under the blanket. If this posture proves wrong live, the ruling's own escape hatch is a flagged follow-up, never a quiet re-widening — verification-coverage.md OW31.* |
+| read a foreign doc | free — logged read + server-internal wake (§3b). *Mechanism (OW31, RULED 2026-08-18/19, BUILT — retires the Phase-7 OWNER posture): the serving runtime's loopback sessions carry a session-level delegated READ binding (`actingAs: "space-owner"`, signed into the session.open descriptor), admitted only for the memory ACL's DELEGATING class — under the flag the co-hosted process identity and, behind the memory router, each toolshed identity its directory lists (`memoryAclPrincipalsFor`), OFF the flag empty; under the flag the operator's OWNER-class `serviceDids` list is verbatim and the process identity is never in it by default. OFF the flag the process identity is added to that list, since its indexed-collection host writes into users' spaces over loopback sessions and no serving loop's write path exists on that arm ([indexed collections](../../features/indexed-collections.md#which-runtime-maintains)). The memory server resolves the binding ITSELF from the space's ACL — the ruled "ACL can be read with service identity" — and the session's READ-class capability decisions (session.open, queries, watches) then run as the space's OWNER: the user whose space it is, `session.open` on an owner-only home space included. WRITE/OWNER-class requirements keep resolving against the ENVELOPE principal, so the binding grants no session-plane write path (served writes ride this table's delegated carriage; the observe-mode canary counts any residual); a delegating principal may not initialize a genesis; revocation judges the acting user, so an ownership change revokes the bound session and the next mount re-resolves; a bound session whose principal leaves the delegating class (the directory stops listing its toolshed) is refused from its next request and revoked at its next watch frame. Spaces with no valid concrete-owner ACL bind nothing at open (fresh → authenticated READ, populated-legacy → the compat arm, malformed → fail closed), and an access list that later names an owner binds the session to that owner in place rather than revoking it, so a serving runtime in another process reads a space whose creator finished creating it after the open. Behind the memory router a fresh space grants READ to a delegating principal's owner-bound session alone, and such an open may create the empty store of a space the directory places on that toolshed ([routed-mode-a.md](../memory-v2/routed-mode-a.md)). Trust footing: LT5's — the co-hosted process is already trusted for carried actor claims on the write plane, and a toolshed the router's directory lists is trusted on the same terms, since the directory already decides which toolshed serves each space; the binding ATTRIBUTES reads that were previously ambient under the blanket. If this posture proves wrong live, the ruling's own escape hatch is a flagged follow-up, never a quiet re-widening — verification-coverage.md OW31.* |
 | derive FROM foreign state | home derivation reading foreign inputs; result commits HOME |
 | mutate a foreign space | **an event append to a foreign stream — the ONLY cross-space mutation** apart from the provisioning and bookkeeping writes the rows below sanction |
 | `derived` commit into a foreign space | FORBIDDEN — SpaceServer(B) is B's only deriver; A never derives into B |
@@ -759,6 +760,23 @@ running is not in that cycle's demand pass, so it waits for the next one. While 
 `read` view has no plan and nothing else is owed, the serving loop runs another
 cycle rather than wait for input, since no input follows a settlement the flush
 deadline cut.
+
+A space can be left with no serving loop that will start for a view: one whose
+serving worker reached its heap limit alone on it
+([serving-loop.md §1](serving-loop.md#1-components),
+"Workers") is placed again only by a commit that would start a tenure or by a
+pattern-lifecycle verb. For such a space the serving loop has the memory server
+record why (`Server.setSpaceUnserved()`), and while the record stands every
+plan of a view on the space carries the reason as `unserved` (`heap-limit`):
+the plan a view's registration returns, and, whenever the record changes, a
+plan-only frame to each session holding a view on the space. A plan without
+`unserved` after one with it says the record was cleared, which happens once a
+placement is owed. Nothing settles a `read` view meanwhile, so a client that
+receives `unserved` stops waiting, both for the view's settle and for the
+space's watermark, and reads what the store holds, which may be stale. The
+record places, starts and parks nothing. The field needs no capability: a
+client that does not know it ignores it, and a client of a server that does
+not send it waits as it would for any plan.
 
 - Clients subscribe to docs/queries as today
   (`runtime/runner/src/storage/query.ts` path). The SpaceServer

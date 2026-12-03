@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
+import { basename, dirname } from "@std/path";
 
 import { darwinLibfusePaths, LINUX_LIBFUSE_PATHS } from "../library-paths.ts";
 import darwinPlatform, {
@@ -16,6 +16,12 @@ import {
   getPlatform,
   readCString,
 } from "../platform.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 /** A pointer standing for the native object named `id`. */
 function pointer(id: number): Deno.PointerObject {
@@ -85,6 +91,9 @@ function fakeLinuxLib(calls: string[], results: SessionResults = {}): LinuxLib {
         );
         return results.mountResult ?? 0;
       },
+      fuse_session_exit: (session) => {
+        calls.push(`exit ${pointerId(session)}`);
+      },
       fuse_session_unmount: (session) => {
         calls.push(`unmount ${pointerId(session)}`);
       },
@@ -143,6 +152,20 @@ describe("fuse-platforms", () => {
     console.log = originalLog;
   });
 
+  describe("LINUX_LIBFUSE_PATHS", () => {
+    it("names each directory's library by binary interface, newest first", () => {
+      const directories = Map.groupBy(LINUX_LIBFUSE_PATHS, dirname);
+
+      expect(directories.size).toBeGreaterThan(0);
+      for (const paths of directories.values()) {
+        expect(paths.map((path) => basename(path))).toEqual([
+          "libfuse3.so.4",
+          "libfuse3.so.3",
+        ]);
+      }
+    });
+  });
+
   describe("openLinuxFuse()", () => {
     it("loads the first libfuse3 that opens and says which", () => {
       const tried: string[] = [];
@@ -168,9 +191,9 @@ describe("fuse-platforms", () => {
       ).toThrow(
         new Error(
           "Could not open libfuse3. Install it with:\n" +
-            "  sudo apt-get install libfuse3-dev fuse3   # Debian/Ubuntu\n" +
-            "  sudo dnf install fuse3-devel fuse3         # Fedora/RHEL\n" +
-            "  sudo pacman -S fuse3                       # Arch\n" +
+            "  sudo apt-get install fuse3   # Debian/Ubuntu\n" +
+            "  sudo dnf install fuse3       # Fedora/RHEL\n" +
+            "  sudo pacman -S fuse3         # Arch\n" +
             "Tried:\n" +
             LINUX_LIBFUSE_PATHS.map((path) => `  ${path}: Error: no ${path}`)
               .join("\n"),
@@ -186,7 +209,7 @@ describe("fuse-platforms", () => {
         mountpoint,
         new ArrayBuffer(24),
         new ArrayBuffer(8),
-        352n,
+        BigInt(linuxPlatform.OPS_SIZE),
       );
       fuse.unmount(handle, mountpoint);
       fuse.cleanup(handle, mountpoint, true);
@@ -195,8 +218,9 @@ describe("fuse-platforms", () => {
       expect(pointerId(handle.session)).toBe(7);
       expect(handle.notifyTarget).toBe(handle.session);
       expect(calls).toEqual([
-        "new ops=352",
+        `new ops=${linuxPlatform.OPS_SIZE}`,
         "mount 7 /mnt/cf\0",
+        "exit 7",
         "unmount 7",
         "destroy 7",
         "unmount 7",
@@ -213,17 +237,22 @@ describe("fuse-platforms", () => {
           mountpoint,
           new ArrayBuffer(24),
           new ArrayBuffer(8),
-          352n,
+          BigInt(linuxPlatform.OPS_SIZE),
         )
       ).toThrow(new Error("fuse_session_new failed"));
       expect(() =>
         openLinuxFuse(() => fakeLinuxLib(unmountable, { mountResult: -1 }))
-          .mount(mountpoint, new ArrayBuffer(24), new ArrayBuffer(8), 352n)
+          .mount(
+            mountpoint,
+            new ArrayBuffer(24),
+            new ArrayBuffer(8),
+            BigInt(linuxPlatform.OPS_SIZE),
+          )
       ).toThrow(
         "fuse_session_mount failed (rc=-1). Is the mountpoint valid?",
       );
 
-      expect(noSession).toEqual(["new ops=352"]);
+      expect(noSession).toEqual([`new ops=${linuxPlatform.OPS_SIZE}`]);
       expect(unmountable.at(-1)).toBe("destroy 7");
     });
   });
@@ -325,7 +354,7 @@ describe("fuse-platforms", () => {
   ) {
     describe(`the ${name} struct helpers`, () => {
       it("write a file handle into a `fuse_file_info` and read it back with the open flags", () => {
-        const info = new Uint8Array(platform.FUSE_FILE_INFO_SIZE);
+        const info = new Uint8Array(platform.FH_OFFSET + 16).fill(0xff);
         new DataView(info.buffer).setInt32(0, 0o2, true);
         const at = Deno.UnsafePointer.of(info);
 
@@ -338,6 +367,25 @@ describe("fuse-platforms", () => {
         expect(
           new DataView(info.buffer).getBigUint64(platform.FH_OFFSET, true),
         ).toBe(0x1234_5678_9abcn);
+      });
+
+      it("leave the members around a file handle as they were", () => {
+        const info = new Uint8Array(platform.FH_OFFSET + 16).fill(0xff);
+        const after = info.slice().fill(
+          0,
+          platform.FH_OFFSET,
+          platform.FH_OFFSET + 8,
+        );
+
+        platform.writeFileInfo(Deno.UnsafePointer.of(info), 0n);
+
+        expect(info).toEqual(after);
+      });
+
+      it("give the operation table room for every operation it places", () => {
+        for (const offset of Object.values(platform.OPS_OFFSETS)) {
+          expect(offset + 8).toBeLessThanOrEqual(platform.OPS_SIZE);
+        }
       });
 
       it("read no file info from a null pointer and write nothing to one", () => {

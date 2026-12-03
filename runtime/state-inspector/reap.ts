@@ -10,6 +10,7 @@
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isDeletionTombstone } from "@commonfabric/memory/acl";
+import { aclIdCondition } from "@commonfabric/memory/v2/acl-heads";
 
 import type { CompactionCheck, StoreVerification } from "./compaction.ts";
 import { openSpace } from "./db.ts";
@@ -110,8 +111,8 @@ export function verifyReap(
        JOIN against.revision r ON r.branch = h.branch AND r.id = h.id
          AND r.scope_key = h.scope_key AND r.seq = h.seq
          AND r.op_index = h.op_index
-       WHERE h.branch = '' AND h.scope_key = 'space' AND h.id LIKE 'of:did:%'
-         AND h.op = 'set'`,
+       WHERE h.branch = '' AND h.scope_key = 'space'
+         AND ${aclIdCondition("h.id")} AND h.op = 'set'`,
     );
     let tombstone = false;
     try {

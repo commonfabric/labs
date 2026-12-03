@@ -18,7 +18,12 @@
  */
 
 import type { FabricValue } from "@commonfabric/data-model";
-import { decodedLinkOf } from "@commonfabric/state-inspector";
+import { readAclHeads } from "@commonfabric/memory/v2/acl-heads";
+import {
+  decodedLinkOf,
+  type SpaceDb,
+  tableNames,
+} from "@commonfabric/state-inspector";
 
 /**
  * The entity a piece's `argument` link points at, or undefined.
@@ -36,4 +41,17 @@ export function argumentIdOf(
   document: Record<string, FabricValue>,
 ): string | undefined {
   return decodedLinkOf(document.argument)?.id;
+}
+
+/**
+ * The spaces whose access-control documents the store `space` holds: the
+ * DID out of each `of:<did>` document id the store's heads name on its
+ * default branch. The memory server writes a space's access-control document
+ * into that space's store and no other, so this is the store's own record of
+ * which space it is, where the space has such a document. A store with no
+ * `head` table holds no heads to read, and returns none.
+ */
+export function aclSpacesOf(space: SpaceDb): string[] {
+  if (!tableNames(space.db).includes("head")) return [];
+  return readAclHeads(space.db).map((head) => head.id.slice("of:".length));
 }

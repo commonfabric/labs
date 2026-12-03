@@ -6,8 +6,6 @@ import {
 import { stampExternalIngest } from "@commonfabric/runner/cfc";
 import { sha256 } from "@commonfabric/content-hash";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
-import { cloneIfNecessary } from "@commonfabric/data-model";
-import type { FabricValue } from "@commonfabric/api";
 
 /**
  * The one durable-write path for the fabric's external-ingest edges. An outside
@@ -15,12 +13,9 @@ import type { FabricValue } from "@commonfabric/api";
  * marks every value it writes with an unforgeable `ExternalIngest` provenance
  * stamp.
  *
- * This replaces the per-route, hand-rolled durable-write blocks
- * (`oauth2-common.utils.ts` persistTokens/clearAuthData, the divergent
- * non-retry `plaid-oauth.utils.ts` saveAuthData) with a single governed write.
  * `custodyIngest.*` adds the provenance mark for the ingest edges; `durableSet`
- * / `durableUpdate` are the same governed write for operator actions that are
- * NOT ingest (clearing tokens, removing an item), which must not carry the mark.
+ * is the same governed write for operator actions that are NOT ingest (clearing
+ * tokens), which must not carry the mark.
  *
  * NOT yet migrated: the webhook path still hand-rolls its own fire-and-forget
  * `sendToStream` (a transient, unmarked overwrite — see `webhooks.utils.ts`).
@@ -36,7 +31,7 @@ import type { FabricValue } from "@commonfabric/api";
  * share an authoring identity. See
  * docs/features/vouched-ingest-channel-mint.md.
  *
- * Honest limit: v1 is operator-trusted. This runtime is `as: identity` and sees
+ * Open problem: this runtime is `as: identity` and sees
  * the plaintext; the split-mint protects the *mark*, not the *bytes*.
  */
 export type VouchedChannel = {
@@ -52,7 +47,7 @@ export type VouchedChannel = {
    * minted, token-bearing ingest channel uses its per-install `installId`
    * (`ingest.utils.ts`); a token-less integration channel uses a fixed
    * `did:web:commonfabric.org#<integration>` URI (OAuth:
-   * `oauth2-common.utils.ts` `oauthIngestChannel`; Plaid equivalent).
+   * `oauth2-common.utils.ts` `oauthIngestChannel`).
    */
   readonly audience: string;
 };
@@ -67,18 +62,6 @@ const digestOf = (payload: unknown): string =>
       JSON.stringify(payload ?? null),
     )))
   }`;
-
-// A fresh, independent deep-mutable copy of a cell value, so an in-place
-// `mutate` callback can't touch the transaction's working copy before the
-// explicit `set`. Uses the canonical `FabricValue` clone (force-copy
-// everything, leave it mutable); never a JSON round-trip, which mangles a
-// `FabricPrimitive`.
-const cloneValue = <T>(value: T | undefined): T | undefined =>
-  value === undefined ? undefined : cloneIfNecessary(value as FabricValue, {
-    frozen: false,
-    deep: true,
-    force: true,
-  }) as T;
 
 /**
  * The one governed write. `mutate` runs INSIDE the retrying transaction, so any
@@ -134,23 +117,6 @@ export const durableSet = <T>(cell: Cell<T>, value: T): Promise<T> =>
   });
 
 /**
- * Governed durable read-modify-write with NO ingest mark — for operator actions
- * that must re-read the current value on each retry (e.g. removing one item
- * from a list), but are not external ingest.
- */
-export const durableUpdate = <T>(
-  cell: Cell<T>,
-  mutate: (current: T | undefined) => T,
-): Promise<T> =>
-  durableEdit(cell, (bound) => {
-    // Clone before handing the value to `mutate`: an in-place mutate must not
-    // touch the transaction's working copy before the explicit `set`.
-    const next = mutate(cloneValue(bound.get() as T | undefined));
-    bound.set(next);
-    return next;
-  });
-
-/**
  * Durably write external data into the fabric under a vouched ingest channel,
  * minting the `ExternalIngest` provenance mark.
  */
@@ -199,26 +165,6 @@ export const custodyIngest = {
   },
 
   /**
-   * Durably read-modify-write a cell under a vouched channel (e.g. upsert one
-   * item into an accumulated auth blob). The read-merge-write runs inside the
-   * retry — each attempt re-reads the current value — so concurrent updates
-   * don't overwrite each other with a stale snapshot. The mark binds to the
-   * written result.
-   */
-  update<T>(
-    cell: Cell<T>,
-    mutate: (current: T | undefined) => T,
-    channel: VouchedChannel,
-  ): Promise<T> {
-    return durableEdit(cell, (bound) => {
-      // Clone before handing the value to `mutate` (see durableUpdate).
-      const next = mutate(cloneValue(bound.get() as T | undefined));
-      bound.set(next);
-      return next;
-    }, channel);
-  },
-
-  /**
    * Durably replaces the cell's value with `value`, minting the mark from it,
    * when the cell is empty or when `supersedes(current)` returns `true`,
    * meaning `value` is newer than the `current` value the cell holds. An
@@ -239,7 +185,7 @@ export const custodyIngest = {
     const written = await durableEdit(
       cell,
       (bound) => {
-        const current = cloneValue(bound.get() as T | undefined);
+        const current = bound.get() as T | undefined;
         if (current !== undefined && !supersedes(current)) return undefined;
         bound.set(value);
         return value;

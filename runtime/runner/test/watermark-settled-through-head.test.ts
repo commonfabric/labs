@@ -4,11 +4,17 @@
  * watermark write and W rests below it.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 import type { ServingLoopHandle } from "../src/executor/serving-worker-host.ts";
 import {
   type ServingMemoryServer,
@@ -22,6 +28,12 @@ import {
 import { readWatermarkSeq } from "../src/executor/watermark-engine.ts";
 import { Runtime } from "../src/runtime.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
+
+// This file runs on the real clock because it runs the serving loop in a real
+// Worker, whose heartbeat timer ticks on the real clock. Auto-advance would run
+// the watchdog's timer at once, and it would kill a healthy worker for the
+// silence.
+useRealClock();
 
 const space = (await Identity.fromPassphrase("settled through head space"))
   .did() as MemorySpace;
@@ -156,6 +168,56 @@ describe("waitForSettledThroughHead()", () => {
       }),
     } as unknown as Runtime;
     await waitForSettledThroughHead(client, space, 50);
+  });
+
+  it("rejects with the reason of the signal it is given, and cancels its subscription, once that signal aborts", async () => {
+    const subscribed = Promise.withResolvers<void>();
+    let cancels = 0;
+    const client = {
+      storageManager: {
+        open: () => ({ serverAuthoredSeq: () => Promise.resolve(42) }),
+      },
+      getCellFromLink: () => ({
+        sink: (callback: (value: { seq: number }) => void) => {
+          callback({ seq: 41 });
+          subscribed.resolve();
+          return () => {
+            cancels++;
+          };
+        },
+      }),
+    } as unknown as Runtime;
+    const unserved = new AbortController();
+    const waiting = waitForSettledThroughHead(
+      client,
+      space,
+      43,
+      unserved.signal,
+    );
+    await subscribed.promise;
+    expect(cancels).toBe(0);
+
+    const reason = new Error("no serving loop serves the space");
+    unserved.abort(reason);
+
+    await expect(waiting).rejects.toBe(reason);
+    expect(cancels).toBe(1);
+  });
+
+  it("rejects with the reason of a signal aborted before it is called, and subscribes to nothing", async () => {
+    const client = {
+      storageManager: {
+        open: () => ({ serverAuthoredSeq: () => Promise.resolve(42) }),
+      },
+      getCellFromLink: () => {
+        throw new Error("must not subscribe");
+      },
+    } as unknown as Runtime;
+    const reason = new Error("no serving loop serves the space");
+
+    await expect(
+      waitForSettledThroughHead(client, space, 43, AbortSignal.abort(reason)),
+    ).rejects.toBe(reason);
   });
 
   it("does not subscribe when the server does not advertise serving", async () => {

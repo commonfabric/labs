@@ -33,9 +33,10 @@ const schemas = {
       name: z.string(),
       picture: z.string().optional(),
     }).strict().optional(),
-    // The service judges the names' values too.
+    // The service judges the names' and the kind's values too.
     spaceName: z.string().optional(),
     issuerName: z.string().optional(),
+    spaceKind: z.string().optional(),
   }).strict(),
   redeem: z.object({ inviteId, code: secret }).strict(),
   preview: z.object({ inviteId, code: secret }).strict(),

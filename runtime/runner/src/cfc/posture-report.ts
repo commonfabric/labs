@@ -256,7 +256,7 @@ const sinkReports = (
 
 /**
  * The deviations this runtime is running under: a sink the inventory records
- * a deliberate rationale for, which this runtime does indeed leave ungated.
+ * a rationale for, which this runtime does indeed leave ungated.
  * A sink left ungated with no recorded rationale is not a deviation — it is a
  * deployment that has not configured a ceiling, which the audit weighs
  * against whatever posture the surface claims rather than against this list.
@@ -309,7 +309,7 @@ export const RUNTIME_CFC_DIAL_DEFAULTS: ResolvedCfcDials = Object.freeze({
   cfcWriteFloor: "enforce",
   cfcTriggerReadGating: true,
   cfcDecomposedEnvelopes: false,
-  cfcContentAddressedLabels: false,
+  cfcContentAddressedLabels: true,
   cfcPolicyEvaluation: "enforce",
   cfcLabelMetadataProtection: "enforce",
   cfcDeclaredMonotonicity: "observe",

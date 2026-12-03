@@ -7,6 +7,7 @@
  * what it does with the answers.
  */
 
+import type { UnservedReason } from "@commonfabric/memory/v2";
 import type { Engine } from "@commonfabric/memory/v2/engine";
 import { ExecutionLeases } from "@commonfabric/memory/v2/execution-lease";
 import type {
@@ -16,6 +17,7 @@ import type {
   SessionLifecycleEvent,
 } from "@commonfabric/memory/v2/server";
 import type { HostOccupancy } from "../../src/executor/host.ts";
+import { RunBeacon, type RunEvent } from "../../src/executor/run-beacon.ts";
 import {
   type BridgeNotices,
   type BridgeRequests,
@@ -31,6 +33,7 @@ import {
   emptyServingLoopStats,
   type ServingLoopStats,
 } from "../../src/executor/stats.ts";
+import type { MemorySpace } from "../../src/storage/interface.ts";
 
 /** A notice the pool sent a stand-in worker, as its host would receive it. */
 export type ReceivedNotice = {
@@ -48,10 +51,12 @@ const NO_DIAGNOSTICS: ServingLoopDiagnostics = {
 
 /** The notices a worker's host receives, which a stand-in records. */
 const RECORDED_NOTICES = [
+  "host.failEvent",
   "observer.commitAdmitted",
   "observer.sessionOpened",
   "observer.demandChanged",
   "observer.viewsChanged",
+  "observer.currencyChanged",
   "observer.sessionChanged",
   "observer.spaceAclChanged",
   "loopback.frame",
@@ -75,6 +80,9 @@ export class FakeServingWorker implements PortLike {
   readonly #toHost = new Set<(event: MessageEvent) => void>();
   #onerror: ((event: ErrorEvent) => void) | null = null;
   #init: ServingWorkerInit | undefined;
+  #beacon: RunBeacon | undefined;
+  /** The actions of the runs started so far, which no collection takes. */
+  readonly #actions: (() => void)[] = [];
   #terminated = false;
   #occupancy: HostOccupancy = "vacant";
   #finalStats: ServingLoopStats = emptyServingLoopStats();
@@ -212,6 +220,11 @@ export class FakeServingWorker implements PortLike {
   serve(heapSizeLimit = 0): void {
     this.#host.onRequest("worker.init", (init) => {
       this.#init = init;
+      this.#beacon = init.runBeacon === undefined ? undefined : new RunBeacon(
+        init.runBeacon,
+        (identity) => this.#host.notify("worker.runNamed", identity),
+        (runs) => this.#host.notify("worker.runsForgotten", { runs }),
+      );
       return { lifetimeLock: undefined, heapSizeLimit };
     });
     this.#host.notify("worker.ready", null);
@@ -262,6 +275,33 @@ export class FakeServingWorker implements PortLike {
       heapLimitReached: false,
       ...over,
     });
+  }
+
+  /**
+   * Plays the body of a run of `action` in `space` starting to hold the
+   * worker's thread, for `event` where given: the worker posts what the run's
+   * number stands for, and marks the beacon the pool handed it, until
+   * `endRun()`. The stand-in holds the run's action for as long as it lives,
+   * so the garbage collector never reports it collected; `collected()` does.
+   * Throws before the host has taken its `worker.init`.
+   */
+  startRun(space: MemorySpace, action: string, event?: RunEvent): void {
+    if (this.#beacon === undefined) {
+      throw new Error("the stand-in worker's host has not been started");
+    }
+    const body = () => {};
+    this.#actions.push(body);
+    this.#beacon.accessForTestingOnly.enter(space, body, action, event);
+  }
+
+  /** Plays the end of the body `startRun()` started. */
+  endRun(): void {
+    this.#beacon?.accessForTestingOnly.leave();
+  }
+
+  /** Plays the worker's realm collecting the action that `run` names. */
+  collected(run: number): void {
+    this.#beacon?.accessForTestingOnly.collected(run);
   }
 
   /** The notices of one method the pool has sent, in order. */
@@ -327,14 +367,16 @@ type FakeSession = { sessionId: string; principal: string };
 
 /**
  * A memory server stand-in holding what a `ServingWorkerPool` reaches: the
- * execution observer, the sessions the pool gates placements on, and the
- * lease map. A test opens and closes sessions and admits commits through it,
- * each of which calls the observer as the server would.
+ * execution observer, the sessions the pool gates placements on, the lease
+ * map, and the spaces the pool marks as served by no serving loop. A test
+ * opens and closes sessions and admits commits through it, each of which
+ * calls the observer as the server would.
  */
 export class FakeMemoryServer {
   readonly #executionLeases = new ExecutionLeases();
   readonly #sessions = new Map<string, FakeSession[]>();
   readonly #undelivered = new Set<string>();
+  readonly #unserved = new Map<string, UnservedReason>();
   #observer: ServerExecutionObserver | undefined;
   #openEngine: ((space: string) => Promise<Engine>) | undefined;
 
@@ -360,6 +402,11 @@ export class FakeMemoryServer {
   /** Whether a pool's observer is installed. */
   get observed(): boolean {
     return this.#observer !== undefined;
+  }
+
+  /** The spaces marked as served by no serving loop, each with why. */
+  get unserved(): ReadonlyMap<string, UnservedReason> {
+    return this.#unserved;
   }
 
   /** As `Server.setServerExecutionObserver()`, replaying the sessions held. */
@@ -414,6 +461,12 @@ export class FakeMemoryServer {
   /** Has `space`'s store hold events no serving loop has delivered. */
   holdEvents(space: string): void {
     this.#undelivered.add(space);
+  }
+
+  /** As `Server.setSpaceUnserved()`, recording the mark in `unserved`. */
+  setSpaceUnserved(space: string, reason: UnservedReason | undefined): void {
+    if (reason === undefined) this.#unserved.delete(space);
+    else this.#unserved.set(space, reason);
   }
 
   /** Opens a session on `space`, as a client's `session.open` does. */

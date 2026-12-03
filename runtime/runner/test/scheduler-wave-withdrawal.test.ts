@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
+import { table } from "@commonfabric/memory/sqlite/schema";
 import { resolveScopeKey } from "@commonfabric/memory/v2";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
@@ -8,13 +8,23 @@ import {
   ExecutionLeaseCycle,
   executionLeaseHolder,
 } from "@commonfabric/memory/v2/execution-lease";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { diffAndUpdate } from "../src/data-updating.ts";
-import { toMemorySpaceAddress } from "../src/link-types.ts";
+import {
+  type NormalizedFullLink,
+  toMemorySpaceAddress,
+} from "../src/link-types.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
 import { sendValueToBinding } from "../src/pattern-binding.ts";
 import { createSigilLinkFromParsedLink } from "../src/link-utils.ts";
-import { syncCellForIdentity } from "../src/cell.ts";
+import { type Cell, syncCellForIdentity } from "../src/cell.ts";
+import { sqliteDatabase } from "../src/builtins/sqlite-builtins.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import type {
   IExtendedStorageTransaction,
@@ -44,6 +54,7 @@ import {
 } from "../src/executor/wave.ts";
 import { EngineWaveCommitSink } from "../src/executor/engine-wave-sink.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
+import { clock } from "@commonfabric/test-support/fake-clock";
 
 const signer = await Identity.fromPassphrase("scheduler wave withdrawal");
 const space = signer.did() as MemorySpace;
@@ -108,6 +119,76 @@ describe("reactive wave withdrawal", () => {
       engineFor: () => engine,
       sessionId: executionLeaseHolder(`service:${space}`),
     });
+
+  it("recomputes a derivation deferred behind another database's write", async () => {
+    const databases = ["first", "second"].map((name) => ({
+      id: `of:deferred-${name}-${crypto.randomUUID()}`,
+      tables: { notes: table({ body: "text" }) },
+    }));
+    const output = runtime.getCell<string>(space, "database-deferred-output");
+    await output.sync();
+    const wave = newWave();
+    let recovering = false;
+    let recovery: WaveAccumulator | undefined;
+    runtime.installSealDestination({
+      seal: (tx) => (recovering ? recovery ??= newWave() : wave).seal(tx),
+    }, {
+      runStamper: (tx, info) =>
+        stampWaveRunContext(tx, {
+          actionId: info.actionId,
+          kind: info.kind,
+        }),
+    });
+    const first = runtime.edit();
+    stampWaveRunContext(first, { actionId: "first", kind: "bookkeeping" });
+    first.recordSqliteWrite(space, {
+      op: "sqlite",
+      db: databases[0],
+      sql: "INSERT INTO notes VALUES ('first')",
+    });
+    expect((await first.commit().settled).error).toBeUndefined();
+    let runs = 0;
+    const derive: Action = (tx) => {
+      runs++;
+      tx.writeValueOrThrow(output.getAsNormalizedFullLink(), "published");
+      tx.recordSqliteWrite(space, {
+        op: "sqlite",
+        db: databases[1],
+        sql: "INSERT INTO notes VALUES ('second')",
+      });
+    };
+    actions.push(derive);
+    runtime.scheduler.subscribe(derive, {
+      reads: [],
+      shallowReads: [],
+      writes: [],
+    }, { isEffect: true });
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(1);
+    const sink = new EngineWaveCommitSink({
+      engineFor: () => engine,
+      sessionId: lease.holder,
+      sqliteAttachmentsFor: (target, operations, keys) =>
+        server.attachWaveCommitSqliteDbs(engine, target, operations, keys),
+    });
+    recovering = true;
+    const outcome = await wave.commitWave(sink);
+    await wave.settled();
+    expect(outcome.dispositions.map((entry) => entry.kind)).toEqual([
+      "committed",
+      "dropped",
+    ]);
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(2);
+    expect(recovery).toBeDefined();
+    expect((await recovery!.commitWave(sink)).aborted).toBeUndefined();
+    await recovery!.settled();
+    expect(
+      Engine.readState(engine, { id: output.getAsNormalizedFullLink().id })
+        ?.document,
+    )
+      .toEqual({ value: "published" });
+  });
 
   for (
     const [boundary, description] of [
@@ -785,6 +866,100 @@ describe("reactive wave withdrawal", () => {
       runtime.scheduler.unsubscribe(derive);
     });
   }
+  it("leaves recovery to a newer run sealed while an obsolete run waited for the commit that dropped its output", async () => {
+    // Whether a dropped output is owed is read from the commit that dropped
+    // it, so a run waits for its replica to take that commit. A run sealed
+    // during the wait holds the node's recovery, which that run's own
+    // settlement decides: here a second structure commit drops its output
+    // too, and it derives again.
+
+    const output = runtime.getCell<string>(space, "awaited-output", undefined);
+    const outputLink = output.getAsNormalizedFullLink();
+    const wave = newWave();
+    let sealing = wave;
+    const authoring = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: EmulatedStorageManager.connectTo(server, {
+        as: signer,
+        id: "awaited-author",
+      }),
+    });
+    peers.push(authoring);
+    const storeStructure = async (result: string) => {
+      const authored = authoring.edit();
+      authoring.getCellFromLink(outputLink).withTx(authored).setMetaRaw(
+        "result",
+        createSigilLinkFromParsedLink(
+          runtime.getCell(space, result, undefined).getAsNormalizedFullLink(),
+        ),
+        rawMetaWriteAuthorization,
+      );
+      expect((await authored.commit().settled).error).toBeUndefined();
+    };
+    await storeStructure("awaited-result");
+    runtime.installSealDestination({
+      seal: (tx) => sealing.seal(tx),
+    }, {
+      runStamper: (tx, info) =>
+        stampWaveRunContext(tx, { actionId: info.actionId, kind: info.kind }),
+    });
+    // Holds this replica's first load of the output, which takes the commit
+    // that dropped the first run's write, until the test releases it.
+    const loading = Promise.withResolvers<void>();
+    const loaded = Promise.withResolvers<void>();
+    const syncCell = storageManager.syncCell.bind(storageManager);
+    let held = false;
+    using _hold = stub(
+      storageManager,
+      "syncCell",
+      async (...args: Parameters<typeof syncCell>) => {
+        if (
+          !held && args[0].getAsNormalizedFullLink().id === outputLink.id
+        ) {
+          held = true;
+          loading.resolve();
+          await loaded.promise;
+        }
+        return await syncCell(...args);
+      },
+    );
+    let runs = 0;
+    const derive: Action = (tx) => {
+      runs++;
+      tx.writeValueOrThrow(outputLink, "derived");
+    };
+    actions.push(derive);
+    runtime.scheduler.subscribe(derive, {
+      reads: [],
+      shallowReads: [],
+      writes: [],
+    }, { isEffect: true });
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(1);
+
+    const recoveryWave = sealing = newWave();
+    expect((await wave.commitWave(newSink())).supersededWrites).toBe(1);
+    await wave.settled();
+    await loading.promise;
+    await runtime.scheduler.run(derive);
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(2);
+    loaded.resolve();
+    await clock.settle();
+    await runtime.scheduler.idleWithPendingCommits();
+    expect(runs).toBe(2);
+
+    await storeStructure("awaited-result-again");
+    sealing = newWave();
+    expect((await recoveryWave.commitWave(newSink())).supersededWrites).toBe(1);
+    await recoveryWave.settled();
+    await clock.settle();
+    await runtime.scheduler.idleWithPendingCommits();
+
+    expect(runs).toBe(3);
+    runtime.scheduler.unsubscribe(derive);
+  });
+
   it("derives again when an authored commit left one output with no value and the run's other output committed", async () => {
     const output = runtime.getCell<string>(space, "partial-output", undefined);
     const kept = runtime.getCell<string>(space, "partial-kept", undefined);
@@ -836,6 +1011,215 @@ describe("reactive wave withdrawal", () => {
     await runtime.scheduler.idleWithPendingCommits();
     expect(runs).toBe(2);
     runtime.scheduler.unsubscribe(derive);
+  });
+
+  describe("`sqliteDatabase`", () => {
+    // Each case seals a run of the builtin into a wave whose basis predates a
+    // commit to one of the documents the run writes, so the wave drops that
+    // write and commits the rest.
+
+    const noteIndex = {
+      kinds: {
+        note: {
+          table: "notes",
+          columns: [],
+          relations: [],
+          relationTables: {},
+        },
+      },
+    };
+
+    const runBelowAuthoredCommit = async (
+      name: string,
+      options: {
+        index?: unknown;
+        author: (
+          documents: { output: Cell<unknown>; handle: Cell<unknown> },
+          tx: IExtendedStorageTransaction,
+        ) => void;
+      },
+    ) => {
+      const setup = runtime.edit();
+      const parent = runtime.getCell(space, `${name}-parent`, undefined, setup);
+      parent.withTx(setup).set({});
+      const inputs = runtime.getImmutableCell(
+        space,
+        {
+          tables: { notes: table({ body: "text" }) },
+          ...(options.index === undefined ? {} : { index: options.index }),
+        },
+        undefined,
+        setup,
+      );
+      expect((await setup.commit().settled).error).toBeUndefined();
+      const output = runtime.getCell<unknown>(
+        space,
+        `${name}-output`,
+        undefined,
+      );
+      const run = {
+        flushing: false,
+        recoveryWave: undefined as WaveAccumulator | undefined,
+        runs: 0,
+        rerun: Promise.withResolvers<void>(),
+        publications: 0,
+        handle: undefined as NormalizedFullLink | undefined,
+      };
+      const outputLink = output.getAsNormalizedFullLink();
+      const builtin = sqliteDatabase(
+        inputs,
+        (tx, handle) => {
+          run.publications++;
+          const link: NormalizedFullLink = handle.getAsNormalizedFullLink();
+          run.handle = link;
+          tx.writeValueOrThrow(outputLink, createSigilLinkFromParsedLink(link));
+        },
+        () => {},
+        [parent],
+        parent,
+        runtime,
+      );
+      // An attempt that never commits names the handle the runs write, and
+      // leaves the builtin as it found it.
+      const naming = runtime.edit();
+      builtin.action(naming);
+      naming.abort();
+      const handle = runtime.getCellFromLink(run.handle!);
+      run.publications = 0;
+      const wave = newWave();
+      const authored = runtime.edit();
+      options.author({ output, handle }, authored);
+      expect((await authored.commit().settled).error).toBeUndefined();
+      runtime.installSealDestination({
+        seal: (tx) =>
+          (run.flushing ? run.recoveryWave ??= newWave() : wave).seal(tx),
+      }, {
+        runStamper: (tx, info) =>
+          stampWaveRunContext(tx, {
+            actionId: info.actionId,
+            kind: info.kind,
+          }),
+      });
+      const derive: Action = (tx) => {
+        if (++run.runs === 2) run.rerun.resolve();
+        builtin.action(tx);
+      };
+      actions.push(derive);
+      runtime.scheduler.subscribe(derive, {
+        reads: [],
+        shallowReads: [],
+        writes: [],
+      }, { isEffect: true });
+      await runtime.scheduler.idleWithPendingCommits();
+      expect(run.runs).toBe(1);
+
+      run.flushing = true;
+      const sink = newSink();
+      const outcome = await wave.commitWave(sink);
+      await wave.settled();
+      return { run, outcome, outputLink, builtin, sink };
+    };
+
+    it("runs again to link its handle when an authored commit left the output with no value", async () => {
+      const resultLink = createSigilLinkFromParsedLink(
+        runtime.getCell(space, "sqlite-result", undefined)
+          .getAsNormalizedFullLink(),
+      );
+      const { run, outcome, outputLink, sink } = await runBelowAuthoredCommit(
+        "sqlite-structure",
+        {
+          author: ({ output }, tx) =>
+            output.withTx(tx).setMetaRaw(
+              "result",
+              resultLink,
+              rawMetaWriteAuthorization,
+            ),
+        },
+      );
+      expect(outcome.dispositions).toEqual([
+        { kind: "partially-dropped", droppedOps: 1 },
+      ]);
+      await run.rerun.promise;
+      await runtime.scheduler.idleWithPendingCommits();
+      expect(run.runs).toBe(2);
+
+      expect(run.recoveryWave).toBeDefined();
+      await run.recoveryWave!.commitWave(sink);
+      await run.recoveryWave!.settled();
+      expect(
+        Engine.readState(engine, { id: outputLink.id })?.document,
+      ).toEqual({
+        result: resultLink,
+        value: createSigilLinkFromParsedLink(run.handle!),
+      });
+    });
+
+    it("registers its collection and stays open to run again when an authored value superseded the output", async () => {
+      // The authored value holds until the inputs change, so nothing runs
+      // the builtin again, and the collection registers on the handle the
+      // wave committed. The guard stays open for the run an input change
+      // brings.
+
+      using registered = stub(runtime.indexedCollections, "register");
+      const { run, outcome, outputLink, builtin } =
+        await runBelowAuthoredCommit("sqlite-authored", {
+          index: noteIndex,
+          author: ({ output }, tx) => output.withTx(tx).set("authored"),
+        });
+      expect(outcome.dispositions).toEqual([
+        { kind: "partially-dropped", droppedOps: 1 },
+      ]);
+      await runtime.scheduler.idleWithPendingCommits();
+      expect(run.runs).toBe(1);
+      expect(run.recoveryWave).toBeUndefined();
+      expect(
+        Engine.readState(engine, { id: outputLink.id })?.document,
+      ).toEqual({ value: "authored" });
+      expect(registered.calls.map((call) => call.args[0])).toEqual([
+        run.handle,
+      ]);
+
+      const probe = runtime.edit();
+      builtin.action(probe);
+      expect(run.publications).toBe(2);
+      probe.abort();
+    });
+
+    it("registers its collection only once a run's handle write commits", async () => {
+      // A structure commit to the handle drops the run's handle write and
+      // leaves the handle with no value, so the collection waits for the run
+      // that writes it again.
+
+      using registered = stub(runtime.indexedCollections, "register");
+      const resultLink = createSigilLinkFromParsedLink(
+        runtime.getCell(space, "sqlite-handle-result", undefined)
+          .getAsNormalizedFullLink(),
+      );
+      const { run, outcome, sink } = await runBelowAuthoredCommit(
+        "sqlite-handle",
+        {
+          index: noteIndex,
+          author: ({ handle }, tx) =>
+            handle.withTx(tx).setMetaRaw(
+              "result",
+              resultLink,
+              rawMetaWriteAuthorization,
+            ),
+        },
+      );
+      expect(outcome.supersededWrites).toBe(1);
+      await run.rerun.promise;
+      await runtime.scheduler.idleWithPendingCommits();
+      expect(run.runs).toBe(2);
+      expect(registered.calls).toEqual([]);
+
+      expect(run.recoveryWave).toBeDefined();
+      await run.recoveryWave!.commitWave(sink);
+      await run.recoveryWave!.settled();
+      expect(registered.calls.map((call) => call.args[0])).toEqual([
+        run.handle,
+      ]);
+    });
   });
 
   it("leaves a run down when one of its outputs lost to an authored value", async () => {

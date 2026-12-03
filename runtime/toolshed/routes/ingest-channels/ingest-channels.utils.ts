@@ -603,8 +603,8 @@ export async function processMint(
   if (!isValidSpaceDid(input.space)) return forbidden();
   // `installId` is caller-supplied under self-serve and lands in the provenance
   // mark's `audience`. Its charset is what keeps a minted audience from
-  // impersonating the token-less integration audiences
-  // (`did:web:commonfabric.org#oauth2`, `#plaid`), which contain `:` and `#`.
+  // impersonating the token-less integration audience
+  // (`did:web:commonfabric.org#oauth2`), which contains `:` and `#`.
   if (!isValidSegment(input.installId)) return bad("Invalid installId");
   if (input.causePrefix !== undefined && !isValidSegment(input.causePrefix)) {
     return bad("Invalid causePrefix");

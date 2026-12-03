@@ -117,11 +117,27 @@ export type SetProfileAvatarEvent = {
   target?: { value?: string };
 };
 
-/** The profile picture's bytes, sent directly as `picture` or carried as
- * `detail.bytes` by the change event of `<cf-avatar-input>`. */
+/**
+ * A profile picture held as a blob in a space's blob store: the DID of that
+ * space, and the blob's id there. Empty, `{}`, for no picture.
+ */
+export type ProfilePictureBlob = { space?: string; id?: string };
+
+/**
+ * A blob holding a picture, by its space's DID and its id there, as a host
+ * that uploaded the picture names it.
+ */
+export type PictureBlobReference = { space: string; id: string };
+
+/**
+ * A profile picture: the blob a host uploaded it to, sent as `pictureBlob` or
+ * carried as `detail.blob` by the change event of `<cf-avatar-input>`, or else
+ * its bytes, sent as `picture` or carried as `detail.bytes`.
+ */
 export type SetProfilePictureEvent = {
+  pictureBlob?: PictureBlobReference;
   picture?: FabricBytes;
-  detail?: { bytes?: FabricBytes };
+  detail?: { blob?: PictureBlobReference; bytes?: FabricBytes };
 
   /** Removes the picture. A host removing it says so outright. */
   clear?: boolean;
@@ -316,14 +332,25 @@ export type ProfileHomeOutput = {
   // Free text: a URL, a `data:` URL, or a glyph. Kept for the readers that
   // read it; the profile shows `picture` in its place when it has one.
   avatar: OwnerProtectedProfileWrite<string, typeof setAvatar>;
-  // The profile picture: the bytes of a raster image in any format an `<img>`
-  // decodes, the format being sniffed from the bytes. Empty until the owner
-  // sets one, and absent on a stored profile that predates its default.
-  // `setPicture` takes a picture from the owner alone, but earlier releases
-  // took one from anyone, and bytes can be stored without a label, so a reader
-  // showing it as the owner's face reads it through `writtenPrincipalOf()`,
-  // which reads the picture's own label, not the profile's label at
-  // `picture`.
+  // The profile picture, as a reference to the blob a host uploaded it to: a
+  // raster image in any format an `<img>` decodes, whose bytes stay out of
+  // every list and feed that carries the profile, and which a reader fetches
+  // from the blob's space's blob store. `{}` while the profile holds no
+  // picture this way, and absent on a stored profile that predates the
+  // field. `setPicture` takes a picture from the owner alone, but a value can
+  // be stored without a label, so a reader showing it as the owner's face
+  // reads it through `writtenPrincipalOf()`, which reads the reference's own
+  // label, not the profile's label at `pictureBlob`.
+  pictureBlob?: OwnerProtectedProfileWrite<
+    ProfilePictureBlob,
+    typeof setPicture
+  >;
+  // The profile picture as bytes held inline, the format being sniffed from
+  // the bytes, for a picture sent as bytes rather than uploaded. Empty while
+  // the profile holds no picture this way, and absent on a stored profile
+  // that predates its default. Earlier releases took a picture from anyone,
+  // so a reader reads this through `writtenPrincipalOf()` too, and shows it
+  // only where the owner's `pictureBlob` names no blob.
   picture?: OwnerProtectedProfileWrite<FabricBytes, typeof setPicture>;
   // A short, human-authored free-text description of the profile owner
   // (CT-1648). Owner-protected like name/avatar; the canonical shared-profile
@@ -588,6 +615,38 @@ export const VerifiedIdentitiesSection = pattern<
   };
 });
 
+// An external link as the profile shows it: a link to its URL when that URL is
+// http(s), and otherwise its label as plain text.
+export const ExternalLinkAnchor = pattern<
+  { link: ExternalProfileLink },
+  { [UI]: VNode }
+>(({ link }) => {
+  const safe = computed(() => isSafeExternalProfileUrl(link.url));
+  return {
+    [UI]: (
+      <cf-fragment>
+        {ifElse(
+          safe,
+          <a href={link.url} target="_blank" rel="noopener noreferrer">
+            {link.label}
+          </a>,
+          <span>{link.label}</span>,
+        )}
+      </cf-fragment>
+    ),
+  };
+});
+
+// A pinned element as the profile labels it: its title, or its tag when it
+// has none, and its tags, each marked with `#`.
+export const elementCaption = lift<
+  { title?: string; tag: string; userTags: readonly string[] },
+  { label: string; tags: string }
+>(({ title, tag, userTags }) => ({
+  label: title ?? tag,
+  tags: userTags.map((userTag) => `#${userTag}`).join(" "),
+}));
+
 const ProfileCatalogCard = pattern<{ title: string }, ProfileElementCell>(
   ({ title }) => ({
     [NAME]: title,
@@ -665,13 +724,16 @@ export const mutateElements = handler<
     patternUrl?: Writable<string>;
     title?: Writable<string>;
     tag?: Writable<string>;
-    userTags?: string[];
+    // The tags the form lists, separated by commas, for an event naming none.
+    userTagsText?: Writable<string>;
     // Pin-a-piece form binding ("addPiece" mode, CT-1755).
     pieceSpace?: Writable<string>;
     pieceId?: Writable<string>;
   }
 >((event, state) => {
-  const userTags = event.userTags ?? state.userTags ?? [];
+  const userTags = event.userTags ??
+    (state.userTagsText?.get() ?? "").split(",").map((tag) => tag.trim())
+      .filter((tag) => tag.length > 0);
   switch (state.mode) {
     case "remove": {
       const removeCell = event.cell ?? state.cell;
@@ -821,9 +883,28 @@ const setAvatar = handler<SetProfileAvatarEvent, { avatar: Writable<string> }>(
   },
 );
 
-// No picture: the bytes the `picture` field holds until the owner sets one, and
-// once they clear it.
+// No picture: the bytes the `picture` field holds while the profile holds no
+// picture as bytes.
 const NO_PICTURE = new FabricBytes(new Uint8Array(0));
+
+// No picture: the reference the `pictureBlob` field holds while the profile
+// holds no picture as a blob.
+const NO_PICTURE_BLOB: ProfilePictureBlob = {};
+
+/**
+ * `reference` when it names a blob, by a space's DID and a non-empty id, or
+ * `undefined` when it names none.
+ */
+const namedBlob = (
+  reference: ProfilePictureBlob | undefined,
+): PictureBlobReference | undefined => {
+  const space = reference?.space;
+  const id = reference?.id;
+  return typeof space === "string" && space.startsWith("did:") &&
+      typeof id === "string" && id !== ""
+    ? { space, id }
+    : undefined;
+};
 
 /**
  * The policy `setPicture` declares for the `picture` field: it alone writes the
@@ -837,12 +918,23 @@ type ProfilePictureWrite = RepresentsCurrentUser<
   WriteAuthorizedBy<FabricBytes | undefined, typeof setPicture>
 >;
 
-// The authorized writer for the `picture` field, which only the person whose
-// own profile it is (`profileOwnerOf()`) may use. An event without bytes is a
-// no-op, not a clear; `clear: true` is how the picture is removed. The explicit
-// `HandlerFactory` type lets the state name the handler as its own writer.
+/** The policy `setPicture` declares for the `pictureBlob` field, as for
+ * `picture`. */
+type ProfilePictureBlobWrite = RepresentsCurrentUser<
+  WriteAuthorizedBy<ProfilePictureBlob, typeof setPicture>
+>;
+
+// The authorized writer for the picture fields, which only the person whose
+// own profile it is (`profileOwnerOf()`) may use. It stores a picture sent as
+// the blob a host uploaded it to in `pictureBlob`, and one sent as bytes in
+// `picture`, preferring the blob when an event carries both, and empties the
+// other field, so that no reader shows an earlier picture there. An event
+// without a picture is a no-op, not a clear; `clear: true` is how the picture
+// is removed, from both fields. The explicit `HandlerFactory` type lets the
+// state name the handler as its own writer.
 export type SetProfilePictureState = {
   picture: Writable<ProfilePictureWrite>;
+  pictureBlob: Writable<ProfilePictureBlobWrite>;
   // Read for whose own profile it is, and nothing else.
   profile: Cell<{ name?: string }>;
 };
@@ -856,6 +948,19 @@ const setPicture: HandlerFactory<
     throw new Error("Only the profile's owner can set its picture.");
   }
   if (event.clear === true) {
+    state.pictureBlob.set(NO_PICTURE_BLOB);
+    state.picture.set(NO_PICTURE);
+    return;
+  }
+  const reference = event.pictureBlob ?? event.detail?.blob;
+  if (reference !== undefined) {
+    const blob = namedBlob(reference);
+    if (blob === undefined) {
+      throw new Error(
+        "A picture's blob is named by its space's DID and its id there.",
+      );
+    }
+    state.pictureBlob.set(blob);
     state.picture.set(NO_PICTURE);
     return;
   }
@@ -864,6 +969,7 @@ const setPicture: HandlerFactory<
     return;
   }
   state.picture.set(picture);
+  state.pictureBlob.set(NO_PICTURE_BLOB);
 });
 
 // THE authorized writer for the owner-protected `bio` field (CT-1648). Bio is
@@ -1024,10 +1130,9 @@ const publishVerifiedIdentities = handler<
     return;
   }
 
-  incoming.forEach((identity) => {
-    if (!isCanonicalVerifiedIdentity(identity.get())) return;
-    state.verifiedIdentities.addUnique(identity);
-  });
+  incoming
+    .filter((identity) => isCanonicalVerifiedIdentity(identity.get()))
+    .forEach((identity) => state.verifiedIdentities.addUnique(identity));
 });
 
 // View/edit toggle for the rendered profile view (CT-1748). Plain (un-protected)
@@ -1043,12 +1148,21 @@ const toggleProfileEditing = handler<void, { editing: Writable<boolean> }>(
 // The face the edit form shows: the picture, or else the avatar text, only as
 // the owner set them, by the rule `profileFace()` in
 // `../profile-face/profile-face.ts` states for every pattern.
-const faceOf = lift<
+export const faceOf = lift<
   { profile: Cell<ProfileHomeOutput> },
-  { picture?: FabricBytes; avatar?: string }
+  {
+    pictureBlob?: { space: string; id: string };
+    picture?: FabricBytes;
+    avatar?: string;
+  }
 >(({ profile }) => {
   const owner = profileOwnerOf(profile);
   if (owner === undefined) return {};
+  const pictureBlob = profile.key("pictureBlob");
+  if (writtenPrincipalOf(pictureBlob) === owner) {
+    const blob = namedBlob(pictureBlob.get());
+    if (blob !== undefined) return { pictureBlob: blob };
+  }
   const picture = profile.key("picture");
   const bytes = picture.get();
   if (
@@ -1087,6 +1201,9 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
     const picture = new Writable<
       OwnerProtectedProfileWrite<FabricBytes | undefined, typeof setPicture>
     >(NO_PICTURE).for("picture");
+    const pictureBlob = new Writable<
+      OwnerProtectedProfileWrite<ProfilePictureBlob, typeof setPicture>
+    >(NO_PICTURE_BLOB).for("pictureBlob");
     const bio = new Writable<
       OwnerProtectedProfileWrite<string, typeof setBio>
     >("").for("bio");
@@ -1169,11 +1286,6 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
     const hasExternalLinks = computed(() => externalLinks.get().length > 0);
     // Five-minute ticks are fine enough for a 48-hour freshness window.
     const now = wish<number>({ query: "#now/300" });
-    const parsedUserTags = computed(() =>
-      userTagsText.get().split(",").map((tag) => tag.trim()).filter((tag) =>
-        tag.length > 0
-      )
-    );
     const initialNameApplied = applyInitialName({ initialName, name });
     // A profile's display name is the person's name (falls back to "Profile"
     // before one is set). This drives cf-cell-link labels in the picker and
@@ -1190,6 +1302,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
       name,
       avatar,
       picture,
+      pictureBlob,
       bio,
       inbox,
       externalLinks,
@@ -1197,7 +1310,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
       elements,
       setName: setName({ name }),
       setAvatar: setAvatar({ avatar }),
-      setPicture: setPicture({ picture, profile: self }),
+      setPicture: setPicture({ picture, pictureBlob, profile: self }),
       setBio: setBio({ bio, draft: bioDraft }),
       setInbox: setInbox({ inbox }),
       addExternalLink: mutateExternalProfileLinks({
@@ -1294,19 +1407,9 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                 {ifElse(
                   hasExternalLinks,
                   <cf-hstack gap="2" wrap>
-                    {externalLinks.map((link) =>
-                      isSafeExternalProfileUrl(link.url)
-                        ? (
-                          <a
-                            href={link.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            {link.label}
-                          </a>
-                        )
-                        : <span>{link.label}</span>
-                    )}
+                    {externalLinks.map((link) => (
+                      <ExternalLinkAnchor link={link} />
+                    ))}
                   </cf-hstack>,
                   null,
                 )}
@@ -1322,31 +1425,34 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                     footer. The old bespoke card + cf-cell-link "Open" is gone. */
                 }
                 <cf-grid columns="2" gap="3">
-                  {elements.map((element) => (
-                    <div
-                      style={{
-                        border:
-                          "0.5px solid var(--cf-theme-color-border, #e5e5e7)",
-                        borderRadius: "12px",
-                        overflow: "hidden",
-                      }}
-                    >
-                      <div style={{ width: "100%", height: "160px" }}>
-                        <cf-render variant="tile" $cell={element.cell} />
-                      </div>
-                      <div style={{ padding: "10px 14px" }}>
-                        <strong>{element.title ?? element.tag}</strong>
-                        <div
-                          style={{
-                            color: "var(--cf-theme-color-text-secondary)",
-                            fontSize: "13px",
-                          }}
-                        >
-                          {element.userTags.map((tag) => `#${tag}`).join(" ")}
+                  {elements.map((element) => {
+                    const caption = elementCaption(element);
+                    return (
+                      <div
+                        style={{
+                          border:
+                            "0.5px solid var(--cf-theme-color-border, #e5e5e7)",
+                          borderRadius: "12px",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div style={{ width: "100%", height: "160px" }}>
+                          <cf-render variant="tile" $cell={element.cell} />
+                        </div>
+                        <div style={{ padding: "10px 14px" }}>
+                          <strong>{caption.label}</strong>
+                          <div
+                            style={{
+                              color: "var(--cf-theme-color-text-secondary)",
+                              fontSize: "13px",
+                            }}
+                          >
+                            {caption.tags}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </cf-grid>
 
                 {
@@ -1388,6 +1494,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                 <cf-vstack gap="2">
                   <label>Picture</label>
                   <cf-avatar
+                    blob={face.pictureBlob}
                     bytes={face.picture}
                     src={face.avatar ?? ""}
                     name={name}
@@ -1395,7 +1502,11 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                   />
                   <cf-avatar-input
                     data-ui-action={TRUSTED_PROFILE_EDIT_ACTION}
-                    oncf-change={setPicture({ picture, profile: self })}
+                    oncf-change={setPicture({
+                      picture,
+                      pictureBlob,
+                      profile: self,
+                    })}
                   />
                 </cf-vstack>
 
@@ -1446,17 +1557,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                       <cf-vstack gap="1">
                         {externalLinks.map((link) => (
                           <cf-hstack gap="2" align="center">
-                            {isSafeExternalProfileUrl(link.url)
-                              ? (
-                                <a
-                                  href={link.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  {link.label}
-                                </a>
-                              )
-                              : <span>{link.label}</span>}
+                            <ExternalLinkAnchor link={link} />
                             <span
                               style={{
                                 color: "var(--cf-theme-color-text-secondary)",
@@ -1493,7 +1594,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                     onClick={mutateElements({
                       elements,
                       mode: "addCard",
-                      userTags: parsedUserTags,
+                      userTagsText,
                     })}
                   >
                     Add profile card
@@ -1515,7 +1616,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                       patternUrl,
                       title: elementTitle,
                       tag: elementTag,
-                      userTags: parsedUserTags,
+                      userTagsText,
                     })}
                   >
                     Add link
@@ -1547,7 +1648,7 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                       pieceSpace: pieceSpaceForm,
                       pieceId: pieceIdForm,
                       title: pieceTitleForm,
-                      userTags: parsedUserTags,
+                      userTagsText,
                     })}
                   >
                     Pin piece
@@ -1559,31 +1660,34 @@ export default pattern<ProfileHomeInput, ProfileHomeOutput>(
                 </cf-vstack>
 
                 <cf-vstack gap="2">
-                  {elements.map((element) => (
-                    <cf-hstack gap="2" align="center">
-                      <cf-cell-link $cell={element.cell}>
-                        {element.title ?? element.tag}
-                      </cf-cell-link>
-                      <span
-                        style={{
-                          color: "var(--cf-theme-color-text-secondary)",
-                        }}
-                      >
-                        {element.userTags.map((tag) => `#${tag}`).join(" ")}
-                      </span>
-                      <cf-button
-                        size="sm"
-                        variant="ghost"
-                        onClick={mutateElements({
-                          elements,
-                          mode: "remove",
-                          cell: element.cell,
-                        })}
-                      >
-                        Remove
-                      </cf-button>
-                    </cf-hstack>
-                  ))}
+                  {elements.map((element) => {
+                    const caption = elementCaption(element);
+                    return (
+                      <cf-hstack gap="2" align="center">
+                        <cf-cell-link $cell={element.cell}>
+                          {caption.label}
+                        </cf-cell-link>
+                        <span
+                          style={{
+                            color: "var(--cf-theme-color-text-secondary)",
+                          }}
+                        >
+                          {caption.tags}
+                        </span>
+                        <cf-button
+                          size="sm"
+                          variant="ghost"
+                          onClick={mutateElements({
+                            elements,
+                            mode: "remove",
+                            cell: element.cell,
+                          })}
+                        >
+                          Remove
+                        </cf-button>
+                      </cf-hstack>
+                    );
+                  })}
                 </cf-vstack>
 
                 <cf-hstack>

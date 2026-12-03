@@ -16,6 +16,7 @@ import type { FabricValue } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isACL } from "@commonfabric/memory/acl";
 import { encodeMemoryBoundary } from "@commonfabric/memory/v2";
+import { aclIdCondition } from "@commonfabric/memory/v2/acl-heads";
 import {
   type CompactionMarker,
   type CompactionReport,
@@ -75,7 +76,9 @@ export type VerifyCompactionOptions = {
   sample?: number;
 };
 
-const ACL_ID_PATTERN = "of:did:%";
+/** An SQL condition that holds where `id` is not the ACL document's id. */
+const NOT_ACL_ID = `NOT ${aclIdCondition("id")}`;
+
 /** The tables the history checks cover one by one; every other table is
  * held to the backup whole (I7). */
 const HISTORY_TABLES = new Set(["commit", "revision", "snapshot", "head"]);
@@ -154,7 +157,8 @@ const marker = (
  * Verifies `result` against `against`: steps 1 to 6 of the plan's §3, each
  * a named check that passes or fails on its own, so a failing verification
  * says which property the result lost. Throws only when a file cannot be
- * opened or attached; everything found inside the files is a check.
+ * opened, attached or queried (a table missing a column every read needs);
+ * everything found in the rows is a check.
  */
 export function verifyCompaction(
   options: VerifyCompactionOptions,
@@ -321,23 +325,18 @@ export function verifyCompaction(
     const missingHeads = count(
       main,
       `SELECT count(*) AS n FROM (
-         SELECT ${headColumns} FROM against.head WHERE id NOT LIKE ?
-         EXCEPT SELECT ${headColumns} FROM main.head WHERE id NOT LIKE ?)`,
-      ACL_ID_PATTERN,
-      ACL_ID_PATTERN,
+         SELECT ${headColumns} FROM against.head WHERE ${NOT_ACL_ID}
+         EXCEPT SELECT ${headColumns} FROM main.head WHERE ${NOT_ACL_ID})`,
     );
     const extraHeads = count(
       main,
       `SELECT count(*) AS n FROM (
-         SELECT ${headColumns} FROM main.head WHERE id NOT LIKE ?
-         EXCEPT SELECT ${headColumns} FROM against.head WHERE id NOT LIKE ?)`,
-      ACL_ID_PATTERN,
-      ACL_ID_PATTERN,
+         SELECT ${headColumns} FROM main.head WHERE ${NOT_ACL_ID}
+         EXCEPT SELECT ${headColumns} FROM against.head WHERE ${NOT_ACL_ID})`,
     );
     const heads = count(
       main,
-      `SELECT count(*) AS n FROM main.head WHERE id NOT LIKE ?`,
-      ACL_ID_PATTERN,
+      `SELECT count(*) AS n FROM main.head WHERE ${NOT_ACL_ID}`,
     );
     check(
       "heads keep their addresses",
@@ -362,9 +361,8 @@ export function verifyCompaction(
       `SELECT a.op AS before, m.op AS after, count(*) AS n
        FROM main.head m JOIN against.head a
          ON a.branch = m.branch AND a.id = m.id AND a.scope_key = m.scope_key
-       WHERE m.op <> a.op AND m.id NOT LIKE ?
+       WHERE m.op <> a.op AND NOT ${aclIdCondition("m.id")}
        GROUP BY a.op, m.op`,
-      ACL_ID_PATTERN,
     );
     const materializedHeads = opChanges.find((row) =>
       row.before === "patch" && row.after === "set"
@@ -389,8 +387,9 @@ export function verifyCompaction(
     // The rows pointing at a compaction commit, and what they may be: an
     // instance's oldest row (its boundary), or an ACL audit revision at the
     // commit's own seq.
-    const notAudit =
-      `NOT (r.id LIKE '${ACL_ID_PATTERN}' AND r.seq = r.commit_seq AND r.op_index = 0)`;
+    const notAudit = `NOT (${
+      aclIdCondition("r.id")
+    } AND r.seq = r.commit_seq AND r.op_index = 0)`;
     const boundaries = count(
       main,
       `SELECT count(*) AS n FROM main.revision r
@@ -399,15 +398,14 @@ export function verifyCompaction(
     const aclRevisions = count(
       main,
       `SELECT count(*) AS n FROM main.revision r
-       WHERE r.commit_seq ${inCompaction} AND r.id LIKE ? AND r.seq = r.commit_seq
-         AND r.op_index = 0 AND r.op = 'set'`,
-      ACL_ID_PATTERN,
+       WHERE r.commit_seq ${inCompaction} AND ${aclIdCondition("r.id")}
+         AND r.seq = r.commit_seq AND r.op_index = 0 AND r.op = 'set'`,
     );
     const newAudits = main.all<{ seq: number }>(
       `SELECT r.seq FROM main.revision r
-       WHERE r.commit_seq ${inNew} AND r.id LIKE ? AND r.seq = r.commit_seq
-         AND r.op_index = 0 AND r.op = 'set' ORDER BY r.seq`,
-      ACL_ID_PATTERN,
+       WHERE r.commit_seq ${inNew} AND ${aclIdCondition("r.id")}
+         AND r.seq = r.commit_seq AND r.op_index = 0 AND r.op = 'set'
+       ORDER BY r.seq`,
     ).map((row) => row.seq);
     const boundariesWithRowsBelow = count(
       main,
@@ -619,9 +617,8 @@ export function verifyCompaction(
 
     // 3. Every document reads back identical, one excepted.
     const instances = main.all<{ id: string; scope_key: string }>(
-      `SELECT id, scope_key FROM main.head WHERE branch = '' AND id NOT LIKE ?
+      `SELECT id, scope_key FROM main.head WHERE branch = '' AND ${NOT_ACL_ID}
        ORDER BY id, scope_key`,
-      ACL_ID_PATTERN,
     );
     let compared = 0;
     const mismatches: { index: number; address: string }[] = [];
@@ -651,8 +648,10 @@ export function verifyCompaction(
       }
     };
 
-    let rightPrint: FingerprintReport | undefined;
-    let rightPrintError: { error: unknown } | undefined;
+    let rightPrint:
+      | { report: FingerprintReport }
+      | { error: unknown }
+      | undefined;
     let comparisonError: { index: number; error: unknown } | undefined;
     if (!sampled) {
       const headIndices = new Map<string, Map<string, number>>();
@@ -662,7 +661,7 @@ export function verifyCompaction(
         ids.set(row.id, index);
       }
       try {
-        rightPrint = contentFingerprint(backup, {
+        const report = contentFingerprint(backup, {
           onEntity: (at, outcome) => {
             const index = headIndices.get(at.scope)?.get(at.id);
             if (index === undefined) return;
@@ -677,8 +676,9 @@ export function verifyCompaction(
             }
           },
         });
+        rightPrint = { report };
       } catch (error) {
-        rightPrintError = { error };
+        rightPrint = { error };
       }
     }
     // A fingerprint may refuse a cap or fail before reaching a head. A head
@@ -712,12 +712,12 @@ export function verifyCompaction(
     // untouched — the head exactly where the backup's was, no audit revision.
     type AclHead = { id: string; seq: number; op_index: number; op: string };
     const aclHeads = main.all<AclHead>(
-      `SELECT id, seq, op_index, op FROM main.head WHERE branch = '' AND scope_key = 'space' AND id LIKE ?`,
-      ACL_ID_PATTERN,
+      `SELECT id, seq, op_index, op FROM main.head
+       WHERE branch = '' AND scope_key = 'space' AND ${aclIdCondition("id")}`,
     );
     const aclHeadsBefore = main.all<AclHead>(
-      `SELECT id, seq, op_index, op FROM against.head WHERE branch = '' AND scope_key = 'space' AND id LIKE ?`,
-      ACL_ID_PATTERN,
+      `SELECT id, seq, op_index, op FROM against.head
+       WHERE branch = '' AND scope_key = 'space' AND ${aclIdCondition("id")}`,
     );
     if (aclHeadsBefore.length === 0) {
       check(
@@ -930,19 +930,17 @@ export function verifyCompaction(
 
     // 4. Complete the fingerprints whose primary reads also served the head
     // comparison. Fingerprint failures are reported in result/backup order.
-    if (!sampled) {
+    if (leftReader !== undefined && rightPrint !== undefined) {
       try {
-        const leftPrint = leftReader!.finish();
-        if (rightPrintError !== undefined) throw rightPrintError.error;
-        if (rightPrint === undefined) {
-          throw new Error("The backup fingerprint has no result.");
-        }
+        const leftPrint = leftReader.finish();
+        if ("error" in rightPrint) throw rightPrint.error;
+        const { hash } = rightPrint.report;
         check(
           "fingerprint",
-          leftPrint.hash === rightPrint.hash,
-          leftPrint.hash === rightPrint.hash
+          leftPrint.hash === hash,
+          leftPrint.hash === hash
             ? `${leftPrint.hash} on both`
-            : `${leftPrint.hash} ≠ ${rightPrint.hash}`,
+            : `${leftPrint.hash} ≠ ${hash}`,
         );
       } catch (error) {
         check(

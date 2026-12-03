@@ -7,18 +7,30 @@
  */
 
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { StandaloneMemoryServer } from "@commonfabric/memory/v2/standalone";
 
 import { isFabricPlainObject } from "@commonfabric/data-model";
 import { decodeMemoryBoundary } from "@commonfabric/memory/v2";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
+import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/v2.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
+
+// This file runs on the real clock because it uses real WebSockets. Auto-advance
+// treats I/O in flight as idle time and can jump past a detached session's
+// grace, which would have the server prune sessions a case reads.
+useRealClock();
 
 const service = await Identity.fromPassphrase("storage-session-demand service");
 
@@ -72,6 +84,80 @@ describe("storage-session-demand", () => {
     await openSession(space, {});
 
     expect(clientSessionsOn(space)).toBe(true);
+  });
+
+  describe("a runtime that disposes", () => {
+    // Over the transport a deployed client uses, against a real server, and
+    // through `Runtime.dispose()`, which is how the command-line tool ends.
+    // The user's home space takes the access-list bootstrap, whose session
+    // opening other spaces skip. A session its client closed is held by the
+    // server only as one that may be resumed (`notDemand`, no connection); a
+    // session whose connection only closed would stay demand for its grace.
+
+    /**
+     * Opens the user's home space and another through a runtime over the
+     * server, disposes the runtime, and returns, for each space, the
+     * lifecycle events the server reported for it during the disposal, as
+     * kind and `closed`.
+     */
+    const disposeAfterOpening = async (
+      shared: boolean,
+    ): Promise<Map<string, [string, boolean][]>> => {
+      const user = await Identity.fromPassphrase(
+        `storage-session-demand user ${shared}`,
+      );
+      const other = (await Identity.fromPassphrase(
+        `storage-session-demand other ${shared}`,
+      )).did();
+      const spaces = [user.did(), other];
+      const reported = new Map<string, [string, boolean][]>(
+        spaces.map((space) => [space, []]),
+      );
+      let disposing = false;
+      server.server.setServerExecutionObserver({
+        sessionChanged: (event) => {
+          if (!disposing) return;
+          reported.get(event.space)?.push([
+            event.kind,
+            event.kind === "detached" && event.closed === true,
+          ]);
+        },
+      });
+      const manager = StorageManager.open({
+        as: user,
+        memoryHost: server.url,
+      });
+      manager.setSharedMemoryConnection(shared);
+      const runtime = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: manager,
+      });
+      cleanups.push(() => runtime.dispose());
+      for (const space of spaces) {
+        const { error } = await manager.open(space).sync("of:probe");
+        expect(error).toBeUndefined();
+        expect(clientSessionsOn(space)).toBe(true);
+      }
+
+      disposing = true;
+      await runtime.dispose();
+
+      return reported;
+    };
+
+    it("ends every session it opened on the server, over a connection per space", async () => {
+      for (const [space, events] of await disposeAfterOpening(false)) {
+        expect(events).toEqual([["detached", true]]);
+        expect(clientSessionsOn(space)).toBe(false);
+      }
+    });
+
+    it("ends every session it opened on the server, over a connection it shares", async () => {
+      for (const [space, events] of await disposeAfterOpening(true)) {
+        expect(events).toEqual([["detached", true]]);
+        expect(clientSessionsOn(space)).toBe(false);
+      }
+    });
   });
 
   describe("an emulated manager", () => {

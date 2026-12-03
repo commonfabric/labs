@@ -1,4 +1,5 @@
 import type { ScopeKeyIdentity } from "@commonfabric/memory/v2";
+import { isDeletedSpaceError } from "@commonfabric/memory/v2/client";
 
 import type { NormalizedFullLink } from "../link-types.ts";
 import type { Runtime } from "../runtime.ts";
@@ -24,17 +25,28 @@ import { entityKey } from "./keys.ts";
  * and a document that does not exist withdraws the handler at most until its
  * absence is confirmed. A reactive computation needs none of this, since the
  * load's arrival runs it again.
+ *
+ * A document in a deleted space withdraws no handler that only reads it: its
+ * load never lands. With `write`, when the handler is about to write through
+ * `link`, it does, since the target's stream marker is unknowable and a write
+ * would replace the link. A space refused for any other reason may admit the
+ * runtime again.
  */
 export function withdrawHandlerWhileLoading(
   runtime: Runtime,
   tx: IExtendedStorageTransaction,
   link: NormalizedFullLink,
   reason: string,
+  { write = false }: { write?: boolean } = {},
 ): void {
   // The instance a scoped read reaches is the one the transaction demands,
   // as a served run's is its actor's, so the load and the local basis are
   // looked up for that instance.
   const identity = tx.tx.scopeKeyIdentity ?? runtime.scopeKeyIdentity;
+  if (
+    !write &&
+    isDeletedSpaceError(runtime.storageManager.spaceAccessError?.(link.space))
+  ) return;
   if (!isLoadingWithoutLocalBasis(runtime, link, identity)) return;
   tx.dispatchedHandlerNotRun ??= { reason };
 }
@@ -49,9 +61,11 @@ export function withdrawHandlerWhileLoading(
  * place of what the document holds. The reads that count are the ones the run
  * consumed the document's data with (`consumedReadsOf()`), in a space for
  * which `validated` returns `false`, and not in a space whose access the
- * runtime has authoritatively lost, which it reads as lost. A read in a space the run's commit
- * carries its reads to is held to the store's head there, and a stale one is
- * refused at that commit; a read in any other space is held to nothing.
+ * runtime has authoritatively lost (`spaceAccessError()`), which it reads as
+ * lost, whether or not a retry of that access is in flight. A read in a space
+ * the run's commit carries its reads to is held to the store's head there, and
+ * a stale one is refused at that commit; a read in any other space is held to
+ * nothing.
  *
  * Returns none, having read nothing of the run, while no load is in flight.
  */
@@ -65,14 +79,11 @@ export function loadingReadKeysIn(
   const identity = tx.tx.scopeKeyIdentity ?? runtime.scopeKeyIdentity;
   const keys = new Set<string>();
   for (const read of consumedReadsOf(tx.tx)) {
-    if (validated(read.space)) continue;
     if (
-      !isLoadingWithoutLocalBasis(runtime, read, identity, {
-        accessLossKnown: true,
-      })
-    ) {
-      continue;
-    }
+      validated(read.space) ||
+      storageManager.spaceAccessError?.(read.space) !== undefined ||
+      !isLoadingWithoutLocalBasis(runtime, read, identity)
+    ) continue;
     keys.add(entityKey(read, identity));
   }
   return [...keys];
@@ -107,25 +118,14 @@ export function* consumedReadsOf(
 /**
  * Whether the document `address` names, as the instance `identity` reaches,
  * has a load in flight and no local basis in the replica, not even a
- * confirmed absence. With `accessLossKnown`, a document in a space whose
- * access this runtime has authoritatively lost (`spaceAccessError()`),
- * refused or deleted, has a known state however its load ends, so its load
- * is not one to wait for: the run reads the lost state, whether or not a
- * retry of the space's access is in flight.
+ * confirmed absence.
  */
 function isLoadingWithoutLocalBasis(
   runtime: Runtime,
   address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
   identity: ScopeKeyIdentity,
-  { accessLossKnown = false }: { accessLossKnown?: boolean } = {},
 ): boolean {
   const { storageManager } = runtime;
-  if (
-    accessLossKnown &&
-    storageManager.spaceAccessError?.(address.space) !== undefined
-  ) {
-    return false;
-  }
   const key = entityKey(address, identity);
   if (storageManager.pendingLoadGeneration?.(key) === undefined) return false;
   const { replica } = storageManager.open(address.space);

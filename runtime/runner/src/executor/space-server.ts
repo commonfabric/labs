@@ -64,7 +64,10 @@ import {
   readSpaceKind,
 } from "@commonfabric/memory/v2/genesis-root";
 import type { OutboxAppendRow } from "@commonfabric/memory/v2/execution-outbox";
-import type { AdmittedCommitNotice } from "@commonfabric/memory/v2/server";
+import type {
+  AdmittedCommitNotice,
+  DemandedInstanceRow,
+} from "@commonfabric/memory/v2/server";
 import {
   CarriedDemand,
   type CarriedPair,
@@ -136,46 +139,6 @@ type ProgramClosureGrace = {
  * creations that would have succeeded moments later. */
 const DEFAULT_ROOT_ENSURE_DEADLINE_MS = 30_000;
 
-/** `fetch`, with each request refused once it has gone `deadlineMs`
- * without its whole answer, body included: the request is aborted and the
- * call rejects. The response it returns has its body already read. A peer
- * that stops answering reports nothing, so this deadline is the only end
- * a silent host's request has. */
-function fetchWithin(fetch: RuntimeFetch, deadlineMs: number): RuntimeFetch {
-  return (input, init) => {
-    const abort = new AbortController();
-    const outer = init?.signal;
-    if (outer) {
-      if (outer.aborted) abort.abort(outer.reason);
-      else outer.addEventListener("abort", () => abort.abort(outer.reason));
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const silent = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        const error = new Error(
-          `space-root ensure: a pattern-source fetch went ${deadlineMs}ms ` +
-            "without an answer (SpaceServerPolicy.rootEnsureDeadlineMs); " +
-            "the tenure proceeds serving without the root",
-        );
-        abort.abort(error);
-        reject(error);
-      }, deadlineMs);
-    });
-    // The deadline runs until the body is read, not just the headers: a
-    // host can answer the headers and then go silent mid-body.
-    const answered = fetch(input, { ...init, signal: abort.signal }).then(
-      async (response) =>
-        new Response(await response.arrayBuffer(), {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        }),
-    );
-    answered.catch(() => {});
-    return Promise.race([answered, silent]).finally(() => clearTimeout(timer));
-  };
-}
-
 import {
   markRuntimeInjectedEventKeys,
   sanitizeRuntimeInjectedEventKeys,
@@ -191,7 +154,7 @@ import {
 } from "@commonfabric/memory/v2/scheduler-basis";
 import { getLogger } from "@commonfabric/logger";
 import { minOf } from "@commonfabric/collections/math";
-import type { Runtime, RuntimeFetch, ServerRunInfo } from "../runtime.ts";
+import type { Runtime, ServerRunInfo } from "../runtime.ts";
 import type {
   CommitError,
   ForeignScopedReadGrant,
@@ -225,6 +188,7 @@ import { asPatternIdentityRef } from "../meta-seam.ts";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import { getMetaLink } from "../link-utils.ts";
 import {
+  actsAsSession,
   stampWaveRunContext,
   WaveAccumulator,
   type WaveCommitOutcome,
@@ -233,9 +197,11 @@ import {
   type WaveWriteAnnotation,
 } from "./wave.ts";
 import { servingLocalStore } from "./serving-context.ts";
+import { type RunEvent, runEventKey } from "./run-beacon.ts";
 import { DemandMirror } from "./demand-mirror.ts";
 import { engineReadThrough } from "./engine-read-through.ts";
 import { EngineWaveCommitSink } from "./engine-wave-sink.ts";
+import { fetchWithin } from "./fetch-within.ts";
 import { watermarkDocLink } from "./watermark.ts";
 import { readWatermarkSeq } from "./watermark-engine.ts";
 import {
@@ -259,7 +225,10 @@ import { effectCompletionKeyOf } from "./effect-completion.ts";
 import { markRendererTrustedEvent } from "../cfc/ui-contract.ts";
 import { EVENT_DEFERRAL_DROP_THRESHOLD } from "../scheduler/constants.ts";
 import { LT1_LATE_SEAL_REFUSED } from "../scheduler/types.ts";
-import type { PostCommitSideEffect } from "../cfc/types.ts";
+import {
+  derivedWritesCarryLabels,
+  type PostCommitSideEffect,
+} from "../cfc/types.ts";
 import {
   attentionForExpiredDeliveryFailure,
   MAX_EVENT_DELIVERY_FAILURE_BUDGET,
@@ -465,18 +434,26 @@ export type SpaceServerPolicy = {
    * it. `record` loads every root regardless and counts the roots the store
    * could have served, and the pieces a judgment was wrong about
    * (`currency.falseClean`). `skip` leaves a root the store can serve
-   * unloaded and its piece unstarted, until an input marks the piece or a
-   * session's demand reaches an instance it does not vouch for (§1), and
-   * runs as `record` unless `currencyEpoch` is set. Unset, nothing is
-   * recorded or judged. The toolshed bootstrap reads
+   * unloaded and its piece unstarted, until an input marks the piece, a
+   * slice that read a clock expires (`currency.expiryWakes`), or a session's
+   * demand reaches an instance it does not vouch for (§1), and starts
+   * nothing else on the index's account: a root that is stale only through
+   * what is upstream of it is loaded as a refused one is. `start-upstream`
+   * does what `skip` does and starts the pieces upstream of such a root, and
+   * of a running piece that is stale the same way, holding the watermark
+   * meanwhile (§1, "A root stale upstream"). Unset, nothing is recorded or
+   * judged. The toolshed bootstrap reads
    * SERVER_EXECUTION_CURRENCY_INDEX.
    */
   currencyIndex?: CurrencyIndexMode;
 
   /**
-   * Names the build whose records the currency index trusts: a piece
-   * recorded under another epoch is started. A deployment changes it when a
-   * release can change what a stored output would be computed as.
+   * The epoch the currency index records under and trusts: a piece recorded
+   * under another epoch is started. Unset, it is `DEFAULT_CURRENCY_EPOCH`,
+   * under which the records of every build are trusted, including one that
+   * computed a stored output as this build would not. Naming a new epoch is
+   * how an operator stops trusting every record stored so far. The toolshed
+   * bootstrap reads SERVER_EXECUTION_CURRENCY_EPOCH.
    */
   currencyEpoch?: string;
 };
@@ -555,10 +532,28 @@ export type RuntimeFactoryContext = {
   route?: RouteOptions;
 };
 
+/**
+ * A space's events whose handler's run held the thread of a serving worker
+ * the pool ended (serving-loop.md §2, "The watchdog"), each with the reason
+ * its consequence states, keyed by its stream entry (`runEventKey()`).
+ */
+export type FailedEvents = Map<
+  string,
+  { readonly event: RunEvent; readonly reason: string }
+>;
+
 export type SpaceServerOptions = {
   space: MemorySpace;
   server: HostMemoryServer;
   engine: Engine.Engine;
+
+  /**
+   * The events of the space whose handlers are not run (events.md §5): the
+   * drain writes each one's reason as its consequence instead, and removes it
+   * from here once that consequence has committed. The host shares the map
+   * across the space's tenures.
+   */
+  failedEvents?: FailedEvents;
 
   /** The service identity (DID) the DR1 holder is minted from — also the
    * loopback session's principal, which is what the read-row admission
@@ -689,6 +684,17 @@ export type SpaceServerOptions = {
 
 /** The flush deadline a policy that names none takes (serving-loop.md §3). */
 export const DEFAULT_FLUSH_DEADLINE_MS = 100;
+
+/**
+ * The currency epoch a policy that names none takes
+ * (`SpaceServerPolicy.currencyEpoch`). It is one fixed value, the same for
+ * every build and every process, so a serving loop trusts the records of
+ * each loop that ran under it, whichever build that was. A record names its
+ * epoch by value: a change to this one leaves every record stored under it
+ * of another epoch, for every deployment at once.
+ */
+export const DEFAULT_CURRENCY_EPOCH = "default";
+
 const DEFAULT_IDLE_PARK_MS = 30_000;
 const DEFAULT_PARK_DISPOSE_TIMEOUT_MS = 5_000;
 
@@ -842,13 +848,29 @@ const neverAPieceRootId = (id: string): boolean =>
   id.startsWith("cid:");
 
 /**
+ * Whether the demand key `key` names `identity`'s own session instance of a
+ * document that can lead to a piece. A document of a class that leads to no
+ * piece (`neverAPieceRootId()`) is not one: every client of a serving space
+ * watches its own session's instance of the effects document.
+ */
+const isOwnSessionKey = (key: string, identity: ScopeKeyIdentity): boolean => {
+  if (!key.startsWith("session:") || identity.sessionId === undefined) {
+    return false;
+  }
+  const sep = key.indexOf("\0");
+  if (neverAPieceRootId(key.slice(sep + 1))) return false;
+  return key.slice(0, sep) === resolveScopeKey("session", identity);
+};
+
+/**
  * Whether `id` names a `computed:` document, the result of a derivation. It
  * carries no pattern pointer and does carry a `result` back-link to the
  * piece that derives it (`docs/specs/space-model/4-cells.md`), which a
  * structure load follows as it follows an argument's. A session is sent
  * many of them for each piece it watches, so one is a structure-load root
- * only when a demand names it as a root (serving-loop.md §1, "A computed
- * document a demand names").
+ * only when a demand names it as a root, or when it holds no value and no
+ * node here writes it (serving-loop.md §1, "A computed document a demand
+ * names").
  */
 const isComputedId = (id: string): boolean =>
   entityKindOfIdString(id) === "computed";
@@ -991,6 +1013,14 @@ type RunningLifecycleVerb = {
   contributions: { wave: WaveAccumulator; index: number }[];
   directCommitSeqs: number[];
 };
+
+/**
+ * Compares the seqs of two stream entries in the order the drain delivers
+ * them: by seq, seq-less legacy entries last.
+ */
+function deliveryOrder(a: number | undefined, b: number | undefined): number {
+  return (a ?? Number.MAX_SAFE_INTEGER) - (b ?? Number.MAX_SAFE_INTEGER);
+}
 
 /** Where a durable stream entry sits, by the identity no compaction moves. */
 type StreamEntryAddress = {
@@ -1155,6 +1185,14 @@ export class SpaceServer implements TransactionSealDestination {
   #idleSince: number | undefined;
   #demandedRoots = new Set<string>();
 
+  /**
+   * The demand roots that only reads make roots: `computed:` documents a
+   * session was sent that hold no value and that no node here writes
+   * (`#rowRootReason()`). Their structure load starts each piece as a read's
+   * start, and releases it once it has settled.
+   */
+  #readRootKeys = new Set<string>();
+
   /** Demanded roots whose `ensurePieceRunning` has not yet SUCCEEDED —
    * it returned false (typically the creation race: the demand cycle
    * ran before the piece's `patternIdentity` meta applied to the
@@ -1231,6 +1269,9 @@ export class SpaceServer implements TransactionSealDestination {
    * park.
    */
   readonly #uncommittedWaves = new Set<WaveAccumulator>();
+
+  /** Databases whose writes a wave deferred, handed to each wave in turn. */
+  readonly #waitingDatabases = new Set<string>();
 
   /**
    * The `sealsCommitted` barriers not yet resolved, each with the waves it
@@ -1505,6 +1546,25 @@ export class SpaceServer implements TransactionSealDestination {
    * demanders. */
   readonly #demandersByKey = new Map<string, Map<string, ScopeKeyIdentity>>();
 
+  /**
+   * Demanding pair → how many demand keys of the client demand set name that
+   * pair's own session instance of a document that can lead to a piece
+   * (`isOwnSessionKey()`), as `#sessionDemandByKey` holds them. A pair
+   * counted here is one whose session's demand reaches a document at that
+   * session's scope, which is what counts it for the per-session instances
+   * of a node (scopes.md §2, RULED 2026-11-30); a pair absent here runs a
+   * node at space and user depth only.
+   */
+  readonly #sessionDemandCounts = new Map<string, number>();
+
+  /**
+   * Session-scoped demand key → the pairs `#sessionDemandCounts` counts it
+   * for: those whose own session instance it names. Kept from the demand
+   * mirror alone, so a pass that throws partway leaves it in agreement with
+   * the mirror.
+   */
+  readonly #sessionDemandByKey = new Map<string, Set<string>>();
+
   /** Demand key → the piece root doc id its structure load RESOLVED to
    * (stage P2-F): a demanded root may be an argument/derived doc whose
    * owning piece `ensurePieceRunning` discovers by following the result
@@ -1523,6 +1583,17 @@ export class SpaceServer implements TransactionSealDestination {
    * seeded this tenure (the arrival seed, `#loadDemandedStructure`).
    * Entries retire with the last demand key naming the root. */
   readonly #seededDemanders = new Map<string, Set<string>>();
+
+  /** Owned cell, as `${scope}\0${doc id}`, → the piece root doc ids whose
+   * arrival seed passed the cell over because the demander it ran for did
+   * not reach it. A demander whose own instance of the cell later enters its
+   * demand has that root's seed run again for it. Entries retire with the
+   * root's `#seededDemanders` entry. */
+  readonly #passedOverOwnedCells = new Map<string, Set<string>>();
+
+  /** Piece root doc id → the owned cells its arrival seed passed over: the
+   * reverse of `#passedOverOwnedCells`, which retiring a root reads. */
+  readonly #passedOverByRoot = new Map<string, Set<string>>();
 
   /** The client demand set as the last demand pass read it, which is what
    * lets a pass reconcile only the keys whose rows changed since. */
@@ -1875,16 +1946,25 @@ export class SpaceServer implements TransactionSealDestination {
 
   /**
    * The own derived commits the quiescence advance may step over, and the
-   * step that records one, which a test drives past the set's bound.
+   * step that records one, which a test drives past the set's bound; and the
+   * ids of the documents whose keys the demand pass has structure-loaded as
+   * roots this tenure, while a session still demands them; and the view
+   * planner.
    */
   get accessForTestingOnly(): {
     readonly ownDerivedSeqs: Set<number>;
     recordOwnDerivedCommit(seq: number, hasContent: boolean): void;
+    readonly demandedRootIds: ReadonlySet<string>;
+    readonly viewPlanPublisher: ViewPlanPublisher;
   } {
     return {
+      viewPlanPublisher: this.#viewPlanPublisher,
       ownDerivedSeqs: this.#ownDerivedSeqs,
       recordOwnDerivedCommit: (seq, hasContent) =>
         this.#recordOwnDerivedCommit(seq, hasContent),
+      demandedRootIds: new Set(
+        [...this.#demandedRoots].map((key) => key.slice(key.indexOf("\0") + 1)),
+      ),
     };
   }
 
@@ -2305,29 +2385,20 @@ export class SpaceServer implements TransactionSealDestination {
     runtime.installSealDestination(this, {
       runStamper: (tx, info) => this.#stampRun(tx, info),
       runDemanderResolver: (pieceRootIds) => this.#demandersFor(pieceRootIds),
+      runSessionDemandResolver: (pieceRootIds, writtenIds) =>
+        this.#sessionDemandTestFor(pieceRootIds, writtenIds),
       dispatchedEffectCarriage: (effectKey) =>
         this.#outbox?.hasDispatchedCarriage(effectKey) ?? false,
     });
 
     const currencyIndex = this.#options.policy?.currencyIndex;
     if (currencyIndex !== undefined) {
-      const epoch = this.#options.policy?.currencyEpoch;
-      // A record is trusted across builds only by the epoch it names, so
-      // leaving pieces unstarted on one takes a named epoch.
-      if (currencyIndex === "skip" && epoch === undefined) {
-        logger.warn("currency-skip-without-epoch", () => [
-          `space ${space}: the currency index is asked to leave current ` +
-          "pieces unstarted with no epoch named " +
-          "(`SpaceServerPolicy.currencyEpoch`); it records and judges, " +
-          "and starts every piece",
-        ]);
-      }
       runtime.scheduler.trackChangedPieces();
       this.#currency = new StoreCurrency({
         space,
         server: this.#options.server,
-        mode: epoch === undefined ? "record" : currencyIndex,
-        epoch: epoch ?? "",
+        mode: currencyIndex,
+        epoch: this.#options.policy?.currencyEpoch ?? DEFAULT_CURRENCY_EPOCH,
         serviceIdentity: this.#options.serviceIdentity,
         stats: this.#options.stats,
         onOwed: () => {
@@ -2611,6 +2682,24 @@ export class SpaceServer implements TransactionSealDestination {
     }
     this.#pendingDemandWake = true;
     this.#feedArrived?.resolve();
+  }
+
+  /**
+   * Has the view planner let go of what it holds for the views of a session
+   * that has detached or been removed. Nothing else tells the planner: a
+   * detach changes no demand and commits nothing, so no cycle follows it,
+   * and the planner would hold the session's walks until its next plan.
+   */
+  noteSessionDetached(sessionId: string): void {
+    this.#viewPlanPublisher.releaseSession(sessionId);
+  }
+
+  /**
+   * Has the view planner keep what it holds for the views of a session that
+   * has opened or come back, where a plan under way was to let go of it.
+   */
+  noteSessionAttached(sessionId: string): void {
+    this.#viewPlanPublisher.retainSession(sessionId);
   }
 
   /**
@@ -3029,6 +3118,7 @@ export class SpaceServer implements TransactionSealDestination {
         scopeKeyIdentity: runtime.scopeKeyIdentity,
         replicaFor: (s) => runtime.storageManager.open(s).replica,
         lease: this.#lease,
+        waitingDatabases: this.#waitingDatabases,
         // §3d refusals are COUNTED (§7): a non-zero count names an
         // undeclared commit path — the class that wedged the resumed
         // list builtins' recovery seeds until they stamped bookkeeping.
@@ -3040,6 +3130,9 @@ export class SpaceServer implements TransactionSealDestination {
         // undemanded narrowing runs.
         onEarlyEmitRefusal: () => {
           this.#options.stats.earlyEmitRefusals += 1;
+        },
+        onSessionCeilingRefusal: () => {
+          this.#options.stats.sessionCeilingRefusals += 1;
         },
         onUndemandedNarrowing: () => {
           this.#options.stats.undemandedNarrowingRuns += 1;
@@ -3084,6 +3177,8 @@ export class SpaceServer implements TransactionSealDestination {
         // the run seals, as its commit would against the store then.
         spaceAccessAuthority: (change) =>
           this.#options.server.checkServedAclChange(change),
+        undeliveredStreamEventIds: (sidecarId) =>
+          this.#undeliveredStreamEventIds(sidecarId),
       });
       this.#currentWave = wave;
       this.#uncommittedWaves.add(wave);
@@ -3151,9 +3246,13 @@ export class SpaceServer implements TransactionSealDestination {
     const attributionFromScope = info.kind === "derivation" &&
       info.acting === undefined && principal !== undefined;
     const sessionId = info.scopeKeyIdentity?.sessionId;
-    const readCeiling = info.kind !== "bookkeeping" && sessionId !== undefined
-      ? this.#options.server.sessionReadCeiling(this.#options.space, sessionId)
-      : undefined;
+    const sessionReadCeiling =
+      info.kind !== "bookkeeping" && sessionId !== undefined
+        ? this.#options.server.sessionReadCeiling(
+          this.#options.space,
+          sessionId,
+        )
+        : undefined;
     // The S-A carriage (OW31; protocol.md §2b): a bookkeeping run
     // sanctioned to cross — the compile-cache / program materialization
     // writeback into the piece's own space — carries the TRIGGERING
@@ -3184,6 +3283,24 @@ export class SpaceServer implements TransactionSealDestination {
           ? { session: String(info.scopeKeyIdentity.sessionId) }
           : {}),
       }
+      : undefined;
+    // A run's cell reads are bounded by the session's ceiling when it acts
+    // as that session: a handler carrying a session actor, a derivation run
+    // as the session's own instance. A shared instance resolved against
+    // the session is not bounded by it, since its result carries its
+    // inputs' labels to each reader; a runtime whose writes would not carry
+    // them reads every run under the ceiling instead.
+    const readCeiling = sessionReadCeiling !== undefined &&
+        (actsAsSession({
+          kind: info.kind,
+          acting: info.acting ?? acting,
+          actionScopeKey: info.actionScopeKey,
+        }) ||
+          !derivedWritesCarryLabels({
+            flowLabels: this.#runtime!.cfcFlowLabels,
+            enforcement: this.#runtime!.cfcEnforcementMode,
+          }))
+      ? sessionReadCeiling
       : undefined;
     // The run's trust snapshot (OW34-family; serving-loop.md §3c): the
     // acting principal the run carries — a handler's server-stamped
@@ -3218,13 +3335,16 @@ export class SpaceServer implements TransactionSealDestination {
       ...(info.scopeKeyIdentity !== undefined
         ? { scopeKeyIdentity: info.scopeKeyIdentity }
         : {}),
-      // The read ceiling of the session this run acts as, read from the
-      // memory server's session record — the seam a declared ceiling (the
-      // client's signed `session.open` descriptor) and a server-assigned
-      // one both reach the run through. Stamped with the identity, before
-      // the run's first read, so the sqlite builtin's request hash and
-      // its flush read one value. Never for bookkeeping: the loop's own
-      // writes act as no session.
+      // The read ceiling of the session the run's scoped addresses resolve
+      // to, read from the memory server's session record — the seam a
+      // declared ceiling (the client's signed `session.open` descriptor)
+      // and a server-assigned one both reach the run through — and the
+      // ceiling its cell reads are bounded by, which is that one when the
+      // run acts as the session (serving-loop.md §3c). Both are stamped with
+      // the identity, before the run's first read, so the sqlite builtin's
+      // request hash and its flush read one value. Never for bookkeeping:
+      // the loop's own writes act as no session.
+      ...(sessionReadCeiling !== undefined ? { sessionReadCeiling } : {}),
       ...(readCeiling !== undefined ? { readCeiling } : {}),
       ...(info.actionScopeKey !== undefined
         ? { actionScopeKey: info.actionScopeKey }
@@ -3358,6 +3478,97 @@ export class SpaceServer implements TransactionSealDestination {
       this.#demandersByKey,
       this.#runtime?.scheduler.transientEventDemandersFor(pieceRootIds) ?? [],
     );
+  }
+
+  /**
+   * The run supply's test of which demanders of `pieceRootIds` count for the
+   * per-session instances of a node that writes the documents `writtenIds`
+   * (scopes.md §2, RULED 2026-11-30): a pair whose session demands a
+   * document at that session's own scope (`#sessionDemandCounts`), a pair
+   * that demands an instance of a document the node writes, which is
+   * demand for the pair's own instance of the node's value, and the actor of
+   * a served event queued for one of the roots, whose handler may read the
+   * actor's own per-session instance (`#demandersFor` says why the actor
+   * demands at all).
+   */
+  #sessionDemandTestFor(
+    pieceRootIds: readonly string[],
+    writtenIds: ReadonlySet<string>,
+  ): (identity: ScopeKeyIdentity) => boolean {
+    const actors = this.#runtime?.scheduler.transientEventDemandersFor(
+      pieceRootIds,
+    ) ?? [];
+    const actorKeys = new Set(actors.map(demanderPairKey));
+    return (identity) => {
+      const pairKey = demanderPairKey(identity);
+      if (this.#sessionDemandCounts.has(pairKey) || actorKeys.has(pairKey)) {
+        return true;
+      }
+      for (const id of writtenIds) {
+        for (const key of this.#keysByRootId.get(id) ?? []) {
+          if (this.#demandersByKey.get(key)?.has(pairKey)) return true;
+        }
+      }
+      return false;
+    };
+  }
+
+  /**
+   * Whether the session of the pair `pairKey` demands a document at its own
+   * scope.
+   */
+  #reachesSession(pairKey: string): boolean {
+    return this.#sessionDemandCounts.has(pairKey);
+  }
+
+  /**
+   * Helper for `#loadDemandedStructure()`, which brings `#sessionDemandCounts`
+   * up to the demand mirror's rows for the keys in `changed`, and returns the
+   * pairs, with their identities, whose session's demand reaches its own
+   * scope now and did not before.
+   */
+  #reconcileSessionDemand(
+    changed: ReadonlySet<string>,
+  ): Map<string, ScopeKeyIdentity> {
+    const arrived = new Map<string, ScopeKeyIdentity>();
+    for (const key of changed) {
+      if (!key.startsWith("session:")) continue;
+      const now = new Map<string, ScopeKeyIdentity>();
+      for (const row of this.#demandMirror.rowsFor(key)?.values() ?? []) {
+        const principal = row.identity?.principal;
+        const sessionId = row.identity?.sessionId;
+        if (principal === undefined || sessionId === undefined) continue;
+        const identity = { principal, sessionId: sessionId as never };
+        if (isOwnSessionKey(key, identity)) {
+          now.set(demanderPairKey(identity), identity);
+        }
+      }
+      const held = this.#sessionDemandByKey.get(key) ?? new Set<string>();
+      for (const pairKey of held) {
+        if (now.has(pairKey)) continue;
+        const count = this.#sessionDemandCounts.get(pairKey)! - 1;
+        if (count > 0) {
+          this.#sessionDemandCounts.set(pairKey, count);
+        } else {
+          this.#sessionDemandCounts.delete(pairKey);
+        }
+      }
+      for (const [pairKey, identity] of now) {
+        if (held.has(pairKey)) continue;
+        const count = (this.#sessionDemandCounts.get(pairKey) ?? 0) + 1;
+        this.#sessionDemandCounts.set(pairKey, count);
+        if (count === 1) arrived.set(pairKey, identity);
+      }
+      if (now.size > 0) {
+        this.#sessionDemandByKey.set(key, new Set(now.keys()));
+      } else {
+        this.#sessionDemandByKey.delete(key);
+      }
+    }
+    for (const pairKey of arrived.keys()) {
+      if (!this.#sessionDemandCounts.has(pairKey)) arrived.delete(pairKey);
+    }
+    return arrived;
   }
 
   /** Records an own derived commit for the bounded quiescence advance. */
@@ -4361,6 +4572,20 @@ export class SpaceServer implements TransactionSealDestination {
   }
 
   /**
+   * The event ids of the entries of the stream whose sidecar is `sidecarId`
+   * that the store holds undelivered, in the order the drain delivers them:
+   * by seq, seq-less entries last (events.md §2).
+   */
+  #undeliveredStreamEventIds(sidecarId: string): string[] {
+    const value = Engine.read(this.#options.engine, {
+      id: sidecarId as never,
+    })?.value;
+    return Engine.undeliveredStreamEntries(value).entries
+      .toSorted((a, b) => deliveryOrder(a.seq, b.seq))
+      .map((entry) => entry.eventId);
+  }
+
+  /**
    * Whether the store holds any of the first `count` of `addresses`' entries
    * without its consequence.
    */
@@ -4962,8 +5187,7 @@ export class SpaceServer implements TransactionSealDestination {
     const ordered = pendingDocs
       .flatMap((doc) => doc.entries.map((entry) => ({ doc, entry })))
       .sort((a, b) =>
-        ((a.entry.seq ?? Number.MAX_SAFE_INTEGER) -
-          (b.entry.seq ?? Number.MAX_SAFE_INTEGER)) ||
+        deliveryOrder(a.entry.seq, b.entry.seq) ||
         a.doc.id.localeCompare(b.doc.id)
       );
     // Sidecars materialize into the SERVING replica on first touch, once
@@ -5272,6 +5496,38 @@ export class SpaceServer implements TransactionSealDestination {
           this.#sealEventConsequenceNotice(runtime, entry, streamEntry);
           continue;
         }
+        const failedEvents = this.#options.failedEvents;
+        const failed = failedEvents === undefined || failedEvents.size === 0
+          ? undefined
+          : failedEvents.get(runEventKey(streamEntryAddress));
+        if (failed !== undefined) {
+          // events.md §5: the handler's run held the thread of a worker the
+          // pool ended, so the error is the event's consequence and the
+          // handler does not run for it again. The error completes the event
+          // at its arrival position (§2), so while an entry this pass queued
+          // or found in flight ahead of it is still pending, it waits with
+          // the later arrivals for the pass that entry's committed
+          // consequence, or its deferral's rescan, starts. As a terminal
+          // notice it holds the later arrivals until its wave commits, whose
+          // outcome removes it from `failedEvents` and re-arms the scan for
+          // them; a seal or a wave that fails releases the guard, and the
+          // next pass seals it again.
+          if (this.#anyStreamEntryPending(ahead, ahead.length)) break;
+          if (!this.#drainInFlight.has(entry.eventId)) {
+            this.#drainInFlight.set(entry.eventId, {
+              phase: "marked",
+              wave: undefined,
+            });
+            this.#options.stats.events.failedWithWorker += 1;
+            this.#sealEventConsequenceNotice(
+              runtime,
+              entry,
+              streamEntry,
+              { kind: "error", message: failed.reason },
+            );
+          }
+          break;
+        }
         const pendingCheckpoint = this.#pendingDeliveryCheckpointWrites.get(
           entry.eventId,
         );
@@ -5349,6 +5605,9 @@ export class SpaceServer implements TransactionSealDestination {
             this.#deliveryFailureBudgetMs(),
           );
           if (attention !== undefined) {
+            // The notice completes the event at its arrival position (§2),
+            // as the error of a failed worker's event does above.
+            if (this.#anyStreamEntryPending(ahead, ahead.length)) break;
             if (this.#drainInFlight.has(entry.eventId)) {
               this.#options.stats.events.drainInFlightSkips += 1;
               this.#options.onDrainInFlightSkip?.(entry.eventId);
@@ -6157,7 +6416,10 @@ export class SpaceServer implements TransactionSealDestination {
       for (const key of this.#warmDemandKeys.keys()) changed.add(key);
       this.#warmDemandKeysReconciled = this.#warmDemandKeys.size;
     }
-    if (this.#demandFullReconcile) {
+    // A full reconcile cannot tell which pairs entered a key: the arrival
+    // seed then treats every pair on a changed key as entering it.
+    const fullReconcile = this.#demandFullReconcile;
+    if (fullReconcile) {
       for (const key of this.#demandMirror.keys()) changed.add(key);
       for (const key of this.#demandersByKey.keys()) changed.add(key);
       for (const key of this.#warmDemandKeys.keys()) changed.add(key);
@@ -6166,6 +6428,10 @@ export class SpaceServer implements TransactionSealDestination {
     // leaves the registry behind the mirror, and the next pass reconciles
     // every key to bring the two back into agreement.
     this.#demandFullReconcile = true;
+    // Which pairs count at session depth (scopes.md §2, RULED 2026-11-30),
+    // taken from the mirror before any key is reconciled, so the arrival
+    // re-arm below asks it as this pass leaves it.
+    const reachArrivals = this.#reconcileSessionDemand(changed);
     // DEPARTED keys (no live client session tracks the instance any
     // more — coarse, RULED R-D): retire the registry entry, the load
     // state, and RELEASE the writers' root status (1→0, bracketed).
@@ -6183,28 +6449,34 @@ export class SpaceServer implements TransactionSealDestination {
     // prunes their instances on the node's next run). The root-level
     // arrival re-arm (`invalidateActionsForDemandRoots`) is KEPT for
     // root keys — a superset of the per-key check for root arrivals.
+    // The arrival re-arm gives a pair an instance at session depth only
+    // where its session demands a document at its own scope; the currency
+    // check concerns writers of what the pair demands, which counts it for
+    // them.
     const arrivals = new Set<string>();
+    /** Key → the pairs this pass entered on it, which the arrival seed reads. */
+    const enteredPairs = new Map<string, Set<string>>();
+    /** Root key → the pairs on it that reached their own scope this pass. */
+    const reachedOn = new Map<string, Set<string>>();
+    /** The identity of each pair the arrival re-arm may name. */
+    const identityByPair = new Map(reachArrivals);
     let notCurrentRearms = 0;
     for (const key of changed) {
       const rows = this.#demandMirror.rowsFor(key);
       const warm = this.#warmDemandKeys.get(key);
       if (rows === undefined && warm === undefined) continue;
       // The first row is the structure address, and the key is a ROOT (the
-      // structure load's input) when any session's row says so, or it is
-      // warm, or a session's row was sent one of a piece's values: a piece
-      // reached only through a data link starts for the session that demands
-      // its values, as one it watches does (design §2.8 flag 4). A
-      // `computed:` document a session was sent is no root on that ground:
-      // a session watching a piece is sent every one the piece derives, and
-      // the piece starts from the root that reached them.
+      // structure load's input) when it is warm or any session's row makes
+      // it one (`#rowRootReason()`). A root only reads make is a read root.
       let first: { id: string; scope: CellScope } | undefined;
       let root = warm !== undefined;
+      let demanded = warm !== undefined;
       const pairs = new Map<string, ScopeKeyIdentity>();
       for (const row of rows?.values() ?? []) {
         first ??= row;
-        if (row.root || (row.piece === true && !isComputedId(row.id))) {
-          root = true;
-        }
+        const reason = this.#rowRootReason(runtime, row);
+        if (reason !== undefined) root = true;
+        if (reason === "demand") demanded = true;
         // Anonymous sessions (no principal) contribute the key but own no
         // instance — not a demander (`fanOutInstances` drops principal-less
         // pairs; parity with `watchedRootsForSpace`'s identity-less rows).
@@ -6232,6 +6504,11 @@ export class SpaceServer implements TransactionSealDestination {
       } else {
         this.#demandRootAddresses.delete(key);
         this.#rootsAwaitingFirstLoad.delete(key);
+      }
+      if (root && !demanded) {
+        this.#readRootKeys.add(key);
+      } else {
+        this.#readRootKeys.delete(key);
       }
       const address = {
         space: this.#options.space,
@@ -6267,7 +6544,32 @@ export class SpaceServer implements TransactionSealDestination {
         );
         known.set(pairKey, identity);
         this.#demandedPairCount += 1;
+        identityByPair.set(pairKey, identity);
         if (this.#demandedRoots.has(key)) arrivals.add(key);
+        let entered = enteredPairs.get(key);
+        if (entered === undefined) {
+          entered = new Set();
+          enteredPairs.set(key, entered);
+        }
+        entered.add(pairKey);
+      }
+    }
+    // A pair whose session's demand reached its own scope this pass counts
+    // at session depth on the roots it held from earlier passes too: each
+    // takes the arrival re-arm, as though the pair had just entered it.
+    for (const pairKey of reachArrivals.keys()) {
+      for (const key of this.#demandedRoots) {
+        if (
+          this.#demandersByKey.get(key)?.has(pairKey) !== true ||
+          enteredPairs.get(key)?.has(pairKey)
+        ) continue;
+        arrivals.add(key);
+        let reached = reachedOn.get(key);
+        if (reached === undefined) {
+          reached = new Set();
+          reachedOn.set(key, reached);
+        }
+        reached.add(pairKey);
       }
     }
     this.#demandFullReconcile = false;
@@ -6289,11 +6591,26 @@ export class SpaceServer implements TransactionSealDestination {
       const root = this.#demandRootAddresses.get(key);
       if (root !== undefined) rootKeys.set(key, root);
     }
+    // ONE changed-doc collection for the whole pass, opened BEFORE the
+    // judgment and the pull below rather than per root inside it. A root the
+    // judgment found a load starts no piece from is parked on what the store
+    // held when it was judged. The pull is what registers each root's watch,
+    // and a registered watch is what lets the traversal read from the
+    // replica instead of fetching, so between the two a root's reading is
+    // only as current as frame delivery has made it. The terminal arm's
+    // invalidation check has to test the span either reading was taken over,
+    // and that span starts here.
+    const changedDocs = new Map<string, number>();
+    this.#structureLoadChangedDocs = changedDocs;
+    // The roots parked below as plain, whose documents the pull below still
+    // brings into the replica, as their loads would have.
+    const parked = new Map<string, { id: string; scope: CellScope }>();
     // The roots the store can serve as they stand (serving-loop.md §1):
-    // under `skip` they are neither loaded nor started, and stay awaiting a
-    // first load, so each later pass judges them again. A root, or a piece
-    // that runs, that is stale only through what is upstream of it is
-    // judged with them, for the pieces to start upstream.
+    // where the loop skips they are neither loaded nor started, and stay
+    // awaiting a first load, so each later pass judges them again. A root,
+    // or a piece that runs, that is stale only through what is upstream of
+    // it is judged with them, for the pieces to start upstream, which a
+    // `skip` loop starts none of.
     if (
       this.#currency !== undefined &&
       (rootKeys.size > 0 || this.#currency.staleUpstream)
@@ -6315,7 +6632,7 @@ export class SpaceServer implements TransactionSealDestination {
       }
       // A reader none of whose pieces upstream can make progress is given
       // up on: its roots are loaded below, as a refused root is.
-      const released = this.#releaseStuckUpstream(runtime);
+      const released = this.#releaseStuckUpstream(runtime, this.#currency);
       if (this.#currency.skips) {
         for (
           const key of [
@@ -6337,6 +6654,10 @@ export class SpaceServer implements TransactionSealDestination {
           this.#rearmSeqsUnderRetry.delete(key);
           this.#rearmSeqsAwaitingFollow.delete(key);
         }
+        for (const key of judged.plain) {
+          const root = this.#parkPlainRoot(key, rootKeys, changedDocs);
+          if (root !== undefined) parked.set(key, root);
+        }
       }
       this.#armCurrencyExpiry();
       // The instances that keep something stale upstream are demanded
@@ -6351,17 +6672,11 @@ export class SpaceServer implements TransactionSealDestination {
         this.#pendingDemandWake = true;
       }
     }
-    // ONE changed-doc collection for the whole pass, opened BEFORE the pull
-    // below rather than per root inside it. The pull is what registers each
-    // root's watch, and a registered watch is what lets the traversal read
-    // from the replica instead of fetching, so between the two a root's
-    // reading is only as current as frame delivery has made it. The terminal
-    // arm's invalidation check has to test the span the reading was taken
-    // over, and that span starts here.
-    const changedDocs = new Map<string, number>();
-    this.#structureLoadChangedDocs = changedDocs;
+    // The pieces the loads below start for read roots, by key, released
+    // together once they have settled (`#releaseReadStarts()`).
+    const readStarts = new Map<string, OwningRootAddress[]>();
     try {
-      await this.#loadStructureRootDocs(runtime, rootKeys);
+      await this.#loadStructureRootDocs(runtime, rootKeys, parked);
       // The STRUCTURE LOAD, per watch ROOT and per row marked as a piece's
       // (flag 4), unchanged in mechanism (stage P2-F, the OW19 terminal
       // state, the commit-triggered re-arm); only the demand-walk install is
@@ -6421,12 +6736,20 @@ export class SpaceServer implements TransactionSealDestination {
               this.#indexResolvedRoot(key, rootId);
               runtime.scheduler.invalidateActionsForDemandRoots([rootId]);
             };
+            // A read root starts what it starts as a read's start, released
+            // once it has settled, enclosing pieces the walk starts
+            // included (`#releaseReadStarts()`).
+            const forRead = this.#readRootKeys.has(key);
+            const readSources: OwningRootAddress[] = [];
             // The pieces the walk finds enclosing the owning piece are this
             // key's, and every other key's on that piece (`onSourceRoot`).
             const onSourceRoot = (
               source: OwningRootAddress,
               owner: OwningRootAddress,
-            ) => this.#noteEnclosingRoot(runtime, owner.id, source.id);
+            ) => {
+              if (forRead) readSources.push(source);
+              this.#noteEnclosingRoot(runtime, owner.id, source.id);
+            };
             const rearmedAt = minOf([
               this.#rearmSeqsUnderRetry.get(key) ?? Infinity,
               this.#rearmSeqsAwaitingFollow.get(key) ?? Infinity,
@@ -6443,12 +6766,21 @@ export class SpaceServer implements TransactionSealDestination {
               loadRoot,
               onOwningRoot,
               onSourceRoot,
+              forRead,
             );
             const verdict = attempt.verdict;
             if (!this.#active || this.#runtime !== runtime) return;
+            const releaseIfRead = (started: { root?: OwningRootAddress }) => {
+              if (!forRead) return;
+              readStarts.set(key, [
+                ...(started.root === undefined ? [] : [started.root]),
+                ...readSources,
+              ]);
+            };
             if (verdict.started) {
               this.#pendingStructureLoads.delete(key);
               this.#structureLoadDeferralStreaks.delete(key);
+              releaseIfRead(verdict);
             } else if (verdict.reason === "no-pattern-meta") {
               // Each traversal syncs the complete addresses it reads. Put the
               // question again before terminalizing, so metadata arriving
@@ -6460,11 +6792,13 @@ export class SpaceServer implements TransactionSealDestination {
                 attempt,
                 onOwningRoot,
                 onSourceRoot,
+                forRead,
               )).verdict;
               if (!this.#active || this.#runtime !== runtime) return;
               if (confirmed.started) {
                 this.#pendingStructureLoads.delete(key);
                 this.#structureLoadDeferralStreaks.delete(key);
+                releaseIfRead(confirmed);
               } else if (confirmed.reason === "no-pattern-meta") {
                 const invalidatedAt = this.#lowestMissedInput(
                   runtime,
@@ -6628,6 +6962,7 @@ export class SpaceServer implements TransactionSealDestination {
       if (this.#structureLoadChangedDocs === changedDocs) {
         this.#structureLoadChangedDocs = undefined;
       }
+      if (readStarts.size > 0) this.#releaseReadStarts(runtime, readStarts);
     }
     // The ARRIVAL SEED (scopes.md §2; scoped-cell-instances.md, "A
     // pattern-owned cell narrower than its result starts from its declared
@@ -6635,13 +6970,59 @@ export class SpaceServer implements TransactionSealDestination {
     // demanding pair the defaults of its owned cells scoped narrower than
     // their owner, and a start seeds them only for the identity it runs
     // under. A viewer whose runtime runs none of the pattern never starts
-    // the piece, so the serving runtime seeds the viewer's instances here,
-    // once per (root, pair) in a tenure; without it the viewer's first
-    // write into such a cell creates the instance holding that one field.
+    // the piece, so the serving runtime seeds the viewer's instances here;
+    // without it the viewer's first write into such a cell creates the
+    // instance holding that one field. It seeds only the instances the
+    // pair's demand reaches: a view that can write a cell renders it, and
+    // rendering it watches the instance, absent or not, so the instance is
+    // in the pair's demand before any write. A piece reached only for its
+    // values, such as one a list card links to, owes that viewer nothing.
+    // A root is seeded once per (root, pair) in a tenure, and again for a
+    // pair whose demand reaches a cell an earlier seed passed over.
     // Awaited ahead of the arrival re-arm, so a node re-run for the
     // arriving demander reads the seeded instance instead of running once
     // more when the seed lands.
-    for (const key of new Set([...rootKeys.keys(), ...changed])) {
+    const reopened = new Map<string, Set<string>>();
+    for (const key of changed) {
+      const sep = key.indexOf("\0");
+      const scopeKey = key.slice(0, sep);
+      const roots = this.#passedOverOwnedCells.get(
+        `${scopeOfScopeKey(scopeKey)}\0${key.slice(sep + 1)}`,
+      );
+      if (roots === undefined) continue;
+      const pairs = this.#demandersByKey.get(key);
+      if (pairs === undefined) continue;
+      // The pairs that reach this instance of the cell newly, and whose own
+      // instance of it this is: a pair already on the key was seeded with
+      // it reached, and a key a user's sessions share changes as each one
+      // comes and goes.
+      const entering: string[] = [];
+      for (const [pairKey, identity] of pairs) {
+        if (!fullReconcile && !enteredPairs.get(key)?.has(pairKey)) continue;
+        if (scopeKeyApplicableTo(scopeKey, identity)) entering.push(pairKey);
+      }
+      if (entering.length === 0) continue;
+      for (const rootId of roots) {
+        let open = reopened.get(rootId);
+        if (open === undefined) {
+          open = new Set();
+          reopened.set(rootId, open);
+        }
+        for (const pairKey of entering) open.add(pairKey);
+      }
+    }
+    const seedKeys = new Set([...rootKeys.keys(), ...changed]);
+    for (const rootId of reopened.keys()) {
+      for (const key of this.#keysByRootId.get(rootId) ?? []) {
+        seedKeys.add(key);
+      }
+      for (const key of this.#keysByResolvedRoot.get(rootId) ?? []) {
+        seedKeys.add(key);
+      }
+    }
+    // A root several keys name is seeded once a pass for each pair.
+    const seededThisPass = new Set<string>();
+    for (const key of seedKeys) {
       if (
         !this.#demandedRoots.has(key) ||
         this.#pendingStructureLoads.has(key) ||
@@ -6669,13 +7050,28 @@ export class SpaceServer implements TransactionSealDestination {
       }
       for (const [pairKey, identity] of demanders) {
         const seedKey = `${rootScope}\0${pairKey}`;
-        if (seeded.has(seedKey)) continue;
+        const reopening = reopened.get(rootId)?.has(pairKey) === true;
+        if (seeded.has(seedKey) && !reopening) continue;
+        const passKey = `${rootId}\0${seedKey}`;
+        if (seededThisPass.has(passKey)) continue;
+        seededThisPass.add(passKey);
+        // A seeding run again forgets the pair's earlier one first, so if
+        // it is incomplete it is asked again, as a first seeding is.
+        if (reopening) seeded.delete(seedKey);
         const root = runtime.getCellFromLink({
           space: this.#options.space,
           id: rootId as never,
           path: [],
           scope: rootScope,
         });
+        const passedOver = new Set<string>();
+        const reached = (link: NormalizedFullLink): boolean => {
+          const demanded = this.#demandersByKey.get(
+            toDirtyKey(link.id, resolveScopeKey(link.scope, identity)),
+          )?.has(pairKey) === true;
+          if (!demanded) passedOver.add(`${link.scope}\0${link.id}`);
+          return demanded;
+        };
         // Whether the wave lost this seeding for good, which it can report
         // before the seeding returns: one call seeds several instances, each
         // sealing into a wave that may settle first.
@@ -6685,6 +7081,7 @@ export class SpaceServer implements TransactionSealDestination {
             root,
             identity,
             {
+              reached,
               // A seed the wave lost for good, after it came back as done
               // here: the pair is unseeded again, and asked again when the
               // key next changes, as an incomplete seeding is.
@@ -6697,6 +7094,7 @@ export class SpaceServer implements TransactionSealDestination {
             },
           );
           if (!this.#active || this.#runtime !== runtime) return;
+          this.#notePassedOver(rootId, passedOver);
           // An incomplete seeding — the piece stopped, or a declaration
           // the manifest no longer vouches for — is asked again when the
           // key next changes, as is one the wave has already lost.
@@ -6705,6 +7103,10 @@ export class SpaceServer implements TransactionSealDestination {
           stats.demand.ownedDefaultSeeds += 1;
         } catch (error) {
           if (!this.#active || this.#runtime !== runtime) return;
+          // What the seeding passed over before it failed is still owed:
+          // the pair reaching one of those cells must bring the seed back,
+          // and the piece's own key need not change for that.
+          this.#notePassedOver(rootId, passedOver);
           logger.warn("demand-seed-failed", () => [
             `seeding the defaults the piece at ${rootId} owes a demander failed`,
             error,
@@ -6718,20 +7120,49 @@ export class SpaceServer implements TransactionSealDestination {
       // demander only (their per-instance record is kept — B7). The
       // resolved piece root of an argument-doc demand joins the root
       // set, so a piece demanded through its argument doc re-arms too.
-      const rootIds = new Set<string>();
+      // Each root names the pairs that arrived on its keys, so a node is
+      // re-armed only where one of them has an instance on it that is not
+      // current: a pair whose session demands nothing at its own scope has
+      // none on a node that runs per session (scopes.md §2).
+      const arrivingByRoot = new Map<string, Set<string>>();
+      const noteArriving = (rootId: string, pairKeys: ReadonlySet<string>) => {
+        let arriving = arrivingByRoot.get(rootId);
+        if (arriving === undefined) {
+          arriving = new Set();
+          arrivingByRoot.set(rootId, arriving);
+        }
+        for (const pairKey of pairKeys) arriving.add(pairKey);
+      };
       for (const key of arrivals) {
-        rootIds.add(key.slice(key.indexOf("\0") + 1));
+        const pairKeys = new Set([
+          ...enteredPairs.get(key) ?? [],
+          ...reachedOn.get(key) ?? [],
+        ]);
+        noteArriving(key.slice(key.indexOf("\0") + 1), pairKeys);
         const resolved = this.#pieceRootByDemandKey.get(key);
-        if (resolved !== undefined) rootIds.add(resolved);
+        if (resolved !== undefined) noteArriving(resolved, pairKeys);
         for (
           const enclosing of this.#enclosingRootsByDemandKey.get(key) ?? []
         ) {
-          rootIds.add(enclosing);
+          noteArriving(enclosing, pairKeys);
         }
       }
-      const rearmed = runtime.scheduler.invalidateActionsForDemandRoots(
-        [...rootIds],
-      );
+      let rearmed = 0;
+      for (const [rootId, pairKeys] of arrivingByRoot) {
+        const arriving = [];
+        for (const pairKey of pairKeys) {
+          const identity = identityByPair.get(pairKey);
+          if (identity === undefined) continue;
+          arriving.push({
+            identity,
+            session: this.#reachesSession(pairKey),
+          });
+        }
+        rearmed += runtime.scheduler.invalidateActionsForDemandRoots(
+          [rootId],
+          arriving,
+        );
+      }
       stats.demandArrivals += 1;
       logger.debug?.("demand-arrival", () => [
         `demanders arrived for ${arrivals.size} root(s); re-armed ` +
@@ -6847,14 +7278,24 @@ export class SpaceServer implements TransactionSealDestination {
    * root this pulls that the pass then skips is one a client demands either
    * way, and a root this misses is one its traversal fetches as it always
    * did.
+   *
+   * The roots of `parked`, which this pass parked as plain without a load,
+   * are pulled too: the sync is the one step of the load that is not about
+   * finding a piece, and it is what puts a demanded document in the
+   * replica, where a later read of it that does not sync finds it. A parked
+   * root has no traversal to sync it again, so one whose sync rejects, and
+   * that no commit re-armed meanwhile, is taken out of its park and added to
+   * `rootKeys`, owed a load: this pass loads it, and its traversal's sync
+   * and failure arm then treat it as any other root's.
    */
   async #loadStructureRootDocs(
     runtime: Runtime,
-    rootKeys: ReadonlyMap<string, { id: string; scope?: CellScope }>,
+    rootKeys: Map<string, { id: string; scope: CellScope }>,
+    parked: ReadonlyMap<string, { id: string; scope: CellScope }>,
   ): Promise<void> {
     const pending: Promise<unknown>[] = [];
-    for (const [key, root] of rootKeys) {
-      if (this.#terminalStructureLoads.has(key)) continue;
+    for (const [key, root] of [...rootKeys, ...parked]) {
+      if (!parked.has(key) && this.#terminalStructureLoads.has(key)) continue;
       if (neverAPieceRootId(root.id)) continue;
       const scope = root.scope ?? "space";
       // A scoped demand that reads meta-less falls back to the SPACE
@@ -6873,8 +7314,17 @@ export class SpaceServer implements TransactionSealDestination {
         });
         // A sync that rejects is not this pass's to report: the root's own
         // traversal issues the same sync a moment later and its failure arm
-        // counts and logs what went wrong.
-        pending.push(cell.sync().catch(() => {}));
+        // counts and logs what went wrong. A parked root is loaded for that.
+        pending.push(
+          cell.sync().catch(() => {
+            if (!parked.has(key) || !this.#terminalStructureLoads.has(key)) {
+              return;
+            }
+            this.#terminalStructureLoads.delete(key);
+            this.#pendingStructureLoads.add(key);
+            rootKeys.set(key, root);
+          }),
+        );
       }
     }
     if (pending.length === 0) return;
@@ -7013,7 +7463,7 @@ export class SpaceServer implements TransactionSealDestination {
       keys.delete(key);
       if (keys.size === 0) {
         this.#keysByRootId.delete(id);
-        this.#seededDemanders.delete(id);
+        this.#retireSeedingIfUnnamed(id);
       }
     }
     const resolvedRoots = [
@@ -7028,10 +7478,142 @@ export class SpaceServer implements TransactionSealDestination {
         rkeys.delete(key);
         if (rkeys.size === 0) {
           this.#keysByResolvedRoot.delete(resolved);
-          this.#seededDemanders.delete(resolved);
+          this.#retireSeedingIfUnnamed(resolved);
         }
       }
     }
+  }
+
+  /**
+   * Retires what the arrival seed holds for the piece at `rootId`, the pairs
+   * it seeded and the cells it passed over, once no demand key names the
+   * piece, either directly or through a key that resolves to it. While one
+   * key still names it, a demander whose view reaches a passed-over cell is
+   * still owed that cell's seed.
+   */
+  #retireSeedingIfUnnamed(rootId: string): void {
+    if (
+      this.#keysByRootId.has(rootId) || this.#keysByResolvedRoot.has(rootId)
+    ) return;
+    this.#seededDemanders.delete(rootId);
+    this.#forgetPassedOver(rootId);
+  }
+
+  /**
+   * Records `cells`, each `${scope}\0${doc id}`, the owned cells the arrival
+   * seed of the piece at `rootId` passed over for a demander not reaching
+   * them, so a demander whose instance of one enters its demand later has
+   * the seed run again for it.
+   */
+  #notePassedOver(rootId: string, cells: ReadonlySet<string>): void {
+    if (cells.size === 0) return;
+    let held = this.#passedOverByRoot.get(rootId);
+    if (held === undefined) {
+      held = new Set();
+      this.#passedOverByRoot.set(rootId, held);
+    }
+    for (const cell of cells) {
+      held.add(cell);
+      let roots = this.#passedOverOwnedCells.get(cell);
+      if (roots === undefined) {
+        roots = new Set();
+        this.#passedOverOwnedCells.set(cell, roots);
+      }
+      roots.add(rootId);
+    }
+  }
+
+  /** Drops what `#notePassedOver` recorded for the piece at `rootId`. */
+  #forgetPassedOver(rootId: string): void {
+    const cells = this.#passedOverByRoot.get(rootId);
+    if (cells === undefined) return;
+    this.#passedOverByRoot.delete(rootId);
+    for (const cell of cells) {
+      const roots = this.#passedOverOwnedCells.get(cell);
+      if (roots === undefined) continue;
+      roots.delete(rootId);
+      if (roots.size === 0) this.#passedOverOwnedCells.delete(cell);
+    }
+  }
+
+  /**
+   * Helper for `#loadDemandedStructure()`, which says whether a session's
+   * `row` makes its key a root, and why. It is a `"demand"` root when the
+   * row's session watches the instance as a root, or was sent one of a
+   * piece's values, as a piece reached only through a data link is (design
+   * §2.8 flag 4), which starts for the session that demands its values as
+   * one it watches does.
+   *
+   * A `computed:` document a session was sent is a root on that ground only
+   * while it holds no value and no node here writes it: a stopped piece left
+   * it unwritten, and only a run of the piece can answer the read. Such a
+   * root is a `"read"` root: the piece runs until it has written what the
+   * read reached, and is released then (`#releaseReadStarts()`). One that
+   * holds a value is the store's to serve, and one a node here writes is
+   * written once entering the key makes the node demanded, so neither is a
+   * root (serving-loop.md §1, "A computed document a demand names").
+   */
+  #rowRootReason(
+    runtime: Runtime,
+    row: Readonly<DemandedInstanceRow>,
+  ): "demand" | "read" | undefined {
+    if (row.root) return "demand";
+    if (row.piece !== true) return undefined;
+    if (!isComputedId(row.id)) return "demand";
+    if (
+      row.valueless !== true ||
+      runtime.scheduler.hasWriterOf({
+        space: this.#options.space,
+        id: row.id,
+        scope: row.scope,
+      })
+    ) return undefined;
+    return "read";
+  }
+
+  /**
+   * Helper for `#loadDemandedStructure()`, which releases the pieces the
+   * structure loads of a pass started for read roots, `batch`, by key, once
+   * each has settled (`Runtime.settledFor()`): its derivations have run, and
+   * so has the async work its builtins began, a fetch's answer and what it
+   * derives included, which the runtime's idle does not wait for. The store
+   * then holds what the read reached. Each is released only where every start
+   * of it answered a read (`Runner.releaseReadStart()`), so a piece another
+   * root, an event or an enclosing pattern has asked for since keeps running.
+   * Nothing is released for a key that a demand other than a read has made a
+   * root since. The pieces of one batch are released together, once all of
+   * them have settled, so the document release each asks for is one pass, not
+   * one for each piece. A park ends the wait, with the tenure's runtime.
+   */
+  #releaseReadStarts(
+    runtime: Runtime,
+    batch: ReadonlyMap<string, readonly OwningRootAddress[]>,
+  ): void {
+    const signal = this.#structureLoadAbort.signal;
+    const cells = new Map(
+      [...batch].map(([key, roots]) => [
+        key,
+        roots.map((root) => runtime.getCellFromLink({ ...root, path: [] })),
+      ]),
+    );
+    Promise.all(
+      [...cells.values()].flat().map((cell) =>
+        runtime.settledFor(cell, signal)
+      ),
+    ).then(() => {
+      if (signal.aborted || !this.#active || this.#runtime !== runtime) return;
+      for (const [key, pieces] of cells) {
+        if (
+          this.#demandRootAddresses.has(key) && !this.#readRootKeys.has(key)
+        ) continue;
+        for (const piece of pieces) runtime.runner.releaseReadStart(piece);
+      }
+    }).catch((error) => {
+      logger.warn("read-release-failed", () => [
+        "releasing the pieces a demand pass started for reads failed:",
+        error,
+      ]);
+    });
   }
 
   /** Whether some client session demands `key`, or it is warm demand. */
@@ -7049,6 +7631,7 @@ export class SpaceServer implements TransactionSealDestination {
     this.#demandedPairCount -= this.#demandersByKey.get(key)?.size ?? 0;
     this.#demandersByKey.delete(key);
     this.#demandedRoots.delete(key);
+    this.#readRootKeys.delete(key);
     this.#unindexDemandKey(key);
     this.#pieceRootByDemandKey.delete(key);
     this.#pieceRootAddressByDemandKey.delete(key);
@@ -7154,12 +7737,14 @@ export class SpaceServer implements TransactionSealDestination {
    * links that name it is the owning piece's error
    * (`EnsurePieceOptions.sourcesRequired`), so the pass retries, parks and
    * reports it as it does the owning piece's own. The roots the walk finds are
-   * reported through `onSourceRoot`. */
+   * reported through `onSourceRoot`. With `forRead`, each piece the walk
+   * starts is started as a read's start (`EnsurePieceOptions.forRead`). */
   async #attemptStructureLoad(
     runtime: Runtime,
     root: { id: string; scope?: string },
     onOwningRoot: (root: OwningRootAddress) => void,
     onSourceRoot: (root: OwningRootAddress, owner: OwningRootAddress) => void,
+    forRead = false,
   ): Promise<StructureLoadAttempt> {
     const scope = root.scope ?? "space";
     const termini: OwningRootAddress[] = [];
@@ -7176,6 +7761,7 @@ export class SpaceServer implements TransactionSealDestination {
       enclosingSourcesOnly: true,
       sourcesRequired: true,
       onSourceRoot,
+      ...(forRead && { forRead: true }),
     };
     const verdict = await ensurePieceRunningVerdict(runtime, {
       space: this.#options.space,
@@ -7240,6 +7826,7 @@ export class SpaceServer implements TransactionSealDestination {
     attempt: StructureLoadAttempt,
     onOwningRoot: (root: OwningRootAddress) => void,
     onSourceRoot: (root: OwningRootAddress, owner: OwningRootAddress) => void,
+    forRead: boolean,
   ): Promise<StructureLoadAttempt> {
     if (this.#enginePatternIdentityAbsent(runtime, attempt.termini)) {
       this.#options.stats.structureLoadConfirmationsSkipped += 1;
@@ -7250,6 +7837,7 @@ export class SpaceServer implements TransactionSealDestination {
       root,
       onOwningRoot,
       onSourceRoot,
+      forRead,
     );
   }
 
@@ -7388,6 +7976,37 @@ export class SpaceServer implements TransactionSealDestination {
     return this.#rearmedAwaitingSettle.size > 0 &&
       runtime.storageManager.open(this.#options.space).replica
           .unappliedForeignSeqFloor?.() === undefined;
+  }
+
+  /**
+   * Helper for `#loadDemandedStructure()`, which parks the space-scoped root
+   * `key` that a judgment found to be a document a structure load starts no
+   * piece from, as that load would park it: terminal, watching the document
+   * alone, so that any commit to the document, by a client or by another
+   * serving loop, re-arms the load. The load reads the same document through
+   * the replica, finds no back-link to follow and no pattern pointer, and
+   * parks it watching that document alone. A commit to the document
+   * admitted since the pass opened `changedDocs` may postdate what the
+   * judgment read, and leaves the root in `rootKeys` to be loaded.
+   *
+   * @returns The root parked, whose document the pass still pulls into the
+   * replica (`#loadStructureRootDocs()`), or `undefined` where it was left
+   * to be loaded.
+   */
+  #parkPlainRoot(
+    key: string,
+    rootKeys: Map<string, { id: string; scope: CellScope }>,
+    changedDocs: ReadonlyMap<string, number>,
+  ): { id: string; scope: CellScope } | undefined {
+    const root = rootKeys.get(key);
+    if (root === undefined || changedDocs.has(root.id)) return undefined;
+    rootKeys.delete(key);
+    this.#demandedRoots.add(key);
+    this.#rootsAwaitingFirstLoad.delete(key);
+    this.#pendingStructureLoads.delete(key);
+    this.#structureLoadDeferralStreaks.delete(key);
+    this.#terminalStructureLoads.set(key, new Set([root.id]));
+    return root;
   }
 
   /**
@@ -7537,11 +8156,12 @@ export class SpaceServer implements TransactionSealDestination {
    * (`carriedRowsOf()`). This space is sent, the same way, the instances
    * that keep a root or a running piece of it stale upstream, and those a
    * run here is withdrawn for until their writer produces them
-   * (serving-loop.md §1, "A root stale upstream").
+   * (serving-loop.md §1, "A root stale upstream"). A loop whose index mode
+   * carries no demand (`StoreCurrency.carriesDemand`) sends none.
    */
   #syncCarriedDemand(): void {
     const currency = this.#currency;
-    if (currency === undefined) return;
+    if (currency === undefined || !currency.carriesDemand) return;
     const reads = [
       ...[...currency.foreignReads.values()].flat(),
       ...currency.upstreamReads,
@@ -7566,17 +8186,20 @@ export class SpaceServer implements TransactionSealDestination {
   /**
    * Helper for `#loadDemandedStructure()`, which gives up on what is
    * upstream of each held root and each stale running piece for which no
-   * piece the judgment named can make progress.
+   * piece the judgment of `currency` named can make progress.
    *
    * @returns The demand keys that were held for a reader given up on.
    */
-  #releaseStuckUpstream(runtime: Runtime): Set<string> {
+  #releaseStuckUpstream(
+    runtime: Runtime,
+    currency: StoreCurrency,
+  ): Set<string> {
     const released = new Set<string>();
-    const currency = this.#currency;
-    if (currency === undefined) return released;
     for (const [reader, producers] of currency.upstreamProducers) {
       if (
-        [...producers].some((piece) => this.#producerProgresses(runtime, piece))
+        [...producers].some((piece) =>
+          this.#producerProgresses(runtime, currency, piece)
+        )
       ) continue;
       for (const key of currency.abandonUpstream(reader)) released.add(key);
       logger.info?.("currency-upstream-abandoned", () => [
@@ -7645,8 +8268,12 @@ export class SpaceServer implements TransactionSealDestination {
    * One whose load ended without a start, and one that ran and was
    * recorded with the reader stale still, cannot.
    */
-  #producerProgresses(runtime: Runtime, piece: string): boolean {
-    const { named, unrecorded } = this.#currency!.producerProgress(piece);
+  #producerProgresses(
+    runtime: Runtime,
+    currency: StoreCurrency,
+    piece: string,
+  ): boolean {
+    const { named, unrecorded } = currency.producerProgress(piece);
     if (named) return true;
     if (runtime.scheduler.hasNodesUnderDemandRoot(piece)) {
       return unrecorded && !this.#upstreamRecordBlocked;
@@ -8708,8 +9335,8 @@ export class SpaceServer implements TransactionSealDestination {
     // metadata and this loop's `#watermark` still advance while the doc
     // lags, and on a quiet space no re-advance follows (the advance is
     // input-driven; the next one comes with the next input batch).
-    // Accepted, not a gap to fix here: watermark forgery is an authored
-    // intrusion inside protocol.md §1's threat model, and the failure
+    // Watermark forgery is the open problem protocol.md §1's threat
+    // model records. The failure
     // is conservative for clients — waitForSettled reads the DOC, so a
     // dropped doc write leaves them unsettled (never settled early),
     // until the next input-driven advance re-lands it.
@@ -9014,6 +9641,25 @@ export class SpaceServer implements TransactionSealDestination {
       if (releasedBy(eventId)) this.#drainInFlight.delete(eventId);
       this.#requeueCatchUp.delete(eventId);
     }
+    // A failed event's record goes once its own entry has its consequence.
+    // The outcome names events by id alone, which another stream's pending
+    // entry may carry too (events.md §4), so the store says which entry it
+    // was.
+    const failedEvents = this.#options.failedEvents;
+    if (failedEvents !== undefined && failedEvents.size > 0) {
+      const committed = new Set(outcome.committedEventIds);
+      for (const [key, { event }] of failedEvents) {
+        if (!committed.has(event.eventId)) continue;
+        const stored = this.#storedStreamEntry(
+          event.sidecarId,
+          event.eventId,
+          event.seq,
+        );
+        if (stored === undefined || stored.consequenced === true) {
+          failedEvents.delete(key);
+        }
+      }
+    }
     for (const eventId of outcome.requeuedEventIds) {
       if (releasedBy(eventId)) this.#drainInFlight.delete(eventId);
     }
@@ -9072,6 +9718,7 @@ export class SpaceServer implements TransactionSealDestination {
     stats.supersededWrites += outcome.supersededWrites;
     stats.events.orphanDeliveriesRefused += outcome.orphanDeliveriesRefused;
     stats.events.staleReadRequeues += outcome.staleReadRequeues;
+    stats.events.streamOrderRequeues += outcome.streamOrderRequeues;
     // Phase 3: a REQUEUED event's consequence contribution was rolled
     // back whole — its entry stays unconsequenced and durable, so the
     // next wave's scan re-finds and re-runs it (serving-loop.md §3d's
@@ -9459,11 +10106,16 @@ export class SpaceServer implements TransactionSealDestination {
     this.#uncommittedDeliveryFailureEpochs.clear();
     if (offerRuntime) this.#leaveDemandedEntities(this.#runtime!);
     this.#demandedRoots.clear();
+    this.#readRootKeys.clear();
     this.#demandersByKey.clear();
     this.#demandedPairCount = 0;
     this.#pieceRootByDemandKey.clear();
     this.#pieceRootAddressByDemandKey.clear();
     this.#seededDemanders.clear();
+    this.#sessionDemandCounts.clear();
+    this.#sessionDemandByKey.clear();
+    this.#passedOverOwnedCells.clear();
+    this.#passedOverByRoot.clear();
     this.#keysByRootId.clear();
     this.#keysByResolvedRoot.clear();
     this.#enclosingRootsByDemandKey.clear();

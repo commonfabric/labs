@@ -57,7 +57,7 @@ collection does with it:
   alone. `namesTable` publishes a row only for a grammar-admitted key, so a
   member skipped the first way has no name by every lookup a reader has. The
   exemplar's item declares none and calls `backfillNames`; Topics' topic
-  declares one and its board calls `recordNames`.
+  declares one, the `recordName` verb `recordNames` sends to.
 - **The declaration.** `NamingDeclaration` is what a collection publishes so a
   consumer learns the policy rather than assuming one: whether a name is unique
   across history or only among current members, whether it is permanent, whether
@@ -106,11 +106,14 @@ empty.
 
 ## The mention universe: `mentionable.ts`
 
-The one derivation both this exemplar and the Topics board build their mention
-universe with. `mentionableIndex` reads three display strings off each member —
-its display name, its title, and its own `shortName` — and returns one document
-of `MentionableRow` copies, each carrying the member itself as an unread
-reference under the `piece` key;
+The derivation this exemplar builds its mention universe with, and the row shape
+the Topics board's universe takes. The Topics board does not run the derivation:
+its universe is the rows of a query over its collection, which selects the same
+three strings beside the member's reference ([Topics](#topics) below).
+`mentionableIndex` reads three display strings off each member — its display
+name, its title, and its own `shortName` — and returns one document of
+`MentionableRow` copies, each carrying the member itself as an unread reference
+under the `piece` key;
 [the mentionable convention](../../../docs/common/conventions/mentionable.md) is
 what the editors consume it through. `mentionableRowsOf` is the per-member
 projection on its own, over any list of cells.
@@ -267,8 +270,9 @@ cf piece call --cell /of:<board> backfillNames --json '{"agentName":"Sol"}'
   pattern, wired through the library the way the exemplar is. It holds the
   library to a member pattern it does not own — allocation on create,
   `backfillNames`, the names table, and the reverse lookup, all over topics,
-  through a board that is not the Topics board. `recordNames` is covered where
-  its member contract is declared, in `../../apps/topics/naming.test.tsx`.
+  through a board that is not the Topics board. `recordNames` is covered in
+  `naming.test.tsx`, over stand-in members; the `recordName` verb it sends to is
+  covered where a member declares it, in `../../apps/topics/naming.test.tsx`.
 
 Two tests of this directory's code live under `../../integration/`, because each
 needs more than one runtime:
@@ -296,12 +300,13 @@ One more lives in the shell package, because it needs a browser as well:
 ## Topics
 
 The Topics board (`../../apps/topics/`) is the collection this library exists
-for, and it calls it: `addTopic` allocates in the same transaction as its append
-and passes the name into the topic it creates, its `backfillNames` verb runs
-`recordNames` over what the board held before, each topic stores its own name
-and publishes it as `shortName`, and both boards derive their mention universe
-through `mentionable.ts`. Every place a number shows on either board reads that
-one property: the header, the cards, the survey rows, and the universe rows the
-derivation copies from each member. The deployed Topics board carries the
-namespace — every topic numbered, the `names` map dense with no gaps, and the
-`top` slug bound — and every topic on it publishes the number it stores.
+for. It numbers its topics from a counter cell of its own rather than through
+`createNamed`, since its topics live in an indexed collection and it reads no
+map to allocate: `addTopic` takes the next number, passes it into the topic it
+creates, adds the topic to the board's collection and writes the topic into the
+`names` map under that number, in one transaction. Each topic stores its own
+number and publishes it as `shortName`, and the board's mention universe is rows
+of its collection in the shape `mentionable.ts` declares (`MentionableRow`). The
+board publishes `naming` and the `names` map, which is what a `top` slug is
+bound to, so `top/42` reaches a topic as it reaches a member of the exemplar
+board.

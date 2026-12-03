@@ -35,15 +35,28 @@ export const FIRST_PARTY_HTTP_AUTH_HEADERS = {
   userDid: FIRST_PARTY_USER_DID_HEADER,
 } as const;
 
-export const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES = [
-  "/api/agent-tools/web-read",
-  "/api/agent-tools/web-search",
-  "/api/sandbox/exec",
-] as const;
+/** A toolshed route whose requests carry a first-party proof. */
+type FirstPartyRoute = {
+  readonly methods: readonly string[];
 
-const protectedRouteSet = new Set<string>(
-  PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES,
-);
+  /**
+   * The route's path. One ending in `/` stands for every longer path that
+   * starts with it.
+   */
+  readonly path: string;
+};
+
+/**
+ * The routes that the fetch builtins and the runtime client sign requests to.
+ */
+const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES: readonly FirstPartyRoute[] = [
+  { methods: ["POST"], path: "/api/agent-tools/web-read" },
+  { methods: ["POST"], path: "/api/agent-tools/web-search" },
+  { methods: ["GET", "POST"], path: "/api/ai/img" },
+  { methods: ["POST"], path: "/api/ai/voice/transcribe" },
+  { methods: ["GET"], path: "/api/link-preview/" },
+  { methods: ["POST"], path: "/api/sandbox/exec" },
+];
 
 const DEFAULT_VALID_FOR_SECONDS = 60;
 const DEFAULT_MAX_PROOF_AGE_SECONDS = 300;
@@ -62,12 +75,18 @@ function authError(message: string): FirstPartyHttpAuthError {
   return new FirstPartyHttpAuthError(message);
 }
 
+/** Does the runtime sign a `method` request to `url`'s path? */
 export function isProtectedToolshedFirstPartyRoute(
   url: URL,
   method: string,
 ): boolean {
-  return method.toUpperCase() === "POST" &&
-    protectedRouteSet.has(normalizeProtectedPath(url.pathname));
+  const requested = method.toUpperCase();
+  return PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES.some(({ methods, path }) =>
+    methods.includes(requested) &&
+    (path.endsWith("/")
+      ? url.pathname.startsWith(path) && url.pathname.length > path.length
+      : normalizeProtectedPath(url.pathname) === path)
+  );
 }
 
 export function isToolshedApiOrigin(url: URL, apiBase: URL): boolean {
@@ -350,6 +369,13 @@ export async function signFirstPartyHttpRequest(params: {
 
 export async function verifyFirstPartyHttpRequest(params: {
   request: Request;
+
+  /**
+   * The server's public origin. A proof may name its authority in place of the
+   * one the request was sent to, which differs when a request addressed to the
+   * public origin is sent to the server's own listener.
+   */
+  publicOrigin?: URL;
   nowSeconds?: number;
   maxProofAgeSeconds?: number;
   futureSkewSeconds?: number;
@@ -388,22 +414,29 @@ export async function verifyFirstPartyHttpRequest(params: {
   const bodyBytes = await bodyBytesFromRequest(request);
   assertBodySha256(request.headers, bodyBytes);
 
-  const base = requestProofBase({
-    method: request.method,
-    url: new URL(request.url),
-    headers: request.headers,
-    userDid,
-    issuedAt: parsedAuth.issuedAt,
-    validUntil: parsedAuth.validUntil,
-    proofKind: parsedAuth.proofKind,
-  });
-
   const verifier = await VerifierIdentity.fromDid(parsedAuth.did as DIDKey);
   const proof = parseProofHeader(proofHeader);
-  const verified = await verifier.verify({
-    payload: textEncoder.encode(base),
-    signature: proof,
-  });
+  const verify = (url: URL) =>
+    verifier.verify({
+      payload: textEncoder.encode(requestProofBase({
+        method: request.method,
+        url,
+        headers: request.headers,
+        userDid,
+        issuedAt: parsedAuth.issuedAt,
+        validUntil: parsedAuth.validUntil,
+        proofKind: parsedAuth.proofKind,
+      })),
+      signature: proof,
+    });
+
+  const url = new URL(request.url);
+  let verified = await verify(url);
+  if (verified.error && params.publicOrigin !== undefined) {
+    url.host = params.publicOrigin.host;
+    url.port = params.publicOrigin.port;
+    verified = await verify(url);
+  }
   if (verified.error) throw verified.error;
 
   return { userDid: userDid as DIDKey };

@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 import type { FabricPlainObject } from "@commonfabric/api";
@@ -6,6 +5,12 @@ import { stripAnsi } from "@commonfabric/cli/view/ansi";
 import { taggedHashStringOf } from "@commonfabric/data-model";
 import { legacySpaceDid } from "@commonfabric/identity";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { boardFile } from "./sync.ts";
 import {
@@ -25,6 +30,7 @@ import {
   similarAction,
   stdinText,
   syncAction,
+  systemPrograms,
   titleAction,
   type TopicsDeps,
   USAGE,
@@ -37,6 +43,7 @@ import {
   BOARD_DOCS,
   type BoardServer,
   boardServer,
+  COLLECTION_BOARD,
   INPUT_1,
   link,
   SPACE,
@@ -63,8 +70,6 @@ describe("topics command", () => {
   let dir: string;
   let output: string[];
   let warnings: string[];
-  let opened: string[];
-  let copied: string[];
   let calls: Call[];
   let results: Map<string, unknown>;
   let stepped: string[];
@@ -81,8 +86,6 @@ describe("topics command", () => {
     dir = await Deno.makeTempDir({ prefix: "topics-tool-command-" });
     output = [];
     warnings = [];
-    opened = [];
-    copied = [];
     calls = [];
     results = new Map();
     stepped = [];
@@ -303,8 +306,8 @@ describe("topics command", () => {
     },
     write: (text) => output.push(text),
     warn: (text) => warnings.push(text),
-    openUrl: (url) => Promise.resolve(void opened.push(url)),
-    copyText: (text) => Promise.resolve(void copied.push(text)),
+    // Programs that fail, for a test that opens or copies to replace.
+    programs: { open: ["false"], copy: ["false"] },
     identityDid: () => Promise.resolve("did:key:z6Mk-tester"),
     env: (name) =>
       ({
@@ -1129,6 +1132,49 @@ describe("topics command", () => {
         .toBe(2);
     });
 
+    it("prints a Topic created on a board that keeps a collection, whose answer leads to the Topic's piece and whose row holds no number yet", async () => {
+      const cells: string[] = [];
+      const collecting: TopicsDeps = {
+        ...deps,
+        serverExecutes: () => Promise.resolve(true),
+        env: (name) =>
+          name === "TOPICS_BOARD" ? `/${COLLECTION_BOARD}` : deps.env(name),
+        // Files the Topic the way the board's `addTopic` does: the piece and
+        // its row in one commit's worth of writes, the row not yet filled in,
+        // and an answer naming a document that links the piece.
+        async run(_program, args, _env, stdin) {
+          cells.push(args[4]);
+          const { title, body } = JSON.parse(stdin);
+          await board.write({
+            "of:fid1:topic-piece-3": {
+              value: {},
+              argument: link("of:fid1:input-3"),
+            },
+            "of:fid1:input-3": {
+              value: { title, body, shortName: "3", comments: [], links: [] },
+            },
+            "of:fid1:created-3": { value: link("of:fid1:topic-piece-3") },
+          });
+          await board.collection.add("of:fid1:topic-piece-3", null);
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              invocation: args[args.indexOf("--invocation") + 1],
+              status: "settled",
+              result: { topic: { $link: "/of:fid1:created-3" } },
+            }),
+            stderr: "",
+          };
+        },
+      };
+      await newAction({ agentName: "Sol" }, "Sprinkles", "Body.", collecting);
+
+      expect(cells).toEqual([`/${COLLECTION_BOARD}`]);
+      expect(printed()).toBe(
+        "Created top/3 (/of:fid1:created-3).\ntop/3  -           Sprinkles",
+      );
+    });
+
     it("throws when the call names no created Topic", async () => {
       applyWrites = false;
 
@@ -1137,6 +1183,46 @@ describe("topics command", () => {
           /without naming the Topic it created/,
         );
       expect(stepped).toEqual([]);
+    });
+  });
+
+  describe("commentAction() on a board that keeps a collection", () => {
+    it("writes to the Topic's piece, and confirms the comment reads back", async () => {
+      const cells: string[] = [];
+      const collecting: TopicsDeps = {
+        ...deps,
+        serverExecutes: () => Promise.resolve(true),
+        env: (name) =>
+          name === "TOPICS_BOARD" ? `/${COLLECTION_BOARD}` : deps.env(name),
+        async run(_program, args, _env, stdin) {
+          cells.push(args[4]);
+          const { body, agentName } = JSON.parse(stdin);
+          await board.write({
+            "of:fid1:input-2": {
+              value: {
+                ...BOARD_DOCS["of:fid1:input-2"].value as FabricPlainObject,
+                comments: [{
+                  author: { kind: "agent", name: agentName },
+                  body,
+                  sentAt: 9000,
+                }],
+              },
+            },
+          });
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              invocation: args[args.indexOf("--invocation") + 1],
+              status: "settled",
+            }),
+            stderr: "",
+          };
+        },
+      };
+      await commentAction({ agentName: "Sol" }, "top/2", "Glazed.", collecting);
+
+      expect(cells).toEqual(["/of:fid1:topic-piece-2"]);
+      expect(printed()).toContain("Commented on top/2.");
     });
   });
 
@@ -1535,6 +1621,36 @@ describe("topics command", () => {
       expect(state.drafts).toEqual({});
     });
 
+    it("puts the Topic read in `browse` on the clipboard with the program it is given", async () => {
+      const clipboard = join(dir, "clipboard");
+      let keys: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const terminal = liveTerminal((live) => {
+        keys = live;
+        keys.enqueue(new TextEncoder().encode("y"));
+      });
+      await main(["browse", "1"], {
+        ...deps,
+        programs: {
+          open: ["false"],
+          copy: ["sh", "-c", 'cat > "$0"', clipboard],
+        },
+        terminal: {
+          ...terminal,
+          // The input ends once the copy is reported done, or failed.
+          write(text) {
+            terminal.write(text);
+            if (keys !== undefined && /Copied top\/1\.|exited/.test(text)) {
+              keys.close();
+              keys = undefined;
+            }
+          },
+        },
+      });
+
+      expect(await Deno.readTextFile(clipboard)).toBe("top/1");
+      expect(stripAnsi(output.join(""))).not.toContain("exited with status");
+    });
+
     it("takes back the newest link to an address for `unlink`", async () => {
       await run("link", "1", "https://example.com/c", "--agent-name", "Sol");
       await run("unlink", "1", "https://example.com/c", "--agent-name", "Sol");
@@ -1873,6 +1989,23 @@ describe("topics command", () => {
       await expect(run("sync", "--json")).rejects.toThrow(
         "`sync` takes no `--json`.",
       );
+    });
+  });
+
+  describe("systemPrograms()", () => {
+    it("returns the programs that open a web browser and fill the clipboard on each system", () => {
+      expect(systemPrograms("darwin")).toEqual({
+        open: ["open"],
+        copy: ["pbcopy"],
+      });
+      expect(systemPrograms("linux")).toEqual({
+        open: ["xdg-open"],
+        copy: ["xclip", "-selection", "clipboard"],
+      });
+      expect(systemPrograms("windows")).toEqual({
+        open: ["explorer"],
+        copy: ["clip"],
+      });
     });
   });
 

@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { describe, it } from "@commonfabric/test-support/test";
 import {
   BACKGROUND_LOG_ENV,
   READY_MARKER,
@@ -858,13 +858,12 @@ describe("opening a capability on a machine that answers", () => {
       .toBe(true);
 
     // The runner image carries the FUSE runtime and not its development
-    // files, so `fusermount3` answers while the library the mount opens
-    // is absent. What the probe asks has to be the library.
-    const library = machine({
+    // files, so `fusermount3` answers while the headers are absent.
+    const headers = machine({
       "pkg-config --exists fuse3": "!no such package",
     });
-    await open("fuse", library);
-    expect(library.asked.some((line) => line.includes("libfuse3-dev")))
+    await open("fuse", headers);
+    expect(headers.asked.some((line) => line.includes("libfuse3-dev")))
       .toBe(true);
 
     // The unmount runs `fusermount3`, which the development files do not
