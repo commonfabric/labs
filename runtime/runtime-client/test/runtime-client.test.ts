@@ -7,6 +7,7 @@ import { attachOptionsFrom, RuntimeClient } from "@/runtime-client.ts";
 import { findKeyMaterial } from "@/shared/key-material.ts";
 import {
   type CellRef,
+  type FetchToolshedRequest,
   NotificationType,
   type OfferProfileSuggestionRequest,
   RequestType,
@@ -1384,6 +1385,43 @@ describe("RuntimeClient", () => {
       });
 
       expect((requests[1] as { download?: boolean }).download).toBe(true);
+    });
+
+    it("returns the response that a toolshed request returns", async () => {
+      const requests: FetchToolshedRequest[] = [];
+      let body = new TextEncoder().encode("hello");
+      let status = 200;
+      const conn = {
+        on: () => {},
+        request: (message: FetchToolshedRequest) => {
+          requests.push(message);
+          return Promise.resolve({ status, body: new FabricBytes(body) });
+        },
+      } as unknown as never;
+      const client = new (RuntimeClient as unknown as {
+        new (conn: never, options: unknown): RuntimeClient;
+      })(conn, undefined);
+
+      const fetched = await client.fetchToolshed("/api/link-preview/x");
+      expect(fetched.ok).toBe(true);
+      expect(await fetched.text()).toBe("hello");
+      expect(requests[0]).toEqual({
+        type: RequestType.FetchToolshed,
+        path: "/api/link-preview/x",
+        method: "GET",
+      });
+
+      body = new Uint8Array();
+      status = 204;
+      const posted = await client.fetchToolshed("/api/ai/voice/transcribe", {
+        method: "POST",
+        content: new Blob(["audio"], { type: "audio/wav" }),
+      });
+      expect(posted.status).toBe(204);
+      expect(requests[1].method).toBe("POST");
+      expect(requests[1].content?.type).toBe("audio/wav");
+      expect(new TextDecoder().decode(requests[1].content?.body.slice()))
+        .toBe("audio");
     });
 
     it("sends the name of the file the bytes came from", async () => {

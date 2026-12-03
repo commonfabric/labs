@@ -263,22 +263,6 @@ export const EnvSchema = z.object({
   STRAVA_CLIENT_ID: z.string().default(""),
   STRAVA_CLIENT_SECRET: z.string().default(""),
 
-  //
-  // Plaid Integration
-  //
-  //   * /routes/integrations/plaid-oauth
-  //
-
-  PLAID_CLIENT_ID: z.string().default(""),
-  PLAID_SECRET: z.string().default(""),
-  // The environments the Plaid SDK has an address for.
-  PLAID_ENV: z.enum(["sandbox", "production"]).default("sandbox"),
-  PLAID_PRODUCTS: z.string().default("transactions"),
-  PLAID_COUNTRY_CODES: z.string().default("US"),
-  PLAID_REDIRECT_URI: z.string().optional(),
-  // Strict parse (see boolFlag); previously z.coerce.boolean() turned "false" into true.
-  PLAID_SYNC_ALL_TRANSACTIONS: boolFlag(),
-
   // The toolshed's public origin: the one clients dial, the audience every
   // signed invite and inbox request is checked against, the base of the
   // webhook and ingest URLs it returns, sandbox CF_API_URL when

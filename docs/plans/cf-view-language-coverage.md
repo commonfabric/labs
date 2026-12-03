@@ -801,6 +801,7 @@ notebook selects JSON or line-oriented JSON without broad suffix guesses.
 ## Stage 2: Python
 
 - [x] Highlight `.py`, `.pyi`, and `.pyw` files.
+- [x] Color docstrings as doc comments.
 - [x] Recognize extensionless programs from direct Python shebangs.
 - [x] Recognize extensionless programs from `uv run` shebangs.
 - [x] Add class, function, async function, and decorated-definition structure.

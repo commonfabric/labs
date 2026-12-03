@@ -923,7 +923,10 @@ export async function runSchedulerAction(
       return (await runOnce(undefined, invalidCauses, 0)).result;
     }
     // The fan-out loop (design §B2/§B3): derive the instance set from
-    // (ratchet × demanders), run the instances that are not current, and
+    // (ratchet × demanders), with only the demanders whose session demands
+    // a document at its own scope, or one this node writes, counted at
+    // session depth (scopes.md §2),
+    // run the instances that are not current, and
     // re-derive after each run — a run that discovers narrowing moves
     // the ratchet, so its siblings APPEAR in the set and run in this
     // same pass (the discovery re-arm; W waits on them because they run
@@ -945,6 +948,9 @@ export async function runSchedulerAction(
     let lastResult: unknown;
     let ran = false;
     const deferred = new Set<ScopeKey>();
+    const writtenIds = new Set(
+      (state.getSchedulingWrites(action) ?? []).map((write) => write.id),
+    );
     // Deliberately NO cooperative macrotask yield between instance runs
     // (stage C tuning T3 considered and REJECTED it here): the settle
     // loop yields between ACTIONS (settle.ts); a yield inside this loop
@@ -961,7 +967,14 @@ export async function runSchedulerAction(
       const currentDemanders = state.runtime.serverRunDemandersFor(
         demandRootIds!,
       ) ?? [];
-      const instances = fanOutInstances(fanOut, currentDemanders);
+      const instances = fanOutInstances(
+        fanOut,
+        currentDemanders,
+        state.runtime.serverRunSessionDemandTestFor(
+          demandRootIds!,
+          writtenIds,
+        ),
+      );
       pruneFanOutInstances(fanOut, instances);
       const toRun = fanOutInstancesToRun(fanOut, instances).filter(
         (instance) => !deferred.has(instance.key),
@@ -1612,9 +1625,7 @@ function finalizeReactiveActionCommit(
           ) === instanceRecord);
     const superseded = outcome.error?.supersededOutputs ??
       outcome.ok?.supersededOutputs;
-    let owed: boolean | Promise<boolean> =
-      outcome.error?.readDependencyWithdrawn === true &&
-      outcome.error?.waveWithdrawalCause === "contribution-dropped";
+    let owed: boolean | Promise<boolean> = outcome.error?.rerunOwed === true;
     if (!owed && superseded !== undefined && canRunAgain()) {
       owed = supersededOutputsOwed(state.runtime, superseded);
     }

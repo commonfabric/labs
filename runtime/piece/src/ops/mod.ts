@@ -85,8 +85,21 @@ export {
   inboxPieceLinkSchema,
   type PrivateInboxEnsure,
   type PrivateInboxRequestOutcome,
+  profileInboxOf,
   requestPrivateInboxOf,
 } from "./private-inbox.ts";
+export {
+  offerSocialSpace,
+  profileAddressee,
+  type ProfileAddresseeRefusal,
+  removeFromSocialSpace,
+  type SocialSpaceOffer,
+  type SocialSpaceOfferDestination,
+  type SocialSpaceOfferError,
+  type SocialSpaceOfferOutcome,
+  type SocialSpaceRefusal,
+  type SocialSpaceRemoval,
+} from "./social-space-membership.ts";
 export {
   type JoinVisitDecision,
   joinVisitedRoomOf,

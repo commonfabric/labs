@@ -7,6 +7,8 @@ import {
 } from "../../../lib/view/diffdoc.ts";
 import { diffSource } from "../../../lib/view/diffedit.ts";
 import { decodeKeys } from "../../../lib/view/keys.ts";
+import { parseDocument } from "../../../lib/view/languages/typescript/parse.ts";
+import { overlayBox } from "../../../lib/view/render.ts";
 import { Session } from "../../../lib/view/session.ts";
 import { wrappedRowAt } from "../../../lib/view/wrap.ts";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -242,6 +244,229 @@ describe("Session", () => {
         }
       });
 
+      describe("file navigation", () => {
+        const APP = "diff --git a/app.ts b/app.ts";
+        const APP_TEST = "diff --git a/app.test.ts b/app.test.ts";
+
+        it("moves between file headers across commits and stops at either end", () => {
+          const s = session();
+          press(s, ",");
+          expect(topLine(s)).toBe(FIRST);
+          press(s, ".");
+          expect(topLine(s)).toBe(APP);
+          const firstApp = s.view().top;
+          press(s, ".");
+          expect(topLine(s)).toBe(APP_TEST);
+          press(s, ".");
+          expect(topLine(s)).toBe(APP);
+          const secondApp = s.view().top;
+          expect(secondApp).toBeGreaterThan(firstApp);
+          press(s, ".");
+          expect(s.view().top).toBe(secondApp);
+          press(s, ",");
+          expect(topLine(s)).toBe(APP_TEST);
+          press(s, ",", ",");
+          expect(s.view().top).toBe(firstApp);
+        });
+
+        it("returns to the current header from inside its file", () => {
+          const s = session();
+          press(s, ".", ".", "j", ",");
+          expect(topLine(s)).toBe(APP_TEST);
+          press(s, ",");
+          expect(topLine(s)).toBe(APP);
+        });
+
+        for (const folded of [false, true]) {
+          it(`reaches short final files in a tall viewport with files ${folded ? "hidden" : "shown"}`, () => {
+            const names = ["a", "b", "c", "d"];
+            const s = session(
+              names.map((name) => FILE.replaceAll("app", name)).join(""),
+              80,
+            );
+            if (folded) press(s, "F");
+            const headers = names.map((name) =>
+              folded
+                ? `▸ ${name}.ts  +1 −1`
+                : `diff --git a/${name}.ts b/${name}.ts`
+            );
+            expect(topLine(s)).toBe(headers[0]);
+            for (const header of headers.slice(1)) {
+              press(s, ".");
+              expect(topLine(s)).toBe(header);
+            }
+            press(s, ".");
+            expect(topLine(s)).toBe(headers[3]);
+            s.resize(40, 100);
+            expect(topLine(s)).toBe(headers[3]);
+            press(s, "\\");
+            expect(topLine(s)).toBe(headers[3]);
+            for (const header of headers.slice(0, -1).reverse()) {
+              press(s, ",");
+              expect(topLine(s)).toBe(header);
+            }
+          });
+        }
+
+        it("hides the file it moved to with `f`", () => {
+          const s = session(
+            ["a", "b", "c"].map((name) => FILE.replaceAll("app", name)).join(
+              "",
+            ),
+            80,
+          );
+          press(s, ".", ".", "f");
+          expect(s.view().message).toBe("Hiding c.ts");
+          expect(topLine(s)).toBe("▸ c.ts  +1 −1");
+        });
+
+        it("selects file rows without closing or moving the main view", () => {
+          const s = session();
+          press(s, "i", ",");
+          expect(s.view().overlay?.selectedLine).toBe(0);
+          for (const row of [1, 2, 4, 4]) {
+            press(s, ".");
+            expect(s.view().overlay?.selectedLine).toBe(row);
+          }
+          for (const row of [2, 1, 1]) {
+            press(s, ",");
+            expect(s.view().overlay?.selectedLine).toBe(row);
+          }
+          expect(topLine(s)).toBe(FIRST);
+          press(s, ".", "enter");
+          expect(s.view().overlay).toBeNull();
+          expect(topLine(s)).toBe(APP_TEST);
+        });
+
+        it("follows the index list's order while it is sorted", () => {
+          const s = session([
+            FILE,
+            FILE.replaceAll("app", "longer").replace(
+              "+new();",
+              "+new();\n+more();",
+            ).replace("+1 @@", "+1,2 @@"),
+          ].join(""));
+          press(s, "i", "S", "g", ".", "enter");
+          expect(s.view().message).toBe("Jumped to app.ts");
+        });
+
+        it("scrolls to the end of the content, and stays at a header moved to past that end", () => {
+          const names = ["a", "b", "c", "d"];
+          const s = session(
+            names.map((name) => FILE.replaceAll("app", name)).join(""),
+            20,
+          );
+          press(s, "F");
+          for (const key of ["j", "down", "space", "ctrl-d", "G"]) {
+            press(s, key);
+            expect(s.view().top).toBe(0);
+          }
+          s.handleKey({ name: "wheel-down", at: { x: 1, y: 1 } });
+          expect(s.view().top).toBe(0);
+          press(s, ".", ".", ".");
+          expect(s.view().top).toBe(3);
+          for (const key of ["j", "down", "space", "ctrl-d", "G"]) {
+            press(s, key);
+            expect(s.view().top).toBe(3);
+          }
+          press(s, "k");
+          expect(s.view().top).toBe(2);
+          press(s, "j");
+          expect(s.view().top).toBe(2);
+          press(s, "escape", "#");
+          expect(s.view().top).toBe(2);
+          s.resize(80, 24);
+          expect(s.view().top).toBe(2);
+        });
+
+        it("shows the end of the content after a layout change at that end", () => {
+          const names = ["a", "b", "c", "d"];
+          const text = names.map((name) => FILE.replaceAll("app", name))
+            .join("");
+          const s = session(text, 8);
+          press(s, "G");
+          expect(s.view().top).toBeGreaterThan(0);
+          s.resize(80, 100);
+          expect(s.view().top).toBe(0);
+          s.resize(80, 20);
+          press(s, ".", ".", ".", "k", "G", "F");
+          expect(s.view().top).toBe(0);
+          press(s, "\\");
+          expect(s.view().top).toBe(0);
+        });
+
+        it("stays at a file hidden and shown again after moving to it", () => {
+          const s = session(
+            ["a", "b"].map((name) => FILE.replaceAll("app", name)).join(""),
+            8,
+          );
+          press(s, ".", "f");
+          expect(topLine(s)).toBe("▸ b.ts  +1 −1");
+          press(s, "f");
+          expect(topLine(s)).toBe("diff --git a/b.ts b/b.ts");
+        });
+
+        it("limits `G`, but not `>`, to the end of a log's content", () => {
+          const s = session(LOG, 80);
+          press(s, "G");
+          const end = s.view().top;
+          press(s, ">", ">", ">");
+          expect(topLine(s)).toBe(EMPTY);
+          expect(s.view().top).toBeGreaterThan(end);
+        });
+
+        it("returns to the first screen row of a wrapped file header", () => {
+          const names = ["a", "b", "c"].map((name) => name.repeat(60));
+          const s = session(
+            names.map((name) => FILE.replaceAll("app", name)).join(""),
+          );
+          press(s, "\\", ".");
+          const top = s.view().top;
+          expect(topLine(s)).toContain(names[1]);
+          press(s, "j");
+          expect(topLine(s)).toContain(names[1]);
+          press(s, ",");
+          expect(s.view().top).toBe(top);
+          press(s, ",");
+          expect(s.view().top).toBe(0);
+        });
+
+        it("shows its keys in the help and the index list", () => {
+          const s = session();
+          press(s, "?");
+          expect(s.view().overlay!.lines.map((line) => line.text))
+            .toContainEqual(
+              expect.stringMatching(/^ {2}, \/ \. +previous \/ next file$/),
+            );
+          press(s, "q", "i");
+          const { footer } = s.view().overlay!;
+          expect(footer).toContain(",. <>");
+          expect(footer.length + 2).toBeLessThanOrEqual(
+            overlayBox(80, 12).innerW,
+          );
+        });
+
+        it("omits the commit keys from a raw diff's index list", () => {
+          const s = session(FILE);
+          press(s, "i");
+          expect(s.view().overlay!.footer).toContain(",.");
+          expect(s.view().overlay!.footer).not.toContain("<>");
+        });
+
+        it("does nothing outside a diff", () => {
+          const doc = parseDocument("a();\n".repeat(50));
+          const s = new Session(
+            doc,
+            { color: false, showLineNumbers: false },
+            { width: 80, height: 12 },
+          );
+          press(s, "j", ".");
+          expect(s.view().top).toBe(1);
+          press(s, ",");
+          expect(s.view().top).toBe(1);
+        });
+      });
+
       describe("index navigation", () => {
         for (const [first, last] of [["g", "G"], ["home", "end"]]) {
           it(`selects and reveals the list's ends with \`${first}\` and \`${last}\``, () => {
@@ -258,8 +483,8 @@ describe("Session", () => {
 
         it("types navigation and visibility keys into the filter", () => {
           const s = session();
-          press(s, "i", "/", "g", "G", "<", ">", "f");
-          expect(s.view().inputLine).toBe("jump to: gG<>f");
+          press(s, "i", "/", "g", "G", "<", ">", ",", ".", "f");
+          expect(s.view().inputLine).toBe("jump to: gG<>,.f");
           expect(s.view().overlay?.selectedLine).toBeUndefined();
           press(s, "escape");
           expect(hiddenRows(s)).toEqual([
@@ -270,6 +495,22 @@ describe("Session", () => {
             false,
             false,
           ]);
+        });
+
+        it("ignores `Alt` with a browsing key while filtering", () => {
+          const s = session();
+          press(s, "i", "/");
+          const before = s.view().overlay;
+          for (const name of ["<", ">", ",", ".", "f", "F", "D", "S"]) {
+            s.handleKey(
+              decodeKeys(
+                Uint8Array.of(0x1b, name.charCodeAt(0)),
+              ).keys[0],
+            );
+            expect(s.view().overlay).toEqual(before);
+          }
+          expect(s.view().inputLine).toBe("jump to: ");
+          expect(s.displayDoc().text).toBe(LOG);
         });
 
         it("limits Home and End to filtered rows", () => {

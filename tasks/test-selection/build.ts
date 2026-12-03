@@ -49,7 +49,7 @@ import {
   orderDay,
   parseContext,
   readCostsForward,
-  readDisagreementsForward,
+  readFailuresForward,
   readNewRealTestFailuresForward,
   renameInContext,
   sampleDuration,
@@ -424,7 +424,7 @@ export function parseAggregate(value: unknown): AggregateState | undefined {
   for (const identity of Object.values(states)) {
     readCostsForward(identity);
     readNewRealTestFailuresForward(identity);
-    readDisagreementsForward(identity);
+    readFailuresForward(identity);
     // An aggregate written before failures on `main` were counted apart
     // does not say which of its failures were there. That count is read
     // as empty, so the last failure comes from the disagreements alone
@@ -664,6 +664,7 @@ export function readReport(
         ...(committedOn === undefined ? {} : { committedOn }),
         source: where.source,
         place: where.place,
+        dirty: group.context.dirty,
         ...(job === undefined ? {} : { ci: job }),
         // A cost predicts what a lane will spend running this test again,
         // and only a passing execution measures that. A failure ended
@@ -1072,6 +1073,9 @@ export function buildManifest(input: BuildInput): Manifest {
       ...(state.disagreements === undefined || !flaky
         ? {}
         : { disagreements: state.disagreements }),
+      ...(state.mainFailures === undefined || !flaky
+        ? {}
+        : { mainFailures: state.mainFailures }),
       ...(failed === undefined || !flaky ? {} : { lastFailure: failed }),
       repeats: executionsFor(rate),
       ...(ran === undefined ? {} : { lastRun: ran }),

@@ -1,4 +1,3 @@
-import { cors } from "@hono/hono/cors";
 import { createFalClient } from "@fal-ai/client";
 
 import {
@@ -8,20 +7,11 @@ import {
 import * as routes from "./voice.routes.ts";
 import env from "@/env.ts";
 import { createRouter } from "@/lib/create-app.ts";
+import { requireFirstPartyHttpAuth } from "@/middlewares/first-party-http-auth.ts";
 
 export function createVoiceRouter(deps: VoiceHandlerDeps) {
   const router = createRouter();
-  router.use(
-    "/api/ai/voice/*",
-    cors({
-      origin: "*",
-      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
-      exposeHeaders: ["Content-Length", "X-Disk-Cache"],
-      maxAge: 3600,
-      credentials: true,
-    }),
-  );
+  router.use("/api/ai/voice/*", requireFirstPartyHttpAuth());
 
   return router.openapi(
     routes.transcribeVoice,

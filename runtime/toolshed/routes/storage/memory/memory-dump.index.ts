@@ -81,8 +81,8 @@ router.get(DUMP_BASE, (c) => {
 // NOTE (staging-only scope): there is deliberately no size or concurrency cap.
 // Each request does a full `VACUUM INTO` copy into a temp dir, so a multi-GB
 // space or several concurrent dumps means real disk + CPU pressure with nothing
-// throttling it. Acceptable behind the tailnet perimeter with an allowlisted
-// caller; a concurrency guard (and possibly a size cap) is a prerequisite before
+// throttling it. That is an open problem: an allowlisted caller can exhaust the
+// host. A concurrency guard (and possibly a size cap) is a prerequisite before
 // this is ever made more broadly available.
 router.get(`${DUMP_BASE}/:space`, async (c) => {
   const space = c.req.param("space");

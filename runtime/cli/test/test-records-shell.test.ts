@@ -21,12 +21,15 @@ const HELPERS = fromFileUrl(
 /** Runs a fragment of shell with the helpers sourced, and reads the spool. */
 async function recorded(
   script: string,
-  options: { recording?: boolean } = {},
+  options: { recording?: boolean; variant?: string } = {},
 ): Promise<TestRecord[]> {
   const spool = await Deno.makeTempDir({ prefix: "cli-shell-records-" });
   try {
     const env: Record<string, string> = {};
     if (options.recording !== false) env.CF_TEST_RECORDS_DIR = spool;
+    if (options.variant !== undefined) {
+      env.CF_TEST_RECORDS_VARIANT = options.variant;
+    }
     const run = await new Deno.Command("bash", {
       args: ["-c", `set -euo pipefail\nsource "$0"\n${script}`, HELPERS],
       env,
@@ -148,6 +151,23 @@ describe("test-records-shell", () => {
     expect(records.map((record) => record.test.n)).toEqual([
       String.raw`fuse-exec.sh a "quoted" name with a \ backslash`,
     ]);
+  });
+
+  it("marks a record with the variant the environment names", async () => {
+    const script = `
+      cf_test_record_script "acl.sh"
+      true
+    `;
+    const variants = async (variant?: string) =>
+      (await recorded(script, variant === undefined ? {} : { variant }))
+        .map((record) => record.test.v);
+    expect(await variants("server-execution-off")).toEqual([
+      "server-execution-off",
+    ]);
+    expect(await variants('a "quoted" \\ variant')).toEqual([
+      String.raw`a "quoted" \ variant`,
+    ]);
+    expect(await variants()).toEqual([undefined]);
   });
 
   it("records nothing at all when recording is off", async () => {

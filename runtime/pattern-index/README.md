@@ -2,7 +2,7 @@
 
 `@commonfabric/pattern-index` is the host-side client for the cloud pattern
 index. The server lives in
-[`commontoolsinc/pattern-index`](https://github.com/commontoolsinc/pattern-index).
+[`commonfabric/pattern-index`](https://github.com/commonfabric/pattern-index).
 The package signs calls with the Fabric CF1 HTTP scheme, checks HTTP and JSON
 responses, and composes requests for index frontends. The index resolves
 discoverable successors itself, so a search answer's rows are current
@@ -14,7 +14,7 @@ Import the client from `@commonfabric/pattern-index/client`, search-body
 composition and the status rule from `@commonfabric/pattern-index/front`, or
 verdict mapping and recording from `@commonfabric/pattern-index/feedback`.
 `recordPatternFeedback()` preserves the harness caller's optional `note`. The
-console owns its four-read allowlist and dispatcher, including metadata-only
+console owns its three-read allowlist and dispatcher, including metadata-only
 `getPattern` reads. Publishing and retraction remain explicit client methods.
 
 ## Deploying an indexed pattern
@@ -71,9 +71,11 @@ deno run --no-lock --config deno.jsonc --allow-read=/path/to/identity.key \
 ```
 
 The complete permission set is `--allow-read=<identity path>` and
-`--allow-net=<base URL hostname>`. Environment and FFI grants are not required;
-the subprocess tests run without them. Loom resolves its generated `deno.json`
-or the checkout's `deno.jsonc` through its vendor-config helper.
+`--allow-net=<base URL hostname>`, plus read and write on `<dir>/<index host>`
+when `--membership-store <dir>` is given (see "Membership" below). Environment
+and FFI grants are not required; the subprocess tests run without them. Loom
+resolves its generated `deno.json` or the checkout's `deno.jsonc` through its
+vendor-config helper.
 
 The identity file contains PKCS#8 bytes. The helper reads one JSON value until
 stdin closes, writes one JSON answer followed by a newline on stdout, and exits.
@@ -116,12 +118,12 @@ Its operations are:
   "receivesAnonymous":true,"updatedAt":null}}`,
   as the index answered it.
 
-Membership operations (`whoami`, `admit`, `join`) are described with the
-membership store below.
+Membership operations (`whoami`, `admit`, `join`, `chain`) are described under
+"Membership" below.
 
 A refused request returns `{"ok":false,"status":400,"error":"..."}`. Index 4xx
 statuses pass through, including distinct 401 signature failures and 403
-allowlist refusals, even when their body is not JSON. Other index failures,
+non-member refusals, even when their body is not JSON. Other index failures,
 successful replies with unreadable JSON, and an event response with `ok:false`
 return status 502. Reply errors contain stable messages, withholding the index's
 raw body. Completed requests, including refusals and malformed JSON input, exit
@@ -132,6 +134,62 @@ required flags exit 2.
 A search is one signed request. The helper uses no cache or resident service.
 The CLI import graph reaches the runner through its `toolshed-http-auth` export,
 for CF1 signing.
+
+## Membership
+
+Apart from redeeming an invite or moving a root to a new key, the index answers
+a signed request only when the signing key acts for a member; any other key
+gets 403. Each member has one root key. Another key of the same person acts for
+the member in one of three ways. It can send a chain of `/index` delegations
+from the root as the request's `proofs` (`src/membership.ts`). It can be a
+linked key, which Google sign-in added, or a legacy key, which the index
+admitted before chains existed and no longer creates. Linked and legacy keys
+sign only for themselves and never root a chain. A linked key always acts as
+`user`; a legacy key acts with its member's role. A key becomes a member's in
+one of three ways, each decided by the server:
+
+- **Google sign-in.** `loom index enroll`, in the `commonfabric/cfs` repository,
+  opens the index's enroll page for the host's DID. Signing in there with a
+  verified Google address adds that DID to the address's member: a
+  `commonfabric.com` address at once, any other once an admin allows it
+  (`cf index email-queue`, `allow-email` and `reject-email`, over the client's
+  `listEmailAccess()` and `decideEmail()`). The first DID an address adds
+  becomes a new member's root, and each later one a linked key. The sign-in only
+  adds the key; requests are still authorized by their CF1 signature. This
+  package does not drive the page. `enrollmentStatus()` on the client asks
+  whether the signing DID belongs to a member, and the harness console's health
+  check reads it.
+- **An invite.** `cf index join` with the link on stdin (which keeps it out of
+  shell history), or the helper's `{"op":"join","link":"..."}`, redeems a
+  single-use invite link with a key made for the index alone. That key becomes
+  the member's root and issues a chain to the `--identity` key (`src/join.ts`).
+- **An admin.** `{"op":"admit","did":"..."}` calls `admitKey`, which makes the
+  key a new member's root directly. Only an admin's request succeeds.
+
+A join records the membership under the membership store, the directory
+`--membership-store` names (`~/.local/state/commonfabric/pattern-index` for
+`cf`), in a subdirectory for the index's host. With a store, every request the
+helper signs as `--identity` presents the chain the root issued to that
+identity, and renews it first when the root is kept on this machine and the
+chain has less than a week left. Without one, the identity signs as its own
+root. Joining with an invite signs its requests to redeem the invite with the
+new root, not with `--identity`. A second machine joins the same member with a
+chain, not with a second invite, which would make a second member. The chain is
+one the root issued to that machine's identity:
+`cf delegation issue --index --to <did> --out <file>` on the machine that keeps
+the root writes one, and `{"op":"chain"}` answers the current one when both
+machines hold the same identity key. The second machine then runs
+`cf index join --chain <file>`, or the helper's `{"op":"join","chain":"..."}`
+with the file's text. `{"op":"whoami"}` answers the member the identity acts as,
+with the `signer` DID. A join answers
+`{handle, role, root, signer, joined, storeDir, rootKeptHere}`.
+
+`join` and `chain` answer 400 without `--membership-store`. A refused join
+answers the index's status, 400 for a link or chain that is not one, or 409 when
+it conflicts with the membership already kept. `chain` answers 404 when this
+machine keeps no membership, and 409 when it holds no live chain to hand over:
+the identity is its membership's root, or the chain lapsed while the root is
+kept elsewhere.
 
 ## Tests
 

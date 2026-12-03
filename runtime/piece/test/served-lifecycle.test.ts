@@ -465,6 +465,10 @@ export default pattern(() => {
       });
       const pieces = await clientPieces();
       const root = await pieces.get(rootReceipt.pieceId);
+      // The registration below runs the root's handler in this runtime, and
+      // the test writes the root's `blocked` through this cell: `get()`
+      // loads the piece's document alone, so the result is loaded here.
+      await root.getCell().sync();
       await pieces.linkDefaultPattern(root.getCell());
       const pending = await instantiate({ program: BASE_PROGRAM }, undefined, {
         register: true,
@@ -538,6 +542,10 @@ export default pattern(() => {
       });
       const pieces = await clientPieces();
       const root = await pieces.get(rootReceipt.pieceId);
+      // The registration below runs the root's handler in this runtime, and
+      // the test writes the root's `blocked` through this cell: `get()`
+      // loads the piece's document alone, so the result is loaded here.
+      await root.getCell().sync();
       await pieces.linkDefaultPattern(root.getCell());
       const pending = await instantiate({ program: BASE_PROGRAM }, undefined, {
         register: true,
@@ -646,6 +654,10 @@ export default pattern(() => {
         });
         const pieces = await clientPieces();
         const root = await pieces.get(rootReceipt.pieceId);
+        // The registration below runs the root's handler in this runtime:
+        // `get()` loads the piece's document alone, so the result is
+        // loaded here.
+        await root.getCell().sync();
         await pieces.linkDefaultPattern(root.getCell());
         const pending = await instantiate(
           { program: BASE_PROGRAM },

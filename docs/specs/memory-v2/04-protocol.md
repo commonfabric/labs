@@ -81,6 +81,7 @@ The client MUST declare its protocol version in the first WebSocket message:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -109,6 +110,7 @@ If the server accepts the protocol, it returns:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -323,6 +325,9 @@ either endpoint compacts transaction metadata.
 `syncLabelTableV1` authorizes only server sync encoding and does not authorize
 compact commits. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
 
+`groupedCommitReadsV1` independently advertises shared read headers and path
+prefixes for client transact requests. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
+
 `syncCrossingsV1` is a server capability: its session sync payloads carry
 `crossings`, the links its schema traversals followed out of the space, as
 described in [Session Sync Payload](#423-session-sync-payload). It defaults to
@@ -400,7 +405,13 @@ presence as unavailable to whatever asked for it.
 `session.close` request (section 4.3.7) and leaves the connection and its other
 sessions open. It is build-inherent and defaults to `false` when absent: a
 client connected to an older server closes a session locally, and the server
-keeps the session attached until the connection closes.
+keeps the session attached until the connection closes, and as client demand
+for its detach grace after that. A client closing a session sends
+`session.close` where the server advertises `sessionClose`. One that closes
+the session's connection too waits for the answer first: a request still
+unsent when the connection closes is lost, and the server then holds the
+session as one whose connection dropped, which stays client demand for its
+detach grace.
 
 `connectionAuth` advertises that the server verifies `connection.auth`, and
 that a `session.open` may name an authenticated principal of its connection
@@ -721,9 +732,9 @@ Rules:
 - a connection may hold sessions for several spaces, and several sessions for
   one space, each opened as the principal its own `session.open` was
   authorized as
-- `sessionId` is caller-supplied in the current pass when the client wants to
-  resume an existing logical session; server-issued, principal-bound ids remain
-  deferred
+- the client supplies `sessionId` to resume an existing logical session; the
+  server issues one to an open that names none. A resume by a principal other
+  than the one the session is bound to is refused
 - `sessionToken` is a server-issued opaque resume capability; clients MUST
   present the latest token when resuming an existing session
 - `seenSeq` is the highest canonical seq the client has fully integrated into
@@ -914,6 +925,7 @@ interface HelloMessage {
     syncSchemaTableV2?: boolean;
     syncLabelTableV1?: boolean;
     commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
     syncCrossingsV1?: boolean;
     watchRemoveV1?: boolean;
     entityIdListing?: boolean;
@@ -1553,6 +1565,21 @@ Path conventions on the wire:
 
 #### Negotiated commit metadata encoding
 
+When both peers advertise `groupedCommitReadsV1`, a transact request can
+carry `groupedReads: true`. In each of its confirmed and pending read lists,
+a run of 2–16 consecutive reads with identical basis metadata can be sent
+as `[header, prefix, ...suffixes]`. The header holds the shared read fields
+other than `path` and `nonRecursive`. Each suffix is `[mode, ...segments]`:
+0 omits `nonRecursive`, 1 sets it true, and 2 sets it false. All path
+components are literal strings. Other reads stay inline and in order.
+The receiver reconstructs the original commit before admission and replay.
+The expanded request must fit its slot limit, and repeated encoded headers
+and prefixes together may account for at most 16 MiB per request.
+Before a first send, the client checks the grouped frame against its transport
+bounds and the expanded read list against the endpoint slot limit when known.
+A routed hello that carries only the router's frame limit leaves the expanded
+read check to the endpoint. Replays are encoded for the current connection.
+
 When both peers advertise `commitLabelTableV1`, a `transact` may carry dense
 `commit.labelTable` and `commit.labelPathTable` arrays. Each table is local to
 that commit and selected independently when interning saves bytes. Nonnegative
@@ -1932,9 +1959,19 @@ Semantics:
   `SessionError`, and the server sends it no further `session/effect`
 - the session's presence memberships end, and the rooms' other members are
   told (section 4.13.1)
+- the session is no longer client demand: under server execution no serving
+  loop derives values for it, and it no longer counts as a live client
+  session of its space (`docs/specs/server-side-execution/serving-loop.md`
+  §1). A session whose connection closes with no `session.close` stays client
+  demand for its detach grace, since its client may come back. A server that
+  advertises `sessionClose` but predates this rule keeps a closed session as
+  client demand for the grace as well; the handshake does not tell the two
+  apart, and a client sends the same request to either
 - the session stays resumable for the detach grace a session keeps after its
   connection closes, so a client that opens it again soon after, presenting
-  its latest `sessionToken`, resumes it
+  its latest `sessionToken`, resumes it. Its read ceiling stays recorded
+  meanwhile, and the open that resumes it decides again, from what that open
+  declares, whether it is demand
 - the connection's other sessions are unaffected
 - a `session.close` naming a session the connection does not hold gets a
   `SessionError`

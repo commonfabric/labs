@@ -33,6 +33,17 @@ import type { Clip } from "../runner-gl.ts";
 /** A shape on a 2D context's path. */
 export type Shape =
   | { readonly kind: "circle"; readonly x: number; readonly y: number; readonly r: number }
+  /** A whole circle drawn backwards, which cuts a hole in a nonzero fill. */
+  | { readonly kind: "hole"; readonly x: number; readonly y: number; readonly r: number }
+  /** A part of a circle, from angle `from` to angle `to`. */
+  | {
+    readonly kind: "arc";
+    readonly x: number;
+    readonly y: number;
+    readonly r: number;
+    readonly from: number;
+    readonly to: number;
+  }
   | {
     readonly kind: "box";
     readonly x: number;
@@ -55,7 +66,8 @@ export type Mark =
     readonly clip: readonly Shape[] | null;
   }
   | {
-    readonly kind: "text";
+    /** Text filled, or, for `"outline"`, stroked. */
+    readonly kind: "text" | "outline";
     readonly text: string;
     readonly x: number;
     readonly y: number;
@@ -71,6 +83,8 @@ export interface Circle {
   readonly r: number;
   /** As `#rrggbb`. */
   readonly color: string;
+  /** Which pattern is cut out of it. */
+  readonly generation: number;
   readonly clip: Clip | null;
 }
 
@@ -295,14 +309,21 @@ class Browser {
   }
 }
 
-/** A `Path2D` that keeps its circles. */
+/** A `Path2D` that keeps its circles, its holes, and its parts of circles. */
 class FakePath2D {
   readonly shapes: Shape[] = [];
 
   moveTo(_x: number, _y: number): void {}
 
-  arc(x: number, y: number, r: number): void {
-    this.shapes.push({ kind: "circle", x, y, r });
+  arc(x: number, y: number, r: number, from = 0, to = 2 * Math.PI, backwards = false): void {
+    if (Math.abs(to - from) < 2 * Math.PI) this.shapes.push({ kind: "arc", x, y, r, from, to });
+    else this.shapes.push({ kind: backwards ? "hole" : "circle", x, y, r });
+  }
+
+  closePath(): void {}
+
+  addPath(path: FakePath2D): void {
+    for (const shape of path.shapes) this.shapes.push(shape);
   }
 }
 
@@ -375,21 +396,21 @@ class Fake2D implements Recorded2D {
   }
 
   fillText(text: string, x: number, y: number): void {
-    this.marks.push({
-      kind: "text",
-      text,
-      x,
-      y,
-      color: this.fillStyle,
-      alpha: this.globalAlpha,
-      font: this.font,
-    });
+    this.#text("text", this.fillStyle, text, x, y);
+  }
+
+  strokeText(text: string, x: number, y: number): void {
+    this.#text("outline", this.strokeStyle, text, x, y);
   }
 
   /** Measures each character as three fifths as wide as the font is high. */
   measureText(text: string): { width: number } {
     const size = Number(/(\d+(?:\.\d+)?)px/.exec(this.font)?.[1] ?? 10);
     return { width: text.length * size * 0.6 };
+  }
+
+  #text(kind: "text" | "outline", color: string, text: string, x: number, y: number): void {
+    this.marks.push({ kind, text, x, y, color, alpha: this.globalAlpha, font: this.font });
   }
 
   #mark(kind: "fill" | "stroke", color: string, shapes: readonly Shape[]): void {
@@ -567,9 +588,9 @@ class FakeGL implements RecordedGL {
       const [x, y, r] = read(0, instance);
       const color = `#${read(1, instance).map((part) => Math.round(part * 255).toString(16).padStart(2, "0")).join("")}`;
       const [left, top, right, bottom] = read(2, instance);
-      const [radius] = read(3, instance);
+      const [radius, generation] = read(3, instance);
       const clip = left < -1e5 ? null : { x: left, y: top, width: right - left, height: bottom - top, radius };
-      this.shown.push({ x, y, r, color, clip });
+      this.shown.push({ x, y, r, color, generation, clip });
     }
   }
 

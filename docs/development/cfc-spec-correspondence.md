@@ -141,8 +141,8 @@ The vocabulary:
    `FORMALIZATION.md`, `THEOREM-MAP.md`, `COVERAGE.md`, `MODULE-INDEX.md`
    when the module map changes, `PROOF-ROADMAP.md` when the frontier does, and
    the chapter's own formal-correspondence note, which is where a reader of
-   the prose meets the proof. A residual the ruling accepts is a theorem under
-   an explicit hypothesis; a cryptographic assumption is prose beside an
+   the prose meets the proof. A residual the ruling leaves open is a theorem
+   under an explicit hypothesis; a cryptographic assumption is prose beside an
    abstracted definition, never a theorem; a variant the ruling rejects is a
    `decide`-checked counterexample in the examples module. Deferring a
    proof is the exception, taken when the model the rule needs does not exist
@@ -248,8 +248,8 @@ a labs document as a blocking finding. A reviewer of a specs ruling pull
 request checks that the body says whether the entry was already answered at
 specs `main`, states the runtime's conformance under the current and the
 applied text, carries its proof, and, where it defers one, says why and names
-the `FUTURE-SPEC-WORK.md` entry. Ian Hickson reviews the pull requests that
-change this procedure or the machinery behind it; the CFC owner rules.
+the `FUTURE-SPEC-WORK.md` entry. Pull requests that change this procedure or the
+machinery behind it need human review; the CFC owner rules.
 
 ## Without access to the specification
 
@@ -372,8 +372,9 @@ holds only when one declaration covers every path the transaction writes on
 the document and every writer there is the module the piece's
 `patternIdentity` names; otherwise the join is stored as derived. §3.1.8 and
 §8.12.7 do not permit the widening today. It sits behind the
-`cfcPatternReclassification` dial, which defaults to off and has effect only
-with `pieceCreatorRecord`, so the strict default is unchanged. Its deciding
+`cfcPatternReclassification` dial, which defaults to on and has effect only
+with `pieceCreatorRecord`, also on by default, so the default runtime departs
+from the pinned text here until #111 rules. Its deciding
 site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
 naming #111. The same site honors a reclassification only where the creator
 alone may write the piece's space and the written document's space, as
@@ -392,7 +393,7 @@ are not: `derived` ones, which carry a serving runtime's writes, `system`
 ones, and delegated ones. That refuses more than #87
 and stores nothing new, so it runs at the strict default, and its site in
 `runtime/memory/v2/cfc-creator-record.ts` carries a `SPEC-PENDING` marker
-naming #112, with #87 as the ruling it stacks on. Behind the default-off `pieceCreatorRecord` dial, a runtime on a
+naming #112, with #87 as the ruling it stacks on. Behind the `pieceCreatorRecord` dial, on by default, a runtime on a
 client then records no creator where #87 records another principal, which
 leaves that piece's update-added owner fields to their first writer.
 
@@ -408,6 +409,14 @@ piece's pattern pointer where none was stored, so a pointer cleared and
 installed again counts as creation. Only a writer of the piece's result
 document can clear it, and under `cfcPatternReclassification` the record it
 writes releases only that writer's own data.
+
+Both dials default on ahead of #87, #111 and #112, so reclassification admits
+more at the default posture, which does not satisfy step 4 above. Berni
+directed doing the least complex thing that works, and since a piece records
+its creator only when it is created, a piece made while the record is off
+releases nothing unless its pattern pointer is cleared and installed again. That direction does not supply a ruling: the deciding sites keep
+their `SPEC-PENDING` markers, and the conformance statement records the gap
+until the rulings merge and a reconciled pin addresses them.
 
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending
@@ -622,6 +631,30 @@ more and needs no marker. @danfuzz's authorization of regular labs pull
 requests ahead of unresolved specs dependencies covers landing it; that
 authorization does not establish specification conformance or amend this
 procedure. The conformance statement's §2 records the gap.
+
+The labels and release rules of agent browsing in separate sessions
+(`runtime/cf-harness/src/cfc-browsing.ts` and
+`runtime/cf-harness/src/browsing/`) implement
+[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
+its ruling, as its head `91e00514` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. What labels a result, a session, a browsing scope or the
+person's words adds clauses, and what a site may receive is refused unless a
+rule names it, so each is fail-closed at the strict default. The agents'
+observing the person's account data and released values, and the main agent's
+acting, admit more at the strict default, with no default-off dial, so they do
+not satisfy step 4 above. They run only for a job whose browser host declares that it keeps sessions,
+whose command host names the person, and which the runner added reading that
+consent, and only when the person consented to its words, by an intent the
+runner minted over them or a standing grant with exactly those words, and those
+words plainly ask for the web and for nothing of the person's own. That condition keeps a
+browser host or command host that predates sessions working as before, and is
+not a dial. Ian Hickson directed landing it this way, recorded here as a
+nonconforming semantic gap pending specs#113, on 2026-12-01, in these words as
+given to the agent session coordinating the work: "you may assume specs#113 is
+going to be approved eventually; work under that assumption. do not put
+anything behind experimental flags." That direction does not supply a ruling: the
+deciding sites keep their `SPEC-PENDING` markers, and the conformance statement's
+§12 records the gap until specs#113 merges and a reconciled pin addresses it.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by

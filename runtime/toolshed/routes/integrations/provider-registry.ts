@@ -7,9 +7,6 @@
  * To add a new OAuth2 provider, create a descriptor in its own directory
  * (see airtable.descriptor.ts or google.descriptor.ts for examples) and
  * add it to the DESCRIPTORS array below.
- *
- * Note: Plaid uses a non-standard OAuth flow and remains a manual import
- * in app.ts.
  */
 
 import { AirtableDescriptor } from "./airtable-oauth/airtable.descriptor.ts";

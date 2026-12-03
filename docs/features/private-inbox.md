@@ -826,6 +826,97 @@ does, and then checks the sender:
 The sender is not told of a drop, but it can read the offers back and look
 for a row with its offer's `id`, `from` and `space`, as a loom sender does.
 
+## Offering a social space from the host
+
+`offerSocialSpace()`, in `runtime/piece/src/ops/social-space-membership.ts`,
+is the host's act of offering a social space to one of a person's profiles,
+and `removeFromSocialSpace()` its act of removing a principal from one. Each
+acts as the principal its runtime acts as, which has to hold `OWNER` in the
+space, and nothing in pattern code reaches either. They are for a host that
+manages a space's members on its user's behalf, outside every pattern.
+
+Both refuse the acting principal's own Home space (`home-space`), and a space
+that is not a social one (`space-not-social`): one declaring a kind other than
+`fabrichat-room` or `loom`, the kinds the share intake admits, or declaring
+none with a root that is not a Loom's. The space is vetted as the share intake
+vets an offered one, as the acting principal, so a refusal vetting gives, such
+as `space-root-missing` for a room without its root, is returned as it is.
+They refuse an entry that is not a principal's DID, the space's own, or the
+acting principal's. A runtime acting as a person holds `OWNER` in spaces that
+are theirs alone, their Home, their profiles and their inbox among them, where
+a grant would expose everything they hold, so these refusals are in the
+functions themselves rather than left to their callers.
+
+An offer takes the access to grant, the offer's `id` and `title`, and one
+destination: a principal and its profile. It then, stopping at the first step
+that fails:
+
+1. reads whom the profile represents, as its label's `represents-principal`
+   claims say (`representedPrincipalsOf()`, the reading a profile space's root
+   repair makes too), and refuses a profile whose label does not name the
+   principal and no one else as `profile-principal-mismatch`, and one in a
+   space this runtime is refused as `profile-unavailable`, with nothing
+   granted, so the access and the offer cannot go to two different people;
+2. reads the inbox from the profile's `inbox` pointer, so that a profile
+   pointing at none is answered `no-inbox`, and one whose pointer cannot be
+   read `inbox-unavailable`, with nothing granted. The inbox is always the one
+   the profile points at now, never one the caller names;
+3. grants the principal at least the access, by its own entry, through
+   `ACLManager.change()`, leaving a higher level as it is, and writing that
+   entry at no less than the grant to every principal (`"*"`) gives, since the
+   principal's own entry overrides that grant (`grant` when this fails, or when
+   the acting principal holds no `OWNER`, whether or not the list needs a
+   change);
+4. adds the profile to the roster through the space root's `addParticipant`
+   (`roster` when that fails);
+5. sends the offer to the inbox's `receive`, with the space's social kind, the
+   one it declares or `loom` for a Loom space declaring none, this host's
+   origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
+   profile's space as `toProfile`, or `null` when the destination says so
+   (below), and reads the inbox's offers back for a row
+   with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
+   its handling fails, `unconfirmed` when no such row is there).
+
+It returns whether the principal is granted, the profile listed and the offer
+delivered, the inbox, and the step that failed, if one did. Each step leaves
+what it does as it is when it has been done already, so an offer made again
+resumes one that failed partway.
+
+A destination may also say:
+
+- `grant: false`, for an offer made again after the answer to an earlier one
+  was lost. The access list is then read, through the same
+  `ACLManager.change()` call, which still requires `OWNER`, and never written.
+  A principal whose own entry holds the level is listed and offered to as
+  above. One whose entry does not, because an owner removed it after the
+  earlier grant, is answered `granted: false` with no error, and nothing is
+  listed or delivered, so a retry never restores access someone removed. The
+  profile and its inbox are read first, as for any offer, so a profile that
+  fails those steps is answered with their error, whatever the access list
+  holds.
+- `toProfile: null`, for an offer naming no profile, an offer to the person,
+  where the sender knows them by a principal several of their profiles share
+  and chose none. The profile is still checked as the principal's, listed on
+  the roster, and read for the inbox. A `toProfile` naming a profile other
+  than the destination's own is refused as `profile-principal-mismatch`.
+
+A removal takes the principal's entry out of the space's access list through
+`ACLManager.change()`, which refuses it as `not-owner` when the acting
+principal holds no `OWNER` there, and as `no-concrete-owner` when it would
+leave no concrete `OWNER`. It writes nothing to the roster: a profile the
+roster lists whose principal holds no access is no member.
+
+An invitation addressed to a profile is the third act, and the invitation
+service holds it
+([the service contract](../../runtime/toolshed/README.md#space-invitations)).
+`profileAddressee()`, beside the other two, reads the addressee to name: the
+profile that is the root of a profile space, and the one principal its label
+represents, by the same reading an offer makes. It returns `not-a-profile` for
+a space with no root there, or one whose root does not represent one principal
+alone, and `profile-unavailable` for a space this runtime is refused. The
+service admits that principal alone, so an issuer reads the pairing from the
+label rather than naming a principal of its own.
+
 ## Reading them
 
 The owner reads `offers`. Nothing marks an offer as read or removes it, so a
@@ -1141,5 +1232,5 @@ makes its own, and the room pattern makes none.
   other than a list: while it is one, `receive` keeps nothing and leaves the
   value as it is, so delivery stops until something puts a list back. It can
   also add an entry `receive` cannot read, such as a link into a space no
-  sender may read, which can make every delivery fail. A loom share inbox,
-  granting the same access, accepts the same.
+  sender may read, which can make every delivery fail. A loom share inbox
+  grants the same access and has the same problems.

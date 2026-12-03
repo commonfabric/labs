@@ -45,6 +45,8 @@ export const yamlLanguage: Language = {
     }],
   },
 
+  commentLinesAreInert: true,
+
   parseDocument: (text) => yamlDocument(text),
 
   highlightLines: (text) => yamlHighlightLines(text),

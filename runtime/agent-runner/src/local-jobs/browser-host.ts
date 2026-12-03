@@ -57,7 +57,6 @@ import {
   type BrowserHostRequest,
   browserHostRequestProblem,
   type BrowserHostResult,
-  type BrowserHostSessionName,
   type HarnessBrowserHost,
   isBrowserHostResult,
 } from "@commonfabric/cf-harness/contracts/browser-host";
@@ -103,12 +102,8 @@ const frame = (event: string, data: unknown): Uint8Array =>
   encoder.encode(sseFrame(event, JSON.stringify(data)));
 
 /** The data of the event an operation reaches the host under. */
-interface Delivery {
+interface Delivery extends BrowserHostRequest {
   id: string;
-
-  /** The session the operation addresses; absent for the unnamed session. */
-  session?: BrowserHostSessionName;
-  operation: BrowserHostOperation;
 }
 
 /** One operation the run sent and the host has not answered. */
@@ -187,11 +182,7 @@ export class LocalJobBrowserHost implements HarnessBrowserHost {
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#queued.set(id, {
-        delivery: {
-          id,
-          session: request.session,
-          operation: request.operation,
-        },
+        delivery: { id, ...request },
         queue: browserHostQueueOf(request),
         settle: (answer) => {
           signal?.removeEventListener("abort", onAbort);

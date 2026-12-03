@@ -42,7 +42,6 @@ const box = (fields: Partial<Box> & { id: string }): Box => ({
   slots: null,
   jobs: [],
   idle: 0,
-  capacity: null,
   ...fields,
 });
 
@@ -50,12 +49,14 @@ const pool = (fields: Partial<Pool> & { id: string }): Pool => ({
   kind: 1,
   title: fields.id,
   detail: "",
+  capacity: null,
+  shared: [],
   boxes: [],
   queue: [],
   ...fields,
 });
 
-const board = (pools: Pool[], problems: string[] = []): Board => ({ pools, runs: [], problems });
+const board = (pools: Pool[]): Board => ({ pools, runs: [] });
 
 /** A pool of runners that come and go, running `running` jobs from `first`. */
 const busyPool = (id: string, first: number, running: number): Pool =>
@@ -99,14 +100,9 @@ describe("runner-layout", () => {
       expect(boxCount(box({ id: "b", jobs: [token(1), token(2)] }))).toBe("2");
     });
 
-    it("returns just the number running for a box of places without a capacity", () => {
+    it("returns just the number running for a box of places", () => {
       const places = [slot("a", token(1), { place: true }), slot("b", null, { place: true })];
       expect(boxCount(box({ id: "b", slots: places }))).toBe("1");
-    });
-
-    it("returns the number running out of the places for a box of places with a capacity", () => {
-      const places = [slot("a", token(1), { place: true }), slot("b", null, { place: true })];
-      expect(boxCount(box({ id: "b", slots: places, capacity: 2 }))).toBe("1/2");
     });
 
     it("returns the number running out of a machine's runners, counting jobs beside its slots", () => {
@@ -199,23 +195,6 @@ describe("runner-layout", () => {
 
         const online = pool({ id: "m", kind: 0, boxes: [box({ id: "m", title: "m", slots: [slot("a")] })] });
         expect(textsOf(layoutBoard(board([online]), 800, 600, 16, measure))).not.toContain("0 offline");
-      });
-
-      it("lists each problem as a warning line, in order, above the pools", () => {
-        const plain = layoutBoard(board([busyPool("p", 1, 1)]), 800, 600, 16, measure);
-        const troubled = layoutBoard(
-          board([busyPool("p", 1, 1)], ["GitHub is down.", "The token expired."]),
-          800,
-          600,
-          16,
-          measure,
-        );
-        const warnings = troubled.texts.filter((text) => text.style === "warning");
-        expect(warnings.map((text) => text.text)).toEqual(["GitHub is down.", "The token expired."]);
-        expect(warnings[1].rect.y).toBeGreaterThan(warnings[0].rect.y);
-        expect(troubled.pools[0].rect.y).toBeGreaterThanOrEqual(bottomOf(warnings[1].rect));
-        expect(troubled.pools[0].rect.y).toBe(plain.pools[0].rect.y + 32);
-        expect(textsOf(plain, "warning")).toEqual([]);
       });
     });
 
@@ -368,7 +347,8 @@ describe("runner-layout", () => {
           kind: 2,
           title: "ubuntu-large",
           detail: "GitHub-hosted · 8 cores",
-          boxes: [box({ id: "big", jobs: [token(1)], capacity: 4 })],
+          capacity: 4,
+          boxes: [box({ id: "big", jobs: [token(1)] })],
           queue: [token(2), token(3)],
         });
         const layout = layoutBoard(board([larger]), 800, 600, 16, measure);
@@ -386,18 +366,32 @@ describe("runner-layout", () => {
         expect(rightOf(busy.rect)).toBe(800 - BOARD_INSET - 8);
       });
 
-      it("says how many run without a capacity when the pool has more than one box", () => {
-        const hosted = pool({
-          id: "hosted",
-          kind: 3,
-          boxes: [
-            box({ id: "a", title: "ubuntu-latest", jobs: [token(1)], capacity: 4 }),
-            box({ id: "b", title: "macos-latest", jobs: [token(2)] }),
-          ],
-        });
-        expect(textsOf(layoutBoard(board([hosted]), 800, 600, 16, measure), "count")).toContain(
-          "0 queued · 2 running",
-        );
+      it("says how many run of how many can across all its boxes, and across those that share a capacity", () => {
+        const hosted = (fields: Partial<Pool>) =>
+          textsOf(
+            layoutBoard(
+              board([pool({
+                id: "hosted",
+                kind: 3,
+                boxes: [
+                  box({ id: "ubuntu-latest", title: "ubuntu-latest", jobs: [token(1)] }),
+                  box({ id: "macos-latest", title: "macos-latest", jobs: [token(2)] }),
+                  box({ id: "arm64, macos-26", title: "ARM64, macos-26", jobs: [token(3)] }),
+                ],
+                ...fields,
+              })]),
+              800,
+              600,
+              16,
+              measure,
+            ),
+            "count",
+          );
+        const shared = [{ prefix: "macos-", capacity: 50 }, { prefix: "windows-", capacity: 9 }];
+        expect(hosted({})).toContain("0 queued · 3 running");
+        expect(hosted({ capacity: 500 })).toContain("0 queued · 3 of 500 running");
+        expect(hosted({ capacity: 500, shared })).toContain("0 queued · 3 of 500 running, including 2 of 50 on macos-*");
+        expect(hosted({ shared })).toContain("0 queued · 3 running, including 2 of 50 on macos-*");
       });
 
       it("cuts a long title short of how busy the pool is", () => {
@@ -547,20 +541,42 @@ describe("runner-layout", () => {
         expect(layout.tokens.get(20)).toEqual({ x: c.x + 6, y: c.y + 14 + 6, width: 16, height: 16 });
       });
 
-      it("does not put a box of places with a capacity in columns", () => {
-        const places = (id: string) =>
-          box({ id, title: id, slots: [slot(`${id}0`, null, { place: true })], capacity: 1 });
+      it("is as wide as its pool when it has places, however many its pool can run", () => {
+        const width = (capacity: number | null) =>
+          layoutBoard(
+            board([pool({
+              id: "p",
+              capacity,
+              boxes: [box({ id: "p", slots: [slot("a", null, { place: true }), slot("b", null, { place: true })] })],
+            })]),
+            800,
+            600,
+            16,
+            measure,
+          ).boxes[0].width;
+        expect(width(null)).toBeGreaterThan(400);
+        expect(width(2)).toBe(width(null));
+        expect(width(3)).toBe(width(null));
+      });
+
+      it("has room for 300 places beside a pool of every other kind", () => {
+        const places = (id: string, count: number) =>
+          box({ id, slots: Array.from({ length: count }, (_, i) => slot(`${id}${i}`, null, { place: true })) });
         const layout = layoutBoard(
-          board([pool({ id: "p", boxes: [places("a"), places("b")] })]),
-          800,
+          board([
+            pool({ id: "mac", kind: 0, boxes: ["a", "b"].map((id) => box({ id, title: id, slots: [slot(id)] })) }),
+            pool({ id: "spot", capacity: 300, boxes: [places("spot", 300)] }),
+            pool({ id: "big", kind: 2, capacity: 20, boxes: [places("big", 20)] }),
+            pool({ id: "hosted", kind: 3, capacity: 500, boxes: [places("x", 40), places("y", 10)] }),
+          ]),
+          780,
           600,
           16,
           measure,
         );
-        const [a, b] = layout.boxes;
-        expect(b.y).toBe(a.y);
-        expect(b.x).toBe(rightOf(a) + 8);
-        expect(a.width).toBe(Math.max(20, measure("a") + measure("0/1") + 16) + 12);
+        expect(layout.hidden).toBe(0);
+        expect(layout.size).toBeGreaterThanOrEqual(10);
+        expect(layout.slots.length).toBe(2 + 300 + 20 + 50);
       });
 
       it("puts the circles of runners that come and go along lines across the box", () => {

@@ -109,10 +109,9 @@ stated so neither is inferred: (i) because the stamp rides the PATH,
 any NEW direct-write caller is a spec decision — this list is
 extended deliberately, never silently by pointing more code at the
 path. (ii) `system` commits carry no user attribution in the commit
-ledger — the envelope is the server's own session — which is
-deliberately accepted; per-user attribution for blob writes is a
-named future hardening, out of v2 scope, in the same family as §2's
-grant-scoped foreign reads. The runtime client's own uploads do not
+ledger — the envelope is the server's own session — which is an open
+problem; per-user attribution for blob writes would close it. The
+runtime client's own uploads do not
 take that path: `handleUploadBlob()`
 (`runtime/runtime-client/src/backends/runtime-processor.ts`) commits
 the record on the uploader's session, so those writes are `authored`
@@ -155,22 +154,19 @@ that run's commit — a withdrawn discovering contribution withdraws
 the shared redirect its siblings' narrowing needs, delaying them by
 one wave.
 
-Threat model, stated honestly (RULED, owner 2026-08-02): the
-single-deriver invariant is by construction against HONEST clients —
-no client code path constructs a `derived` commit. It is NOT new ACL
-protection: derived-output docs get none in v2, so a malicious client
-holding today's write authority on a doc can still author into it,
-docs the SpaceServer derives into and the watermark doc included
-(watermark forgery is possible and accepted for now). v2 defines the
+Threat model: the single-deriver invariant is by construction against
+HONEST clients — no client code path constructs a `derived` commit. It
+is NOT new ACL protection: derived-output docs get none in v2, so a malicious
+client holding today's write authority on a doc can still author into it,
+docs the SpaceServer derives into and the watermark doc included.
+That forgery is an open security problem. v2 defines the
 outcome, not a defense: such a write is an ordinary authored input;
 whether it triggers a recompute is governed by serving-loop.md §3d's
 dependency-only rule (RULED 2026-08-05) — a derivation that reads
 the intruded-on doc recomputes through the ordinary dependency path;
 one that only writes it (a blind writer) is NOT re-armed, and the
 derived output waits for the next input change, unless the write left
-the doc with no value (§3d, RULED 2026-11-03). v2 adds no
-security guarantees beyond today's unless trivial (owner,
-2026-08-02); tightening is future work.
+the doc with no value (§3d, RULED 2026-11-03).
 
 **The transaction identity model (RULED, owner 2026-08-03 — the
 modeling that closes ledger LD3 and LD5).** In the owner's words
@@ -478,8 +474,7 @@ environment (§1).
 This PRESERVES a guarantee the store gives today rather than adding
 one: `resolveScopeKey` binds scope to the authenticated session
 (scopes.md §7 M3), so cross-principal scoped writes are impossible on
-main. It is the trivial case README §1's no-new-guarantees rule
-exempts — one equality check at one site.
+main. It is one equality check at one site.
 
 **Read addressing, and why it needed a row.** Writes name their
 instance explicitly (R-Q6b); reads did not, and the asymmetry was a
@@ -765,6 +760,23 @@ running is not in that cycle's demand pass, so it waits for the next one. While 
 `read` view has no plan and nothing else is owed, the serving loop runs another
 cycle rather than wait for input, since no input follows a settlement the flush
 deadline cut.
+
+A space can be left with no serving loop that will start for a view: one whose
+serving worker reached its heap limit alone on it
+([serving-loop.md §1](serving-loop.md#1-components),
+"Workers") is placed again only by a commit that would start a tenure or by a
+pattern-lifecycle verb. For such a space the serving loop has the memory server
+record why (`Server.setSpaceUnserved()`), and while the record stands every
+plan of a view on the space carries the reason as `unserved` (`heap-limit`):
+the plan a view's registration returns, and, whenever the record changes, a
+plan-only frame to each session holding a view on the space. A plan without
+`unserved` after one with it says the record was cleared, which happens once a
+placement is owed. Nothing settles a `read` view meanwhile, so a client that
+receives `unserved` stops waiting, both for the view's settle and for the
+space's watermark, and reads what the store holds, which may be stale. The
+record places, starts and parks nothing. The field needs no capability: a
+client that does not know it ignores it, and a client of a server that does
+not send it waits as it would for any plan.
 
 - Clients subscribe to docs/queries as today
   (`runtime/runner/src/storage/query.ts` path). The SpaceServer

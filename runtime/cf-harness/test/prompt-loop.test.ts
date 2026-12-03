@@ -16,7 +16,7 @@ import { normalize } from "@std/path/posix";
 
 import { CFC_ENFORCEMENT_MODES } from "@commonfabric/runner/cfc";
 import type { CfcSandboxResult } from "@commonfabric/runner/cfc";
-import { cfcAtom } from "@commonfabric/api/cfc";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import { describe, it, test } from "@commonfabric/test-support/test";
 
@@ -12758,6 +12758,71 @@ test("image-review returns prose with only the author's previously observed fram
     expect(JSON.parse(reply?.content ?? "{}")).toMatchObject({
       subagent: { summary: finding },
     });
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+  }
+});
+
+test("image-review reviews a frame whose caveat only the run's observation policy admits, and the author's context keeps the caveat", async () => {
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  try {
+    await Deno.writeFile(join(workspace, "frame.png"), ONE_PIXEL_PNG);
+    const caveat = cfcAtom.caveat(
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      cfcAtom.resource("WebPage", "https://shop.example"),
+    );
+    const label = { confidentiality: ["did:key:zOwner", caveat] };
+    const runId = "review-admitted-caveat";
+    const frame = runId + ":view_image:1";
+    const finding = "The kettle is the only item in the cart.";
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime([
+          observedImageRead(ONE_PIXEL_PNG, label),
+        ]),
+        runId,
+        workspaceHostPath: workspace,
+        model: "gpt-test",
+        cfcEnforcementMode: "observe",
+        fabricSession: {
+          apiUrl: "https://toolshed.example/",
+          identityKeyPath: "/keys/agent.pkcs8",
+          space: "my-space",
+          cfcReadMaxConfidentiality: ["did:key:zOwner"],
+          cfcReadCaveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+        },
+      }),
+      allowedSubagentProfiles: ["image-review"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["view_image", { path: "frame.png" }]]),
+        toolCallsTurn([["delegate_task", {
+          profile: "image-review",
+          goal: "Review the cart.",
+          imageOutputIds: [frame],
+        }]]),
+        { role: "assistant", content: finding },
+        // A run with a fabric session finishes through finish_task.
+        toolCallsTurn([["finish_task", {
+          outcome: "completed",
+          message: finding,
+        }]]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Review",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    const reply = result.transcript.find((m) =>
+      m.role === "tool" && m.toolName === "delegate_task"
+    );
+    expect(JSON.parse(reply?.content ?? "{}")).toMatchObject({
+      subagent: { status: "completed", summary: finding },
+    });
+    expect(result.runState.cfcModelContext?.label.confidentiality).toEqual(
+      expect.arrayContaining([caveat]),
+    );
   } finally {
     await Deno.remove(workspace, { recursive: true });
   }

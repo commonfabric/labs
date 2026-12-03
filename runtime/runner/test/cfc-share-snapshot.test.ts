@@ -5,16 +5,19 @@ import {
   writeSeedEnvelopeDoc,
 } from "./cfc-seed-envelope.ts";
 
-import { cfcAtom } from "@commonfabric/api/cfc";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { Identity } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   commitSnapshotShare,
   prepareSnapshotShare,
+  shareCopyRetainedClauses,
   type SnapshotShareConsent,
 } from "../src/cfc/share-snapshot.ts";
 import { hostGestureProvenance } from "../src/cfc/host-review.ts";
+import { commitCfcFieldValue } from "../src/cfc/label-representation.ts";
+import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
 import { markRendererTrustedEvent } from "../src/cfc/ui-contract.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
@@ -24,6 +27,7 @@ import { createTransactionCommitReceipt } from "../src/storage/commit-receipt.ts
 const visitor = await Identity.fromPassphrase("snapshot-share-visitor");
 const owner = await Identity.fromPassphrase("snapshot-share-owner");
 const third = await Identity.fromPassphrase("snapshot-share-third");
+const fourth = await Identity.fromPassphrase("snapshot-share-fourth");
 
 /** Creates the renderer-side mark attached only by the trusted host. */
 const trustedClick = () => {
@@ -593,7 +597,6 @@ describe("cfc-share-snapshot", () => {
         const [index, clause] of [
           cfcAtom.user(owner.did()),
           cfcAtom.space(owner.did()),
-          { anyOf: [cfcAtom.user(visitor.did()), cfcAtom.user(owner.did())] },
           "private-policy",
         ].entries()
       ) {
@@ -618,7 +621,7 @@ describe("cfc-share-snapshot", () => {
             space: target,
           })
         )
-          .toThrow(/only the authenticated actor/);
+          .toThrow(/name the authenticated actor/);
       }
     } finally {
       await broad.dispose();
@@ -908,5 +911,326 @@ describe("cfc-share-snapshot", () => {
       await thirdMember.dispose();
       await fixture.dispose();
     }
+  });
+
+  describe("which source clauses a copy releases", () => {
+    const actorAtom = cfcAtom.user(visitor.did());
+    const audienceAtom = cfcAtom.user(owner.did());
+    const alice = cfcAtom.user(third.did());
+    const bob = cfcAtom.user(fourth.did());
+    const caveat = cfcAtom.caveat(
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      actorAtom,
+    );
+
+    /**
+     * Writes `value` under `schema` in the visitor's space, as the visitor,
+     * and returns a preparation of its share with the owner. A runtime with
+     * no `ceiling` is the owner view; one with a ceiling lets a source the
+     * visitor alone could not read reach the release rule.
+     */
+    const share = async (
+      fixture: Awaited<ReturnType<typeof setup>>,
+      name: string,
+      schema: Record<string, unknown>,
+      value: unknown,
+      ceiling?: unknown[],
+    ) => {
+      const broad = new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager: fixture.storage,
+        trustSnapshotProvider: () => ({
+          id: visitor.did(),
+          actingPrincipal: visitor.did(),
+        }),
+        ...(ceiling && { cfcReadMaxConfidentiality: ceiling as never }),
+        cfcEnforcementMode: "enforce-strict",
+        cfcFlowLabels: "persist",
+      });
+      const tx = broad.edit();
+      const source = broad.getCell(visitor.did(), name, schema as never, tx);
+      source.set(value as never);
+      expect((await tx.commit().settled).error).toBeUndefined();
+      await source.sync();
+      const target = broad.getCellFromLink(
+        fixture.recipient.getAsNormalizedFullLink(),
+      );
+      return {
+        broad,
+        prepare: () =>
+          prepareSnapshotShare(source.withTx(undefined), { user: target }),
+      };
+    };
+
+    /** The confidentiality the stored copy's root carries. */
+    const copyConfidentiality = (
+      runtime: Runtime,
+      shared: Awaited<ReturnType<typeof commitSnapshotShare>>,
+    ) => {
+      const tx = runtime.edit();
+      try {
+        return (readStoredCfcMetadata(tx, shared.getAsNormalizedFullLink())
+          ?.labelMap.entries ?? [])
+          .flatMap((entry) => entry.label.confidentiality ?? []);
+      } finally {
+        tx.abort("label read");
+      }
+    };
+
+    /**
+     * Shares one string under `confidentiality`, returning the copy's label
+     * and its value as the owner reads it under `ownerCeiling`.
+     */
+    const shareString = async (
+      fixture: Awaited<ReturnType<typeof setup>>,
+      name: string,
+      confidentiality: unknown[],
+      ownerCeiling: unknown[] = [audienceAtom],
+    ) => {
+      const { broad, prepare } = await share(fixture, name, {
+        type: "string",
+        ifc: { confidentiality },
+      }, "a co-held message");
+      try {
+        const prepared = prepare();
+        const shared = await commitSnapshotShare(
+          prepared.consent,
+          trustedClick(),
+        );
+        await fixture.storage.synced();
+        const ownerView = new Runtime({
+          apiUrl: new URL("http://toolshed.test"),
+          storageManager: fixture.storage,
+          cfcReadMaxConfidentiality: ownerCeiling as never,
+          cfcEnforcementMode: "enforce-strict",
+          cfcFlowLabels: "persist",
+        });
+        try {
+          return {
+            value: ownerView.getCellFromLink(shared.getAsNormalizedFullLink())
+              .get(),
+            label: copyConfidentiality(broad, shared),
+          };
+        } finally {
+          await ownerView.dispose();
+        }
+      } finally {
+        await broad.dispose();
+      }
+    };
+
+    it("releases a clause the actor holds with someone else, and drops the co-holder", async () => {
+      const fixture = await setup();
+      try {
+        const copied = await shareString(fixture, "co-held", [{
+          anyOf: [actorAtom, alice],
+        }]);
+        expect(copied.value).toBe("a co-held message");
+        expect(JSON.stringify(copied.label)).not.toContain(third.did());
+        expect(copied.label).toContainEqual({
+          anyOf: expect.arrayContaining([actorAtom, audienceAtom]),
+        });
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("releases a one-alternative clause naming the actor", async () => {
+      const fixture = await setup();
+      try {
+        const copied = await shareString(fixture, "single-alternative", [{
+          anyOf: [actorAtom],
+        }]);
+        expect(copied.value).toBe("a co-held message");
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("releases two fields held with different people", async () => {
+      const fixture = await setup();
+      try {
+        const { broad, prepare } = await share(fixture, "two-fields", {
+          type: "object",
+          properties: {
+            subject: {
+              type: "string",
+              ifc: { confidentiality: [{ anyOf: [actorAtom, alice] }] },
+            },
+            body: {
+              type: "string",
+              ifc: { confidentiality: [{ anyOf: [actorAtom, bob] }] },
+            },
+          },
+        }, { subject: "lunch", body: "at noon" });
+        try {
+          const shared = await commitSnapshotShare(
+            prepare().consent,
+            trustedClick(),
+          );
+          await fixture.storage.synced();
+          expect(
+            fixture.runtimes[1].getCellFromLink(
+              shared.getAsNormalizedFullLink(),
+            ).get(),
+          ).toEqual({ subject: "lunch", body: "at noon" });
+          const label = JSON.stringify(copyConfidentiality(broad, shared));
+          expect(label).not.toContain(third.did());
+          expect(label).not.toContain(fourth.did());
+        } finally {
+          await broad.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("refuses a clause the actor is not in and the audience cannot read", async () => {
+      const fixture = await setup();
+      try {
+        const { broad, prepare } = await share(
+          fixture,
+          "not-the-actors",
+          {
+            type: "string",
+            ifc: { confidentiality: [{ anyOf: [alice, bob] }] },
+          },
+          "theirs",
+          [actorAtom, alice, bob],
+        );
+        try {
+          expect(prepare).toThrow(/name the authenticated actor/);
+        } finally {
+          await broad.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("releases one clause without discharging another that names the co-holder alone", async () => {
+      const fixture = await setup();
+      try {
+        const { broad, prepare } = await share(
+          fixture,
+          "two-clauses",
+          {
+            type: "string",
+            ifc: { confidentiality: [{ anyOf: [actorAtom, alice] }, alice] },
+          },
+          "alice's too",
+          [actorAtom, alice],
+        );
+        try {
+          expect(prepare).toThrow(/name the authenticated actor/);
+        } finally {
+          await broad.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("never releases a clause with a caveat or expiry alternative", () => {
+      // §3.1.8 requirement 2 refuses authoring these, so a store reaches the
+      // rule with one only by a defect; the rule refuses it all the same.
+      for (
+        const alternative of [caveat, cfcAtom.expires(Date.now() + 60_000)]
+      ) {
+        expect(() =>
+          shareCopyRetainedClauses(
+            [{ anyOf: [actorAtom, alternative] }],
+            visitor.did(),
+            audienceAtom,
+          )
+        ).toThrow(/Caveat or Expires alternative/);
+      }
+    });
+
+    it("keeps a caveat clause whose tiers are alternatives of one another", () => {
+      const screened = cfcAtom.caveat(
+        CFC_CONCEPT_KIND.PromptInjectionRiskIngressScreened,
+        actorAtom,
+      );
+      expect(
+        shareCopyRetainedClauses(
+          [actorAtom, { anyOf: [caveat, screened] }],
+          visitor.did(),
+          audienceAtom,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          anyOf: expect.arrayContaining([caveat, screened]),
+        }),
+      ]);
+    });
+
+    it("reads the actor's User alternative through a commitment to the actor's DID", () => {
+      const committed = {
+        ...actorAtom,
+        subject: commitCfcFieldValue(visitor.did()),
+      };
+      expect(
+        shareCopyRetainedClauses(
+          [{ anyOf: [committed, alice] }],
+          visitor.did(),
+          audienceAtom,
+        ),
+      ).toEqual([]);
+    });
+
+    it("does not read the actor's spaces or bare DID as the actor's User", () => {
+      for (
+        const actorForm of [
+          visitor.did(),
+          cfcAtom.personalSpace(visitor.did()),
+          cfcAtom.space(visitor.did()),
+        ]
+      ) {
+        expect(() =>
+          shareCopyRetainedClauses(
+            [{ anyOf: [actorForm, alice] }],
+            visitor.did(),
+            audienceAtom,
+          )
+        ).toThrow(/name the authenticated actor/);
+      }
+    });
+
+    it("previews a caveat outside the display's allowance only under a ceiling that admits it", async () => {
+      const fixture = await setup();
+      try {
+        const { broad, prepare } = await share(fixture, "other-caveat", {
+          type: "string",
+          ifc: {
+            confidentiality: [
+              actorAtom,
+              cfcAtom.caveat("https://example.test/material-risk", actorAtom),
+            ],
+          },
+        }, "risky");
+        try {
+          expect(prepare).toThrow(/read ceiling/);
+        } finally {
+          await broad.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("carries a caveat clause onto the copy unchanged", async () => {
+      const fixture = await setup();
+      try {
+        const copied = await shareString(fixture, "caveated", [
+          actorAtom,
+          caveat,
+        ], [audienceAtom, caveat]);
+        expect(copied.value).toBe("a co-held message");
+        expect(copied.label).toContainEqual(caveat);
+      } finally {
+        await fixture.dispose();
+      }
+    });
   });
 });

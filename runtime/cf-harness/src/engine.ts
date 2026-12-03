@@ -37,6 +37,26 @@ import type {
   SubmitResultInput,
   SubmitResultOutput,
 } from "./tools/submit-result.ts";
+import type { AnswerToolInput, AnswerToolOutput } from "./tools/answer.ts";
+import type {
+  AskAgentToolInput,
+  AskAgentToolOutput,
+} from "./tools/ask-agent.ts";
+import type { BrowseToolInput } from "./tools/browse.ts";
+import type {
+  BrowserActToolInput,
+  BrowserActToolOutput,
+} from "./tools/browser-act.ts";
+import type { BrowsingToolOutput } from "./tools/browsing-backend.ts";
+import type {
+  BrowserSessionsToolInput,
+  BrowserSessionsToolOutput,
+} from "./tools/browser-sessions.ts";
+import type {
+  LoomSearchReleasedToolInput,
+  LoomSearchReleasedToolOutput,
+} from "./tools/loom-search-released.ts";
+import type { PageToolInput } from "./tools/page.ts";
 import {
   dirname,
   join as joinHostPath,
@@ -80,6 +100,12 @@ import {
 import type { HarnessResearchRunner } from "./research/runner.ts";
 import type { HarnessToolContext } from "./tools/types.ts";
 import type { HarnessBrowserHost } from "./contracts/browser-host.ts";
+import type { BrowsingAccess } from "./browsing/access.ts";
+import type {
+  BrowsingAgentOutcome,
+  BrowsingAgentSpec,
+} from "./browsing/agents.ts";
+import { browsingCheckerFamilies } from "./browsing/checkers.ts";
 import type { HarnessDocsCorpusRecord } from "./contracts/docs-corpus.ts";
 import {
   type HarnessResearchHandleValue,
@@ -308,7 +334,11 @@ import type {
   RecordFeedbackToolInput,
   RecordFeedbackToolOutput,
 } from "./tools/record-feedback.ts";
-import { getBuiltinTool, getTypedBuiltinTool } from "./tools/registry.ts";
+import {
+  getBrowsingTool,
+  getBuiltinTool,
+  getTypedBuiltinTool,
+} from "./tools/registry.ts";
 import type {
   ReadPieceSourceToolInput,
   ReadPieceSourceToolOutput,
@@ -394,6 +424,13 @@ export interface BuiltinToolInputMap {
   run_command: RunCommandInput;
   report_progress: ReportProgressInput;
   submit_result: SubmitResultInput;
+  browser_sessions: BrowserSessionsToolInput;
+  browser_act: BrowserActToolInput;
+  ask_agent: AskAgentToolInput;
+  loom_search_released: LoomSearchReleasedToolInput;
+  browse: BrowseToolInput;
+  page: PageToolInput;
+  answer: AnswerToolInput;
 }
 
 export interface BuiltinToolOutputMap {
@@ -438,6 +475,13 @@ export interface BuiltinToolOutputMap {
   run_command: RunCommandOutput;
   report_progress: ReportProgressOutput;
   submit_result: SubmitResultOutput;
+  browser_sessions: BrowserSessionsToolOutput;
+  browser_act: BrowserActToolOutput;
+  ask_agent: AskAgentToolOutput;
+  loom_search_released: LoomSearchReleasedToolOutput;
+  browse: BrowsingToolOutput;
+  page: BrowsingToolOutput;
+  answer: AnswerToolOutput;
 }
 
 /** A structured-result schema and the host path its JSON file is kept at. */
@@ -445,6 +489,16 @@ export interface HarnessStructuredResultTarget {
   schema: JSONSchema;
   path: string;
 }
+
+/**
+ * Starts a browsing subagent for the main agent's tool call
+ * `parentToolCallId`, and settles when it finishes.
+ */
+export type BrowsingAgentRunner = (
+  spec: BrowsingAgentSpec,
+  signal: AbortSignal | undefined,
+  parentToolCallId: string | undefined,
+) => Promise<BrowsingAgentOutcome>;
 
 export interface CreateHarnessEngineOptions
   extends ResolveHarnessConfigOptions {
@@ -597,6 +651,13 @@ export interface CreateHarnessEngineOptions
    * config, when there is one.
    */
   browserHost?: HarnessBrowserHost;
+
+  /**
+   * What the run may do in a browser host's sessions: a root run with a host
+   * attached manages them as the main agent, and a browsing subagent reads
+   * the ones its role allows. A run has this or {@link browserHost}, never both.
+   */
+  browsing?: BrowsingAccess;
 
   /**
    * Injection seam for skills.sh discovery. When absent, a factory is built
@@ -765,6 +826,8 @@ export class CfHarnessEngine {
   readonly #openProbeRuntime?: HarnessToolContext["openProbeRuntime"];
   readonly #patternIndexClientFactory?: HarnessPatternIndexClientFactory;
   readonly #browserHost?: HarnessBrowserHost;
+  readonly #browsing?: BrowsingAccess;
+  #browsingAgentRunner?: BrowsingAgentRunner;
   readonly #skillsShSearchClientFactory?: HarnessSkillsShSearchClientFactory;
   readonly #requestClientActions?: HarnessClientActionRequester;
   readonly #skillsShAcquisitionClientFactory?:
@@ -799,6 +862,17 @@ export class CfHarnessEngine {
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#resumedRun = options.runState !== undefined;
     this.#runModelBound = this.#resumedRun;
+    // What a run that browses holds stays under its rules, for its person and
+    // in its browsing scope, so a run goes on only from one of its own kind.
+    const browsingTask = options.browsing?.sessions.task;
+    if (
+      options.runState !== undefined &&
+      !deepEqual(options.runState.browses, browsingTask)
+    ) {
+      throw harnessResumeRefusal(
+        "a run that browses goes on only from another for the same person and browsing scope, and no other run does",
+      );
+    }
     const resumedLineage = options.runState?.lineage;
     if (resumedLineage?.role === "subagent") {
       const resumeContext = options.subagentResumeContext;
@@ -989,7 +1063,13 @@ export class CfHarnessEngine {
         )
         : undefined);
     this.#openProbeRuntime = options.openProbeRuntime;
+    if (options.browserHost !== undefined && options.browsing !== undefined) {
+      throw new Error(
+        "a run has a browser host or browser sessions, never both",
+      );
+    }
     this.#browserHost = options.browserHost;
+    this.#browsing = options.browsing;
     this.#patternIndexClientFactory = patternIndexClientFactory === undefined
       ? undefined
       : cacheHarnessPatternIndexClientFactory(patternIndexClientFactory);
@@ -1224,6 +1304,14 @@ export class CfHarnessEngine {
               this.config.fabricSession.readCeilingSource,
           }
           : {}),
+        ...(this.config.fabricSession.cfcReadCaveatKinds !== undefined
+          ? { readCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
+          : {}),
+        ...(this.config.fabricSession.cfcReadAccountDataOf !== undefined
+          ? {
+            readAccountDataOf: this.config.fabricSession.cfcReadAccountDataOf,
+          }
+          : {}),
         ...(sessionRecord !== undefined ? { record: sessionRecord } : {}),
       }
       : undefined;
@@ -1256,6 +1344,10 @@ export class CfHarnessEngine {
           clauses === undefined
             ? "none"
             : `${clauses.length} clause${clauses.length === 1 ? "" : "s"}`;
+        const kindCount = (kinds?: readonly string[]) =>
+          kinds === undefined
+            ? "none"
+            : `${kinds.length} kind${kinds.length === 1 ? "" : "s"}`;
         const differences = [
           ...([
             [
@@ -1289,6 +1381,32 @@ export class CfHarnessEngine {
                 clauseCount(recorded.readMaxConfidentiality)
               } against ${
                 clauseCount(fabricSessionCfc.readMaxConfidentiality)
+              })`,
+            ]
+            : []),
+          // And what the observation policy admits beside the ceiling.
+          ...(JSON.stringify([...recorded.readCaveatKinds ?? []].sort()) !==
+              JSON.stringify(
+                [...fabricSessionCfc.readCaveatKinds ?? []].sort(),
+              )
+            ? [
+              `admitted caveat kinds (${
+                kindCount(recorded.readCaveatKinds)
+              } against ${kindCount(fabricSessionCfc.readCaveatKinds)})`,
+            ]
+            : []),
+          // And whose account data it admits. The person is a DID, which this
+          // message, leaving the harness, names only as there or not.
+          ...(recorded.readAccountDataOf !== fabricSessionCfc.readAccountDataOf
+            ? [
+              `admitted account data (${
+                recorded.readAccountDataOf === undefined ? "none" : "a person"
+              } against ${
+                fabricSessionCfc.readAccountDataOf === undefined
+                  ? "none"
+                  : recorded.readAccountDataOf === undefined
+                  ? "a person"
+                  : "another person"
               })`,
             ]
             : []),
@@ -1360,6 +1478,7 @@ export class CfHarnessEngine {
         runManifestPath: this.config.runManifestPath,
         docsCorpus: this.config.docsCorpus,
         researchGoal: options.researchGoal ?? options.taskText,
+        ...(browsingTask !== undefined ? { browses: browsingTask } : {}),
         ...(options.inheritedResearchRuns !== undefined
           ? { researchRuns: [...options.inheritedResearchRuns] }
           : {}),
@@ -1537,6 +1656,23 @@ export class CfHarnessEngine {
    */
   get browserHost(): HarnessBrowserHost | undefined {
     return this.#browserHost;
+  }
+
+  /**
+   * What the run may do in a browser host's sessions, or `undefined` when it
+   * has none.
+   */
+  get browsing(): BrowsingAccess | undefined {
+    return this.#browsing;
+  }
+
+  /**
+   * Gives this run a way to start browsing subagents. The model belongs to
+   * the prompt loop, so the loop supplies the runner and the engine carries
+   * it to the tools.
+   */
+  setBrowsingAgentRunner(runner: BrowsingAgentRunner): void {
+    this.#browsingAgentRunner = runner;
   }
 
   /**
@@ -2013,6 +2149,22 @@ export class CfHarnessEngine {
   /** Whether this run was configured with a structured-result schema. */
   get structuredResultAvailable(): boolean {
     return this.#structuredResult !== undefined;
+  }
+
+  /**
+   * Whether this run takes a structured result and is known to hold none: no
+   * file is at the configured path, which is where an accepted submission is
+   * written and where the post-run validation looks. A path that cannot be
+   * checked is not known to be empty, so it reads as not owed.
+   */
+  async structuredResultOwed(): Promise<boolean> {
+    if (this.#structuredResult === undefined) return false;
+    try {
+      await Deno.stat(this.#structuredResult.path);
+      return false;
+    } catch (error) {
+      return error instanceof Deno.errors.NotFound;
+    }
   }
 
   /**
@@ -2719,7 +2871,7 @@ export class CfHarnessEngine {
     signal?: AbortSignal,
     sideEffectsAuthorized?: boolean,
   ) {
-    const tool = getBuiltinTool(toolId);
+    const tool = getBuiltinTool(toolId) ?? getBrowsingTool(toolId);
     if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
     return await tool.effectClassOf?.(
       input,
@@ -2741,7 +2893,13 @@ export class CfHarnessEngine {
   async invokeBuiltinTool<TToolId extends BuiltinToolId>(
     toolId: TToolId,
     input: BuiltinToolInputMap[TToolId],
-    options: { signal?: AbortSignal; sideEffectsAuthorized?: boolean } = {},
+    options: {
+      signal?: AbortSignal;
+      sideEffectsAuthorized?: boolean;
+
+      /** The model's id for the call, which a browsing agent it starts names. */
+      toolCallId?: string;
+    } = {},
   ): Promise<BuiltinToolInvocationResult<TToolId>> {
     const tool = getTypedBuiltinTool(toolId);
     if (tool === undefined) {
@@ -2754,6 +2912,7 @@ export class CfHarnessEngine {
         this.#createToolContext(
           options.signal,
           options.sideEffectsAuthorized,
+          options.toolCallId,
         ),
         input,
       );
@@ -3068,8 +3227,13 @@ export class CfHarnessEngine {
     );
   }
 
-  #createToolContext(signal?: AbortSignal, sideEffectsAuthorized?: boolean) {
+  #createToolContext(
+    signal?: AbortSignal,
+    sideEffectsAuthorized?: boolean,
+    toolCallId?: string,
+  ) {
     const researchTaskCfcLabel = this.#researchTaskCfcLabel();
+    const browsingAgentRunner = this.#browsingAgentRunner;
     return {
       runId: this.#runState.runId,
       cfcEnforcementMode: this.#runState.cfcEnforcementMode,
@@ -3088,6 +3252,23 @@ export class CfHarnessEngine {
       browserAccess: this.config.browserAccess,
       ...(this.#browserHost !== undefined
         ? { browserHost: this.#browserHost }
+        : {}),
+      ...(this.#browsing !== undefined
+        ? {
+          browsing: this.#browsing,
+          browsingCheckerModels: browsingCheckerFamilies(
+            this.#runState.model,
+            this.config.modelProvider,
+          ),
+          ...(browsingAgentRunner !== undefined
+            ? {
+              runBrowsingAgent: (
+                spec: BrowsingAgentSpec,
+                runSignal?: AbortSignal,
+              ) => browsingAgentRunner(spec, runSignal, toolCallId),
+            }
+            : {}),
+        }
         : {}),
       handleValueOrigins: this.config.handleValueOrigins,
       ...(this.#reportProgress === undefined ? {} : {
@@ -3201,6 +3382,14 @@ export class CfHarnessEngine {
         ? {
           cfcReadMaxConfidentiality:
             this.config.fabricSession.cfcReadMaxConfidentiality,
+        }
+        : {}),
+      ...(this.config.fabricSession?.cfcReadCaveatKinds !== undefined
+        ? { cfcReadCaveatKinds: this.config.fabricSession.cfcReadCaveatKinds }
+        : {}),
+      ...(this.config.fabricSession?.cfcReadAccountDataOf !== undefined
+        ? {
+          cfcReadAccountDataOf: this.config.fabricSession.cfcReadAccountDataOf,
         }
         : {}),
       resolvePath: (path: string) =>

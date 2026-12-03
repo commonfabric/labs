@@ -24,6 +24,21 @@ This block is LIVE: the change that moves a stage updates it here.
 | S6c — a Topic publishes the number it stores | on main (#8214); deployed 2026-10-06 |
 | S5 — deferred, not scheduled | — |
 
+### The Topics board in an indexed collection
+
+The Topics board in source holds its topics in an indexed collection
+(`patterns/apps/topics/README.md`), and that changes three things this plan
+describes. It numbers each topic from a counter cell, `lastNumber`, in the
+transaction that creates the topic, rather than through `createNamed` over the
+names map. It publishes neither `namesTable` nor `backfillNames`: every topic
+is numbered at its create, and a number is found with a query over the
+collection's `number` column. It keeps the `names` map, written one key per
+create and read by nothing on the board, because a `top` slug bound to it is
+what resolves `top/42`. An existing board moves to it by being recreated, so
+where the entries below speak of `namesTable`, `backfillNames` or allocation
+over the map, they describe the board that keeps its topics as a list, which
+the team's board on Estuary runs until it is recreated.
+
 ### Built 2026-09-17: a Topic stores its own number
 
 A topic takes the number its board calls it by as an ordinary input and
@@ -60,8 +75,8 @@ universe row. A topic not yet rewired to the board's derived universe completes
 over the topics themselves, so what each topic publishes is what that editor
 offers for `#42`.
 
-The board's `backfillNames` is now the whole of the operator procedure for the
-topics filed before the namespace. It numbers every topic the namespace does
+On the board that keeps a list, `backfillNames` is the whole of the operator
+procedure for the topics filed before the namespace. It numbers every topic the namespace does
 not hold and asks every topic reporting no number to store the one the
 namespace holds for it, by sending that number to the topic's own
 `recordName` — the one thing a member must provide for `recordNames` in
@@ -76,10 +91,10 @@ for, is recorded at
 the library's general procedure is in
 `patterns/product/collection-naming/README.md`.
 
-Two things it leaves as they were, and one it leaves behind. The namespace is
-still what a number is allocated over, and `namesTable` is still the reverse
-lookup a caller uses to find the board's number for a topic by identity,
-including one that stores none. The exemplar's `item.tsx` declares no
+Two things it leaves as they were, and one it leaves behind. On that board
+the namespace is still what a number is allocated over, and `namesTable` is
+still the reverse lookup a caller uses to find the board's number for a topic
+by identity, including one that stores none. The exemplar's `item.tsx` declares no
 `recordName`, so its board goes on calling `backfillNames` and a member a
 backfill numbers there still stores nothing. And `ownName` in `naming.ts` now
 has no pattern reading it: it is the lift a member would use to read its name
@@ -119,8 +134,10 @@ Items 1 and 2, and decisions 13 and 14, are not yet reconciled with this
 decision. Read as an elaboration of it they would give the wrong input contract
 for decision 14 and #7439. Reconciling them is its own stage, and is not done
 here. The 2026-09-17 entry above settles the `boardNames` third of it for
-Topics and nothing more: `mentionable` and `boardCrossrefs` are untouched, and
-the exemplar's member still takes the tables it always took.
+Topics. The Topics board's move to an indexed collection removes
+`boardCrossrefs` as well: a Topic takes the board's collection as one input,
+`board`, and asks it for the Topics that mention it. `mentionable` is
+untouched, and the exemplar's member still takes the tables it always took.
 
 [The lenient-naming experiment record](../history/plans/collection-naming-lenient-naming-experiment-2026-09-14.md)
 holds the evidence behind the decision: a member reading its name through the
@@ -145,8 +162,9 @@ the only thing such an editor has to offer for `#42`.
 A topic that stores no number publishes none, renders without failing, and
 shows no badge on its own header or on its board card. Addressing is unchanged
 by any of this: the board allocates a number on every create, records it in
-`names`, lists it beside its topic in `namesTable`, `addTopic` returns the name
-it allocated, and `top/<n>` resolves. Decision 5 governs how a number renders.
+`names`, `addTopic` returns the name it allocated, and `top/<n>` resolves. The
+board that keeps a list also lists the number beside its topic in
+`namesTable`. Decision 5 governs how a number renders.
 
 The deployed board and every topic on it run this source as of 2026-10-06, and
 [the rollout record](../history/topics-number-rollout-2026-10-06.md) says how they got there.
@@ -171,8 +189,8 @@ The deployed board and every topic on it run this source as of 2026-10-06, and
    and comments in `naming.ts` and `topic.tsx` say otherwise. The fix is a
    row-shape change: the `comparable` marker was measured to leave the document
    and byte counts unchanged. It touches the same inputs decision 14 touches,
-   so the two belong in one pass. `boardNames` is no longer among them on a
-   Topic; `boardCrossrefs` and `mentionable` are.
+   so the two belong in one pass. On a Topic, `boardNames` and
+   `boardCrossrefs` are gone and `mentionable` remains.
 
 3. **The `naming` declaration has no reader** (#6986, #6994). Every collection
    publishes `NamingPolicy`; nothing consumes it. Member resolution applies no
@@ -237,12 +255,12 @@ ruled. A later reversal is a decision recorded here, not a discovery.
    mention that shows the number. Pasted text is left alone. The `#` sigil is
    provisional: the spec leaves tags versus citations open.
 7. **The board publishes a machine-readable `naming` declaration.**
-8. **Models.** Fable implements until Mike says otherwise.
+8. **Models.** Fable implements until a human says otherwise.
 9. **Slug names.** `top` names the namespace; `topics` may name the board
    root.
-10. **Estuary is untouched**, read-only calls included, until Mike directs.
-    Deployment and the production backfill are Mike's steps, rehearsed on a
-    clone first.
+10. **Estuary is untouched**, read-only calls included, until a human directs.
+    Deployment and the production backfill need human confirmation, and are
+    rehearsed on a clone first.
 11. **The work lands in `patterns/product/collection-naming/`**: `naming.ts`
     (the library a collection pattern calls), `board.tsx` and `item.tsx` (the
     exemplar the demos run on), and tests. `patterns/apps/topics` is not
@@ -267,10 +285,12 @@ ruled. A later reversal is a decision recorded here, not a discovery.
     reason not to.** Ruled 2026-09-06. A member reaches its board's derived
     tables as an argument the board wires at creation, and a board writes a
     member's result but never a member's argument — so each new such input
-    needs one `cf piece link` per existing member. Three inputs now do:
-    `mentionable`, `boardCrossrefs`, `boardNames`. Decision 13 accepted that
-    cost for the third on the grounds that the first had already paid it,
-    which is a coincidence used as a precedent.
+    needs one `cf piece link` per existing member. Three inputs did when this
+    was ruled: `mentionable`, `boardCrossrefs`, `boardNames`. Decision 13
+    accepted that cost for the third on the grounds that the first had
+    already paid it, which is a coincidence used as a precedent. A Topic now
+    takes two inputs its board wires at creation, `mentionable` and the
+    board's collection, `board`.
 
     The ruling is that a member taking one input naming its board, and
     deriving the tables from it, is the design to pursue, and that the
@@ -294,7 +314,7 @@ Every stage runs `deno fmt --check`, `deno lint`, `deno task check`, and
 changed; and the gates in `AGENTS.md` § Automated gates that its files reach —
 `check-command-docs` and `check-completion-slots` for a `cf` option,
 `check-no-waitfor` for a test, `check-docs` for a document. Codex reviews each
-round through `stage-loop`. Nothing merges without Mike.
+round through `stage-loop`. Nothing merges without human confirmation.
 
 ## Stages
 
@@ -329,7 +349,7 @@ Scope: `patterns/product/collection-naming/` (new): `naming.ts`, `board.tsx`,
    `shortName` with a default, so a board holding older members still reads
    whole.
 7. The exemplar item renders its own name from the board's names table,
-   wired at creation the way Topics wires `boardCrossrefs`; an item without
+   wired at creation the way Topics wires `mentionable`; an item without
    the wiring shows no name and does not fail.
 8. The board publishes `naming`: `{ name?, policy: { unique, permanent,
    reuse, allocator }, compact }`. `compact` is reserved: it declares that the
@@ -457,7 +477,7 @@ mention).
 
 ### S6 — Graft onto Topics
 
-Mike's call, after S4.
+Needs human confirmation, after S4.
 
 1. `apps/topics/main.tsx` adopts `naming.ts` with the wiring the rehearsal board
    already carries; the diff is the rehearsal board's diff against today's

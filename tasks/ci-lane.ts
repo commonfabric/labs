@@ -3390,12 +3390,12 @@ export function laneRerun(
   record: TestRecord,
   members: ReadonlyMap<string, string>,
 ): string | undefined {
-  const { k, s, n } = record.test;
+  const { k, s, n, v } = record.test;
   const member = members.get(s);
   if (k === "unit" && member !== undefined) return unitRerun(member, n);
   if (k === "pattern") return integrationRerun("pattern-tests", n);
   if (k === "integration" && ALL_PACKAGES.includes(s)) {
-    return integrationRerun(s, record.file);
+    return integrationRerun(s, record.file, v);
   }
   return undefined;
 }

@@ -24,6 +24,9 @@ import type {
 } from "../contracts/skill.ts";
 import type { HarnessBrowserAccessLease } from "../contracts/browser-access.ts";
 import type { HarnessBrowserHost } from "../contracts/browser-host.ts";
+import type { BrowsingAccess } from "../browsing/access.ts";
+import type { RunBrowsingAgent } from "../browsing/agents.ts";
+import type { TypedAnswerSchema } from "../browsing/typed-answer.ts";
 import type { HarnessSubagentProfile } from "../contracts/subagent.ts";
 import type { HarnessClientActionRequester } from "../client-actions/coordinator.ts";
 import type { HarnessAssignedPiece } from "../contracts/assigned-piece.ts";
@@ -87,6 +90,25 @@ export interface HarnessToolContext {
    * value, which the host keeps out of later observations.
    */
   browserHost?: HarnessBrowserHost;
+
+  /**
+   * What the run may do in a browser host's sessions, when it has any: its
+   * role in agent browsing, the sessions it may address, and the answer a
+   * browsing subagent owes.
+   */
+  browsing?: BrowsingAccess;
+
+  /**
+   * Starts a browsing subagent and settles when it finishes. Undefined for an
+   * invocation outside a prompt loop, which has no model to spend.
+   */
+  runBrowsingAgent?: RunBrowsingAgent;
+
+  /**
+   * The models the checker agents of a blind action may run on, one for each
+   * model family the run's provider offers, the run's own first.
+   */
+  browsingCheckerModels?: readonly string[];
 
   /**
    * Origins a value materialized from a handle may be sent to. Absent or
@@ -334,6 +356,20 @@ export interface HarnessToolContext {
    * every readable label.
    */
   cfcReadMaxConfidentiality?: readonly CfcConfClause[];
+
+  /**
+   * The caveat kinds the run's observation policy admits beside that ceiling,
+   * from any source (CFC §18.3). Loom rows are measured against both
+   * (`clausesOutsideObservationBound`).
+   */
+  cfcReadCaveatKinds?: readonly string[];
+
+  /**
+   * The person, as a DID, whose account data on any site the run's
+   * observation policy admits beside that ceiling (CFC §18.3); the ceiling
+   * names them as a `User` principal (`clausesOutsideObservationBound`).
+   */
+  cfcReadAccountDataOf?: string;
   currentDir: string;
   workspaceHostPath?: string;
   resolvePath(path: string): string;
@@ -406,6 +442,12 @@ export interface HarnessToolRun {
 
   /** Whether a browser host carries out the run's browser actions. */
   browserHost?: boolean;
+
+  /**
+   * The schema of the answer a browsing subagent owes, which the `answer`
+   * tool tells its model.
+   */
+  answerSchema?: TypedAnswerSchema;
 
   /** The subagent profiles the run may delegate to. */
   subagentProfiles?: readonly HarnessSubagentProfile[];

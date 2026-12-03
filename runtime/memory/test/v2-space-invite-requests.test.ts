@@ -331,6 +331,47 @@ describe("space.invite", () => {
       expect(afterwards?.name).toBe("AuthorizationError");
     });
 
+    it("refuses with `not-addressee` an open by anyone but the principal an invitation is addressed to, granting nothing, and opens for that principal", async () => {
+      const server = serverWith({ inviteHost: INVITE_HOST });
+      const { space, owner, session } = await ownedSpace(server);
+      const addressee = {
+        principal: (await Identity.generate()).did(),
+        profile: (await Identity.generate()).did(),
+      };
+      const stranger = (await Identity.generate()).did();
+      const { invite, inviteId, code } = creation(space);
+      await session.administerInvites({
+        ...invite,
+        body: { ...invite.body, addressee },
+      } as InviteAdministration);
+      const client = await connect({ transport: loopback(server) });
+      clients.push(client);
+
+      const failure = await failureOf(
+        client.mountRedeeming(space, { inviteId, code }, authAs(stranger)),
+      );
+      const acl = await server.readDocument(space, `of:${space}`);
+      const afterwards = await failureOf(sessionAs(server, space, stranger));
+      const theirs = await connect({ transport: loopback(server) });
+      clients.push(theirs);
+      const { redemption } = await theirs.mountRedeeming(
+        space,
+        { inviteId, code },
+        authAs(addressee.principal),
+      );
+
+      expect(failure?.name).toBe("SpaceInviteRefusal");
+      expect(failure?.code).toBe("not-addressee");
+      expect(acl?.value).toEqual({ [owner]: "OWNER" });
+      expect(afterwards?.name).toBe("AuthorizationError");
+      expect(redemption).toEqual({
+        outcome: "redeemed",
+        redemption: { inviteId, did: addressee.principal },
+        currentAccess: "READ",
+        addressee,
+      });
+    });
+
     it("refuses with `invalid-request` an anonymous open carrying an invitation, and grants nothing", async () => {
       const server = serverWith({ inviteHost: INVITE_HOST });
       const { space, owner, session } = await ownedSpace(server);

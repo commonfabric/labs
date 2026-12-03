@@ -208,6 +208,7 @@ import {
   type ScopedReadStanding,
   SealedCommitVerdict,
   SealedNativeCommit,
+  SealedReads,
   State,
   StorageNotification,
   StorageTransactionRejected,
@@ -788,6 +789,10 @@ type ConfirmedCommitRead = {
   seq: number;
   nonRecursive?: boolean;
 };
+
+/** A document a run read in a space where it wrote nothing
+ * (`SpaceReplica.sealReads()`), with the pending layers it saw there. */
+type DependentRead = { id: URI; scope?: CellScope; localSeq: number[] };
 
 type PendingCommitRead = {
   id: URI;
@@ -1758,29 +1763,49 @@ export function selectorSchemaForLink(
   const interned = internSchema(schema);
   let remembered = selectorSchemasForLinks.get(interned);
   if (remembered === undefined) {
-    remembered = internSchema(withoutOuterHandles(interned));
+    const selected = withoutOuterHandles(interned);
+    remembered = selected === false ? false : internSchema(selected);
     selectorSchemasForLinks.set(interned, remembered);
   }
   return remembered;
+}
+
+/** Whether `schema`'s outermost handle is a write-only one. */
+function isWriteOnlyHandle(schema: JSONSchema): boolean {
+  return isObjectOrArray(schema) &&
+    ContextualFlowControl.getAsCellKind(
+        ContextualFlowControl.getAsCellValues(schema).at(0),
+      ) === "writeonly";
 }
 
 /**
  * Helper for `selectorSchemaForLink()`, which returns `schema` rebuilt
  * without its outermost handle boundary, at its root and at the root of each
  * `anyOf`/`oneOf` branch.
+ *
+ * A write-only handle reads nothing, so it asks for nothing of the target but
+ * the document: a write through the handle needs the document it lands in,
+ * and nothing that document links to. At the root that is `false`, the
+ * selector of a document under no schema. A union branch that is one is left
+ * out, and a union left with no branch is `false` as well.
  */
-function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj {
+function withoutOuterHandles(schema: JSONSchemaObj): JSONSchemaObj | false {
+  if (isWriteOnlyHandle(schema)) return false;
   const unwrapped = unwrapOuterHandle(schema);
+  let emptied = false;
   const branches = (key: "anyOf" | "oneOf"): Partial<JSONSchemaObj> => {
     const list = unwrapped[key];
     if (!Array.isArray(list)) return {};
+    const read = list.filter((branch) => !isWriteOnlyHandle(branch));
+    if (read.length === 0 && list.length > 0) emptied = true;
     return {
-      [key]: list.map((branch) =>
+      [key]: read.map((branch) =>
         isObjectOrArray(branch) ? unwrapOuterHandle(branch) : branch
       ),
     };
   };
-  return { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  const rebuilt = { ...unwrapped, ...branches("anyOf"), ...branches("oneOf") };
+  return emptied ? false : rebuilt;
 }
 
 /** `schema` with its outermost `asCell` boundary removed, if it has one. */
@@ -3109,6 +3134,10 @@ export class StorageManager implements IStorageManager {
           : new Error("memory replica route replaced");
       }
     };
+    // An abort of the route while this open is under way closes what it has
+    // dialed. Once a session is handed off the replica owns its connection,
+    // and closes it itself after ending the session on the server, which a
+    // close made here first would cut off; so the listener goes then.
     const activeClients = new Set<SessionConnection>();
     const closeActiveClients = (): void => {
       for (const client of activeClients) {
@@ -3204,8 +3233,10 @@ export class StorageManager implements IStorageManager {
       }
 
       // Do not reuse the bootstrap session for replica work: both it and the
-      // replica allocate localSeq from 1.
+      // replica allocate localSeq from 1. The session is resumed below, and
+      // is ended on the server meanwhile so that it is not client demand.
       activeClients.delete(normal.client);
+      await normal.session.endOnServer();
       await normal.client.close();
       assertCurrentRoute();
       const bootstrap = track(
@@ -3252,6 +3283,7 @@ export class StorageManager implements IStorageManager {
         }
       } finally {
         activeClients.delete(bootstrap.client);
+        await bootstrap.session.endOnServer();
         await bootstrap.client.close();
       }
 
@@ -3266,8 +3298,8 @@ export class StorageManager implements IStorageManager {
       );
       return handOff(resumed);
     } finally {
+      routeSignal.removeEventListener("abort", closeActiveClients);
       if (!completed) {
-        routeSignal.removeEventListener("abort", closeActiveClients);
         await Promise.allSettled(
           [...activeClients].map((client) => client.close()),
         );
@@ -6328,6 +6360,18 @@ export class SpaceReplica
   readonly #inFlightCommits = new Map<number, InFlightCommit>();
 
   /**
+   * Runs' reads of pending writes here, in a space they wrote nothing to
+   * (`sealReads()`): each names, per document, the layers it read, as a
+   * sealed commit's pending reads do, and `#cascadeDroppedDependency()`
+   * marks it rejected as it would such a commit. A dependent is let go once
+   * it is rejected, or once every commit whose layers it read has settled.
+   */
+  readonly #readDependents = new Set<{
+    reads: DependentRead[];
+    rejected: boolean;
+  }>();
+
+  /**
    * Commits whose rejection verdict is known but whose optimistic layer is
    * still standing in `record.pending`, because `#finalizeRejection()` holds
    * the drop until the conflict read repair completes. `buildReads()` names
@@ -6342,8 +6386,9 @@ export class SpaceReplica
   /**
    * Every unsettled commit's outcome promise, keyed by `localSeq` (a superset
    * of `#inFlightCommits`: zero-read commits appear here too). The old-server
-   * scalarization hold awaits these for the _omitted_ lower dependencies —
-   * entries are removed on settlement, so an absent key means settled.
+   * scalarization hold awaits these for the _omitted_ lower dependencies, and
+   * `sealReads()` for the layers a read dependent names — entries are removed
+   * on settlement, so an absent key means settled.
    */
   readonly #commitOutcomeBySeq = new Map<
     number,
@@ -8371,6 +8416,29 @@ export class SpaceReplica
       confirmed.seq <= this.#completeThroughSeq;
   }
 
+  /** ISpaceReplica.holdsStoredValue. */
+  holdsStoredValue(
+    id: URI,
+    scope?: CellScope,
+    identity?: ScopeKeyIdentity,
+  ): boolean {
+    const key = this.#docKeyOf({ id, scope }, identity);
+    const record = this.#docs.get(key);
+    if (
+      record === undefined || record.pending.length > 0 ||
+      record.confirmed.localFold === true
+    ) {
+      return false;
+    }
+    const delivered = this.#delivered.get(key);
+    // An accepted whole write stamps the version it promotes, a wave's
+    // included, and a later accepted patch replaces that version with one
+    // that carries no stamp.
+    return record.confirmed.acceptedWhole === true ||
+      (delivered !== undefined && record.confirmed.seq <= delivered.seq) ||
+      holdsImmutableContent(id, scope, record);
+  }
+
   /** Whether an optimistic local write for this doc is still pending — not
    *  yet promoted into the confirmed mirror (a parked accept keeps it
    *  pending until its marker arrives; CT-1927). */
@@ -8681,6 +8749,11 @@ export class SpaceReplica
         resolved = undefined;
       }
       if (resolved !== undefined) {
+        // Ended on the server first, so a server that ends a closed
+        // session's demand stops counting it as client demand now: a session
+        // whose connection only closes stays demand there for its detach
+        // grace, as one that may come back.
+        await resolved.session.endOnServer();
         // Closing the client rejects every in-flight request (pulls/watch
         // refreshes) with a ConnectionError and closes the session's watch
         // view — the generic drain for any open watch, not just the two views
@@ -9528,6 +9601,31 @@ export class SpaceReplica
     );
   }
 
+  sealReads(
+    reads: readonly { id: URI; scope?: CellScope }[],
+    identity?: ScopeKeyIdentity,
+  ): SealedReads | undefined {
+    const pending = new Map<string, DependentRead>();
+    for (const { id, scope } of reads) {
+      const key = docKey(id, this.instanceKey(scope, identity));
+      const localSeq = this.#docs.get(key)?.pending.map((version) =>
+        version.localSeq
+      ) ?? [];
+      if (localSeq.length > 0) pending.set(key, { id, scope, localSeq });
+    }
+    if (pending.size === 0) return undefined;
+    const dependent = { reads: [...pending.values()], rejected: false };
+    this.#readDependents.add(dependent);
+    // Once every commit whose layers it read has settled, nothing can reject
+    // it. A rejected commit settles only after its cascade.
+    Promise.all(
+      dependent.reads.flatMap(({ localSeq }) => localSeq).map((seq) =>
+        this.#commitOutcomeBySeq.get(seq) ?? this.#speculativeLocalSeqs.get(seq)
+      ),
+    ).finally(() => this.#readDependents.delete(dependent));
+    return { rejectedLocally: () => dependent.rejected };
+  }
+
   /**
    * The operations, preconditions, and read set `transaction` hands the
    * store, as {@link sealNative} builds them into a sealed commit, without
@@ -9654,14 +9752,20 @@ export class SpaceReplica
       this.#notifySinksForIds(touched);
     }
 
-    const settled = this.#settleSealedCommit(
+    // Registered unconditionally — unlike a pushed commit, a sealed commit
+    // needs the entry even with zero pending reads: reset() sweeps
+    // in-flight entries to reject them locally, and a sealed commit's
+    // verdict is held externally by the wave, so without the entry a reset
+    // would strand its pending writes until a verdict for a wave that no
+    // longer exists.
+    const inFlight = this.#registerInFlightCommit(
       localSeq,
       operations,
       commit,
       source,
-      verdict,
-      identity,
-    );
+      { alwaysRegister: true, identity },
+    )!;
+    const settled = this.#settleSealedCommit(inFlight, verdict);
     if (speculationSettled === undefined) {
       // Durable sealed commits (the wave's) join the synced() barrier
       // and the ordered-push outcome map as any commit does. A CLIENT
@@ -9693,7 +9797,12 @@ export class SpaceReplica
         speculationSettled.resolve();
       });
     }
-    return { localSeq, commit, settled };
+    return {
+      localSeq,
+      commit,
+      settled,
+      rejectedLocally: () => inFlight.localRejectionValue !== undefined,
+    };
   }
 
   /** Records accepted sealed operations before their promotion continuation. */
@@ -9725,26 +9834,10 @@ export class SpaceReplica
   }
 
   async #settleSealedCommit(
-    localSeq: number,
-    operations: NativeCommitOperation[],
-    commit: ClientCommit,
-    source: IStorageTransaction | undefined,
+    inFlight: InFlightCommit,
     verdict: Promise<SealedCommitVerdict>,
-    identity?: ScopeKeyIdentity,
   ): Promise<Result<Unit, StorageTransactionRejected>> {
-    // Registered unconditionally — unlike a pushed commit, a sealed commit
-    // needs the entry even with zero pending reads: reset() sweeps
-    // in-flight entries to reject them locally, and a sealed commit's
-    // verdict is held externally by the wave, so without the entry a reset
-    // would strand its pending writes until a verdict for a wave that no
-    // longer exists.
-    const inFlight = this.#registerInFlightCommit(
-      localSeq,
-      operations,
-      commit,
-      source,
-      { alwaysRegister: true, identity },
-    )!;
+    const { localSeq, operations, commit, source, identity } = inFlight;
     try {
       const outcome = await Promise.race([
         verdict.then(
@@ -10025,6 +10118,8 @@ export class SpaceReplica
         this.#makeLocalRejection(entry.commit, "memory replica reset"),
       );
     }
+    for (const dependent of this.#readDependents) dependent.rejected = true;
+    this.#readDependents.clear();
     this.#docs.clear();
     this.#watchedIds.clear();
     this.#rootWatches.clear();
@@ -12860,21 +12955,36 @@ export class SpaceReplica
    * Differential before its own drop, so the scan itself never re-enters.
    * Given `dropped`, only a commit with a pending read of that localSeq which
    * `dropped` accepts is rejected: one that read a document whose layer the
-   * dropped commit lost, rather than one it kept.
+   * dropped commit lost, rather than one it kept. A read dependent
+   * (`sealReads()`) is marked rejected on the same terms.
    */
   #cascadeDroppedDependency(
     droppedLocalSeq: number,
-    dropped?: (read: ClientCommit["reads"]["pending"][number]) => boolean,
+    dropped?: (read: { id: string; scope?: CellScope }) => boolean,
   ): void {
+    const readDropped = (
+      reads: readonly {
+        id: string;
+        scope?: CellScope;
+        localSeq: number | number[];
+      }[],
+    ) =>
+      reads.some((read) =>
+        [read.localSeq].flat().includes(droppedLocalSeq) &&
+        (dropped?.(read) ?? true)
+      );
+    for (const dependent of this.#readDependents) {
+      if (readDropped(dependent.reads)) {
+        dependent.rejected = true;
+        this.#readDependents.delete(dependent);
+      }
+    }
     for (const entry of [...this.#inFlightCommits.values()]) {
       if (
         entry.settled ||
         entry.localRejectionValue !== undefined ||
         !entry.dependencies.has(droppedLocalSeq) ||
-        (dropped !== undefined &&
-          !entry.commit.reads.pending.some((read) =>
-            [read.localSeq].flat().includes(droppedLocalSeq) && dropped(read)
-          ))
+        (dropped !== undefined && !readDropped(entry.commit.reads.pending))
       ) {
         continue;
       }
@@ -13641,6 +13751,11 @@ export class SpaceReplica
    * earlier: `integrateStoreWrites()` is what moves either. A scope the
    * identity cannot resolve keys by name, which no store address
    * matches, so it is not served here either.
+   *
+   * The read is integrated as a `pull`, as `#pullFromStore()` integrates
+   * one: it is the replica's first load of the document, and nothing wrote
+   * it. A subscriber that follows writes, as the indexed-collection
+   * maintainer does, tells the two apart by that.
    */
   #readThroughOnMiss(
     id: URI,
@@ -13657,7 +13772,7 @@ export class SpaceReplica
     if (this.#docs.has(key) || this.#storeAbsences.has(key)) return;
     const upsert = read({ id, scopeKey: instance });
     if (upsert === undefined) return;
-    this.#integrateReadThrough([upsert], "integrate");
+    this.#integrateReadThrough([upsert], "pull");
   }
 
   /**

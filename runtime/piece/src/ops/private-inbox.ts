@@ -560,6 +560,34 @@ async function isSameDocument(
 }
 
 /**
+ * The inbox `profile` points at, through its `inbox` pointer, or `undefined`
+ * when it points at none, as a sender finds where to deliver an offer to the
+ * profile. The pointer is read as {@link storedPointer} reads one, through
+ * {@link inboxPieceLinkSchema}, so the read joins none of the inbox's label,
+ * and nothing about the inbox itself is read or vetted.
+ *
+ * @throws When the profile's space refuses this runtime, or the read fails
+ *   otherwise, since whether the profile points at an inbox is then unknown.
+ */
+export async function profileInboxOf(
+  runtime: Runtime,
+  profile: Cell<unknown>,
+): Promise<Cell<unknown> | undefined> {
+  let pointer;
+  try {
+    pointer = await storedPointer(profile.key("inbox"));
+  } catch (error) {
+    if (!accessRefused(runtime, profile.space)) throw error;
+  }
+  if (accessRefused(runtime, profile.space)) {
+    throw new Error(
+      `This runtime is refused access to the profile's space ${profile.space}`,
+    );
+  }
+  return pointer;
+}
+
+/**
  * The link a pointer holder, Home's `privateInbox` or a profile's `inbox`,
  * holds under `piece`, or `undefined` when it holds none. A holder whose stored
  * value is not an object, or whose `piece` is not a link, holds none.

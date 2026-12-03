@@ -10,10 +10,14 @@
  * person. The ceiling admits the atoms naming exactly the owner, and the whole
  * family of prompt caveats, as the CFC specification owner ruled for the
  * default display ceiling (SC-54 in `docs/specs/cfc-spec-changes.md`, whose
- * edit to §8.10.6 is pending). A label naming anyone or anything else does not
- * fit, and neither does a label that could not be read. The fit is the
- * display fit's own, atom by atom, without the exchange rules that would
- * admit a space the owner reads, so it is never wider than the shell's.
+ * edit to §8.10.6 is pending). The fit is the display fit's own, by clause
+ * subsumption (§8.10.3): a clause of alternatives fits when one of them names
+ * the owner, as the person's own prompt and released hits on a browsing run
+ * do (`anyOf(User(owner), ...)`). A clause none of whose
+ * alternatives the ceiling admits does not fit, and neither does a label that
+ * could not be read, even as one alternative among others. The fit runs none
+ * of the exchange rules that would admit a space the owner reads, so it is
+ * never wider than the shell's.
  */
 
 import type { DID } from "@commonfabric/identity";

@@ -2,6 +2,7 @@ import { ValidationError } from "@cliffy/command";
 
 import { parse } from "./commands/mod.ts";
 import { applyColorMode } from "./lib/color-mode.ts";
+import { disposeHeldRuntimes } from "./lib/held-runtimes.ts";
 import { applyLogLevel } from "./lib/log-level.ts";
 
 /**
@@ -46,6 +47,10 @@ export async function main(args: string[], deps: MainDependencies = {}) {
     console.error(await failureText(e));
     code = e instanceof ValidationError ? e.exitCode : 1;
   }
+  // A runtime still open when the process exits leaves the server sessions it
+  // cannot tell from ones whose connection dropped, which it keeps as client
+  // demand for their detach grace.
+  await disposeHeldRuntimes();
   exit(code);
 }
 

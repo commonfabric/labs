@@ -48,14 +48,18 @@ Before calling a Topic's verb, discover that Topic's contract with `describe` or
 `verbs`; use per-verb help on demand. `piece verbs` lists contract verbs by
 default; `--all` additionally shows UI wrappers and deprecated verbs. The
 board's published Topic rows deliberately contain no verbs: take a row's address
-and call that Topic directly.
+and call that Topic directly. On a board that keeps a collection a row is a
+listing row and not the Topic, so the address to take is that of its `topic`
+reference, `--select topic@,title`, not the row's own.
 
-The current declared contract is:
+The current declared contract is below. A board holds its Topics in one of two
+ways (`references/naming.md`), and `backfillNames` is a verb of a board that
+keeps a list only.
 
 | Piece | Verb            | Input                                           | Declared result                |
 | ----- | --------------- | ----------------------------------------------- | ------------------------------ |
 | Board | `addTopic`      | `title`, optional `body`, `agentName`           | created `topic`, `name`        |
-| Board | `backfillNames` | `agentName`                                     | `assigned`, `named`, `pending` |
+| Board | `backfillNames` | `agentName`, on a board that keeps a list       | `assigned`, `named`, `pending` |
 | Topic | `addComment`    | `body`, `agentName`                             | appended `comment`             |
 | Topic | `addLink`       | `url`, optional `kind` and `label`, `agentName` | appended `link`                |
 | Topic | `setBody`       | complete `body`, `agentName`                    | body and attribution           |

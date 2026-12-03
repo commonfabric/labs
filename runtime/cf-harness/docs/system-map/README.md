@@ -24,7 +24,7 @@ does:
   gap, dashed gray intended.
 - **Threats** are red-ringed hexagons, numbered, in three kinds: amber for a
   vector a named piece of planned work closes, green for one CFC holds today,
-  gray with a person glyph for one CFC cannot close and people and process hold.
+  gray with a person glyph for one that is open and CFC alone cannot close.
 
 Line kinds distinguish opaque handles (dashed light blue, the "route what you
 never hold" idea), model-visible bytes, labeled values inside the base,
@@ -99,10 +99,12 @@ with the file and the sources above in hand:
   status color still lives only on gates and threats.
 
 One boundary is described in words rather than drawn: the read ceiling a run
-carries (`--max-confidentiality` / `cfc.maxConfidentiality`) is told in the
-value-release gate's copy, because it is a second read boundary and the map has
-one release diamond. Giving it a diamond of its own is a geometry change, so it
-waits for a redraw rather than an edit.
+carries (`--max-confidentiality` / `cfc.maxConfidentiality`), with what its
+observation policy admits beside it (`--admit-caveat-kinds`,
+`--admit-account-data-of`), is told in the value-release gate's copy, because it
+is a second read boundary and the map has one release diamond. Giving it a
+diamond of its own is a geometry change, so it waits for a redraw rather than an
+edit.
 
 Regenerating the review screenshots takes a local static server, since browsers
 block `file:` navigation from automation:

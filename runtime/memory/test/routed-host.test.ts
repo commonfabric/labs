@@ -222,8 +222,8 @@ test("toolshed independently refuses context/epoch/proof replay and isolates rou
     assertEquals(first.socket.readyState, 3);
     // The replaced link closed every context on it and dropped their
     // statements, so the router may present one again on its new link
-    // within the statement's lease. This is deliberate: a router that holds
-    // its contexts open keeps that authority anyway.
+    // within the statement's lease. This is the open problem that "Trust
+    // boundary" in docs/plans/memory-router-security-requirements.md records.
     assertEquals(
       (await renewed.request(
         6,

@@ -540,13 +540,12 @@ const fuse: Capability = {
   async open(context) {
     if (!context.dryRun) {
       const exec = execOf(context);
-      // The mount opens `libfuse3.so` through the foreign-function
-      // interface, and that unversioned name comes from the development
-      // package. `pkg-config --exists fuse3` is the question that names
-      // it: it fails where the development package is absent, and it
-      // fails where `pkg-config` itself is, which is the other thing this
-      // installs. `fusermount3` is what the unmount runs, and it is the
-      // remaining package.
+      // `verify-structs.test.ts` compiles against the headers, which come
+      // from the development package. `pkg-config --exists fuse3` is the
+      // question that names it: it fails where the development package is
+      // absent, and it fails where `pkg-config` itself is, which is the
+      // other thing this installs. `fusermount3` is what the mount and the
+      // unmount run, and its package is the remaining one.
       await apt(
         exec,
         ["pkg-config", "gcc", "libfuse3-dev", "fuse3"],

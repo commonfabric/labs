@@ -1,9 +1,11 @@
 import { expect } from "@std/expect";
 import {
   defineIndexedCollections,
+  indexedCollectionDeclaration,
   indexedCollectionDescriptorOf,
   indexedFieldPath,
   indexedKindOf,
+  recordedIndexedCollectionDeclaration,
 } from "../../../src/builtins/indexed-collection/definition.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -379,6 +381,75 @@ describe("definition", () => {
           },
         }),
       ).toBeUndefined();
+    });
+  });
+
+  describe("indexedCollectionDeclaration()", () => {
+    const { index } = defineIndexedCollections({
+      donuts: {
+        columns: {
+          price: { type: "real", path: ["menu", "price"] },
+          name: { type: "text", path: ["menu", "name"] },
+        },
+      },
+    });
+
+    /** Returns `value` with the keys of every object in it reversed. */
+    function reversed<T>(value: T): T {
+      if (Array.isArray(value)) return value.map(reversed) as T;
+      if (typeof value !== "object" || value === null) return value;
+      return Object.fromEntries(
+        Object.entries(value).reverse().map((
+          [key, entry],
+        ) => [key, reversed(entry)]),
+      ) as T;
+    }
+
+    it("returns the same text for a declaration whose keys come in another order", () => {
+      expect(JSON.stringify(reversed(index))).not.toBe(JSON.stringify(index));
+      expect(indexedCollectionDeclaration(reversed(index))).toBe(
+        indexedCollectionDeclaration(index),
+      );
+    });
+
+    it("keeps the order of a list, which is part of the declaration", () => {
+      const other = structuredClone(index);
+      other.kinds.donuts.columns.reverse();
+
+      expect(indexedCollectionDeclaration(other)).not.toBe(
+        indexedCollectionDeclaration(index),
+      );
+    });
+
+    it("returns JSON that reads back as the declaration", () => {
+      expect(JSON.parse(indexedCollectionDeclaration(index))).toEqual(index);
+    });
+  });
+
+  describe("recordedIndexedCollectionDeclaration()", () => {
+    const { index } = defineIndexedCollections({
+      donuts: { columns: { name: { type: "text", path: ["menu", "name"] } } },
+    });
+
+    it("returns a record written with its keys in another order as the declaration's own text", () => {
+      const { paths, ...rest } = index.kinds.donuts;
+      const recorded = JSON.stringify({
+        kinds: { donuts: { paths, ...rest } },
+      });
+
+      expect(recorded).not.toBe(indexedCollectionDeclaration(index));
+      expect(recordedIndexedCollectionDeclaration(recorded)).toBe(
+        indexedCollectionDeclaration(index),
+      );
+    });
+
+    it("returns `undefined` for a record that is not text", () => {
+      expect(recordedIndexedCollectionDeclaration(undefined)).toBeUndefined();
+      expect(recordedIndexedCollectionDeclaration(null)).toBeUndefined();
+    });
+
+    it("returns text that is not JSON as it is", () => {
+      expect(recordedIndexedCollectionDeclaration("{")).toBe("{");
     });
   });
 });

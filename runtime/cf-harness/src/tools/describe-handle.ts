@@ -283,11 +283,10 @@ export type DescribeHandleLabel = DisclosedCfcLabel;
  * reader gets them under {@link DescribeHandleToolOutput.research} together
  * with which of the bindings they name it holds.
  *
- * Posture, stated plainly. The policy on disclosing shape is permissive and
- * fixed: any run that holds the token gets an answer, and there is no setting
- * that says otherwise. That is defensible on the same ground declassification
- * stands on elsewhere, and it is the contract patterns already work under
- * internally: you cannot see the data, you can only describe the data flow.
+ * Any run that holds the token gets an answer, and no setting restricts which
+ * runs may learn a shape. That is an open problem. It is the contract patterns
+ * already work under internally: you cannot see the data, you can only describe
+ * the data flow.
  *
  * Two shapes can answer, in this order:
  *
@@ -312,8 +311,8 @@ export type DescribeHandleLabel = DisclosedCfcLabel;
  * keywords, at every depth, before it is reported. Prose and values do not
  * cross that line, and neither do definition names, which are replaced by
  * opaque ones. Property names do cross it, because nothing can be written over
- * data without them — so they are the one channel of author-chosen text this
- * tool knowingly accepts.
+ * data without them — so they are the one channel of author-chosen text that
+ * crosses.
  *
  * A referent that declares no schema gets a third read, and it is the one
  * place this tool reads a value. Some referents state their contract in their

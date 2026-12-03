@@ -15,11 +15,8 @@ import {
   type Pool,
   poolTitle,
   remembersMore,
-  RUN_COLORS,
   type Runner,
-  RunPalette,
   runTitle,
-  stableHash,
   type Steadiness,
   steadyBoard,
   type Token,
@@ -107,8 +104,9 @@ function board(
   jobs: readonly ActiveJob[],
   listed: readonly Runner[] = [],
   larger: readonly LargerRunner[] = [],
+  maximums: Readonly<Record<string, number>> = {},
 ): Board {
-  return buildBoard(jobs, listed, larger, () => undefined, []);
+  return buildBoard(jobs, listed, larger, maximums, () => undefined);
 }
 
 function poolOf(board: Board, id: string): Pool {
@@ -178,7 +176,10 @@ describe("runner-board", () => {
 
   describe("abbreviateHashes()", () => {
     it("cuts each full commit hash to seven digits", () => {
+      const sha256 = `${SHA}${SHA.slice(0, 24)}`;
       expect(abbreviateHashes(`build ${SHA} and ${SHA}`)).toBe("build 0123456 and 0123456");
+      expect(abbreviateHashes(`build ${sha256}`)).toBe("build 0123456");
+      expect(abbreviateHashes(`build ${sha256.slice(1)}`)).toBe(`build ${sha256.slice(1)}`);
     });
 
     it("leaves alone what is not a whole hash", () => {
@@ -232,6 +233,8 @@ describe("runner-board", () => {
           kind: 0,
           title: "ci-mac-01",
           detail: "self-hosted macOS ARM64 · cf-mac",
+          capacity: null,
+          shared: [],
           boxes: [{
             id: "ci-mac-01",
             title: "ci-mac-01",
@@ -245,7 +248,6 @@ describe("runner-board", () => {
             })),
             jobs: [],
             idle: 0,
-            capacity: null,
           }],
           queue: [],
         }]);
@@ -441,13 +443,14 @@ describe("runner-board", () => {
         );
 
         const pool = poolOf(built, LARGE_POOL);
-        expect([pool.kind, pool.title, pool.detail]).toEqual([
+        expect([pool.kind, pool.title, pool.detail, pool.capacity]).toEqual([
           2,
           "ubuntu-24.04-32-core",
           "GitHub-hosted · 32 cores, 128 GB",
+          4,
         ]);
-        expect(pool.boxes.map(({ id, title, slots, capacity }) => ({ id, title, slots, capacity })))
-          .toEqual([{ id: "ubuntu-24.04-32-core", title: "", slots: null, capacity: 4 }]);
+        expect(pool.boxes.map(({ id, title, slots }) => ({ id, title, slots })))
+          .toEqual([{ id: "ubuntu-24.04-32-core", title: "", slots: null }]);
         expect(pool.boxes[0].jobs.map((token) => token.id)).toEqual([7]);
         expect(poolIds(board([], [], [LARGE]))).toEqual([]);
       });
@@ -679,6 +682,62 @@ describe("runner-board", () => {
       });
     });
 
+    describe("maximums", () => {
+      const autoscaled = (maximums: Record<string, number>) =>
+        poolOf(board([], autoscaledRunners(), [], maximums), AUTOSCALED_POOL).capacity;
+      const large = (maximum: number | null, maximums: Record<string, number>) =>
+        poolOf(
+          board([job(1, { labels: [LARGE.name] })], [], [{ ...LARGE, maximum }], maximums),
+          LARGE_POOL,
+        ).capacity;
+
+      it("gives a pool the maximum named by its title, in any case, and other pools none", () => {
+        expect(autoscaled({ "CF-Build, linux-autoscale": 300 })).toBe(300);
+        expect(autoscaled({ "cf-build": 300 })).toBeNull();
+        expect(autoscaled({})).toBeNull();
+      });
+
+      it("gives GitHub's runners one maximum for every set of labels", () => {
+        const built = board([hosted(1, ["ubuntu-latest"]), hosted(2, ["big"])], [], [], {
+          "GitHub-hosted": 500,
+        });
+
+        const pool = poolOf(built, "github-hosted");
+        expect(pool.boxes.length).toBe(2);
+        expect([pool.capacity, pool.shared]).toEqual([500, []]);
+      });
+
+      it("gives GitHub's runners, and no others, the maximums named by the start of labels", () => {
+        const built = board([hosted(1, ["ubuntu-latest"])], autoscaledRunners(), [], { "macOS-*": 50 });
+
+        expect(poolOf(built, "github-hosted").shared).toEqual([{ prefix: "macos-", capacity: 50 }]);
+        expect(poolOf(built, "github-hosted").capacity).toBeNull();
+        expect(poolOf(built, AUTOSCALED_POOL).shared).toEqual([]);
+      });
+
+      it("prefers the maximum GitHub gives for a larger runner, where it gives one", () => {
+        expect(large(4, { [LARGE.name]: 9 })).toBe(4);
+        expect(large(null, { [LARGE.name]: 9 })).toBe(9);
+        expect(large(null, {})).toBeNull();
+      });
+
+      it("gives machines none, whose runners are known", () => {
+        const built = board([], macRunners(), [], { "ci-mac-01": 9 });
+
+        expect(poolOf(built, MAC_POOL).capacity).toBeNull();
+      });
+
+      it("takes a title that names a property of every object for no maximum", () => {
+        const built = board([job(1, { labels: ["self-hosted", "constructor"] })]);
+
+        expect(poolOf(built, "labelled constructor").capacity).toBeNull();
+      });
+
+      it("adds no pool for a kind of runner with no runners or jobs", () => {
+        expect(board([], [], [], { "cf-spot": 300, "GitHub-hosted": 500, "macos-*": 50 }).pools).toEqual([]);
+      });
+    });
+
     describe("tokens and runs", () => {
       it("makes a token of each job with its run's pull request and hashes cut short", () => {
         const built = buildBoard(
@@ -692,8 +751,8 @@ describe("runner-board", () => {
           ],
           [],
           [],
+          {},
           (runId) => runId === 100 ? 12 : undefined,
-          [],
         );
 
         expect(boxOf(built, "github-hosted", "ubuntu-latest").jobs).toEqual([{
@@ -746,18 +805,10 @@ describe("runner-board", () => {
         ], macRunners());
 
         expect(built.runs).toEqual([
-          { id: "100", jobs: 2 },
-          { id: "50", jobs: 2 },
-          { id: "200", jobs: 1 },
+          { id: "100", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/100", jobs: 2 },
+          { id: "50", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/50", jobs: 2 },
+          { id: "200", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/200", jobs: 1 },
         ]);
-      });
-
-      it("carries the problems it is given", () => {
-        const built = buildBoard([], [], [], () => undefined, ["runners of acme: 403"]);
-
-        expect(built.problems).toEqual(["runners of acme: 403"]);
-        expect(built.pools).toEqual([]);
-        expect(built.runs).toEqual([]);
       });
     });
   });
@@ -809,8 +860,8 @@ describe("runner-board", () => {
   });
 
   describe("MOST_PLACES", () => {
-    it("is 64", () => {
-      expect(MOST_PLACES).toBe(64);
+    it("is 512", () => {
+      expect(MOST_PLACES).toBe(512);
     });
   });
 
@@ -879,6 +930,28 @@ describe("runner-board", () => {
       expect(queueIds(poolOf(steady, MAC_POOL))).toEqual([2]);
     });
 
+    it("gives a box of autoscaled runners a place for each job its pool can run, when that is known", () => {
+      const known = (jobs: ActiveJob[]) =>
+        boxOf(
+          steadyBoard(board(jobs, autoscaledRunners(), [], { [BOX]: 3 }), newSteadiness()),
+          AUTOSCALED_POOL,
+          BOX,
+        );
+
+      expect(slotJobs(known([]))).toEqual([null, null, null]);
+      expect(slotJobs(known([on(1, first)]))).toEqual([1, null, null]);
+    });
+
+    it("gives a box of GitHub's own runners, which share a maximum, as many places as it has needed", () => {
+      const built = board([hosted(1, ["ubuntu-latest"]), hosted(2, ["macos-latest"])], [], [], {
+        "GitHub-hosted": 4,
+        "macos-*": 2,
+      });
+
+      const boxes = poolOf(steadyBoard(built, newSteadiness()), "github-hosted").boxes;
+      expect(boxes.map(slotJobs)).toEqual([[2], [1]]);
+    });
+
     describe("a box of known capacity", () => {
       const large = (ids: number[], maximum: number | null = 4) =>
         board(
@@ -899,23 +972,46 @@ describe("runner-board", () => {
         expect(slotJobs(box)).toEqual([1, null, null, null]);
       });
 
-      it("puts the jobs that do not fit beside its places", () => {
+      it("gets a place more for each job it runs beyond that, and keeps it, so that no job moves", () => {
         const box = boxOf(
           steadyBoard(large([1, 2, 3, 4, 5]), newSteadiness()),
           LARGE_POOL,
           "ubuntu-24.04-32-core",
         );
 
-        expect(slotJobs(box)).toEqual([1, 2, 3, 4]);
-        expect(box.jobs.map((token) => token.id)).toEqual([5]);
+        expect(slotJobs(box)).toEqual([1, 2, 3, 4, 5]);
+        expect(box.jobs).toEqual([]);
+
+        const memory = newSteadiness();
+        steadyBoard(large([1, 2, 3, 4, 5, 6]), memory);
+        expect(slotJobs(boxOf(steadyBoard(large([2, 3, 4, 5]), memory), LARGE_POOL, LARGE.name)))
+          .toEqual([null, 2, 3, 4, 5, null]);
       });
 
-      it("moves a job whose place it no longer has to the first free one", () => {
+      it("keeps the places it has needed, and no others, when it can run fewer", () => {
         const memory = newSteadiness();
-        steadyBoard(large([1, 2, 3, 4]), memory);
+        steadyBoard(large([1, 2, 3]), memory);
 
-        const box = boxOf(steadyBoard(large([4], 2), memory), LARGE_POOL, "ubuntu-24.04-32-core");
-        expect(slotJobs(box)).toEqual([4, null]);
+        const box = boxOf(steadyBoard(large([3], 2), memory), LARGE_POOL, "ubuntu-24.04-32-core");
+        expect(slotJobs(box)).toEqual([null, null, 3]);
+      });
+
+      it("grows with its jobs when the pools before it leave fewer of `MOST_PLACES` than it can run, and leaves them to others", () => {
+        const onLarger = (id: number, name: string) => running(id, `${name}-${id}`, { labels: [], runnerGroup: null });
+        const counts = (maximum: number) =>
+          steadyBoard(
+            board(
+              [on(1, first), onLarger(2, "big"), onLarger(3, "small")],
+              [],
+              [{ ...LARGE, name: "big", maximum }, { ...LARGE, name: "small", maximum: 2 }],
+              { "cf-build": MOST_PLACES - 4 },
+            ),
+            newSteadiness(),
+          ).pools.map((pool) => pool.boxes[0].slots?.length);
+
+        expect(counts(4)).toEqual([MOST_PLACES - 4, 4, 1]);
+        expect(counts(2)).toEqual([MOST_PLACES - 4, 2, 2]);
+        expect(counts(5)).toEqual([MOST_PLACES - 4, 1, 2]);
       });
 
       it("grows with its jobs when it can run more than `MOST_PLACES` at once, or does not say", () => {
@@ -1049,113 +1145,6 @@ describe("runner-board", () => {
       forgetBeyond(forgotten, board([]));
       expect(slotJobs(box(forgotten))).toEqual([9]);
       expect(box(kept).slots?.length).toBe(5);
-    });
-  });
-
-  describe("stableHash()", () => {
-    it("returns FNV-1a's 32-bit hash", () => {
-      expect(stableHash("")).toBe(0x811c9dc5);
-      expect(stableHash("a")).toBe(0xe40c292c);
-      expect(stableHash("foobar")).toBe(0xbf9cf968);
-    });
-  });
-
-  describe("RUN_COLORS", () => {
-    it("holds twenty-four different colors", () => {
-      expect(new Set(RUN_COLORS).size).toBe(24);
-      expect(RUN_COLORS.length).toBe(24);
-    });
-  });
-
-  describe("RunPalette", () => {
-    const STRONG = 12;
-    const preferred = (id: string) => stableHash(id) % STRONG;
-    const runs = (ids: readonly string[]) => ids.map((id) => ({ id, jobs: 1 }));
-    /** Two run IDs that hash to strong color `color`. */
-    const clashing = (color = 0): [string, string] => {
-      const ids: string[] = [];
-      for (let n = 1; ids.length < 2; n++) {
-        if (preferred(String(n)) === color) ids.push(String(n));
-      }
-      return [ids[0], ids[1]];
-    };
-
-    describe("instance members", () => {
-      describe("update()", () => {
-        it("gives a run the strong color its ID hashes to", () => {
-          const palette = new RunPalette();
-
-          palette.update(runs(["100"]));
-          expect(palette.color("100")).toBe(RUN_COLORS[preferred("100")]);
-        });
-
-        it("gives a run whose color another has the next strong color", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-
-          palette.update(runs([a, b]));
-          expect(palette.color(a)).toBe(RUN_COLORS[preferred(a)]);
-          expect(palette.color(b)).toBe(RUN_COLORS[(preferred(a) + 1) % STRONG]);
-        });
-
-        it("wraps round to the first strong color before taking a pale one", () => {
-          const [a, b] = clashing(STRONG - 1);
-          const palette = new RunPalette();
-
-          palette.update(runs([a, b]));
-          expect(palette.color(a)).toBe(RUN_COLORS[STRONG - 1]);
-          expect(palette.color(b)).toBe(RUN_COLORS[0]);
-        });
-
-        it("keeps a run's color while it stays on the board", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-          palette.update(runs([b]));
-
-          palette.update(runs([a, b]));
-          expect(palette.color(b)).toBe(RUN_COLORS[preferred(b)]);
-          expect(palette.color(a)).toBe(RUN_COLORS[(preferred(a) + 1) % STRONG]);
-        });
-
-        it("forgets runs no longer on the board, freeing their colors", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-          palette.update(runs([a]));
-
-          palette.update(runs([b]));
-          expect(palette.color(b)).toBe(RUN_COLORS[preferred(b)]);
-        });
-
-        it("gives pale colors only once the strong ones are all in use", () => {
-          const ids = Array.from({ length: STRONG + 1 }, (_, n) => `run ${n}`);
-          const palette = new RunPalette();
-
-          palette.update(runs(ids.slice(0, STRONG)));
-          expect(new Set(ids.slice(0, STRONG).map((id) => palette.color(id))))
-            .toEqual(new Set(RUN_COLORS.slice(0, STRONG)));
-          palette.update(runs(ids));
-          expect(palette.color(ids[STRONG])).toBe(RUN_COLORS[STRONG]);
-        });
-
-        it("gives a run its strong color, shared, once every color is in use", () => {
-          const ids = Array.from({ length: RUN_COLORS.length + 1 }, (_, n) => `run ${n}`);
-          const palette = new RunPalette();
-
-          palette.update(runs(ids));
-          const last = ids[RUN_COLORS.length];
-          expect(palette.color(last)).toBe(RUN_COLORS[preferred(last)]);
-          expect(new Set(ids.slice(0, -1).map((id) => palette.color(id))).size)
-            .toBe(RUN_COLORS.length);
-        });
-      });
-
-      describe("color()", () => {
-        it("returns the color a run's ID hashes to among all of them for a run it has not been given", () => {
-          expect(new RunPalette().color("100")).toBe(
-            RUN_COLORS[stableHash("100") % RUN_COLORS.length],
-          );
-        });
-      });
     });
   });
 });

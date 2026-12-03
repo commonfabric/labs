@@ -485,6 +485,11 @@ export enum RequestType {
    * show or offer a blob it holds a reference to.
    */
   BlobUrl = "runtime:blobUrl",
+  /**
+   * Sends a request, signed as the user, to one of the toolshed routes that
+   * take a request proof, and returns the response.
+   */
+  FetchToolshed = "runtime:fetchToolshed",
 
   // Space history (main -> worker)
 
@@ -2707,6 +2712,29 @@ export type BlobUrlResponse = {
   url: string;
 };
 
+/** The {@link RequestType.FetchToolshed} request. */
+export type FetchToolshedRequest = BaseRequest & {
+  type: RequestType.FetchToolshed;
+
+  /** The path, and any query, to request of the runtime's toolshed. */
+  path: string;
+
+  /** The HTTP method. */
+  method: string;
+
+  /** The request body, with its media type. */
+  content?: { type: string; body: FabricBytes };
+};
+
+/** What the toolshed responded with, whether or not it succeeded. */
+export type FetchToolshedResponse = {
+  /** The HTTP status. */
+  status: number;
+
+  /** The whole response body. */
+  body: FabricBytes;
+};
+
 /** The stored blob's id, and the URL it is served from. */
 export type UploadBlobResponse = {
   /**
@@ -3805,6 +3833,7 @@ export type IPCClientRequest =
   | SetBreakpointsRequest
   | UploadBlobRequest
   | BlobUrlRequest
+  | FetchToolshedRequest
   | SpaceHistoryListRequest
   | SpaceHistoryWatchRequest
   | SpaceBranchCreateRequest
@@ -4775,6 +4804,7 @@ export type RemoteResponse =
   | PatternSourcesResponse
   | UploadBlobResponse
   | BlobUrlResponse
+  | FetchToolshedResponse
   | SpaceHistoryListResponse
   | SpaceRestoreResponse
   | OperationCapabilitiesResponse
@@ -5191,6 +5221,10 @@ export type Commands = {
   [RequestType.BlobUrl]: {
     request: BlobUrlRequest;
     response: BlobUrlResponse;
+  };
+  [RequestType.FetchToolshed]: {
+    request: FetchToolshedRequest;
+    response: FetchToolshedResponse;
   };
   [RequestType.SpaceHistoryList]: {
     request: SpaceHistoryListRequest;

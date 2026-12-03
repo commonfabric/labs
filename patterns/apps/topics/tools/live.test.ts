@@ -8,6 +8,7 @@ import {
   BOARD_DOCS,
   type BoardServer,
   boardServer,
+  COLLECTION_BOARD,
   INPUT_1,
   link,
   SPACE,
@@ -31,18 +32,20 @@ describe("followBoard()", () => {
   });
 
   /**
-   * Follows the board, handing each assembly to `step`, which returns `true`
-   * once it has seen what it waits for; the following then stops and the
-   * session closes.
+   * Follows the board whose piece is `piece`, the standard board unless one
+   * is given, handing each assembly to `step`, which returns `true` once it
+   * has seen what it waits for; the following then stops and the session
+   * closes.
    */
   async function follow(
     step: (refreshed: Refreshed, count: number) => boolean | Promise<boolean>,
+    piece = BOARD,
   ): Promise<MirrorData> {
     const data: MirrorData = { pieces: {}, docs: {} };
     const { client, session } = await board.mount();
     const stop = new AbortController();
     let count = 0;
-    await followBoard(session, SPACE, data, BOARD, async (refreshed) => {
+    await followBoard(session, SPACE, data, piece, async (refreshed) => {
       if (await step(refreshed, ++count)) {
         stop.abort();
         await client.close();
@@ -50,6 +53,44 @@ describe("followBoard()", () => {
     }, stop.signal);
     return data;
   }
+
+  it("reports the Topics of a board that keeps a collection, then one added to it, and a comment on that one", async () => {
+    const input = {
+      title: "Sprinkles",
+      shortName: "3",
+      comments: [],
+      links: [],
+    };
+    const seen: string[][] = [];
+    await follow(async ({ topics }, count) => {
+      seen.push(
+        topics.map((t) => `${t.number} ${t.title} ${t.comments.length}`),
+      );
+      if (count === 1) {
+        await board.write({
+          "of:fid1:topic-piece-3": {
+            value: {},
+            argument: link("of:fid1:input-3"),
+          },
+          "of:fid1:input-3": { value: input },
+        });
+        await board.collection.add("of:fid1:topic-piece-3", null);
+      } else if (count === 2) {
+        await board.write({
+          "of:fid1:input-3": {
+            value: { ...input, comments: [{ body: "Live.", sentAt: 9000 }] },
+          },
+        });
+      }
+      return count === 3;
+    }, COLLECTION_BOARD);
+
+    expect(seen).toEqual([
+      ["1 Flaky fryer test 1", "2 Donut glaze 0"],
+      ["1 Flaky fryer test 1", "2 Donut glaze 0", "3 Sprinkles 0"],
+      ["1 Flaky fryer test 1", "2 Donut glaze 0", "3 Sprinkles 1"],
+    ]);
+  });
 
   /** The bodies of Topic 1's comments. */
   function comments(topics: readonly Topic[]): string[] {

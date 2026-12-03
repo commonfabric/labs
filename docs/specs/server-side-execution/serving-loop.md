@@ -142,7 +142,17 @@ execution observer and decides which worker serves which space:
     The commits the worker had taken or was owed place nothing. Each such
     placement waits out the failure-park backoff, counted across the workers
     the space has had ended at the limit; a committed wave does not clear
-    that count.
+    that count. Until a placement is owed, the pool has the memory server
+    record that no serving loop serves the space (`Server.setSpaceUnserved()`,
+    reason `heap-limit`), and every view on it is told so in its plan
+    ([protocol.md §3](protocol.md#3-subscription-and-push)): a `read` view
+    registered then gets the mark in the plan its registration returns, and
+    one registered before the worker failed gets it in a plan-only frame. A
+    one-shot read therefore ends with what the store holds, marked as
+    possibly stale, rather than waiting for a settle no loop will make. The
+    mark is cleared when a commit owes the space a placement, when a placement
+    places it, and when the pool closes; no demand, view or session places
+    it.
   - Spaces that shared the worker are each placed again on a worker of
     their own, past `maxWorkers` if need be, and no other space joins those
     workers. The one that grows then ends a worker nothing else is on, and
@@ -231,6 +241,18 @@ The connection and the session's declaration decide, not the key: a local
 toolshed that runs under the identity its operator's client also signs
 with still counts that client's sessions as client sessions, for
 activation, parking and demand alike.
+A session stops being a client session when its client closes it with
+`session.close` (memory-v2 04-protocol.md §4.3.7), which a client does for
+each session it ends on purpose, where the memory server advertises
+`sessionClose`: a runtime's `dispose()`, a command-line process that exits,
+a space the runtime released. A memory server that does not advertise it,
+or that predates this rule, keeps such a session a client session for its
+detach grace, as below. The memory server keeps
+such a session resumable for its detach grace, read ceiling included, and an
+open that resumes it decides again whether it is demand. A session whose
+connection closes with no `session.close`, as when the network drops or a
+process ends without disposing its runtime, stays a client session for that
+grace, since its client may come back to it.
 Activation on: session open, event append, or explicit warm request.
 *(AMENDED 2026-09-09: a fourth trigger — a pattern-lifecycle verb
 request, which the host queues on the space's serving loop; the loop
@@ -276,7 +298,10 @@ own. Demand is value-granular client pull: a subscription to a value
 recomputes that value and its upstream FOR THE SUBSCRIBER'S INSTANCES,
 nothing else — a principal's subscription at a broad address is demand
 for that principal's instance of every node that narrows beneath it
-(scopes.md §2, RULED 2026-08-16; fan-out stage B), so the demand
+(scopes.md §2, RULED 2026-08-16; fan-out stage B), at space and user
+depth, and at session depth only for a session that tracks a document
+at its own scope or one the node writes (scopes.md §2, RULED
+2026-11-30), so the demand
 registry keeps the demanding (user, session) pair on every INSTANCE a
 client session TRACKS — memory v2's schema-narrowed closure of that
 session's watches (the roots, every doc the selectors' schemas reach —
@@ -293,7 +318,9 @@ exactly where a watch's schema crosses to them — a result read under the
 pattern's result schema reaches the computed behind each result
 property — so a client that wants a derived value names it by reading
 under a schema that reaches it, and a schema-less root watch demands the
-root document alone. The one-push-late structural-growth path is what
+root document alone, which includes none of the piece's per-session
+instances (scopes.md §2, RULED 2026-11-30). The one-push-late
+structural-growth path is what
 carries a piece's computeds into demand once the result document holds
 the link a schema crosses (protocol.md §4's later demand).)*
 The serving loop runs the STALE writers of demanded instances — a
@@ -1387,12 +1414,19 @@ executing:
   a user-scoped read); the demand registry supplies the DEMANDERS,
   and `instances(ratchet, demanders)` is one probe run (the smallest
   pair) while unnarrowed, one run per demanding principal at user
-  depth, one per demanding session for a session-deep principal. The
+  depth, one per demanding session for a session-deep principal,
+  counting only a session whose demand reaches a document at its own
+  scope or one the node writes (scopes.md §2, RULED 2026-11-30); the
+  probe and a principal's
+  representative are taken from those sessions where there are any. The
   ratchet has three sources and no fourth: no schema or code
   inspection decides instance sets (D11). Discovery RE-ARM: a run
   that moves the ratchet has its new siblings run in the same pass,
   before the wave settles. Arrival RE-ARM: a new demanding pair on a
-  root re-arms every NARROWED node beneath it for that pair only.
+  root re-arms every NARROWED node beneath it on which the pair has an
+  instance that is not current, for that pair only; a pair whose demand
+  comes to reach its own session's scope arrives again on every root it
+  holds.
   Precise per-instance dirtiness (B7): the node is singular (C11b) but
   its record keeps, per instance, the last committed reactivity log
   and a clean bit — a change dirties exactly the instances whose reads
@@ -2069,8 +2103,8 @@ are advances that commute, so they REBASE like other
 non-re-derivable writes; a rebase that conflicts semantically DROPS
 the contribution whole — there is no event to requeue, and the loop
 re-derives its bookkeeping next wave (a raced watermark advance is
-re-advanced; watermark forgery is an accepted authored intrusion —
-protocol.md §1's threat model). Bookkeeping writes conflict when their
+re-advanced; watermark forgery is the open problem protocol.md §1's
+threat model records). Bookkeeping writes conflict when their
 document moves past the wave's basis. A scoped-default seed also conflicts
 with another tenure's or a client's write that its replica had yet to see
 at seal. It can find a
@@ -2335,16 +2369,28 @@ first does so for free. The classes:
   Nothing bounds the laps themselves: a document written faster than
   the loop replays conflicts on every lap, and `events.staleReadRequeues`
   (§7) is where that shows. A requeue decided at the commit step, for a
-  stale read or a semantic rebase conflict alike, carries the order
-  events.md §2 promises: every `event-handler` contribution in the wave
-  whose durable entry sits later in the same stream requeues with it,
-  and the drain holds those entries behind the requeued head (events.md
-  §5's arrival-order barrier) until its replay commits. Derivations
+  stale read, a semantic rebase conflict, or a write to another database
+  alike, carries the order events.md §2 promises: every `event-handler`
+  contribution in the wave whose durable entry sits later in the same
+  stream requeues with it, an entry the wave appends sitting behind every
+  stored one, and the drain holds those entries behind the requeued head
+  (events.md §5's arrival-order barrier) until its replay commits. Derivations
   downstream of the withdrawn writes need no fold beyond the read
   closure: the replay's commit dirties the runs whose recorded reads it
   touches, and a replay that writes what the store already holds
   commits nothing, leaving values computed from exactly that state in
   place.
+
+  A run sealed into a later wave can read a pending write of an earlier
+  wave that is still to commit. When the earlier wave withdraws that
+  write, the replica rejects the later run on its own (a dependency
+  cascade): its sealed writes in that space, or, in a space where it
+  wrote nothing, the reads its seal handed over. The later wave
+  withdraws the run when it commits, as it withdraws one that read a
+  withdrawn contribution of its own: an `event-handler` contribution
+  requeues and anything else drops, a derivation being re-armed by the
+  replica's rollback. Committing it would put writes in the store
+  computed from a write that never landed.
 
 **A consequence write the firing session overwrote is SUPERSEDED.** An
 event's consequence takes effect at the event's place in the order of
@@ -2435,6 +2481,21 @@ takes over a policy manifest it consulted, for any kind of contribution.
 The batch carries no confirmed reads, so a value pin is how a
 contribution brings a document it read and did not write into the wave's
 concurrency check.
+
+A home wave commit writes at most one physical SQLite database. After
+conflict resolution, the databases the surviving contributions write take
+turns: the one that has waited longest goes first, or the first one sealed
+when none has waited. Contributions writing only other databases requeue when
+they are event handlers and drop whole otherwise, and those databases wait for
+a later wave. A derivation deferred this way is rearmed after rollback, whether
+or not its inputs changed. The maintenance of an indexed collection makes a
+deferred transaction again without counting it as a withdrawal. The withdrawal
+closure also removes the readers, same-event siblings, and cascade children of
+a deferred contribution before any foreign or home batch commits. Database
+instances are distinguished by the database id and the run's resolved scope
+key. Multiple writes to the selected instance stay together. A single run or
+event writing multiple instances is invalid. A wave holding it with the
+selected instance remains subject to the store's transaction refusal.
 
 **Recomputation after a drop arrives by DEPENDENCY ONLY (Q1, RULED
 2026-08-05).** A dropped superseded write has no recompute trigger of
@@ -3054,8 +3115,8 @@ drainInFlightSkips, failedWithWorker, visibilityBarriers, visibilityRecoveries,
 visibilityDeferrals, deferredRescansArmed, deferredRescansFired,
 lt1LeftoversPurged, lt1LateSealsRefused, orphanDeliveriesRefused,
 handlerNotRunDeferrals, handlerNotRunWaits, staleReadRequeues,
-arrivalHeldDeferrals, originPendingDeferrals, programWaitDeferrals,
-loadParkDeferrals,
+streamOrderRequeues, arrivalHeldDeferrals, originPendingDeferrals,
+programWaitDeferrals, loadParkDeferrals,
 loadParkFailures, deliveryDeferralsActive, deliveryFailuresActive,
 maxAccumulatedDeliveryFailureMs, deliveryFailureWakesArmed,
 deliveryFailureWakesFired, needsAttention: {total, byPhase},
@@ -3174,7 +3235,12 @@ the wave commit for a stale recorded read (§3d), once per requeue, the
 later entries of the stream folded in behind one included — a count that
 climbs on one stream names a document written faster than the loop
 replays the handler reading it, which the catch-up gate bounds per lap
-and nothing bounds in total; `storeReads` counts the engine reads that the store
+and nothing bounds in total; `events.streamOrderRequeues` counts events
+requeued at the wave commit because an earlier entry of their stream has
+its consequence neither in the store nor in a contribution the wave sealed
+before theirs (events.md §2, "Ordering"), each of which is delivered
+again, the later entries such a requeue takes with it not included;
+`storeReads` counts the engine reads that the store
 read-through posture (§1 plane (a)) performs for serving replicas, and
 `storeRefreshes` counts the held documents it re-reads off the feed, both
 zero while the posture is off; `unstampedSealRefusals` counts write-carrying
@@ -3300,12 +3366,22 @@ completed — the ARRIVAL SEED: a pattern-owned cell declaring a default at a
 scope narrower than its result (scoped-cell-instances.md, "A pattern-owned
 cell narrower than its result starts from its declared default for each
 actor instance") is seeded in a demanding pair's instance when the pair's
-demand for a loaded root arrives, as the piece's start seeds it for the
-identity the start runs under. A viewer whose runtime runs none of the
-pattern never starts the piece; without the seed its first write into such
-a cell would create the instance holding that one field alone. The pass
-awaits the seeds ahead of the arrival re-arm, so a node re-run for the
-arriving demander reads the seeded instance.
+demand for a loaded root arrives and reaches that instance, as the piece's
+start seeds it for the identity the start runs under. A viewer whose runtime
+runs none of the pattern never starts the piece; without the seed its first
+write into such a cell would create the instance holding that one field
+alone. A view writes only a cell it renders, and rendering one watches the
+viewer's instance of it, absent or not, so the instance is in the pair's
+demand before the first write. A piece the pair reaches only for its values,
+as a list card's link reaches the piece it shows, is seeded nothing for it.
+A node run for the pair that reads an instance the seed passed over reads the
+default the cell declares: a derivation through its argument schema, and a
+SQLite query through the schema its parameter's link carries
+(sqlite-builtin/01-api.md).
+A pair whose demand later reaches a cell an earlier seeding passed over has
+the root seeded again, which counts as another seeding. The pass awaits the
+seeds ahead of the arrival re-arm, so a node re-run for the arriving demander
+reads the seeded instance.
 The pass reads the demand set per session (`demandForSpace`): the memory
 server keeps each session's share and hands back the same object until a
 write to that session's watches, views, delivered entities, graph misses, or

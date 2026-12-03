@@ -64,6 +64,7 @@ import {
 import {
   type Cell,
   getPatternIdentityRef,
+  type MemorySpace,
   PatternManager,
 } from "@commonfabric/runner";
 import { deployedPieceRef } from "@commonfabric/pattern-index/client";
@@ -83,7 +84,10 @@ import {
   type DisclosedCfcLabel,
   disclosedCfcLabels,
 } from "../cfc-label-disclosure.ts";
-import type { HarnessForeignSpaces } from "../foreign-spaces.ts";
+import {
+  admitsFabricReference,
+  type HarnessForeignSpaces,
+} from "../foreign-spaces.ts";
 import { scrubBareFabricIdentifiers } from "../fabric-identifier-scrub.ts";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
@@ -478,13 +482,14 @@ const revisedProgram = (
  * the session has no authority in, and a position inside a piece rather than
  * a piece are three different mistakes and each is said by name. A piece in
  * another space is reached only where `admitsSpace` says the caller may act
- * there; by default nothing outside the run's own space is.
+ * there; without it nothing outside the run's own space is, and the refusal
+ * says which of the two boundaries the caller has.
  */
 export const resolvePiece = async (
   toolId: string,
   pieces: PiecesController,
   ref: string,
-  admitsSpace: (space: string) => boolean = () => false,
+  admitsSpace?: (space: MemorySpace) => boolean,
 ): Promise<
   { ok: true; cell: Cell<unknown>; id: string } | { ok: false; message: string }
 > => {
@@ -498,10 +503,12 @@ export const resolvePiece = async (
       message: `${toolId} token does not name a reference this run holds`,
     };
   }
-  if (link.space !== space && !admitsSpace(link.space)) {
+  if (link.space !== space && !admitsSpace?.(link.space)) {
     return {
       ok: false,
-      message: `${toolId} can only reach a piece in this run's own space`,
+      message: admitsSpace === undefined
+        ? `${toolId} can only reach a piece in this run's own space`
+        : `${toolId} can only reach a piece in this run's own space or a space admitted to it`,
     };
   }
   if (link.path.length > 0) {
@@ -542,6 +549,20 @@ export const resolvePiece = async (
   }
   return { ok: true, cell, id };
 };
+
+/**
+ * Whether a piece in `space` is in reach of the session: its own space, or one
+ * admitted to it, the spaces of the pieces a run was handed.
+ */
+const admittedBy = (
+  session: { pieces: PiecesController; foreignSpaces: HarnessForeignSpaces },
+) =>
+(space: MemorySpace): boolean =>
+  admitsFabricReference(
+    space,
+    session.pieces.getSpace(),
+    session.foreignSpaces,
+  );
 
 /** The session's piece controller, or the refusal that says why there is none. */
 export const sessionPieces = async (
@@ -596,7 +617,12 @@ export const readPieceSourceTool: HarnessToolDefinition<
     }
     const session = await sessionPieces("read_piece_source", context);
     if (!session.ok) return fail(session.message);
-    const piece = await resolvePiece("read_piece_source", session.pieces, ref);
+    const piece = await resolvePiece(
+      "read_piece_source",
+      session.pieces,
+      ref,
+      admittedBy(session),
+    );
     if (!piece.ok) return fail(piece.message);
     let state: PieceSourceState;
     let inputRef: string;
@@ -653,11 +679,17 @@ export const readPieceSourceTool: HarnessToolDefinition<
  * populated space, and the piece registry is the reading of "populated" this
  * has: a space with pieces in it is one whose content an incompatible update
  * could strand. A registry that cannot be read counts as populated, since a
- * refusal that cannot be justified is the safe way round.
+ * refusal that cannot be justified is the safe way round. So does a space
+ * other than the session's own: reading its registry starts its default root,
+ * which can write wherever that root links, past what the run was admitted to.
  */
-const spaceIsPopulated = async (pieces: PiecesController): Promise<boolean> => {
+const spaceIsPopulated = async (
+  owner: PiecesController,
+  session: PiecesController,
+): Promise<boolean> => {
+  if (owner !== session) return true;
   try {
-    return (await pieces.getRegisteredPieces()).length > 0;
+    return (await owner.getRegisteredPieces()).length > 0;
   } catch {
     return true;
   }
@@ -758,13 +790,24 @@ export const revisePieceTool: HarnessToolDefinition<
     const session = await sessionPieces("revise_piece", context);
     if (!session.ok) return fail(session.message);
     const { pieces } = session;
-    const piece = await resolvePiece("revise_piece", pieces, ref);
+    const piece = await resolvePiece(
+      "revise_piece",
+      pieces,
+      ref,
+      admittedBy(session),
+    );
     if (!piece.ok) return fail(piece.message);
+    // The revision is compiled into, applied in and recorded against the
+    // space the piece lives in, which an admitted piece shares with no other,
+    // and reaches the instance the token named: a user-scoped piece is not
+    // its space instance.
+    const link = piece.cell.getAsNormalizedFullLink();
+    const owner = pieces.forSpace(link.space);
 
     const previousPattern = getPatternIdentityRef(piece.cell);
     let controller: PieceController;
     try {
-      controller = await pieces.get(piece.id);
+      controller = await owner.get(piece.id, false, undefined, link.scope);
     } catch (error) {
       return fail(
         `revise_piece could not open the piece: ${describeFailure(error)}`,
@@ -834,7 +877,7 @@ export const revisePieceTool: HarnessToolDefinition<
       // taking it would cost someone their data.
       return fail(
         `revise_piece refused the candidate: ${reason}` +
-          (await spaceIsPopulated(pieces)
+          (await spaceIsPopulated(owner, pieces)
             ? ". Applying it anyway on a space that holds data has to be " +
               "rehearsed against a copy of the space by a person first " +
               "(docs/development/space-clone-rehearsal.md), so this tool " +
@@ -877,7 +920,7 @@ export const revisePieceTool: HarnessToolDefinition<
     );
     await stageRevisedVersion(context, input, {
       program,
-      space: pieces.getSpace(),
+      space: owner.getSpace(),
       pieceId: piece.id,
       identity: receipt.ref.identity,
       previous: previousPattern?.identity,
