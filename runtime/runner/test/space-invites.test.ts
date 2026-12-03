@@ -131,6 +131,37 @@ describe("space-invites", () => {
     await client.create(failure.retry);
     expect(requests[1]).toEqual(requests[0]);
   });
+  it("sends an invitation's space kind in the signed create body and keeps it for an exact retry", async () => {
+    const signer = await Identity.generate();
+    const requests: Record<string, unknown>[] = [];
+    const client = new SpaceInviteClient({
+      host: "https://example.com",
+      space: signer.did(),
+      signer,
+      fetch: async (input, init) => {
+        const body = await new Request(input, init).json();
+        requests.push(body);
+        if (requests.length === 1) throw new TypeError("connection closed");
+        return Response.json({ inviteId: body.inviteId, remainingUses: 1 });
+      },
+    });
+    let failure: unknown;
+    try {
+      await client.create({
+        access: "READ",
+        ttlSeconds: 60,
+        spaceKind: "fabrichat-room",
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(SpaceInviteCreateError);
+    if (!(failure instanceof SpaceInviteCreateError)) throw failure;
+    expect(requests[0]).toMatchObject({ spaceKind: "fabrichat-room" });
+    expect(failure.retry).toMatchObject({ spaceKind: "fabrichat-room" });
+    await client.create(failure.retry);
+    expect(requests[1]).toEqual(requests[0]);
+  });
   it("retains supplied credentials and refusal codes without enumerating secrets", async () => {
     const signer = await Identity.generate();
     const credentials = createInviteCredentials();

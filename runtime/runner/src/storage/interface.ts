@@ -4302,6 +4302,19 @@ export interface ISpaceReplica extends ISpace {
   ): SealedNativeCommit;
 
   /**
+   * Records that a sealing run read `reads` here while writing nothing here
+   * (`ITransactionSealSink.sealSpaceReads`). The pending writes those reads
+   * saw are then the run's dependencies, as a sealed commit's pending reads
+   * are its own, so the replica dropping one is known on the result.
+   * Undefined when the reads saw no pending write. `identity` is as for
+   * {@link sealNative}.
+   */
+  sealReads(
+    reads: readonly { id: URI; scope?: CellScope }[],
+    identity?: ScopeKeyIdentity,
+  ): SealedReads | undefined;
+
+  /**
    * The operations, preconditions, and read set `transaction` would hand
    * the store, as {@link sealNative} builds them into a sealed commit,
    * without applying anything to this replica. A committer that commits to
@@ -4556,8 +4569,19 @@ export type DroppedSealedWrites = ReadonlyMap<
   "operation" | ReadonlySet<number>
 >;
 
+/** What a sealing run read in one space ({@link ISpaceReplica.sealReads}). */
+export interface SealedReads {
+  /**
+   * Whether the replica has rejected the run on its own, ahead of any
+   * verdict: a pending write it read was dropped, or the replica was reset.
+   * Known as soon as it happens, and for a sealed commit before `settled`
+   * resolves.
+   */
+  rejectedLocally(): boolean;
+}
+
 /** A replica's handle for one sealed native commit. */
-export interface SealedNativeCommit {
+export interface SealedNativeCommit extends SealedReads {
   /** The replica-local seq the sealed pending writes are keyed by. */
   localSeq: number;
 

@@ -71,6 +71,7 @@ import {
 import type { CfcReadOnExceed } from "../cfc/read-ceiling.ts";
 import {
   requireWaveAcceptance,
+  type SupersededOutput,
   type WaveRunContext,
   waveRunContextOf,
   waveSettlementOf,
@@ -1046,30 +1047,45 @@ export function sqliteDatabase(
       sendResult(tx, handle);
       // The scheduler retries this same action closure after a stale-basis
       // rejection. In a serving runtime, a successful transaction commit only
-      // seals the write into its wave; the wave can still withdraw it. Advance
-      // the one-shot guard only when the handle is durable at the destination.
-      // Failed older attempts never reset it, so a later durable attempt wins.
+      // seals the write into its wave; the wave can still withdraw it, or
+      // drop some of its writes as superseded while the rest commit. So both
+      // the one-shot guard and the collection's registration wait for the
+      // destination's verdict, and each takes only what it needs from it.
+      // Failed older attempts never reset the guard, so a later durable
+      // attempt wins.
       tx.addCommitCallback((settledTx, result) => {
         if (result.error) {
           return;
         }
-        const durable = () => {
-          initialized.add(instance);
-          if (index !== undefined) {
-            runtime.indexedCollections.register(
-              handle.getAsNormalizedFullLink(),
-              id,
-            );
+        const settled = (superseded?: readonly SupersededOutput[]) => {
+          const handleLink = handle.getAsNormalizedFullLink();
+          // Registration starts maintaining the collection the handle
+          // describes, so it needs the handle durable, and no more.
+          if (
+            index !== undefined &&
+            !superseded?.some((output) =>
+              output.space === handleLink.space && output.id === handleLink.id
+            )
+          ) {
+            runtime.indexedCollections.register(handleLink, id);
+          }
+          // The guard needs every write of the run durable, the output link
+          // as much as the handle. When the commit that superseded one left
+          // its document with no value, the scheduler runs the action again
+          // to write it, and a closed guard would make that run write
+          // nothing.
+          if (superseded === undefined) {
+            initialized.add(instance);
           }
         };
         const waveSettlement = waveSettlementOf(settledTx);
         if (waveSettlement === undefined) {
-          durable();
+          settled();
           return;
         }
         void waveSettlement.then((waveResult) => {
           if (!waveResult.error) {
-            durable();
+            settled(waveResult.ok.supersededOutputs);
           }
         });
       });

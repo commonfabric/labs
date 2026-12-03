@@ -68,19 +68,41 @@ const newestAccepted = (
 /** Returns an index holding `entries`. */
 const indexOf = (entries: readonly Entry[]): TouchedPathIndex => {
   const index = new TouchedPathIndex();
-  for (const [path, seq] of entries) index.add(path, seq);
+  for (const [path, seq] of entries) index.add(path, seq, false);
   return index;
 };
 
 describe("TouchedPathIndex", () => {
   describe("instance members", () => {
-    describe("newestPrefixOf()", () => {
+    it("keeps the newest parent key change apart from a newer sibling value write", () => {
+      for (const reversed of [false, true]) {
+        const index = new TouchedPathIndex();
+        const rows = [
+          { path: ["items", "left"], seq: 8, keys: true },
+          { path: ["items", "right"], seq: 11, keys: false },
+          { path: ["items", "left", "name"], seq: 9, keys: false },
+        ];
+        for (const row of reversed ? rows.toReversed() : rows) {
+          index.add(row.path, row.seq, row.keys);
+        }
+        expect(index.newestMatching(["items", "other"], true)).toBe(8);
+        expect(index.newestMatching(["items", "other"], false)).toBeUndefined();
+        expect(index.newestMatching(["items"], false)).toBe(11);
+        expect(index.newestMatching(["items", "left"], false)).toBe(9);
+      }
+    });
+
+    describe("shallow reads", () => {
       it("returns what a scan under `isPrefixPath()` returns, for every query over every set of one or two paths", () => {
         let checked = 0;
         for (const entries of addedSets) {
           const index = indexOf(entries);
           for (const query of queries) {
-            expect({ entries, query, newest: index.newestPrefixOf(query) })
+            expect({
+              entries,
+              query,
+              newest: index.newestMatching(query, true),
+            })
               .toEqual({
                 entries,
                 query,
@@ -96,13 +118,17 @@ describe("TouchedPathIndex", () => {
       });
     });
 
-    describe("newestOverlapping()", () => {
+    describe("recursive reads", () => {
       it("returns what a scan under `pathsOverlap()` returns, for every query over every set of one or two paths", () => {
         let checked = 0;
         for (const entries of addedSets) {
           const index = indexOf(entries);
           for (const query of queries) {
-            expect({ entries, query, newest: index.newestOverlapping(query) })
+            expect({
+              entries,
+              query,
+              newest: index.newestMatching(query, false),
+            })
               .toEqual({
                 entries,
                 query,

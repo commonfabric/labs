@@ -5576,6 +5576,34 @@ LIMIT 1
       holder: options.holder ?? null,
     }) !== undefined;
 
+/** The revisions a handler read must check, newest first. */
+const handlerRevisions = (
+  engine: Engine,
+  options: {
+    id: EntityId;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    branch?: BranchName;
+    holder?: string;
+  },
+) =>
+  engine.prepare(`
+SELECT r.seq, r.op, r.data
+FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
+WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
+  AND r.seq > :after_seq AND r.seq <= :through_seq
+  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
+ORDER BY r.seq DESC, r.op_index DESC
+`).all({
+      branch: options.branch ?? DEFAULT_BRANCH,
+      id: options.id,
+      scope_key: options.scopeKey,
+      after_seq: options.afterSeq,
+      through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+      holder: options.holder ?? null,
+    }) as Array<{ seq: number; op: string; data: string | null }>;
+
 /**
  * Returns the `seq` of the newest write after `afterSeq` that a read at `path`
  * of this document instance conflicts with, or `null` when none does: the
@@ -5603,20 +5631,7 @@ export const findStaleReadSeq = (
     commutes?: (patch: PatchOp) => boolean;
   },
 ): number | null => {
-  const rows = engine.prepare(`
-SELECT r.seq, r.op, r.data
-FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
-WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
-  AND r.seq > :after_seq
-  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
-ORDER BY r.seq DESC, r.op_index DESC
-`).all({
-      branch: options.branch ?? DEFAULT_BRANCH,
-      id: options.id,
-      scope_key: options.scopeKey,
-      after_seq: options.afterSeq,
-      holder: options.holder ?? null,
-    }) as Array<{ seq: number; op: string; data: string | null }>;
+  const rows = handlerRevisions(engine, options);
   for (const row of rows) {
     if (row.op !== "patch") return row.seq;
     const patches = decodeStoredPatchList(row.data).filter((patch) =>
@@ -5693,51 +5708,108 @@ const sidecarHeldEntryAt = (
 };
 
 /**
- * Like `findStaleReadSeq()`, for a served handler's read, with `holder`'s
- * own derived commits exempt and one write excepted: a tail append to a
- * stream sidecar's entries, for a read of an entry the sidecar held at the
- * read's seq. The append creates only new indices, so it changed nothing
- * that read observed. A read of an index the sidecar did not hold then
- * observed an absence the append may have filled, and is held to it like
- * any other read. A document whose head has not passed the read's seq has
- * no revision after it, and is answered from the head alone; `heads` holds
- * the heads read so far for a caller checking many reads while nothing
- * writes the store under it, so one document's head is read once per pass.
+ * Checks a pass of handler reads against a fixed store view. A document's
+ * reads share its head and the revisions after their basis. Kept entries
+ * and reads of absent stream entries differ only on tail appends, which
+ * are indexed apart. The next pass, including the one inside the wave
+ * transaction, opens its own view.
  */
+export const createHandlerReadCheck = (
+  engine: Engine,
+  holder?: string,
+  branch?: BranchName,
+  heads?: Map<string, number>,
+): (read: WaveHandlerRead) => number | null => {
+  const cachedHeads = heads ?? new Map<string, number>();
+  const scans = new Map<string, {
+    basis: number;
+    index: TouchedPathIndex;
+    tails: TouchedPathIndex;
+    whole: number;
+    rows: ReturnType<typeof handlerRevisions>;
+  }>();
+  return (read) => {
+    const key = JSON.stringify([read.id, read.scopeKey]);
+    // A caller-supplied map uses the document and scope separated by a space.
+    const headKey = heads === undefined ? key : `${read.id} ${read.scopeKey}`;
+    let head = cachedHeads.get(headKey);
+    if (head === undefined) {
+      head = selectDocHead(engine, {
+        branch,
+        id: read.id,
+        scopeKey: read.scopeKey,
+      });
+      cachedHeads.set(headKey, head);
+    }
+    if (head <= read.seq) return null;
+    let scan = scans.get(key);
+    if (scan === undefined) {
+      scan = {
+        basis: head,
+        index: new TouchedPathIndex(),
+        tails: new TouchedPathIndex(),
+        whole: -1,
+        rows: [],
+      };
+      scans.set(key, scan);
+    }
+    const shallow = read.nonRecursive === true;
+    let exemptsTail: boolean | undefined;
+    for (;;) {
+      let newest = Math.max(
+        scan.whole,
+        scan.index.newestMatching(read.path, shallow) ?? -1,
+      );
+      const tail = scan.tails.newestMatching(read.path, shallow);
+      if (tail !== undefined && tail > newest && tail > read.seq) {
+        if (exemptsTail === undefined) {
+          const entry = streamEntryIndexOf(read);
+          exemptsTail = entry !== undefined &&
+            sidecarHeldEntryAt(engine, read, entry, branch);
+        }
+        if (!exemptsTail) newest = tail;
+      }
+      if (newest > read.seq) return newest;
+      // Rows are consumed newest first. An earlier basis opens only the
+      // unscanned interval once the current interval has been exhausted.
+      if (scan.rows.length === 0 && read.seq < scan.basis && scan.whole < 0) {
+        scan.rows = handlerRevisions(engine, {
+          branch,
+          holder,
+          id: read.id,
+          scopeKey: read.scopeKey,
+          afterSeq: read.seq,
+          throughSeq: scan.basis,
+        }).reverse();
+        scan.basis = read.seq;
+      }
+      const row = scan.rows.at(-1);
+      if (row === undefined || row.seq <= read.seq) return null;
+      scan.rows.pop();
+      if (row.op !== "patch") {
+        scan.whole = row.seq;
+        scan.rows = [];
+        continue;
+      }
+      for (const patch of decodeStoredPatchList(row.data)) {
+        const index = isStreamTailAppend(patch) ? scan.tails : scan.index;
+        const changesKeys = patchOpChangesParentKeySet(patch);
+        for (const path of touchedPointerPaths(patch)) {
+          index.add(path, row.seq, changesKeys);
+        }
+      }
+    }
+  };
+};
+
+/** Returns the newest revision that stales one handler read. */
 export const findHandlerStaleReadSeq = (
   engine: Engine,
   read: WaveHandlerRead,
   holder: string | undefined,
   branch?: BranchName,
   heads?: Map<string, number>,
-): number | null => {
-  const key = `${read.id} ${read.scopeKey}`;
-  let head = heads?.get(key);
-  if (head === undefined) {
-    head = selectDocHead(engine, {
-      branch,
-      id: read.id,
-      scopeKey: read.scopeKey,
-    });
-    heads?.set(key, head);
-  }
-  if (head <= read.seq) return null;
-  const entryIndex = streamEntryIndexOf(read);
-  const readHeldEntry = entryIndex !== undefined &&
-    sidecarHeldEntryAt(engine, read, entryIndex, branch);
-  return findStaleReadSeq(engine, {
-    ...(branch === undefined ? {} : { branch }),
-    id: read.id,
-    scopeKey: read.scopeKey,
-    afterSeq: read.seq,
-    path: read.path,
-    ...(read.nonRecursive === undefined
-      ? {}
-      : { nonRecursive: read.nonRecursive }),
-    ...(holder === undefined ? {} : { holder }),
-    commutes: (patch) => readHeldEntry && isStreamTailAppend(patch),
-  });
-};
+): number | null => createHandlerReadCheck(engine, holder, branch, heads)(read);
 
 /**
  * One admitted commit as the serving loop's subscription sees it
@@ -6038,16 +6110,14 @@ export const applyWaveCommit = (
       const staleReads: Array<
         { contribution: number; read: number; seq: number }
       > = [];
-      const readHeads = new Map<string, number>();
+      const checkRead = createHandlerReadCheck(
+        txEngine,
+        applyOptions.holder,
+        applyOptions.commit.branch,
+      );
       for (const { contribution, reads } of waveBasis.handlerReads ?? []) {
         for (const [index, read] of reads.entries()) {
-          const seq = findHandlerStaleReadSeq(
-            txEngine,
-            read,
-            applyOptions.holder,
-            applyOptions.commit.branch,
-            readHeads,
-          );
+          const seq = checkRead(read);
           if (seq !== null) staleReads.push({ contribution, read: index, seq });
         }
       }
@@ -9920,15 +9990,6 @@ type ConflictExclusion = {
   readonly namedLocalSeqs: readonly number[];
 };
 
-/** The patches after one basis, read to the last of them and indexed. */
-type PatchIndexes = {
-  /** Each patch op's leaf paths, tagged with its patch's `seq`. */
-  readonly leaves: TouchedPathIndex;
-
-  /** Each patch op's shape paths, tagged with its patch's `seq`. */
-  readonly shapes: TouchedPathIndex;
-};
-
 /**
  * The row {@link SELECT_SET_DELETE_CONFLICT} returns: the newest `set` or
  * `delete` after a basis, or `null` when there is none, and whether a patch
@@ -9951,7 +10012,7 @@ type DocumentConflicts = {
    * newer than its basis. A read at an earlier basis replaces it with the
    * patches after its own.
    */
-  patches?: { readonly basis: number; readonly indexes: PatchIndexes };
+  patches?: { readonly basis: number; readonly index: TouchedPathIndex };
 };
 
 /**
@@ -9988,19 +10049,6 @@ const conflictScanKey = (
         : [...new Set(exclude.namedLocalSeqs)].sort((a, b) => a - b),
     ])
     : undefined;
-
-/**
- * Helper for `findConflictSeq()`, which returns the newest `seq` among the
- * patches in `indexes` that a read at `readPath` conflicts with, or `null`.
- */
-const newestPatchConflict = (
-  indexes: PatchIndexes,
-  readPath: readonly string[],
-  nonRecursive: boolean,
-): number | null =>
-  (nonRecursive
-    ? indexes.shapes.newestPrefixOf(readPath)
-    : indexes.leaves.newestOverlapping(readPath)) ?? null;
 
 /**
  * Returns the `seq` of the write a read at `readPath` on one document
@@ -10175,14 +10223,11 @@ const findConflictSeqOnBranch = (
   // `applyCommitTransaction()` refuses in any other form.
   const kept = document?.patches;
   if (kept !== undefined && kept.basis <= afterSeq) {
-    const seq = newestPatchConflict(kept.indexes, readPath, nonRecursive);
-    return seq !== null && seq > afterSeq ? seq : null;
+    const seq = kept.index.newestMatching(readPath, nonRecursive);
+    return seq !== undefined && seq > afterSeq ? seq : null;
   }
 
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   let exhausted = false;
   // `using` retains both errors in a `SuppressedError` if the scan and its
   // cleanup fail, rather than replacing the scan error with the cleanup error.
@@ -10210,19 +10255,17 @@ const findConflictSeqOnBranch = (
   ) {
     for (const patch of decodeStoredPatchList(conflict.data)) {
       const leaves = touchedLeafPathsForPatch(patch);
-      for (const path of leaves) indexes.leaves.add(path, conflict.seq);
-      for (const path of touchedPathsForPatch(patch, leaves)) {
-        indexes.shapes.add(path, conflict.seq);
-      }
-      const seq = newestPatchConflict(indexes, readPath, nonRecursive);
-      if (seq !== null) {
+      const changesKeys = patchOpChangesParentKeySet(patch);
+      for (const path of leaves) index.add(path, conflict.seq, changesKeys);
+      const seq = index.newestMatching(readPath, nonRecursive);
+      if (seq !== undefined) {
         return seq;
       }
     }
   }
   exhausted = true;
   if (document !== undefined) {
-    document.patches = { basis: afterSeq, indexes };
+    document.patches = { basis: afterSeq, index };
   }
   return null;
 };
@@ -10424,10 +10467,7 @@ export const revisionsTouchedSince = (
   const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
     { seq: number; op: string; data: string | null }
   >;
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   const roots = new Map<string, number>();
   for (const { seq, op, data } of rows) {
     if (op === "set" || op === "delete") {
@@ -10435,7 +10475,7 @@ export const revisionsTouchedSince = (
     }
     if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
     let patches: PatchOp[];
-    let touched: Array<{ leaves: string[][]; shapes: string[][] }>;
+    let touched: Array<{ leaves: string[][]; changesKeys: boolean }>;
     // A revision whose operations do not decode, or name a kind or a path
     // this build does not read, says nothing of where it wrote, which is an
     // answer here: it touched every path.
@@ -10443,18 +10483,17 @@ export const revisionsTouchedSince = (
       patches = decodeStoredPatchList(data);
       touched = patches.map((patch) => {
         const leaves = touchedLeafPathsForPatch(patch);
-        return { leaves, shapes: touchedPathsForPatch(patch, leaves) };
+        return { leaves, changesKeys: patchOpChangesParentKeySet(patch) };
       });
     } catch {
       return { whole: true, seq, reason: "unreadable" };
     }
-    for (const { leaves, shapes } of touched) {
+    for (const { leaves, changesKeys } of touched) {
       for (const path of leaves) {
-        indexes.leaves.add(path, seq);
+        index.add(path, seq, changesKeys);
         const root = path[0] ?? "";
         if (!roots.has(root)) roots.set(root, seq);
       }
-      for (const path of shapes) indexes.shapes.add(path, seq);
     }
   }
   const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
@@ -10469,8 +10508,7 @@ export const revisionsTouchedSince = (
   return {
     whole: false,
     roots,
-    newestMatching: (path, shallow) =>
-      newestPatchConflict(indexes, path, shallow) ?? undefined,
+    newestMatching: (path, shallow) => index.newestMatching(path, shallow),
   };
 };
 

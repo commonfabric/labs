@@ -499,7 +499,11 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(this.#space, piece);
+      const taken = runtime.scheduler.pieceCurrencySnapshot(
+        this.#space,
+        piece,
+        "store",
+      );
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>

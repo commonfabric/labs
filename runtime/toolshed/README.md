@@ -219,19 +219,27 @@ their form. A response without the field comes from a host that predates them,
 which refuses a create carrying either with `invalid-request` and has no
 `preview` route.
 
+An invitation may carry a `spaceKind` too: the kind its issuer says the space
+is, such as `fabrichat-room` or `loom`, so that the person opening it learns
+what they are joining before they can read the space. It is the issuer's claim
+as the names are, checked only for its form, a well-formed space kind of at most
+`preview.maxKindLength` (32) characters. A `preview` without `maxKindLength`
+comes from a host that predates the kind, which refuses a create carrying one
+with `invalid-request`. An invitation made with no kind shows none.
+
 `preview` takes `inviteId` and `code`, as `redeem` does, signed by any identity,
 and returns what the invitation shows before it is redeemed: `access`, the
-access it grants, and its `spaceName`, `issuerName` and `suggestedProfile` while
-the service holds them. A preview consumes no use, grants nothing, and records
-no receipt, so it may be repeated. For an identity without a receipt for the
-invitation, every reason it cannot be read — unknown, wrong code, expired,
-revoked, exhausted, or an issuer who no longer owns the space — is the one
-refusal `invite-unavailable`, so only the code tells such a caller whether the
-invitation exists. The receipt comes first, as on redemption: an identity
-holding one for the invitation is not checked against the code and needs no
-active row, so it previews with any well-formed code, including once the
-invitation is used up. Its preview reads the access, the names and the
-suggestion the service keeps beside the invitation, with the suggestion's
+access it grants, and its `spaceName`, `issuerName`, `spaceKind` and
+`suggestedProfile` while the service holds them. A preview consumes no use,
+grants nothing, and records no receipt, so it may be repeated. For an identity
+without a receipt for the invitation, every reason it cannot be read — unknown,
+wrong code, expired, revoked, exhausted, or an issuer who no longer owns the
+space — is the one refusal `invite-unavailable`, so only the code tells such a
+caller whether the invitation exists. The receipt comes first, as on redemption:
+an identity holding one for the invitation is not checked against the code and
+needs no active row, so it previews with any well-formed code, including once
+the invitation is used up. Its preview reads the access, the names, the kind and
+the suggestion the service keeps beside the invitation, with the suggestion's
 lifetime; revocation, expiry and an issuer who no longer owns the space still
 refuse it.
 
@@ -344,20 +352,21 @@ afterwards an ACL check can show at most that the DID is an owner, not that it
 issued the link. Like the space DID, it travels in the query, so it reaches the
 shell host's access logs. `issue` accepts a prepared request containing
 `inviteId`, `codeVerifier`, `access`, `ttlSeconds`, and optional `maxUses`,
-`suggestedProfile`, `spaceName` and `issuerName`. Retain the credentials before
-calling it so an uncertain response can be retried with the same ID. The
-convenience `create` accepts the same access/lifetime/limit/suggestion/name
-options and optional paired `inviteId` and `code`, and returns flat active
-metadata plus `code`. If the create request fails, `SpaceInviteCreateError`
-retains its credentials and original options in the frozen `retry` getter. Retry
-with `client.create(error.retry)` on the same client. The getter contains the
-bearer code: keep it private, and use it only to recover or retry this
-invitation. Ordinary error inspection and JSON serialization omit these
-credentials. The error preserves a structured refusal code; uncertain transport
-or response parsing failures use `create-outcome-unknown`. Validation failures
-before sending remain `SpaceInviteError` refusals. `redeem` and `preview` accept
-only `inviteId` and `code`, and `preview` always sends the signed HTTP request;
-`list` and `receipts` return arrays; `revoke` returns `{ "revoked": true }`.
+`suggestedProfile`, `spaceName`, `issuerName` and `spaceKind`. Retain the
+credentials before calling it so an uncertain response can be retried with the
+same ID. The convenience `create` accepts the same
+access/lifetime/limit/suggestion/name options and optional paired `inviteId` and
+`code`, and returns flat active metadata plus `code`. If the create request
+fails, `SpaceInviteCreateError` retains its credentials and original options in
+the frozen `retry` getter. Retry with `client.create(error.retry)` on the same
+client. The getter contains the bearer code: keep it private, and use it only to
+recover or retry this invitation. Ordinary error inspection and JSON
+serialization omit these credentials. The error preserves a structured refusal
+code; uncertain transport or response parsing failures use
+`create-outcome-unknown`. Validation failures before sending remain
+`SpaceInviteError` refusals. `redeem` and `preview` accept only `inviteId` and
+`code`, and `preview` always sends the signed HTTP request; `list` and
+`receipts` return arrays; `revoke` returns `{ "revoked": true }`.
 
 A space link names a space and grants nothing, so a member can say which space
 they mean without handing out access: it opens the space for someone who already

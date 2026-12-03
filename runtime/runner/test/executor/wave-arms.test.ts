@@ -128,6 +128,7 @@ const replicaHoldingNothing = (
   getDocument: () => undefined,
   hasPendingWrite: () => false,
   confirmedDocumentSeq: () => 0,
+  sealReads: () => undefined,
   ...extras,
 });
 
@@ -171,6 +172,7 @@ const emptyReplicas = (): (target: MemorySpace) => ISpaceReplica => {
               },
             }
           ),
+          rejectedLocally: () => false,
         };
       },
     });

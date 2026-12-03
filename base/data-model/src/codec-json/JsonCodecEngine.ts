@@ -8,7 +8,7 @@ import {
 } from "@/codec-common";
 import { JsonDecodeAct } from "./JsonDecodeAct.ts";
 import { JsonEncodeAct } from "./JsonEncodeAct.ts";
-import { seemsLikeEncoded } from "./wire-text.ts";
+import { parseWireText, seemsLikeEncoded } from "./wire-text.ts";
 import { CODEC, type LiveEnvironment } from "@/codec-interface/interface.ts";
 import { NullLiveEnvironment } from "@/codec-interface/NullLiveEnvironment.ts";
 import { ENCODING_PREFIX_TAG, type JsonCodecValue } from "./interface.ts";
@@ -32,7 +32,7 @@ import { createBaseJsonRegistry } from "./createBaseJsonRegistry.ts";
  * neither imports the other. Per-type encoding and decoding is delegated to
  * the `FabricCodec`s in the `CodecRegistry`.
  *
- * Three statics are public besides: `seemsLikeEncoded()`, and the
+ * The public statics include `seemsLikeEncoded()`, `assertSlotLimit()`, and the
  * `wrapEncodedValueForTesting()` / `unwrapEncodedValueForTesting()` pair
  * that lets a test build and take apart this format's tagged form without
  * reaching into the private wrapper.
@@ -156,6 +156,22 @@ export class JsonCodecEngine extends BaseCodecEngine<JsonCodecValue, string> {
    */
   static seemsLikeEncoded(value: string): boolean {
     return seemsLikeEncoded(value);
+  }
+
+  /**
+   * Checks the slot budget of a wire value without resolving its codecs.
+   * A transport expanding part of an already decoded message can charge the
+   * additional slots by checking its original text against the reduced limit.
+   */
+  static assertSlotLimit(encoded: string, limit: number): void {
+    if (
+      !seemsLikeEncoded(encoded) || !Number.isSafeInteger(limit) || limit < 0
+    ) {
+      throw new RangeError(
+        "Expected tagged JSON text and a nonnegative slot limit",
+      );
+    }
+    parseWireText(encoded.slice(ENCODING_PREFIX_TAG.length), true, limit);
   }
 
   /**

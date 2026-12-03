@@ -86,6 +86,7 @@ import type {
 import {
   isAclDocumentWriteRefusal,
   markScopedDefaultSeed,
+  requireWaveAcceptance,
   stageSpaceAccessChanges,
   stampWaveRunContext,
   WaveAccumulator,
@@ -2151,6 +2152,171 @@ describe("stage D seal-into-wave", () => {
     // drop rolled the overlay back — no stale-hash flip for later reads.
     expect(internalDoc.get()).toEqual({ inputHash: "new" });
     await lease.release();
+  });
+
+  /**
+   * Seals into a first wave a handler run that writes `y` and `w`, then into
+   * a second wave a run of `kind` that reads that pending `y` and writes `z`
+   * (or, given `writeFree`, writes nothing and still has the wave accept
+   * it), and, unless `rival` is false, has the first wave requeue its run
+   * over a rival commit to `w`. `y` is in the home space, or in another
+   * space, where the second run then writes nothing. Commits both waves and
+   * returns the second wave's outcome and what the store holds for `z`.
+   */
+  const commitBehindWithdrawnWrite = async (
+    kind: "event-handler" | "derivation",
+    ySpace: "home" | "foreign",
+    { rival = true, writeFree = false } = {},
+  ) => {
+    const foreign = ySpace === "home" ? space : (await Identity.fromPassphrase(
+      "wave read-only space, across waves",
+    )).did() as MemorySpace;
+    const engines = new Map<MemorySpace, Engine.Engine>([[space, engine]]);
+    if (ySpace === "foreign") {
+      const foreignEngine = await server.engineForSpace(foreign);
+      seedGenesisAcl(foreignEngine, foreign);
+      engines.set(foreign, foreignEngine);
+    }
+    const sink = () =>
+      new EngineWaveCommitSink({
+        engineFor: (s) => engines.get(s)!,
+        sessionId: executionLeaseHolder(`service:${space}`),
+      });
+    const lease = await liveLease();
+    const y = runtime.getCell<{ value: number }>(
+      foreign,
+      "wave-dep-y",
+      undefined,
+    );
+    const w = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-w",
+      undefined,
+    );
+    const z = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-z",
+      undefined,
+    );
+    const run = async (
+      context: Parameters<typeof stampWaveRunContext>[1],
+      body: (tx: IExtendedStorageTransaction) => void,
+    ) => {
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, context);
+      body(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+    };
+
+    const wave1 = newWave({ lease });
+    runtime.installSealDestination(wave1);
+    await run(
+      {
+        actionId: "handle-b",
+        kind: "event-handler",
+        eventId: "b",
+        acting: { user: "did:key:alice", session: "sess-1" },
+        capabilityRef: "cap:test-grant",
+      },
+      (tx) => {
+        tx.enableMultiSpaceWrites?.([foreign, space]);
+        y.withTx(tx).set({ value: 1 });
+        w.withTx(tx).set({ value: 1 });
+      },
+    );
+    runtime.clearSealDestination();
+    const wave2 = newWave({ lease });
+    runtime.installSealDestination(wave2);
+    await run(
+      kind === "event-handler"
+        ? { actionId: "handle-a", kind, eventId: "a" }
+        : { actionId: "derive-z", kind },
+      (tx) => {
+        const value = y.withTx(tx).get()!.value + 1;
+        if (writeFree) requireWaveAcceptance(tx);
+        else z.withTx(tx).set({ value });
+      },
+    );
+    runtime.clearSealDestination();
+
+    // A rival commit to `w` has the first wave requeue its run.
+    if (rival) {
+      Engine.applyCommit(engine, {
+        sessionId: "rival-session",
+        principal: "user:rival",
+        commit: {
+          localSeq: 1,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: w.getAsNormalizedFullLink().id,
+            value: { value: { value: 1000 } },
+          }],
+        },
+      });
+    }
+    const outcome1 = await wave1.commitWave(sink());
+    await wave1.settled();
+    expect(outcome1.requeuedEventIds).toEqual(rival ? ["b"] : []);
+
+    const outcome2 = await wave2.commitWave(sink());
+    await wave2.settled();
+    await lease.release();
+    return {
+      outcome: outcome2,
+      z: Engine.read(engine, { id: z.getAsNormalizedFullLink().id })?.value,
+    };
+  };
+
+  for (const ySpace of ["home", "foreign"] as const) {
+    const where = ySpace === "home" ? "" : ", in a space it writes nothing to,";
+
+    it(`requeues a handler run that read${where} the pending write of an earlier wave's run that wave requeued, rather than committing it`, async () => {
+      const { outcome, z } = await commitBehindWithdrawnWrite(
+        "event-handler",
+        ySpace,
+      );
+      expect(outcome.committedEventIds).toEqual([]);
+      expect(outcome.requeuedEventIds).toEqual(["a"]);
+      expect(z).toBeUndefined();
+    });
+
+    it(`drops a derivation that read${where} the pending write of an earlier wave's run that wave requeued, rather than committing it`, async () => {
+      const { outcome, z } = await commitBehindWithdrawnWrite(
+        "derivation",
+        ySpace,
+      );
+      expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+      expect(z).toBeUndefined();
+    });
+  }
+
+  it("commits a handler run that read, in a space it writes nothing to, the pending write of an earlier wave's run that wave committed", async () => {
+    const { outcome, z } = await commitBehindWithdrawnWrite(
+      "event-handler",
+      "foreign",
+      { rival: false },
+    );
+    expect(outcome.committedEventIds).toEqual(["a"]);
+    expect(z).toEqual({ value: 2 });
+  });
+
+  it("drops a derivation that wrote nothing and read, in a space it writes nothing to, the pending write of an earlier wave's run that wave requeued", async () => {
+    const { outcome } = await commitBehindWithdrawnWrite(
+      "derivation",
+      "foreign",
+      { writeFree: true },
+    );
+    expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+  });
+
+  it("commits a derivation that wrote nothing and read, in a space it writes nothing to, the pending write of an earlier wave's run that wave committed", async () => {
+    const { outcome } = await commitBehindWithdrawnWrite(
+      "derivation",
+      "foreign",
+      { rival: false, writeFree: true },
+    );
+    expect(outcome.dispositions[0]).toEqual({ kind: "committed" });
   });
 
   it("requeues a raced consequence (C8b) — never lost, never doubled across waves — and annotates + records its basis when it lands", async () => {

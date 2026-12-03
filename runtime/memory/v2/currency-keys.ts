@@ -40,6 +40,15 @@ export type CurrencyRecordOnlyField =
  */
 export const CURRENCY_PATH_DEPTH = 1;
 
+/** Adds one path at the depth the currency index holds, keyed by its pointer. */
+export const addCurrencyPath = (
+  paths: Map<string, string[]>,
+  path: readonly string[],
+): void => {
+  const head = path.slice(0, CURRENCY_PATH_DEPTH);
+  paths.set(encodePointer(head), head);
+};
+
 /**
  * `paths`, each read deep, cut to `CURRENCY_PATH_DEPTH` components, each
  * once.
@@ -48,10 +57,7 @@ export const cutCurrencyPaths = (
   paths: readonly (readonly string[])[],
 ): string[][] => {
   const cut = new Map<string, string[]>();
-  for (const path of paths) {
-    const head = path.slice(0, CURRENCY_PATH_DEPTH);
-    cut.set(encodePointer(head), head);
-  }
+  for (const path of paths) addCurrencyPath(cut, path);
   return [...cut.values()];
 };
 

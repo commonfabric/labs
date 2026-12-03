@@ -693,7 +693,7 @@ describe("space-invites", () => {
         maxTtlSeconds: 2592000,
         access: ["READ", "WRITE", "OWNER"],
         suggestedProfile: { maxNameLength: 128, maxPictureBytes: 65536 },
-        preview: { maxNameLength: 128 },
+        preview: { maxNameLength: 128, maxKindLength: 32 },
       });
       const preflight = await fetch(
         `${f.host}/api/spaces/${f.space}/invites/redeem`,
@@ -806,6 +806,24 @@ describe("space-invites", () => {
         outcome: "redeemed",
         suggestedProfile,
       });
+    } finally {
+      await f.close();
+    }
+  });
+  it("previews the kind an invitation names its space as over HTTP", async () => {
+    const f = await fixture();
+    try {
+      const invite = await f.client(f.owner).create({
+        access: "WRITE",
+        ttlSeconds: 60,
+        spaceKind: "fabrichat-room",
+      });
+      expect(
+        await f.client(f.guest).preview({
+          inviteId: invite.inviteId,
+          code: invite.code,
+        }),
+      ).toEqual({ access: "WRITE", spaceKind: "fabrichat-room" });
     } finally {
       await f.close();
     }
