@@ -70,7 +70,7 @@ describe("console/display-ceiling", () => {
         .toBe(false);
     });
 
-    it("returns `true` for the owner's prompt, released hits, and account data on a browsing run", () => {
+    it("returns `true` for a clause of alternatives one of which names the owner", () => {
       const site = "https://shop.test";
 
       expect(fits({

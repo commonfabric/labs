@@ -19,6 +19,7 @@ import { defaultDisplayCeiling } from "@commonfabric/runner/cfc/default-display-
 import {
   atomsOutsideCeiling,
   CFC_LABEL_READ_FAILED_ATOM,
+  clauseBearsReadFailedMarker,
 } from "@commonfabric/runner/cfc/observation";
 import { readConsumesEntry } from "@commonfabric/runner/cfc/observation-classes";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
@@ -124,7 +125,8 @@ export function integrityLabels(labelView: CfcLabelView): readonly CfcAtom[] {
  * one of its alternatives sits under the ceiling, so `anyOf(User(p), X)` fits
  * a ceiling naming `p`. Each clause still outside the ceiling gets a
  * last-chance check, as every clause does under no ceiling at all: the
- * read-failure marker is ungrantable, and author
+ * read-failure marker, in either its plain or its committed form, is
+ * ungrantable, and author
  * declassification and the caveat-kind allowance admit only bare atoms, which
  * a clause of alternatives never matches, except that declassifying one
  * alternative releases the clause. A render fits a label by this once the
@@ -141,11 +143,7 @@ export function confidentialityFitsPolicy(
     ? confidentiality
     : atomsOutsideCeiling(confidentiality, policy.maxConfidentiality);
   for (const clause of offending) {
-    if (
-      clauseAlternatives(clause).some((alternative) =>
-        deepEqual(alternative, CFC_LABEL_READ_FAILED_ATOM)
-      )
-    ) {
+    if (clauseBearsReadFailedMarker(clause)) {
       return false;
     }
     if (

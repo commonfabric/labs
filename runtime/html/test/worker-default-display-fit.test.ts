@@ -4,6 +4,7 @@ import {
   CFC_LABEL_READ_FAILED_ATOM,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
+import { hashStringOf } from "@commonfabric/data-model";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -105,6 +106,20 @@ describe("display-fit", () => {
         .toBe(true);
       expect(confidentialityFitsPolicy([
         { anyOf: [cfcAtom.user(owner), CFC_LABEL_READ_FAILED_ATOM] },
+      ], policy)).toBe(false);
+    });
+
+    it("returns `false` for a committed read-failed alternative, even declassified", () => {
+      const committedMarker = {
+        digestOf: hashStringOf(CFC_LABEL_READ_FAILED_ATOM),
+      };
+      const policy = {
+        declassifyConfidentiality: [committedMarker],
+        maxConfidentiality: [cfcAtom.user(owner)],
+      };
+
+      expect(confidentialityFitsPolicy([
+        { anyOf: [cfcAtom.user(someoneElse), committedMarker] },
       ], policy)).toBe(false);
     });
 
