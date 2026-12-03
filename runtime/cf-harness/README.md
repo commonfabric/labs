@@ -3238,12 +3238,13 @@ earlier `view_image` calls in the same run. Each ID names the exact pixels
 released by the sandbox and attached to the author's turn. Give the child a goal
 describing those frames and optional author-visible supporting text in
 `context`. It receives them on its first turn, has no tools and returns prose in
-`subagent.summary`. The harness checks the child's confidentiality against the
-author's prior observations and configured read ceiling before releasing the
-reply. An opaque or truncated image read supplies no frame. An image shown
-without a CFC receipt in observe or disabled mode is ineligible. The default
-profile still accepts a caller's `returnSchema` for closed choices such as focus
-and frame.
+`subagent.summary`. The harness checks the author's context against its
+configured read ceiling, with the caveat kinds its observation policy admits
+beside it, before sending the frames, and the child's confidentiality against
+the author's prior observations and that same bound before releasing the reply.
+An opaque or truncated image read supplies no frame. An image shown without a
+CFC receipt in observe or disabled mode is ineligible. The default profile still
+accepts a caller's `returnSchema` for closed choices such as focus and frame.
 
 The browser profile is the only path to the `browser` tool. The tool drives the
 host `agent-browser` CLI one structured action per call, while the parent still
@@ -3400,8 +3401,9 @@ A value reaches a page in one of two ways, and the host is told which:
   referent and passes on without reading, goes as a `handle-value`, and the host
   enters it and leaves it out of later snapshots, since no model that saw it
   chose it. An address one resolves to is opened the same way, and the host
-  reports that document by its origin alone. A referent labeled above the run's
-  read ceiling is refused.
+  reports that document by its origin alone. A referent whose label neither the
+  run's read ceiling nor its observation policy admits is refused; an admitted
+  one's label joins the session label.
 
 The host path resolves no handle to the owner's space: nothing yet holds such a
 value to the page it was meant for, so an address handle (`cfh:a:`) is refused
@@ -3428,15 +3430,16 @@ pixels a page wrote, which may carry instructions. Each successful result, a
 screenshot's included, enters the model's context under the unscreened
 prompt-injection caveat (`prompt-injection-risk-unscreened`), sourced to the
 page's origin, under any enforcement mode, and a run whose read ceiling does not
-admit it is told the action ran and given none of the page. A child's return
-brings the child's label into its parent's model context, as every child's does,
-so the caveat reaches the parent with whatever crosses — a scalar, a summary, a
+admit it, and whose observation policy does not admit that caveat's kind either,
+is told the action ran and given none of the page. A child's return brings the
+child's label into its parent's model context, as every child's does, so the
+caveat reaches the parent with whatever crosses — a scalar, a summary, a
 referent. A screenshot is labeled as the page's text is. Once a hand-off is
 sent, a page may show the owner's account, which no label describes, so a run
 under `enforce-explicit` or `enforce-strict` learns at most how the hand-off
-ended and on which origin, and nothing when its read ceiling withholds the page,
-refuses every action but another `handoff`, and observes nothing more of the
-page.
+ended and on which origin, and nothing when its read ceiling and observation
+policy withhold the page, refuses every action but another `handoff`, and
+observes nothing more of the page.
 
 A page can show what it was given back — in its text, its title, its address, or
 a screenshot, as given or changed. So the session keeps a label, the join of the
