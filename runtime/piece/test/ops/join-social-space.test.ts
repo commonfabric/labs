@@ -314,6 +314,40 @@ describe("join-social-space", () => {
       ]);
     });
 
+    it("joins with no profile, registering and listing none, for an addressed profile whose space's root is another space's document", async () => {
+      const space = await socialSpace("fabrichat-room");
+      // A real profile, in a space of its own, and a second space of the
+      // joiner's whose root links to that profile rather than holding one.
+      const listed = await createProfileThroughHome(runtime, "Grace");
+      const realProfile = runtime.getCellFromLink(listed);
+      await realProfile.sync();
+      const elsewhere = realProfile.resolveAsCell();
+      const named = await runtime.createSpace({});
+      const { error } = await runtime.editWithRetry((tx) => {
+        runtime.getSpaceCell(named).withTx(tx).key("defaultPattern").set(
+          elsewhere as never,
+        );
+      });
+      expect(error).toBeUndefined();
+      await runtime.storageManager.synced();
+      const joinerHome = await home();
+
+      const joined = await joinSocialSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+        "fabrichat-room",
+        named,
+      );
+
+      expect(joined).toEqual({ decision: "registered", listed: false });
+      const [registration] = await recorded(joinerHome, "registered");
+      expect(registration).toEqual(expect.objectContaining({ space }));
+      expect(registration).not.toHaveProperty("profile");
+      expect(await rosterOf(space)).toEqual([]);
+    });
+
     it("registers a Loom, having no chat manager accept it", async () => {
       const space = await socialSpace("loom");
       const joinerHome = await home();
