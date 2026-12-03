@@ -209,6 +209,45 @@ describe("custodyIngest", () => {
     }
   });
 
+  describe("a cell holding a write redirect", () => {
+    // Returns a cell in `space` whose stored value redirects writes to a cell
+    // in `targetSpace`, and that target cell.
+    async function redirecting(
+      targetSpace: ReturnType<Identity["did"]>,
+      name: string,
+    ) {
+      const target = runtime.getCell<{ token: string }>(targetSpace, name);
+      const cell = runtime.getCell<unknown>(space, `${name}-alias`);
+      const { error } = await runtime.editWithRetry((tx) => {
+        cell.withTx(tx).setRaw(target.getAsWriteRedirectLink());
+      });
+      if (error) throw error;
+      return { cell, target };
+    }
+
+    it("writes the cell the redirect names in the same space", async () => {
+      const { cell, target } = await redirecting(space, "same-space");
+
+      await durableSet(cell, { token: "abc" });
+
+      expect(target.get()).toEqual({ token: "abc" });
+    });
+
+    it("throws for a redirect into another space, writing nothing there", async () => {
+      const elsewhere = (await Identity.fromPassphrase("custody-elsewhere"))
+        .did();
+      const { cell, target } = await redirecting(elsewhere, "other-space");
+
+      await expect(durableSet(cell, { token: "abc" })).rejects.toMatchObject({
+        reason: new Error(
+          `A write to a cell in \`${space}\` lands in \`${elsewhere}\``,
+        ),
+      });
+      await runtime.storageManager.synced();
+      expect(target.get()).toBeUndefined();
+    });
+  });
+
   it("binds the mark digest to the appended element, and re-mint replaces", async () => {
     const cell = runtime.getCell<number[]>(space, "points");
     const id = cell.getAsNormalizedFullLink().id;

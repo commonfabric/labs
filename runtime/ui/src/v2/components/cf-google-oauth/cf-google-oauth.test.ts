@@ -2,16 +2,21 @@
 import { mount } from "../../test-utils/dom.ts";
 
 import { expect } from "@std/expect";
+import type { RuntimeClient } from "@commonfabric/runtime-client";
 
 import { createMockCellHandle } from "../../test-utils/mock-cell-handle.ts";
 import { type AuthData, CFGoogleOAuth } from "./index.ts";
 import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
-/** A mounted component whose auth cell holds `auth`. */
-function googleOAuth(auth: AuthData): Promise<CFGoogleOAuth> {
+/** A mounted component whose auth cell holds `auth`, sending through `runtime`. */
+function googleOAuth(
+  auth: AuthData,
+  runtime?: RuntimeClient,
+): Promise<CFGoogleOAuth> {
   const element = new CFGoogleOAuth();
   element.auth = createMockCellHandle(auth);
   element.scopes = ["email"];
+  element.runtime = runtime;
   return mount(element);
 }
 
@@ -21,10 +26,7 @@ function button(element: CFGoogleOAuth): HTMLButtonElement {
 }
 
 describe("CFGoogleOAuth", () => {
-  const originalFetch = globalThis.fetch;
-
   afterEach(() => {
-    globalThis.fetch = originalFetch;
     document.body.replaceChildren();
   });
 
@@ -48,21 +50,32 @@ describe("CFGoogleOAuth", () => {
   });
 
   it("starts the flow at Google's login endpoint when clicked", async () => {
-    const requests: { url: string; init?: RequestInit }[] = [];
+    const { promise: sent, resolve } = Promise.withResolvers<
+      { path: string; method?: string; body: string }
+    >();
     // The response never arrives, so the flow stops at the request.
-    globalThis.fetch = (input, init) => {
-      requests.push({ url: String(input), init });
-      return new Promise(() => {});
-    };
-    const element = await googleOAuth({});
+    const runtime = {
+      async fetchToolshed(
+        path: string,
+        options: { method?: string; content?: Blob } = {},
+      ) {
+        resolve({
+          path,
+          method: options.method,
+          body: await options.content?.text() ?? "",
+        });
+        return await new Promise<Response>(() => {});
+      },
+    } as unknown as RuntimeClient;
+    const element = await googleOAuth({}, runtime);
 
     button(element).click();
 
-    expect(requests.map(({ url, init }) => [url, init?.method])).toEqual([
-      ["/api/integrations/google-oauth/login", "POST"],
+    const { path, method, body } = await sent;
+    expect([path, method]).toEqual([
+      "/api/integrations/google-oauth/login",
+      "POST",
     ]);
-    expect(JSON.parse(String(requests[0].init?.body)).scopes).toEqual([
-      "email",
-    ]);
+    expect(JSON.parse(body).scopes).toEqual(["email"]);
   });
 });
