@@ -738,6 +738,14 @@ describe("social-space-membership", () => {
       });
     });
 
+    it("returns `profile-unavailable` for a space this runtime is refused", async () => {
+      const space = await runtime.createSpace({ owner: someoneElse as never });
+
+      expect(await profileAddressee(runtime, space)).toEqual({
+        refused: "profile-unavailable",
+      });
+    });
+
     it("returns `not-a-profile` for a space with no root", async () => {
       const space = await runtime.createSpace({});
 

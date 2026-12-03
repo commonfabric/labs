@@ -235,34 +235,37 @@ transport, against `principal`, and refuses anyone else with `not-addressee`
 (403 over HTTP) before it grants anything or records a receipt, so the access
 list, the receipts and the revision document stay as they were and the
 invitation stays open for its addressee. The check comes after the code's, the
-issuer's and the use count's, so only a holder of the code learns that an
-invitation is addressed to someone else. That `profile` represents `principal`
-is the issuer's claim, checked only for its form, as the names are; an issuer
-reads the pairing from the profile's label (`profileAddressee()` in
-`@commonfabric/piece/ops`, which `cf space invite create --for-profile` uses).
-An invitation that carries one admits one identity, so its `maxUses` is 1, and
-the addressee is held in the invitation's own row, so no admission outlives it.
-`list` returns it to the space's owners, the redeemer's receipt names it, and
-the addressee's preview names it, each until the invitation expires or is
-revoked, or its issuer is found to own the space no longer. `addressee: true` in
-the capability response says the service takes one. A response without the field
-comes from a host that refuses a create carrying one with `invalid-request`, so
-a client never falls back to an unaddressed invitation. An invitation made
-before invitations could be addressed, or made without an addressee, admits
-whoever holds its code, as it always has.
+issuer's and the use count's, so a caller learns that an invitation is addressed
+to someone else only by holding its code, or by owning the space and reading
+`list`. That `profile` represents `principal` is the issuer's claim, checked
+only for its form, as the names are; an issuer reads the pairing from the
+profile's label (`profileAddressee()` in `@commonfabric/piece/ops`, which
+`cf space invite create --for-profile` uses). An invitation that carries one
+admits one identity, so its `maxUses` is 1, and the addressee is held in the
+invitation's own row, so no admission outlives it. `list` returns it to the
+space's owners, the redeemer's receipt names it, and the addressee's preview
+names it, each until the invitation expires or is revoked, or its issuer is
+found to own the space no longer. `addressee: true` in the capability response
+says the service takes one. A response without the field comes from a host that
+refuses a create carrying one with `invalid-request`, so a client never falls
+back to an unaddressed invitation. An invitation made before invitations could
+be addressed, or made without an addressee, admits whoever holds its code, as it
+always has.
 
 `preview` takes `inviteId` and `code`, as `redeem` does, signed by any identity,
 and returns what the invitation shows before it is redeemed: `access`, the
 access it grants, and its `spaceName`, `issuerName`, `spaceKind`,
 `suggestedProfile` and `addressee` while the service holds them. An invitation
-addressed to a profile is previewed by its addressee alone: anyone else holding
-the right code is refused with `not-addressee`, which tells them it is not for
-them without saying whom it is for. A preview consumes no use, grants nothing,
-and records no receipt, so it may be repeated. For an identity without a receipt
-for the invitation, every reason it cannot be read — unknown, wrong code,
-expired, revoked, exhausted, or an issuer who no longer owns the space — is the
-one refusal `invite-unavailable`, so only the code tells such a caller whether
-the invitation exists. The receipt comes first, as on redemption: an identity
+addressed to a profile is previewed by its addressee alone: while the invitation
+can still be redeemed, anyone else holding the right code is refused with
+`not-addressee`, which tells them it is not for them without saying whom it is
+for, and once it cannot, they are refused `invite-unavailable` as for any
+invitation. A preview consumes no use, grants nothing, and records no receipt,
+so it may be repeated. For an identity without a receipt for the invitation,
+every reason it cannot be read — unknown, wrong code, expired, revoked,
+exhausted, or an issuer who no longer owns the space — is the one refusal
+`invite-unavailable`, so only the code tells such a caller whether the
+invitation exists. The receipt comes first, as on redemption: an identity
 holding one for the invitation is not checked against the code and needs no
 active row, so it previews with any well-formed code, including once the
 invitation is used up. Its preview reads the access, the names, the kind and the
