@@ -1,12 +1,6 @@
 import { expect } from "@std/expect";
-import {
-  type Board,
-  buildBoard,
-  type Runner,
-  type RunnersMessage,
-  RunPalette,
-  type Trouble,
-} from "../runner-board.ts";
+import { type Board, buildBoard, type Runner, type RunnersMessage, type Trouble } from "../runner-board.ts";
+import { RUN_PALETTES, RunColors } from "../run-colors.ts";
 import type { ActiveJob, JobNews, Outcome } from "../runner-jobs.ts";
 import { RUNNER_MAXIMUMS } from "../runner-maximums.ts";
 import {
@@ -182,9 +176,9 @@ const noOutcome = (): Outcome | undefined => undefined;
 
 // The color of run `runId` on `board`, as a view showing only it gives it.
 function runColor(board: Board, runId: string): string {
-  const palette = new RunPalette();
-  palette.update(board.runs);
-  return palette.color(runId);
+  const colors = new RunColors(RUN_PALETTES.dark);
+  colors.update(board.runs);
+  return colors.color(runId).color;
 }
 
 // A view of `elements` that moves what it shows unless `still`, and the
@@ -458,7 +452,7 @@ describe("runner-view", () => {
           const lines = [...elements.legend.querySelectorAll(".run")];
           expect(lines.map((line) => {
             const title = line.querySelector("a");
-            return [title?.href, title?.target, title?.rel, line.querySelector<HTMLElement>(".swatch")?.style.background];
+            return [title?.href, title?.target, title?.rel, line.querySelector<HTMLElement>(".swatch")?.style.backgroundColor];
           })).toEqual([
             ["https://github.com/acme/alpha/actions/runs/7", "_blank", "noopener", runColor(board, "7")],
             ["https://github.com/acme/beta/actions/runs/8", "_blank", "noopener", runColor(board, "8")],
@@ -619,8 +613,8 @@ describe("runner-view", () => {
             const [first, second] = outlines(elements.chrome);
             browser.frame();
             expect(shown(elements)).toEqual([
-              { x: first.x, y: first.y, r: 8, color: runColor(board, "7"), clip: null },
-              { x: second.x, y: second.y, r: 8, color: runColor(board, "8"), clip: null },
+              { x: first.x, y: first.y, r: 8, color: runColor(board, "7"), generation: 0, clip: null },
+              { x: second.x, y: second.y, r: 8, color: runColor(board, "8"), generation: 0, clip: null },
             ]);
             expect(browser.framesAsked).toBe(0);
           });
@@ -741,6 +735,10 @@ describe("runner-view", () => {
             expect([circle.x, circle.y, circle.color]).toEqual([ball.x, ball.y, ball.color]);
             expect(outlines(elements.effects).map(({ color }) => color)).toEqual([OUTCOME_COLORS.passed]);
             expect(signs(elements)).toEqual(["✓"]);
+            expect(effects(elements).flatMap((mark) => mark.kind === "outline" ? [[mark.text, mark.color]] : []))
+              .toEqual([["✓", ball.color]]);
+            expect(effects(elements).flatMap((mark) => mark.kind === "text" ? [mark.color] : []))
+              .toEqual([RunColors.ink(ball.color)]);
           });
 
           it("sends a job that failed off the board outlined in red with a cross, leaving a ring that spreads and fades where it ended", () => {

@@ -15,11 +15,8 @@ import {
   type Pool,
   poolTitle,
   remembersMore,
-  RUN_COLORS,
   type Runner,
-  RunPalette,
   runTitle,
-  stableHash,
   type Steadiness,
   steadyBoard,
   type Token,
@@ -179,7 +176,10 @@ describe("runner-board", () => {
 
   describe("abbreviateHashes()", () => {
     it("cuts each full commit hash to seven digits", () => {
+      const sha256 = `${SHA}${SHA.slice(0, 24)}`;
       expect(abbreviateHashes(`build ${SHA} and ${SHA}`)).toBe("build 0123456 and 0123456");
+      expect(abbreviateHashes(`build ${sha256}`)).toBe("build 0123456");
+      expect(abbreviateHashes(`build ${sha256.slice(1)}`)).toBe(`build ${sha256.slice(1)}`);
     });
 
     it("leaves alone what is not a whole hash", () => {
@@ -805,9 +805,9 @@ describe("runner-board", () => {
         ], macRunners());
 
         expect(built.runs).toEqual([
-          { id: "100", jobs: 2 },
-          { id: "50", jobs: 2 },
-          { id: "200", jobs: 1 },
+          { id: "100", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/100", jobs: 2 },
+          { id: "50", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/50", jobs: 2 },
+          { id: "200", title: "labs · CI on main @ 0123456", url: "https://github.com/acme/labs/actions/runs/200", jobs: 1 },
         ]);
       });
     });
@@ -1145,113 +1145,6 @@ describe("runner-board", () => {
       forgetBeyond(forgotten, board([]));
       expect(slotJobs(box(forgotten))).toEqual([9]);
       expect(box(kept).slots?.length).toBe(5);
-    });
-  });
-
-  describe("stableHash()", () => {
-    it("returns FNV-1a's 32-bit hash", () => {
-      expect(stableHash("")).toBe(0x811c9dc5);
-      expect(stableHash("a")).toBe(0xe40c292c);
-      expect(stableHash("foobar")).toBe(0xbf9cf968);
-    });
-  });
-
-  describe("RUN_COLORS", () => {
-    it("holds twenty-four different colors", () => {
-      expect(new Set(RUN_COLORS).size).toBe(24);
-      expect(RUN_COLORS.length).toBe(24);
-    });
-  });
-
-  describe("RunPalette", () => {
-    const STRONG = 12;
-    const preferred = (id: string) => stableHash(id) % STRONG;
-    const runs = (ids: readonly string[]) => ids.map((id) => ({ id, jobs: 1 }));
-    /** Two run IDs that hash to strong color `color`. */
-    const clashing = (color = 0): [string, string] => {
-      const ids: string[] = [];
-      for (let n = 1; ids.length < 2; n++) {
-        if (preferred(String(n)) === color) ids.push(String(n));
-      }
-      return [ids[0], ids[1]];
-    };
-
-    describe("instance members", () => {
-      describe("update()", () => {
-        it("gives a run the strong color its ID hashes to", () => {
-          const palette = new RunPalette();
-
-          palette.update(runs(["100"]));
-          expect(palette.color("100")).toBe(RUN_COLORS[preferred("100")]);
-        });
-
-        it("gives a run whose color another has the next strong color", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-
-          palette.update(runs([a, b]));
-          expect(palette.color(a)).toBe(RUN_COLORS[preferred(a)]);
-          expect(palette.color(b)).toBe(RUN_COLORS[(preferred(a) + 1) % STRONG]);
-        });
-
-        it("wraps round to the first strong color before taking a pale one", () => {
-          const [a, b] = clashing(STRONG - 1);
-          const palette = new RunPalette();
-
-          palette.update(runs([a, b]));
-          expect(palette.color(a)).toBe(RUN_COLORS[STRONG - 1]);
-          expect(palette.color(b)).toBe(RUN_COLORS[0]);
-        });
-
-        it("keeps a run's color while it stays on the board", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-          palette.update(runs([b]));
-
-          palette.update(runs([a, b]));
-          expect(palette.color(b)).toBe(RUN_COLORS[preferred(b)]);
-          expect(palette.color(a)).toBe(RUN_COLORS[(preferred(a) + 1) % STRONG]);
-        });
-
-        it("forgets runs no longer on the board, freeing their colors", () => {
-          const [a, b] = clashing();
-          const palette = new RunPalette();
-          palette.update(runs([a]));
-
-          palette.update(runs([b]));
-          expect(palette.color(b)).toBe(RUN_COLORS[preferred(b)]);
-        });
-
-        it("gives pale colors only once the strong ones are all in use", () => {
-          const ids = Array.from({ length: STRONG + 1 }, (_, n) => `run ${n}`);
-          const palette = new RunPalette();
-
-          palette.update(runs(ids.slice(0, STRONG)));
-          expect(new Set(ids.slice(0, STRONG).map((id) => palette.color(id))))
-            .toEqual(new Set(RUN_COLORS.slice(0, STRONG)));
-          palette.update(runs(ids));
-          expect(palette.color(ids[STRONG])).toBe(RUN_COLORS[STRONG]);
-        });
-
-        it("gives a run its strong color, shared, once every color is in use", () => {
-          const ids = Array.from({ length: RUN_COLORS.length + 1 }, (_, n) => `run ${n}`);
-          const palette = new RunPalette();
-
-          palette.update(runs(ids));
-          const last = ids[RUN_COLORS.length];
-          expect(palette.color(last)).toBe(RUN_COLORS[preferred(last)]);
-          expect(new Set(ids.slice(0, -1).map((id) => palette.color(id))).size)
-            .toBe(RUN_COLORS.length);
-        });
-      });
-
-      describe("color()", () => {
-        it("returns the color a run's ID hashes to among all of them for a run it has not been given", () => {
-          expect(new RunPalette().color("100")).toBe(
-            RUN_COLORS[stableHash("100") % RUN_COLORS.length],
-          );
-        });
-      });
     });
   });
 });

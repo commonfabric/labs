@@ -9,6 +9,7 @@ import type { MeasureText } from "./runner-layout.ts";
 import * as runnerPhysics from "./runner-physics.ts";
 import type { Motion } from "./runner-physics.ts";
 import * as runnerView from "./runner-view.ts";
+import * as runColors from "./run-colors.ts";
 import { LIVE_PAGE_BADGE, LIVE_PAGE_STYLES } from "./live-page.ts";
 import { runnersPage, runnersScript } from "./runners-page.ts";
 import { RUNNERS_KEY_PATH, RUNNERS_SOCKET_PATH } from "./runners-paths.ts";
@@ -25,9 +26,9 @@ const {
   newSteadiness,
   remembersMore,
   runTitle,
-  RunPalette,
   steadyBoard,
 } = runnerBoard;
+const { RUN_PALETTES, RunColors } = runColors;
 const { BallRenderer } = runnerGl;
 const { JobTracker } = runnerJobs;
 const { boxCount, layoutBoard } = runnerLayout;
@@ -55,8 +56,8 @@ interface ScriptCopies {
   leaveStep: typeof leaveStep;
   newSteadiness: typeof newSteadiness;
   remembersMore: typeof remembersMore;
+  RunColors: typeof RunColors;
   RunnersView: typeof RunnersView;
-  RunPalette: typeof RunPalette;
   runTitle: typeof runTitle;
   startLeaving: typeof startLeaving;
   steadyBoard: typeof steadyBoard;
@@ -101,7 +102,7 @@ function evaluate(script: string, fetch: Fetch = unavailable, WebSocket: SocketC
 return {
   abbreviateHashes, BallRenderer, boardTokens, boxCount, buildBoard, followRunners, forgetBeyond,
   heapDiameter, HeapWorld, JobTracker, layoutBoard, leaveStep, newSteadiness, openSocket, remembersMore,
-  RunnersView, RunPalette, runTitle, startLeaving, steadyBoard, steerStep,
+  RunColors, RunnersView, runTitle, startLeaving, steadyBoard, steerStep,
 };
 }`,
   );
@@ -116,6 +117,7 @@ const EXPORTED = Object.keys({
   ...runnerLayout,
   ...runnerPhysics,
   ...runnerView,
+  ...runColors,
 });
 
 /**
@@ -148,8 +150,8 @@ const ORIGINALS: ScriptCopies = {
   leaveStep,
   newSteadiness,
   remembersMore,
+  RunColors,
   RunnersView,
-  RunPalette,
   runTitle,
   startLeaving,
   steadyBoard,
@@ -237,7 +239,7 @@ function exercise(use: ScriptCopies) {
   const memory = use.newSteadiness();
   const first = board();
   const steadied = use.steadyBoard(first, memory);
-  const palette = new use.RunPalette();
+  const palette = new use.RunColors(RUN_PALETTES.dark);
   palette.update(steadied.runs);
   const layout = use.layoutBoard(steadied, 780, 600, 16, measure);
 
