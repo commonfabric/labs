@@ -353,4 +353,39 @@ describe("commitStandingShare", () => {
       await fixture.dispose();
     }
   });
+
+  it("tells a host to retry when another run changed the sheet first", async () => {
+    const fixture = setup();
+    try {
+      const runs = await Promise.allSettled(
+        ["mail", "calendar"].map((shareId) =>
+          commitStandingShare(fixture.runtimeFor(owner), {
+            space: loom,
+            shareId,
+            value: { rows: [shareId] },
+            sourceLabel: rowLabel,
+          })
+        ),
+      );
+      for (const run of runs) {
+        if (run.status === "rejected") {
+          expect(run.reason).toMatchObject({ reason: "commit-conflict" });
+        }
+      }
+      expect(runs.some((run) => run.status === "fulfilled")).toBe(true);
+      await fixture.storage.synced();
+      const sheet = await fixture.memberReads() as {
+        shares: Record<string, unknown>;
+      };
+      // No run is lost silently: each share either landed or its run was
+      // told to retry.
+      for (const [index, shareId] of ["mail", "calendar"].entries()) {
+        if (runs[index].status === "fulfilled") {
+          expect(sheet.shares[shareId]).toEqual({ rows: [shareId] });
+        }
+      }
+    } finally {
+      await fixture.dispose();
+    }
+  });
 });

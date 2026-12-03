@@ -21,6 +21,7 @@ import type { NormalizedFullLink } from "../link-utils.ts";
 import type { Runtime } from "../runtime.ts";
 import type { IExtendedStorageTransaction } from "../storage/interface.ts";
 import { internalVerifierRead } from "../storage/reactivity-log.ts";
+import { isRetryableCommitRejection } from "../storage/rejection.ts";
 import { setCfcImplementationIdentity } from "../storage/extended-storage-transaction.ts";
 import { droppedStoredClaim } from "./claim-preservation.ts";
 import { normalizeClause } from "./clause.ts";
@@ -69,10 +70,12 @@ export type StandingShareRefusal =
   /** An address derived from the actor holds a locked sheet naming another. */
   | "foreign-sheet"
   /**
-   * The store refused the write. Another run may have changed the sheet
-   * first, so a host retries from a fresh read; the cause says which.
+   * The store could not apply the write as it stands, typically because
+   * another run changed the sheet first: retry from a fresh read.
    */
-  | "commit-failed";
+  | "commit-conflict"
+  /** The store refused the write for good; retrying will not land it. */
+  | "commit-refused";
 
 /** A refusal from {@link commitStandingShare}, with its reason. */
 export class StandingShareError extends Error {
@@ -345,7 +348,9 @@ export async function commitStandingShare(
     const result = await tx.commit().settled;
     if (result.error) {
       throw new StandingShareError(
-        "commit-failed",
+        isRetryableCommitRejection(result.error)
+          ? "commit-conflict"
+          : "commit-refused",
         `Standing share failed: ${result.error.message}`,
         { cause: result.error },
       );
