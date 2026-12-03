@@ -197,9 +197,9 @@ it — and drop the real owner in the same commit — after which they pass the
 narrow predicate as a legitimate, explicit owner. Such a grant outlives the
 narrowing that stopped new ones.
 
-Minting creates a **durable capability that outlives the ACL state that
-authorized it**, so this deserves a stated precondition rather than a testing
-footnote:
+Minting creates a **durable capability that works for as long as the
+minter's `OWNER` grant stands**, however that grant was obtained, so this
+deserves a stated precondition rather than a testing footnote:
 
 > Self-serve minting is safe only on deployments where space keys are not
 > derivable from public inputs. Where they are, the mint endpoint inherits a
@@ -208,10 +208,9 @@ footnote:
 Space keys are random now, and the control plane is mounted on every
 deployment. What the footnote warns of is a planted OWNER grant on a legacy
 named space, and such a grant already carries every power over the space
-that mint confers; what mint adds is a channel that outlives the grant's
-removal, which the channel's hard expiry bounds, the space's current owner
-can end by listing and revoking foreign channels, and an operator can end
-for every channel at once with `deno task retire-ingest-channels`. A
+that mint confers; what mint adds is a channel that works for as long as
+the grant stands, which removing the grant ends, and which an operator can
+end for every channel at once with `deno task retire-ingest-channels`. A
 deployment that anyone outside its operators could reach while keys were
 derivable reviews its space ACLs and retires existing channels the same way.
 
@@ -741,19 +740,16 @@ straight around the bound built to stop it.
   rather than 502. Safe, and the wrong sentence: someone debugging an outage
   will be told they lack a grant they in fact hold. Every other verb reaches
   storage outside that guard and does return 502.
-- **TOCTOU: the ACL is checked at mint, and the token outlives a later grant
-  removal.** Two things bound the window rather than close it. Every credential
+- **The ACL is checked at mint and again on every write.** A POST through a
+  channel whose owner no longer holds an explicit `OWNER` grant on its space
+  is refused with 403, and a Gmail notification skips such a channel
+  (`checkChannelOwner()` in `ingest.utils.ts`); the check reads the space's
+  ACL from the memory server on each write. A deployment that cannot read or
+  write the space answers 502, which a device retries, rather than 403. A user
+  narrowing their own ACL also stops their own beacon. Every credential also
   carries an expiry — `ttlDays` is optional on the wire but never absent at
-  rest, so there is no path to an unbounded token. And revocation is reachable
-  by the party entitled to it: `cf ingest ls --space <space>` lists every
-  channel targeting a space the caller currently owns, whoever minted it, so an
-  owner can find and revoke a channel minted by someone whose grant has since
-  been removed.
-
-  Binding data-plane acceptance to the current ACL on every POST would close
-  the window instead of bounding it. A lazy re-check on the per-POST last-seen
-  bump would do it at no hot-path cost. A user narrowing their own ACL would
-  then also stop their own beacon.
+  rest — which bounds a channel that names no owner, as one the operator
+  provisions does. Re-provisioning a minted channel keeps its owner.
 - **Marks cannot name the channel that produced them.** `custodyIngest` is
   passed `{ channel: registration.space, audience: registration.installId }`
   (`ingest.utils.ts:286-289`), while `VouchedChannel.channel` is documented as

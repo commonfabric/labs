@@ -1,12 +1,12 @@
 import {
   type Cell,
   cellRuntime,
-  getTransactionWrittenSpaces,
   type IExtendedStorageTransaction,
 } from "@commonfabric/runner";
 import { stampExternalIngest } from "@commonfabric/runner/cfc";
 import { sha256 } from "@commonfabric/content-hash";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
+import { assertWritesConfinedTo } from "@/lib/space-authority.ts";
 
 /**
  * The one durable-write path for the fabric's external-ingest edges. An outside
@@ -90,13 +90,7 @@ const durableEdit = async <T, W>(
   const { ok, error } = await cellRuntime(cell).editWithRetry(
     (tx: IExtendedStorageTransaction): W => {
       const written = mutate(cell.withTx(tx));
-      for (const space of getTransactionWrittenSpaces(tx)) {
-        if (space !== link.space) {
-          throw new Error(
-            `A write to a cell in \`${link.space}\` lands in \`${space}\``,
-          );
-        }
-      }
+      assertWritesConfinedTo(tx, link.space);
       if (channel !== undefined && wrote(written)) {
         stampExternalIngest(tx, {
           channel: channel.channel,

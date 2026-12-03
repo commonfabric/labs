@@ -2,6 +2,10 @@ import { getLogger } from "@commonfabric/logger";
 import { sha256 } from "@/lib/sha2.ts";
 import { identity } from "@/lib/identity.ts";
 import {
+  assertWritesConfinedTo,
+  WriteOutsideSpaceError,
+} from "@/lib/space-authority.ts";
+import {
   type Cell,
   cellRuntime,
   type IExtendedStorageTransaction,
@@ -28,7 +32,17 @@ export interface WebhookRegistration {
   name: string;
   cellLink: string;
   secretHash: string;
+
+  /** The space the webhook delivers to. */
   createdBy: string;
+
+  /**
+   * The verified DID that created the webhook, whose write grant on
+   * `createdBy` each delivery checks again. Absent on every webhook made
+   * before registrations recorded it, which no delivery admits.
+   */
+  creator?: string;
+
   createdAt: string;
   enabled: boolean;
 }
@@ -171,13 +185,17 @@ export async function deleteRegistration(
   await writeServiceCell(runtime, entityId, null);
 }
 
-// Write URL+secret to a pattern's confidential config cell
+/**
+ * Writes the URL and secret to a pattern's confidential config cell, and
+ * returns whether it did: it writes nothing where links stored in the cell
+ * lead the write out of the space `cellLink` names.
+ */
 export async function writeConfidentialConfig(
   runtime: Runtime,
   cellLink: string,
   url: string,
   secret: string,
-): Promise<void> {
+): Promise<boolean> {
   const parsedCellLink = parseCellLink(cellLink);
   let cell = runtime.getCellFromLink(parsedCellLink);
   if (!cell.schema) cell = cell.asSchema(WebhookConfigSchema);
@@ -185,9 +203,46 @@ export async function writeConfidentialConfig(
   await runtime.storageManager.synced();
 
   const { error } = await cellRuntime(cell).editWithRetry((tx) => {
+    // Staged in every space it reaches, so that the check below, not the
+    // transaction's refusal of a second space, decides; nothing it staged
+    // outside the space commits.
+    tx.enableMultiSpaceWrites?.();
     cell.withTx(tx).set({ url, secret });
+    assertWritesConfinedTo(tx, cell.space);
   });
+  if (
+    error?.name === "StorageTransactionAborted" &&
+    error.reason instanceof WriteOutsideSpaceError
+  ) {
+    return false;
+  }
   if (error) throw error;
+  return true;
+}
+
+/**
+ * Helper for `sendToStream()`, which sends to `stream` in `tx` through `send`
+ * and throws unless the send stays in the space `stream` names: the cell it
+ * addresses, where a queued event goes, and every space it writes, as a send
+ * that finds no stream at that cell writes its payload as a value. Read
+ * through the transaction that sends, the links join its reads, so a link that
+ * changes before the commit fails the commit rather than escaping the check.
+ *
+ * @throws WriteOutsideSpaceError when the send leaves the space.
+ */
+function sendConfined(
+  stream: Cell<unknown>,
+  tx: IExtendedStorageTransaction,
+  send: () => void,
+): void {
+  const target = stream.withTx(tx).resolveAsCell();
+  if (target.space !== stream.space) {
+    throw new WriteOutsideSpaceError(
+      `A send to a stream in \`${stream.space}\` reaches \`${target.space}\`.`,
+    );
+  }
+  send();
+  assertWritesConfinedTo(tx, stream.space);
 }
 
 // Per-space index of webhook IDs in toolshed's service space (for admin list)
@@ -293,9 +348,9 @@ export async function sendToStream(
   if (runtime.experimental.serverExecution !== true) {
     // OFF arm: byte-for-byte today's behavior — the outer tx's commit
     // is the acknowledgment.
-    const { error } = await cellRuntime(streamCell).editWithRetry((tx) => {
-      streamCell.withTx(tx).send(payload);
-    });
+    const { error } = await cellRuntime(streamCell).editWithRetry((tx) =>
+      sendConfined(streamCell, tx, () => streamCell.withTx(tx).send(payload))
+    );
     if (error) throw error;
     return;
   }
@@ -310,9 +365,13 @@ export async function sendToStream(
   // delivery beats a false 200 under at-least-once webhook semantics).
   const settled = new Promise<IExtendedStorageTransaction>(
     (resolve, reject) => {
-      cellRuntime(streamCell).editWithRetry((tx) => {
-        sendEvent(streamCell.withTx(tx), payload, resolve);
-      }).then(({ error }) => {
+      cellRuntime(streamCell).editWithRetry((tx) =>
+        sendConfined(
+          streamCell,
+          tx,
+          () => sendEvent(streamCell.withTx(tx), payload, resolve),
+        )
+      ).then(({ error }) => {
         if (error) reject(error);
       }, reject);
     },

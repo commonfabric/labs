@@ -8,9 +8,8 @@
 import { mount } from "../../test-utils/dom.ts";
 
 import { expect } from "@std/expect";
-import { type Stub, stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
-import type { CellHandle } from "@commonfabric/runtime-client";
+import type { CellHandle, RuntimeClient } from "@commonfabric/runtime-client";
 import {
   afterEach,
   beforeEach,
@@ -70,32 +69,37 @@ describe("cf-webhook", () => {
     };
 
     let time: FakeTime;
-    let fetched: Array<{ url: string; init?: RequestInit }>;
-    let respond: (url: string) => Promise<Response>;
-    let fetchStub: Stub;
+    let fetched: Array<
+      { path: string; options: { method?: string; content?: Blob } }
+    >;
+    let respond: (path: string) => Promise<Response>;
+
+    /** A runtime whose requests `respond` answers. */
+    const runtime = {
+      fetchToolshed(
+        path: string,
+        options: { method?: string; content?: Blob } = {},
+      ) {
+        fetched.push({ path, options });
+        return respond(path);
+      },
+    } as unknown as RuntimeClient;
 
     beforeEach(() => {
       time = new FakeTime();
       fetched = [];
       respond = () => Promise.resolve(Response.json({}));
-      fetchStub = stub(
-        globalThis,
-        "fetch",
-        (input: string | URL | Request, init?: RequestInit) => {
-          const url = String(input);
-          fetched.push({ url, init });
-          return respond(url);
-        },
-      );
     });
 
     afterEach(() => {
       document.body.replaceChildren();
-      fetchStub.restore();
       time.restore();
     });
 
-    /** A webhook named `name`, with the inbox and configuration given. */
+    /**
+     * A webhook named `name`, with the inbox, configuration, and runtime
+     * given.
+     */
     async function webhookWith(
       config: CellHandle<WebhookConfig | null> | undefined,
       name = "Push events",
@@ -103,11 +107,13 @@ describe("cf-webhook", () => {
         undefined,
         { id: "of:inbox", space: "did:key:space" },
       ),
+      withRuntime = true,
     ) {
       const element = new CFWebhook();
       element.name = name;
       if (inbox) element.inbox = inbox;
       if (config) element.config = config;
+      if (withRuntime) element.runtime = runtime;
       return await mount(element);
     }
 
@@ -216,9 +222,10 @@ describe("cf-webhook", () => {
         expect(text(element)).toBe("Creating...");
         expect(button(element).hasAttribute("disabled")).toBe(true);
         expect(fetched).toHaveLength(1);
-        expect(fetched[0].url).toBe("/api/webhooks");
-        expect(fetched[0].init?.method).toBe("POST");
-        expect(JSON.parse(String(fetched[0].init?.body))).toEqual({
+        expect(fetched[0].path).toBe("/api/webhooks");
+        expect(fetched[0].options.method).toBe("POST");
+        expect(fetched[0].options.content?.type).toBe("application/json");
+        expect(JSON.parse(await fetched[0].options.content!.text())).toEqual({
           name: "Push events",
           cellLink: inbox.toWireString(),
           confidentialCellLink: config.toWireString(),
@@ -251,6 +258,19 @@ describe("cf-webhook", () => {
         expect(alert(element)).toBe(
           "Missing required properties: name, inbox, config",
         );
+        expect(fetched).toEqual([]);
+      });
+
+      it("shows that it has no runtime, and sends nothing, without one", async () => {
+        const element = await webhookWith(
+          createMockCellHandle<WebhookConfig | null>(null),
+          "Push events",
+          undefined,
+          false,
+        );
+        button(element).click();
+        await element.updateComplete;
+        expect(alert(element)).toBe("No runtime to send the request with");
         expect(fetched).toEqual([]);
       });
 
@@ -291,7 +311,7 @@ describe("cf-webhook", () => {
     });
 
     describe("Delete", () => {
-      it("unregisters the webhook in the inbox's space, then clears the configuration", async () => {
+      it("unregisters the webhook, then clears the configuration", async () => {
         const config = createMockCellHandle<WebhookConfig | null>(CONFIG);
         const element = await webhookWith(config);
         let answer!: (response: Response) => void;
@@ -301,10 +321,8 @@ describe("cf-webhook", () => {
         await element.updateComplete;
         expect(button(element).textContent?.trim()).toBe("...");
         expect(fetched).toHaveLength(1);
-        expect(fetched[0].url).toBe(
-          "/api/webhooks/wh_1?space=did%3Akey%3Aspace",
-        );
-        expect(fetched[0].init?.method).toBe("DELETE");
+        expect(fetched[0].path).toBe("/api/webhooks/wh_1");
+        expect(fetched[0].options.method).toBe("DELETE");
         expect(writesSent(config)).toEqual([]);
 
         answer(Response.json({}));
@@ -326,9 +344,25 @@ describe("cf-webhook", () => {
         );
         button(element).click();
         await answered(element);
-        expect(fetched.map((request) => request.url)).toEqual([
-          "/api/webhooks/wh_2?space=",
+        expect(fetched.map((request) => request.path)).toEqual([
+          "/api/webhooks/wh_2",
         ]);
+      });
+
+      it("shows that it has no runtime, sends nothing, and keeps the configuration, without one", async () => {
+        const config = createMockCellHandle<WebhookConfig | null>(CONFIG);
+        const element = await webhookWith(
+          config,
+          "Push events",
+          undefined,
+          false,
+        );
+        button(element).click();
+        await answered(element);
+        expect(alert(element)).toBe("No runtime to send the request with");
+        expect(fetched).toEqual([]);
+        expect(writesSent(config)).toEqual([]);
+        expect(button(element).textContent?.trim()).toBe("Delete");
       });
 
       it("sends nothing for a URL with no id at its end", async () => {

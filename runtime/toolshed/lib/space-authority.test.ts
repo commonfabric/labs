@@ -264,6 +264,28 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
     );
   });
 
+  it("returns `acl-unreadable` for a hosted ACL read that fails, and refuses a malformed one as `not-owner`", async () => {
+    const failing = {
+      ...deps(),
+      readAcl: () => Promise.reject(new Error("disk unavailable")),
+    };
+    const malformed = {
+      ...deps(),
+      readAcl: () => Promise.resolve({ [alice.did()]: "SOVEREIGN" }),
+    };
+
+    for (const check of [authorizeSpaceWriter, authorizeSpaceOwner]) {
+      expect(await check(failing, space, alice.did())).toMatchObject({
+        ok: false,
+        kind: "acl-unreadable",
+      });
+      expect(await check(malformed, space, alice.did())).toMatchObject({
+        ok: false,
+        kind: "not-owner",
+      });
+    }
+  });
+
   it("authorizes private-space writers from the hosted ACL without granting the process access", async () => {
     const writer = await Identity.fromPassphrase(
       "space-authority-private-writer",

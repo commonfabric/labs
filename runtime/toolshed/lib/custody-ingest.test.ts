@@ -21,6 +21,7 @@ import {
   TestStorageManager,
 } from "@/test/support/memory-acl.ts";
 import { storedLabelEntries } from "../../runner/test/cfc-stored-labels.ts";
+import { WriteOutsideSpaceError } from "./space-authority.ts";
 
 const channel: VouchedChannel = {
   channel: "did:key:test-channel",
@@ -238,10 +239,15 @@ describe("custodyIngest", () => {
         .did();
       const { cell, target } = await redirecting(elsewhere, "other-space");
 
-      await expect(durableSet(cell, { token: "abc" })).rejects.toMatchObject({
-        reason: new Error(
-          `A write to a cell in \`${space}\` lands in \`${elsewhere}\``,
-        ),
+      const written = durableSet(cell, { token: "abc" });
+      await expect(written).rejects.toMatchObject({
+        reason: expect.any(WriteOutsideSpaceError),
+      });
+      await expect(written).rejects.toMatchObject({
+        reason: {
+          message:
+            `A write to a cell in \`${space}\` lands in \`${elsewhere}\`.`,
+        },
       });
       await runtime.storageManager.synced();
       expect(target.get()).toBeUndefined();

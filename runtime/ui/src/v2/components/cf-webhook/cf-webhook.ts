@@ -1,13 +1,23 @@
 import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
-import { CellHandle, CellReadRefusedError } from "@commonfabric/runtime-client";
+import {
+  CellHandle,
+  CellReadRefusedError,
+  type RuntimeClient,
+} from "@commonfabric/runtime-client";
+import { consume } from "@lit/context";
 import { css, html } from "lit";
+import { property } from "lit/decorators.js";
 
 import { BaseElement } from "../../core/base-element.ts";
+import { runtimeContext } from "../../runtime-context.ts";
 
 import "../cf-button/index.ts";
 import "../cf-secret-viewer/index.ts";
 
 // Design spec: docs/specs/webhook-ingress/README.md
+
+/** The error shown where no runtime is there to send a request. */
+const NO_RUNTIME_MESSAGE = "No runtime to send the request with";
 
 export interface WebhookConfig {
   url: string;
@@ -18,7 +28,9 @@ export interface WebhookConfig {
  * CFWebhook - Webhook integration component
  *
  * Creates and manages a webhook endpoint. The component handles all API
- * interaction internally — patterns never call /api/webhooks directly.
+ * interaction internally — patterns never call /api/webhooks directly. The
+ * runtime signs its requests as the user, whose grant on the cells' space
+ * the server checks.
  * Follows the same model as cf-google-oauth: the pattern passes a cell
  * handle, the component manages the lifecycle.
  *
@@ -60,6 +72,11 @@ export class CFWebhook extends BaseElement {
    * known, so nothing is offered in its place, and it can be read again.
    */
   declare _readFailed: boolean;
+
+  /** The runtime that signs and sends the webhook requests. */
+  @consume({ context: runtimeContext, subscribe: true })
+  @property({ attribute: false })
+  accessor runtime: RuntimeClient | undefined = undefined;
 
   /** The configuration whose changes redraw the element, while connected. */
   #followed:
@@ -141,6 +158,10 @@ export class CFWebhook extends BaseElement {
       this._error = "Missing required properties: name, inbox, config";
       return;
     }
+    if (!this.runtime) {
+      this._error = NO_RUNTIME_MESSAGE;
+      return;
+    }
 
     this._isLoading = true;
     this._error = "";
@@ -149,14 +170,11 @@ export class CFWebhook extends BaseElement {
       const cellLink = this.inbox.toWireString();
       const confidentialCellLink = this.config.toWireString();
 
-      const response = await fetch("/api/webhooks", {
+      const response = await this.runtime.fetchToolshed("/api/webhooks", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: this.name,
-          cellLink,
-          confidentialCellLink,
-        }),
+        content: new Blob([
+          JSON.stringify({ name: this.name, cellLink, confidentialCellLink }),
+        ], { type: "application/json" }),
       });
 
       if (!response.ok) {
@@ -180,6 +198,10 @@ export class CFWebhook extends BaseElement {
 
     const configData = this._getConfig();
     if (!configData?.url) return;
+    if (!this.runtime) {
+      this._error = NO_RUNTIME_MESSAGE;
+      return;
+    }
 
     // Extract webhook ID from the config URL (format: .../api/webhooks/{id})
     let webhookId: string | undefined;
@@ -194,12 +216,8 @@ export class CFWebhook extends BaseElement {
     this._error = "";
 
     try {
-      // Space DID from the inbox handle, for ownership verification.
-      const space = this.inbox?.space() ?? "";
-      const params = new URLSearchParams({ space });
-
-      const response = await fetch(
-        `/api/webhooks/${webhookId}?${params}`,
+      const response = await this.runtime.fetchToolshed(
+        `/api/webhooks/${encodeURIComponent(webhookId)}`,
         { method: "DELETE" },
       );
 

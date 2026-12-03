@@ -76,6 +76,9 @@ describe("oauth2-common", () => {
   /** Runs when the route reads the ACL of a space other than the signer's. */
   let onReadingAclElsewhere: () => Promise<void>;
 
+  /** Runs when the route reads the ACL of the signer's space. */
+  let onReadingAcl: () => Promise<void>;
+
   /** The cookie the browser of the test holds, as a `Cookie` header value. */
   let browser: string | undefined;
   let storageManager: ReturnType<typeof StorageManager.emulate>;
@@ -90,6 +93,7 @@ describe("oauth2-common", () => {
     acl = { [signer.did()]: "OWNER" };
     grantsElsewhere = {};
     onReadingAclElsewhere = () => Promise.resolve();
+    onReadingAcl = () => Promise.resolve();
     browser = undefined;
     storageManager = StorageManager.emulate({ as: signer });
     runtime = new Runtime({
@@ -139,7 +143,10 @@ describe("oauth2-common", () => {
         operatorDid: operator.did(),
         serviceDids: ["did:key:z6MkServiceDidForOAuthTests"],
         readAcl: async (space) => {
-          if (space === signer.did()) return acl;
+          if (space === signer.did()) {
+            await onReadingAcl();
+            return acl;
+          }
           await onReadingAclElsewhere();
           return { [space]: "OWNER", ...grantsElsewhere };
         },
@@ -351,6 +358,35 @@ describe("oauth2-common", () => {
         error: NOT_AUTH_CELL_WRITER_MESSAGE,
       });
       expect(admitted.status).toBe(200);
+    });
+
+    it("returns a 503 from login, refresh, and logout when the auth cell's space's ACL cannot be read", async () => {
+      const router = await routerFor({});
+      const { authCellId } = newAuthCell();
+      onReadingAcl = () => Promise.reject(new Error("disk unavailable"));
+
+      for (const action of ["login", "refresh", "logout"]) {
+        const response = await post(router, action, { authCellId });
+
+        expect(response.status).toBe(503);
+        expect((await response.json()).error).toBe(
+          "Could not read the space's ACL. Try again.",
+        );
+      }
+    });
+
+    it("returns a 503 when the ACL of the space the auth cell's link leads into cannot be read", async () => {
+      const router = await routerFor({});
+      grantsElsewhere = { [signer.did()]: "WRITE" };
+      const elsewhere = await cellElsewhere({});
+      const { cell, authCellId } = newAuthCell();
+      await storeRaw(cell, elsewhere.getAsWriteRedirectLink());
+      onReadingAclElsewhere = () =>
+        Promise.reject(new Error("disk unavailable"));
+
+      const response = await post(router, "login", { authCellId });
+
+      expect(response.status).toBe(503);
     });
 
     it("returns a 403 for the server's own operator, even one the space's ACL names as an owner", async () => {
@@ -664,6 +700,28 @@ describe("oauth2-common", () => {
       expect(result).toEqual({
         success: false,
         error: NOT_AUTH_CELL_WRITER_MESSAGE,
+      });
+      expect(provider.requests).toEqual([]);
+      expect(await storedValue(cell)).toBeUndefined();
+    });
+
+    it("reports that the auth cell's space could not be checked, asking for a new sign-in, and exchanges and persists nothing", async () => {
+      await using provider = startFakeOAuth2Provider({
+        "/token": tokenResponse,
+      });
+      const router = await routerFor({ tokenEndpoint: provider.url("/token") });
+      const { cell, authCellId } = newAuthCell();
+      const { state } = await startLogin(router, authCellId);
+      onReadingAcl = () => Promise.reject(new Error("disk unavailable"));
+
+      const result = await callbackResult(
+        await callback(router, { code: "code", state }),
+      );
+
+      expect(result).toEqual({
+        success: false,
+        error:
+          "Could not check access to the auth cell. Start the sign-in again.",
       });
       expect(provider.requests).toEqual([]);
       expect(await storedValue(cell)).toBeUndefined();

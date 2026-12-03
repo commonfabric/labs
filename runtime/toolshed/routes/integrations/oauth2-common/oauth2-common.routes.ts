@@ -22,6 +22,10 @@ export function createOAuth2Routes(providerName: string) {
     z.object({ error: z.string() }),
     "The caller may not write the auth cell's space",
   );
+  const aclUnreadable = jsonContent(
+    z.object({ error: z.string() }),
+    "The auth cell's space's ACL could not be read; try again",
+  );
 
   const login = createRoute({
     path: `${basePath}/login`,
@@ -71,6 +75,7 @@ export function createOAuth2Routes(providerName: string) {
       },
       [HttpStatusCodes.UNAUTHORIZED]: noProof,
       [HttpStatusCodes.FORBIDDEN]: notWriter,
+      [HttpStatusCodes.SERVICE_UNAVAILABLE]: aclUnreadable,
     },
   });
 
@@ -169,6 +174,7 @@ export function createOAuth2Routes(providerName: string) {
       },
       [HttpStatusCodes.UNAUTHORIZED]: noProof,
       [HttpStatusCodes.FORBIDDEN]: notWriter,
+      [HttpStatusCodes.SERVICE_UNAVAILABLE]: aclUnreadable,
     },
   });
 
@@ -226,6 +232,7 @@ export function createOAuth2Routes(providerName: string) {
       },
       [HttpStatusCodes.UNAUTHORIZED]: noProof,
       [HttpStatusCodes.FORBIDDEN]: notWriter,
+      [HttpStatusCodes.SERVICE_UNAVAILABLE]: aclUnreadable,
     },
   });
 

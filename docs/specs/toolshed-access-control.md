@@ -28,11 +28,13 @@ These routes require a first-party HTTP request proof:
 - `POST /api/integrations/:provider-oauth/{login,refresh,logout}`
 - `POST /api/spaces/:space/ingest-channels/{mint,list,rotate,revoke}`
 - `POST /api/ingest-channels/list`
+- `POST /api/webhooks`, `GET /api/webhooks`, and `DELETE /api/webhooks/:id`
 
 Every route here but the ingest-channel ones spends server-held or local runtime
 authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
 the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
-sandbox service to run commands. Patterns call them through the fetch builtins.
+sandbox service to run commands. Patterns call all but the ingest-channel,
+OAuth, and webhook ones through the fetch builtins.
 `cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
 the runtime client.
 
@@ -50,8 +52,9 @@ space the link names, by the same check pattern-lifecycle verbs make
 routes then follow the links along the way to the auth cell, require the same
 of the space the links lead to, and work on the cell there. The server's own
 operator and service DIDs are refused, since that check admits the service DIDs
-to every space, so a pattern the server runs cannot use these routes. A pattern
-a user runs signs as that user, like the user's own `cf-oauth`. Refresh takes
+to every space, so a pattern the server runs cannot use these routes. The fetch
+builtins do not sign them, so a pattern reaches them only through `cf-oauth`,
+when the user acts on it. Refresh takes
 the auth cell, not a token. It reads the refresh token from the stored document
 of the cell the links lead to, following no link in it, and writes the new
 tokens into the cell.
@@ -88,6 +91,25 @@ a channel with the user's authority and read the one-time token back, which
 needs the `cf-secret-viewer` treatment webhooks use. Every verb is POST so
 that remains possible later. See
 `docs/features/self-serve-ingest-channels.md`.
+
+The webhook routes authorize the same way, with a write grant rather than an
+`OWNER` grant. The verified DID must hold a write grant
+(`authorizeSpaceWriter()`) on the space a request concerns: the space of each
+cell a create names, the space a list names, or the space a deleted webhook
+delivers to. A webhook writes only what its creator may write: each delivery
+checks the creator's grant again, and refuses a webhook that names no creator,
+as every webhook made before registrations recorded one does; its owner creates
+it again. The server's own principals, which the memory server lets write every
+space, are refused, since a webhook is made for a person. Creating a webhook
+writes its URL and secret into one cell the request names, and each delivery
+sends to another, with the server's authority. A replayed create returns no
+secret, since the secret goes only to the cell. A cell in a space the caller may
+write can hold a link into a space the caller may not, and a write follows such
+links. So each write checks, inside its own transaction, that it lands in the
+space its cell link names, and writes nothing otherwise. The `cf-webhook`
+component calls create and delete through `RuntimeClient.fetchToolshed()`, whose
+worker signs them. The fetch builtins do not sign them, so a pattern creates or
+deletes a webhook only through that component, when the user presses its button.
 
 The protected routes do not expose wildcard CORS. Same-origin shell calls do not
 need CORS. Cross-origin callers must not get a credentialed wildcard surface for
@@ -140,7 +162,8 @@ The runtime adds request proofs only to narrow requests. For a fetch builtin:
 
 A UI component has no key. It calls `RuntimeClient.fetchToolshed()`, and the
 worker that holds the key signs and sends the request, under the same two
-conditions.
+conditions, except that the route may also be one that only a component may
+call: an OAuth login, refresh, or logout, or creating or deleting a webhook.
 
 The runtime replaces caller-supplied proof headers for protected routes. It does
 not add user request proofs to arbitrary external requests, even when the path
@@ -154,11 +177,6 @@ These routes are privileged but are not changed in this pass:
   They have broader caller shapes than the protected routes. They should get the
   same kind of caller authentication once their browser and service caller model
   is written down.
-- Webhook admin routes such as create, list, and delete. They write toolshed
-  service storage. External webhook ingest is separate because it authenticates
-  with a webhook bearer secret and has a different caller model. The ingest
-  channel control plane above is the worked example of what these should adopt:
-  request proof for authentication, space ACL for authorization.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
 
@@ -187,10 +205,11 @@ These routes are privileged but are not changed in this pass:
   where links stored in another space lead.
 - Authentication identifies the caller. For most routes it still does not
   authorize which user DID may operate on which sandbox or service record.
-  The ingest-channel control plane is the exception and the pattern to copy:
-  it resolves authorization against the space ACL document, so its
-  strength is inherited from the memory layer rather than asserted locally, and
-  it tightens automatically as the ACL model tightens.
+  The ingest-channel control plane, the OAuth routes, and the webhook routes
+  are the exceptions, and the pattern to copy: they resolve authorization
+  against the space ACL document, so their strength is inherited from the
+  memory layer rather than asserted locally, and tightens automatically as the
+  ACL model tightens.
 - This does not add new URL allowlists or destination filtering. Existing SSRF
   defenses stay in their current route handlers.
 

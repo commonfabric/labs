@@ -21,8 +21,10 @@ import type { JSONSchema, MemorySpace, Runtime } from "@commonfabric/runner";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
 import {
   channelRefusal,
+  checkChannelOwner,
   getRegistration,
   type IngestLogger,
   type IngestRegistration,
@@ -88,7 +90,11 @@ export type MailboxLookup =
 
 /** Everything the push handler needs besides the request itself. */
 export interface GmailPushDeps {
-  runtime: Runtime;
+  /**
+   * What a check of a channel's owner against its space's ACL reads, the
+   * runtime that holds the registry and the channels' cells among it.
+   */
+  authority: SpaceAuthorityDeps;
 
   /** The toolshed's own space, where registrations and mailbox lists live. */
   serviceSpace: string;
@@ -499,7 +505,8 @@ export async function processGmailPush(
   rawBody: string,
   now: number = Date.now(),
 ): Promise<GmailPushResult> {
-  const { runtime, serviceSpace, logger } = deps;
+  const { authority, serviceSpace, logger } = deps;
+  const { runtime } = authority;
   let accepted: boolean;
   try {
     accepted = await isAcceptedPushToken(deps, authorization);
@@ -540,6 +547,29 @@ export async function processGmailPush(
       // mailbox's record that slips through is replaced by the new mailbox's
       // first notification, whatever its history id.
       if (registration.mailboxKey !== key) continue;
+      const owner = await checkChannelOwner(authority, registration);
+      if (!owner.ok) {
+        // A read of the ACL that failed decides nothing, and answering 502
+        // has Pub/Sub deliver again. A space this deployment cannot write is
+        // its own channel's problem, and skipping it leaves the others.
+        if (owner.kind === "acl-unreadable") {
+          logger?.error(
+            { messageId, delivered, detail: owner.logDetail },
+            "gmail-push: could not read a channel's ACL",
+          );
+          return { status: 502, body: { error: "Failed to write records" } };
+        }
+        const context = { id, detail: owner.logDetail };
+        if (owner.kind === "not-owner") {
+          logger?.info(
+            context,
+            "gmail-push: skipped a channel whose owner no longer owns its space",
+          );
+        } else {
+          logger?.error(context, "gmail-push: skipped an unwritable channel");
+        }
+        continue;
+      }
       await writeLatest(
         runtime,
         registration,
