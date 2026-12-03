@@ -16,6 +16,7 @@ import {
   type SnapshotShareConsent,
 } from "../src/cfc/share-snapshot.ts";
 import { hostGestureProvenance } from "../src/cfc/host-review.ts";
+import { commitCfcFieldValue } from "../src/cfc/label-representation.ts";
 import { readStoredCfcMetadata } from "../src/cfc/metadata.ts";
 import { markRendererTrustedEvent } from "../src/cfc/ui-contract.ts";
 import { Runtime } from "../src/runtime.ts";
@@ -1142,7 +1143,7 @@ describe("cfc-share-snapshot", () => {
             visitor.did(),
             audienceAtom,
           )
-        ).toThrow(/name the authenticated actor/);
+        ).toThrow(/Caveat or Expires alternative/);
       }
     });
 
@@ -1162,6 +1163,60 @@ describe("cfc-share-snapshot", () => {
           anyOf: expect.arrayContaining([caveat, screened]),
         }),
       ]);
+    });
+
+    it("reads the actor's User alternative through a commitment to the actor's DID", () => {
+      const committed = {
+        ...actorAtom,
+        subject: commitCfcFieldValue(visitor.did()),
+      };
+      expect(
+        shareCopyRetainedClauses(
+          [{ anyOf: [committed, alice] }],
+          visitor.did(),
+          audienceAtom,
+        ),
+      ).toEqual([]);
+    });
+
+    it("does not read the actor's spaces or bare DID as the actor's User", () => {
+      for (
+        const actorForm of [
+          visitor.did(),
+          cfcAtom.personalSpace(visitor.did()),
+          cfcAtom.space(visitor.did()),
+        ]
+      ) {
+        expect(() =>
+          shareCopyRetainedClauses(
+            [{ anyOf: [actorForm, alice] }],
+            visitor.did(),
+            audienceAtom,
+          )
+        ).toThrow(/name the authenticated actor/);
+      }
+    });
+
+    it("previews a caveat outside the display's allowance only under a ceiling that admits it", async () => {
+      const fixture = await setup();
+      try {
+        const { broad, prepare } = await share(fixture, "other-caveat", {
+          type: "string",
+          ifc: {
+            confidentiality: [
+              actorAtom,
+              cfcAtom.caveat("https://example.test/material-risk", actorAtom),
+            ],
+          },
+        }, "risky");
+        try {
+          expect(prepare).toThrow(/read ceiling/);
+        } finally {
+          await broad.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
     });
 
     it("carries a caveat clause onto the copy unchanged", async () => {

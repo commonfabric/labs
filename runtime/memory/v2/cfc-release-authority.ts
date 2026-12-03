@@ -211,3 +211,25 @@ export const clauseReleasableBy = (
       isActorOwnedAlternative(openActorCommitments(alternative, actor), actor)
     );
 };
+
+/**
+ * Whether one of `clause`'s alternatives is `actor`'s own `User` atom, read as
+ * `clauseReleasableBy()` reads it, a digest commitment to `actor`'s DID read
+ * as the DID. Where `clauseReleasableBy()` asks whether the clause is the
+ * actor's alone to release in place, this asks whether the actor holds the
+ * clause as a person, possibly with others: that alternative is then the
+ * actor's release path for the clause into a new value (specs §3.1.8
+ * requirement 3), which a reviewed share takes. The other forms that stand
+ * for the actor (a home `Space`, a `PersonalSpace`, a `Context`, a bare DID)
+ * name an access list or a context rather than the person, and are not read
+ * as one here.
+ */
+export const clauseHasActorUserAlternative = (
+  clause: CfcConfClause,
+  actor: string,
+): boolean =>
+  clauseAlternatives(clause).some((alternative) => {
+    const opened = openActorCommitments(alternative, actor);
+    return isObjectNotArray(opened) && opened.type === CFC_ATOM_TYPE.User &&
+      isActorOwnedAlternative(opened, actor);
+  });
