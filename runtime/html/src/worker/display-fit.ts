@@ -24,12 +24,10 @@ import {
 } from "@commonfabric/runner";
 import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import {
-  atomsOutsideCeiling,
   CFC_LABEL_READ_FAILED_ATOM,
   type CfcLabelView,
   type CfcLabelViewSource,
   cfcLabelViewSourceForCell,
-  clauseAlternatives,
   exchangeEachObservation,
   type ExchangeRuleKind,
   membershipSpacesInConfidentiality,
@@ -37,12 +35,11 @@ import {
   type RenderConfidentialityResolver,
   type SpaceMembershipProvider,
 } from "@commonfabric/runner/cfc";
-import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { getLogger } from "@commonfabric/logger";
 
 import {
   atomRenderableUnderPolicy,
-  canRenderConfidentialityAtom,
+  confidentialityFitsPolicy,
   integrityLabels,
 } from "./display-fit-atoms.ts";
 import type { RenderPolicy, WorkerReconcilerOptions } from "./types.ts";
@@ -50,6 +47,7 @@ import type { RenderPolicy, WorkerReconcilerOptions } from "./types.ts";
 export {
   atomRenderableUnderPolicy,
   canRenderConfidentialityAtom,
+  confidentialityFitsPolicy,
   defaultDisplayFit,
   integrityLabels,
   type LabelDisplayFit,
@@ -405,7 +403,7 @@ export function canRenderLabelUnderPolicy(
     sources.resolveConfidentiality !== undefined &&
     policy.maxConfidentiality !== undefined
   ) {
-    return resolvedConfidentialityRenderable(
+    return confidentialityFitsPolicy(
       sources.resolveConfidentiality({
         confidentiality,
         integrity,
@@ -535,47 +533,4 @@ function watchLabelSources(
       }
     }
   }
-}
-
-/**
- * Clause-aware admission of a label the exchange rules have already resolved,
- * fitted by clause subsumption (spec §8.10.3, `atomsOutsideCeiling`). A
- * resolved OR-clause fits when one of its alternatives sits under the
- * ceiling, so `Space(X)` that gained a `User(actingUser)` alternative renders.
- * Each still-offending clause gets a last-chance check: the read-failure
- * marker is ungrantable, and author declassification and the caveat-kind
- * allowance admit only bare atoms, which an OR-clause never matches.
- */
-function resolvedConfidentialityRenderable(
-  resolved: readonly CfcConfClause[],
-  policy: RenderPolicy,
-): boolean {
-  const offending = atomsOutsideCeiling(resolved, policy.maxConfidentiality);
-  for (const clause of offending) {
-    if (
-      clauseAlternatives(clause).some((alternative) =>
-        deepEqual(alternative, CFC_LABEL_READ_FAILED_ATOM)
-      )
-    ) {
-      return false;
-    }
-    // Declassification names an atom; after resolution an offending clause
-    // may be an OR of alternatives, and releasing one alternative releases
-    // the clause.
-    if (
-      policy.declassifyConfidentiality.some((declassified) =>
-        deepEqual(declassified, clause) ||
-        clauseAlternatives(clause).some((alternative) =>
-          deepEqual(declassified, alternative)
-        )
-      )
-    ) {
-      continue;
-    }
-    if (canRenderConfidentialityAtom(clause, policy)) {
-      continue;
-    }
-    return false;
-  }
-  return true;
 }

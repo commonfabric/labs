@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
-import type { LargerRunner, Runner, RunnersMessage } from "./runner-board.ts";
+import { FAILURE_WINDOW_MS, type LargerRunner, type Runner, type RunnersMessage, type Trouble } from "./runner-board.ts";
 import { jobNewsOf, type News, runNewsOf } from "./runner-jobs.ts";
 import {
   dashboardRunnersGitHub,
@@ -12,13 +12,22 @@ import {
 import { GITHUB_ORGANIZATION, GitHubStatusError } from "./lib.ts";
 import type { GitHubRun } from "./github-runs.ts";
 import { RELAY_QUIET_MS, RELAY_VOUCH_MS } from "./github-webhooks.ts";
-import { FakeRelay, pushPayload, workflowRunPayload } from "./test/webhook-relay.ts";
+import { deliveryIdAt, FakeRelay, pushPayload, workflowRunPayload } from "./test/webhook-relay.ts";
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
 const REPO = "example/repo";
 const VERSION = "feed-test-version";
-const SILENT =
-  "The GitHub webhook relay has been silent for two minutes or more, so jobs may have started or ended unseen.";
+
+/** What the feed tells pages while nothing is wrong. */
+const CALM: Trouble = { silent: false, failures: 0, latest: null };
+
+/** What the feed tells pages while the relay is silent and nothing else is wrong. */
+const SILENT: Trouble = { silent: true, failures: 0, latest: null };
+
+/** What the feed tells pages after `failures` failed requests, the latest `latest`, with the relay heard. */
+function failed(latest: string, failures = 1): Trouble {
+  return { silent: false, failures, latest };
+}
 
 /** How many bytes a socket may leave waiting before the feed closes it. */
 const MOST_BUFFERED = 64 * 1024 * 1024;
@@ -192,6 +201,9 @@ class FakeSocket implements RunnersSocket {
   pings = 0;
   news: News[] = [];
   runnerUpdates: RunnersUpdate[] = [];
+  troubles: Trouble[] = [];
+  latencies: number[] = [];
+  #trouble: Trouble | undefined;
   #waiting: ((snapshot: Snapshot) => void)[] = [];
 
   send(data: string): void {
@@ -199,11 +211,17 @@ class FakeSocket implements RunnersSocket {
     if (message.type === "snapshot" && this.snapshotFailure) throw this.snapshotFailure;
     if (message.type === "snapshot") {
       this.snapshots.push(message);
+      this.#trouble = message.trouble;
       for (const resolve of this.#waiting.splice(0)) resolve(message);
     } else if (message.type === "news") {
       this.news.push(message.news);
     } else if (message.type === "ping") {
       this.pings++;
+    } else if (message.type === "trouble") {
+      this.troubles.push(message.trouble);
+      this.#trouble = message.trouble;
+    } else if (message.type === "delivery") {
+      this.latencies.push(message.latency);
     } else {
       this.runnerUpdates.push(message);
     }
@@ -215,7 +233,13 @@ class FakeSocket implements RunnersSocket {
 
   /** How many messages it has been sent. */
   get count(): number {
-    return this.snapshots.length + this.news.length + this.pings + this.runnerUpdates.length;
+    return this.snapshots.length + this.news.length + this.pings + this.runnerUpdates.length +
+      this.troubles.length + this.latencies.length;
+  }
+
+  /** What it was last told is wrong. */
+  get trouble(): Trouble | undefined {
+    return this.#trouble;
   }
 
   /** Resolves with the next snapshot it is sent. */
@@ -264,6 +288,19 @@ describe("runners-feed", () => {
         expect(socket.news).toEqual([jobNewsOf(job, REPO)]);
         expect(heldJobs()).toEqual([11]);
         expect(github.repositoryReads).toBe(1);
+      });
+
+      it("tells every open page how late each delivery that says when GitHub made it arrived, and never less than nothing", async () => {
+        using _time = new FakeTime(NOW);
+        await relay.open();
+        const socket = new FakeSocket();
+        await feed.serve(socket);
+
+        await relay.deliver("ping", {}, false, deliveryIdAt(NOW - 1_200));
+        await relay.deliver("ping", {});
+        await relay.deliver("ping", {}, false, deliveryIdAt(NOW + 3_000));
+
+        expect(socket.latencies).toEqual([1_200, 0]);
       });
 
       it("forwards a `workflow_run` delivery to every open page as news", async () => {
@@ -435,42 +472,37 @@ describe("runners-feed", () => {
       });
 
       describe("the relay heard again after pages were told it was silent", () => {
-        const recovered = { type: "runners", runners: [], larger: [], problems: [] };
-
-        it("sends every page the problems without the relay's silence once, for a `ping`", async () => {
+        it("tells every page once that the relay is heard, for a `ping`", async () => {
           const socket = new FakeSocket();
           await feed.serve(socket);
-          expect(socket.runnerUpdates.at(-1)?.problems).toEqual([SILENT]);
-          const updates = socket.runnerUpdates.length;
+          expect(socket.trouble).toEqual(SILENT);
 
           await relay.open();
           await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
           await relay.deliver("ping", {});
 
-          expect(socket.runnerUpdates.slice(updates)).toEqual([recovered]);
+          expect(socket.troubles).toEqual([CALM]);
         });
 
-        it("sends every page the problems without the relay's silence for a `push`", async () => {
+        it("tells every page that the relay is heard for a `push`", async () => {
           const socket = new FakeSocket();
           await feed.serve(socket);
-          const updates = socket.runnerUpdates.length;
 
           await relay.webhooks.connect();
           await relay.deliver("push", pushPayload(REPO, "refs/heads/main"));
 
-          expect(socket.runnerUpdates.slice(updates)).toEqual([recovered]);
+          expect(socket.troubles).toEqual([CALM]);
         });
 
-        it("sends no problems for a delivery when pages were not told the relay was silent", async () => {
+        it("tells pages nothing for a delivery when they were not told the relay was silent", async () => {
           await relay.open();
           const socket = new FakeSocket();
           await feed.serve(socket);
-          const updates = socket.runnerUpdates.length;
 
           await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
           await relay.deliver("ping", {});
 
-          expect(socket.runnerUpdates.length).toBe(updates);
+          expect(socket.troubles).toEqual([]);
         });
       });
     });
@@ -541,7 +573,7 @@ describe("runners-feed", () => {
             tracker: { jobs: [], runs: [], pullRequests: [], outcomes: [] },
             runners: [],
             larger: [],
-            problems: [SILENT],
+            trouble: SILENT,
           }]);
         });
 
@@ -561,7 +593,6 @@ describe("runners-feed", () => {
             type: "runners",
             runners: [runner],
             larger: [larger],
-            problems: [SILENT],
           }]);
         });
 
@@ -620,15 +651,15 @@ describe("runners-feed", () => {
           expect(github.repositoryReads).toBe(2);
         });
 
-        it("lists the relay's silence as a problem until the relay is heard", async () => {
+        it("tells of the relay's silence until the relay is heard", async () => {
           const before = new FakeSocket();
           await feed.serve(before);
           await relay.open();
           const after = new FakeSocket();
           await feed.serve(after);
 
-          expect(before.snapshots[0].problems).toEqual([SILENT]);
-          expect(after.snapshots[0].problems).toEqual([]);
+          expect(before.snapshots[0].trouble).toEqual(SILENT);
+          expect(after.snapshots[0].trouble).toEqual(CALM);
         });
 
         it("reads the jobs once for pages opening during a read under the relay connection still heard", async () => {
@@ -675,7 +706,7 @@ describe("runners-feed", () => {
           expect(github.runnerReads).toBe(2);
         });
 
-        it("lists a failure to read the runners as a problem, and keeps what else it read", async () => {
+        it("counts a failure to read the runners, and keeps what else it read", async () => {
           await relay.open();
           github.failRunners = new Error("HTTP 502");
           const larger: LargerRunner = { owner: "example", name: "big", maximum: 4, cores: 8, memory: 32 };
@@ -688,11 +719,8 @@ describe("runners-feed", () => {
             type: "runners",
             runners: [],
             larger: [larger],
-            problems: ["The organization's runners could not be read: HTTP 502"],
           }]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([
-            "The organization's runners could not be read: HTTP 502",
-          ]);
+          expect(socket.trouble).toEqual(failed("The organization's runners could not be read: HTTP 502"));
         });
 
         it("keeps the runners it last read when they cannot be read again", async () => {
@@ -713,7 +741,6 @@ describe("runners-feed", () => {
             type: "runners",
             runners: [runner],
             larger: [],
-            problems: ["The organization's runners could not be read: HTTP 502"],
           }]);
         });
       });
@@ -842,13 +869,12 @@ describe("runners-feed", () => {
           using time = new FakeTime(NOW);
           const socket = await openPage();
           feed.see(socket, false);
-          const updates = socket.runnerUpdates.length;
           time.tick(REREAD_MS);
 
           await feed.tick();
 
           expect(socket.pings).toBe(1);
-          expect(socket.runnerUpdates.slice(updates).map((update) => update.problems)).toEqual([[SILENT]]);
+          expect(socket.troubles).toEqual([SILENT]);
           expect([github.repositoryReads, github.runnerReads]).toEqual([1, 1]);
         });
 
@@ -979,7 +1005,7 @@ describe("runners-feed", () => {
           expect(next.snapshots.length).toBe(snapshots);
         });
 
-        it("is discarded when it fails, telling no page its problem", async () => {
+        it("is discarded when it fails, counting no failure", async () => {
           await relay.open();
           github.holdRepositories = Promise.withResolvers();
           const hold = github.holdRepositories;
@@ -994,8 +1020,8 @@ describe("runners-feed", () => {
           const next = new FakeSocket();
           await feed.serve(next);
 
-          expect(next.snapshots[0].problems).toEqual([]);
-          expect(next.runnerUpdates.flatMap((update) => update.problems)).toEqual([]);
+          expect(next.snapshots[0].trouble).toEqual(CALM);
+          expect(next.troubles).toEqual([]);
           expect(github.repositoryReads).toBe(2);
         });
       });
@@ -1018,36 +1044,68 @@ describe("runners-feed", () => {
           expect(socket.pings).toBe(1);
         });
 
+        it("tells every page how many requests failed in the last `FAILURE_WINDOW_MS` once that changes, and the latest", async () => {
+          using time = new FakeTime(NOW);
+          const socket = await openPage();
+          // Lets `ms` pass with the relay heard every minute.
+          const heard = async (ms: number) => {
+            for (let left = ms; left > 0; left -= 60_000) {
+              time.tick(Math.min(60_000, left));
+              await relay.deliver("ping", {});
+            }
+          };
+          github.failRepositories = new Error("HTTP 500");
+          await feed.prime();
+          await heard(60_000);
+          github.failRepositories = new Error("HTTP 502");
+          await feed.prime();
+          github.failRepositories = undefined;
+          expect(socket.trouble).toEqual(failed("The jobs under way could not be read: HTTP 502", 2));
+          const told = socket.troubles.length;
+
+          await heard(FAILURE_WINDOW_MS - 60_000 - 1);
+          expect(socket.troubles.length).toBe(told);
+
+          await heard(1);
+          expect(socket.troubles.slice(told)).toEqual([failed("The jobs under way could not be read: HTTP 502")]);
+
+          // A failure that stops being recent is told of on the tick too.
+          time.tick(60_000);
+          await feed.tick();
+          expect(socket.troubles.slice(told)).toEqual([
+            failed("The jobs under way could not be read: HTTP 502"),
+            CALM,
+          ]);
+        });
+
         it("tells every page once when the relay falls silent, and nothing before", async () => {
           using time = new FakeTime(NOW);
           await relay.open();
           const socket = new FakeSocket();
           await feed.serve(socket);
-          const updates = socket.runnerUpdates.length;
 
           time.tick(RELAY_QUIET_MS - 1);
           await feed.tick();
-          expect(socket.runnerUpdates.length).toBe(updates);
+          expect(socket.troubles).toEqual([]);
 
           time.tick(1);
           await feed.tick();
           await feed.tick();
-          expect(socket.runnerUpdates.slice(updates).map((update) => update.problems)).toEqual([[SILENT]]);
+          expect(socket.troubles).toEqual([SILENT]);
         });
 
         it("tells the pages already open that the relay fell silent, though a page opening since was shown it", async () => {
           using time = new FakeTime(NOW);
           const open = await openPage();
-          const updates = open.runnerUpdates.length;
           time.tick(RELAY_QUIET_MS);
           github.holdRunners = Promise.withResolvers();
           const hold = github.holdRunners;
           const later = new FakeSocket();
           const serving = feed.serve(later);
-          expect(later.snapshots[0].problems).toEqual([SILENT]);
+          expect(later.snapshots[0].trouble).toEqual(SILENT);
 
           const ticking = feed.tick();
-          expect(open.runnerUpdates.slice(updates).map((update) => update.problems)).toEqual([[SILENT]]);
+          expect(open.troubles).toEqual([SILENT]);
           hold.resolve();
           await Promise.all([serving, ticking]);
         });
@@ -1153,7 +1211,7 @@ describe("runners-feed", () => {
           expect(github.deep.slice(4)).toEqual([false, true]);
         });
 
-        it("drops the jobs held of a repository GitHub no longer shows, listing no problem, and counts the read current", async () => {
+        it("drops the jobs held of a repository GitHub no longer shows, counting no failure, and counts the read current", async () => {
           const other = "example/gone";
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
@@ -1165,11 +1223,11 @@ describe("runners-feed", () => {
           await feed.serve(new FakeSocket());
 
           expect(heldJobs()).toEqual([11]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([]);
+          expect(socket.trouble).toEqual(CALM);
           expect(github.repositoryReads).toBe(2);
         });
 
-        it("keeps the jobs held of a repository the dashboard may not read, lists the problem, and counts the read current", async () => {
+        it("keeps the jobs held of a repository the dashboard may not read, counts the failure, and counts the read current", async () => {
           using time = new FakeTime(NOW);
           const other = "example/hidden";
           const message = `GitHub API repos/${other} failed: HTTP 403`;
@@ -1185,7 +1243,7 @@ describe("runners-feed", () => {
           await feed.prime();
           expect(heldJobs()).toEqual([30]);
           expect(github.runReads).toEqual([]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([`${other}: ${message}`]);
+          expect(socket.trouble).toEqual(failed(`${other}: ${message}`));
 
           time.tick(REREAD_MS);
           await relay.deliver("ping", {});
@@ -1219,7 +1277,7 @@ describe("runners-feed", () => {
           }
         });
 
-        it("keeps the jobs held of a repository whose runs GitHub refuses for its rate limit, lists the problem, and counts the read not current", async () => {
+        it("keeps the jobs held of a repository whose runs GitHub refuses for its rate limit, counts the failure, and counts the read not current", async () => {
           for (const status of [403, 429]) {
             using time = new FakeTime(NOW);
             github = new FakeGitHub();
@@ -1239,7 +1297,7 @@ describe("runners-feed", () => {
             await feed.prime();
             expect(heldJobs()).toEqual([30]);
             expect(github.runReads).toEqual([]);
-            expect(socket.snapshots.at(-1)?.problems).toEqual([`${other}: ${message}`]);
+            expect(socket.trouble).toEqual(failed(`${other}: ${message}`));
 
             time.tick(REREAD_MS);
             await relay.deliver("ping", {});
@@ -1287,7 +1345,7 @@ describe("runners-feed", () => {
 
           expect(github.runReads.sort()).toEqual([`${REPO}#5`, `${REPO}#6`, `${REPO}#7`]);
           expect(heldJobs()).toEqual([50]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([]);
+          expect(socket.trouble).toEqual(CALM);
         });
 
         it("ends the jobs of a run held that is found completed by id as it ended, and sends every page the news", async () => {
@@ -1312,7 +1370,7 @@ describe("runners-feed", () => {
           expect(jobIds(socket.snapshots.at(-1))).toEqual([50]);
         });
 
-        it("keeps the jobs of a run held that cannot be read again by id, and lists the problem", async () => {
+        it("keeps the jobs of a run held that cannot be read again by id, and counts the failure", async () => {
           const socket = await openPage();
           await relay.deliver("workflow_job", jobPayload(apiJob(50, 5)));
           await relay.deliver("workflow_job", jobPayload(apiJob(60, 6)));
@@ -1321,10 +1379,10 @@ describe("runners-feed", () => {
           await feed.prime();
 
           expect(heldJobs()).toEqual([50]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([`${REPO}: HTTP 502`]);
+          expect(socket.trouble).toEqual(failed(`${REPO}: HTTP 502`));
         });
 
-        it("lists a repository whose runs cannot be read as a problem, and keeps its jobs held and the others' jobs read", async () => {
+        it("counts a failure to read a repository's runs, and keeps its jobs held and the others' jobs read", async () => {
           const other = "example/other";
           const socket = await openPage();
           await relay.deliver("workflow_job", jobPayload(apiJob(30, 3), other));
@@ -1336,11 +1394,11 @@ describe("runners-feed", () => {
           await feed.prime();
 
           expect(jobIds(socket.snapshots.at(-1))).toEqual([30, 11]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([`${other}: GitHub API repos/${other} failed: HTTP 502`]);
+          expect(socket.trouble).toEqual(failed(`${other}: GitHub API repos/${other} failed: HTTP 502`));
           expect(github.runReads).toEqual([]);
         });
 
-        it("lists a run whose jobs cannot be read as a problem, and keeps its jobs held and the other runs' jobs read", async () => {
+        it("counts a failure to read a run's jobs, and keeps its jobs held and the other runs' jobs read", async () => {
           const socket = await openPage();
           await relay.deliver("workflow_job", jobPayload(apiJob(21, 2)));
           await relay.deliver("workflow_job", jobPayload(apiJob(31, 3)));
@@ -1351,17 +1409,16 @@ describe("runners-feed", () => {
           await feed.prime();
 
           expect(heldJobs().sort()).toEqual([11, 21]);
-          expect(socket.snapshots.at(-1)?.problems).toEqual([`${REPO}: HTTP 500`]);
+          expect(socket.trouble).toEqual(failed(`${REPO}: HTTP 500`));
         });
 
-        it("leaves the jobs as they were when the repositories cannot be read, and sends every page the problem", async () => {
+        it("leaves the jobs as they were when the repositories cannot be read, and tells every page of the failure", async () => {
           await relay.open();
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
           const socket = new FakeSocket();
           await feed.serve(socket);
           const snapshots = socket.snapshots.length;
-          const updates = socket.runnerUpdates.length;
           github.failRepositories = new Error("HTTP 500");
           github.jobsOf.set(1, [apiJob(12, 1)]);
 
@@ -1369,12 +1426,7 @@ describe("runners-feed", () => {
 
           expect(heldJobs()).toEqual([11]);
           expect(socket.snapshots.length).toBe(snapshots);
-          expect(socket.runnerUpdates.slice(updates)).toEqual([{
-            type: "runners",
-            runners: [],
-            larger: [],
-            problems: ["The jobs under way could not be read: HTTP 500"],
-          }]);
+          expect(socket.troubles).toEqual([failed("The jobs under way could not be read: HTTP 500")]);
         });
 
         it("leaves a read that cannot list the repositories to be tried again by a page opening once it may", async () => {
