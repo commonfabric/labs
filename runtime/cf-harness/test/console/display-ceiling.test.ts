@@ -14,6 +14,11 @@ import {
   ownerConsoleDisplay,
   publicConsoleDisplay,
 } from "../../console/display-ceiling.ts";
+import {
+  browsingPromptConfidentiality,
+  releasedToSiteAtom,
+  webAccountDataAtom,
+} from "../../src/cfc-browsing.ts";
 
 describe("console/display-ceiling", () => {
   const owner = "did:key:z6Mkowner";
@@ -65,9 +70,48 @@ describe("console/display-ceiling", () => {
         .toBe(false);
     });
 
+    it("returns `true` for a clause of alternatives one of which names the owner", () => {
+      const site = "https://shop.test";
+
+      expect(fits({
+        confidentiality: [
+          browsingPromptConfidentiality({
+            person: owner,
+            browsingScope: "scope-1",
+          }),
+        ],
+      })).toBe(true);
+      expect(fits({
+        confidentiality: [{
+          anyOf: [cfcAtom.user(owner), releasedToSiteAtom(owner, site)],
+        }],
+      })).toBe(true);
+      expect(fits({
+        confidentiality: [{
+          anyOf: [cfcAtom.user(owner), webAccountDataAtom(owner, site)],
+        }, pageCaveat],
+      })).toBe(true);
+    });
+
+    it("returns `false` for a clause whose only person is someone else", () => {
+      expect(fits({
+        confidentiality: [
+          browsingPromptConfidentiality({
+            person: someoneElse,
+            browsingScope: "scope-1",
+          }),
+        ],
+      })).toBe(false);
+    });
+
     it("returns `false` for a label that could not be read", () => {
       expect(fits({ confidentiality: [CFC_LABEL_READ_FAILED_ATOM] }))
         .toBe(false);
+      expect(fits({
+        confidentiality: [{
+          anyOf: [cfcAtom.user(owner), CFC_LABEL_READ_FAILED_ATOM],
+        }],
+      })).toBe(false);
     });
 
     it("returns `false` for a label too malformed to fit at all", () => {
@@ -82,6 +126,14 @@ describe("console/display-ceiling", () => {
       expect(publicConsoleDisplay({})).toBe(true);
       expect(publicConsoleDisplay({ confidentiality: [cfcAtom.user(owner)] }))
         .toBe(false);
+      expect(publicConsoleDisplay({
+        confidentiality: [
+          browsingPromptConfidentiality({
+            person: owner,
+            browsingScope: "scope-1",
+          }),
+        ],
+      })).toBe(false);
     });
   });
 });
