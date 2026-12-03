@@ -57,10 +57,11 @@ const isAccountDataOf = (atom: unknown, person: string): boolean =>
  * policy admits keeps its caveat or resource: admission is not discharge.
  *
  * §18.3 names caveat kinds as what a policy admits; admitting account data is
- * a case it lacks. The admission is off unless the run is given a person
- * (`--admit-account-data-of`), so the default is the pinned text's.
+ * a case it lacks, and specs#117 proposes the ruling. The admission is off
+ * unless the run is given a person (`--admit-account-data-of`), so the default
+ * is the pinned text's.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/117
 export const clausesOutsideObservationBound = (
   confidentiality: readonly CfcConfClause[],
   ceiling: CfcObservationMaxConfidentiality,

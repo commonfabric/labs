@@ -1317,6 +1317,12 @@ caveat kinds and says nothing of resources, so this admits more than the pinned
 text: the person's account data reaches a job whose ceiling does not name it.
 The resource stays on the label, a clause naming anything beside the person's
 account data answers to the ceiling, and a run given no person admits none.
-The deciding site carries a `SPEC-PENDING` marker naming specs#113, whose
-§13.13.19 has the main agent of a browsing run admit the same data at every
-site; it does not yet name this policy.
+The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
+open and unruled, which adds this case and an observation fit in pseudocode to
+§18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same
+data at every site. #117 also has a delegated child name only its parent's
+person, which holds here because a child is given its parent's fabric session
+whole. Where the implementation departs from #117: a run with no read ceiling
+admits every clause, the read-failed marker's included, where #117 never
+admits that marker; §18.3 already has every agent-kernel node declare a
+ceiling, and a run given a person must have one.
