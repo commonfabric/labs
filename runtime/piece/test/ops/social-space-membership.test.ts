@@ -183,6 +183,28 @@ export default pattern(() => {
   }],
 };
 
+/** A stand-in for a room whose `addParticipant` fails whatever it is sent. */
+const failingRosterRoomProgram: RuntimeProgram = {
+  main: "/room.tsx",
+  files: [{
+    name: "/room.tsx",
+    contents: `
+import { type Cell, handler, pattern, Writable } from "commonfabric";
+
+const addParticipant = handler<
+  { profile: Cell<unknown> },
+  { participants: Writable<Cell<unknown>[]> }
+>(() => {
+  throw new Error("This roster takes no one");
+});
+
+export default pattern(() => {
+  const participants = new Writable<Cell<unknown>[]>([]).for("participants");
+  return { participants, addParticipant: addParticipant({ participants }) };
+});`,
+  }],
+};
+
 /** The offer each case makes, unless it says otherwise. */
 const OFFER: SocialSpaceOffer = { access: "OWNER", id: "offer-1", title: "Hi" };
 
@@ -596,8 +618,28 @@ describe("social-space-membership", () => {
       });
     });
 
-    it("returns `roster`, delivering nothing, for a root with no `addParticipant`", async () => {
+    it("delivers with `listed: false` and no error for a root with no `addParticipant`", async () => {
       const space = await roomSpace({}, undefined, rosterlessRoomProgram);
+      const { profile, inbox } = await profileOf();
+
+      const outcome = await offerSocialSpace(runtime, space, OFFER, {
+        principal: recipient,
+        profile,
+      });
+
+      expect(outcome.error).toBeUndefined();
+      expect(outcome).toMatchObject({
+        granted: true,
+        listed: false,
+        delivered: true,
+      });
+      expect(await offersIn(inbox!)).toEqual([
+        expect.objectContaining({ id: "offer-1", space }),
+      ]);
+    });
+
+    it("returns `roster`, delivering nothing, for a root whose `addParticipant` fails", async () => {
+      const space = await roomSpace({}, undefined, failingRosterRoomProgram);
       const { profile, inbox } = await profileOf();
 
       const outcome = await offerSocialSpace(runtime, space, OFFER, {
@@ -794,6 +836,36 @@ describe("social-space-membership", () => {
       expect(await removeFromSocialSpace(runtime, home, recipient)).toEqual({
         refused: "home-space",
       });
+    });
+
+    it("removes the principal from a `loom` space whose root is not a Loom's", async () => {
+      const space = await spaceOfKind("loom", roomProgram);
+      await new ACLManager(runtime, space).set(recipient, "WRITE");
+
+      const removal = await removeFromSocialSpace(runtime, space, recipient);
+
+      expect(removal).toEqual({ removed: true });
+      expect((await aclOf(space))?.[recipient]).toBeUndefined();
+    });
+
+    it("removes the principal from a space declaring no kind whose root is not a Loom's", async () => {
+      const space = await spaceOfKind(null, roomProgram);
+      await new ACLManager(runtime, space).set(recipient, "WRITE");
+
+      const removal = await removeFromSocialSpace(runtime, space, recipient);
+
+      expect(removal).toEqual({ removed: true });
+      expect((await aclOf(space))?.[recipient]).toBeUndefined();
+    });
+
+    it("returns `space-not-social`, changing nothing, for a space declaring a profile's kind", async () => {
+      const space = await spaceOfKind("profile", loomProgram);
+      await new ACLManager(runtime, space).set(recipient, "WRITE");
+
+      const removal = await removeFromSocialSpace(runtime, space, recipient);
+
+      expect(removal).toEqual({ refused: "space-not-social" });
+      expect((await aclOf(space))?.[recipient]).toBe("WRITE");
     });
 
     it("returns `space-not-social`, changing nothing, for a space declaring another kind", async () => {
