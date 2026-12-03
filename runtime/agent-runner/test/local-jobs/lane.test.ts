@@ -570,6 +570,31 @@ describe("local-jobs/lane", () => {
         commands: { ...COMMANDS, runId: "job-test" },
       });
     });
+
+    it("gives a job that browses no fabric session, so no observation policy, under a profile that admits the unscreened caveat", async () => {
+      // The profile's admitted caveat kinds reach an ordinary job (see
+      // "admits the unscreened caveat beside the ceiling ..."). They must not
+      // reach the main agent of a run that browses, which refuses the
+      // unscreened caveat (commonfabric/specs#113, BD22).
+      const spec = await browsingJobSpecOf(
+        { ...job, request: { ...job.request, task: "Buy me blue socks." } },
+        {
+          ...ASK,
+          browserHost: true,
+          fabric: {
+            host: "https://toolshed.example",
+            space: SPACE,
+            identityKeyPath: "/never/read",
+            admitsUnscreened: true,
+          },
+        },
+        {},
+      );
+      expect(spec).not.toHaveProperty("fabric");
+      expect(JSON.stringify(spec)).not.toContain(
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      );
+    });
   });
 
   describe("localJobSpecOf()", () => {

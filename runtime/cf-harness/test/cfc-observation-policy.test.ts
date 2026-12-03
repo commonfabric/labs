@@ -1,9 +1,17 @@
 import { expect } from "@std/expect";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
-import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc";
+import {
+  CFC_LABEL_READ_FAILED_ATOM,
+  type CfcConfClause,
+  cfcObservationFitsCeiling,
+  type CfcObservationMaxConfidentiality,
+} from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { clausesOutsideObservationBound } from "../src/cfc-observation-policy.ts";
+import {
+  cfcObservationFitsBound,
+  clausesOutsideObservationBound,
+} from "../src/cfc-observation-policy.ts";
 
 const OWNER = "https://cfc.test/atom/owner";
 const OTHER = "https://cfc.test/atom/other";
@@ -75,5 +83,37 @@ describe("clausesOutsideObservationBound()", () => {
     expect(
       clausesOutsideObservationBound([OTHER, influence], undefined, []),
     ).toEqual([]);
+  });
+});
+
+describe("cfcObservationFitsBound()", () => {
+  it("agrees with cfcObservationFitsCeiling where the policy admits no kind", () => {
+    const marked = { anyOf: [CFC_LABEL_READ_FAILED_ATOM, unscreened] };
+    const cases: [CfcConfClause[], CfcObservationMaxConfidentiality][] = [
+      [[OWNER], [OWNER]],
+      [[OWNER, unscreened], [OWNER]],
+      [[OTHER], [OWNER]],
+      [[marked], [OWNER]],
+      [[OTHER, marked], undefined],
+      [[], []],
+      [[OWNER], []],
+    ];
+    for (const [confidentiality, ceiling] of cases) {
+      expect(cfcObservationFitsBound(confidentiality, ceiling)).toBe(
+        cfcObservationFitsCeiling(confidentiality, ceiling),
+      );
+    }
+  });
+
+  it("fits a label whose clauses outside the ceiling the policy admits, and no other", () => {
+    expect(
+      cfcObservationFitsBound([OWNER, unscreened], [OWNER], [UNSCREENED]),
+    ).toBe(true);
+    expect(
+      cfcObservationFitsBound([OWNER, influence], [OWNER], [UNSCREENED]),
+    ).toBe(false);
+    expect(
+      cfcObservationFitsBound([OTHER, unscreened], [OWNER], [UNSCREENED]),
+    ).toBe(false);
   });
 });

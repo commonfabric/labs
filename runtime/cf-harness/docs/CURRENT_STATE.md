@@ -1122,8 +1122,11 @@ The current package provides:
   by a delegated child; beside it, `--admit-caveat-kinds` names the caveat kinds
   the run's observation policy admits from any source (CFC §18.3) when the
   harness measures a host's answer, a Loom retrieval row or a command's answer,
-  recorded as `readCaveatKinds` and dropped by a meet with a manifest's ceiling
-  or a loom read-ceiling record, neither of which admits a kind;
+  a browser host's page, a `view_image` frame, an image review's parent context
+  and reply, or a child's return referent (the session runtime's cell and query
+  reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
+  dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
+  neither of which admits a kind;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity
