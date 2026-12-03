@@ -8,7 +8,9 @@
  * Bob's profile, and lists the room with the profile of Bob's that the room's
  * roster lists. Dave's profile names no one, so the room he starts with Alice
  * has no profile of his own on its roster, and her manager lists it with his
- * principal and no profile. A chat started with a principal alone names no
+ * principal and no profile; when `direct` holds that same room with a
+ * profile, the list takes that one, and when `direct` holds another room for
+ * him, it takes none. A chat started with a principal alone names no
  * profile, and is listed all the same. Alice and Bob each write their own
  * profile here, so its label names them, as a Fabric profile's does.
  */
@@ -168,11 +170,24 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const action_hand_profile = action(() =>
     setup.aliceProfile.key("profile").set(profileOf(own.profile))
   );
+  const direct = Writable.of<Record<string, ChatIndexEntry>>({});
+  // `direct`'s entry for Dave, given Bob's profile as a stand-in, for the same
+  // room, and then moved to Bob's room.
+  const action_profile_in_direct = action(() =>
+    direct.key(setup.daveDid.get()).key("counterpartProfile").set(
+      setup.bobProfile.key("profile").resolveAsCell(),
+    )
+  );
+  const action_other_room_in_direct = action(() =>
+    direct.key(setup.daveDid.get()).key("room").set(
+      setup.held.key("room").resolveAsCell(),
+    )
+  );
   const manager = FabriChatManagerCore({
     myProfile: own.profile,
     sessionProfile: own.profile,
     sharedSpaceCatalog: emptyCatalog(),
-    direct: Writable.of<Record<string, ChatIndexEntry>>({}),
+    direct,
     requests: Writable.of<Record<string, ChatRequestOutcome>>({}),
     outgoingNotices: Writable.of<ChatManagerNotice[]>([]),
   } as ManagerArg);
@@ -218,6 +233,30 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
           );
           return setup.daveDid.get() !== "" && manager.rooms.length === 2 &&
             daves !== undefined && daves.kind === "direct" &&
+            daves.counterpartProfile === undefined;
+        }),
+      },
+      // Its membership records no profile, so the list takes the one `direct`
+      // holds with the same room.
+      { action: action_profile_in_direct },
+      {
+        assertion: assert(() =>
+          namesProfile(
+            manager.rooms.find((entry) =>
+              entry.counterpart === setup.daveDid.get()
+            ),
+            setup.bobProfile,
+          )
+        ),
+      },
+      // And none that `direct` holds with another room.
+      { action: action_other_room_in_direct },
+      {
+        assertion: assert(() => {
+          const daves = manager.rooms.find((entry) =>
+            entry.counterpart === setup.daveDid.get()
+          );
+          return manager.rooms.length === 2 && daves !== undefined &&
             daves.counterpartProfile === undefined;
         }),
       },

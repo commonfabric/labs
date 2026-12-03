@@ -325,9 +325,9 @@ each `room` it reads as the handle it is: `{ type: "unknown", asCell: ["cell"]
 A direct room's `counterpartProfile` is a handle in the same way, and a reader
 declaring it the same way gets the profile's link and reads nothing in the
 profile's space.
-A declaration with any shape of its own at `room`, even
-`{ type: "object", properties: {}, asCell: ["cell"] }`, makes each read load
-the room's root, and the schema documents its labels name.
+A declaration at `room` without `asCell`, such as
+`{ type: "object", properties: { about: {} } }`, reads the room in place
+instead, and makes each read load the room's documents.
 
 - **What a row holds** is what the manager recorded: the room, its `kind`, a
   direct room's `counterpart` and `counterpartProfile`, its `since`, its
