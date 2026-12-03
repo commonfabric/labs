@@ -8,7 +8,7 @@ meet.
 
 > **Audience.** You are embedding `@commonfabric/ui` components and labs
 > patterns in a host that is *not* the labs shell — most concretely Loom
-> ([loom#3627](https://github.com/commonfabric/loom/pull/3627)). Bind
+> ([cfs#3627](https://github.com/commonfabric/cfs/pull/3627)). Bind
 > only to what is listed here; treat everything else (component
 > internals, create-surface DOM, resolution *implementation*) as in
 > motion.

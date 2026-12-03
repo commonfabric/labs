@@ -60,7 +60,7 @@ the one that sets it last decides what it names. Each side then settles by the
 same profile, the one `#profile` answers with: Home replaces the daemon's inbox
 that profile advertises with its own and points the profile at its own, and a
 loom daemon adopts a pointer that moved; each keeps reading the inbox it held.
-A loom daemon does its half as loom #7300 describes.
+A loom daemon does its half as cfs #7300 describes.
 
 The host gives Home its inbox, normally once per runtime worker, when it first
 brings up the user's Home pattern: `PiecesController.ensurePrivateInbox()` in

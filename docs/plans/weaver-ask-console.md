@@ -38,7 +38,7 @@ redesign.
 
 Build on [labs #8328](https://github.com/commonfabric/labs/pull/8328)'s callback
 work and Weaver main, which includes
-[Weaver #830](https://github.com/commonfabric/commonfabric-weaver/pull/830)'s
+[Weaver #830](https://github.com/commonfabric/weaver/pull/830)'s
 `HarnessRunner` and `shared/Harness*.swift` organization. Include the
 browser-host contracts from
 [labs #8348](https://github.com/commonfabric/labs/pull/8348) in the integration

@@ -285,7 +285,7 @@ schema already declares, since a declared label gains clauses and never loses
 one (§8.12.8). A caveat once declared on a sheet therefore stays on it. The host
 attests the rows' label rather than the runtime reading them labelled, and the
 lock names the snapshot writer rather than the owner; both are recorded as CFC
-debt in the design (commonfabric/loom#11028).
+debt in the design (commonfabric/cfs#11028).
 
 ### 3.2 Sealed custody copies
 

@@ -133,7 +133,7 @@ const isIpv6 = (text: string): boolean => {
 
 /**
  * Whether the authority of an http(s) address is one Loom's final validator
- * accepts (loom#6768 fdf37da4), read from the string as given rather than
+ * accepts (cfs#6768 fdf37da4), read from the string as given rather than
  * from URL parsing, which lowercases and punycodes the host. Userinfo is
  * stripped as Python's `urlsplit(...).hostname` does (everything up to the
  * last `@`); the port, if any, is 1..65535; no `%` appears anywhere; a

@@ -99,7 +99,7 @@ const appMade = (id: string, startedAs: string) => ({
 // does not read included; the dashboard reads it through its own view.
 const SNAPSHOT: WorkSnapshot = {
   schema: WORK_SNAPSHOT_SCHEMA,
-  repository: "commontoolsinc/labs",
+  repository: "commonfabric/labs",
   window: { since: "2026-08-28", until: "2026-09-11" },
   generatedAt: "2026-09-11T20:00:00.000Z",
   people: [
@@ -124,24 +124,24 @@ const SNAPSHOT: WorkSnapshot = {
       }],
       prs: [
         {
-          repo: "commontoolsinc/labs",
+          repo: "commonfabric/labs",
           number: 6844,
           title: "Flip the server-execution default back to ON",
           state: "open",
-          url: "https://github.com/commontoolsinc/labs/pull/6844",
+          url: "https://github.com/commonfabric/labs/pull/6844",
           updatedAt: "2026-09-08T00:00:00.000Z",
         },
         {
-          repo: "commontoolsinc/labs",
+          repo: "commonfabric/labs",
           number: 6785,
           title: "keep a corpus's decoded documents resident",
           state: "merged",
-          url: "https://github.com/commontoolsinc/labs/pull/6785",
+          url: "https://github.com/commonfabric/labs/pull/6785",
           updatedAt: "2026-09-03T00:00:00.000Z",
           mergedAt: "2026-09-03T00:00:00.000Z",
         },
         {
-          repo: "commontoolsinc/labs",
+          repo: "commonfabric/labs",
           number: 1,
           title: "Legacy pull",
           state: "closed",
@@ -149,11 +149,11 @@ const SNAPSHOT: WorkSnapshot = {
           updatedAt: "2026-09-01T00:00:00.000Z",
         },
         {
-          repo: "commontoolsinc/labs",
+          repo: "commonfabric/labs",
           number: 6900,
           title: "A draft, counted as open",
           state: "draft",
-          url: "https://github.com/commontoolsinc/labs/pull/6900",
+          url: "https://github.com/commonfabric/labs/pull/6900",
           updatedAt: "2026-09-09T00:00:00.000Z",
         },
       ],
@@ -401,7 +401,7 @@ export default pattern(() => {
     wb.kickoff.includes('- PR #6900, "A draft, counted as open", draft') &&
     !wb.kickoff.includes("#6785") &&
     wb.kickoff.includes(
-      "Links:\n- https://estuary.example/of:fid1:topic\n- https://github.com/commontoolsinc/labs/pull/6844",
+      "Links:\n- https://estuary.example/of:fid1:topic\n- https://github.com/commonfabric/labs/pull/6844",
     )
   );
 
@@ -587,7 +587,7 @@ export default pattern(() => {
   // An attachment whose workstream a later snapshot drops keeps a place of
   // its own, with Detach, rather than vanishing from every list.
   const orphanSnapshot = new Writable<SnapshotView>({
-    repository: "commontoolsinc/labs",
+    repository: "commonfabric/labs",
     generatedAt: "2026-09-11T20:00:00.000Z",
     people: [{ name: "Gideon", login: "mathpirate" }],
     workstreams: ["a", "b"].map((id) => ({

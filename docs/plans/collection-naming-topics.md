@@ -67,13 +67,11 @@ storing its number is asked again, that asking is itself a write, and the topic
 stores the number if it has not already.
 
 A number reaches every surface through that one publication rather than through
-each display, and
-[#7771](https://github.com/commontoolsinc/labs/issues/7771) is why:
-`cf-code-editor` takes a mention's short name off the destination piece where
-the list it was handed is the raw member list, which the spec reserves for a
-universe row. A topic not yet rewired to the board's derived universe completes
-over the topics themselves, so what each topic publishes is what that editor
-offers for `#42`.
+each display, because `cf-code-editor` takes a mention's short name off the
+destination piece where the list it was handed is the raw member list, which
+the spec reserves for a universe row. A topic not yet rewired to the board's
+derived universe completes over the topics themselves, so what each topic
+publishes is what that editor offers for `#42`.
 
 On the board that keeps a list, `backfillNames` is the whole of the operator
 procedure for the topics filed before the namespace. It numbers every topic the namespace does
