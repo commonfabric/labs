@@ -6,12 +6,15 @@
  * those records change. Alice's manager accepts
  * the room on her behalf, as a host's share intake does, with nothing naming
  * Bob's profile, and lists the room with the profile of Bob's that the room's
- * roster lists. A chat started with a principal alone names no profile, and is
- * listed all the same. Each person writes their own profile here, so its label
- * names them, as a Fabric profile's does.
+ * roster lists. Dave's profile names no one, so the room he starts with Alice
+ * has no profile of his own on its roster, and her manager lists it with his
+ * principal and no profile. A chat started with a principal alone names no
+ * profile, and is listed all the same. Alice and Bob each write their own
+ * profile here, so its label names them, as a Fabric profile's does.
  */
 import {
   action,
+  type AddIntegrity,
   assert,
   type Cell,
   currentPrincipal,
@@ -32,6 +35,7 @@ import {
   type ChatIndexEntry,
   type ChatManagerNotice,
   type ChatManagerProfile,
+  type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
 } from "./schemas.tsx";
@@ -43,6 +47,12 @@ const startGesture = { surface: CHAT_START_SURFACE, action: CHAT_START_ACTION };
 
 /** A principal with no profile in this test. */
 const CAROL = "did:key:z6MkiT3dKXX5dqUcbnpf1Ejp8hFVuMM9MN9eftydT9T4uurE";
+
+/** A labeled profile whose label names no principal. */
+type UnattestedProfile = AddIntegrity<
+  ChatProfile,
+  readonly ["fabrichat-test-profile"]
+>;
 
 /** A DID a participant has written, or `""` before it has. */
 type MaybeDID = DID | "";
@@ -64,8 +74,14 @@ interface Setup {
   /** Bob's own profile, once he has written it. */
   bobProfile: Writable<ProfileHolder>;
 
+  /** Dave's principal, as his own run of a handler finds it. */
+  daveDid: Writable<MaybeDID>;
+
   /** The direct room Bob created, once he has. */
   held: Writable<{ room?: Cell<ChatRoomLink> }>;
+
+  /** The direct room Dave created, once he has. */
+  heldFromDave: Writable<{ room?: Cell<ChatRoomLink> }>;
 }
 
 export const setup = pattern(() => ({
@@ -73,7 +89,9 @@ export const setup = pattern(() => ({
   bobDid: Writable.of<MaybeDID>(""),
   aliceProfile: Writable.of<ProfileHolder>({}),
   bobProfile: Writable.of<ProfileHolder>({}),
+  daveDid: Writable.of<MaybeDID>(""),
   held: Writable.of<{ room?: Cell<ChatRoomLink> }>({}),
+  heldFromDave: Writable.of<{ room?: Cell<ChatRoomLink> }>({}),
 }));
 
 /** What `introduce` is bound to. */
@@ -123,6 +141,9 @@ interface AcceptAsHostState {
 
   /** The room to accept. */
   held: Writable<{ room?: Cell<ChatRoomLink> }>;
+
+  /** The request's id. */
+  requestId: string;
 }
 
 /**
@@ -131,16 +152,17 @@ interface AcceptAsHostState {
  */
 const acceptAsHost = handler<unknown, AcceptAsHostState>((
   _event,
-  { accept, held },
+  { accept, held, requestId },
 ) => {
   accept.send({
-    requestId: "accepted",
+    requestId,
     room: held.key("room").resolveAsCell(),
     keepArchived: true,
   });
 });
 
-// Writes her profile, and has her manager accept the room Bob created.
+// Writes her profile, and has her manager accept the rooms Bob and Dave
+// created.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const own = testRoomProfile({});
   const action_hand_profile = action(() =>
@@ -163,7 +185,11 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
       { label: "alice-ready" },
       { await: "bob-done" },
       {
-        action: acceptAsHost({ accept: manager.accept, held: setup.held }),
+        action: acceptAsHost({
+          accept: manager.accept,
+          held: setup.held,
+          requestId: "accepted",
+        }),
         event: {},
       },
       // The acceptance names no profile, and the room's roster lists Bob's.
@@ -173,6 +199,27 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
           manager.rooms[0]?.counterpart === setup.bobDid.get() &&
           namesProfile(manager.rooms[0], setup.bobProfile)
         ),
+      },
+      { label: "alice-accepted" },
+      { await: "dave-done" },
+      {
+        action: acceptAsHost({
+          accept: manager.accept,
+          held: setup.heldFromDave,
+          requestId: "accepted-from-dave",
+        }),
+        event: {},
+      },
+      // The room's roster lists no profile that is Dave's own.
+      {
+        assertion: assert(() => {
+          const daves = manager.rooms.find((entry) =>
+            entry.counterpart === setup.daveDid.get()
+          );
+          return setup.daveDid.get() !== "" && manager.rooms.length === 2 &&
+            daves !== undefined && daves.kind === "direct" &&
+            daves.counterpartProfile === undefined;
+        }),
       },
     ],
   };
@@ -266,4 +313,47 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   };
 });
 
-export default multiUserTest({ setup, participants: { alice, bob } });
+// Starts a direct chat with Alice under a profile that names no one, and
+// hands the room over.
+export const dave = pattern<{ setup: Setup }>(({ setup }) => {
+  const profile = Writable.of<UnattestedProfile>({ name: "Dave" });
+  const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
+  const manager = FabriChatManagerCore({
+    myProfile: profile,
+    sessionProfile: profile,
+    sharedSpaceCatalog: emptyCatalog(),
+    direct: Writable.of<Record<string, ChatIndexEntry>>({}),
+    requests,
+    outgoingNotices: Writable.of<ChatManagerNotice[]>([]),
+  } as ManagerArg);
+  const action_hand_over = action(() =>
+    setup.heldFromDave.key("room").set(
+      requests.key("d-alice").key("entry").key("room").resolveAsCell(),
+    )
+  );
+
+  return {
+    [TESTS]: [
+      { action: introduce({ me: setup.daveDid }), event: {} },
+      { await: "alice-accepted" },
+      {
+        action: manager.openDirect,
+        event: { requestId: "d-alice", counterpart: setup.aliceDid },
+        trustedUi: startGesture,
+      },
+      { action: action_hand_over },
+      {
+        assertion: assert(() =>
+          manager.rooms.length === 1 &&
+          manager.rooms[0]?.counterpart === setup.aliceDid.get()
+        ),
+      },
+      { label: "dave-done" },
+    ],
+  };
+});
+
+export default multiUserTest({
+  setup,
+  participants: { alice, bob, dave },
+});
