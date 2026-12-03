@@ -877,10 +877,10 @@ that fails:
    with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
    its handling fails, `unconfirmed` when no such row is there).
 
-A step's handling whose outcome is withheld from the acting runtime, as the
-handling of a handler that reads data the space does not admit is, counts as
-handled; the delivery is then confirmed by reading the offers back, as any
-delivery is.
+A `receive` whose handling's outcome is withheld from the acting runtime, as
+the handling of a handler that reads data the space does not admit is, may
+have delivered the offer, so the offer goes on to read the inbox's offers
+back, as for any delivery, and only a row found there counts as delivered.
 
 It returns whether the principal is granted, the profile listed and the offer
 delivered, the inbox, and the step that failed, if one did. Each step leaves
@@ -938,7 +938,8 @@ code), as the worker shows them to the page, with the name each member's first
 profile shows, and so reads one space's members and never another's. To an `OWNER` of the space it offers
 adding someone by their profile's space, removing a member, and making an
 invitation link, open or addressed to a profile, admitting `READ` or `WRITE`
-for a week, whose preview names the space's kind and title. Each act is a
+for a week, whose preview names the space's kind, and its title where the
+root shows one a preview can carry. Each act is a
 request to the shell's worker (`RuntimeClient.offerSocialSpace()`,
 `removeFromSocialSpace()` and `inviteToSocialSpace()`), which makes it as the
 user, through the functions above. Nothing in pattern code reaches those

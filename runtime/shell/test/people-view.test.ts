@@ -249,6 +249,8 @@ describe("XPeopleView", () => {
     it("names each member by their first profile's name, beside their principal", async () => {
       const mounted = await listed(owner);
       const profile = Object.assign(Object.create(CellHandle.prototype), {
+        space: () => "did:key:z6Mk-shell-people-view-grace",
+        id: () => "of:grace",
         asSchema: () => ({ sync: () => Promise.resolve({ name: "Grace" }) }),
       });
 

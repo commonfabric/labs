@@ -107,6 +107,11 @@ function shortDid(did: string): string {
   return did.length <= 24 ? did : `${did.slice(0, 14)}…${did.slice(-6)}`;
 }
 
+/** Returns the key the panel keeps the name `profile` shows under. */
+function profileKey(profile: CellHandle<unknown>): string {
+  return `${profile.space()}/${profile.id()}`;
+}
+
 /**
  * Returns the members `value`, the root's members as read, lists, or
  * `undefined` while the root holds no list of them, as it holds none before
@@ -269,9 +274,14 @@ export class XPeopleView extends BaseView {
   @state()
   private accessor _members: readonly PanelMember[] | undefined = undefined;
 
-  /** The name each member's profile shows, by principal, once read. */
+  /**
+   * The name each profile a member is shown by shows, keyed by the profile
+   * (`profileKey()`), once read. A name is read once for each profile the
+   * panel shows, so an edit to a name shows when the panel lists the space
+   * again.
+   */
   @state()
-  private accessor _names: ReadonlyMap<DID, string> = new Map();
+  private accessor _names: ReadonlyMap<string, string> = new Map();
 
   /** Whether an act the panel asked for has yet to be answered. */
   @state()
@@ -347,9 +357,10 @@ export class XPeopleView extends BaseView {
     const update = (value: unknown) => {
       const members = membersOf(value);
       this._members = members;
-      for (const { principal, profile } of members ?? []) {
-        if (profile === undefined || this._names.has(principal)) continue;
-        void this.#readName(principal, profile);
+      for (const { profile } of members ?? []) {
+        if (profile === undefined) continue;
+        const key = profileKey(profile);
+        if (!this._names.has(key)) void this.#readName(key, profile);
       }
     };
     this.#stopFollowing = root.subscribe(update, {
@@ -363,21 +374,18 @@ export class XPeopleView extends BaseView {
   }
 
   /**
-   * Helper for `#follow`, which reads the name `profile`, one of
-   * `principal`'s profiles, shows, and keeps it, leaving none for a profile
-   * that shows none or cannot be read.
+   * Helper for `#follow`, which reads the name `profile` shows, and keeps it
+   * under `key`, the profile's own, leaving none for a profile that shows
+   * none or cannot be read.
    */
-  async #readName(
-    principal: DID,
-    profile: CellHandle<unknown>,
-  ): Promise<void> {
+  async #readName(key: string, profile: CellHandle<unknown>): Promise<void> {
     try {
       const shown = await profile.asSchema<{ name?: string }>(
         PROFILE_NAME_SCHEMA,
       ).sync();
       const name = shown?.name;
       if (typeof name !== "string" || name === "") return;
-      this._names = new Map([...this._names, [principal, name]]);
+      this._names = new Map([...this._names, [key, name]]);
     } catch {
       // A profile that can't be read is shown by its principal alone.
     }
@@ -502,7 +510,9 @@ export class XPeopleView extends BaseView {
   };
 
   #renderMember(member: PanelMember, owner: boolean) {
-    const name = this._names.get(member.principal);
+    const name = member.profile === undefined
+      ? undefined
+      : this._names.get(profileKey(member.profile));
     const self = member.principal === this.principal;
     return html`
       <li data-principal="${member.principal}">

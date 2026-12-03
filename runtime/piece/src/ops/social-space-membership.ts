@@ -295,7 +295,7 @@ export async function offerSocialSpace(
     "addParticipant",
     { profile: profile.getAsLink() },
   );
-  if (!handled(listing)) {
+  if (listing.status !== "settled") {
     return { ...outcome, error: "roster", detail: listing.message };
   }
   outcome.listed = true;
@@ -318,7 +318,7 @@ export async function offerSocialSpace(
     "receive",
     sent,
   );
-  if (!handled(delivery)) {
+  if (!deliveredOrWithheld(delivery)) {
     return { ...outcome, error: "deliver", detail: delivery.message };
   }
   if (!await holdsOffer(inbox, sent)) {
@@ -548,13 +548,13 @@ export async function socialSpaceOf(
 }
 
 /**
- * Whether `call`, a call of a verb, was handled: it settled, or it was
- * handled with its outcome withheld from this runtime, as the handling of a
- * handler that reads data the space does not admit is. The roster and
- * delivery steps of an offer need only that the handling happened, and the
- * delivery is then confirmed by reading the inbox's offers.
+ * Whether `call`, the call of an inbox's `receive`, may have delivered the
+ * offer: it settled, or it was handled with its outcome withheld from this
+ * runtime, as the handling of a handler that reads data the space does not
+ * admit is. A withheld handling may or may not have committed, so the
+ * delivery is then confirmed, as any is, by reading the inbox's offers.
  */
-function handled(
+function deliveredOrWithheld(
   call: VerbCall,
 ): call is Extract<VerbCall, { status: "settled" | "withheld" }> {
   return call.status === "settled" || call.status === "withheld";

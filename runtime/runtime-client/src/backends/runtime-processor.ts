@@ -50,6 +50,8 @@ import {
   type UnresolvedEventAttention,
 } from "@commonfabric/memory/v2";
 import {
+  CHAT_ROOM_SPACE_KIND,
+  LOOM_SPACE_KIND,
   offerSocialSpaceToProfile,
   PieceController,
   PiecesController,
@@ -4269,7 +4271,9 @@ export class RuntimeProcessor {
   /**
    * Returns the kind of social space the requested space is, as
    * `socialSpaceOf()` reads it for this runtime's principal, or why it is not
-   * one.
+   * one. A principal that vetting refuses for want of `WRITE`, such as a
+   * member with `READ`, is answered with the social kind the space declares,
+   * when it declares one, since it is shown the space's people too.
    *
    * @throws When the space is not a DID, or what `socialSpaceOf()` throws.
    */
@@ -4282,9 +4286,16 @@ export class RuntimeProcessor {
       space,
       this.#identity.did(),
     );
-    return "refusal" in vetted
-      ? { refusal: vetted.refusal }
-      : { kind: vetted.kind };
+    if (!("refusal" in vetted)) return { kind: vetted.kind };
+    if (vetted.refusal === "recipient-access-refused") {
+      const declared = await this.#runtime.spaceKind(space).catch(() =>
+        undefined
+      );
+      if (declared === CHAT_ROOM_SPACE_KIND || declared === LOOM_SPACE_KIND) {
+        return { kind: declared };
+      }
+    }
+    return { refusal: vetted.refusal };
   }
 
   /**

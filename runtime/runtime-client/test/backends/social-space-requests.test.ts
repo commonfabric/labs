@@ -132,6 +132,39 @@ describe("social-space requests", () => {
       ).toEqual({ kind: "fabrichat-room" });
     });
 
+    it("returns the kind a room's space declares to a member who may only read it", async () => {
+      const reader = await Identity.fromPassphrase(
+        "social space requests reader",
+      );
+      const space = await runtime.createSpace({
+        grants: { [reader.did()]: "READ" },
+        spaceKind: "fabrichat-room",
+      });
+      const readerRuntime = new Runtime({
+        apiUrl: new URL(HOST),
+        storageManager: TestStorageManager.create(
+          { as: reader, memoryHost: new URL("memory://") },
+          new PrincipalSessionFactory(server),
+        ),
+        experimental: { serverExecution: false },
+      });
+      try {
+        const readers = buildProcessor({
+          runtime: readerRuntime,
+          identity: reader,
+        });
+
+        expect(
+          await readers.handleSocialSpaceDescribe({
+            type: RequestType.SocialSpaceDescribe,
+            space,
+          }),
+        ).toEqual({ kind: "fabrichat-room" });
+      } finally {
+        await readerRuntime.dispose();
+      }
+    });
+
     it("returns `space-not-social` for a space that is no social space", async () => {
       const space = await runtime.createSpace({});
 
