@@ -325,6 +325,29 @@ export const appendHarnessCfcModelContextObservations = (
   };
 };
 
+/**
+ * `context` with `confidentiality` joined into its label and its observations
+ * kept: what a caller handed the run inline (`--input-confidentiality`), which
+ * reached the model through no tool and so has no observation. A context made
+ * here holds that label when `context` is absent, even an empty one, so a run
+ * given an input label always reports a label.
+ */
+export const joinHarnessCfcModelContextConfidentiality = (
+  context: HarnessCfcModelContext | undefined,
+  confidentiality: readonly CfcConfClause[],
+  at: string,
+): HarnessCfcModelContext => ({
+  type: "cf-harness.cfc-model-context",
+  version: 1,
+  updatedAt: at,
+  label: withoutConfidentialityPromptSlotInfluence(
+    mergeConfidentialityOnlyLabels([context?.label, {
+      confidentiality: [...confidentiality],
+    }]),
+  ) ?? { confidentiality: [] },
+  observations: [...(context?.observations ?? [])],
+});
+
 const isPromptSlotInfluenceAtom = (atom: unknown): boolean =>
   isObjectNotArray(atom) &&
   (atom as { type?: unknown }).type === CFC_ATOM_TYPE.PromptSlotInfluence;

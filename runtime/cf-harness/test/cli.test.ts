@@ -174,6 +174,46 @@ test("parseCfHarnessCliArgs resolves defaults from cwd and positional prompt tex
   assertEquals(parsed.imageAttachments, []);
 });
 
+test("parseCfHarnessCliArgs reads --input-confidentiality as a list of clauses, and leaves it unset when absent", async () => {
+  const clause = {
+    type: "https://commonfabric.org/cfc/atom/user",
+    subject: "did:key:alice",
+  };
+  const parsed = await parseCfHarnessCliArgs(
+    ["--input-confidentiality", JSON.stringify([clause]), "Ask"],
+    { cwd: "/tmp/project", env: {} },
+  );
+  const plain = await parseCfHarnessCliArgs(["Ask"], {
+    cwd: "/tmp/project",
+    env: {},
+  });
+
+  if ("help" in parsed || "help" in plain) {
+    throw new Error("expected config result");
+  }
+  expect(parsed.inputConfidentiality).toEqual([clause]);
+  expect(plain).not.toHaveProperty("inputConfidentiality");
+});
+
+test("parseCfHarnessCliArgs refuses an --input-confidentiality that is not a JSON list of clauses", async () => {
+  for (
+    const value of [
+      "not json",
+      "{}",
+      "[1]",
+      '[{"anyOf": []}]',
+      '{"confidentiality": []}',
+    ]
+  ) {
+    await expect(
+      parseCfHarnessCliArgs(["--input-confidentiality", value, "Ask"], {
+        cwd: "/tmp/project",
+        env: {},
+      }),
+    ).rejects.toThrow("`--input-confidentiality` must be");
+  }
+});
+
 test("parseCfHarnessCliArgs collects every --docs-corpus-root", async () => {
   const parsed = await parseCfHarnessCliArgs(
     [

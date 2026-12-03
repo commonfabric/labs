@@ -364,9 +364,9 @@ const fabricReadOf = async (
  * read-capped at the ceiling the host grants its identity in its space, as
  * the Fabric lane resolves it, with nothing narrower requested, and admits
  * beside it what the profile's observation policy grants (`fabricReadOf`).
- * The request's
- * `inputs` become the run's input cells, each held by the model as a handle,
- * and the space of each one living outside the profile's is admitted for the
+ * The request's `label` gives the run its input confidentiality. The
+ * request's `inputs` become the run's input cells, each held by the model as
+ * a handle, and the space of each one living outside the profile's is admitted for the
  * run on the host the request's `foreignSpaces` names for it; `narrowLocalJobProfile` has already refused them
  * under a profile with no fabric session. A follow-up's `continueFrom` names
  * the harness artifact root recorded in its predecessor's `report.runRef`.
@@ -448,6 +448,13 @@ export const localJobSpecOf = async (
       ? { cacheAffinityKey: profile.cacheAffinityKey }
       : {}),
     instructions: framing.length > 0 ? framing.join("\n\n") : undefined,
+    // The run is given the label's confidentiality alone. Its integrity is the
+    // caller's own claim of where the request came from, which nothing here
+    // checks, and what the run derives is the model's work, which holds no
+    // input's integrity; the model context's label is confidentiality only.
+    ...(request.label !== undefined
+      ? { inputConfidentiality: request.label.confidentiality }
+      : {}),
     model: profile.model ?? options.model,
     ...(profile.modelProvider !== undefined
       ? { modelProvider: profile.modelProvider }
@@ -836,10 +843,13 @@ export class LocalJobLane {
       // A job's way of browsing is chosen here, once: in sessions when the
       // runner read the person's consent as it added the job, and otherwise
       // through a child, as with a host, command host or runner that predates
-      // sessions. In sessions, a job that is ordinary has no browser.
+      // sessions. In sessions, a job that is ordinary has no browser. A job
+      // whose request carries a label is ordinary: its task is not the
+      // person's words alone.
       const { browserHost: hosted, ...hostless } = narrowed.profile;
       const inSessions = job.readsConsent === true;
       const browses = hosted === true && inSessions &&
+        job.request.label === undefined &&
         narrowed.profile.taskRole === "direct-command" &&
         jobBrowses(job.request.task, browsing, followsBrowsing);
       const profile: LocalJobProfile = inSessions ? hostless : narrowed.profile;
@@ -1009,8 +1019,11 @@ export class LocalJobLane {
             ...result.report,
             // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
             // The result of a job that browses holds what it read on the
-            // person's sites, which goes nowhere without its label.
-            ...(browsed && result.outcome === "completed" &&
+            // person's sites, and that of a job whose request carries a label
+            // holds what it was handed; neither goes anywhere without its
+            // label.
+            ...((browsed || job.request.label !== undefined) &&
+                result.outcome === "completed" &&
                 result.label !== undefined
               ? { resultLabel: result.label }
               : {}),

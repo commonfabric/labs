@@ -12,7 +12,8 @@ import { materializeImageAttachmentContentPart } from "@commonfabric/cf-harness/
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { FileHarnessProviderSettingsStore } from "@commonfabric/cf-harness/auth/provider-settings";
 import { HarnessControlError } from "@commonfabric/cf-harness/control-errors";
-import { cfcAtom } from "@commonfabric/api/cfc";
+import { webAccountDataAtom } from "@commonfabric/cf-harness/cfc-browsing";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
 import { renderCellReference } from "@commonfabric/runner/shared";
 import {
@@ -119,6 +120,9 @@ describe("runHarnessJob()", () => {
       resultPath: string;
       emit: () => Promise<void>;
       emitUsage: (usage: HarnessModelUsage) => Promise<void>;
+
+      /** The run state of the job's own engine. */
+      runState: () => HarnessPromptLoopResult["runState"];
     }) => Promise<HarnessPromptLoopResult>,
     options: {
       signal?: AbortSignal;
@@ -161,6 +165,7 @@ describe("runHarnessJob()", () => {
               seen.role = prompt.promptSlotBinding?.role;
               seen.signal = prompt.signal;
               return script({
+                runState: () => loopOptions.engine!.getRunState(),
                 resultPath:
                   loopOptions.engine!.getRunState().structuredResult!.path,
                 emitUsage: async (usage) => {
@@ -621,6 +626,44 @@ describe("runHarnessJob()", () => {
       });
     }
 
+    it("starts the run's model context at the spec's input confidentiality, which the result's label carries, and gives a run without one no label", async () => {
+      const alice = cfcAtom.user("did:key:alice");
+
+      /** A script that answers with its engine's model context. */
+      const labeling = async (
+        { resultPath, runState }: {
+          resultPath: string;
+          runState: () => HarnessPromptLoopResult["runState"];
+        },
+      ) => {
+        await Deno.writeTextFile(
+          resultPath,
+          JSON.stringify({ answer: "Titan" }),
+        );
+        const base = loopResult(runRoot);
+        const { cfcModelContext } = runState();
+        return {
+          ...base,
+          runState: {
+            ...base.runState,
+            ...(cfcModelContext !== undefined ? { cfcModelContext } : {}),
+          },
+        };
+      };
+      const labeled = await runScripted(
+        plainSpec({ inputConfidentiality: [alice] }),
+        labeling,
+      );
+      const plain = await runScripted(plainSpec(), labeling);
+
+      expect(labeled.result).toMatchObject({
+        outcome: "completed",
+        label: { confidentiality: [alice] },
+      });
+      expect(plain.result.outcome).toBe("completed");
+      expect(plain.result).not.toHaveProperty("label");
+    });
+
     it("passes no fabric session and no input cell", async () => {
       const { result, seen } = await runScripted(
         plainSpec(),
@@ -972,6 +1015,116 @@ describe("runHarnessJob()", () => {
       expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
         "cfcReadCaveatKinds",
       );
+    });
+
+    it("ends `failed` as `CFC_REFUSED` before the harness starts when the spec's input confidentiality falls outside its ceiling and observation policy", async () => {
+      const me = cfcAtom.user("did:key:me");
+      const unscreened = cfcAtom.caveat(
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+        cfcAtom.resource("web-page", "https://example.com/"),
+      );
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: [me],
+        inputs: {},
+      };
+
+      for (
+        const [inputConfidentiality, caveatKinds] of [
+          [[me, cfcAtom.user("did:key:someone-else")], undefined],
+          [[unscreened], undefined],
+        ] as const
+      ) {
+        const { result, seen } = await runScripted(
+          plainSpec({
+            inputConfidentiality,
+            fabric: { ...fabric, ...(caveatKinds ? { caveatKinds } : {}) },
+          }),
+          answering("Titan"),
+        );
+        expect(result).toMatchObject({
+          outcome: "failed",
+          errorCode: "CFC_REFUSED",
+          errorDetail: expect.stringContaining(
+            "The input's label holds 1 clause the job's read ceiling and observation policy do not admit",
+          ),
+        });
+        expect(seen.loopOptions).toBeUndefined();
+      }
+
+      for (
+        const [inputConfidentiality, caveatKinds] of [
+          [[me], undefined],
+          [[unscreened], [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened]],
+        ] as const
+      ) {
+        const { seen } = await runScripted(
+          plainSpec({
+            inputConfidentiality,
+            fabric: { ...fabric, ...(caveatKinds ? { caveatKinds } : {}) },
+          }),
+          answering("Titan"),
+        );
+        expect(seen.loopOptions?.engine?.getRunState().cfcModelContext?.label)
+          .toEqual({ confidentiality: inputConfidentiality });
+      }
+    });
+
+    it("admits an input label of the person's own account data where the fabric part admits it, and refuses another person's", async () => {
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const own = webAccountDataAtom(person, "https://mail.example");
+      const others = webAccountDataAtom(
+        "did:key:z6MkSomeoneElse",
+        "https://mail.example",
+      );
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: [cfcAtom.user(person)],
+        inputs: {},
+      };
+
+      const admitted = await runScripted(
+        plainSpec({
+          inputConfidentiality: [own],
+          fabric: { ...fabric, accountDataOf: person },
+        }),
+        answering("Titan"),
+      );
+      expect(admitted.result.outcome).toBe("completed");
+      expect(
+        admitted.seen.loopOptions?.engine?.getRunState().cfcModelContext
+          ?.label,
+      ).toEqual({ confidentiality: [own] });
+
+      for (
+        const [inputConfidentiality, accountDataOf] of [
+          [[others], person],
+          [[own], undefined],
+        ] as const
+      ) {
+        const { result, seen } = await runScripted(
+          plainSpec({
+            inputConfidentiality,
+            fabric: {
+              ...fabric,
+              ...(accountDataOf !== undefined ? { accountDataOf } : {}),
+            },
+          }),
+          answering("Titan"),
+        );
+        expect(result).toMatchObject({
+          outcome: "failed",
+          errorCode: "CFC_REFUSED",
+          errorDetail: expect.stringContaining(
+            "The input's label holds 1 clause the job's read ceiling and observation policy do not admit",
+          ),
+        });
+        expect(seen.loopOptions).toBeUndefined();
+      }
     });
 
     it("configures the account data the spec's fabric part admits beside a ceiling for that person", async () => {

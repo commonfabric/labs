@@ -92,6 +92,7 @@ import {
   resolveHarnessConfig,
   type ResolveHarnessConfigOptions,
 } from "./config.ts";
+import { clausesOutsideObservationBound } from "./cfc-observation-policy.ts";
 import { harnessFabricSessionPosture } from "./cfc-posture.ts";
 import {
   type HarnessDocsCorpus,
@@ -124,6 +125,7 @@ import {
   createHarnessCfcModelContextInputLabels,
   type HarnessCfcModelContext,
   type HarnessCfcModelContextObservationInput,
+  joinHarnessCfcModelContextConfidentiality,
 } from "./contracts/cfc-model-context.ts";
 import type { HarnessCfcPolicySnapshot } from "./contracts/cfc-policy-snapshot.ts";
 import type {
@@ -617,6 +619,17 @@ export interface CreateHarnessEngineOptions
 
   /** Parent model-context labels retained by a newly delegated child. */
   inheritedCfcModelContext?: HarnessCfcModelContext;
+
+  /**
+   * The confidentiality of what the caller hands the run inline: its prompt,
+   * system prompt and image attachments. It joins the run's model context, new
+   * or recorded, so everything the run derives carries it.
+   *
+   * @throws Error from the constructor when a clause of it falls outside the
+   * fabric session's read ceiling and observation policy: the run does not
+   * start without it.
+   */
+  inputConfidentiality?: readonly CfcConfClause[];
 
   /**
    * The handle table a new run starts from: an interactive session's table as
@@ -1495,6 +1508,31 @@ export class CfHarnessEngine {
         lineage: options.lineage,
         now: this.#now(),
       });
+    if (options.inputConfidentiality !== undefined) {
+      const outside = clausesOutsideObservationBound(
+        options.inputConfidentiality,
+        this.config.fabricSession?.cfcReadMaxConfidentiality,
+        this.config.fabricSession,
+      );
+      // Stated by count, as the resume refusal states a ceiling: a clause
+      // names spaces and carries field commitments, and this message leaves
+      // the harness.
+      if (outside.length > 0) {
+        throw new Error(
+          `The input confidentiality holds ${outside.length} clause${
+            outside.length === 1 ? "" : "s"
+          } the run's read ceiling and observation policy do not admit`,
+        );
+      }
+      const now = this.#now();
+      this.#runState = patchHarnessRunState(this.#runState, {
+        cfcModelContext: joinHarnessCfcModelContextConfidentiality(
+          this.#runState.cfcModelContext,
+          options.inputConfidentiality,
+          now,
+        ),
+      }, now);
+    }
     this.#outputSequence = this.#runState.toolOutputs.length;
     if (
       options.patternPreview && options.sandboxRuntime === undefined &&

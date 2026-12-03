@@ -2693,7 +2693,7 @@ authority. A caller enqueues
 `{caller, profile, idempotencyKey, task,
 instructions?, context?, resultSchema?, tools?, maxModelTurns?, maxInputBytes?,
 maxOutputTokens?, imageAttachments?, depth?, tags?, domains?, reasoningEffort?,
-browserHost?, inputs?, foreignSpaces?, interactive?, hostMounts?}`
+browserHost?, inputs?, foreignSpaces?, interactive?, hostMounts?, label?}`
 with `POST /jobs`, bounded at 1 MiB of UTF-8 JSON before parsing, reads a job
 with `GET /jobs/<id>` or the newest with `GET /jobs?limit=n` (narrowed to one
 caller's or one profile's jobs with `caller=` and `profile=`), stops one with
@@ -2724,6 +2724,24 @@ null at the end of retained history; otherwise pass it as `before`, keeping the
 same filters, to read the next page. Jobs added between pages do not shift the
 continuation. An unknown cursor is refused. These are read filters on the
 private socket, not grants of authority over a job.
+
+`label` is the IFC label the caller declares for everything inline in the
+request, its task, instructions, context and attachments:
+`{confidentiality: [...clauses], integrity?: [...atoms]}`, the shapes a CFC
+label takes, with no other key. A caller that hands a job a value it read under
+a label, such as another job's result with its `report.resultLabel`, passes that
+label here. A malformed label is refused `400 invalid_request`. The job keeps
+the label as declared and shows it in its `request`; it participates in enqueue
+idempotency and is inherited by follow-ups. The run is given its confidentiality
+as `cf-harness`'s `--input-confidentiality`: its model context starts there, so
+the result and everything the run derives carry it, and the completed job's
+report keeps the run's label beside its result as `resultLabel`. The integrity
+is given to no run: it is the caller's own claim, and the model's work keeps no
+input's integrity. A job whose label holds a clause its profile's read ceiling
+and observation policy do not admit fails as it starts, `CFC_REFUSED` with an
+`errorDetail` giving their count, and runs nothing. A job with a label never
+browses in sessions: it is ordinary, as a job whose task is not the person's
+words alone is. A request without `label` runs as one did before the field.
 
 `interactive` is an optional boolean indicating that a person is waiting.
 Interactive queued jobs start ahead of every queued background job, oldest first
@@ -2913,13 +2931,15 @@ A caller sends another message with `POST /jobs/<id>/messages`, also bounded at
 }
 ```
 
-`caller` must match the conversation's caller. `message` is a nonempty string;
-`instructions` is optional and replaces the system framing of a follow-up,
-inherited by later jobs unless replaced again. `imageAttachments`, `inputs` and
-`foreignSpaces` use the enqueue shapes, bounds and profile validation. Images
-join the follow-up's new prompt; inputs add named handles, with foreign spaces
-routed as on enqueue. Existing history and held input routes carry forward;
-omitted attachments are not sent again as new inputs.
+`caller` must match the conversation's caller. A message carries no `label`, and
+one naming it is refused `400 invalid_request`: a labeled value goes in a new
+job's request. `message` is a nonempty string; `instructions` is optional and
+replaces the system framing of a follow-up, inherited by later jobs unless
+replaced again. `imageAttachments`, `inputs` and `foreignSpaces` use the enqueue
+shapes, bounds and profile validation. Images join the follow-up's new prompt;
+inputs add named handles, with foreign spaces routed as on enqueue. Existing
+history and held input routes carry forward; omitted attachments are not sent
+again as new inputs.
 
 `instructions`, `imageAttachments` and `inputs` (with their `foreignSpaces`) are
 follow-up-only: a message carrying any of them, to a queued or running head with
@@ -2981,7 +3001,7 @@ Every refusal is `{ok: false, code, error}`:
 
 | Status | Code                   | Condition                                                                                      |
 | ------ | ---------------------- | ---------------------------------------------------------------------------------------------- |
-| 400    | `invalid_request`      | Invalid JSON, missing or mistyped fields, or an empty message.                                 |
+| 400    | `invalid_request`      | Invalid JSON, missing or mistyped fields, an empty message, or a `label`.                      |
 | 413    | `too_large`            | The body exceeds 1 MiB.                                                                        |
 | 404    | `not_found`            | The target job does not exist.                                                                 |
 | 403    | `not_callers`          | The body names another caller.                                                                 |
@@ -3018,15 +3038,16 @@ console's `--allow-browser-host` does for a turn. A caller whose browser keeps
 named sessions declares `browserHost: {"sessions": true}`. Where the job's
 `context` also names the person, the runner reads the person's consent in it and
 in the messages to its conversation, and the job then browses in those sessions,
-or has no browser. A job that a runner which predates sessions added browses
-through a child. The caller holds `GET /jobs/<id>/browser/stream` open, a stream
-of server-sent `request {id, session, operation}` (with `session` absent for the
-job's unnamed session), `withdraw {id}` and `close` events, and answers each
-operation with `POST /jobs/<id>/browser/result {id, result}` (the operations and
-results are cf-harness's `contracts/browser-host.ts`). The semantics are the
-console host's: every operation is answered, one withdrawn while the host holds
-it is acknowledged by its answer before the next operation for the same session
-is sent, other sessions and every `session-list` and `site-of` carry on, and the
+or has no browser; a job whose request carries a `label` has none. A job that a
+runner which predates sessions added browses through a child. The caller holds
+`GET /jobs/<id>/browser/stream` open, a stream of server-sent
+`request {id, session, operation}` (with `session` absent for the job's unnamed
+session), `withdraw {id}` and `close` events, and answers each operation with
+`POST /jobs/<id>/browser/result {id, result}` (the operations and results are
+cf-harness's `contracts/browser-host.ts`). The semantics are the console host's:
+every operation is answered, one withdrawn while the host holds it is
+acknowledged by its answer before the next operation for the same session is
+sent, other sessions and every `session-list` and `site-of` carry on, and the
 job's end says `close` and settles anything outstanding as `session-ended`.
 Unlike the console's, the stream is resumable, since the caller is usually a
 relay: a dropped stream leaves the host open, a new attach replaces the old and

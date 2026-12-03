@@ -164,6 +164,82 @@ describe("local-jobs/api", () => {
       }
     });
 
+    it("stores a request's `label` with the job, integrity and all, and stores none for a request without one", async () => {
+      const { post, store } = apiWith();
+      try {
+        const label = {
+          confidentiality: [
+            {
+              type: "https://commonfabric.org/cfc/atom/user",
+              subject: "did:key:alice",
+            },
+            {
+              anyOf: [
+                {
+                  type: "https://commonfabric.org/cfc/atom/user",
+                  subject: "did:key:alice",
+                },
+                {
+                  type: "https://commonfabric.org/cfc/atom/user",
+                  subject: "did:key:bob",
+                },
+              ],
+            },
+          ],
+          integrity: [{
+            type: "https://commonfabric.org/cfc/atom/builtin",
+            name: "x",
+          }],
+        };
+        const labeled = await post("/jobs", { ...BODY, label });
+        const plain = await post("/jobs", {
+          ...BODY,
+          idempotencyKey: "weaver-ask:2",
+        });
+
+        expect(labeled.status).toBe(201);
+        const { job } = await labeled.json();
+        expect(job.request.label).toEqual(label);
+        expect(store.get(job.id)?.request.label).toEqual(label);
+        expect(plain.status).toBe(201);
+        expect((await plain.json()).job.request).not.toHaveProperty("label");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("returns `400 invalid_request` for a malformed `label`, adding no job", async () => {
+      const { post, store, kicked } = apiWith();
+      try {
+        for (
+          const label of [
+            "secret",
+            null,
+            [],
+            {},
+            { integrity: [] },
+            { confidentiality: "secret" },
+            { confidentiality: [1] },
+            { confidentiality: [{ anyOf: [] }] },
+            { confidentiality: [{ subject: "did:key:alice" }] },
+            { confidentiality: [], integrity: [{ anyOf: ["x"] }] },
+            { confidentiality: [], extra: true },
+          ]
+        ) {
+          const response = await post("/jobs", { ...BODY, label });
+          expect(response.status).toBe(400);
+          expect(await response.json()).toMatchObject({
+            code: "invalid_request",
+            error: expect.stringContaining("`label` must be"),
+          });
+        }
+        expect(store.list(10)).toEqual([]);
+        expect(kicked).toEqual([]);
+      } finally {
+        store.close();
+      }
+    });
+
     it("retains the interactive flag on a follow-up request", async () => {
       const { post, store } = apiWith();
       try {
@@ -1040,6 +1116,7 @@ describe("local-jobs/api", () => {
         { ...MESSAGE, message: "" },
         { ...MESSAGE, message: 1 },
         { ...MESSAGE, instructions: null },
+        { ...MESSAGE, label: { confidentiality: [] } },
       ]
     ) {
       it(`returns 400 invalid_request for ${JSON.stringify(body)}`, async () => {

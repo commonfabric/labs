@@ -1132,6 +1132,12 @@ The current package provides:
   beside a principal, another person's data, or a caveat, given only with a
   ceiling the person's `User` clause fits, recorded as `readAccountDataOf` and
   dropped by the same meets;
+- an input confidentiality (`--input-confidentiality`), the clauses of what the
+  caller hands a batch run inline (prompt, system prompt, images): the run's
+  model context starts at it, a continued or resumed run joins it into the one
+  it recorded, so every observation, tool invocation and result label the run
+  derives carries it; a clause outside the read ceiling and observation policy
+  refuses the run before it starts;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity
