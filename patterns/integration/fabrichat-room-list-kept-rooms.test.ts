@@ -34,6 +34,7 @@ import {
   arrivedIn,
   HANDLE,
   heldIn,
+  identityNamed,
   memberOf,
   openedOf,
   RoomListServer,
@@ -198,6 +199,81 @@ describe("fabrichat-room-list-kept-rooms", () => {
       expect(arrivedIn(client, spaces)).toEqual(spaces.map(() => 0));
       expect(heldIn(client, spaces)).toEqual(spaces.map(() => 0));
       expect(openedOf(client, spaces)).toEqual([]);
+    });
+  });
+
+  //
+  // A direct room started with the counterpart's profile
+  //
+
+  describe("a fresh client listing a direct room started with a profile", () => {
+    const listingDirect = once(async () => {
+      // Carol, with a Home and a profile of her own, and the person, who
+      // starts a direct chat with her by that profile.
+      const carol = await identityNamed("carol");
+      const theirs = await openMember(fabric.url, carol, 1);
+      let profile: Cell<unknown>;
+      try {
+        profile = await theirs.home.key("profiles").key(0)
+          .asSchema<Cell<unknown>>(HANDLE).pull();
+      } finally {
+        await closeMember(theirs);
+      }
+      const ada = await openMember(fabric.url, owner, 0);
+      try {
+        const manager = ada.home.key("chatManager");
+        await sendTrusted(ada.controller, manager.key("openDirect"), {
+          requestId: "direct-by-profile",
+          counterpart: carol.did(),
+          profile: ada.controller.runtime.getCellFromLink(
+            profile.getAsNormalizedFullLink(),
+          ),
+        }, CHAT_START);
+        const outcome = await ada.waits.until(
+          "the direct room with Carol",
+          manager.key("requests").key("direct-by-profile") as Cell<
+            { status?: string } | undefined
+          >,
+          (value) => value?.status !== undefined,
+        );
+        expect(outcome.status).toBe("done");
+      } finally {
+        await closeMember(ada);
+      }
+      const client = await fabric.bootClient({ person: owner });
+      const rows = await fabric.listRooms(client, ROOMS + 3);
+      return {
+        carol: carol.did(),
+        profile,
+        client,
+        row: rows.find((row) => row.counterpart === carol.did()),
+      };
+    });
+
+    afterAll(() => fabric.disposeClients());
+
+    it("lists the room with a handle on the counterpart's profile", async () => {
+      const { profile, row } = await listingDirect();
+      expect(row?.kind).toBe("direct");
+      expect(row?.counterpartProfile?.space).toBe(profile.space);
+      expect(
+        row?.counterpartProfile?.getAsNormalizedFullLink().id,
+      ).toBe(profile.getAsNormalizedFullLink().id);
+    });
+
+    it("receives no document from the profile's space until it reads the profile", async () => {
+      const { profile, client, row } = await listingDirect();
+      const space = profile.space as DID;
+      expect(arrivedIn(client, [space])).toEqual([0]);
+      expect(heldIn(client, [space])).toEqual([0]);
+      expect(openedOf(client, [space])).toEqual([]);
+
+      // Reading the profile through the row's handle is what loads it.
+      await row!.counterpartProfile!.asSchema<{ name?: string }>({
+        type: "object",
+        properties: { name: { type: "string" } },
+      }).pull();
+      expect(arrivedIn(client, [space])[0]).toBeGreaterThan(0);
     });
   });
 

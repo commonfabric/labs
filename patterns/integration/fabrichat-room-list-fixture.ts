@@ -72,6 +72,7 @@ export const ROW = {
     room: HANDLE,
     kind: { type: "string" },
     counterpart: { type: "string" },
+    counterpartProfile: HANDLE,
     since: {},
     title: { type: "string" },
     activity: {
@@ -117,6 +118,7 @@ export interface Row {
   room: Cell<unknown>;
   kind: string;
   counterpart?: string;
+  counterpartProfile?: Cell<unknown>;
   title?: string;
   activity?: { count: number; newestAt?: unknown };
 }
