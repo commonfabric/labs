@@ -4,10 +4,12 @@
 
 import { expect } from "@std/expect";
 import type { DID } from "@commonfabric/identity";
-import type {
-  SocialSpaceDescribeResponse,
-  SocialSpaceInviteResponse,
-  SocialSpaceOfferResponse,
+import type { SocialSpaceRemoval } from "@commonfabric/piece/ops";
+import {
+  CellHandle,
+  type SocialSpaceDescribeResponse,
+  type SocialSpaceInviteResponse,
+  type SocialSpaceOfferResponse,
 } from "@commonfabric/runtime-client";
 import {
   afterEach,
@@ -43,6 +45,9 @@ describe("XPeopleView", () => {
     /** Hands the view the members its subscription to the root delivers. */
     deliver(members: unknown): void;
 
+    /** Tells the view's subscription to the root that the read is refused. */
+    refuse(): void;
+
     /**
      * Calls `act`, and resolves with the markup of the first render `holds`
      * is true of.
@@ -74,14 +79,18 @@ describe("XPeopleView", () => {
    */
   function mount(
     principal: DID,
-    described: SocialSpaceDescribeResponse = { kind: "fabrichat-room" },
+    described: SocialSpaceDescribeResponse | Error = {
+      kind: "fabrichat-room",
+    },
     answers: {
-      offer?: SocialSpaceOfferResponse;
+      offer?: SocialSpaceOfferResponse | Error;
+      removal?: SocialSpaceRemoval;
       invite?: SocialSpaceInviteResponse;
     } = {},
   ): Mounted {
     const requests: Request[] = [];
     let subscriber: ((value: unknown) => void) | undefined;
+    let refuser: (() => void) | undefined;
     let moved = () => {};
     class Observed extends PeopleView {
       override requestUpdate(...args: unknown[]): void {
@@ -92,10 +101,14 @@ describe("XPeopleView", () => {
     const view = new Observed();
     const handle = {
       asSchema: () => handle,
-      subscribe: (callback: (value: unknown) => void) => {
+      subscribe: (
+        callback: (value: unknown) => void,
+        options: { onRefused: () => void },
+      ) => {
         requests.push(["subscribe"]);
         subscriber = callback;
-        return () => {};
+        refuser = options.onRefused;
+        return () => requests.push(["unsubscribe"]);
       },
       sync: () => Promise.resolve(undefined),
     };
@@ -105,18 +118,22 @@ describe("XPeopleView", () => {
       runtime: () => ({
         describeSocialSpace: (asked: DID) => {
           requests.push(["describeSocialSpace", asked]);
-          return Promise.resolve(described);
+          return described instanceof Error
+            ? Promise.reject(described)
+            : Promise.resolve(described);
         },
         offerSocialSpace: (...args: unknown[]) => {
           requests.push(["offerSocialSpace", ...args]);
-          return Promise.resolve(
-            answers.offer ??
-              { granted: true, listed: true, delivered: true },
-          );
+          return answers.offer instanceof Error
+            ? Promise.reject(answers.offer)
+            : Promise.resolve(
+              answers.offer ??
+                { granted: true, listed: true, delivered: true },
+            );
         },
         removeFromSocialSpace: (...args: unknown[]) => {
           requests.push(["removeFromSocialSpace", ...args]);
-          return Promise.resolve({ removed: true });
+          return Promise.resolve(answers.removal ?? { removed: true });
         },
         inviteToSocialSpace: (...args: unknown[]) => {
           requests.push(["inviteToSocialSpace", ...args]);
@@ -154,6 +171,7 @@ describe("XPeopleView", () => {
       commands,
       until,
       deliver: (members) => subscriber!({ members }),
+      refuse: () => refuser!(),
     };
   }
 
@@ -226,6 +244,61 @@ describe("XPeopleView", () => {
 
       expect(markup).toContain("Only a chat room or a Loom");
       expect(mounted.requests).toEqual([["describeSocialSpace", space]]);
+    });
+
+    it("names each member by their first profile's name, beside their principal", async () => {
+      const mounted = await listed(owner);
+      const profile = Object.assign(Object.create(CellHandle.prototype), {
+        space: () => "did:key:z6Mk-shell-people-view-grace",
+        id: () => "of:grace",
+        asSchema: () => ({ sync: () => Promise.resolve({ name: "Grace" }) }),
+      });
+
+      const markup = await mounted.until(
+        () =>
+          mounted.deliver([
+            { principal: owner, level: "OWNER", profiles: [] },
+            { principal: member, level: "WRITE", profiles: [profile] },
+          ]),
+        (markup) => markup.includes("Grace"),
+      );
+
+      expect(markup).toContain("Member · did:key:z6Mk-");
+    });
+
+    it("lists no one while the root holds no member list, and no one once the read is refused", async () => {
+      const mounted = await listed(member);
+
+      const unlisted = await mounted.until(
+        () => mounted.deliver(undefined),
+        (markup) => markup.includes("Reading who belongs"),
+      );
+      const refused = await mounted.until(
+        () => mounted.refuse(),
+        (markup) => markup.includes('aria-label="Members of this space"'),
+      );
+
+      expect(unlisted).not.toContain("data-principal");
+      expect(refused).not.toContain("data-principal");
+    });
+
+    it("says the space's people can't be read when describing it fails", async () => {
+      const mounted = mount(owner, new Error("no worker"));
+
+      const markup = await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        (markup) => markup.includes('role="alert"'),
+      );
+
+      expect(markup).toContain("This space's people can't be read.");
+    });
+
+    it("stops following the space's members once taken out of the page", async () => {
+      const { view, requests } = await listed(member);
+
+      view.disconnectedCallback();
+
+      expect(requests.at(-1)).toEqual(["unsubscribe"]);
     });
 
     it("asks nothing of a runtime it doesn't have", async () => {
@@ -350,6 +423,59 @@ describe("XPeopleView", () => {
       );
     });
 
+    it("says why a removal was refused", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        removal: { refused: "no-concrete-owner" },
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([
+            { principal: owner, level: "OWNER", profiles: [] },
+            { principal: member, level: "OWNER", profiles: [] },
+          ]),
+        (markup) => markup.includes('class="remove"'),
+      );
+
+      const markup = await mounted.until(
+        () => fire(mounted.view, "click", 'class="remove"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(markup).toContain("The space needs another owner first.");
+    });
+
+    it("says something went wrong when the runtime fails an act", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        offer: new Error("the worker went away"),
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([{ principal: owner, level: "OWNER", profiles: [] }]),
+        (markup) => markup.includes('id="people-add"'),
+      );
+      fire(
+        mounted.view,
+        "input",
+        'name="add-profile"',
+        fieldEvent("input", "add-profile", profile),
+      );
+
+      const markup = await mounted.until(
+        () => fire(mounted.view, "click", 'id="people-add-button"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(markup).toContain("Something went wrong.");
+    });
+
     it("removes the member whose Remove it was given", async () => {
       const mounted = await listed(owner);
 
@@ -390,6 +516,61 @@ describe("XPeopleView", () => {
       expect(markup).toContain("http://localhost:8000/join?x#code=y");
       expect(markup).toContain(
         "Only that profile's owner can join with this link.",
+      );
+    });
+
+    it("makes an open link when no profile is named, and says why one was refused", async () => {
+      const mounted = mount(owner, { kind: "fabrichat-room" }, {
+        invite: { refused: "space-not-social" },
+      });
+      await mounted.until(
+        () => changed(mounted.view, ["rt", "space"]),
+        () => mounted.requests.some(([name]) => name === "subscribe"),
+      );
+      await mounted.until(
+        () =>
+          mounted.deliver([{ principal: owner, level: "OWNER", profiles: [] }]),
+        (markup) => markup.includes('id="people-link"'),
+      );
+      fire(
+        mounted.view,
+        "change",
+        'name="link-access"',
+        fieldEvent("change", "link-access", "READ"),
+      );
+
+      const markup = await mounted.until(
+        () => fire(mounted.view, "click", 'id="people-link-button"'),
+        (markup) => markup.includes('id="people-outcome"'),
+      );
+
+      expect(mounted.requests).toContainEqual([
+        "inviteToSocialSpace",
+        space,
+        "READ",
+        "http://localhost:8000",
+        {},
+      ]);
+      expect(markup).toContain("No link was made (space-not-social).");
+      expect(markup).not.toContain('id="people-link-value"');
+    });
+
+    it("makes no link for a profile field that holds no DID", async () => {
+      const { view, requests, until } = await listed(owner);
+      fire(
+        view,
+        "input",
+        'name="link-profile"',
+        fieldEvent("input", "link-profile", "Grace"),
+      );
+
+      await until(
+        () => fire(view, "click", 'id="people-link-button"'),
+        (markup) => markup.includes("Name a profile by its space DID."),
+      );
+
+      expect(requests.some(([name]) => name === "inviteToSocialSpace")).toBe(
+        false,
       );
     });
 
