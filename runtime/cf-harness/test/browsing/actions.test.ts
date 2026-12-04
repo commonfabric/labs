@@ -26,7 +26,7 @@ import {
   browsingPromptConfidentiality,
   releasedToSiteAtom,
   urlAddressAtom,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "./fake-browser-host.ts";
 
@@ -50,7 +50,7 @@ const CONNECTOR_CAVEAT = {
 const SHOP = "https://shop.example";
 
 /** What a checker read on the shop's page. */
-const READ_BY_CHECKER = [webAccountDataAtom(PERSON, SHOP)];
+const READ_BY_CHECKER = [webAccountDataConfidentiality(PERSON, SHOP)];
 
 /** An email field, plain, in a form that asks for no secret. */
 const EMAIL_FIELD = {
@@ -138,7 +138,7 @@ describe("actions", () => {
       kind: "node",
       session,
       ref,
-      confidentiality: [webAccountDataAtom(PERSON, site)],
+      confidentiality: [webAccountDataConfidentiality(PERSON, site)],
     });
 
   /**
@@ -322,7 +322,7 @@ describe("actions", () => {
         expect(foreign).toMatchObject({
           step: "code-checks",
           confidentiality: [
-            webAccountDataAtom(PERSON, "https://bank.example"),
+            webAccountDataConfidentiality(PERSON, "https://bank.example"),
           ],
         });
         expect(unknown).toMatchObject({
@@ -354,7 +354,7 @@ describe("actions", () => {
           outcome: "refused",
           step: "code-checks",
           confidentiality: expect.arrayContaining([
-            webAccountDataAtom(PERSON, SHOP),
+            webAccountDataConfidentiality(PERSON, SHOP),
           ]),
         });
         expect(back).toMatchObject({ outcome: "performed", away: false });
@@ -377,7 +377,9 @@ describe("actions", () => {
       });
 
       it("refuses any action while the main agent holds account data of another site, and acts while it holds this site's", async () => {
-        const click = (pc: ReturnType<typeof webAccountDataAtom>[]) =>
+        const click = (
+          pc: ReturnType<typeof webAccountDataConfidentiality>[],
+        ) =>
           performBlindAction(deps({ pcConfidentiality: pc }), {
             action: "click",
             session: shop,
@@ -386,9 +388,11 @@ describe("actions", () => {
           });
 
         const holdingBank = await click([
-          webAccountDataAtom(PERSON, "https://bank.example"),
+          webAccountDataConfidentiality(PERSON, "https://bank.example"),
         ]);
-        const holdingShop = await click([webAccountDataAtom(PERSON, SHOP)]);
+        const holdingShop = await click([
+          webAccountDataConfidentiality(PERSON, SHOP),
+        ]);
 
         expect(holdingBank).toMatchObject({ step: "code-checks" });
         expect(holdingShop).toMatchObject({ outcome: "performed" });
@@ -657,7 +661,7 @@ describe("actions", () => {
     it("refuses an action whose page stopped being verified while the checkers ran", async () => {
       const outcome = await performBlindAction(
         deps({
-          pcConfidentiality: [webAccountDataAtom(PERSON, SHOP)],
+          pcConfidentiality: [webAccountDataConfidentiality(PERSON, SHOP)],
           runAgent: async (spec) => {
             if (spec.role === "checker") {
               host.setTls(shop, false);
@@ -997,7 +1001,7 @@ describe("actions", () => {
           handoff: ended,
           confidentiality: expect.arrayContaining([
             ...READ_BY_CHECKER,
-            webAccountDataAtom(PERSON, SHOP),
+            webAccountDataConfidentiality(PERSON, SHOP),
           ]),
         });
         expect(asked.map(({ role }) => role)).toEqual([
@@ -1060,7 +1064,7 @@ describe("actions", () => {
       expect(before).toEqual([]);
       expect(unconsented).toEqual([]);
       const account = [
-        normalizeClause(webAccountDataAtom(PERSON, SHOP)),
+        normalizeClause(webAccountDataConfidentiality(PERSON, SHOP)),
       ];
       expect(during).toEqual([account, account, account]);
       expect(held()).toEqual(account);
@@ -1079,7 +1083,7 @@ describe("actions", () => {
       outcomes.push(
         await handOff(shop, {
           pcConfidentiality: [
-            webAccountDataAtom(PERSON, "https://bank.example"),
+            webAccountDataConfidentiality(PERSON, "https://bank.example"),
           ],
         }),
       );
@@ -1127,7 +1131,7 @@ describe("actions", () => {
     for (const step of ["handoff", "sign-in"] as const) {
       it(`takes no ${step} on a page that lost its verified TLS while the checkers ran`, async () => {
         const overrides: Partial<BlindActionDeps> = {
-          pcConfidentiality: [webAccountDataAtom(PERSON, SHOP)],
+          pcConfidentiality: [webAccountDataConfidentiality(PERSON, SHOP)],
           runAgent: async (spec) => {
             if (spec.role === "checker") {
               host.setTls(shop, false);
@@ -1624,7 +1628,7 @@ describe("actions", () => {
       person: PERSON,
       browsingScope: "want-1",
     });
-    const accountData = webAccountDataAtom(PERSON, SHOP);
+    const accountData = webAccountDataConfidentiality(PERSON, SHOP);
     const news = caveats("https://news.example");
     const labelOf = (name: string) => sessions.sessionLabelOf(name);
     const opening = [normalizeClause(words), ...news];
@@ -1877,7 +1881,7 @@ describe("actions", () => {
           reason: "no checker may read the session's page",
         });
         expect(JSON.stringify(outcome)).not.toContain(
-          JSON.stringify(webAccountDataAtom(PERSON, IDP)),
+          JSON.stringify(webAccountDataConfidentiality(PERSON, IDP)),
         );
       }
       expect(checkersAsked()).toEqual([]);
@@ -1955,11 +1959,13 @@ describe("actions", () => {
   describe("performSessionClose()", () => {
     const close = (name: string, pcConfidentiality: CfcConfClause[]) =>
       performSessionClose({ sessions, pcConfidentiality }, name);
-    const bank = webAccountDataAtom(PERSON, "https://bank.example");
+    const bank = webAccountDataConfidentiality(PERSON, "https://bank.example");
 
     it("closes a session only for a context that holds nothing of the person's accounts", async () => {
       await sessions.perform(shop, { action: "snapshot", interactive: true });
-      const refused = await close(shop, [webAccountDataAtom(PERSON, SHOP)]);
+      const refused = await close(shop, [
+        webAccountDataConfidentiality(PERSON, SHOP),
+      ]);
       const stillOpen = sessions.session(shop) !== undefined;
       const closed = await close(shop, caveats("https://news.example"));
 
@@ -2021,7 +2027,10 @@ describe("actions", () => {
     it("joins the main agent's context at each opening and closing, and at no refused one", async () => {
       const news = caveats("https://news.example");
       const blog = caveats("https://blog.example");
-      const bank = webAccountDataAtom(PERSON, "https://bank.example");
+      const bank = webAccountDataConfidentiality(
+        PERSON,
+        "https://bank.example",
+      );
       await performSessionOpen(deps({ pcConfidentiality: [bank] }), {
         kind: "read-only",
         url: { address: "https://news.example/" },
@@ -2100,7 +2109,7 @@ describe("actions", () => {
 
       for (
         const held of [
-          webAccountDataAtom(PERSON, SHOP),
+          webAccountDataConfidentiality(PERSON, SHOP),
           { anyOf: [OWNER, releasedToSiteAtom(PERSON, SHOP)] },
         ]
       ) {
@@ -2170,7 +2179,7 @@ describe("actions", () => {
         code: "off-site",
         confidentiality: expect.arrayContaining([
           ...caveats("https://bank.example"),
-          webAccountDataAtom(PERSON, "https://bank.example"),
+          webAccountDataConfidentiality(PERSON, "https://bank.example"),
         ]),
       });
       expect(byAddress).toEqual({
@@ -2203,7 +2212,9 @@ describe("actions", () => {
       host.setAway(shop, "https://idp.example");
       const minted = await urlRefOn(shop);
       const web = await open("read-only", "https://idp.example/continue");
-      const fromShop = await urlRefOn(web, [webAccountDataAtom(PERSON, SHOP)]);
+      const fromShop = await urlRefOn(web, [
+        webAccountDataConfidentiality(PERSON, SHOP),
+      ]);
 
       const outcomes = [
         await performSessionOpen(deps(), {

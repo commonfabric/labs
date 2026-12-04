@@ -71,7 +71,10 @@ admit the adder. They learn whether the principal is an OWNER of the store's
 space with `spaceAccess()`, and the space they run in with `spaceOf()`, which
 is how `add` refuses another space's blob. `rename`, and an `add` that chooses
 a free name, store the entry's bytes again under its new name with
-`nameBlob()` ([files](../../common/capabilities/files.md#renaming)).
+`nameBlob()` ([files](../../common/capabilities/files.md#renaming)). The store's
+`entryRights` decides who may change an entry by the rule `remove` and `rename`
+apply, for the owner of the viewer's profile, whom `profileOwnerOf()` names
+(see [`FileStoreOutput`](FileStoreOutput.md#facts)).
 
 ## Modules
 

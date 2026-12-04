@@ -88,6 +88,7 @@ class HeldCommitSessionFactory implements SessionFactory {
       send: (payload: string) => {
         const message = parseClientMessage(payload, {
           commitLabelTableV1: true,
+          groupedCommitReadsV1: true,
         });
         if (this.#holding && message?.type === "transact") {
           this.#holding = false;

@@ -77,7 +77,13 @@ describe("gmail-push.utils", () => {
       storageManager,
     });
     deps = {
-      runtime,
+      // Each space's ACL makes the identity whose DID is the space its owner.
+      authority: {
+        runtime,
+        operatorDid: space,
+        serviceDids: [],
+        readAcl: (target) => Promise.resolve({ [target]: "OWNER" }),
+      },
       serviceSpace: space,
       keys,
       audience: AUDIENCE,
@@ -537,6 +543,63 @@ describe("gmail-push.utils", () => {
         const result = await push(envelope(notification()));
 
         expect(result).toEqual({ status: 200, body: { delivered: 0 } });
+      });
+
+      describe("a bound channel that names its owner", () => {
+        const stranger = "did:key:z6MkStrangerWhoOwnsNothingHere";
+
+        it("delivers to it while its owner owns its space", async () => {
+          const a = await bind(await channel("a"), MAILBOX);
+          await saveRegistration(runtime, space, { ...a, owner: space });
+
+          const result = await push(envelope(notification()));
+
+          expect(result).toEqual({ status: 200, body: { delivered: 1 } });
+          expect(await latest(a)).toBeDefined();
+        });
+
+        it("skips it once its owner no longer owns its space", async () => {
+          const a = await bind(await channel("a"), MAILBOX);
+          await saveRegistration(runtime, space, { ...a, owner: stranger });
+
+          const result = await push(envelope(notification()));
+
+          expect(result).toEqual({ status: 200, body: { delivered: 0 } });
+          expect(await latest(a)).toBeUndefined();
+        });
+
+        it("returns 502, delivering nothing, when its space's ACL cannot be read", async () => {
+          const a = await bind(await channel("a"), MAILBOX);
+          await saveRegistration(runtime, space, { ...a, owner: space });
+          deps = {
+            ...deps,
+            authority: {
+              ...deps.authority,
+              readAcl: () => Promise.reject(new Error("disk unavailable")),
+            },
+          };
+
+          const result = await push(envelope(notification()));
+
+          expect(result.status).toBe(502);
+          expect(await latest(a)).toBeUndefined();
+        });
+
+        it("skips it, delivering to the others, when the deployment cannot write its space", async () => {
+          const a = await bind(await channel("a"), MAILBOX);
+          await saveRegistration(runtime, space, { ...a, owner: space });
+          const b = await bind(await channel("b"), MAILBOX);
+          deps = {
+            ...deps,
+            authority: { ...deps.authority, operatorDid: stranger },
+          };
+
+          const result = await push(envelope(notification()));
+
+          expect(result).toEqual({ status: 200, body: { delivered: 1 } });
+          expect(await latest(a)).toBeUndefined();
+          expect(await latest(b)).toBeDefined();
+        });
       });
 
       it("skips a listed channel whose registration is bound to another mailbox", async () => {

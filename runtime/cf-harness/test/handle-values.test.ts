@@ -6,6 +6,7 @@
  */
 
 import { expect } from "@std/expect";
+import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { createSession, Identity } from "@commonfabric/identity";
 import { PiecesController } from "@commonfabric/piece/ops";
 import { Runtime } from "@commonfabric/runner";
@@ -232,6 +233,48 @@ describe("handle-values", () => {
         value: "the owner's address",
         label: { confidentiality: ["did:key:zOwner"] },
       });
+    });
+
+    it("returns a returned value whose caveat only the run's observation policy admits, with that caveat, and refuses it under no policy or one of another kind", async () => {
+      const caveat = {
+        type: CFC_ATOM_TYPE.Caveat,
+        kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+        source: {
+          type: CFC_ATOM_TYPE.Resource,
+          class: "LoomStore",
+          subject: "gmail",
+        },
+      };
+      const label = { confidentiality: ["did:key:zOwner", caveat] };
+      const minted = await mintReferentHandle(
+        createHarnessHandleTable("handle-values-run"),
+        {
+          kind: "return",
+          source: "delegate_task:child",
+          value: "https://shop.example/item/7",
+          label,
+          labelSource: "child",
+        },
+      );
+      const resolve = (caveatKinds?: readonly string[]) =>
+        resolveReturnReferent(
+          {
+            handleTable: minted.table,
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(caveatKinds !== undefined
+              ? { cfcReadCaveatKinds: caveatKinds }
+              : {}),
+          },
+          minted.token,
+          "browser urlHandle",
+        );
+      const refusal =
+        "browser urlHandle names a value labeled above this run's read ceiling";
+
+      expect(resolve([CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened]))
+        .toEqual({ value: "https://shop.example/item/7", label });
+      expect(resolve().error).toBe(refusal);
+      expect(resolve([CFC_CONCEPT_KIND.PromptInfluence]).error).toBe(refusal);
     });
 
     it("returns an error for a referent token naming something other than a return", async () => {

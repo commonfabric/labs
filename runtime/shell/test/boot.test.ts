@@ -17,6 +17,7 @@ interface TestKeyStore {
 interface TestRoot {
   keyStore: TestKeyStore | undefined;
   setIdentity(identity: Identity): Promise<void>;
+  joinLink: string | undefined;
 }
 
 const DEVICE_LINK: DeviceLinkFragment = {
@@ -36,6 +37,7 @@ const PAIRING_LINK: LoomPairingFragment = {
 function bootPage(options: {
   deviceLinks?: DeviceLinkFragment[];
   pairingLinks?: LoomPairingFragment[];
+  joinLink?: string;
   stored?: Identity;
   hasRoot?: boolean;
   serviceWorker?: boolean;
@@ -49,6 +51,12 @@ function bootPage(options: {
     setIdentity: (identity) => {
       events.push(`set identity ${identity.did()}`);
       return Promise.resolve();
+    },
+    set joinLink(link: string | undefined) {
+      events.push(`hand over join link ${link}`);
+    },
+    get joinLink() {
+      return undefined;
     },
   };
   const keyStore: TestKeyStore = {
@@ -75,6 +83,10 @@ function bootPage(options: {
       events.push(`handle pairing link ${link.kind} ${JSON.stringify(opts)}`);
       await Promise.resolve();
       events.push("pairing link handled");
+    },
+    consumeJoinLink: () => {
+      events.push("consume join link");
+      return options.joinLink;
     },
     window,
     navigator: options.serviceWorker === false ? {} : {
@@ -116,7 +128,7 @@ async function capturingLog(body: () => Promise<void>): Promise<string[]> {
 
 describe("bootShell()", () => {
   describe("startup", () => {
-    it("consumes both fragments before its first await", async () => {
+    it("consumes both fragments and the invitation link before its first await", async () => {
       const { deps, events } = bootPage();
 
       await capturingLog(async () => {
@@ -124,9 +136,10 @@ describe("bootShell()", () => {
         const synchronous = [...events];
         await booted;
 
-        expect(synchronous.slice(0, 2)).toEqual([
+        expect(synchronous.slice(0, 3)).toEqual([
           "consume device link",
           "consume pairing link",
+          "consume join link",
         ]);
         expect(synchronous).not.toContain(`read ${ROOT_KEY}`);
       });
@@ -140,11 +153,13 @@ describe("bootShell()", () => {
       expect(events).toEqual([
         "consume device link",
         "consume pairing link",
+        "consume join link",
         "register service worker /sw.js",
         "prefetch deployment",
         "set up host toggles",
         "open key store (root has one: false)",
         `read ${ROOT_KEY}`,
+        "hand over join link undefined",
         "start navigation (key store handed over: true)",
         "publish (root: true)",
       ]);
@@ -166,6 +181,21 @@ describe("bootShell()", () => {
         "device link handled",
         "handle pairing link request undefined",
         "pairing link handled",
+      ]);
+    });
+
+    it("hands the root the invitation link it consumed, once signed in and before navigation starts", async () => {
+      const stored = await Identity.generate({ implementation: "noble" });
+      const link = "http://shell.test/join?host=h&space=s&invite=i#code=c";
+      const { deps, events } = bootPage({ joinLink: link, stored });
+
+      await capturingLog(() => bootShell(deps));
+
+      const handed = events.indexOf(`hand over join link ${link}`);
+      expect(events.slice(handed - 1, handed + 2)).toEqual([
+        `set identity ${stored.did()}`,
+        `hand over join link ${link}`,
+        "start navigation (key store handed over: true)",
       ]);
     });
 
@@ -238,8 +268,9 @@ describe("bootShell()", () => {
       await capturingLog(() => bootShell(deps));
 
       expect(root.keyStore).toBe(keyStore);
-      expect(events.slice(-3)).toEqual([
+      expect(events.slice(-4)).toEqual([
         `set identity ${identity.did()}`,
+        "hand over join link undefined",
         "start navigation (key store handed over: true)",
         "publish (root: true)",
       ]);

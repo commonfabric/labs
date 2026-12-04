@@ -356,6 +356,13 @@ export interface HarnessToolContext {
    * every readable label.
    */
   cfcReadMaxConfidentiality?: readonly CfcConfClause[];
+
+  /**
+   * The caveat kinds the run's observation policy admits beside that ceiling,
+   * from any source (CFC §18.3). Loom rows are measured against both
+   * (`clausesOutsideObservationBound`).
+   */
+  cfcReadCaveatKinds?: readonly string[];
   currentDir: string;
   workspaceHostPath?: string;
   resolvePath(path: string): string;

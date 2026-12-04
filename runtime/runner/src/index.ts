@@ -139,6 +139,7 @@ export {
 export { isCfcEnforcementRejection } from "./storage/rejection.ts";
 export { isSpaceAccessRefusal } from "./storage/space-access-refusal.ts";
 export { transactionFailureMessage } from "./storage/transaction-errors.ts";
+export { getTransactionWrittenSpaces } from "./storage/transaction-inspection.ts";
 export type {
   EntityIdListOptions,
   EntityIdListResult,
@@ -441,7 +442,13 @@ export { deepEqual } from "@commonfabric/js-values/deep-equal";
 export { getValueAtPath, setValueAtPath } from "./path-utils.ts";
 export { schemaToTypeString } from "./schema-format.ts";
 export type { SchemaFormatOptions } from "./schema-format.ts";
-export { ACLManager, SpaceMembersRemainError } from "./acl-manager.ts";
+export {
+  type AccessChangeRefusal,
+  accessChangeRefusal,
+  AccessChangeRefusedError,
+  ACLManager,
+  SpaceMembersRemainError,
+} from "./acl-manager.ts";
 export {
   cellEntityIdString,
   type CellPath,

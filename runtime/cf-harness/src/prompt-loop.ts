@@ -17,6 +17,7 @@ import {
 } from "@commonfabric/js-values/types";
 import { isAbsolute, relative } from "@std/path";
 
+import { cfcObservationFitsBound } from "./cfc-observation-policy.ts";
 import { isDigestBoundPromptSlot } from "./run-continuation.ts";
 import { PIECE_TARGETING_GUIDANCE } from "./piece-targeting.ts";
 import {
@@ -6902,16 +6903,22 @@ export class CfHarnessPromptLoop {
     let structuredReturn: HarnessSubagentStructuredReturn | undefined;
     let nativeModelToolResults: HarnessOpenAIWebSearchResult[] = [];
     // The author may get prose about inputs it has already seen and its
-    // configured ceiling still admits. Check before sending the frames, and
-    // again before processing the reply using the child's resulting label.
+    // configured ceiling, with what its observation policy admits beside it,
+    // still admits. Check before sending the frames, and again
+    // before processing the reply using the child's resulting label.
     const parentConfidentiality =
       parentRunState.cfcModelContext?.label.confidentiality ?? [];
     const readCeiling = this.engine.config.fabricSession
       ?.cfcReadMaxConfidentiality;
+    const readPolicy = this.engine.config.fabricSession;
     try {
       if (
         delegateInput.profile === IMAGE_REVIEW_SUBAGENT_PROFILE &&
-        !cfcObservationFitsCeiling(parentConfidentiality, readCeiling)
+        !cfcObservationFitsBound(
+          parentConfidentiality,
+          readCeiling,
+          readPolicy,
+        )
       ) {
         throw new Error("Review withheld by the parent read ceiling");
       }
@@ -7007,9 +7014,10 @@ export class CfHarnessPromptLoop {
             confidentiality,
             parentConfidentiality,
           ) ||
-          !cfcObservationFitsCeiling(
+          !cfcObservationFitsBound(
             confidentiality,
             readCeiling,
+            readPolicy,
           )
         ) {
           throw new Error("Review withheld by the parent read ceiling");

@@ -11,7 +11,8 @@
  * channel, which the channel's owner makes by minting the channel with a
  * proof of the mailbox (`routes/ingest-channels`), and each notification
  * replaces the record in the one cell of every live gmail channel bound to
- * its mailbox, unless the cell already holds a newer history id. See
+ * its mailbox whose owner still owns its space, unless the cell already holds
+ * a newer history id. See
  * `docs/features/gmail-push-ingest.md`.
  */
 
@@ -21,8 +22,10 @@ import type { JSONSchema, MemorySpace, Runtime } from "@commonfabric/runner";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
 import {
   channelRefusal,
+  checkChannelOwner,
   getRegistration,
   type IngestLogger,
   type IngestRegistration,
@@ -88,7 +91,11 @@ export type MailboxLookup =
 
 /** Everything the push handler needs besides the request itself. */
 export interface GmailPushDeps {
-  runtime: Runtime;
+  /**
+   * What a check of a channel's owner against its space's ACL reads, the
+   * runtime that holds the registry and the channels' cells among it.
+   */
+  authority: SpaceAuthorityDeps;
 
   /** The toolshed's own space, where registrations and mailbox lists live. */
   serviceSpace: string;
@@ -482,8 +489,11 @@ function supersedes(
 /**
  * The transport-independent core of the push handler. Verifies the push
  * token, then writes the notification to the cell of every live gmail
- * channel bound to its mailbox, where it replaces whatever the cell held
- * unless that carries a newer history id.
+ * channel bound to its mailbox whose owner still owns its space, where it
+ * replaces whatever the cell held unless that carries a newer history id. A
+ * read of a channel's ACL that fails answers 502, so that Pub/Sub delivers
+ * again; a channel whose space this deployment cannot write is skipped, so
+ * that it holds up none of the others.
  *
  * A notification for a mailbox nobody has bound, and a body that is not a
  * Gmail notification at all, are both acknowledged: Pub/Sub would otherwise
@@ -499,7 +509,8 @@ export async function processGmailPush(
   rawBody: string,
   now: number = Date.now(),
 ): Promise<GmailPushResult> {
-  const { runtime, serviceSpace, logger } = deps;
+  const { authority, serviceSpace, logger } = deps;
+  const { runtime } = authority;
   let accepted: boolean;
   try {
     accepted = await isAcceptedPushToken(deps, authorization);
@@ -540,6 +551,29 @@ export async function processGmailPush(
       // mailbox's record that slips through is replaced by the new mailbox's
       // first notification, whatever its history id.
       if (registration.mailboxKey !== key) continue;
+      const owner = await checkChannelOwner(authority, registration);
+      if (!owner.ok) {
+        // A read of the ACL that failed decides nothing, and answering 502
+        // has Pub/Sub deliver again. A space this deployment cannot write is
+        // its own channel's problem, and skipping it leaves the others.
+        if (owner.kind === "acl-unreadable") {
+          logger?.error(
+            { messageId, delivered, detail: owner.logDetail },
+            "gmail-push: could not read a channel's ACL",
+          );
+          return { status: 502, body: { error: "Failed to write records" } };
+        }
+        const context = { id, detail: owner.logDetail };
+        if (owner.kind === "not-owner") {
+          logger?.info(
+            context,
+            "gmail-push: skipped a channel whose owner no longer owns its space",
+          );
+        } else {
+          logger?.error(context, "gmail-push: skipped an unwritable channel");
+        }
+        continue;
+      }
       await writeLatest(
         runtime,
         registration,

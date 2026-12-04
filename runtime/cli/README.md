@@ -143,19 +143,24 @@ takes one, with `VACUUM INTO`, one file per space.
 
 Each profile is then inspected live, through an ordinary connection as the
 signing identity, which needs no privilege: a profile space grants every
-principal `WRITE`. The command prints JSON with one row per profile, a tally by
-status, and an `inspection` receipt for the whole run:
+principal `WRITE`. A profile whose space owns itself, as the create pattern
+makes every profile's, is recognized as one only through the delegation its
+space issued to the person it represents, which that person's Home records and
+the signing identity's Home does not. An operator's run therefore reports it as
+`not-a-profile`, and leaves it to the person's own run below, or to their
+runtime's next bring-up of Home. The command prints JSON with one row per
+profile, a tally by status, and an `inspection` receipt for the whole run:
 
-| Status          | Meaning                                                                                                                                                                                                    | Applying it                  |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `root`          | the space's root already is the profile                                                                                                                                                                    | nothing                      |
-| `unrooted`      | the space has no root                                                                                                                                                                                      | links the profile            |
-| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it | replaces it with the profile |
-| `occupied`      | any other root                                                                                                                                                                                             | nothing                      |
-| `not-a-profile` | the piece's label names no single owner of its space that it represents                                                                                                                                    | nothing                      |
-| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                           | nothing                      |
-| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                      | nothing                      |
-| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                      | nothing                      |
+| Status          | Meaning                                                                                                                                                                                                               | Applying it                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `root`          | the space's root already is the profile                                                                                                                                                                               | nothing                      |
+| `unrooted`      | the space has no root                                                                                                                                                                                                 | links the profile            |
+| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it            | replaces it with the profile |
+| `occupied`      | any other root                                                                                                                                                                                                        | nothing                      |
+| `not-a-profile` | the piece's label names no single principal it represents, or that principal neither owns the space nor holds a delegation the space issued over itself that the signing identity's Home records; `reason` says which | nothing                      |
+| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                                      | nothing                      |
+| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                                 | nothing                      |
+| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                                 | nothing                      |
 
 Two ensures create the roots reported as `junk-root`. A client's open of a
 profile space creates one only when its signing identity holds `OWNER` there;
@@ -192,10 +197,12 @@ repaired profile as `root` and writes nothing.
 
 Rehearse it before running it against a store with real data. The live part of a
 repair reads and writes the profile's own space and nothing else, so a rehearsal
-clones one real profile space, as
+clones one real profile space whose access list names its creator as owner, as
 [the space clone procedure](../../docs/development/space-clone-rehearsal.md)
 does, and repairs that profile alone against the clone's server, naming it with
-`--cell` and taking the profile list from the snapshot:
+`--cell` and taking the profile list from the snapshot. A profile whose space
+owns itself is no subject for this rehearsal: the operator's run reports it as
+`not-a-profile`, as above, and writes nothing.
 
 ```bash
 deno task cf space clone <profile-space> --from <snapshot>/<profile-space>.sqlite \
@@ -220,7 +227,8 @@ it; any other changed entity means stop.
 ### A person's own profiles
 
 Without `--from-snapshot`, the command repairs the profiles the identity's own
-Home lists, read live as that identity, which owns them:
+Home lists, read live as that identity, which owns them or, for a profile whose
+space owns itself, holds the delegation its space issued:
 
 ```bash
 deno task cf profile repair-root -i <keyfile> -a <url>
@@ -2766,6 +2774,25 @@ harness admits one level of delegation, so depth is `1`. Only a child's
 operation's arguments or page content. Other child tool steps, such as
 `submit_result`, omit `action`.
 
+A profile's fabric session reads at its identity's ceiling, that identity's own
+clause; the runner reads no space's ACL for a local job, so no space's clause is
+granted. A profile whose `fabric` sets `admitsUnscreened: true` also admits,
+beside that ceiling, a clause carrying either caveat on text someone else wrote,
+the unscreened prompt-injection caveat (`prompt-injection-risk-unscreened`) or
+the prompt-influence caveat (`prompt-influence`), from any source. That is how
+its jobs see the owner's data that came in unscreened, such as a Loom command's
+answer labeled the owner's and unscreened, and what a web page showed, which
+carries both. What agent browsing reads from a signed-in session is labeled
+`anyOf(User(<person>), web-account-data{<person>, <site>})`, so the person's own
+account data fits the identity's ceiling through its `User` alternative and
+needs no grant. A clause with no alternative that the ceiling or an admitted
+caveat kind covers stays outside the run, such as one made up of other
+principals or of caveats of other kinds, and every label stays on what the job
+observes. The jobs' acts are gated as any job's are: writes, external deliveries
+and unknown effects need a direct command under the enforce modes. A job that
+browses in its host's sessions keeps no fabric session, so the grant does not
+reach its agents.
+
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
 submitted task verbatim to `.job-task` before the first turn and puts its
@@ -3849,8 +3876,22 @@ under a name, though a shared pattern opened by its id, as an import or
 `--from-index` does, still works. `--self-built` says whether that covers the
 patterns they build themselves in `cf` and Claude Code.
 
-`cf index whoami` says which member the index sees the identity as. An admin
-admits a key without an invite with `cf index admit <did>`.
+`cf index whoami` says which member the index sees the identity as, and how many
+keys of its own it has (`keys` in `--json`, absent from an index that does not
+count them): its root, a linked key for each further key the person enrolled by
+signing in on the index's enroll page, and any legacy keys. A linked key signs
+only for itself and always acts as `user`. An admin admits a key without an
+invite with `cf index admit <did>`.
+
+Anyone may sign in on the enroll page. An address in the index's own domain
+enrolls its keys at once; any other enrolls them only once an admin allows it.
+One nobody has decided on waits in a queue with the keys it presented.
+`cf index email-queue` lists the queue (`--status allowed` or
+`--status rejected` lists the decisions instead). An admin lets an address in
+with `cf index allow-email`, which enrolls the keys it was waiting with so the
+person has nothing more to do, and turns one away with `cf index reject-email`;
+both take the address. An address can be allowed before its person signs in. All
+three are for admins.
 
 ### Private versions
 
@@ -4520,6 +4561,12 @@ request instead.
   Redemption never lowers access someone already has. Output includes the bearer
   code; `--shell <origin>` also produces a join URL whose code is in the
   fragment. The link carries no access; the service holds it.
+  `--for-profile <space>` addresses the invitation to the profile that is that
+  space's root: the command reads the one principal the profile's label
+  represents, through a runtime of its own, and only that principal can redeem
+  or preview the invitation. It admits one identity, so `--max-uses` must be 1.
+  A space with no profile there, or one whose profile does not represent one
+  principal alone, is refused before anything is sent.
 - `cf space invite redeem <invite-id> --code-file <path>` reads the code from a
   file; `--code-file -` reads stdin. The signing identity receives the grant.
 - `cf space invite list` lists active metadata without codes or verifiers.
@@ -4537,11 +4584,12 @@ Creation saves its credentials before sending the request. With
 and exclusively creates a private file (0600), or loads an existing private
 regular file. Existing files are never overwritten; symlinks, malformed data,
 and mismatched host, space, signing identity, access, TTL, or max uses are
-refused before sending. Retry with the same creation flags and `--request-file`
-to reuse the exact invitation after a lost response or CLI restart. `--shell`
-only changes the output link and may differ on a retry. Retained requests are
-read through one verified open file descriptor. The CLI refuses reuse when it
-cannot verify the opened file's identity.
+refused before sending, as is a mismatched addressee, which the command reads
+again on a retry. Retry with the same creation flags and `--request-file` to
+reuse the exact invitation after a lost response or CLI restart. `--shell` only
+changes the output link and may differ on a retry. Retained requests are read
+through one verified open file descriptor. The CLI refuses reuse when it cannot
+verify the opened file's identity.
 
 Without `--request-file`, each creation saves a new file under
 `$XDG_STATE_HOME/commonfabric/space-invites`, defaulting to

@@ -1,8 +1,10 @@
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import type { CellHandle } from "@commonfabric/runtime-client";
+import type { CellHandle, RuntimeClient } from "@commonfabric/runtime-client";
+import { consume } from "@lit/context";
 import { css, html } from "lit";
 
 import { BaseElement } from "../../core/base-element.ts";
+import { runtimeContext } from "../../runtime-context.ts";
 
 export interface OAuthData {
   accessToken?: string;
@@ -20,13 +22,11 @@ export interface OAuthData {
 }
 
 /**
- * The parts of the window `CFOAuth` reaches: the network, the popup it opens,
- * the message the popup posts back, and the timer that notices the popup
- * closing.
+ * The parts of the window `CFOAuth` reaches: the popup it opens, the message
+ * the popup posts back, and the timer that notices the popup closing.
  */
 export interface OAuthWindow {
   readonly location: { readonly origin: string };
-  fetch(input: string, init: RequestInit): Promise<Response>;
   open(
     url: string,
     target: string,
@@ -59,6 +59,9 @@ export interface OAuthWindow {
  * @attr {string} brandColor - CSS color for the auth button
  * @attr {string} loginEndpoint - API endpoint for login (e.g. "/api/integrations/airtable-oauth/login")
  * @attr {string} tokenField - Field name for access token in auth data ("accessToken" or "token")
+ *
+ * The runtime signs the login request as the user, and the toolshed admits
+ * it only when that user may write the space of the auth cell.
  */
 export class CFOAuth extends BaseElement {
   static override properties = {
@@ -84,6 +87,10 @@ export class CFOAuth extends BaseElement {
   declare brandColor: string;
   declare loginEndpoint: string;
   declare tokenField: string;
+
+  /** The runtime that sends the login request. */
+  @consume({ context: runtimeContext, subscribe: true })
+  accessor runtime: RuntimeClient | undefined = undefined;
 
   private _pollIntervalId: number | null = null;
   private _boundMessageListener: ((event: MessageEvent) => void) | null = null;
@@ -141,14 +148,22 @@ export class CFOAuth extends BaseElement {
     };
 
     try {
-      const response = await this.#window.fetch(this.loginEndpoint, {
+      const { runtime } = this;
+      if (!runtime) throw new Error("No runtime to sign in with");
+      const response = await runtime.fetchToolshed(this.loginEndpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        content: new Blob([JSON.stringify(payload)], {
+          type: "application/json",
+        }),
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // A proxy in front of the toolshed may answer with a body that is not
+        // JSON, which leaves the status as the only reason to show.
+        const body = await response.json().catch(() => null);
+        throw new Error(
+          body?.error ?? `HTTP error! status: ${response.status}`,
+        );
       }
 
       const resp = await response.json();

@@ -826,6 +826,175 @@ does, and then checks the sender:
 The sender is not told of a drop, but it can read the offers back and look
 for a row with its offer's `id`, `from` and `space`, as a loom sender does.
 
+## Offering a social space from the host
+
+`offerSocialSpace()`, in `runtime/piece/src/ops/social-space-membership.ts`,
+is the host's act of offering a social space to one of a person's profiles,
+and `removeFromSocialSpace()` its act of removing a principal from one. Each
+acts as the principal its runtime acts as, which has to hold `OWNER` in the
+space, and nothing in pattern code reaches either. They are for a host that
+manages a space's members on its user's behalf, outside every pattern.
+
+Both refuse the acting principal's own Home space (`home-space`), and a space
+declaring a kind other than `fabrichat-room` or `loom`, the kinds the share
+intake admits (`space-not-social`), and a space this runtime is refused
+(`recipient-access-refused`). They refuse an entry that is not a principal's
+DID, the space's own, or the acting principal's. An offer also
+vets the space as the share intake vets an offered one, as the acting
+principal, so it refuses a space declaring no kind whose root is not a Loom's
+as `space-not-social` too, and returns a refusal vetting gives, such as
+`space-root-missing` for a room without its root, as it is. A removal reads
+the kind from the space's genesis commit and nothing of its root, so an owner
+can take someone's access away from a social space whatever state its root is
+in, one whose root fails the checks an offer makes among them. A runtime acting as a person holds `OWNER` in spaces that
+are theirs alone, their Home, their profiles and their inbox among them, where
+a grant would expose everything they hold, so these refusals are in the
+functions themselves rather than left to their callers.
+
+An offer takes the access to grant, the offer's `id` and `title`, and one
+destination: a principal and its profile. It then, stopping at the first step
+that fails:
+
+1. reads whom the profile represents, as its label's `represents-principal`
+   claims say (`representedPrincipalsOf()`, the reading a profile space's root
+   repair makes too), and refuses a profile whose label does not name the
+   principal and no one else as `profile-principal-mismatch`, and one in a
+   space this runtime is refused as `profile-unavailable`, with nothing
+   granted, so the access and the offer cannot go to two different people;
+2. reads the inbox from the profile's `inbox` pointer, so that a profile
+   pointing at none is answered `no-inbox`, and one whose pointer cannot be
+   read `inbox-unavailable`, with nothing granted. The inbox is always the one
+   the profile points at now, never one the caller names;
+3. grants the principal at least the access, by its own entry, through
+   `ACLManager.change()`, leaving a higher level as it is, and writing that
+   entry at no less than the grant to every principal (`"*"`) gives, since the
+   principal's own entry overrides that grant (`grant` when this fails, or when
+   the acting principal holds no `OWNER`, whether or not the list needs a
+   change);
+4. adds the profile to the roster through the space root's `addParticipant`
+   (`roster` when that fails, or when its outcome is withheld, which leaves
+   whether the profile was listed unknown though `listed` reads `false`), or,
+   for a root that has no `addParticipant`, leaves the profile unlisted
+   (`listed: false`) and goes on;
+5. sends the offer to the inbox's `receive`, with the space's social kind, the
+   one it declares or `loom` for a Loom space declaring none, this host's
+   origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
+   profile's space as `toProfile`, or `null` when the destination says so
+   (below), and reads the inbox's offers back for a row
+   with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
+   its handling fails, `unconfirmed` when no such row is there).
+
+A `receive` whose handling's outcome is withheld from the acting runtime, as
+the handling of a handler that reads data the space does not admit is, may
+have delivered the offer, so the offer goes on to read the inbox's offers
+back, as for any delivery, and only a row found there counts as delivered.
+
+It returns whether the principal is granted, the profile listed and the offer
+delivered, the inbox, and the step that failed, if one did. Each step leaves
+what it does as it is when it has been done already, so an offer made again
+resumes one that failed partway.
+
+A destination may also say:
+
+- `grant: false`, for an offer made again after the answer to an earlier one
+  was lost. The access list is then read, through the same
+  `ACLManager.change()` call, which still requires `OWNER`, and never written.
+  A principal whose own entry holds the level is listed and offered to as
+  above. One whose entry does not, because an owner removed it after the
+  earlier grant, is answered `granted: false` with no error, and nothing is
+  listed or delivered, so a retry never restores access someone removed. The
+  profile and its inbox are read first, as for any offer, so a profile that
+  fails those steps is answered with their error, whatever the access list
+  holds.
+- `toProfile: null`, for an offer naming no profile, an offer to the person,
+  where the sender knows them by a principal several of their profiles share
+  and chose none. The profile is still checked as the principal's, listed on
+  the roster, and read for the inbox. A `toProfile` naming a profile other
+  than the destination's own is refused as `profile-principal-mismatch`.
+
+A removal takes the principal's entry out of the space's access list through
+`ACLManager.change()`, which refuses it as `not-owner` when the acting
+principal holds no `OWNER` there, and as `no-concrete-owner` when it would
+leave no concrete `OWNER`. It writes nothing to the roster: a profile the
+roster lists whose principal holds no access is no member.
+
+`offerSocialSpaceToProfile()` makes an offer to a destination named by a
+profile's space alone: it reads the principal the profile represents, as
+`profileAddressee()` below does, refuses a space that names none as that
+function refuses it, and then offers as `offerSocialSpace()` does, naming the
+profile. `socialSpaceOf()` is the vetting both acts share, which returns a
+space's root and its social kind, or why it is no social space.
+
+An invitation addressed to a profile is the third act, and the invitation
+service holds it
+([the service contract](../../runtime/toolshed/README.md#space-invitations)).
+`profileAddressee()`, beside the other two, reads the addressee to name: the
+profile that is the root of a profile space, and the one principal its label
+represents, by the same reading an offer makes. It returns `not-a-profile` for
+a space with no root there, or one whose root does not represent one principal
+alone, and `profile-unavailable` for a space this runtime is refused. The
+service admits that principal alone, so an issuer reads the pairing from the
+label rather than naming a principal of its own.
+
+### The shell's people panel
+
+The labs shell makes these acts from its own chrome, in a people panel the
+header's menu opens for the space in view. The panel lists the members the
+space's root derives for its reader (its `members`, `memberSet()` in pattern
+code), as the worker shows them to the page, with the name each member's first
+profile shows, and so reads one space's members and never another's. To an `OWNER` of the space it offers
+adding someone by their profile's space, removing a member, and making an
+invitation link, open or addressed to a profile, admitting `READ` or `WRITE`
+for a week, whose preview names the space's kind, and its title where the
+root shows one a preview can carry. Each act is a
+request to the shell's worker (`RuntimeClient.offerSocialSpace()`,
+`removeFromSocialSpace()` and `inviteToSocialSpace()`), which makes it as the
+user, through the functions above. Nothing in pattern code reaches those
+requests, and the panel makes one only when its reader presses its button:
+nothing it does follows from a navigation, which a pattern can cause. The
+panel takes its runtime only from the shell's root, so a copy a pattern mounts
+does nothing.
+
+### Joining with an invitation link in the shell
+
+A page of the labs shell opened on an invitation link, `/join?…#code=…` as
+the panel makes one, takes the link out of the address before anything else
+runs, and, once its user is signed in, offers the invitation in a dialog: what
+its preview says (the space's title and kind, who sent it, the access it
+admits), read without redeeming it (`RuntimeClient.previewSpaceInvite()`).
+Nothing is redeemed until the user presses Join, since anyone can send a
+person to an address, a pattern's navigation and an agent's open among them.
+A page opened on the link inside a frame offers nothing. An invitation the
+service refuses is said in words: one no longer usable, expired, used up or
+withdrawn, as `invite-unavailable`; one still usable that is addressed to
+another profile's principal as `not-addressee`, since the service answers that
+only while the invitation could still be redeemed, and `invite-unavailable` to
+anyone once it cannot; and one of another service than the shell's as
+`invite-foreign-host`.
+
+Join (`RuntimeClient.joinSpaceInvite()`) redeems the invitation on the open of
+a memory session on its space, unless the space's access list grants the user
+access already, through an entry of their own or the grant to every principal,
+in which case the dialog offers the space to open and redeems nothing. For a
+user with a Home it then joins the space by the path the share intake takes
+for an offered space of the kind the preview names, or as a Loom's where it
+names none (`joinSocialSpaceOf()` in
+`runtime/piece/src/ops/join-social-space.ts`): it vets the space as that kind,
+has Home register it with its title and the profile joined with, has Home's
+chat manager accept a room Home holds, newly, already, or with a registration
+result the worker cannot read yet, and adds the profile joined with to the
+space's roster. That profile is the one the invitation is addressed to, or
+else the one Home's `#profile` puts first; with neither, no roster entry is
+written. A link has no sender to write the roster, as an offer's sender does,
+so the join writes it. A registration whose outcome is withheld from the
+worker is reported as failed, and nothing after it is done.
+
+What the join does not do: a user with no Home is joined to nothing beyond the
+redemption, with no catalog entry and no roster entry; and an invitation that
+admits only `READ` is joined to nothing either, since the share intake's
+vetting, which the join applies, admits only a space the user can write to.
+Either way the shell opens the space.
+
 ## Reading them
 
 The owner reads `offers`. Nothing marks an offer as read or removes it, so a

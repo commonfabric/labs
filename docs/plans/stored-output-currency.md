@@ -754,10 +754,10 @@ with `value`, and a read of a meta field with the field's name.
 `CurrencyReadPaths` in `runtime/memory/v2/currency-index.ts` is the type,
 and `CurrencyRead.paths` carries it from the snapshot to the index. The
 snapshot (`snapshotPieceCurrency()`) names each instance's paths at their
-full depth, deep and shallow apart. *(RULED 2026-11-29.)* The serving loop
-cuts them to the bound on a path's length before it sends a record across
-the worker port to the memory server (`StoreCurrency.snapshot()`), so a
-record carries no more of a path than the index keeps. The index applies
+full depth, deep and shallow apart, by default. The serving loop asks for a
+store snapshot, which collects paths only to the depth the index keeps.
+`StoreCurrency.snapshot()` projects those reads to the index's deep and shallow
+sets before sending the record across the worker port. The index applies
 the same cut (`cutCurrencyReadPaths()` in
 `runtime/memory/v2/currency-keys.ts`), and the bounds below, when it stores
 the row (`storedPathsOf()`).

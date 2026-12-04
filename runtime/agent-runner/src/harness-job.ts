@@ -124,6 +124,12 @@ export interface HarnessJobFabric {
   /** The fabric session's read ceiling. */
   maxConfidentiality: CfcObservationMaxConfidentiality;
 
+  /**
+   * The caveat kinds the run's observation policy admits beside that ceiling,
+   * from any source (CFC §18.3).
+   */
+  caveatKinds?: readonly string[];
+
   /** Input cells the model holds as handles: name to rendered reference. */
   inputs: Readonly<Record<string, string>>;
 
@@ -463,6 +469,9 @@ const argvOf = (
       spec.fabric.space,
       "--max-confidentiality",
       JSON.stringify(spec.fabric.maxConfidentiality),
+      ...(spec.fabric.caveatKinds !== undefined
+        ? ["--admit-caveat-kinds", JSON.stringify(spec.fabric.caveatKinds)]
+        : []),
       ...(Object.keys(spec.fabric.foreignSpaces ?? {}).length > 0
         ? [
           "--fabric-foreign-spaces",

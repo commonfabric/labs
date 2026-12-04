@@ -453,6 +453,82 @@ describe("SpaceReplica", () => {
       });
     });
 
+    describe("sealReads()", () => {
+      const other = "of:v2-space-replica-other" as URI;
+
+      /** Seals whole writes of `{ n: 2 }` to each of `ids`, in that order. */
+      const sealSets = (replica: SpaceReplica, ids: readonly URI[]) => {
+        const verdict = Promise.withResolvers<SealedCommitVerdict>();
+        const sealed = replica.sealNative(
+          {
+            operations: ids.map((id) => ({
+              op: "set" as const,
+              id,
+              type: "application/json" as const,
+              value: { value: { n: 2 } },
+            })),
+          },
+          undefined,
+          verdict.promise,
+        );
+        cleanups.push(() =>
+          verdict.resolve({ withdrawn: { message: "test cleanup" } })
+        );
+        return { verdict, settled: sealed.settled };
+      };
+
+      it("returns `undefined` for reads that saw no pending write", () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1 }, 1);
+
+        expect(replica.sealReads([{ id: doc }, { id: other }])).toBe(
+          undefined,
+        );
+      });
+
+      it("reports the reads of a write the wave withdrew rejected, and not those of a write it committed", async () => {
+        const replica = replicaOver();
+        const withdrawn = sealSets(replica, [doc]);
+        const committed = sealSets(replica, [other]);
+        const ofWithdrawn = replica.sealReads([{ id: doc }]);
+        const ofCommitted = replica.sealReads([{ id: other }]);
+
+        withdrawn.verdict.resolve({ withdrawn: { message: "requeued" } });
+        committed.verdict.resolve({ committed: { seq: 2 } });
+        await withdrawn.settled;
+        await committed.settled;
+
+        expect(ofWithdrawn?.rejectedLocally()).toBe(true);
+        expect(ofCommitted?.rejectedLocally()).toBe(false);
+      });
+
+      it("reports rejected only the reads of a document whose write a commit the wave committed in part lost", async () => {
+        const replica = replicaOver();
+        const { verdict, settled } = sealSets(replica, [doc, other]);
+        const ofDropped = replica.sealReads([{ id: doc }]);
+        const ofKept = replica.sealReads([{ id: other }]);
+
+        verdict.resolve({
+          committed: { seq: 2, dropped: new Map([[0, "operation"]]) },
+        });
+        expect(await settled).toEqual({ ok: {} });
+
+        expect(ofDropped?.rejectedLocally()).toBe(true);
+        expect(ofKept?.rejectedLocally()).toBe(false);
+      });
+
+      it("reports the reads rejected once the replica resets", () => {
+        const replica = replicaOver();
+        sealSets(replica, [doc]);
+        const reads = replica.sealReads([{ id: doc }]);
+        expect(reads?.rejectedLocally()).toBe(false);
+
+        replica.reset();
+
+        expect(reads?.rejectedLocally()).toBe(true);
+      });
+    });
+
     describe("holdsStoredValue()", () => {
       it("returns `false` for a document the replica holds no record of", () => {
         const replica = replicaOver();

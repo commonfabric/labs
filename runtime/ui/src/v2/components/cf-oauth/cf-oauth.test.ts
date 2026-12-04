@@ -2,6 +2,7 @@
 import { mount } from "../../test-utils/dom.ts";
 
 import { expect } from "@std/expect";
+import type { RuntimeClient } from "@commonfabric/runtime-client";
 import {
   createMockCellHandle,
   writesSent,
@@ -12,13 +13,18 @@ import { afterEach, describe, it } from "@commonfabric/test-support/test";
 const ORIGIN = "https://app.test";
 
 /**
- * A window that answers each request with the next response the test queued,
- * opens a popup the test can close, and runs a timer only when the test ticks
- * it.
+ * A window that opens a popup the test can close and runs a timer only when
+ * the test ticks it, with a runtime that answers each request with the next
+ * response the test queued.
  */
 class FakeWindow implements OAuthWindow {
   readonly location = { origin: ORIGIN };
-  readonly sent: { url: string; method?: string; body: unknown }[] = [];
+  readonly sent: {
+    url: string;
+    method?: string;
+    type?: string;
+    body: unknown;
+  }[] = [];
   readonly responses: Response[] = [];
   readonly opened: string[][] = [];
   readonly listeners = new Set<(event: MessageEvent) => void>();
@@ -28,17 +34,24 @@ class FakeWindow implements OAuthWindow {
   popupOpened = Promise.withResolvers<void>();
   #nextTimer = 1;
 
-  fetch(url: string, init: RequestInit): Promise<Response> {
-    this.sent.push({
-      url,
-      method: init.method,
-      body: JSON.parse(String(init.body)),
-    });
-    const response = this.responses.shift();
-    return response
-      ? Promise.resolve(response)
-      : Promise.reject(new Error("no response queued"));
-  }
+  /** The runtime the element sends its requests through. */
+  readonly runtime = {
+    fetchToolshed: async (
+      url: string,
+      options: { method?: string; content?: Blob } = {},
+    ): Promise<Response> => {
+      const text = await options.content?.text();
+      this.sent.push({
+        url,
+        method: options.method,
+        type: options.content?.type,
+        body: text === undefined ? undefined : JSON.parse(text),
+      });
+      const response = this.responses.shift();
+      if (!response) throw new Error("no response queued");
+      return response;
+    },
+  } as unknown as RuntimeClient;
 
   open(url: string, target: string, features: string) {
     this.opened.push([url, target, features]);
@@ -96,6 +109,7 @@ function oauthElement(
 ) {
   const element = Object.assign(new CFOAuth(window), {
     auth: createMockCellHandle(auth),
+    runtime: window.runtime,
     loginEndpoint: "/api/integrations/test-oauth/login",
     ...properties,
   });
@@ -222,6 +236,7 @@ describe("CFOAuth", () => {
       expect(window.sent).toEqual([{
         url: "/api/integrations/test-oauth/login",
         method: "POST",
+        type: "application/json",
         body: { authCellId: AUTH_CELL_ID, scopes: ["read", "write"] },
       }]);
       expect(window.opened).toEqual([[
@@ -257,6 +272,52 @@ describe("CFOAuth", () => {
       expect(text(element, ".status-message")).toBe(
         "Error: HTTP error! status: 500",
       );
+      expect(window.opened).toEqual([]);
+      expect(button(element).disabled).toBe(false);
+    });
+
+    it("shows the reason the endpoint gives for refusing", async () => {
+      const window = new FakeWindow();
+      const element = await oauthElement(window);
+      window.respond({ error: "Not authorized to write to that space" }, 403);
+
+      await element.handleClick();
+      await element.updateComplete;
+
+      expect(text(element, ".status-message")).toBe(
+        "Error: Not authorized to write to that space",
+      );
+      expect(window.opened).toEqual([]);
+    });
+
+    it("shows the status of a refusal whose body is not JSON", async () => {
+      const window = new FakeWindow();
+      const element = await oauthElement(window);
+      window.responses.push(
+        new Response("<html>Bad Gateway</html>", {
+          status: 502,
+        }),
+      );
+
+      await element.handleClick();
+      await element.updateComplete;
+
+      expect(text(element, ".status-message")).toBe(
+        "Error: HTTP error! status: 502",
+      );
+    });
+
+    it("shows that it has no runtime to sign in with, and sends nothing", async () => {
+      const window = new FakeWindow();
+      const element = await oauthElement(window, {}, { runtime: undefined });
+
+      await element.handleClick();
+      await element.updateComplete;
+
+      expect(text(element, ".status-message")).toBe(
+        "Error: No runtime to sign in with",
+      );
+      expect(window.sent).toEqual([]);
       expect(window.opened).toEqual([]);
       expect(button(element).disabled).toBe(false);
     });

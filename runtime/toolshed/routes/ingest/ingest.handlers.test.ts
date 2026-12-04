@@ -62,7 +62,14 @@ describe("ingest.handlers", () => {
 
   const app = () =>
     createTestApp(
-      createIngestRouter({ runtime: () => runtime, serviceSpace: space }),
+      createIngestRouter({
+        authority: () => ({
+          runtime,
+          operatorDid: signer.did(),
+          serviceDids: [],
+        }),
+        serviceSpace: space,
+      }),
     );
 
   const post = (path: string, token: string | undefined) =>

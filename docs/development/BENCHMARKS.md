@@ -31,10 +31,10 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours on a schedule, on the dedicated runner group. It runs `deno bench --json`
-over `runtime/runner/test/*.bench.ts` plus explicitly listed benchmarks in
-`base/collections`, `base/js-values`, `runtime/fuse`, `runtime/memory`,
-`base/data-model`, `runtime/piece`, `dashboard`, and
+hours on a schedule, on the 32-core hosted runner `ubuntu-32-core`. It runs
+`deno bench --json` over `runtime/runner/test/*.bench.ts` plus explicitly listed
+benchmarks in `base/collections`, `base/js-values`, `runtime/fuse`,
+`runtime/memory`, `base/data-model`, `runtime/piece`, `dashboard`, and
 `patterns`. It uploads JSON stdout and a copy of stderr in the `bench-results`
 artifact with 90-day retention. A bench file outside those paths does not run in
 CI until it is added to the workflow. The workflow's manual trigger measures a
@@ -83,10 +83,10 @@ is visible. A benchmark that measures a whole user-facing journey rather than
 one operation has a different balance here, because its tail is the thing being
 measured.
 
-The runner group does not make two runs comparable, and the processor field
-only goes part of the way. Over a forty-five day stretch the group served six
-processor models, and within one model two runs have measured a fifth apart on
-work that touches no repository code, because a run gets whatever share of a
+The runner does not make two runs comparable, and the processor field only goes
+part of the way. Over a forty-five day stretch a 32-core hosted runner served
+six processor models, and within one model two runs have measured a fifth apart
+on work that touches no repository code, because a run gets whatever share of a
 shared host the other tenants leave it. So every run also measures the machine,
 through the benchmarks in `dashboard/machine-calibration.bench.ts`,
 which call no repository code. The dashboard divides their geometric mean out of
@@ -849,8 +849,8 @@ Four things follow from that shape:
 Ten runtimes is a large footprint, and the cost is worth knowing before adding
 a voter to it. **Measured with the loop off on a four-core container, the file
 takes 1,044 seconds and peaks at 8.73GB resident**, more than half of a default
-hosted runner's 15.6GB. The runner group this workflow uses is a larger machine
-than that one, so the share it takes there is smaller.
+hosted runner's 15.6GB. The 32-core runner this workflow uses is a larger
+machine than that one, so the share it takes there is smaller.
 
 Read that peak as a working set rather than as a requirement. A run over
 clients that hold no view completed in 3.5GB under `--max-old-space-size=512`,

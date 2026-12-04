@@ -73,6 +73,15 @@ route serves only a few image types as their own type, and every other type as
 A client showing a link to a removed entry shows that the file was removed, and
 doesn't fetch it (see [removed entries](FileEntry.md#removed-entries)).
 
+## Offering a change
+
+A client offers a person a removal or a rename of an entry where the store's
+`entryRights` says the store would admit it (see
+[`FileStoreOutput`](FileStoreOutput.md#facts)), so that it offers nothing the
+store would refuse and hides nothing it would allow. Where `entryRights` is
+absent, the client offers a change by its own rule, and shows what the store
+refuses.
+
 ## Mirroring a store
 
 A program that keeps a local copy of a space's files, such as a sync daemon

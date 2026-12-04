@@ -1,0 +1,1 @@
+{"date": "2026-12-01", "from": {"k": "unit", "s": "toolshed", "n": "webhooks.handlers > remove > returns 404 to a space other than the creator's, deleting nothing"}, "to": {"k": "unit", "s": "toolshed", "n": "webhooks.handlers > remove > returns 404 to a caller who may not write the webhook's space, deleting nothing"}}

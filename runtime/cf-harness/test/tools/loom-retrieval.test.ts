@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -18,6 +19,10 @@ import {
   type HarnessLoomRetrievalConfig,
   LOOM_SEARCH_SCHEMA_VERSION,
 } from "../../src/loom-retrieval.ts";
+import {
+  webAccountDataAtom,
+  webAccountDataConfidentiality,
+} from "../../src/cfc-browsing.ts";
 import { harnessSessionToolBacking } from "../../src/session-assembly.ts";
 import { validateStructuredResultValue } from "../../src/structured-result.ts";
 import type {
@@ -89,6 +94,7 @@ const contextWith = (
     stdout?: string;
     exitCode?: number;
     ceiling?: readonly unknown[];
+    caveatKinds?: readonly string[];
     config?: HarnessLoomRetrievalConfig;
     configured?: boolean;
     aborted?: boolean;
@@ -122,6 +128,9 @@ const contextWith = (
         cfcReadMaxConfidentiality: options
           .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
       }
+      : {}),
+    ...(options.caveatKinds !== undefined
+      ? { cfcReadCaveatKinds: options.caveatKinds }
       : {}),
     ...(options.queryLabel !== undefined
       ? {
@@ -571,6 +580,98 @@ describe("loom-retrieval tools", () => {
       } finally {
         await Deno.remove(path);
       }
+    });
+
+    it("admits a caveat of a kind the observation policy admits, and none once a read-ceiling record is met in", async () => {
+      const unscreened = cfcAtom.caveat(
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+        { type: "https://cfc.test/atom/store", store: "google.gmail" },
+      );
+      const stdout = searchPayload([
+        hit("m-1", { confidentiality: [OWNER, unscreened] }),
+      ]);
+      const caveatKinds = [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened];
+      const bare = ok(
+        await loomSearchTool.invoke(
+          contextWith({ ceiling, caveatKinds, stdout }).context,
+          { query: "donuts" },
+        ),
+      );
+      expect(bare.entries.map((entry) => entry.status)).toEqual(["admitted"]);
+
+      const path = await Deno.makeTempFile({ suffix: ".json" });
+      try {
+        await Deno.writeTextFile(
+          path,
+          JSON.stringify({
+            loomReadCeiling: [OWNER, HEALTH],
+            facets: ["health"],
+            facetSource: "wish",
+          }),
+        );
+        const recorded = ok(
+          await loomSearchTool.invoke(
+            contextWith({
+              ceiling,
+              caveatKinds,
+              config: { ...config, readCeilingFile: path, facets: ["health"] },
+              stdout,
+            }).context,
+            { query: "donuts" },
+          ),
+        );
+        expect(recorded.entries).toEqual([
+          { status: "withheld", reasonCode: "cfc_ceiling_exceeded" },
+        ]);
+      } finally {
+        await Deno.remove(path);
+      }
+    });
+
+    it("admits the person's account data labeled with their principal under a ceiling of that principal, and withholds a bare account-data clause", async () => {
+      // Agent browsing labels account data `anyOf(User(p), web-account-data)`,
+      // which the ceiling `[User(p)]` admits by clause fit, with no
+      // observation policy. A clause of the account-data resource alone, or
+      // of another person's, answers to the ceiling and is withheld.
+      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
+      const other = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
+      const ceiling = [cfcAtom.user(person)];
+      const stdout = searchPayload([
+        hit("m-1", {
+          confidentiality: [
+            webAccountDataConfidentiality(person, "https://mail.example"),
+          ],
+        }),
+        hit("m-2", {
+          confidentiality: [webAccountDataAtom(person, "https://mail.example")],
+        }),
+        hit("m-3", {
+          confidentiality: [
+            webAccountDataConfidentiality(other, "https://mail.example"),
+          ],
+        }),
+      ]);
+      const statuses = async (
+        options: Parameters<typeof contextWith>[0],
+      ) =>
+        ok(
+          await loomSearchTool.invoke(contextWith(options).context, {
+            query: "orders",
+          }),
+        ).entries.map((entry) => entry.status);
+
+      expect(await statuses({ ceiling, stdout })).toEqual([
+        "admitted",
+        "withheld",
+        "withheld",
+      ]);
+      expect(
+        await statuses({
+          ceiling,
+          caveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+          stdout,
+        }),
+      ).toEqual(["admitted", "withheld", "withheld"]);
     });
 
     it("refuses to run when the configured facets differ from the record's", async () => {

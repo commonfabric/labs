@@ -307,6 +307,7 @@ import { ReadConnectionPool } from "./sqlite/read-pool.ts";
 import type { TableSchema } from "./sqlite/schema.ts";
 import { cellDatabaseFileName, resolveSpaceStoreUrl } from "./storage-path.ts";
 import { compressServerMessageLabels } from "./sync-label-table.ts";
+import { expandCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressServerMessageCommitLabels,
   expandClientMessageLabels,
@@ -1883,6 +1884,7 @@ class Connection {
   #syncSchemaTable = false;
   #syncLabelTable = false;
   #commitLabelTable = false;
+  #groupedCommitReads = false;
 
   /** Whether both peers advertised `syncCidReferencesV1`. */
   #syncCidReferences = false;
@@ -2657,6 +2659,7 @@ class Connection {
   async receive(payload: string): Promise<void> {
     const parsed = parseClientMessage(payload, {
       commitLabelTableV1: this.#commitLabelTable,
+      groupedCommitReadsV1: this.#groupedCommitReads,
       slotLimit: this.#slotLimit,
     });
     // A presence message or a session report is handled as it is handed
@@ -3169,6 +3172,8 @@ class Connection {
         serverFlags?.syncSchemaTableV2 === true;
       this.#syncLabelTable = clientFlags?.syncLabelTableV1 === true &&
         serverFlags?.syncLabelTableV1 === true;
+      this.#groupedCommitReads = clientFlags?.groupedCommitReadsV1 === true &&
+        serverFlags?.groupedCommitReadsV1 === true;
       this.#commitLabelTable = clientFlags?.commitLabelTableV1 === true &&
         serverFlags?.commitLabelTableV1 === true;
       this.#syncPartBounds = clientFlags?.syncPartsV1 === true &&
@@ -16328,7 +16333,11 @@ export const deleteInapplicableEntries = (
  */
 export const parseClientMessage = (
   payload: string,
-  options: { commitLabelTableV1?: boolean; slotLimit?: number } = {},
+  options: {
+    commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
+    slotLimit?: number;
+  } = {},
 ): ClientMessage | RejectedClientMessage | null => {
   let parsed: FabricValue;
   try {
@@ -16347,12 +16356,23 @@ export const parseClientMessage = (
     ? { type: "invalid", requestId }
     : null;
   try {
+    if (isFabricPlainObject(parsed) && Object.hasOwn(parsed, "groupedReads")) {
+      if (options.groupedCommitReadsV1 !== true) return rejected;
+      parsed = expandCommitReads(
+        parsed,
+        payload,
+        options.slotLimit ?? MAX_UNTRUSTED_MESSAGE_SLOTS,
+      );
+    }
     if (options.commitLabelTableV1 === true) {
       parsed = expandClientMessageLabels(parsed);
     } else if (hasClientMessageLabelMetadata(parsed)) {
       return rejected;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof SlotLimitError && rejected !== null) {
+      return { type: "oversized", requestId: rejected.requestId };
+    }
     return rejected;
   }
   return parseDecodedClientMessage(parsed) ?? rejected;

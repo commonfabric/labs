@@ -1,8 +1,11 @@
 /**
  * Who a store lets change its entries, by what the store's space admits them
- * to: a member who didn't add a file is refused a change to it, and a reader's
- * request is not even answered, since the space's access list refuses it the
- * write. The owner, who may change anything, is `store.test.tsx`'s subject.
+ * to, and what it says each of them may change: the owner may change a file no
+ * one is attested to have added, a member who didn't add a file is refused a
+ * change to it, and a reader's request is not even answered, since the space's
+ * access list refuses it the write. The owner's requests are
+ * `store.test.tsx`'s subject, and `integration/fabrifile-store.test.ts` adds
+ * files as an owner and as a member, which a pattern test cannot.
  */
 import {
   action,
@@ -17,6 +20,7 @@ import {
 import {
   epochNsecFromMsec,
   type FileEntry,
+  type FileEntryRights,
   type FileProfile,
   type FileRequestOutcome,
 } from "./schemas.tsx";
@@ -29,6 +33,12 @@ const outcomeOf = (outcome: FileRequestOutcome | undefined) =>
     : outcome.status === "refused"
     ? outcome.code
     : outcome.status;
+
+/** What a store says its viewer may do to the first of its entries. */
+const firstRights = (rights: FileEntryRights[] | undefined) =>
+  rights?.[0] === undefined
+    ? undefined
+    : `remove: ${rights[0].canRemove}, rename: ${rights[0].canRename}`;
 
 /** The store everyone in the space shares. */
 interface Setup {
@@ -43,6 +53,11 @@ export const setup = pattern(() => ({
 
 export const owner = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<FileProfile>({ name: "Owen" });
+  const store = FileStoreCore({
+    entries: setup.list,
+    requests: setup.requests,
+    myProfile: profile,
+  });
   const action_seed = action(() => {
     setup.list.push({
       name: "photo.png",
@@ -58,6 +73,11 @@ export const owner = pattern<{ setup: Setup }>(({ setup }) => {
     [TESTS]: [
       { action: action_seed },
       { assertion: assert(() => setup.list.get().length === 1) },
+      {
+        assertion: assert(() =>
+          firstRights(store.entryRights) === "remove: true, rename: true"
+        ),
+      },
       { label: "seeded" },
     ],
   };
@@ -83,6 +103,11 @@ export const member = pattern<{ setup: Setup }>(({ setup }) => {
   return {
     [TESTS]: [
       { await: "seeded" },
+      {
+        assertion: assert(() =>
+          firstRights(store.entryRights) === "remove: false, rename: false"
+        ),
+      },
       { action: action_change },
       {
         assertion: assert(() =>
@@ -123,6 +148,11 @@ export const reader = pattern<{ setup: Setup }>(({ setup }) => {
       {
         assertion: assert(() =>
           outcomeOf(store.requests["member-remove"]) === "not-permitted"
+        ),
+      },
+      {
+        assertion: assert(() =>
+          firstRights(store.entryRights) === "remove: false, rename: false"
         ),
       },
       { action: action_remove },

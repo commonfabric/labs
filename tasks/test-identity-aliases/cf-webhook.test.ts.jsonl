@@ -1,0 +1,1 @@
+{"date": "2026-12-01", "from": {"k": "unit", "s": "ui", "n": "cf-webhook > mounted > Delete > unregisters the webhook in the inbox's space, then clears the configuration"}, "to": {"k": "unit", "s": "ui", "n": "cf-webhook > mounted > Delete > unregisters the webhook, then clears the configuration"}}

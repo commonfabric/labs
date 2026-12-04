@@ -938,9 +938,14 @@ the console's fabric session signs as. It admits a label naming that owner, and
 the whole family of prompt caveats, which is what a web page's content carries.
 A prompt caveat says not to trust content as instructions to a model. A display
 shows the content to a person, so admitting the caveat does not discharge it. A
-label naming anyone else, a space, a web origin, or any other kind of caveat
-does not fit, and neither does a label that could not be read. A console that
-cannot read its owner's identity shows only values whose label names no one.
+clause of alternatives fits when one of its alternatives fits (CFC §8.10.3), so
+the owner's own prompt, the hits released from their data, and their account
+data on a site, as a browsing run labels each, `anyOf(User(owner), ...)`, are
+shown. A clause none of whose alternatives fits, such as one naming only someone
+else, a space, a web origin, or another kind of caveat, does not fit, and
+neither does a label that could not be read, even as one alternative among
+others. A console that cannot read its owner's identity shows only values whose
+label names no one.
 
 ## Sessions
 

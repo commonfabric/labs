@@ -37,7 +37,12 @@ import {
 } from "@commonfabric/memory/acl";
 import type { DID, MemorySpace } from "@commonfabric/memory/interface";
 import { spaceStorePath } from "@commonfabric/memory/v2/dump";
-import { ACLManager, type Runtime } from "@commonfabric/runner";
+import {
+  ACLManager,
+  getTransactionWrittenSpaces,
+  type IExtendedStorageTransaction,
+  type Runtime,
+} from "@commonfabric/runner";
 import { spaceReaderRole } from "@commonfabric/runner/cfc";
 
 /**
@@ -74,7 +79,9 @@ export const isExplicitSpaceOwner = (
 export type SpaceDenialKind =
   | "not-owner"
   | "operator-denied"
-  | "operator-cannot-write";
+  | "operator-cannot-write"
+  /** The deployment's read of the space's ACL failed, deciding nothing. */
+  | "acl-unreadable";
 
 export type SpaceAuthority =
   | { ok: true; acl: ACL }
@@ -156,6 +163,48 @@ export type SpaceWriterAuthority =
   | { ok: true }
   | Extract<SpaceAuthority, { ok: false }>;
 
+/** The message of the denial for a space whose ACL could not be read. */
+export const ACL_UNREADABLE_MESSAGE =
+  "Could not read the space's ACL. Try again.";
+
+/** The denial for a space whose ACL could not be read. */
+const unreadable = (
+  logDetail: string,
+): Extract<SpaceAuthority, { ok: false }> => ({
+  ok: false,
+  kind: "acl-unreadable",
+  message: ACL_UNREADABLE_MESSAGE,
+  logDetail: `acl unreadable: ${logDetail}`,
+});
+
+/**
+ * Helper for the authorization checks, which reads the ACL of `space`
+ * through `deps.readAcl` where the deployment supplies it and through the
+ * runtime otherwise: the ACL, or `null` where the space has none, or why
+ * there is none to use.
+ */
+async function readSpaceAcl(
+  deps: SpaceAuthorityDeps,
+  space: string,
+): Promise<
+  | { kind: "read"; acl: ACL | null }
+  | { kind: "malformed" | "unreadable"; detail: string }
+> {
+  let value: unknown;
+  try {
+    value = deps.readAcl
+      ? await deps.readAcl(space)
+      : await new ACLManager(deps.runtime, space as DID).getStored();
+  } catch (error) {
+    return { kind: "unreadable", detail: `${error}` };
+  }
+  if (value === undefined || value === null) return { kind: "read", acl: null };
+  if (!isACL(value) || !hasConcreteOwner(value)) {
+    return { kind: "malformed", detail: "no valid ACL with a concrete OWNER" };
+  }
+  return { kind: "read", acl: value };
+}
+
 /**
  * Authorize `callerDid` to write into `space`: the memory server's own
  * answer for an authored commit, with the wildcard grant and the service
@@ -165,7 +214,10 @@ export type SpaceWriterAuthority =
  * Like {@link authorizeSpaceOwner}, one denial covers a malformed DID, a
  * space this deployment does not host, an absent or malformed ACL, and a
  * caller without a grant, so the answer is not an existence oracle over
- * the deployment's spaces; the distinguishing detail is logged.
+ * the deployment's spaces; the distinguishing detail is logged. A read of the
+ * ACL that failed is `acl-unreadable`, which decides nothing; it follows the
+ * hosting check, so it says no more than that the space is hosted here, and
+ * only when the deployment's own read fails.
  */
 export async function authorizeSpaceWriter(
   deps: SpaceAuthorityDeps,
@@ -182,27 +234,46 @@ export async function authorizeSpaceWriter(
   const hosts = deps.hostsSpace ?? (() => true);
   if (!hosts(space)) return deny("space not hosted by this deployment");
   if (deps.aclMode === "off") return { ok: true };
-  let acl: ACL | null;
-  try {
-    if (deps.readAcl) {
-      const value = await deps.readAcl(space);
-      if (value === undefined || value === null) acl = null;
-      else {
-        if (!isACL(value) || !hasConcreteOwner(value)) {
-          throw new Error("Stored ACL is malformed or has no concrete OWNER.");
-        }
-        acl = value;
-      }
-    } else acl = await new ACLManager(deps.runtime, space as DID).get();
-  } catch (error) {
-    return deny(`acl malformed or ownerless: ${error}`);
+  const read = await readSpaceAcl(deps, space);
+  if (read.kind !== "read") {
+    return read.kind === "unreadable"
+      ? unreadable(read.detail)
+      : deny(`acl malformed or ownerless: ${read.detail}`);
   }
+  const { acl } = read;
   if (acl === null) return deny("space has no ACL (never initialized)");
   const role = spaceReaderRole(acl, callerDid, deps.serviceDids);
   if (role !== "owner" && role !== "writer") {
     return deny(`caller role on ${space} is ${role ?? "none"}, need writer`);
   }
   return { ok: true };
+}
+
+/** Thrown by {@link assertWritesConfinedTo} for a write outside its space. */
+export class WriteOutsideSpaceError extends Error {
+  override name = "WriteOutsideSpaceError";
+}
+
+/**
+ * Throws unless every space `tx` writes is `space`. The toolshed writes with
+ * its own authority, which reaches every space, and a link stored in a cell,
+ * at any depth of its value, can lead a write into a space other than the one
+ * a caller was authorized for. Called in the transaction that writes, after
+ * the write, so that a link changed before the commit fails the commit.
+ *
+ * @throws WriteOutsideSpaceError when `tx` writes another space.
+ */
+export function assertWritesConfinedTo(
+  tx: IExtendedStorageTransaction,
+  space: string,
+): void {
+  for (const written of getTransactionWrittenSpaces(tx)) {
+    if (written !== space) {
+      throw new WriteOutsideSpaceError(
+        `A write to a cell in \`${space}\` lands in \`${written}\`.`,
+      );
+    }
+  }
 }
 
 /**
@@ -229,7 +300,9 @@ export async function authorizeSpaceWriter(
  * space, so a correctly-configured deployment returns this for NO space and the
  * response is constant. It becomes differential only under per-space operator
  * grants — a configuration this feature explicitly does not recommend, and on
- * which this error is the thing you most need to see.
+ * which this error is the thing you most need to see. `acl-unreadable` is
+ * distinguishable too: the deployment's read of the ACL failed, which decides
+ * nothing about the caller and says only that the space is hosted here.
  */
 export async function authorizeSpaceOwner(
   deps: SpaceAuthorityDeps,
@@ -254,14 +327,13 @@ export async function authorizeSpaceOwner(
   const hosts = deps.hostsSpace ?? (() => true);
   if (!hosts(space)) return deny("space not hosted by this deployment");
 
-  let acl: ACL | null;
-  try {
-    acl = await new ACLManager(deps.runtime, space as DID).get();
-  } catch (error) {
-    // ACLManager throws only on malformed/ownerless. Not attacker-reachable
-    // (every ACL write is validated server-side), and fail-closed either way.
-    return deny(`acl malformed or ownerless: ${error}`);
+  const read = await readSpaceAcl(deps, space);
+  if (read.kind !== "read") {
+    return read.kind === "unreadable"
+      ? unreadable(read.detail)
+      : deny(`acl malformed or ownerless: ${read.detail}`);
   }
+  const { acl } = read;
 
   if (acl === null) {
     // `null` is ambiguous BY DESIGN upstream: storageManager.synced() does not
