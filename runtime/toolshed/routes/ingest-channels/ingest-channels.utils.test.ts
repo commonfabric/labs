@@ -1410,13 +1410,16 @@ describe("ingest-channels control plane", () => {
       expect(res.status).toBe(502);
     });
 
-    it("mint -> fails closed as a denial, not an admit", async () => {
+    it("mint -> 502, minting nothing", async () => {
       const res = await processMint(brokenDeps(), alice.did(), {
         space,
         installId: "phone-1",
         requestId: "req-b1",
       });
-      expect(res.status).toBe(403);
+      expect(res).toEqual({
+        status: 502,
+        body: { error: "Storage failure" },
+      });
     });
 
     it("list -> 502", async () => {

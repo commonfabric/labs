@@ -11,7 +11,8 @@
  * channel, which the channel's owner makes by minting the channel with a
  * proof of the mailbox (`routes/ingest-channels`), and each notification
  * replaces the record in the one cell of every live gmail channel bound to
- * its mailbox, unless the cell already holds a newer history id. See
+ * its mailbox whose owner still owns its space, unless the cell already holds
+ * a newer history id. See
  * `docs/features/gmail-push-ingest.md`.
  */
 
@@ -488,8 +489,11 @@ function supersedes(
 /**
  * The transport-independent core of the push handler. Verifies the push
  * token, then writes the notification to the cell of every live gmail
- * channel bound to its mailbox, where it replaces whatever the cell held
- * unless that carries a newer history id.
+ * channel bound to its mailbox whose owner still owns its space, where it
+ * replaces whatever the cell held unless that carries a newer history id. A
+ * read of a channel's ACL that fails answers 502, so that Pub/Sub delivers
+ * again; a channel whose space this deployment cannot write is skipped, so
+ * that it holds up none of the others.
  *
  * A notification for a mailbox nobody has bound, and a body that is not a
  * Gmail notification at all, are both acknowledged: Pub/Sub would otherwise

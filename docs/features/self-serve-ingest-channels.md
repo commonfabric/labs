@@ -208,9 +208,11 @@ deserves a stated precondition rather than a testing footnote:
 Space keys are random now, and the control plane is mounted on every
 deployment. What the footnote warns of is a planted OWNER grant on a legacy
 named space, and such a grant already carries every power over the space
-that mint confers; what mint adds is a channel that works for as long as
-the grant stands, which removing the grant ends, and which an operator can
-end for every channel at once with `deno task retire-ingest-channels`. A
+that mint confers; what mint adds is a channel that works whenever the
+grant stands. Removing the grant suspends the channel, and restoring the
+grant resumes it, so retiring a channel takes revoking it, which the space's
+current owner can do, and an operator can do for every channel at once with
+`deno task retire-ingest-channels`. A
 deployment that anyone outside its operators could reach while keys were
 derivable reviews its space ACLs and retires existing channels the same way.
 

@@ -24,7 +24,7 @@ export function createOAuth2Routes(providerName: string) {
   );
   const aclUnreadable = jsonContent(
     z.object({ error: z.string() }),
-    "The auth cell's space's ACL could not be read; try again",
+    "The ACL of the auth cell's space, or of a space its link leads into, could not be read; try again",
   );
 
   const login = createRoute({

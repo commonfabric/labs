@@ -346,8 +346,7 @@ export async function sendToStream(
   await runtime.storageManager.synced();
 
   if (runtime.experimental.serverExecution !== true) {
-    // OFF arm: byte-for-byte today's behavior — the outer tx's commit
-    // is the acknowledgment.
+    // OFF arm: the outer tx's commit is the acknowledgment.
     const { error } = await cellRuntime(streamCell).editWithRetry((tx) =>
       sendConfined(streamCell, tx, () => streamCell.withTx(tx).send(payload))
     );

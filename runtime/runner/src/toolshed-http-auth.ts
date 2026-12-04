@@ -55,7 +55,8 @@ type FirstPartyRoute = {
 };
 
 /**
- * The routes that the fetch builtins and the runtime client sign requests to.
+ * The routes that the runtime client signs requests to, and that the fetch
+ * builtins sign requests to unless an entry is `componentOnly`.
  */
 const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES: readonly FirstPartyRoute[] = [
   { methods: ["POST"], path: "/api/agent-tools/web-read" },

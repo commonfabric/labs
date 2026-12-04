@@ -190,21 +190,11 @@ async function readSpaceAcl(
   | { kind: "read"; acl: ACL | null }
   | { kind: "malformed" | "unreadable"; detail: string }
 > {
-  if (!deps.readAcl) {
-    try {
-      return {
-        kind: "read",
-        acl: await new ACLManager(deps.runtime, space as DID).get(),
-      };
-    } catch (error) {
-      // ACLManager throws only on malformed/ownerless. Not attacker-reachable
-      // (every ACL write is validated server-side), and fail-closed either way.
-      return { kind: "malformed", detail: `${error}` };
-    }
-  }
   let value: unknown;
   try {
-    value = await deps.readAcl(space);
+    value = deps.readAcl
+      ? await deps.readAcl(space)
+      : await new ACLManager(deps.runtime, space as DID).getStored();
   } catch (error) {
     return { kind: "unreadable", detail: `${error}` };
   }
@@ -224,7 +214,10 @@ async function readSpaceAcl(
  * Like {@link authorizeSpaceOwner}, one denial covers a malformed DID, a
  * space this deployment does not host, an absent or malformed ACL, and a
  * caller without a grant, so the answer is not an existence oracle over
- * the deployment's spaces; the distinguishing detail is logged.
+ * the deployment's spaces; the distinguishing detail is logged. A read of the
+ * ACL that failed is `acl-unreadable`, which decides nothing; it follows the
+ * hosting check, so it says no more than that the space is hosted here, and
+ * only when the deployment's own read fails.
  */
 export async function authorizeSpaceWriter(
   deps: SpaceAuthorityDeps,
@@ -307,7 +300,9 @@ export function assertWritesConfinedTo(
  * space, so a correctly-configured deployment returns this for NO space and the
  * response is constant. It becomes differential only under per-space operator
  * grants — a configuration this feature explicitly does not recommend, and on
- * which this error is the thing you most need to see.
+ * which this error is the thing you most need to see. `acl-unreadable` is
+ * distinguishable too: the deployment's read of the ACL failed, which decides
+ * nothing about the caller and says only that the space is hosted here.
  */
 export async function authorizeSpaceOwner(
   deps: SpaceAuthorityDeps,

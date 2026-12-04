@@ -26,9 +26,10 @@ import * as routes from "./ingest.routes.ts";
 /** What the ingest handlers reach outside the request. */
 export interface IngestHandlerDeps {
   /**
-   * What a check of a channel's owner against its space's ACL reads, the
-   * runtime that holds the registry and the journals among it. A function,
-   * because the server assigns its runtime after the module graph loads.
+   * The dependencies of a check of a channel's owner against its space's
+   * ACL, which include the runtime that holds the registry and the journals.
+   * A function, because the server assigns its runtime after the module graph
+   * loads.
    */
   authority: () => SpaceAuthorityDeps;
 

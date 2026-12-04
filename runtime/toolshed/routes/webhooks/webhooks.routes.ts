@@ -117,7 +117,8 @@ export const ingest = createRoute({
     },
     [HttpStatusCodes.BAD_GATEWAY]: {
       ...errorBody,
-      description: "Downstream write failed",
+      description:
+        "The registration could not be read, the creator's grant could not be checked, or the payload could not be written",
     },
   },
 });

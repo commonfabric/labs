@@ -104,14 +104,6 @@ export interface OAuth2HandlerDeps {
 }
 
 /**
- * Create a set of OAuth2 route handlers for a given provider.
- *
- * Returns plain async handler functions (not Hono-typed AppRouteHandler).
- * The caller wires them to the appropriate route definitions, and puts
- * `requireFirstPartyHttpAuth()` in front of every one but the callback,
- * which the provider sends the user's browser to.
- */
-/**
  * What the OAuth handlers' check of an auth cell decides: the cell to work on,
  * or the message and status to refuse with, 503 where a space's ACL could not
  * be read, which decides nothing about the caller, and 403 otherwise.
@@ -120,6 +112,14 @@ type AuthCellVerdict =
   | { ok: true; link: NormalizedFullLink }
   | { ok: false; message: string; status: 403 | 503 };
 
+/**
+ * Create a set of OAuth2 route handlers for a given provider.
+ *
+ * Returns plain async handler functions (not Hono-typed AppRouteHandler).
+ * The caller wires them to the appropriate route definitions, and puts
+ * `requireFirstPartyHttpAuth()` in front of every one but the callback,
+ * which the provider sends the user's browser to.
+ */
 export function createOAuth2Handlers(
   config: OAuth2ProviderConfig,
   deps: OAuth2HandlerDeps,

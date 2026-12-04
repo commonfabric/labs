@@ -70,9 +70,9 @@ export const MAX_TTL_DAYS = 365;
 
 /**
  * Every self-serve credential is finite-lived. `ttlDays` is optional on the
- * wire but never absent at rest: an unbounded token means the only bound on a
- * revoked owner's access is somebody noticing, and the mint-time ACL check is
- * a point-in-time claim that nothing else re-verifies.
+ * wire but never absent at rest. Each write checks the minter's grant again,
+ * so the expiry bounds what that check does not: a token that leaked, and a
+ * channel whose minter regains the grant.
  */
 export const DEFAULT_TTL_DAYS = 90;
 
@@ -229,13 +229,22 @@ const conflict = (error: string): ControlResult<never> => ({
   body: { error },
 });
 
-/** `not-owner` is the opaque 403; the operator problems are actionable 409s. */
+/**
+ * `not-owner` is the opaque 403; the operator problems are actionable 409s;
+ * an ACL that could not be read is a storage failure, 502, as any other is.
+ */
 const fromAuthority = (
   authority: Extract<SpaceAuthority, { ok: false }>,
-): ControlResult<never> =>
-  authority.kind === "not-owner"
-    ? { status: 403, body: { error: authority.message } }
-    : { status: 409, body: { error: authority.message } };
+): ControlResult<never> => {
+  switch (authority.kind) {
+    case "not-owner":
+      return { status: 403, body: { error: authority.message } };
+    case "acl-unreadable":
+      return { status: 502, body: { error: "Storage failure" } };
+    default:
+      return { status: 409, body: { error: authority.message } };
+  }
+};
 
 const authorize = async (
   deps: ControlDeps,
