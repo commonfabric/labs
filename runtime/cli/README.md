@@ -2803,10 +2803,10 @@ A profile may grant `hostMounts`, a list of
 `{name, hostPath, sandboxPath, mode, hidden?}` objects. Each names an existing
 host directory mounted into the job's sandbox, with `mode: "readonly"` or
 `"writable"`. `hidden` lists names in the directory's root the sandbox does not
-see, such as `.git`, each made of ASCII letters, digits, dots, underscores or
-dashes. Where one is a directory on the host, every spelling the host's volume
-reads as it (`.GIT` on a volume that ignores case) is covered by an empty
-read-only one. Where it is a file or a link, or the volume ignores some
+see, such as `.git`, each made of at most 255 ASCII letters, digits, dots,
+underscores or dashes. Where one is a directory on the host, every spelling the
+host's volume reads as it (`.GIT` on a volume that ignores case) is covered by
+an empty read-only one. Where it is a file or a link, or the volume ignores some
 characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot,
 every container is refused, so the job fails at its first command. A name that
 does not exist is left alone, so a writable mount lets a job create it. A

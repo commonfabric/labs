@@ -38,7 +38,8 @@ const NON_ASCII_SPELLINGS: ReadonlyArray<readonly [string, readonly string[]]> =
 /** The most spellings a hidden name may have: a mask is mounted for each the volume reads as it. */
 const MAX_HIDDEN_NAME_SPELLINGS = 256;
 
-const HIDDEN_NAME = /^[A-Za-z0-9._-]+$/;
+/** A name of at most 255 characters, as a directory entry is on APFS and ext4. */
+const HIDDEN_NAME = /^[A-Za-z0-9._-]{1,255}$/;
 
 /**
  * Helper for `hiddenNameSpellings()` and `requireHiddenMountNames()`: the
@@ -117,7 +118,8 @@ export const hiddenNameIgnoringProbes = (name: string): string[] => [
 
 /**
  * `names`, the names a host bind hides, once each is checked: a single name
- * in the mount's root made of ASCII letters, digits, `.`, `-` and `_`,
+ * in the mount's root made of at most 255 ASCII letters, digits, `.`, `-`
+ * and `_`,
  * neither `.` nor `..`, with at most {@link MAX_HIDDEN_NAME_SPELLINGS}
  * spellings, and none given twice in any spelling. `label` names the mount
  * in a refusal.
@@ -138,7 +140,7 @@ export const requireHiddenMountNames = (
   for (const name of names) {
     if (!HIDDEN_NAME.test(name) || name === "." || name === "..") {
       throw new Error(
-        `${label} may hide only a name in its root, not \`${name}\`, and one made of ASCII letters, digits, \`.\`, \`-\` and \`_\``,
+        `${label} may hide only a name in its root, not \`${name}\`, and one made of at most 255 ASCII letters, digits, \`.\`, \`-\` and \`_\``,
       );
     }
     const spellings = countSpellings(name);

@@ -65,6 +65,8 @@ describe("hidden names", () => {
       const [names, message] of [
         [[".g\u00EFt"], "may hide only a name in its root, not `.g\u00EFt`"],
         [["a b"], "may hide only a name in its root, not `a b`"],
+        // One spelling, but longer than any directory entry.
+        [["0".repeat(256)], "one made of at most 255 ASCII letters"],
         [[".git", ".GIT"], "m hides `.GIT` twice"],
         [["abcdefghijk"], "may hide only a name with at most 256 spellings"],
       ] as const

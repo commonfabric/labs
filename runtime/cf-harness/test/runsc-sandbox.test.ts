@@ -1375,6 +1375,13 @@ describe("a host bind's hidden names", () => {
     }
   });
 
+  it("cannot be changed once the configuration has checked them", () => {
+    const [mount] = config({
+      additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+    }).additionalMounts;
+    assert(mount.kind === "host-bind" && Object.isFrozen(mount.hidden));
+  });
+
   it("are described on their mount, and a mount with none describes none", () => {
     const runtime = new RunscSandboxRuntime(
       config({

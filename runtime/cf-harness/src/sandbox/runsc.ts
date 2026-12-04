@@ -545,7 +545,9 @@ const resolveAdditionalMounts = (
         mount.sandboxPath,
       ),
       readOnly: mount.readOnly ?? true,
-      ...(hidden.length > 0 ? { hidden: [...hidden] } : {}),
+      // Frozen with the rest of the configuration: a name added once the
+      // names are checked would be masked unchecked, `..` included.
+      ...(hidden.length > 0 ? { hidden: Object.freeze([...hidden]) } : {}),
     };
   });
 
