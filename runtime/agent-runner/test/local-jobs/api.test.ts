@@ -371,6 +371,49 @@ describe("local-jobs/api", () => {
       });
     });
 
+    it("returns `409 conversation_busy` for a job named into a conversation that holds a live one, and 201 once that one has ended", async () => {
+      const { post, store, kicked } = apiWith();
+      const body = (idempotencyKey: string) => ({
+        ...BODY,
+        idempotencyKey,
+        conversation: "conv-1",
+      });
+
+      const first = await post("/jobs", body("a"));
+      const beside = await post("/jobs", body("b"));
+      const replayed = await post("/jobs", body("a"));
+
+      expect(first.status).toBe(201);
+      const { job } = await first.json();
+      expect(job.request.conversation).toBe("conv-1");
+      expect(beside.status).toBe(409);
+      expect(await beside.json()).toEqual({
+        ok: false,
+        code: "conversation_busy",
+        error: `Job \`${job.id}\` of conversation \`conv-1\` has not ended.`,
+      });
+      expect(replayed.status).toBe(200);
+      expect(kicked).toEqual(["kick"]);
+
+      store.requestCancel(job.id);
+      expect((await post("/jobs", body("b"))).status).toBe(201);
+    });
+
+    it("returns `400 invalid_request` for a conversation that is not a nonempty string of at most 200 code units", async () => {
+      const { post, store } = apiWith();
+
+      for (const conversation of ["", 7, null, ["conv-1"], "c".repeat(201)]) {
+        const response = await post("/jobs", { ...BODY, conversation });
+        expect(response.status).toBe(400);
+        expect((await response.json()).code).toBe("invalid_request");
+      }
+      expect(store.list(10)).toEqual([]);
+      expect(
+        (await post("/jobs", { ...BODY, conversation: "c".repeat(200) }))
+          .status,
+      ).toBe(201);
+    });
+
     it("returns 409 for a key that names a different request", async () => {
       const { post } = apiWith();
       await post("/jobs", BODY);
@@ -847,6 +890,38 @@ describe("local-jobs/api", () => {
       }
     });
 
+    it("returns `409 conversation_busy` for a message that would open a follow-up beside a live job of the conversation, recording nothing under its key", async () => {
+      const { post, store } = apiWith();
+      const job = async (idempotencyKey: string) =>
+        (await (await post("/jobs", {
+          ...BODY,
+          idempotencyKey,
+          conversation: "conv-1",
+        })).json()).job.id as string;
+      const earlier = await job("a");
+      store.claimNext();
+      store.finish(earlier, { state: "completed", recordedRun: true });
+      const live = await job("b");
+      const message = {
+        caller: BODY.caller,
+        idempotencyKey: "c",
+        message: "And another?",
+      };
+
+      const refused = await post(`/jobs/${earlier}/messages`, message);
+
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({
+        ok: false,
+        code: "conversation_busy",
+        error: `Job \`${live}\` of conversation \`conv-1\` has not ended.`,
+      });
+      store.requestCancel(live);
+      const accepted = await post(`/jobs/${earlier}/messages`, message);
+      expect(accepted.status).toBe(201);
+      expect((await accepted.json()).message.delivery).toBe("follow-up");
+    });
+
     it("accepts post-cancel messages and finished-head follow-ups", async () => {
       const { post, store } = apiWith();
       try {
@@ -1257,6 +1332,48 @@ describe("local-jobs/api", () => {
         }
       });
     }
+
+    it("returns a caller's conversation alone, and 400 for a conversation named without its caller, empty or twice", async () => {
+      const { post, call } = apiWith();
+      for (
+        const [caller, idempotencyKey, conversation] of [
+          ["cfs:chat", "a", "conv-1"],
+          ["cfs:chat", "b", "conv-2"],
+          ["cfs:weaver", "c", "conv-1"],
+          ["cfs:chat", "d", undefined],
+        ]
+      ) {
+        const response = await post("/jobs", {
+          ...BODY,
+          caller,
+          idempotencyKey,
+          ...(conversation !== undefined ? { conversation } : {}),
+        });
+        expect(response.status).toBe(201);
+      }
+      const keys = async (path: string) =>
+        ((await (await call(path)).json()).jobs as {
+          idempotencyKey: string;
+        }[]).map((job) => job.idempotencyKey);
+
+      expect(await keys("/jobs?caller=cfs%3Achat&conversation=conv-1"))
+        .toEqual(["a"]);
+      expect(await keys("/jobs?caller=cfs%3Aweaver&conversation=conv-1"))
+        .toEqual(["c"]);
+      expect(await keys("/jobs?caller=cfs%3Achat&conversation=conv-9"))
+        .toEqual([]);
+      for (
+        const query of [
+          "conversation=conv-1",
+          "caller=cfs%3Achat&conversation=",
+          "caller=cfs%3Achat&conversation=conv-1&conversation=conv-2",
+        ]
+      ) {
+        const response = await call(`/jobs?${query}`);
+        expect(response.status).toBe(400);
+        expect((await response.json()).code).toBe("invalid_request");
+      }
+    });
 
     it("refuses incomplete context filters and unknown history cursors", async () => {
       const { call, store } = apiWith();

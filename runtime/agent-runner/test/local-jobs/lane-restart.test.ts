@@ -88,7 +88,7 @@ describe("local-jobs/lane restart", () => {
     const enqueued = store.enqueue("test", "chat", "first", {
       task: "Make a checkpoint and continue",
     });
-    if ("conflict" in enqueued) throw new Error(enqueued.conflict);
+    if (!("job" in enqueued)) throw new Error("The job was not added.");
     const id = enqueued.job.id;
     lane.kick();
     await held.promise;
@@ -198,7 +198,7 @@ describe("local-jobs/lane restart", () => {
     /** Helper for tests, which leaves one job running with `runRoot`. */
     const runningWithRoot = (runRoot: string) => {
       const enqueued = store.enqueue("test", "chat", "first", { task: "t" });
-      if ("conflict" in enqueued) throw new Error(enqueued.conflict);
+      if (!("job" in enqueued)) throw new Error("The job was not added.");
       store.claimNext();
       store.recordRunRoot(enqueued.job.id, runRoot);
       return enqueued.job.id;
