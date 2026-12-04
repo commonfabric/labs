@@ -1,6 +1,9 @@
 import type { DID } from "@commonfabric/identity";
 import { navigate } from "@commonfabric/navigation";
-import type { SpaceInvitePreviewResponse } from "@commonfabric/runtime-client";
+import type {
+  SpaceInviteJoinResponse,
+  SpaceInvitePreviewResponse,
+} from "@commonfabric/runtime-client";
 import { Task, TaskStatus } from "@lit/task";
 import { css, html, nothing, type PropertyValues } from "lit";
 import { property, state } from "lit/decorators.js";
@@ -22,6 +25,29 @@ function refusalOf(code: string): string {
   return REFUSALS[code] ?? `This invitation can't be used (${code}).`;
 }
 
+/** What the worker says it did in joining the user to a space. */
+type SpaceJoin = Extract<SpaceInviteJoinResponse, { space: DID }>["joined"];
+
+/**
+ * Returns the words the dialog says for what `joined`, a join that redeemed
+ * its invitation, left undone, calling the space a `noun`, or `undefined`
+ * when it left nothing undone.
+ */
+function shortfallOf(joined: SpaceJoin, noun: string): string | undefined {
+  if (joined === undefined || !("listed" in joined)) {
+    return joined?.decision === "registration-failed"
+      ? `You've joined this ${noun}, but it may not have been added to your spaces.`
+      : undefined;
+  }
+  if (joined.decision === "conflict" && joined.registration === undefined) {
+    return `You've joined this ${noun}, but it couldn't be added to your spaces.`;
+  }
+  if (joined.accept === "missing") {
+    return `You've joined this ${noun}, but it couldn't be added to your chats.`;
+  }
+  return undefined;
+}
+
 /** Returns what the dialog calls a space of `kind`, the kind it is said to be. */
 function nounOf(kind: string | undefined): string {
   switch (kind) {
@@ -40,8 +66,9 @@ function nounOf(kind: string | undefined): string {
  * shows what the invitation says of itself, and redeems it, joining the user
  * to its space, only when the user presses Join: being opened on the link,
  * which anyone can send the user to, redeems nothing. It then opens the space
- * and puts itself away. An invitation for a space the user is in already is
- * offered as one to open, which joins without redeeming it.
+ * and puts itself away, unless the join left part of itself undone, which it
+ * says, offering the space to open. An invitation for a space the user is in
+ * already is offered as one to open, which joins without redeeming it.
  *
  * It takes its runtime only as a property, so one a rendered pattern mounts
  * has none and does nothing.
@@ -114,6 +141,14 @@ export class XJoinView extends BaseView {
   @state()
   private accessor _refused: string | undefined = undefined;
 
+  /**
+   * The space a join the user asked for joined, and what the join left
+   * undone, when it left something undone.
+   */
+  @state()
+  private accessor _shortfall: { space: DID; said: string } | undefined =
+    undefined;
+
   /** What the invitation shows, read without redeeming it. */
   #preview = new Task<
     [RuntimeInternals | undefined, string | undefined],
@@ -129,6 +164,7 @@ export class XJoinView extends BaseView {
   protected override willUpdate(changed: PropertyValues<this>): void {
     if (changed.has("rt") || changed.has("link")) {
       this._refused = undefined;
+      this._shortfall = undefined;
       void this.#preview.run([this.rt, this.link]);
     }
   }
@@ -154,6 +190,19 @@ export class XJoinView extends BaseView {
         this._refused = refusalOf(joined.refused);
         return;
       }
+      const read = this.#preview.value;
+      const said = shortfallOf(
+        joined.joined,
+        nounOf(
+          read !== undefined && "preview" in read
+            ? read.preview.spaceKind
+            : undefined,
+        ),
+      );
+      if (said !== undefined) {
+        this._shortfall = { space: joined.space, said };
+        return;
+      }
       this.#open(joined.space);
     } catch (error) {
       console.error("[JoinView] Joining with the invitation failed:", error);
@@ -168,6 +217,22 @@ export class XJoinView extends BaseView {
   ) {
     const { spaceName, issuerName, spaceKind, access } = preview.preview;
     const noun = nounOf(spaceKind);
+    const shortfall = this._shortfall;
+    if (shortfall !== undefined) {
+      return html`
+        <h2>Joined ${spaceName ?? `this ${noun}`}</h2>
+        <p class="error" role="alert" id="join-shortfall">${shortfall.said}</p>
+        <div class="actions">
+          <cf-button id="join-decline" variant="outline"
+            @click="${this
+              .#close}">Close</cf-button>
+          <cf-button
+            id="join-open-joined"
+            @click="${() => this.#open(shortfall.space)}"
+          >Open</cf-button>
+        </div>
+      `;
+    }
     if (preview.member) {
       return html`
         <h2>You're in this ${noun} already</h2>
