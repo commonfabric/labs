@@ -957,7 +957,7 @@ export interface TopicOutput extends TopicPiece {
    * when the event carries none, under the viewer's Profile. Reads
    * session-local state, so it is a silent no-op headless — the contract
    * verb is `addComment`. */
-  submitComment: Stream<SubmitCommentEvent>;
+  submitComment: Stream<void>;
 
   /** UI wrapper: open the body editor, seeding the session drafts from the
    * durable body and mention map. */
@@ -1603,7 +1603,7 @@ export type SubmitCommentEvent = {
     /** The text the composer showed when it was clicked. */
     value?: string;
   };
-} | undefined;
+};
 
 /** Browser comment submit with Profile fields already resolved by the pattern.
  * Keeping the mutation in a module-scope handler lets tests bind deterministic
@@ -1612,10 +1612,7 @@ export type SubmitCommentEvent = {
  * The text comes from the event rather than from the draft cell, because the
  * click can reach this handler before the draft's latest write has: a handler
  * that read the draft could find it empty, and drop the comment. */
-export const submitProfileComment = handler<
-  SubmitCommentEvent,
-  SubmitProfileCommentState
->(
+export const submitProfileComment = handler<void, SubmitProfileCommentState>(
   toSchema<SubmitCommentEvent>(),
   {
     ...SUBMIT_PROFILE_COMMENT_STATE_SCHEMA,
@@ -1634,7 +1631,10 @@ export const submitProfileComment = handler<
       profileFace: face,
     },
   ) => {
-    const carried = event?.target?.value;
+    // Typed `void`, as the stream it backs is published, and as a headless
+    // send is: it carries nothing. The schema above admits what a click
+    // carries.
+    const carried = (event as SubmitCommentEvent | undefined)?.target?.value;
     const text = typeof carried === "string" ? carried : commentDraft.get();
     const author = topicAuthorFromPerson(profileName, face);
     if (!text.trim() || !author) return;

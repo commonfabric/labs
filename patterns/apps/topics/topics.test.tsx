@@ -469,7 +469,10 @@ export default pattern(() => {
     textSubmitComment.send();
   });
   const action_submit_carried_comment = action(() => {
-    carriedSubmitComment.send({ target: { value: "carried by the click" } });
+    // The stream is published as `Stream<void>`; a click sends it more.
+    carriedSubmitComment.send(
+      { target: { value: "carried by the click" } } as never,
+    );
   });
   const action_save_profile_body = action(() => {
     profileSaveBody.send();
