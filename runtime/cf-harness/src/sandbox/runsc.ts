@@ -1,4 +1,4 @@
-import { pathsOverlap } from "@commonfabric/memory/v2/path";
+import { isPrefixPath, pathsOverlap } from "@commonfabric/memory/v2/path";
 import { PreviewService, publicServiceObservation } from "./preview-service.ts";
 import {
   isAbsolute as isAbsoluteHostPath,
@@ -1026,7 +1026,7 @@ export const resolveRunscSandboxConfig = (
     const rootNames = root.split("/").filter(Boolean);
     const names = path.split("/").filter(Boolean);
     return names.length > rootNames.length &&
-        rootNames.every((n, i) => comparable(n) === comparable(names[i]))
+        isPrefixPath(rootNames.map(comparable), names.map(comparable))
       ? names[rootNames.length]
       : undefined;
   };
