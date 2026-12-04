@@ -4,7 +4,8 @@
  * is refused deleting it, leaving it and its anchors as they were. That each
  * activity row is labeled with the person whose action wrote it. And that the
  * comments drawer narrows to the threads a picked person wrote in, lets that
- * pick go once they wrote in none, and opens a thread from its row.
+ * pick go once they wrote in none, opens a thread from its row, and says so
+ * when every thread is resolved and hidden.
  */
 
 import {
@@ -18,9 +19,12 @@ import {
   Writable,
 } from "commonfabric";
 import {
+  findElement,
   findNodeById,
   findNodeByProp,
   fireClick,
+  hasText,
+  setBound,
   styleOf,
 } from "../../tools/test-support/vnode-helpers.ts";
 import {
@@ -85,6 +89,17 @@ const drawerRowIds = (
       findNodeByProp(root, "data-drawer-comment-id", id) !== undefined
     );
 
+/** Whether the drawer under `root` lists no thread and says `text` instead. */
+const drawerSaysOnly = (
+  root: unknown,
+  comments: readonly (StoredComment | undefined)[],
+  text: string,
+): boolean =>
+  drawerRowIds(root, comments).length === 0 &&
+  styleOf(findNodeById(root, "shared-note-drawer-empty"), "display") ===
+    "block" &&
+  hasText(findNodeById(root, "shared-note-drawer-empty"), text);
+
 /** The principal the first comment is labeled as written by: Ada. */
 const commentAuthor = (setup: Setup): string | undefined =>
   principalOf(setup.comments.key(0), "authored-by");
@@ -124,6 +139,14 @@ export const ada = pattern<{ setup: Setup }>(({ setup }) => {
       ),
       "the row's Open button",
     )
+  );
+  const action_resolve_friday = action(() =>
+    note.resolveComment.send({
+      id: postedWith(setup.comments.get(), "Friday")?.id ?? "",
+    })
+  );
+  const action_show_resolved = action(() =>
+    setBound(findElement(note[UI], "cf-checkbox"), "$checked", true)
   );
   return {
     [TESTS]: [
@@ -185,6 +208,30 @@ export const ada = pattern<{ setup: Setup }>(({ setup }) => {
             "display",
           ) === "flex"
         ),
+      },
+      { action: action_resolve_friday },
+      {
+        // The only thread is resolved and hidden, so the drawer says so
+        // rather than that the note has no comments.
+        assertion: assert(() =>
+          drawerSaysOnly(
+            note[UI],
+            setup.comments.get(),
+            "No open comments. Check Show resolved to see the resolved ones.",
+          )
+        ),
+      },
+      { action: action_show_resolved },
+      {
+        assertion: assert(() => {
+          const rows = drawerRowIds(note[UI], setup.comments.get());
+          return rows.length === 1 &&
+            rows[0] === postedWith(setup.comments.get(), "Friday")?.id &&
+            styleOf(
+                findNodeById(note[UI], "shared-note-drawer-empty"),
+                "display",
+              ) === "none";
+        }),
       },
     ],
   };

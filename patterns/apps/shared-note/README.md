@@ -112,21 +112,22 @@ Space membership controls access through the host's ordinary sharing flow.
 
 Selecting text in the editor shows a Comment button just below the end of the
 selection, which the editor places from its `selection` slot
-(`runtime/ui/src/v2/components/cf-code-editor/docs/selection-tip.md`). Pressing
-it opens the composer, which starts a draft comment and anchors the selected
-text at once, and marks that text for the person writing. The composer takes the
-focus as it opens, so what the person types next goes to the comment and not
-over the text they selected. The composer's Comment button, or Ctrl or Cmd with
-Enter, completes the draft, and Cancel or Escape deletes it with its anchors. A
-draft left open when its author goes away stays listed to that author alone,
-with Continue and Discard, and marks nothing for anyone else. A draft keeps its
-place in the note; the text typed into the composer is kept only while the
-composer is open in that tab. The editor marks each open comment's text;
-clicking a mark selects its comment, and clicking a comment selects it and marks
-its text more strongly. A selected comment shows its replies, a reply field,
-Resolve or Reopen, Close, and, to its author, Delete. Resolved comments are
-hidden unless "Show resolved" is checked in the Comments drawer, and mark no
-text.
+(`runtime/ui/src/v2/components/cf-code-editor/docs/selection-tip.md`). From the
+keyboard, the note indents on Tab, so Ctrl+M (Shift+Alt+M on macOS) first makes
+Tab move the focus, and Tab then reaches the button. Pressing it opens the
+composer, which starts a draft comment and anchors the selected text at once,
+and marks that text for the person writing. The composer takes the focus as it
+opens, so what the person types next goes to the comment and not over the text
+they selected. The composer's Comment button, or Ctrl or Cmd with Enter,
+completes the draft, and Cancel or Escape deletes it with its anchors. A draft
+left open when its author goes away stays listed to that author alone, with
+Continue and Discard, and marks nothing for anyone else. A draft keeps its place
+in the note; the text typed into the composer is kept only while the composer is
+open in that tab. The editor marks each open comment's text; clicking a mark
+selects its comment, and clicking a comment selects it and marks its text more
+strongly. A selected comment shows its replies, a reply field, Resolve or
+Reopen, Close, and, to its author, Delete. Resolved comments are hidden unless
+"Show resolved" is checked in the Comments drawer, and mark no text.
 
 A comment never stores a position. Each comment has two anchors on the body,
 `<id>:from` where its text starts and `<id>:to` where it ends. An anchor is a
@@ -162,8 +163,10 @@ Clicking a row, or its Open button from the keyboard, selects its comment. Once
 two or more people have written, their faces head the drawer, and picking faces
 narrows it to the threads every picked person wrote in. A picked person who no
 longer wrote in any posted thread, their comments deleted, has no face to take
-the pick back with, so the pick narrows nothing. The drawer builds its rows only
-while it is open in that tab.
+the pick back with, so the pick narrows nothing. Where it lists nothing, the
+drawer says why: the note has no comments, its comments are all resolved and
+Show resolved is unchecked, or no thread has every picked person in it. The
+drawer builds its rows only while it is open in that tab.
 
 The mark in the editor shows what a comment is about, so the card of a marked
 comment shows the comment, not its text. A card whose comment marks nothing — a

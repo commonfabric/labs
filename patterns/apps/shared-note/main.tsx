@@ -1638,11 +1638,23 @@ export const SharedNoteCore = pattern<
   const drawerEmpty = computed((): PerSession<NoteDisplay> =>
     drawerRows.length === 0 ? "block" : "none"
   );
-  const drawerEmptyText = computed((): PerSession<string> =>
-    wanted.length > 0
+  // Why the drawer lists nothing: no thread is posted, every one is resolved
+  // and hidden, or none has every picked person in it.
+  const drawerEmptyText = computed((): PerSession<string> => {
+    const threads = comments.get().filter((comment) =>
+      comment !== undefined && comment.status === "posted"
+    );
+    const resolvedToo = showResolved.get();
+    if (threads.length === 0) {
+      return "No comments yet. Select text in the note to start one.";
+    }
+    if (!resolvedToo && threads.every((comment) => comment.resolved.get())) {
+      return "No open comments. Check Show resolved to see the resolved ones.";
+    }
+    return resolvedToo
       ? "No thread has all of these people in it."
-      : "No comments yet. Select text in the note to start one."
-  );
+      : "No open thread has all of these people in it.";
+  });
   // Everyone who wrote in a posted thread, to narrow the drawer by, once
   // there are two people to tell apart.
   const drawerPeople = computed((): PerSession<PersonPick[]> => {
@@ -2225,6 +2237,7 @@ export const SharedNoteCore = pattern<
           </cf-hstack>
           <cf-checkbox $checked={showResolved}>Show resolved</cf-checkbox>
           <cf-text
+            id="shared-note-drawer-empty"
             variant="caption"
             tone="muted"
             hidden

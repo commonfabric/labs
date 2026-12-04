@@ -360,8 +360,9 @@ function readUnlessRefused(
  * @slot selection - Shown just below the end of the main selection while it
  *   holds text and the editor or the slot's child has focus, such as a button
  *   that acts on the selected text. A press on it takes the focus out of the
- *   editor and leaves the selection where it is. See
- *   `docs/selection-tip.md`.
+ *   editor and leaves the selection where it is. Tab from the text reaches
+ *   it before the margin; where Tab indents, Ctrl+M (Shift+Alt+M on macOS)
+ *   first makes Tab move the focus. See `docs/selection-tip.md`.
  *
  * @fires cf-change - Fired when content changes with detail: { value, oldValue, language }
  * @fires cf-edit - Fired when the viewer edits the document, with detail
@@ -3500,13 +3501,16 @@ export class CFCodeEditor extends BaseElement {
   }
 
   override render() {
+    // The tip comes before the margin, so that Tab from the text reaches it
+    // ahead of the margin's controls. It is placed absolutely, so where it sits
+    // among the layout's children moves nothing on the page.
     return html`
       <div class="layout">
         <div class="code-editor"></div>
-        <div class="margin"><slot></slot></div>
         <div class="selection-tip">
           <slot name="${SELECTION_TIP_SLOT}"></slot>
         </div>
+        <div class="margin"><slot></slot></div>
       </div>
     `;
   }

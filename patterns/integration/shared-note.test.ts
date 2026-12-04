@@ -180,6 +180,12 @@ const composerShown = (probe: ProbeApi): boolean =>
     getComputedStyle(composer).display !== "none"
   );
 
+/** Whether the focus is on the Comment button at the selection. */
+const commentButtonFocused = (probe: ProbeApi): boolean =>
+  probe.collect("#shared-note-comment-button").some((button) =>
+    button.matches(":focus-within")
+  );
+
 /** Whether the focus is in the composer's text field. */
 const draftFocused = (probe: ProbeApi): boolean =>
   probe.collect("#shared-note-comment-draft").some((draft) =>
@@ -440,13 +446,26 @@ describe("shared-note", () => {
       ensureProfile(gracePage, "Grace Hopper"),
     ]);
 
-    // Ada selects "Café" and comments on it.
+    // Ada selects "Café" and comments on it from the keyboard alone. The
+    // note indents on Tab, so CodeMirror's tab-focus key comes first, and
+    // Tab then reaches the Comment button ahead of the margin's controls.
     const before = await editorState(adaPage);
     const cafe = before.indexOf("Café");
     expect(cafe).toBeGreaterThan(-1);
-    await editorState(adaPage, { anchor: cafe, head: cafe + "Café".length });
+    await editorState(adaPage, { anchor: cafe, head: cafe });
+    await adaPage.keyboard.down("Shift");
+    for (const _ of "Café") await adaPage.keyboard.press("ArrowRight");
+    await adaPage.keyboard.up("Shift");
     await waitForDisabled(adaPage, "#shared-note-comment-button", false);
-    await clickCfButton(adaPage, "#shared-note-comment-button");
+    const tabFocus = Deno.build.os === "darwin"
+      ? ["Shift", "Alt"] as const
+      : ["Control"] as const;
+    for (const key of tabFocus) await adaPage.keyboard.down(key);
+    await adaPage.keyboard.press("m");
+    for (const key of tabFocus.toReversed()) await adaPage.keyboard.up(key);
+    await adaPage.keyboard.press("Tab");
+    await waitForCondition(adaPage, commentButtonFocused);
+    await adaPage.keyboard.press("Enter");
     // The composer takes the focus as it opens, so what Ada types next goes
     // to the comment and leaves the selected "Café" in the note.
     await waitForCondition(adaPage, composerShown);
