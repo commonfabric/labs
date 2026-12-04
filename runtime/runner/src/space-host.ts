@@ -32,7 +32,9 @@ export class SpaceHostValidationError extends TypeError {
  * - `foreign-host-unread`: the hint names another deployment's origin, and
  *   where that origin serves Memory could not be learned: its meta document
  *   could not be read, a redirect left its deployment, or it publishes a
- *   memory URL that is not an HTTP or HTTPS origin. The space is left on no
+ *   memory URL that is not an HTTP or HTTPS origin, or one that is plain
+ *   HTTP on another machine while the origin itself is reached under TLS or
+ *   on this machine ({@link readPublishedMemoryUrl}). The space is left on no
  *   route, since the runtime's own memory URL is no place for another
  *   deployment's space. The runtime does not ask again; a runtime created
  *   later can.
@@ -257,9 +259,11 @@ const tryParseUrl = (value: string | URL): URL | undefined => {
 
 /**
  * {@link parseMemoryUrl} for a value that came from outside the program, such
- * as an environment variable, a page or a server's document: a value that is
- * not a string, or not an HTTP or HTTPS origin, is returned as the reason it
- * was refused rather than thrown, for the caller to report its own way.
+ * as an environment variable or an embedder's message: a value that is not a
+ * string, or not an HTTP or HTTPS origin, is returned as the reason it was
+ * refused rather than thrown, for the caller to report its own way. A value
+ * a deployment published, in its meta document or the page it served, is
+ * read by {@link readPublishedMemoryUrl}.
  */
 export const readMemoryUrl = (
   value: unknown,
