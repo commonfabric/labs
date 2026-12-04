@@ -1,6 +1,6 @@
 import { observedImageRead } from "./support/observed-image.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { decodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { normalize } from "@std/path/posix";
@@ -2912,6 +2912,40 @@ test("view_image tool reads nothing on the host that the sandbox could not read"
   }
   assertEquals(output.error.code, "permission_denied");
   assertEquals(sandbox.calls.length, 1);
+});
+
+test("view_image tool shows the bytes the sandbox read, not what the host holds after", async () => {
+  // As where a session swaps `capture.png` for a link to a name a mount
+  // hides once the sandbox has read it: the host would follow the link.
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.mkdir(join(workspace, ".git"));
+  await Deno.writeTextFile(join(workspace, ".git", "config"), "[core]\n");
+  await Deno.symlink(".git/config", join(workspace, "capture.png"));
+  const sandbox = new FakeSandboxRuntime([
+    { stdout: encodeBase64(ONE_PIXEL_PNG), stderr: "", exitCode: 0 },
+  ]);
+
+  const output = await viewImageTool.invoke(
+    createContext(
+      sandbox,
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    ),
+    { path: "capture.png" },
+  );
+
+  if (!("imageAttachment" in output)) {
+    throw new Error(
+      `expected the sandbox's image, got ${JSON.stringify(output)}`,
+    );
+  }
+  assertEquals(output.mediaType, "image/png");
+  assertEquals(output.bytes, ONE_PIXEL_PNG.byteLength);
 });
 
 test("view_image tool shows a frame whose caveat only the run's observation policy admits, labeled with it, and withholds it under no policy", async () => {

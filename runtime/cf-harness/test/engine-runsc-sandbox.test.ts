@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { decodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { join } from "@std/path";
 
 import { CfHarnessEngine } from "../src/engine.ts";
@@ -14,11 +14,13 @@ import type {
 } from "../src/sandbox/types.ts";
 import { test } from "@commonfabric/test-support/test";
 
+/** A runner that records each call and answers it with `stdout`. */
 class RecordingRunner implements ProcessRunner {
   readonly calls: ProcessRunRequest[] = [];
+  constructor(readonly stdout = "") {}
   run(request: ProcessRunRequest): Promise<ProcessRunResult> {
     this.calls.push(request);
-    return Promise.resolve({ stdout: "", stderr: "", exitCode: 0 });
+    return Promise.resolve({ stdout: this.stdout, stderr: "", exitCode: 0 });
   }
 }
 
@@ -328,7 +330,8 @@ test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mo
         sandboxPath: "/file-cabinet",
         readOnly: true,
       }],
-      processRunner: new RecordingRunner(),
+      // The container prints the image, as `view_image` asks it to.
+      processRunner: new RecordingRunner(encodeBase64(ONE_PIXEL_PNG)),
     });
     try {
       const viewed = await engine.invokeBuiltinTool("view_image", {

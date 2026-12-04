@@ -222,9 +222,6 @@ export const viewImageTool: HarnessToolDefinition<
     ) {
       return withheld();
     } else if (result.exitCode !== 0) {
-      // The host reads the bytes below, following links as it goes, so what
-      // the sandbox could not read is not read there either: a link to a
-      // name a mount hides, for one.
       return createStructuredFileToolErrorOutput(context, "view_image", {
         path: resolvedPath,
         code: classifyFileToolShellFailure({
@@ -233,6 +230,11 @@ export const viewImageTool: HarnessToolDefinition<
           stderr: result.stderr,
         }),
       });
+    } else {
+      // The bytes the sandbox read, not a second read on the host: that one
+      // would follow links, and a session could swap the image for a link to
+      // a name a mount hides in between.
+      observedBase64 = result.stdout.replace(/[\r\n]/g, "");
     }
     try {
       const imageAttachment = await createHarnessImageAttachment({
