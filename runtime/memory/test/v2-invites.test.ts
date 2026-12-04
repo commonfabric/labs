@@ -1955,8 +1955,8 @@ describe("invites", () => {
       const f = await fixture();
       try {
         // A store as a server from before suggestions and previews left it:
-        // nothing migrates a store, and only an invitation operation makes
-        // the tables it lacks. An access-list change comes first here.
+        // only an invitation operation completes a store, and an
+        // access-list change comes first here.
         const held = f.create();
         f.engine.database.exec(
           "DROP TABLE space_invite_suggestions; DROP TABLE space_invite_previews;",

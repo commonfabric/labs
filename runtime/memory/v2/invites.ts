@@ -828,10 +828,11 @@ export function retireUnownedInvitesWith(
 ): AppliedCommit | undefined {
   const db = engine.database;
   if (!holdsInvites(db)) return undefined;
-  // A store that holds invitations may lack the tables that came after
-  // them: nothing migrates a store, and an invitation operation is what
-  // makes the ones it lacks ({@link applyInvite}). This may run first.
+  // A store that holds invitations may lack the tables and columns that
+  // came after them: an invitation operation is what completes a store
+  // ({@link applyInvite}), and this may run before one does.
   db.exec(TABLES);
+  addMissingColumns(db);
   const value = read(engine, { id: aclDocId(space) })?.value;
   if (isDeletionTombstone(value)) return undefined;
   const acl: ACL | null = isACL(value) && hasConcreteOwner(value)
