@@ -93,7 +93,7 @@ test("a url with whitespace, a bad port, or no host is not a client action", () 
 });
 
 test("a url's authority must be well-formed, as Loom's final validator holds it", () => {
-  // Loom (loom#6768 fdf37da4) checks the raw authority: no `%`, an IPv6
+  // Loom (cfs#6768 fdf37da4) checks the raw authority: no `%`, an IPv6
   // literal in brackets, otherwise LDH labels with no empty label.
   for (
     const url of [
