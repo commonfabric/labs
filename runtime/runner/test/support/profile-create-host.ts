@@ -92,9 +92,9 @@ const CREATE_HOST = [
 
 /**
  * A host with the same list and stream that creates each profile with an
- * anonymous `inSpace()` granting every principal `WRITE`, passing `ROOT_OPTION`
- * in its place: nothing, for a profile that is not its space's root, or
- * `root: true` for one that is.
+ * anonymous `inSpace()` granting every principal `WRITE`, passing
+ * `SPACE_OPTIONS` in its place: `root: true` for a profile that is its space's
+ * root, and `selfOwned: true` for one whose space owns itself.
  */
 const SHAPED_HOST = [
   "import { handler, pattern, Writable } from 'commonfabric';",
@@ -105,7 +105,7 @@ const SHAPED_HOST = [
   "  { profiles: Writable<ProfileHomeOutput[]> }",
   ">((event, { profiles }) => {",
   "  profiles.push(",
-  "    ProfileHome.inSpace(undefined, { grants: { '*': 'WRITE' }ROOT_OPTION })({",
+  "    ProfileHome.inSpace(undefined, { grants: { '*': 'WRITE' }SPACE_OPTIONS })({",
   "      initialName: event.name,",
   "    }) as ProfileHomeOutput,",
   "  );",
@@ -132,19 +132,27 @@ const CREATE_WILDCARD = 'grants: { "*": "WRITE" }';
 /**
  * The host program that creates a profile of `shape`, with the create
  * pattern granting every principal `wildcard` in place of its own grant when
- * `wildcard` is given.
+ * `wildcard` is given, and, with `selfOwned`, in a space that owns itself.
  *
- * @throws Error when `wildcard` is given with a shape other than `create`, or
- *   the create pattern does not write its grant to every principal exactly
- *   once, as `CREATE_WILDCARD`.
+ * @throws Error when `wildcard` or `selfOwned` is given with a shape they do
+ *   not apply to, or the create pattern does not write its grant to every
+ *   principal exactly once, as `CREATE_WILDCARD`.
  */
 function hostProgram(
   shape: ProfileShape,
   wildcard: WildcardGrant | undefined,
+  selfOwned: boolean,
 ): RuntimeProgram {
+  if (selfOwned && shape === "create") {
+    throw new Error(
+      "The `create` shape runs the create pattern, which decides who owns " +
+        "the space, so it takes no `selfOwned`",
+    );
+  }
   const main = shape === "create" ? CREATE_HOST : SHAPED_HOST.replace(
-    "ROOT_OPTION",
-    shape === "root" ? ", root: true" : "",
+    "SPACE_OPTIONS",
+    (shape === "root" ? ", root: true" : "") +
+      (selfOwned ? ", selfOwned: true" : ""),
   );
   let create = read("system/profile-create/profile-create.tsx");
   // The create pattern grants every principal WRITE, which is what a
@@ -214,7 +222,9 @@ function createEvent(name: string): { name: string } {
  * names the slot that links on to the profile. `shape` says how: `create`,
  * the default, through the real create pattern; `root`, as its space's root,
  * reserved in the space's genesis; `not-root`, in a space whose genesis
- * reserves no root.
+ * reserves no root. With `selfOwned`, which only `root` and `not-root` take,
+ * the profile's space owns itself, and the home space records the delegation
+ * its key issued to `runtime`'s user, as the create pattern's spaces do.
  * The host's root lives at `hostCause` in the home space, and with
  * `hostIsRoot` the home space cell links it as the space's root, as a real
  * Home is. With `wildcard`, which only `create` takes, the profile's space
@@ -225,7 +235,7 @@ function createEvent(name: string): { name: string } {
  *   exactly one profile in a space other than the home space, or when
  *   `wildcard` is given with a shape other than `create` or the create
  *   pattern does not write its grant to every principal in the one form this
- *   replaces.
+ *   replaces, or when `selfOwned` is given with the `create` shape.
  */
 export async function createProfileThroughHome(
   runtime: Runtime,
@@ -235,12 +245,17 @@ export async function createProfileThroughHome(
     hostCause?: string;
     hostIsRoot?: boolean;
     wildcard?: WildcardGrant;
+    selfOwned?: boolean;
   } = {},
 ): Promise<NormalizedFullLink> {
   const space = runtime.userIdentityDID as MemorySpace;
   const setupTx = runtime.edit();
   const host = await runtime.patternManager.compilePattern(
-    hostProgram(options.shape ?? "create", options.wildcard),
+    hostProgram(
+      options.shape ?? "create",
+      options.wildcard,
+      options.selfOwned ?? false,
+    ),
     { space, tx: setupTx },
   );
   const result = runtime.run(

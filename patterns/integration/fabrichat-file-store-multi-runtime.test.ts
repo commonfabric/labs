@@ -12,7 +12,8 @@
  * one whose runtime created it, and records each member as the adder of their
  * own files, with server execution on or off, whether or not the member's
  * client has opened the store. It refuses an add from a member whose home
- * lists no profile.
+ * lists no profile. What it says each of them may remove is what it then
+ * admits from them.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
@@ -42,6 +43,13 @@ const photo = (name: string) => ({
   type: "image/png",
   body: new FabricBytes(new Uint8Array([137, 80, 78, 71])),
   name,
+});
+
+/** A link to `address`, as an event carries one. */
+const linkTo = (address: { id: string; space: string; path: string[] }) => ({
+  "/": {
+    "link@1": { id: address.id, path: address.path, space: address.space },
+  },
 });
 
 /**
@@ -348,6 +356,95 @@ describe("fabrichat file store across runtimes", () => {
         const { member, add } = await storeTheCreatorMade();
 
         await expectUnopenedAdd(member, add, 1, "Member");
+      });
+
+      it("offers each member a removal exactly where the store then admits it", async () => {
+        const { creator, member, store, add } = await storeTheCreatorMade();
+        await expectAdd(member, store, add, 1, "Member");
+
+        /**
+         * What the store says `session` may remove, by each entry's name, once
+         * it says so of both entries.
+         */
+        const offered = async (session: MultiRuntimeSession) => {
+          // `entryRights` is the session's own cell, so it is read below it.
+          await harness!.settleUntil(async () =>
+            (await session.read(["entryRights", "length"], {
+              piece: store,
+            })) === 2
+          );
+          const byName: Record<string, unknown> = {};
+          for (const index of [0, 1]) {
+            const name = await session.read(
+              ["entryRights", index, "entry", "name"],
+              { piece: store },
+            ) as string;
+            byName[name] = await session.read(
+              ["entryRights", index, "canRemove"],
+              { piece: store },
+            );
+          }
+          return byName;
+        };
+        /**
+         * Sends the store `session`'s removal of the entry named `name`, and
+         * returns its outcome as `session` reads it.
+         */
+        const remove = async (
+          session: MultiRuntimeSession,
+          requestId: string,
+          name: string,
+        ) => {
+          const count = await session.read(["entries", "length"], {
+            piece: store,
+          }) as number;
+          let index = -1;
+          for (let i = 0; i < count && index < 0; i++) {
+            const at = await session.read(["entries", i, "name"], {
+              piece: store,
+            });
+            if (at === name) index = i;
+          }
+          expect(index).toBeGreaterThanOrEqual(0);
+          const entry = await session.link(["entries", index], {
+            piece: store,
+          });
+          await session.send(
+            "remove",
+            { requestId, entry: linkTo(entry) },
+            undefined,
+            { piece: store },
+          );
+          const outcome = () =>
+            session.read(["requests", requestId], { piece: store });
+          await harness!.settleUntil(async () =>
+            (await outcome()) !== undefined
+          );
+          return await outcome();
+        };
+
+        // The creator owns the space, and the member added only `file-1.png`.
+        expect(await offered(creator)).toEqual({
+          "file-0.png": true,
+          "file-1.png": true,
+        });
+        expect(await offered(member)).toEqual({
+          "file-0.png": false,
+          "file-1.png": true,
+        });
+
+        expect(await remove(member, "remove-0", "file-0.png")).toMatchObject({
+          status: "refused",
+          code: "not-permitted",
+        });
+        expect(await remove(member, "remove-1", "file-1.png")).toMatchObject({
+          status: "done",
+          name: "file-1.png",
+        });
+        expect(await remove(creator, "remove-2", "file-0.png")).toMatchObject({
+          status: "done",
+          name: "file-0.png",
+        });
       });
     });
   }

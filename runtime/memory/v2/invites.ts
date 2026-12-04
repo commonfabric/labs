@@ -12,6 +12,7 @@ import {
 import {
   type CreateInvite,
   type InviteAccess,
+  type InviteAddressee,
   inviteCodeVerifier,
   type InviteLedgerRevision,
   type InviteMetadata,
@@ -19,6 +20,7 @@ import {
   type InviteProfileSuggestion,
   type InviteRedemption,
   isInviteAccess,
+  isInviteAddressee,
   isInviteId,
   isInvitePreviewName,
   isInviteProfileSuggestion,
@@ -28,6 +30,7 @@ import {
   SPACE_INVITES_REVISION_DOC_ID,
   SpaceInviteError,
 } from "../space-invites.ts";
+import { isSpaceKind } from "./space-kind.ts";
 import {
   type AppliedCommit,
   type ApplyCommitOptions,
@@ -72,6 +75,8 @@ export function parseInviteOperation(
         suggestedProfile,
         spaceName,
         issuerName,
+        spaceKind,
+        addressee,
       } = body;
       if (
         !only(
@@ -83,6 +88,8 @@ export function parseInviteOperation(
           "suggestedProfile",
           "spaceName",
           "issuerName",
+          "spaceKind",
+          "addressee",
         ) ||
         typeof inviteId !== "string" || typeof codeVerifier !== "string" ||
         !isInviteAccess(access) || typeof ttlSeconds !== "number" ||
@@ -90,7 +97,9 @@ export function parseInviteOperation(
         (suggestedProfile !== undefined &&
           !isSuggestionShape(suggestedProfile)) ||
         (spaceName !== undefined && typeof spaceName !== "string") ||
-        (issuerName !== undefined && typeof issuerName !== "string")
+        (issuerName !== undefined && typeof issuerName !== "string") ||
+        (spaceKind !== undefined && typeof spaceKind !== "string") ||
+        (addressee !== undefined && !isAddresseeShape(addressee))
       ) return null;
       return {
         operation,
@@ -103,6 +112,8 @@ export function parseInviteOperation(
           ...(suggestedProfile === undefined ? {} : { suggestedProfile }),
           ...(spaceName === undefined ? {} : { spaceName }),
           ...(issuerName === undefined ? {} : { issuerName }),
+          ...(spaceKind === undefined ? {} : { spaceKind }),
+          ...(addressee === undefined ? {} : { addressee }),
         },
       };
     }
@@ -144,6 +155,17 @@ function isSuggestionShape(value: unknown): value is InviteProfileSuggestion {
   const { name, picture, ...rest } = value;
   return Object.keys(rest).length === 0 && typeof name === "string" &&
     (picture === undefined || typeof picture === "string");
+}
+
+/**
+ * Whether `value` has the fields of an `InviteAddressee`, each of its type;
+ * its values are `executeInvite()`'s to judge.
+ */
+function isAddresseeShape(value: unknown): value is InviteAddressee {
+  if (!isPlainObject(value)) return false;
+  const { principal, profile, ...rest } = value;
+  return Object.keys(rest).length === 0 && typeof principal === "string" &&
+    typeof profile === "string";
 }
 
 /** Common envelope, supplied by the server rather than by the request body. */
@@ -202,6 +224,12 @@ interface ActiveRow {
   access: InviteAccess;
   maxUses: number;
   ttlSeconds: number;
+
+  /** The principal of the profile the invitation is addressed to, if any. */
+  addresseePrincipal: string | null;
+
+  /** The space of the profile the invitation is addressed to, if any. */
+  addresseeProfile: string | null;
 }
 
 // CF1 permits at most 300 seconds of lifetime and 60 seconds of future skew.
@@ -213,7 +241,8 @@ const TABLES = `
 CREATE TABLE IF NOT EXISTS space_invites (
   inviteId TEXT PRIMARY KEY, codeVerifier TEXT NOT NULL, issuedBy TEXT NOT NULL,
   createdAt REAL NOT NULL, expiresAt REAL NOT NULL, access TEXT NOT NULL,
-  maxUses INTEGER NOT NULL, ttlSeconds INTEGER NOT NULL
+  maxUses INTEGER NOT NULL, ttlSeconds INTEGER NOT NULL,
+  addresseePrincipal TEXT, addresseeProfile TEXT
 );
 CREATE TABLE IF NOT EXISTS space_invite_redemptions (
   inviteId TEXT NOT NULL, did TEXT NOT NULL, PRIMARY KEY(inviteId,did)
@@ -227,8 +256,54 @@ CREATE TABLE IF NOT EXISTS space_invite_suggestions (
 );
 CREATE TABLE IF NOT EXISTS space_invite_previews (
   inviteId TEXT PRIMARY KEY, issuedBy TEXT NOT NULL, access TEXT NOT NULL,
-  spaceName TEXT, issuerName TEXT, expiresAt REAL NOT NULL
+  spaceName TEXT, issuerName TEXT, expiresAt REAL NOT NULL, spaceKind TEXT,
+  addresseePrincipal TEXT, addresseeProfile TEXT
 );`;
+
+/**
+ * The columns a store made before them lacks, by table, in the order the
+ * additions put them: `spaceKind`, added when previews came to name a kind,
+ * and the addressee's, added when invitations came to be addressed. In such a
+ * store every row reads as naming no kind and addressed to no one. A table
+ * {@link TABLES} makes has them already, last, as the additions put them.
+ */
+const ADDED_COLUMNS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["space_invites", ["addresseePrincipal", "addresseeProfile"]],
+  [
+    "space_invite_previews",
+    ["spaceKind", "addresseePrincipal", "addresseeProfile"],
+  ],
+];
+
+/**
+ * Adds each of {@link ADDED_COLUMNS} that its table lacks, as a `TEXT` column
+ * holding `NULL` in every row already there.
+ */
+function addMissingColumns(db: Engine["database"]): void {
+  for (const [table, added] of ADDED_COLUMNS) {
+    const held = new Set(
+      db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>()
+        .map((column) => column.name),
+    );
+    for (const column of added) {
+      if (!held.has(column)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+    }
+  }
+}
+
+/**
+ * The addressee two columns of a row hold, or `undefined` for a row addressed
+ * to no one.
+ */
+function addresseeOf(
+  row: { addresseePrincipal: string | null; addresseeProfile: string | null },
+): InviteAddressee | undefined {
+  return row.addresseePrincipal === null || row.addresseeProfile === null
+    ? undefined
+    : { principal: row.addresseePrincipal, profile: row.addresseeProfile };
+}
 
 /**
  * Applies admission, receipts, and any ACL grant in one durable transaction,
@@ -249,6 +324,7 @@ export function applyInvite(
   const decide = (apply: Apply) => {
     const db = engine.database;
     db.exec(TABLES);
+    addMissingColumns(db);
     const { space, principal } = request;
     const now = typeof request.now === "function" ? request.now() : request.now;
     if (
@@ -291,18 +367,25 @@ export function applyInvite(
     };
     const previewNames = (inviteId: string) => {
       const row = db.prepare(
-        "SELECT issuedBy, access, spaceName, issuerName FROM space_invite_previews WHERE inviteId = ?",
+        "SELECT issuedBy, access, spaceName, issuerName, spaceKind, addresseePrincipal, addresseeProfile FROM space_invite_previews WHERE inviteId = ?",
       ).get<{
         issuedBy: string;
         access: InviteAccess;
         spaceName: string | null;
         issuerName: string | null;
+        spaceKind: string | null;
+        addresseePrincipal: string | null;
+        addresseeProfile: string | null;
       }>(inviteId);
-      return row === undefined ? undefined : {
+      if (row === undefined) return undefined;
+      const addressee = addresseeOf(row);
+      return {
         issuedBy: row.issuedBy,
         access: row.access,
         ...(row.spaceName === null ? {} : { spaceName: row.spaceName }),
         ...(row.issuerName === null ? {} : { issuerName: row.issuerName }),
+        ...(row.spaceKind === null ? {} : { spaceKind: row.spaceKind }),
+        ...(addressee === undefined ? {} : { addressee }),
       };
     };
     const suggestion = (inviteId: string) => {
@@ -319,21 +402,31 @@ export function applyInvite(
         } satisfies InviteProfileSuggestion,
       };
     };
-    const withSuggestion = (
+    // A receipt names the suggestion and the addressee the service keeps
+    // beside the invitation, while its issuer still owns the space.
+    const withKept = (
       receipt: RedeemReceipt,
       acl: ACL | null,
     ): RedeemReceipt => {
       const { inviteId } = receipt.redemption;
       const held = suggestion(inviteId);
-      if (held === undefined) return receipt;
-      if (acl?.[held.issuedBy as keyof ACL] !== "OWNER") {
+      const names = previewNames(inviteId);
+      const addressee = names?.addressee;
+      if (held === undefined && addressee === undefined) return receipt;
+      const issuedBy = held?.issuedBy ?? names?.issuedBy;
+      if (acl?.[issuedBy as keyof ACL] !== "OWNER") {
         forgetSuggestion(inviteId);
         return receipt;
       }
-      return { ...receipt, suggestedProfile: held.profile };
+      return {
+        ...receipt,
+        ...(held === undefined ? {} : { suggestedProfile: held.profile }),
+        ...(addressee === undefined ? {} : { addressee }),
+      };
     };
     const metadata = (row: ActiveRow): InviteMetadata => {
       const count = usedCount(row.inviteId);
+      const addressee = addresseeOf(row);
       return {
         inviteId: row.inviteId,
         issuedBy: row.issuedBy,
@@ -343,8 +436,14 @@ export function applyInvite(
         maxUses: row.maxUses,
         usedCount: count,
         remainingUses: row.maxUses - count,
+        ...(addressee === undefined ? {} : { addressee }),
       };
     };
+    // An invitation addressed to a profile admits that profile's principal
+    // alone. The addressee is read from the row that admits, never from what
+    // is kept beside it, so no admission outlives the check.
+    const addressedElsewhere = (row: ActiveRow) =>
+      row.addresseePrincipal !== null && row.addresseePrincipal !== principal;
     // Cleanup is committed even when admission is refused. Refusals therefore
     // leave the callback as values and are thrown after the transaction ends.
     db.prepare("DELETE FROM space_invite_rejections WHERE rejectUntil < ?").run(
@@ -411,6 +510,13 @@ export function applyInvite(
         forgetSuggestion(inviteId);
         return failure("invite-unavailable");
       }
+      // Only the addressee reads what an addressed invitation shows. Anyone
+      // else holding the code learns only that it is not for them. An
+      // identity holding a receipt is the addressee, the one identity it
+      // admits.
+      if (!redeemed && (row === undefined || addressedElsewhere(row))) {
+        return failure("not-addressee");
+      }
       const held = suggestion(inviteId)?.profile;
       const result: InvitePreview = {
         access,
@@ -420,7 +526,13 @@ export function applyInvite(
         ...(names?.issuerName === undefined
           ? {}
           : { issuerName: names.issuerName }),
+        ...(names?.spaceKind === undefined
+          ? {}
+          : { spaceKind: names.spaceKind }),
         ...(held === undefined ? {} : { suggestedProfile: held }),
+        ...(names?.addressee === undefined
+          ? {}
+          : { addressee: names.addressee }),
       };
       return { result };
     }
@@ -435,7 +547,7 @@ export function applyInvite(
       ).get(inviteId, principal);
       if (receipt) {
         return {
-          result: withSuggestion({
+          result: withKept({
             outcome: "already-redeemed",
             redemption,
             currentAccess: capability(),
@@ -455,6 +567,7 @@ export function applyInvite(
           inviteCodeVerifier({ host: request.host, space, inviteId, code }) ||
         usedCount(inviteId) >= row.maxUses
       ) return failure("invite-unavailable");
+      if (addressedElsewhere(row)) return failure("not-addressee");
       const current = capability();
       let commit: AppliedCommit | undefined;
       if (current === null || !isCapable(current, row.access)) {
@@ -482,7 +595,7 @@ export function applyInvite(
       moved = true;
       if (usedCount(inviteId) === row.maxUses) remove(inviteId);
       return {
-        result: withSuggestion({
+        result: withKept({
           outcome: "redeemed",
           redemption,
           currentAccess: current !== null && isCapable(current, row.access)
@@ -518,7 +631,12 @@ export function applyInvite(
           (body.spaceName !== undefined &&
             !isInvitePreviewName(body.spaceName)) ||
           (body.issuerName !== undefined &&
-            !isInvitePreviewName(body.issuerName))
+            !isInvitePreviewName(body.issuerName)) ||
+          (body.spaceKind !== undefined && !isSpaceKind(body.spaceKind)) ||
+          // An addressee names one person too, so only an invitation that
+          // admits one identity carries one.
+          (body.addressee !== undefined &&
+            (!isInviteAddressee(body.addressee) || maxUses !== 1))
         ) return failure("invalid-request");
         const existing = db.prepare(
           "SELECT * FROM space_invites WHERE inviteId = ?",
@@ -534,7 +652,11 @@ export function applyInvite(
             held?.name !== body.suggestedProfile?.name ||
             held?.picture !== body.suggestedProfile?.picture ||
             names?.spaceName !== body.spaceName ||
-            names?.issuerName !== body.issuerName
+            names?.issuerName !== body.issuerName ||
+            names?.spaceKind !== body.spaceKind ||
+            existing.addresseePrincipal !==
+              (body.addressee?.principal ?? null) ||
+            existing.addresseeProfile !== (body.addressee?.profile ?? null)
           ) return failure("invite-id-unavailable");
           return { result: metadata(existing) };
         }
@@ -544,25 +666,37 @@ export function applyInvite(
             "SELECT inviteId FROM space_invite_rejections WHERE inviteId = ?",
           ).get(body.inviteId)
         ) return failure("invite-id-unavailable");
-        const { suggestedProfile, spaceName, issuerName, ...settings } = body;
+        const {
+          suggestedProfile,
+          spaceName,
+          issuerName,
+          spaceKind,
+          addressee,
+          ...settings
+        } = body;
         const row: ActiveRow = {
           ...settings,
           maxUses,
           issuedBy: principal,
           createdAt: now,
           expiresAt: now + body.ttlSeconds * 1000,
+          addresseePrincipal: addressee?.principal ?? null,
+          addresseeProfile: addressee?.profile ?? null,
         };
-        db.prepare("INSERT INTO space_invites VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-          .run(
-            row.inviteId,
-            row.codeVerifier,
-            row.issuedBy,
-            row.createdAt,
-            row.expiresAt,
-            row.access,
-            row.maxUses,
-            row.ttlSeconds,
-          );
+        db.prepare(
+          "INSERT INTO space_invites (inviteId, codeVerifier, issuedBy, createdAt, expiresAt, access, maxUses, ttlSeconds, addresseePrincipal, addresseeProfile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(
+          row.inviteId,
+          row.codeVerifier,
+          row.issuedBy,
+          row.createdAt,
+          row.expiresAt,
+          row.access,
+          row.maxUses,
+          row.ttlSeconds,
+          row.addresseePrincipal,
+          row.addresseeProfile,
+        );
         moved = true;
         if (suggestedProfile !== undefined) {
           db.prepare(
@@ -575,10 +709,11 @@ export function applyInvite(
             row.expiresAt,
           );
         }
-        // Kept for every invitation, names or not: it holds the access and
-        // issuer a redeemer's preview reads once the row is used up.
+        // Kept for every invitation, names or not: it holds the access,
+        // issuer and addressee a redeemer's preview and receipt read once the
+        // row is used up.
         db.prepare(
-          "INSERT INTO space_invite_previews VALUES (?, ?, ?, ?, ?, ?)",
+          "INSERT INTO space_invite_previews (inviteId, issuedBy, access, spaceName, issuerName, expiresAt, spaceKind, addresseePrincipal, addresseeProfile) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ).run(
           row.inviteId,
           row.issuedBy,
@@ -586,6 +721,9 @@ export function applyInvite(
           spaceName ?? null,
           issuerName ?? null,
           row.expiresAt,
+          spaceKind ?? null,
+          row.addresseePrincipal,
+          row.addresseeProfile,
         );
         return { result: metadata(row) };
       }

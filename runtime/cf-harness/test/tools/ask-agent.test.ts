@@ -5,7 +5,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
-import type { CfcConfClause } from "@commonfabric/runner/cfc";
+import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
 
 import {
   type BrowsingAccess,
@@ -20,7 +20,7 @@ import {
   BrowsingSessions,
   type BrowsingSessionsOptions,
 } from "../../src/browsing/sessions.ts";
-import { webAccountDataAtom } from "../../src/cfc-browsing.ts";
+import { webAccountDataConfidentiality } from "../../src/cfc-browsing.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
@@ -209,7 +209,10 @@ describe("ask-agent", () => {
     const scopeRecord = new MemoryScopeRecord();
     sessions = scope({ scopeRecord });
     const above = await open("locked-down", `${SHOP}/`);
-    const someoneElse = webAccountDataAtom("did:key:zSomeoneElse", SHOP);
+    const someoneElse = webAccountDataConfidentiality(
+      "did:key:zSomeoneElse",
+      SHOP,
+    );
     scopeRecord.join(above, [someoneElse]);
     const admitted = await open("locked-down", `${SHOP}/`);
 
@@ -221,7 +224,9 @@ describe("ask-agent", () => {
       code: "above_ceiling",
       cfc: {
         observedLabel: {
-          confidentiality: expect.arrayContaining([someoneElse]),
+          confidentiality: expect.arrayContaining([
+            normalizeClause(someoneElse),
+          ]),
         },
       },
     });
@@ -235,7 +240,7 @@ describe("ask-agent", () => {
     let handOff: Promise<unknown>;
 
     /** What the main agent holds: the person's account data on the shop. */
-    const holding = [webAccountDataAtom(PERSON, SHOP)];
+    const holding = [webAccountDataConfidentiality(PERSON, SHOP)];
 
     beforeEach(async () => {
       host = new FakeBrowserHost({ touched: false });

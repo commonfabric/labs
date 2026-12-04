@@ -223,12 +223,25 @@ new copy after a trusted host confirmation. The host-only runner module
 and streams cannot issue them. The source value and its labels stay unchanged.
 This operation does not create a standing `ShareGrant` or complete item 4 above.
 
-The copy may widen only a direct `User(actor)` clause owned by the authenticated
-confirming principal. Every other source clause must already contain the
-requested audience as a literal atom or alternative and remains in the copy's
-label. The copy also carries an alternative admitting the actor or requested
-audience. The audience comes from the destination cell's resolved space or its
-persisted principal attestation, never a caller-supplied DID or schema claim.
+`shareCopyRetainedClauses` decides each normalized source clause on its own. A
+clause that has the authenticated confirming principal's `User(actor)` as one of
+its alternatives, a digest commitment to the actor's DID read as the DID, and no
+`Caveat` or `Expires` alternative, is released, and its other alternatives are
+not carried to the copy. This takes the actor's release path for that clause
+(specs §3.1.8 requirement 3, "Each alternative of an OR-clause is an independent
+release path *for that clause only*") into a new value while the source keeps
+its label. It is not §8.12.7 route 2c, an in-place removal, whose
+`canReleaseStoredClause` requires every alternative to stand for the actor.
+Releasing one clause discharges no other (invariant 11). A clause whose every
+alternative is a `Caveat` names no reader and is kept on the copy unchanged. A
+prompt-family caveat also takes no part in the preview's fit to the actor's own
+ceiling, as §8.10.6's display ceiling admits it without discharging it. Every
+other source clause must already contain the requested audience as a literal
+atom or alternative and remains in the copy's label, and any clause that does
+not refuses the share. The copy also carries an alternative admitting the actor
+or requested audience. The audience comes from the destination cell's resolved
+space or its persisted principal attestation, never a caller-supplied DID or
+schema claim.
 
 Commit checks the reviewed value, resolved addresses, audience, and acting
 principal again. Reads that established those facts are compared in the write
@@ -250,6 +263,29 @@ reviewed snapshot, with no release authority over later source changes or other
 values. See [host embedding](../features/host-embedding.md) and the
 [`cf-share-snapshot` component](../common/components/COMPONENTS.md#cf-share-snapshot)
 for the host and pattern interfaces.
+
+#### Standing copies
+
+`cfc/standing-share.ts` is the standing form of the snapshot copy, for a trusted
+host that holds the owner's recorded consent instead of a click; it takes no
+consent token, so it has its own export. `commitStandingShare` writes one sheet
+per owner per loom, at the first of four addresses derived from the
+authenticated actor (`{sharedBy, attempt}`) that holds the actor's sheet (a
+document carrying the snapshot writer's lock) or is empty and can take the
+sheet's claims and label. A document someone else wrote there blocks that
+address, whether locked or not; a locked one naming another owner refuses the
+call. `readStandingSheet` is the same rule for a reader: the owner is the one
+the address derives from, never the one the document names.
+
+The sheet is one raw inline document, `{owner, shares}`, so the writer's lock
+covers every row and removing the last share empties it. Its schema declares
+`anyOf(User(actor), Space(loom))`, the clauses `shareCopyRetainedClauses` keeps
+from the label the host declares for the rows, and every clause the stored
+schema already declares, since a declared label gains clauses and never loses
+one (§8.12.8). A caveat once declared on a sheet therefore stays on it. The host
+attests the rows' label rather than the runtime reading them labelled, and the
+lock names the snapshot writer rather than the owner; both are recorded as CFC
+debt in the design (commonfabric/loom#11028).
 
 ### 3.2 Sealed custody copies
 

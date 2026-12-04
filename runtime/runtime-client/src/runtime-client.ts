@@ -17,7 +17,10 @@ import type {
   PresenceRecord,
 } from "@commonfabric/memory/v2";
 import type { PresenceEvent } from "@commonfabric/memory/v2/client";
-import type { JoinVisitDecision } from "@commonfabric/piece/ops";
+import type {
+  JoinVisitDecision,
+  SocialSpaceRemoval,
+} from "@commonfabric/piece/ops";
 import type { NameSchema } from "@commonfabric/runner/schemas";
 import type {
   ActionRunTraceEntry,
@@ -81,10 +84,15 @@ import {
   type SlugRefusal,
   type SnapshotShareAudienceRef,
   type SnapshotSharePreview,
+  type SocialSpaceDescribeResponse,
+  type SocialSpaceInviteResponse,
+  type SocialSpaceOfferResponse,
   type SpaceAccessLostNotification,
   type SpaceAccessRestoredNotification,
   type SpaceAclCapability,
   type SpaceAclView,
+  type SpaceInviteJoinResponse,
+  type SpaceInvitePreviewResponse,
   type SpaceSeqAdvancedNotification,
   TelemetryNotification,
   type UploadBlobResponse,
@@ -1340,6 +1348,102 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
       user,
     });
     return response.access;
+  }
+
+  /**
+   * Reads the kind of social space `space` is, as the worker's principal
+   * reads it, or why it is not one.
+   */
+  async describeSocialSpace(
+    space: DID,
+  ): Promise<SocialSpaceDescribeResponse> {
+    return await this.#conn.request<RequestType.SocialSpaceDescribe>({
+      type: RequestType.SocialSpaceDescribe,
+      space,
+    });
+  }
+
+  /**
+   * Offers the social space `space` to the person the profile whose space is
+   * `profile` represents, granting their principal at least `access`, adding
+   * the profile to the space's roster and delivering the offer to its inbox,
+   * as the worker's principal, an `OWNER` of the space. Resolves with what
+   * came of each of those steps.
+   */
+  async offerSocialSpace(
+    space: DID,
+    profile: DID,
+    access: SpaceAclCapability,
+  ): Promise<SocialSpaceOfferResponse> {
+    return await this.#conn.request<RequestType.SocialSpaceOffer>({
+      type: RequestType.SocialSpaceOffer,
+      space,
+      profile,
+      access,
+    });
+  }
+
+  /**
+   * Removes `principal` from the social space `space`, as the worker's
+   * principal, an `OWNER` of the space, and resolves with what came of it.
+   */
+  async removeFromSocialSpace(
+    space: DID,
+    principal: DID,
+  ): Promise<SocialSpaceRemoval> {
+    const response = await this.#conn.request<RequestType.SocialSpaceRemove>({
+      type: RequestType.SocialSpaceRemove,
+      space,
+      principal,
+    });
+    return response.removal;
+  }
+
+  /**
+   * Makes an invitation link to the social space `space`, opening on the
+   * shell at `shell`, admitting `access`, and addressed to the profile whose
+   * space is `options.profile` when given, as the worker's principal, an
+   * `OWNER` of the space. Resolves with the link, which carries the
+   * invitation's secret, or why none was made.
+   */
+  async inviteToSocialSpace(
+    space: DID,
+    access: "READ" | "WRITE",
+    shell: string,
+    options: { profile?: DID } = {},
+  ): Promise<SocialSpaceInviteResponse> {
+    return await this.#conn.request<RequestType.SocialSpaceInvite>({
+      type: RequestType.SocialSpaceInvite,
+      space,
+      access,
+      shell,
+      ...(options.profile === undefined ? {} : { profile: options.profile }),
+    });
+  }
+
+  /**
+   * Reads what the invitation `link` carries shows before it is redeemed, as
+   * the worker's principal, and whether that principal holds access to its
+   * space already. Redeems nothing.
+   */
+  async previewSpaceInvite(link: string): Promise<SpaceInvitePreviewResponse> {
+    return await this.#conn.request<RequestType.SpaceInvitePreview>({
+      type: RequestType.SpaceInvitePreview,
+      link,
+    });
+  }
+
+  /**
+   * Redeems the invitation `link` carries as the worker's principal, unless
+   * it holds access to the space already, and joins the user's Home to the
+   * space by the kind the invitation names. Resolves with the space and what
+   * joining decided, or why it was refused.
+   */
+  async joinSpaceInvite(link: string): Promise<SpaceInviteJoinResponse> {
+    return await this.#conn.request<RequestType.SpaceInviteJoin>({
+      type: RequestType.SpaceInviteJoin,
+      link,
+    });
   }
 
   async getPieceSlug(

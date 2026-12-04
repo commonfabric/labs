@@ -6,6 +6,7 @@ import {
 import { isCanonicalEd25519DID } from "@commonfabric/identity";
 import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import { cloneIfNecessary, debugStr } from "@commonfabric/data-model";
+import { SlotLimitError } from "@commonfabric/data-model/codec-json";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { getLogger } from "@commonfabric/logger";
 import { maxOf } from "@commonfabric/collections/math";
@@ -93,6 +94,7 @@ import {
   type WatchSpec,
 } from "../v2.ts";
 import type { RedeemReceipt } from "../space-invites.ts";
+import { encodeGroupedCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressClientMessageLabels,
   expandServerMessageCommitLabels,
@@ -915,6 +917,8 @@ export class Client {
    * else the default.
    */
   #requestLimits: PartLimits | undefined;
+  /** The endpoint charges this limit after expanding grouped commit reads. */
+  #messageSlots?: number;
   /** The split syncs whose last part has not arrived, by session. */
   #syncPartAssembler = new SyncPartAssembler();
   /**
@@ -1386,6 +1390,7 @@ export class Client {
       whileConnected?: boolean;
       epoch?: number;
       encoded?: string;
+      checkNewCommitSlots?: boolean;
       onResponse?: (response: ResponseMessage<Result>) => void;
       beforeSend?: (encoded: string) => void;
     } = {},
@@ -1419,7 +1424,7 @@ export class Client {
     const requestId = message.requestId as string;
     const encoded = options.encoded !== undefined && options.epoch === epoch
       ? options.encoded
-      : this.#encodeRequest(message);
+      : this.#encodeRequest(message, options.checkNewCommitSlots);
     options.beforeSend?.(encoded);
     const { onResponse } = options;
     // Set as the response arrives, which on some transports is before the
@@ -1585,10 +1590,31 @@ export class Client {
    * Retained requests stay inline so replay uses the next connection's
    * negotiation; only the value handed to the transport encoder is compacted.
    */
-  #encodeRequest(message: FabricPlainObject): string {
-    return encodeMemoryBoundary(
-      this.#commitLabelTable ? compressClientMessageLabels(message) : message,
-    );
+  #encodeRequest(
+    message: FabricPlainObject,
+    checkNewCommitSlots = false,
+  ): string {
+    const inline = this.#commitLabelTable
+      ? compressClientMessageLabels(message)
+      : message;
+    if (this.#serverFlags?.groupedCommitReadsV1 === true) {
+      try {
+        const packed = encodeGroupedCommitReads(
+          inline,
+          checkNewCommitSlots ? this.#messageSlots : undefined,
+        );
+        if (packed !== undefined && this.fitsOneRequest(packed)) return packed;
+      } catch (error) {
+        if (!(error instanceof SlotLimitError)) throw error;
+        throw Object.assign(
+          new Error(
+            `memory v2 commit not sent: expanded reads exceed the ${this.#messageSlots}-slot limit`,
+          ),
+          { name: "MessageTooLargeError" },
+        );
+      }
+    }
+    return encodeMemoryBoundary(inline);
   }
 
   /**
@@ -2785,6 +2811,10 @@ export class Client {
           helloOk.flags.syncPartsV1;
         this.#syncCidReferences = this.#offersCidReferences &&
           helloOk.flags.syncCidReferencesV1;
+        // A router advertises its frame limit. The endpoint behind it can
+        // have a higher slot limit than the direct protocol default.
+        const directSlots = helloOk.messageSlots ?? MAX_UNTRUSTED_MESSAGE_SLOTS;
+        this.#messageSlots = routed ? helloOk.messageSlots : directSlots;
         this.#requestLimits = routed
           ? {
             bytes: ROUTED_PART_BYTES,
@@ -2795,7 +2825,7 @@ export class Client {
           }
           : this.#transport.messageLimits ?? {
             bytes: Number.MAX_SAFE_INTEGER,
-            values: helloOk.messageSlots ?? MAX_UNTRUSTED_MESSAGE_SLOTS,
+            values: directSlots,
           };
         this.#helloPending.resolve();
         return;
@@ -6110,6 +6140,7 @@ export class SpaceSession {
           onResponse: (response) => {
             if (response.ok !== undefined) pendingCommit.applied = response.ok;
           },
+          checkNewCommitSlots: pendingCommit.sent !== true,
           beforeSend: (encoded) => {
             if (pendingCommit.sent === true) return;
             // A connection refuses a request past its bounds by closing, and

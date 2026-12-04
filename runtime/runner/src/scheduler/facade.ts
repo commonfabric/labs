@@ -1806,6 +1806,7 @@ export class Scheduler {
   pieceCurrencySnapshot(
     space: MemorySpace,
     pieceRootId: string,
+    paths: "full" | "store" = "full",
   ): PieceCurrencySnapshot | undefined {
     return snapshotPieceCurrency(
       {
@@ -1831,6 +1832,7 @@ export class Scheduler {
       },
       space,
       pieceRootId,
+      paths,
     );
   }
 

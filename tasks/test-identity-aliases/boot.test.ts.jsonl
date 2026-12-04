@@ -1,0 +1,1 @@
+{"date":"2026-12-03","from":{"k":"unit","s":"shell","n":"bootShell() > startup > consumes both fragments before its first await"},"to":{"k":"unit","s":"shell","n":"bootShell() > startup > consumes both fragments and the invitation link before its first await"}}

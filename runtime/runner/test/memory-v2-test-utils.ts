@@ -246,7 +246,10 @@ export class ResponseHolder {
     return {
       ...inner,
       send: (payload) => {
-        const sent = parseClientMessage(payload, { commitLabelTableV1: true });
+        const sent = parseClientMessage(payload, {
+          commitLabelTableV1: true,
+          groupedCommitReadsV1: true,
+        });
         if (sent?.type === this.#type) {
           this.sent += 1;
           this.#firstSent.resolve();

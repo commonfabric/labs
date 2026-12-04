@@ -11,7 +11,15 @@ import type {
 } from "@commonfabric/data-model/fabric-primitives";
 import type { DID } from "@commonfabric/identity";
 import type { Program } from "@commonfabric/js-compiler/interface";
-import type { JoinVisitDecision } from "@commonfabric/piece/ops";
+import type {
+  JoinVisitDecision,
+  ProfileAddresseeRefusal,
+  SocialSpaceJoin,
+  SocialSpaceKind,
+  SocialSpaceOfferError,
+  SocialSpaceRemoval,
+  SpaceRefusal,
+} from "@commonfabric/piece/ops";
 import type {
   ApplyOpResolution,
   DeliveryAttention,
@@ -47,6 +55,7 @@ import type {
   WriteStackTraceMatcher,
 } from "@commonfabric/runner/shared";
 import type { SpaceHostRegistration } from "@commonfabric/runner/space-host";
+import type { InvitePreview } from "@commonfabric/runner/space-invites";
 export type { HistoryStep, JSONObject, JSONSchema, JSONValue, Program };
 
 export type { CfcLabelView };
@@ -595,6 +604,44 @@ export enum RequestType {
 
   /** Removes one user's entry from a space's access list. */
   SpaceRemoveAclEntry = "space:removeAclEntry",
+
+  /**
+   * Reads the kind of social space a space is, as the worker's principal
+   * reads it, or why it is not one.
+   */
+  SocialSpaceDescribe = "space:describeSocial",
+
+  /**
+   * Offers a social space to the person a profile represents, as the worker's
+   * principal, an `OWNER` of the space.
+   */
+  SocialSpaceOffer = "space:offerSocial",
+
+  /**
+   * Removes a principal from a social space, as the worker's principal, an
+   * `OWNER` of the space.
+   */
+  SocialSpaceRemove = "space:removeFromSocial",
+
+  /**
+   * Makes an invitation link to a social space, open or addressed to a
+   * profile, as the worker's principal, an `OWNER` of the space.
+   */
+  SocialSpaceInvite = "space:inviteToSocial",
+
+  /**
+   * Reads what an invitation link's invitation shows before it is redeemed,
+   * and whether the worker's principal already holds access to its space.
+   * Redeems nothing.
+   */
+  SpaceInvitePreview = "space:previewInvite",
+
+  /**
+   * Redeems an invitation link as the worker's principal, unless it holds
+   * access to the space already, and joins it to the space by the kind the
+   * invitation names.
+   */
+  SpaceInviteJoin = "space:joinInvite",
 
   // VDOM operations (main -> worker)
 
@@ -3629,6 +3676,139 @@ export type SpaceRemoveAclEntryRequest = BaseRequest & {
   user: string;
 };
 
+/** The {@link RequestType.SocialSpaceDescribe} request. */
+export type SocialSpaceDescribeRequest = BaseRequest & {
+  type: RequestType.SocialSpaceDescribe;
+
+  /** The space to describe. */
+  space: DID;
+};
+
+/**
+ * What a {@link RequestType.SocialSpaceDescribe} request found: the kind of
+ * social space the space is, or why it is not one, as `socialSpaceOf()`
+ * reads it.
+ */
+export type SocialSpaceDescribeResponse =
+  | { kind: SocialSpaceKind }
+  | { refusal: "space-not-social" | SpaceRefusal };
+
+/** The {@link RequestType.SocialSpaceOffer} request. */
+export type SocialSpaceOfferRequest = BaseRequest & {
+  type: RequestType.SocialSpaceOffer;
+
+  /** The social space offered. */
+  space: DID;
+
+  /** The space of the profile the offer is for, whose root is the profile. */
+  profile: DID;
+
+  /** The level the profile's principal is granted at least. */
+  access: SpaceAclCapability;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceOffer} request, as
+ * `offerSocialSpaceToProfile()` returns it: whether the principal holds the
+ * level, whether the profile is on the roster, and whether the offer was
+ * delivered, with the step that failed, if one did, and what went wrong
+ * there. A profile that names no addressee fails as `profile-unavailable` or
+ * `not-a-profile`, with nothing done.
+ */
+export type SocialSpaceOfferResponse = {
+  granted: boolean;
+  listed: boolean;
+  delivered: boolean;
+  error?: SocialSpaceOfferError | ProfileAddresseeRefusal;
+  detail?: string;
+};
+
+/** The {@link RequestType.SocialSpaceRemove} request. */
+export type SocialSpaceRemoveRequest = BaseRequest & {
+  type: RequestType.SocialSpaceRemove;
+
+  /** The social space to remove the principal from. */
+  space: DID;
+
+  /** The principal to remove. */
+  principal: DID;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceRemove} request, as
+ * `removeFromSocialSpace()` returns it.
+ */
+export type SocialSpaceRemoveResponse = { removal: SocialSpaceRemoval };
+
+/** The {@link RequestType.SocialSpaceInvite} request. */
+export type SocialSpaceInviteRequest = BaseRequest & {
+  type: RequestType.SocialSpaceInvite;
+
+  /** The social space to invite to. */
+  space: DID;
+
+  /**
+   * The access the invitation admits: `READ` or `WRITE`, since a link admits
+   * no more than `WRITE`.
+   */
+  access: "READ" | "WRITE";
+
+  /**
+   * The space of the profile the invitation is addressed to, whose principal
+   * alone may redeem it; absent for an open invitation.
+   */
+  profile?: DID;
+
+  /** The origin of the shell the link opens in. */
+  shell: string;
+};
+
+/**
+ * What came of a {@link RequestType.SocialSpaceInvite} request: the link,
+ * which carries the invitation's secret, or why none was made. A refusal is
+ * the space's, as `socialSpaceOf()` gives it, the profile's, as
+ * `profileAddressee()` gives it, or the invitation service's code.
+ */
+export type SocialSpaceInviteResponse =
+  | { link: string }
+  | { refused: string };
+
+/** The {@link RequestType.SpaceInvitePreview} request. */
+export type SpaceInvitePreviewRequest = BaseRequest & {
+  type: RequestType.SpaceInvitePreview;
+
+  /** The invitation link, secret included, as the page was opened on it. */
+  link: string;
+};
+
+/**
+ * What a {@link RequestType.SpaceInvitePreview} request found: the space the
+ * invitation is for, what the invitation shows, and whether the worker's
+ * principal holds access there already; or why it cannot be read, as the
+ * invitation service's code, or `invite-foreign-host` for an invitation of a
+ * service other than the worker's.
+ */
+export type SpaceInvitePreviewResponse =
+  | { space: DID; preview: InvitePreview; member: boolean }
+  | { refused: string };
+
+/** The {@link RequestType.SpaceInviteJoin} request. */
+export type SpaceInviteJoinRequest = BaseRequest & {
+  type: RequestType.SpaceInviteJoin;
+
+  /** The invitation link, secret included, as the page was opened on it. */
+  link: string;
+};
+
+/**
+ * What came of a {@link RequestType.SpaceInviteJoin} request: the space
+ * joined, and what `joinSocialSpaceOf()` returned, absent for a user with no
+ * Home; or why it was refused, as for a preview.
+ */
+export type SpaceInviteJoinResponse =
+  | { space: DID; joined?: SocialSpaceJoin }
+  | { refused: string };
+
 /** Common shape for one-way main -> worker notifications. */
 export type BaseClientNotification = {
   /**
@@ -3820,6 +4000,12 @@ export type IPCClientRequest =
   | SpaceGetAclRequest
   | SpaceSetAclEntryRequest
   | SpaceRemoveAclEntryRequest
+  | SocialSpaceDescribeRequest
+  | SocialSpaceOfferRequest
+  | SocialSpaceRemoveRequest
+  | SocialSpaceInviteRequest
+  | SpaceInvitePreviewRequest
+  | SpaceInviteJoinRequest
   | RuntimeSyncedRequest
   | CreateSpaceRequest
   | RegisterSpaceHostRequest
@@ -4797,6 +4983,12 @@ export type RemoteResponse =
   | PieceSourceRevisionResponse
   | PieceUpdateSourceResponse
   | SpaceAclResponse
+  | SocialSpaceDescribeResponse
+  | SocialSpaceOfferResponse
+  | SocialSpaceRemoveResponse
+  | SocialSpaceInviteResponse
+  | SpaceInvitePreviewResponse
+  | SpaceInviteJoinResponse
   | SlugResponse
   | SpaceResponse
   | VDomMountResponse
@@ -5196,6 +5388,30 @@ export type Commands = {
   [RequestType.SpaceRemoveAclEntry]: {
     request: SpaceRemoveAclEntryRequest;
     response: SpaceAclResponse;
+  };
+  [RequestType.SocialSpaceDescribe]: {
+    request: SocialSpaceDescribeRequest;
+    response: SocialSpaceDescribeResponse;
+  };
+  [RequestType.SocialSpaceOffer]: {
+    request: SocialSpaceOfferRequest;
+    response: SocialSpaceOfferResponse;
+  };
+  [RequestType.SocialSpaceRemove]: {
+    request: SocialSpaceRemoveRequest;
+    response: SocialSpaceRemoveResponse;
+  };
+  [RequestType.SocialSpaceInvite]: {
+    request: SocialSpaceInviteRequest;
+    response: SocialSpaceInviteResponse;
+  };
+  [RequestType.SpaceInvitePreview]: {
+    request: SpaceInvitePreviewRequest;
+    response: SpaceInvitePreviewResponse;
+  };
+  [RequestType.SpaceInviteJoin]: {
+    request: SpaceInviteJoinRequest;
+    response: SpaceInviteJoinResponse;
   };
   [RequestType.GetSpaceRootPattern]: {
     request: GetSpaceRootPatternRequest;

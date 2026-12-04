@@ -8,7 +8,11 @@ import {
   mainBrowsingAccess,
   type MainBrowsingInputs,
 } from "../src/browsing/access.ts";
-import { browserTaskAtom, urlAddressAtom } from "../src/cfc-browsing.ts";
+import {
+  browserTaskAtom,
+  urlAddressAtom,
+  webAccountDataConfidentiality,
+} from "../src/cfc-browsing.ts";
 import type { BrowserHostSessionKind } from "../src/contracts/browser-host.ts";
 import type { BrowsingReceipt } from "../src/contracts/browsing-receipt.ts";
 import { CfHarnessEngine } from "../src/engine.ts";
@@ -358,12 +362,11 @@ describe("prompt-loop with browser sessions", () => {
       ref: "@e3",
     });
     expect(result.runState.cfcModelContext?.label.confidentiality)
-      .toContainEqual({
-        type: CFC_ATOM_TYPE.Resource,
-        class: "web-account-data",
-        subject: PERSON,
-        scope: { site: "https://shop.example" },
-      });
+      .toContainEqual(
+        normalizeClause(
+          webAccountDataConfidentiality(PERSON, "https://shop.example"),
+        ),
+      );
   });
 
   it("labels a reader's answer with the released hit its question shows, though it reads no page", async () => {

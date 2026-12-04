@@ -1,9 +1,17 @@
 import { expect } from "@std/expect";
 
-import { Identity } from "@commonfabric/identity";
+import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
+import {
+  decodeDelegation,
+  type DIDKey,
+  Identity,
+  issueDelegation,
+  verifyDelegation,
+} from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import {
+  ACLManager,
   type Cell,
   DEFAULT_APP_PATTERN_SOURCE,
   type MemorySpace,
@@ -13,6 +21,7 @@ import {
   spaceRootPatternConfig,
 } from "@commonfabric/runner";
 
+import { delegationsCause } from "../../runner/src/runtime.ts";
 import { TestStorageManager } from "../../runner/test/memory-v2-test-utils.ts";
 import {
   createProfileThroughHome,
@@ -34,6 +43,7 @@ import {
 
 const owner = await Identity.fromPassphrase("profile space root owner");
 const admin = await Identity.fromPassphrase("profile space root admin");
+const stranger = await Identity.fromPassphrase("profile space root stranger");
 
 /** The default app's entry module, as the toolshed serves it. */
 const DEFAULT_APP_MAIN = "/api/patterns/system/default-app/default-app.tsx";
@@ -276,7 +286,164 @@ describe("profile-space-root", () => {
     expect(report.status).toBe("not-a-profile");
     expect(report.action).toBe("none");
     expect(report.owner).toBeUndefined();
+    expect(report.reason).toBe(
+      "its label names no single principal it represents: it names none",
+    );
     expect(await rootAddressOf(controller.getSpace())).toBe(plantedId);
+  });
+
+  it("reports a profile whose owner is not its space's owner as not a profile", async () => {
+    // The profile's label represents its creator, and the access list is
+    // replaced by one naming another owner.
+    const { controller, id } = await legacyProfile();
+    const space = controller.getSpace();
+    const creator = new ACLManager(runtimeAs(owner), space);
+    await creator.set(admin.did(), "OWNER");
+    await creator.remove(owner.did());
+
+    const report = await inspectProfileSpaceRoot(controller, id);
+    expect(report.status).toBe("not-a-profile");
+    expect(report.action).toBe("none");
+    expect(report.reason).toBe(
+      `the principal its label represents, ${owner.did()}, is neither an owner of its space nor, by a delegation the running identity's Home records, the delegate of a space that owns itself; the space's owners are ${admin.did()}`,
+    );
+  });
+
+  describe("a profile whose space owns itself", () => {
+    // The space's own DID is its one owner, and the profile's creator holds
+    // instead the delegation the space's key issued over it, which the
+    // creator's Home records.
+
+    /**
+     * Creates a profile whose space owns itself, as `create` makes one, its
+     * space's root, or as `not-root` makes one, with no root, and returns the
+     * owner's controller over its space and the id Home's list names it by.
+     */
+    const selfOwnedProfile = async (shape: "create" | "not-root") => {
+      const listed = await createProfileThroughHome(
+        runtimeAs(owner),
+        "Ada",
+        shape === "create" ? {} : { shape, selfOwned: true },
+      );
+      const space = listed.space as MemorySpace;
+      const controller = new PiecesController(
+        { as: owner, space },
+        runtimeAs(owner),
+        { deferSpaceCellSync: true },
+      );
+      expect(await ownersOf(controller)).toEqual([space]);
+      return { controller, id: listed.id, space };
+    };
+
+    /** The principals the controller's space's access list makes `OWNER`. */
+    const ownersOf = async (controller: PiecesController) => {
+      const acl = await new ACLManager(
+        controller.runtime,
+        controller.getSpace(),
+      ).getStored() as Record<string, string>;
+      return Object.keys(acl).filter((principal) => acl[principal] === "OWNER");
+    };
+
+    /**
+     * Replaces what the Home of the controller's identity records for its
+     * space with `delegations`.
+     */
+    const recordDelegations = async (
+      controller: PiecesController,
+      delegations: Uint8Array[],
+    ) => {
+      const runtime = controller.runtime;
+      const { error } = await runtime.editWithRetry((tx) => {
+        runtime.getCell(
+          runtime.userIdentityDID,
+          delegationsCause(controller.getSpace()),
+          undefined,
+          tx,
+        ).set({
+          delegations: delegations.map((bytes) => new FabricBytes(bytes)),
+        });
+      });
+      expect(error).toBeUndefined();
+      await runtime.storageManager.synced();
+    };
+
+    /** The reason a profile whose owner holds no delegation is reported. */
+    const notDelegated = (space: string) =>
+      `the principal its label represents, ${owner.did()}, is neither an owner of its space nor, by a delegation the running identity's Home records, the delegate of a space that owns itself; the space's owners are ${space}`;
+
+    it("finds one the create pattern made its space's root to be the root, inspected as its owner", async () => {
+      const { controller, id } = await selfOwnedProfile("create");
+      const report = await inspectProfileSpaceRoot(controller, id);
+      expect(report.status).toBe("root");
+      expect(report.action).toBe("none");
+      expect(report.owner).toBe(owner.did());
+    });
+
+    it("links one whose space has no root, inspected as its owner, and leaves the access list as it was", async () => {
+      const { controller, id, space } = await selfOwnedProfile("not-root");
+      const acl = await new ACLManager(controller.runtime, space).getStored();
+      const before = await inspectProfileSpaceRoot(controller, id);
+      expect(before.status).toBe("unrooted");
+      expect(before.action).toBe("link");
+      expect(before.owner).toBe(owner.did());
+
+      const after = await repairProfileSpaceRoot(
+        controller,
+        id,
+        before.inspection,
+      );
+      expect(after.status).toBe("root");
+      expect(await rootAddressOf(space)).toBe(before.profile.id);
+      expect(await new ACLManager(runtimeAs(admin), space).getStored())
+        .toEqual(acl);
+    });
+
+    it("reports one as not a profile when the running identity's Home records no delegation from the space", async () => {
+      const { id, space } = await selfOwnedProfile("not-root");
+      const controller = new PiecesController(
+        { as: admin, space },
+        runtimeAs(admin),
+        { deferSpaceCellSync: true },
+      );
+      const report = await inspectProfileSpaceRoot(controller, id);
+      expect(report.status).toBe("not-a-profile");
+      expect(report.action).toBe("none");
+      expect(report.reason).toBe(notDelegated(space));
+    });
+
+    it("reports one as not a profile when its owner's Home records a delegation over the space that another key issued", async () => {
+      const { controller, id, space } = await selfOwnedProfile("not-root");
+      const issued = await issueDelegation(stranger, {
+        aud: owner.did(),
+        sub: space as DIDKey,
+        cmd: "/memory",
+        pol: [],
+      });
+      await recordDelegations(controller, [issued.bytes]);
+
+      const report = await inspectProfileSpaceRoot(controller, id);
+      expect(report.status).toBe("not-a-profile");
+      expect(report.reason).toBe(notDelegated(space));
+    });
+
+    it("reports one as not a profile when its owner's Home records the space's delegation with its signature altered", async () => {
+      const { controller, id, space } = await selfOwnedProfile("not-root");
+      const [recorded] = await controller.runtime.recordedDelegations(space);
+      // Byte 10 is inside the signature, which the envelope holds first, so
+      // the altered bytes still decode, as the space's delegation to the
+      // owner, and no longer verify.
+      const altered = recorded.slice();
+      altered[10] ^= 1;
+      const decoded = await decodeDelegation(altered);
+      expect(decoded.payload.iss).toBe(space);
+      expect(decoded.payload.aud).toBe(owner.did());
+      await expect(verifyDelegation(decoded)).rejects.toThrow();
+      await recordDelegations(controller, [altered]);
+
+      const report = await inspectProfileSpaceRoot(controller, id);
+      expect(report.status).toBe("not-a-profile");
+      expect(report.reason).toBe(notDelegated(space));
+    });
   });
 
   it("reports an address that names no piece as not a profile", async () => {

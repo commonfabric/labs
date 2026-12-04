@@ -4,6 +4,8 @@ import {
   isCanonicalEd25519DID,
 } from "@commonfabric/identity";
 import {
+  type PatternIndexEmailAccessEntry,
+  type PatternIndexEmailAccessStatus,
   PatternIndexError,
   type PatternIndexSetSharingSettingsRequest,
   type PatternIndexSharingSettings,
@@ -152,7 +154,11 @@ export async function whoami(
   out(
     options.json
       ? { ...member, signer: signer.did() }
-      : `${member.handle} (${member.role}), signing as ${signer.did()}`,
+      : `${member.handle} (${member.role}${
+        member.keys === undefined
+          ? ""
+          : `, ${member.keys} key${member.keys === 1 ? "" : "s"}`
+      }), signing as ${signer.did()}`,
     { json: options.json },
   );
 }
@@ -241,6 +247,81 @@ export async function admit(
     { json: options.json },
   );
 }
+
+/** The queue's entries as lines for a person, one address each. */
+export const emailAccessLines = (
+  status: PatternIndexEmailAccessStatus,
+  entries: PatternIndexEmailAccessEntry[],
+): string[] => {
+  if (entries.length === 0) {
+    return [
+      status === "pending"
+        ? "No address is waiting to enroll."
+        : `No address is ${status}.`,
+    ];
+  }
+  const since = status === "pending" ? "asked" : status;
+  return [
+    ...entries.map(({ email, at }) =>
+      at === null ? email : `${email}  (${since} ${at})`
+    ),
+    ...(status === "pending"
+      ? [`Let one in with ${cliText("cf index allow-email <address>")}.`]
+      : []),
+  ];
+};
+
+export async function emailQueue(
+  options: IndexOptions & { status?: PatternIndexEmailAccessStatus },
+  { render: out = render, ...access }: IndexDeps = {},
+): Promise<void> {
+  const status = options.status ?? "pending";
+  const signer = await loadIdentity(requireIdentityPath(options));
+  const client = await openPatternIndexClient({
+    baseUrl: resolvePatternIndexUrl(options.patternIndexUrl),
+    signer,
+    ...access,
+  });
+  const { entries } = await client.listEmailAccess({ status });
+  out(
+    options.json ? { entries } : emailAccessLines(status, entries).join("\n"),
+    { json: options.json },
+  );
+}
+
+/** `cf index allow-email` and `reject-email`: one admin decision. */
+const decideEmail = (allow: boolean) =>
+async (
+  options: IndexOptions,
+  email: string,
+  { render: out = render, ...access }: IndexDeps = {},
+): Promise<void> => {
+  if (!/^[^@\s]+@[^@\s]+$/.test(email)) {
+    throw new ValidationError(`"${email}" is not an email address.`);
+  }
+  const signer = await loadIdentity(requireIdentityPath(options));
+  const client = await openPatternIndexClient({
+    baseUrl: resolvePatternIndexUrl(options.patternIndexUrl),
+    signer,
+    ...access,
+  });
+  const decided = await client.decideEmail({ email, allow });
+  out(
+    options.json
+      ? decided
+      : decided.status === "rejected"
+      ? `Rejected ${decided.email}: signing in with it no longer enrolls a key.`
+      : decided.enrolled === 0
+      ? `Allowed ${decided.email}: no waiting key joined; signing in with it now enrolls the key presented.`
+      : `Allowed ${decided.email} and enrolled the ${decided.enrolled} key${
+        decided.enrolled === 1 ? "" : "s"
+      } it was waiting with.`,
+    { json: options.json },
+  );
+};
+
+export const allowEmail = decideEmail(true);
+export const rejectEmail = decideEmail(false);
 
 export async function moveRoot(
   options: IndexOptions,
@@ -333,6 +414,48 @@ export const index = new Command()
         )
         .arguments("<did:string>"),
     ).action(admit),
+  )
+  /* index email-queue */
+  .command(
+    "email-queue",
+    indexAccessOptions(
+      new Command()
+        .description(
+          "List the addresses waiting to enroll: people who signed in on the " +
+            "enroll page with an address outside the always-allowed domain. " +
+            "With --status, list those allowed or rejected instead. Admins only.",
+        )
+        .type("email-status", new EnumType(["pending", "allowed", "rejected"]))
+        .option(
+          "--status <status:email-status>",
+          "pending (the default), allowed or rejected.",
+        ),
+    ).action(emailQueue),
+  )
+  /* index allow-email */
+  .command(
+    "allow-email",
+    indexAccessOptions(
+      new Command()
+        .description(
+          "Allow an address to enroll, whether or not it has asked yet. The " +
+            "keys it was waiting with join at once, so the person has nothing " +
+            "more to do. Admins only.",
+        )
+        .arguments("<address:string>"),
+    ).action(allowEmail),
+  )
+  /* index reject-email */
+  .command(
+    "reject-email",
+    indexAccessOptions(
+      new Command()
+        .description(
+          "Reject an address: signing in with it no longer enrolls a key. A " +
+            "member it already has keeps its keys. Admins only.",
+        )
+        .arguments("<address:string>"),
+    ).action(rejectEmail),
   )
   /* index move-root */
   .command(

@@ -2,8 +2,9 @@
  * Which of a store's controls the view offers each viewer, by what the
  * store's space admits them to: an owner sees every control, a member who
  * didn't add a file can add files but not change that one, and a reader is
- * offered no change at all. The store's streams here only record what they
- * are sent; the store decides what a request does.
+ * offered no change at all. A store that says what its viewer may change is
+ * taken at its word, even where it offers an owner less. The store's streams
+ * here only record what they are sent; the store decides what a request does.
  */
 import {
   action,
@@ -27,6 +28,7 @@ import {
   type AddFileEvent,
   epochNsecFromMsec,
   type FileEntry,
+  type FileEntryRights,
   type FileProfile,
   type RemoveFileEvent,
   type RenameFileEvent,
@@ -60,7 +62,7 @@ export const setup = pattern(() => ({
   list: Writable.of<FileEntry[]>([]),
 }));
 
-/** A view over `list`, as one viewer renders it. */
+/** A view over `list`, as one viewer renders it, of a store that says nothing of its viewer's rights. */
 const ViewOver = pattern<{ list: Writable<FileEntry[]> }, FileStoreViewOutput>(
   ({ list }) =>
     FileStoreView({
@@ -77,9 +79,39 @@ const ViewOver = pattern<{ list: Writable<FileEntry[]> }, FileStoreViewOutput>(
     }),
 );
 
+/**
+ * A view over `list`, as one viewer renders it, of a store that says its
+ * viewer may rename each entry and remove none.
+ */
+const RenameOnlyViewOver = pattern<
+  { list: Writable<FileEntry[]> },
+  FileStoreViewOutput
+>(({ list }) =>
+  FileStoreView({
+    store: {
+      entries: computed((): Cell<FileEntry>[] =>
+        list.get().map((_, i) => list.key(i))
+      ),
+      byName: {},
+      requests: {},
+      entryRights: computed((): FileEntryRights[] =>
+        list.get().map((_, i) => ({
+          entry: list.key(i),
+          canRemove: false,
+          canRename: true,
+        }))
+      ),
+      add: ignoreAdd({}),
+      remove: ignoreRemove({}),
+      rename: ignoreRename({}),
+    },
+  })
+);
+
 export const owner = pattern<{ setup: Setup }>(({ setup }) => {
   const profile = Writable.of<FileProfile>({ name: "Owen" });
   const view = ViewOver({ list: setup.list });
+  const renameOnly = RenameOnlyViewOver({ list: setup.list });
   const action_seed = action(() => {
     setup.list.push({
       name: "photo.png",
@@ -103,6 +135,22 @@ export const owner = pattern<{ setup: Setup }>(({ setup }) => {
       {
         assertion: assert(() =>
           displayOf(view[UI], "fabrifile-rename") === "block"
+        ),
+      },
+      {
+        assertion: assert(() =>
+          displayOf(view[UI], "fabrifile-remove") === "block"
+        ),
+      },
+      // Taken at the store's word, which offers the owner a rename only.
+      {
+        assertion: assert(() =>
+          displayOf(renameOnly[UI], "fabrifile-rename") === "block"
+        ),
+      },
+      {
+        assertion: assert(() =>
+          displayOf(renameOnly[UI], "fabrifile-remove") === "none"
         ),
       },
     ],

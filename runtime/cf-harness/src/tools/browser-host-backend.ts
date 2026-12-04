@@ -25,7 +25,6 @@ import {
 } from "../contracts/browser-host.ts";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import {
-  cfcObservationFitsCeiling,
   type CfcObservedConfidentiality,
   type IFCLabel,
   joinCfcObservedConfidentiality,
@@ -33,6 +32,7 @@ import {
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
+import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
 import { REFERENT_HANDLE_TOKEN_PREFIX } from "../contracts/handle-table.ts";
 import { createHarnessImageAttachmentFromBase64 } from "../image-attachments.ts";
 import type {
@@ -533,12 +533,15 @@ export const invokeBrowserOnHost = async (
   if (!elsewhere) {
     session.origin = origin;
   }
-  // A run whose read ceiling admits nothing a web page shows is told the
-  // action ran, and given none of the page.
+  // A run whose read ceiling admits nothing a web page shows, and whose
+  // observation policy does not admit the page's caveat either, is told the
+  // action ran, and given none of the page. An admitted page keeps its caveat
+  // on the output's label (`browserHostResultLabel`).
   if (
-    !cfcObservationFitsCeiling(
+    !cfcObservationFitsBound(
       pageConfidentiality(result.page.url),
       context.cfcReadMaxConfidentiality,
+      context,
     )
   ) {
     return errorOutput(

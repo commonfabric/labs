@@ -15,7 +15,7 @@ This is a generalization of the OAuth callback flow: any external service that c
 Secrets (the webhook URL and bearer token) flow through the system without patterns needing to read them directly:
 
 1. A pattern creates an inbox stream and a **confidential config cell** (CFC-labeled)
-2. The pattern calls `POST /api/webhooks` with both cell links
+2. The pattern renders `<cf-webhook>`, which calls `POST /api/webhooks` with both cell links, in a request the runtime signs as the user
 3. Toolshed generates the ID and secret, stores the registration in its own service space, and writes `{ url, secret }` into the confidential config cell
 4. The pattern binds the confidential config cell to `<cf-secret-viewer>` components
 5. The user clicks "Reveal" in the trusted UI component to see and copy the values
@@ -71,7 +71,7 @@ All state lives in cells — no in-memory indexes, no server-side registries tha
 
 Stored in **toolshed's service space** (`identity.did()`):
 - Entity: `of:${sha256("cf:webhook:" + webhookId)}`
-- Contains: `{ id, secretHash, cellLink, enabled, name, createdBy, createdAt }`
+- Contains: `{ id, secretHash, cellLink, enabled, name, createdBy, creator, createdAt }`, where `createdBy` is the space the webhook delivers to and `creator` the verified DID that made it
 - Any of the 21 toolshed instances can read this via shared storage
 
 ### Confidential config cell
@@ -102,7 +102,7 @@ Patterns that create webhooks export their webhook metadata as output properties
 
 ### `POST /api/webhooks` — Create webhook
 
-Called by pattern handlers to register a new webhook.
+Called by the `cf-webhook` component to register a new webhook. The request carries a first-party request proof (`docs/specs/toolshed-access-control.md`), which the runtime client adds for a component and the fetch builtins do not add for a pattern. The signer must be able to write the space of each cell link.
 
 **Request body:**
 ```json
@@ -123,6 +123,10 @@ Called by pattern handlers to register a new webhook.
 
 The URL and secret are NOT returned in the HTTP response. They are written to the confidential config cell.
 
+**Response (401):** No valid request proof
+
+**Response (403):** The signer may not write a space a cell link names, or the confidential config cell links out of its space
+
 ### `POST /api/webhooks/:id` — Ingest payload
 
 Called by external services to deliver webhook payloads.
@@ -137,11 +141,13 @@ Called by external services to deliver webhook payloads.
 
 **Response (401):** `{ "error": "Invalid request" }` — uniform for missing webhook, disabled webhook, wrong token
 
-**Response (502):** Downstream write failed (retry safe)
+**Response (403):** The webhook's creator may no longer write its space, or the webhook names no creator, as every webhook made before registrations recorded one does; delete it and create it again
 
-### `GET /api/webhooks?space=...` — List webhooks (trusted admin)
+**Response (502):** Downstream write failed (retry safe), or the inbox links out of its space
 
-System-level admin endpoint. Not intended for use by patterns.
+### `GET /api/webhooks?space=...` — List webhooks
+
+Admin endpoint. The request carries a first-party request proof, and the signer must be able to write `space`.
 
 **Response (200):**
 ```json
@@ -161,15 +167,19 @@ System-level admin endpoint. Not intended for use by patterns.
 
 `secretHash` is stripped from the response.
 
-### `DELETE /api/webhooks/:id?space=...` — Delete webhook
+**Response (401):** No valid request proof
 
-Removes a webhook registration. Requires a `space` query parameter for a soft ownership check (the caller-provided space must match `createdBy` on the registration). This is not cryptographic auth — it will be replaced by DID-based auth when the platform adds it.
+**Response (403):** The signer may not write `space`
+
+### `DELETE /api/webhooks/:id` — Delete webhook
+
+Removes a webhook registration. Called by the `cf-webhook` component, with a first-party request proof. The signer must be able to write the space the webhook delivers to (`createdBy`).
 
 **Response (200):** `{ "deleted": true }`
 
-**Response (400):** Missing required query parameter: `space`
+**Response (401):** No valid request proof
 
-**Response (404):** Webhook not found (or space mismatch)
+**Response (404):** No such webhook, or one in a space the signer may not write
 
 **Response (500):** Failed to delete webhook
 
@@ -191,7 +201,13 @@ A 1MB body limit is enforced on all webhook routes (create and ingest) via Hono 
 The config cell is CFC-labeled as confidential by the pattern that creates it. This prevents untrusted code from reading the secret.
 
 ### CORS
-All webhook routes have permissive CORS (`origin: *`) to support both browser-based pattern handlers and server-to-server webhook delivery.
+Delivery has permissive CORS (`origin: *`), so a sender in a browser can deliver. Create, list, and delete allow no cross-origin requests, since a proof from any key is valid: a preflight to `/api/webhooks` is refused, and the preflight for a delete, which shares its path with delivery, allows `POST` alone.
+
+### Writes stay in the named space
+Toolshed writes the confidential config cell, and sends to the inbox, with its own authority. A cell can hold links, in its value or in fields of it, that a write follows into another space, which the signer may not write. Each write checks, in its own transaction, that it lands in the space its cell link names, and writes nothing otherwise. Both check every space their transaction writes. The send also checks where the inbox's links resolve, which is where a queued event goes.
+
+### Deliveries follow the creator's grant
+The registration records the verified DID that created the webhook. Each delivery checks that it may still write the space the webhook delivers to, so removing someone's grant stops the webhooks they made.
 
 ### Scoped writes
 Each webhook writes to exactly one stream. A compromised bearer token can only affect that single stream.
@@ -245,7 +261,6 @@ No coordination between instances is required.
 - **Webhook provider system pattern**: A pattern that acts as a webhook management UI, using the admin list endpoint as a backstop
 - **Webhook manager pattern**: Trusted pattern for bulk webhook administration
 - **HMAC signature verification**: Support HMAC-SHA256 verification for providers that sign payloads (GitHub, Stripe)
-- **DID auth on management endpoints**: Authenticate create/delete/list with DID-based auth rather than open access
 - **Per-instance LRU cache**: For high-throughput scenarios, cache hot webhook registrations in memory with a short TTL
 - **Webhook delivery retries**: Queue failed deliveries for retry with exponential backoff
 - **Rate limiting**: Per-webhook and per-space rate limits on the ingest endpoint

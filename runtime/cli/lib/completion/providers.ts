@@ -1086,6 +1086,18 @@ const OPTION_VALUE_PROVIDERS: Readonly<Record<string, OptionProvider>> = {
     ["index join"],
     () => Promise.resolve(directive({ kind: "files", glob: "*.json" })),
   ),
+  // `cf index email-queue --status`: the index's three queue states.
+  status: onlyOn(
+    ["index email-queue"],
+    () =>
+      Promise.resolve(
+        values([
+          { value: "pending" },
+          { value: "allowed" },
+          { value: "rejected" },
+        ]),
+      ),
+  ),
   // `cf agent runner`: the toolshed it sits beside, the host-owned Loom tool
   // configuration it reads, and the directory its runs' workspaces go under.
   "local-api-url": () => Promise.resolve(apiUrlCandidates()),

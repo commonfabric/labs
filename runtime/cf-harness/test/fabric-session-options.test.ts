@@ -22,5 +22,61 @@ describe("fabric-session-options", () => {
         ),
       ).toBeUndefined();
     });
+
+    const SESSION = {
+      "fabric-api-url": "https://toolshed.example",
+      "fabric-identity": "agent.key",
+      "fabric-space": "my-space",
+    };
+    const CEILING = JSON.stringify(["https://cfc.test/atom/owner"]);
+    const UNSCREENED =
+      "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened";
+
+    it("reads the caveat kinds the session's observation policy admits beside its ceiling", () => {
+      expect(
+        resolveHarnessFabricSessionConfig(
+          {
+            ...SESSION,
+            "max-confidentiality": CEILING,
+            "admit-caveat-kinds": JSON.stringify([UNSCREENED]),
+          },
+          {},
+          "/work",
+        ),
+      ).toMatchObject({
+        cfcReadMaxConfidentiality: ["https://cfc.test/atom/owner"],
+        cfcReadCaveatKinds: [UNSCREENED],
+      });
+      expect(
+        resolveHarnessFabricSessionConfig(
+          { ...SESSION, "max-confidentiality": CEILING },
+          {},
+          "/work",
+        ),
+      ).not.toHaveProperty("cfcReadCaveatKinds");
+    });
+
+    it("throws for caveat kinds with no read ceiling, or that are not a list of kinds", () => {
+      expect(() =>
+        resolveHarnessFabricSessionConfig(
+          { ...SESSION, "admit-caveat-kinds": JSON.stringify([UNSCREENED]) },
+          {},
+          "/work",
+        )
+      ).toThrow("--admit-caveat-kinds needs --max-confidentiality");
+      for (const kinds of ["{", JSON.stringify(UNSCREENED), "[7]", '[""]']) {
+        expect(() =>
+          resolveHarnessFabricSessionConfig(
+            {
+              ...SESSION,
+              "max-confidentiality": CEILING,
+              "admit-caveat-kinds": kinds,
+            },
+            {},
+            "/work",
+          )
+        ).toThrow("--admit-caveat-kinds");
+      }
+    });
   });
 });

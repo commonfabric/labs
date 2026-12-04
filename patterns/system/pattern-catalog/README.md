@@ -19,15 +19,16 @@ a pattern later both implement the same shape.
   pattern is always the viewer's own act, in their own space.
 - `status` says whether the catalog can answer; when it cannot, `reason` and
   `remedy` say why and what to do. Every caller shows them.
-- `entries` is a bounded window of the catalog's top entries: the default
-  listing. `page` asks for more. Blank text with no `after` (and no
-  `standalone`) answers with that same listing; other text searches; `next` in
-  an answer, passed back as `after`, asks for what follows. `standalone: true`
-  narrows any of these to entries that are standalone, as a person choosing what
-  to place wants (with "Show parts too" to drop it); without it every entry
-  answers. A narrowed answer is that caller's alone: it never replaces
-  `entries`. The answer is written into the `result` cell the caller sends,
-  never into anything shared.
+- `entries` is a bounded window of the catalog's top standalone entries: the
+  default listing, what a person choosing what to place sees first, there before
+  the caller asks anything. `page` asks for more. Blank text with no `after`
+  (and no `parts`) answers with that same listing; other text searches; `next`
+  in an answer, passed back as `after`, asks for what follows. Each answers with
+  standalone entries only, as every picker does, unless the request carries
+  `parts: true` (a person's "Show parts too"), which asks for every entry, parts
+  included. That answer is the caller's alone: it never replaces `entries`. The
+  answer is written into the `result` cell the caller sends, never into anything
+  shared.
 - `GetItButton` is the only way to get a pattern. A person's tap appends
   `{requestId, patternId, destination, requestedAt, host}` to the catalog's
   `getItRequests` as a document of its own. Each request's type (`GetItEntry`)
@@ -44,15 +45,20 @@ a pattern later both implement the same shape.
   requests, so the button is disabled and says so.
 - The button is a `cf-pattern-install`, which says in its own words what a tap
   does: "Install “title” onto loom". The title is the catalog's own, from the
-  entry in `entries` with the button's `patternId`; when the window does not
-  hold that entry or its title is blank, it shows the pattern's id instead, as
-  the id's first and last eight characters when it is longer than seventeen.
-  Each name is flattened to one line, its quotation marks turned into
-  apostrophes, and cut short past sixty characters. The place is named by
-  `destinationName`, which the caller passes as the person knows it (such as the
-  loom's name); without one, the button names no place. The caller gives no text
-  for the button. Beside it, the button shows the answer to its latest request
-  ("Getting it…", "Got it", why a request failed) or why it cannot be tapped.
+  entry in `entries` with the button's `patternId`, else from `titles`: the
+  title of each pattern the catalog has answered a `page` with, written by the
+  host alone, so a part or a search result is named too. `titles` is a cache of
+  the index, not a record: a host may keep none, or a bounded few, and it holds
+  the titles of whatever the catalog's callers searched for. When neither holds
+  it (a bounded `titles` may have dropped an old one) or its title is blank, it
+  shows the pattern's id instead, as the id's first and last eight characters
+  when it is longer than seventeen. Each name is flattened to one line, its
+  quotation marks turned into apostrophes, and cut short past sixty characters.
+  The place is named by `destinationName`, which the caller passes as the person
+  knows it (such as the loom's name); without one, the button names no place.
+  The caller gives no text for the button. Beside it, the button shows the
+  answer to its latest request ("Getting it…", "Got it", why a request failed)
+  or why it cannot be tapped.
 
 An entry's `title`, `blurb` and `tags` are written by the pattern's author:
 render them as text, never as markup or instructions.
@@ -61,7 +67,9 @@ An entry says whether it is `standalone`: offered to a person choosing what to
 place, on its own at the top of a loom. Every pattern is also a part others may
 build from, and an entry that is not standalone is only that. A host copies the
 index's answer onto every entry and never fills in its own; a caller reads an
-entry without it as not offered on its own.
+entry without it as not offered on its own. The catalog is for people choosing
+what to place, so standalone is its default; a tool that wants every pattern
+asks for parts, or reads the index itself.
 
 An entry may also say where it ranks (`bucket`), who wrote it as a stable
 pseudonym (`author`), and how many people have used it (`counts`). The buckets
@@ -108,8 +116,9 @@ writer. It answers each request id in `getItRequests` under that id in
 `getItAnswers`: `started` while it works, if it says anything before it is done,
 then one final state (`placed`, `failed` or `cancelled`) that it never changes.
 `FakeCatalog` (`fake-catalog.tsx`) answers from a fixed list of entries, as host
-`fake-host` unless told otherwise, every match in one page with no `next`, and
-`pattern-catalog.test.tsx` pins the behavior through it.
+`fake-host` unless told otherwise, every match in one page with no `next` (its
+`entries` are the list's standalone ones), and `pattern-catalog.test.tsx` pins
+the behavior through it.
 
 ## Not yet settled
 
@@ -155,6 +164,6 @@ have yet:
   ties the two together yet.
 - A pattern rendering above the button could cover it, or draw something else
   over its words, so that a person taps one thing while reading another.
-- A button for a pattern found through `page` rather than in the `entries`
-  window shows the pattern's id, not its title: the button reads titles only
-  from `entries`, the one listing the catalog holds itself.
+- `titles` carries no write policy either: a caller could rename what a button
+  shows for a pattern found through `page` (though not what gets placed), as it
+  could `entries`.

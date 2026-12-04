@@ -201,6 +201,14 @@ export interface LocalJobFabric {
 
   /** The absolute path of the PKCS#8 key the job reads and writes as. */
   identityKeyPath: string;
+
+  /**
+   * `true` when a job may observe the owner's data that carries the
+   * unscreened prompt-injection caveat: the job's observation policy admits
+   * that caveat kind beside its read ceiling, whatever the caveat's source.
+   * Its acts stay gated as any job's are. Absent otherwise.
+   */
+  admitsUnscreened?: true;
 }
 
 /** The profiles a host file names, by name. */
@@ -570,7 +578,10 @@ const fabricOf = (
   fail: (what: string) => never,
 ): LocalJobFabric => {
   if (!isObjectNotArray(value)) fail("`fabric` must be an object");
-  const { host, space, identityKeyPath } = value as Record<string, unknown>;
+  const { host, space, identityKeyPath, admitsUnscreened } = value as Record<
+    string,
+    unknown
+  >;
   if (!isUrl(host)) fail("`fabric.host` must be a URL");
   if (typeof space !== "string" || space === "") {
     fail("`fabric.space` must name a space");
@@ -578,10 +589,14 @@ const fabricOf = (
   if (typeof identityKeyPath !== "string" || !isAbsolute(identityKeyPath)) {
     fail("`fabric.identityKeyPath` must be an absolute path");
   }
+  if (admitsUnscreened !== undefined && typeof admitsUnscreened !== "boolean") {
+    fail("`fabric.admitsUnscreened` must be true or false");
+  }
   return {
     host: host as string,
     space: space as string,
     identityKeyPath: identityKeyPath as string,
+    ...(admitsUnscreened === true ? { admitsUnscreened } : {}),
   };
 };
 

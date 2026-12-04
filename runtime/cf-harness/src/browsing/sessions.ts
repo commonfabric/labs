@@ -33,7 +33,7 @@ import {
   browsingSentConfidentiality,
   type BrowsingTask,
   urlAddressAtom,
-  webAccountDataAtom,
+  webAccountDataConfidentiality,
 } from "../cfc-browsing.ts";
 import { type BrowsingScopeRecord, MemoryScopeRecord } from "./scope-record.ts";
 
@@ -399,7 +399,7 @@ export class BrowsingSessions {
   holdAccountData(session: BrowsingSessionRecord): void {
     if (session.kind === "locked-down" && session.site !== null) {
       this.#record.join(session.name, [
-        webAccountDataAtom(this.person, session.site),
+        webAccountDataConfidentiality(this.person, session.site),
       ]);
     }
   }
@@ -461,7 +461,7 @@ export class BrowsingSessions {
       : [];
     return [
       ...this.confidentialityOf(session, page),
-      ...sites.map((site) => webAccountDataAtom(this.person, site)),
+      ...sites.map((site) => webAccountDataConfidentiality(this.person, site)),
     ];
   }
 

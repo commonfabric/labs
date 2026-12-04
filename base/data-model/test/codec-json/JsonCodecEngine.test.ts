@@ -2743,6 +2743,28 @@ describe("JsonCodecEngine", () => {
     });
   });
 
+  describe("assertSlotLimit()", () => {
+    it("charges sparse arrays at their decoded length", () => {
+      const wire = newDefaultJsonCodecEngine().encode(new Array(100));
+      expect(() => JsonCodecEngine.assertSlotLimit(wire, 128)).not.toThrow();
+      expect(() => JsonCodecEngine.assertSlotLimit(wire, 50)).toThrow(
+        SlotLimitError,
+      );
+    });
+
+    it("requires tagged text and a nonnegative integer limit", () => {
+      expect(() => JsonCodecEngine.assertSlotLimit("[]", 1)).toThrow(
+        RangeError,
+      );
+      const wire = newDefaultJsonCodecEngine().encode([]);
+      for (const limit of [-1, 0.5, Infinity]) {
+        expect(() => JsonCodecEngine.assertSlotLimit(wire, limit)).toThrow(
+          RangeError,
+        );
+      }
+    });
+  });
+
   describe("seemsLikeEncoded()", () => {
     // Decides on the prefix alone and never parses, so these cases are about
     // where that suffices and where it would be too eager: the bare prefix

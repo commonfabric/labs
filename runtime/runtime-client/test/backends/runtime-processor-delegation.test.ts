@@ -529,6 +529,8 @@ describe("runtime-processor-delegation", () => {
           { path: "/api/link-preview/../ai/llm" },
           { path: "https://elsewhere.test/api/link-preview/x" },
           { path: "//elsewhere.test/api/link-preview/x" },
+          { path: "/api/webhooks/wh_1", method: "POST" },
+          { path: "/api/webhooks", method: "DELETE" },
         ]
       ) {
         await expect(send(refused)).rejects.toThrow(
@@ -536,6 +538,31 @@ describe("runtime-processor-delegation", () => {
         );
       }
       expect(received).toEqual([]);
+    });
+
+    it("signs the requests that create and delete a webhook", async () => {
+      const { identity, received, send } = await toolshed(() =>
+        Response.json({})
+      );
+
+      await send({
+        path: "/api/webhooks",
+        method: "POST",
+        content: {
+          type: "application/json",
+          body: new FabricBytes(new TextEncoder().encode("{}")),
+        },
+      });
+      await send({ path: "/api/webhooks/wh_1", method: "DELETE" });
+
+      expect(received.map(({ method, url }) => `${method} ${url}`)).toEqual([
+        "POST http://toolshed.test/api/webhooks",
+        "DELETE http://toolshed.test/api/webhooks/wh_1",
+      ]);
+      for (const request of received) {
+        const { userDid } = await verifyFirstPartyHttpRequest({ request });
+        expect(userDid).toBe(identity.did());
+      }
     });
   });
 });

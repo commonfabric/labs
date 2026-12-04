@@ -142,6 +142,21 @@ export function iconHistory() {
   `;
 }
 
+/** Two heads and shoulders, for the people panel. */
+export function iconPeople() {
+  return html`
+    <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="9" cy="8" r="3.5" stroke="currentColor" stroke-width="2" />
+      <path
+        d="M2.5 20a6.5 6.5 0 0 1 13 0M15.5 4.6a3.5 3.5 0 0 1 0 6.8M18 14a6.5 6.5 0 0 1 3.5 6"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+      />
+    </svg>
+  `;
+}
+
 export function iconBug() {
   return html`
     <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">

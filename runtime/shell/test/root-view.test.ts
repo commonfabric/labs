@@ -2288,6 +2288,68 @@ describe("XRootView", () => {
     });
   });
 
+  describe("the people panel", () => {
+    /**
+     * Returns what a signed-in root view hands the people panel as its
+     * property `principal`, with the panel open when `open`: one entry for
+     * each time the panel is rendered.
+     */
+    async function principalBound(open: boolean): Promise<unknown[]> {
+      const restore = installBrowserGlobals();
+      try {
+        const { XRootView } = await import("../src/views/RootView.ts");
+        const view = new XRootView();
+        view.app = {
+          ...view.app,
+          identity: await Identity.fromPassphrase("root-view-people-panel"),
+          config: { ...view.app.config, showPeopleView: open },
+          view: { spaceDid: "did:key:z6Mk-shell-people-panel" },
+        };
+        return templateBindings(view.render(), "principal");
+      } finally {
+        restore();
+      }
+    }
+
+    it("renders the panel, handing it the signed-in principal, while the panel is open", async () => {
+      const identity = await Identity.fromPassphrase("root-view-people-panel");
+
+      expect(await principalBound(true)).toEqual([identity.did()]);
+    });
+
+    it("renders no panel while the panel is closed", async () => {
+      expect(await principalBound(false)).toEqual([]);
+    });
+  });
+
+  describe("the join dialog", () => {
+    it("renders the dialog with the invitation link while signed in, and puts it away on `close-join`", async () => {
+      const restore = installBrowserGlobals();
+      try {
+        const { XRootView } = await import("../src/views/RootView.ts");
+        const { SHELL_COMMAND } = await import("../src/views/BaseView.ts");
+        const view = new XRootView();
+        view.app = {
+          ...view.app,
+          identity: await Identity.fromPassphrase("root-view-join-dialog"),
+        };
+        const link =
+          "http://localhost:8000/join?host=h&space=s&invite=i#code=c";
+        view.joinLink = link;
+        expect(templateBindings(view.render(), "link")).toEqual([link]);
+
+        view.onCommand(
+          new CustomEvent(SHELL_COMMAND, { detail: { type: "close-join" } }),
+        );
+
+        expect(view.joinLink).toBeUndefined();
+        expect(templateBindings(view.render(), "link")).toEqual([]);
+      } finally {
+        restore();
+      }
+    });
+  });
+
   describe("the history panel's piece", () => {
     const space = "did:key:z6Mk-shell-history-piece";
 

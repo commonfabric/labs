@@ -161,10 +161,6 @@ export function layoutBoard(
     });
   }
   top += 22;
-  for (const problem of board.problems) {
-    base.texts.push({ text: problem, rect: rect(INSET, top, width - 2 * INSET, 14), style: "warning" });
-    top += 16;
-  }
   const bottom = height - 12;
   if (board.pools.length === 0) {
     base.texts.push({

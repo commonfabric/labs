@@ -71,6 +71,11 @@ export const NO_CANDIDATES = new Map<string, string>([
   ],
   ["index admit:did", "a DID being admitted; nothing here enumerates them"],
   [
+    "index allow-email:address",
+    "an email address an admin brings; cf index email-queue lists the waiting ones",
+  ],
+  ["index reject-email:address", "the same address, and the same source"],
+  [
     "index join:link",
     "an invite link pasted from elsewhere, and a secret: never offered",
   ],
@@ -209,6 +214,10 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
   [
     "pattern publish:profile",
     "a profile space DID, which cf profile ls answers from a live home",
+  ],
+  [
+    "space invite create:for-profile",
+    "the invitee's profile space DID, which no local listing holds",
   ],
   ["space invite create:max-uses", "a distinct identity count"],
   ["space invite create:shell", "a caller-selected shell origin"],
