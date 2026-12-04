@@ -46,10 +46,12 @@ export interface SandboxHostBindAdditionalMountConfig {
   readOnly?: boolean;
   /**
    * Names in the root of the mount that the sandbox does not see, such as
-   * `.git`: each is covered by an empty read-only directory, and no path
-   * inside one resolves. A name that does not exist on the host is left
-   * alone, and a container is refused one that names anything but a
-   * directory. See {@link requireHiddenMountNames}.
+   * `.git`: each spelling the host's volume reads as one is covered by an
+   * empty read-only directory, and no path inside one resolves. A name that
+   * does not exist on the host is left alone, and a container is refused
+   * one that names anything but a directory, or a volume that ignores
+   * characters in names. See `requireHiddenMountNames()` in
+   * `hidden-names.ts`.
    */
   hidden?: readonly string[];
 }
@@ -78,41 +80,6 @@ export interface SandboxHostBindAdditionalMount {
 export type SandboxAdditionalMount =
   | SandboxFabricAdditionalMount
   | SandboxHostBindAdditionalMount;
-
-/**
- * `names`, the names a host bind hides, once each is checked: a single name
- * in the mount's root, neither `.` nor `..`, and none given twice. `label`
- * names the mount in a refusal.
- *
- * A single name, because the mount's root is the one directory above it that
- * a job cannot move. A job that may write a mount may rename any directory
- * inside it; if `a` held a hidden `a/.git`, it could rename `a` while its
- * container runs, and the next container, finding no `a/.git`, would show the
- * one now at the new name.
- *
- * @throws When a name breaks one of those rules.
- */
-export const requireHiddenMountNames = (
-  label: string,
-  names: readonly string[],
-): readonly string[] => {
-  const seen = new Set<string>();
-  for (const name of names) {
-    if (
-      name === "" || name === "." || name === ".." || name.includes("/") ||
-      name.includes("\0")
-    ) {
-      throw new Error(
-        `${label} may hide only a name in its root, not \`${name}\``,
-      );
-    }
-    if (seen.has(name)) {
-      throw new Error(`${label} hides \`${name}\` twice`);
-    }
-    seen.add(name);
-  }
-  return names;
-};
 
 /**
  * A sandbox session name. A call that names one runs inside a sandbox the

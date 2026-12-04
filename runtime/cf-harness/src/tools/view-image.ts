@@ -221,6 +221,18 @@ export const viewImageTool: HarnessToolDefinition<
         context.cfcEnforcementMode !== "observe")
     ) {
       return withheld();
+    } else if (result.exitCode !== 0) {
+      // The host reads the bytes below, following links as it goes, so what
+      // the sandbox could not read is not read there either: a link to a
+      // name a mount hides, for one.
+      return createStructuredFileToolErrorOutput(context, "view_image", {
+        path: resolvedPath,
+        code: classifyFileToolShellFailure({
+          exitCode: result.exitCode,
+          stdout: "",
+          stderr: result.stderr,
+        }),
+      });
     }
     try {
       const imageAttachment = await createHarnessImageAttachment({

@@ -106,6 +106,7 @@ import {
   harnessSessionEngineOptions,
   orientContextMessages,
 } from "./session-assembly.ts";
+import { spellsHiddenName } from "./sandbox/hidden-names.ts";
 import { DEFAULT_RUNSC_FABRIC_MOUNT_PATH } from "./sandbox/runsc.ts";
 import {
   describeSandboxRuntimeChoice,
@@ -1387,8 +1388,11 @@ const resolvePathWithinAllowedHostRoots = (
   if (options.requireWritable && root.readOnly) {
     throw new Error(`${flagName} must be inside a writable host mount`);
   }
-  const hidden = relative(root.hostPath, hostPath).split(/[\\/]/)[0];
-  if (root.hidden?.includes(hidden)) {
+  const name = relative(root.hostPath, hostPath).split("/")[0];
+  const hidden = root.hidden?.find((hiddenName) =>
+    spellsHiddenName(hiddenName, name)
+  );
+  if (hidden !== undefined) {
     throw new Error(
       `${flagName} must not be inside ${hidden}, which host mount ${root.name} hides`,
     );
@@ -2756,7 +2760,9 @@ const appendHostMountInstructions = (
     lines.push(
       `  - ${mount.sandboxPath}: ${mount.mode} (${mount.name})${
         mount.hidden !== undefined
-          ? `; hidden, so not readable or writable: ${mount.hidden.join(", ")}`
+          ? `; hidden from you: ${
+            mount.hidden.join(", ")
+          } (an empty directory you cannot open, or nothing, in any spelling; do not make one)`
           : ""
       }`,
     );

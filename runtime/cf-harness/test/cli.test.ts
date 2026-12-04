@@ -6061,6 +6061,54 @@ test("parseCfHarnessCliArgs uses the most specific overlapping host mount", asyn
   assertEquals(parsed.structuredResult?.sandboxPath, "/inner/result.json");
 });
 
+test("parseCfHarnessCliArgs rejects a path inside a name a host mount hides, in any spelling", async () => {
+  const workspace = await Deno.makeTempDir();
+  const mountRoot = await Deno.makeTempDir();
+  await Deno.mkdir(join(mountRoot, ".git"));
+  for (const hidden of [".git", ".GIT", ".gIt"]) {
+    await assertRejects(
+      () =>
+        parseCfHarnessCliArgs(
+          [
+            "--workspace",
+            workspace,
+            "--host-mount",
+            `name=cabinet,source=${mountRoot},target=/cabinet,mode=writable,hide=.git`,
+            "--structured-result-path",
+            join(mountRoot, hidden, "result.json"),
+            "--structured-result-schema",
+            '{"type":"object"}',
+            "--prompt",
+            "hi",
+          ],
+          { cwd: workspace, env: {} },
+        ),
+      Error,
+      "--structured-result-path must not be inside .git, which host mount cabinet hides",
+    );
+  }
+  const parsed = await parseCfHarnessCliArgs(
+    [
+      "--workspace",
+      workspace,
+      "--host-mount",
+      `name=cabinet,source=${mountRoot},target=/cabinet,mode=writable,hide=.git`,
+      "--structured-result-path",
+      join(mountRoot, ".git-results", "result.json"),
+      "--structured-result-schema",
+      '{"type":"object"}',
+      "--prompt",
+      "hi",
+    ],
+    { cwd: workspace, env: {} },
+  );
+  if ("help" in parsed) throw new Error("expected config result");
+  assertEquals(
+    parsed.structuredResult?.sandboxPath,
+    "/cabinet/.git-results/result.json",
+  );
+});
+
 test("parseCfHarnessCliArgs rejects missing paths under symlink parents outside allowed roots", async () => {
   const workspace = await Deno.makeTempDir();
   const outside = await Deno.makeTempDir();

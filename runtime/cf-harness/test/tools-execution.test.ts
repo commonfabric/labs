@@ -2884,6 +2884,36 @@ test("view_image tool uses the sandbox observation for a workspace image", async
   );
 });
 
+test("view_image tool reads nothing on the host that the sandbox could not read", async () => {
+  // As where `capture.png` links to a name a mount hides: the host would
+  // follow the link to bytes the sandbox's mask kept from it.
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.writeFile(join(workspace, "capture.png"), ONE_PIXEL_PNG);
+  const sandbox = new FakeSandboxRuntime([
+    { stdout: "", stderr: "Permission denied", exitCode: 13 },
+  ]);
+
+  const output = await viewImageTool.invoke(
+    createContext(
+      sandbox,
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    ),
+    { path: "capture.png" },
+  );
+
+  if ("imageAttachment" in output) {
+    throw new Error("expected no image the sandbox could not read");
+  }
+  assertEquals(output.error.code, "permission_denied");
+  assertEquals(sandbox.calls.length, 1);
+});
+
 test("view_image tool shows a frame whose caveat only the run's observation policy admits, labeled with it, and withholds it under no policy", async () => {
   const workspace = await Deno.realPath(await Deno.makeTempDir());
   await Deno.writeFile(join(workspace, "capture.png"), ONE_PIXEL_PNG);

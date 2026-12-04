@@ -270,7 +270,7 @@ describe("local-job host mounts", () => {
     const system =
       script.requests[0].transcript.find((m) => m.role === "system")!.content;
     expect(system).toContain(
-      "/documents: writable (documents); hidden, so not readable or writable: .git",
+      "/documents: writable (documents); hidden from you: .git (an empty directory you cannot open, or nothing, in any spelling; do not make one)",
     );
   });
 

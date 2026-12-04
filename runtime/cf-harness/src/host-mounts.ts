@@ -31,10 +31,8 @@ import {
   type SandboxRuntimeSelection,
   type UnnamedSandboxRuntime,
 } from "./sandbox/runtime-selection.ts";
-import {
-  requireHiddenMountNames,
-  type SandboxAdditionalMountConfig,
-} from "./sandbox/types.ts";
+import { requireHiddenMountNames } from "./sandbox/hidden-names.ts";
+import type { SandboxAdditionalMountConfig } from "./sandbox/types.ts";
 
 export type CfHarnessHostMountMode = "readonly" | "writable";
 
@@ -94,7 +92,7 @@ const normalizeSandboxMountPath = (path: string, label: string): string => {
     : normalized;
 };
 
-const HOST_MOUNT_FIELDS = new Set(["name", "source", "target", "mode"]);
+const HOST_MOUNT_FIELDS = new Set(["name", "source", "target", "mode", "hide"]);
 
 /** The one field a spec may repeat: each names a path the mount hides. */
 const HOST_MOUNT_HIDE_FIELD = "hide";
@@ -120,13 +118,6 @@ const parseHostMountSpecParts = (
     if (key.length === 0 || value.length === 0) {
       throw new Error("--host-mount fields require non-empty keys and values");
     }
-    if (key === HOST_MOUNT_HIDE_FIELD) {
-      hidden.push(value);
-      continue;
-    }
-    if (parts[key] !== undefined) {
-      throw new Error(`--host-mount field repeated: ${key}`);
-    }
     // Reject unknown keys rather than ignoring them. A typo like `mdoe=writable`
     // would otherwise fall through to the readonly default and provision a
     // mount the caller believes is writable — a silent capability difference,
@@ -135,6 +126,13 @@ const parseHostMountSpecParts = (
       throw new Error(
         `--host-mount field unknown: ${key} (expected name, source, target, mode, or hide)`,
       );
+    }
+    if (key === HOST_MOUNT_HIDE_FIELD) {
+      hidden.push(value);
+      continue;
+    }
+    if (parts[key] !== undefined) {
+      throw new Error(`--host-mount field repeated: ${key}`);
     }
     parts[key] = value;
   }
