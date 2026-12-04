@@ -32,7 +32,9 @@ export class SpaceHostValidationError extends TypeError {
  * - `foreign-host-unread`: the hint names another deployment's origin, and
  *   where that origin serves Memory could not be learned: its meta document
  *   could not be read, a redirect left its deployment, or it publishes a
- *   memory URL that is not an HTTP or HTTPS origin. The space is left on no
+ *   memory URL that is not an HTTP or HTTPS origin, or one that is plain
+ *   HTTP on another machine while the origin itself is reached under TLS or
+ *   on this machine ({@link readPublishedMemoryUrl}). The space is left on no
  *   route, since the runtime's own memory URL is no place for another
  *   deployment's space. The runtime does not ask again; a runtime created
  *   later can.
@@ -257,9 +259,11 @@ const tryParseUrl = (value: string | URL): URL | undefined => {
 
 /**
  * {@link parseMemoryUrl} for a value that came from outside the program, such
- * as an environment variable, a page or a server's document: a value that is
- * not a string, or not an HTTP or HTTPS origin, is returned as the reason it
- * was refused rather than thrown, for the caller to report its own way.
+ * as an environment variable or an embedder's message: a value that is not a
+ * string, or not an HTTP or HTTPS origin, is returned as the reason it was
+ * refused rather than thrown, for the caller to report its own way. A value
+ * a deployment published, in its meta document or the page it served, is
+ * read by {@link readPublishedMemoryUrl}.
  */
 export const readMemoryUrl = (
   value: unknown,
@@ -273,6 +277,52 @@ export const readMemoryUrl = (
     if (!(error instanceof SpaceHostValidationError)) throw error;
     return { refused: error.message };
   }
+};
+
+/**
+ * Whether what a client sends `url` is protected on its way: it goes under
+ * TLS, or it never leaves this machine.
+ */
+export const protectedOnItsWay = (url: URL): boolean =>
+  url.protocol === "https:" || isLoopbackHostname(url.hostname);
+
+/**
+ * {@link readMemoryUrl} for a memory URL a deployment published, in the meta
+ * document or the page that `apiUrl` served. Besides being an HTTP or HTTPS
+ * origin, it is no less protected on its way than `apiUrl` is: a deployment
+ * reached under TLS, or on this machine, that names plain HTTP on another
+ * machine is refused, since a space's reads and writes would cross the
+ * network in the clear at the word of a document that came protected. Where
+ * `apiUrl` is itself plain HTTP on another machine, Memory was on that host
+ * before a deployment could name another, and any origin it names is read.
+ *
+ * A value refused for that is marked `unprotected`, apart from one refused
+ * for its form: a caller that falls back to `apiUrl` on a malformed value
+ * may still want to stop on this one.
+ *
+ * A memory URL the embedder or the operator configures (an option, an
+ * environment variable) is theirs to choose, and is read by
+ * {@link readMemoryUrl}.
+ */
+export const readPublishedMemoryUrl = (
+  value: unknown,
+  apiUrl: URL,
+):
+  | { memoryUrl: URL | undefined }
+  | { refused: string; unprotected?: true } => {
+  const read = readMemoryUrl(value, apiUrl);
+  if ("refused" in read) return read;
+  const { memoryUrl } = read;
+  if (
+    memoryUrl === undefined || !protectedOnItsWay(apiUrl) ||
+    protectedOnItsWay(memoryUrl)
+  ) return read;
+  return {
+    refused: `${memoryUrl.origin} is plain HTTP on another machine, while ` +
+      `${apiUrl.origin}, which names it, is reached ` +
+      (apiUrl.protocol === "https:" ? "under TLS" : "on this machine"),
+    unprotected: true,
+  };
 };
 
 /** Derives the shared host route represented by a `cf://` authority. */
