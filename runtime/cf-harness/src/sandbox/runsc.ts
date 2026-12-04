@@ -35,6 +35,7 @@ import {
   type RunscCfcResultSidecar,
 } from "./runsc-cfc-result.ts";
 import {
+  requireHiddenMountNames,
   type RunscNetworkMode,
   SANDBOX_SESSION_NAME_PATTERN,
   type SandboxAdditionalMount,
@@ -523,6 +524,10 @@ const resolveAdditionalMounts = (
     if (mount.name.trim() === "") {
       throw new Error("host bind mount name must be non-empty");
     }
+    const hidden = requireHiddenMountNames(
+      `host bind ${mount.name}`,
+      mount.hidden ?? [],
+    );
     return {
       kind: "host-bind",
       name: mount.name,
@@ -535,6 +540,7 @@ const resolveAdditionalMounts = (
         mount.sandboxPath,
       ),
       readOnly: mount.readOnly ?? true,
+      ...(hidden.length > 0 ? { hidden: [...hidden] } : {}),
     };
   });
 
@@ -1180,6 +1186,14 @@ interface OciMount {
   options: string[];
 }
 
+/** An empty read-only tmpfs at `destination`, covering what a bind shows there. */
+const maskMount = (destination: string): OciMount => ({
+  destination,
+  type: "tmpfs",
+  source: "tmpfs",
+  options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
+});
+
 interface SessionState {
   name: string;
   containerId: string;
@@ -1480,16 +1494,24 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return isWithinRoot(this.config.workspaceMountPath, path);
   }
 
+  /** Inside a mount, and not inside a path a host bind hides. */
   isPathWithinAllowedRoots(path: string): boolean {
     return this.#mounts().some((mount) =>
       isWithinRoot(mount.sandboxPath, path)
-    );
+    ) && this.#hiddenPathCovering(path) === undefined;
   }
 
   resolvePath(path: string, cwd?: string): string {
     const normalized = isAbsoluteSandboxPath(path)
       ? normalize(path)
       : normalize(joinSandboxPath(cwd ?? this.defaultWorkingDirectory(), path));
+    const hidden = this.#hiddenPathCovering(normalized);
+    if (hidden !== undefined) {
+      throw new SandboxPathEscapeError(
+        path,
+        `path is hidden from the sandbox: ${path} (inside ${hidden})`,
+      );
+    }
     if (!this.isPathWithinAllowedRoots(normalized)) {
       throw new SandboxPathEscapeError(
         path,
@@ -1499,6 +1521,70 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return normalized;
   }
 
+  /**
+   * The sandbox path of each name a host bind hides, with the host path it
+   * would show.
+   */
+  #hiddenPaths(): Array<{ sandboxPath: string; hostPath: string }> {
+    return this.#mounts().flatMap((mount) =>
+      (mount.hidden ?? []).map((name) => ({
+        sandboxPath: joinSandboxPath(mount.sandboxPath, name),
+        hostPath: joinHostPath(mount.hostPath, name),
+      }))
+    );
+  }
+
+  /** The hidden path `path` is inside, or `undefined` when it is in none. */
+  #hiddenPathCovering(path: string): string | undefined {
+    return this.#hiddenPaths().find((hidden) =>
+      isWithinRoot(hidden.sandboxPath, path)
+    )?.sandboxPath;
+  }
+
+  /**
+   * A mask for each hidden path that exists on the host: an empty read-only
+   * tmpfs, mounted over the bind as `maskedPaths` are, which a job can
+   * neither write, remove nor rename, since it is a mount point, nor unmount,
+   * since the container has no capabilities.
+   *
+   * A hidden path that does not exist gets no mask. runsc would make the
+   * mount point first, and inside a writable bind it would make it on the
+   * host: an empty `.git` in a directory that had none. Left alone, a job
+   * that may write the mount can create it, as it can create any other name
+   * there. One that is anything but a directory, a link included, is
+   * refused: a tmpfs covers only a directory, and runsc would follow a link
+   * to mount somewhere else.
+   *
+   * Read when the container's spec is written, so it describes the host
+   * then; a path the host removes in the moment before runsc mounts would
+   * be made again.
+   *
+   * @throws When a hidden path is not a directory, or cannot be examined.
+   */
+  #hiddenPathMasks(): OciMount[] {
+    return this.#hiddenPaths().flatMap(({ sandboxPath, hostPath }) => {
+      let info: Deno.FileInfo;
+      try {
+        info = Deno.lstatSync(hostPath);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) return [];
+        throw new Error(
+          `cannot tell whether ${sandboxPath}, which a mount hides, exists at ${hostPath}: ${
+            describeFailure(error)
+          }`,
+        );
+      }
+      if (info.isSymlink || !info.isDirectory) {
+        throw new Error(
+          `refusing to start a container: a mount hides ${sandboxPath}, and at ${hostPath} the host has a ${
+            info.isSymlink ? "symbolic link" : "file"
+          } there; only a directory can be hidden`,
+        );
+      }
+      return [maskMount(sandboxPath)];
+    });
+  }
+
   #mounts(): Array<
     {
       kind: "workspace" | "fabric-fuse" | "host-bind";
@@ -1506,6 +1592,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       hostPath: string;
       sandboxPath: string;
       readOnly: boolean;
+      hidden?: readonly string[];
     }
   > {
     return [
@@ -1521,6 +1608,9 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         hostPath: m.hostPath,
         sandboxPath: m.sandboxPath,
         readOnly: m.readOnly,
+        ...(m.kind === "host-bind" && m.hidden !== undefined
+          ? { hidden: m.hidden }
+          : {}),
       })),
     ];
   }
@@ -1535,6 +1625,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       ...(m.kind === "host-bind"
         ? { mode: m.readOnly ? "readonly" as const : "writable" as const }
         : {}),
+      ...(m.hidden !== undefined ? { hidden: m.hidden } : {}),
     }));
   }
 
@@ -1655,12 +1746,8 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         source: m.hostPath,
         options: ["rbind", m.readOnly ? "ro" : "rw"],
       })),
-      ...(this.config.maskedPaths ?? []).map((path) => ({
-        destination: path,
-        type: "tmpfs",
-        source: "tmpfs",
-        options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
-      })),
+      ...(this.config.maskedPaths ?? []).map(maskMount),
+      ...this.#hiddenPathMasks(),
       ...(this.#pasta() !== undefined
         ? [{
           destination: PASTA_HOSTS_PATH,
