@@ -43,8 +43,9 @@ import {
  * - `conflict`, as `registerSharedSpace` returned: with a `registration`
  *   when the conflict was over the profile joined with and Home registered
  *   the space all the same, newly or already, as `registration` says, and
- *   without one when Home wrote nothing, so that its catalog does not hold
- *   the space;
+ *   without one when Home wrote nothing, leaving whatever its catalog held
+ *   already, such as an entry for the space under another host or kind, as
+ *   it was;
  *
  * and, beside a registration, whether the profile joined with was added to
  * the space's roster, which is `false` with no profile to add, and, for a
