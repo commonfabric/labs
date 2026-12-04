@@ -43,6 +43,7 @@ import {
 } from "./webhooks.utils.ts";
 import env from "@/env.ts";
 import { identity } from "@/lib/identity.ts";
+import { WriteOutsideSpaceError } from "@/lib/space-authority.ts";
 import { sha256 } from "@/lib/sha2.ts";
 import {
   createAclServer,
@@ -473,5 +474,54 @@ describe("Webhook Utilities", () => {
 
       expect(refused()).toBe(1);
     });
+  });
+
+  describe("an inbox whose link leads into another space", () => {
+    // The inbox a registration names sits in one space and holds a link
+    // that a write follows into another.
+
+    const STREAM_SCHEMA: JSONSchema = { asCell: ["stream"] };
+
+    let storageManager: ReturnType<typeof StorageManager.emulate>;
+    let runtime: Runtime;
+
+    afterEach(async () => {
+      await runtime.dispose();
+      await storageManager.close();
+    });
+
+    /** The inbox's `fcl1:` wire string, over a runtime with `serverExecution`. */
+    const redirectingInbox = async (serverExecution: boolean) => {
+      storageManager = StorageManager.emulate({ as: identity });
+      runtime = new Runtime({
+        apiUrl: new URL("https://webhooks-redirect-test.invalid"),
+        storageManager,
+        experimental: { serverExecution },
+      });
+      const elsewhere = (await Identity.fromPassphrase("webhooks elsewhere"))
+        .did();
+      const tx = runtime.edit();
+      const target = runtime.getCell(elsewhere, "target", STREAM_SCHEMA, tx);
+      const inbox = runtime.getCell(identity.did(), "inbox", STREAM_SCHEMA, tx);
+      inbox.setRaw(target.getAsWriteRedirectLink());
+      await tx.commit().settled;
+      const link = inbox.getAsNormalizedFullLink();
+      return linkRefPayloadToString({
+        id: link.id,
+        space: link.space,
+        path: link.path.map(String),
+      });
+    };
+
+    for (const serverExecution of [false, true]) {
+      it(`throws from \`sendToStream()\` with \`serverExecution\` ${serverExecution}`, async () => {
+        const link = await redirectingInbox(serverExecution);
+
+        await expect(sendToStream(runtime, link, { data: "x" }))
+          .rejects.toMatchObject({
+            reason: expect.any(WriteOutsideSpaceError),
+          });
+      });
+    }
   });
 });

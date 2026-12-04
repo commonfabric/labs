@@ -44,19 +44,30 @@ type FirstPartyRoute = {
    * starts with it.
    */
   readonly path: string;
+
+  /**
+   * Whether only the runtime client signs requests to the route, for the
+   * page's components, and the fetch builtins do not, for patterns: a pattern
+   * then reaches the route only through a component, when the user acts on
+   * it, rather than with the user's signature whenever it likes.
+   */
+  readonly componentOnly?: true;
 };
 
 /**
- * The routes that the fetch builtins and the runtime client sign requests to.
+ * The routes that the runtime client signs requests to, and that the fetch
+ * builtins sign requests to unless an entry is `componentOnly`.
  */
 const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES: readonly FirstPartyRoute[] = [
   { methods: ["POST"], path: "/api/agent-tools/web-read" },
   { methods: ["POST"], path: "/api/agent-tools/web-search" },
   { methods: ["GET", "POST"], path: "/api/ai/img" },
   { methods: ["POST"], path: "/api/ai/voice/transcribe" },
-  { methods: ["POST"], path: "/api/integrations/" },
+  { methods: ["POST"], path: "/api/integrations/", componentOnly: true },
   { methods: ["GET"], path: "/api/link-preview/" },
   { methods: ["POST"], path: "/api/sandbox/exec" },
+  { methods: ["POST"], path: "/api/webhooks", componentOnly: true },
+  { methods: ["DELETE"], path: "/api/webhooks/", componentOnly: true },
 ];
 
 const DEFAULT_VALID_FOR_SECONDS = 60;
@@ -76,13 +87,20 @@ function authError(message: string): FirstPartyHttpAuthError {
   return new FirstPartyHttpAuthError(message);
 }
 
-/** Does the runtime sign a `method` request to `url`'s path? */
+/**
+ * Does the runtime sign a `method` request to `url`'s path, for a pattern, or
+ * with `forComponent`, for one of the page's components?
+ */
 export function isProtectedToolshedFirstPartyRoute(
   url: URL,
   method: string,
+  { forComponent = false }: { forComponent?: boolean } = {},
 ): boolean {
   const requested = method.toUpperCase();
-  return PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES.some(({ methods, path }) =>
+  return PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES.some((
+    { methods, path, componentOnly },
+  ) =>
+    (forComponent || !componentOnly) &&
     methods.includes(requested) &&
     (path.endsWith("/")
       ? url.pathname.startsWith(path) && url.pathname.length > path.length

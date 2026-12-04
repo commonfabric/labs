@@ -4891,7 +4891,8 @@ export class RuntimeProcessor {
    * runtime's toolshed and returns the response.
    *
    * @throws Error when the request is malformed, or names anything but a
-   *   route `isProtectedToolshedFirstPartyRoute()` admits on the toolshed.
+   *   route `isProtectedToolshedFirstPartyRoute()` admits for a component on the
+   *   toolshed.
    */
   async handleFetchToolshed(
     request: FetchToolshedRequest,
@@ -4907,7 +4908,7 @@ export class RuntimeProcessor {
     const url = new URL(path, apiUrl);
     if (
       !isToolshedApiOrigin(url, apiUrl) ||
-      !isProtectedToolshedFirstPartyRoute(url, method)
+      !isProtectedToolshedFirstPartyRoute(url, method, { forComponent: true })
     ) {
       throw new Error("fetchToolshed admits no such route");
     }

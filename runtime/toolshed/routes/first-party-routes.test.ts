@@ -31,6 +31,8 @@ describe("first-party routes", () => {
       ["POST", "/api/ai/voice/transcribe"],
       ["GET", "/api/link-preview/x"],
       ["POST", "/api/sandbox/exec"],
+      ["GET", "/api/webhooks"],
+      ["POST", "/api/webhooks"],
     ] as const
   ) {
     it(`refuses the preflight of a cross-origin ${method} with proof headers to ${path}, with no CORS headers`, async () => {
@@ -49,6 +51,23 @@ describe("first-party routes", () => {
       expect(response.headers.get("Access-Control-Allow-Headers")).toBe(null);
     });
   }
+
+  it("allows only delivery in the preflight of a cross-origin DELETE with proof headers to a webhook's path", async () => {
+    const response = await app.request("/api/webhooks/wh_1", {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://elsewhere.example",
+        "Access-Control-Request-Method": "DELETE",
+        "Access-Control-Request-Headers": FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+      },
+    });
+    await response.text();
+
+    expect(response.headers.get("Access-Control-Allow-Methods")).toBe("POST");
+    expect(response.headers.get("Access-Control-Allow-Headers")).not.toContain(
+      FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+    );
+  });
 
   it("serves a page on any origin the files under `/static/`", async () => {
     const response = await app.request("/static/missing", {

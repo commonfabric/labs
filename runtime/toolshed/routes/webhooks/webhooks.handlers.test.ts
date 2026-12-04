@@ -12,6 +12,7 @@ import { LoopbackStorageManager } from "@commonfabric/runner/executor/loopback-s
 import * as Engine from "@commonfabric/memory/v2/engine";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { linkRefPayloadToString } from "@commonfabric/runner/shared";
+import { signFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
 import {
   afterEach,
   beforeEach,
@@ -29,7 +30,10 @@ import {
   TestStorageManager,
 } from "@/test/support/memory-acl.ts";
 import { refuseCommits } from "@/test/support/refuse-commits.ts";
-import { createWebhooksRouter } from "./webhooks.handlers.ts";
+import {
+  createWebhooksRouter,
+  type WebhookHandlerDeps,
+} from "./webhooks.handlers.ts";
 import {
   getRegistration,
   getServiceIndex,
@@ -80,7 +84,30 @@ const wireOf = (cell: Cell<unknown>): string => {
 
 const user = await Identity.fromPassphrase("webhooks handlers user");
 const space = user.did();
-const otherSpace = (await Identity.fromPassphrase("webhooks other")).did();
+const other = await Identity.fromPassphrase("webhooks other");
+const otherSpace = other.did();
+
+/**
+ * What a router over `runtime` reaches, where `aclOf` returns each space's
+ * ACL: by default, one making the identity whose DID is the space's its owner.
+ * The memory server lets each of `serviceDids` write every space.
+ */
+const depsOver = (
+  runtime: () => Runtime,
+  aclOf: (space: string) => Record<string, string> = (target) => ({
+    [target]: "OWNER",
+  }),
+  serviceDids: string[] = [],
+): WebhookHandlerDeps => ({
+  runtime,
+  authority: () => ({
+    runtime: runtime(),
+    operatorDid: identity.did(),
+    serviceDids,
+    aclMode: "enforce",
+    readAcl: (target) => Promise.resolve(aclOf(target)),
+  }),
+});
 
 describe("webhooks.handlers", () => {
   let runtime: Runtime;
@@ -128,14 +155,34 @@ describe("webhooks.handlers", () => {
   };
 
   const app = () =>
-    createTestApp(createWebhooksRouter({ runtime: () => runtime }));
+    createTestApp(createWebhooksRouter(depsOver(() => runtime)));
 
-  const create = (body: Record<string, string>) =>
-    app().request("/api/webhooks", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+  /** Sends a request to `path` on `target`, with a proof `signer` made. */
+  const signed = async (
+    path: string,
+    init: { method?: string; body?: string } = {},
+    signer: Identity = user,
+    target = app(),
+  ) => {
+    const method = init.method ?? "GET";
+    const headers = await signFirstPartyHttpRequest({
+      url: new URL(path, env.API_URL),
+      method,
+      headers: init.body === undefined
+        ? {}
+        : { "Content-Type": "application/json" },
+      body: init.body,
+      signer,
     });
+    return target.request(path, { method, headers, body: init.body });
+  };
+
+  const create = (body: Record<string, string>, signer: Identity = user) =>
+    signed(
+      "/api/webhooks",
+      { method: "POST", body: JSON.stringify(body) },
+      signer,
+    );
 
   /** Creates a webhook into `inbox`, returning its id and secret. */
   const createWebhook = async (name = "github") => {
@@ -412,6 +459,86 @@ describe("webhooks.handlers", () => {
         expect(await received.pull()).toBe(null);
       });
 
+      it("returns 403 for a webhook that names no creator, delivering nothing", async () => {
+        const { id, secret } = await createWebhook();
+        const { creator: _, ...unnamed } =
+          (await getRegistration(runtime, id))!;
+        await saveRegistration(runtime, unnamed);
+        const res = await deliver(id, secret, '{"data":"x"}');
+
+        expect(res.status).toBe(403);
+        await runtime.scheduler.idle();
+        expect(await received.pull()).toBe(null);
+      });
+
+      it("returns 403 once the creator may no longer write the space, delivering nothing", async () => {
+        const writerOf = (capability: string) =>
+          createTestApp(
+            createWebhooksRouter(
+              depsOver(() => runtime, (target) => ({
+                [target]: "OWNER",
+                [otherSpace]: capability,
+              })),
+            ),
+          );
+        const created = await signed(
+          "/api/webhooks",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              name: "github",
+              cellLink: wireOf(inbox),
+              confidentialCellLink: wireOf(config),
+            }),
+          },
+          other,
+          writerOf("WRITE"),
+        );
+        const { id } = await created.json();
+        const written = runtime.getCellFromLink(
+          config.getAsNormalizedFullLink(),
+          WebhookConfigSchema,
+        );
+        await written.sync();
+        const deliverThrough = (target: ReturnType<typeof writerOf>) =>
+          target.request(`/api/webhooks/${id}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${written.get().secret}`,
+            },
+            body: '{"data":"x"}',
+          });
+
+        expect((await deliverThrough(writerOf("READ"))).status).toBe(403);
+        await runtime.scheduler.idle();
+        expect(await received.pull()).toBe(null);
+        expect((await deliverThrough(writerOf("WRITE"))).status).toBe(200);
+      });
+
+      it("returns 502 when the space's ACL cannot be read, delivering nothing", async () => {
+        const { id, secret } = await createWebhook();
+        const unreadable = createTestApp(
+          createWebhooksRouter(
+            depsOver(() => runtime, () => {
+              throw new Error("disk unavailable");
+            }),
+          ),
+        );
+        const res = await unreadable.request(`/api/webhooks/${id}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${secret}`,
+          },
+          body: '{"data":"x"}',
+        });
+
+        expect(res.status).toBe(502);
+        await runtime.scheduler.idle();
+        expect(await received.pull()).toBe(null);
+      });
+
       it("returns 400 for a body that is not JSON", async () => {
         const { id, secret } = await createWebhook();
         const res = await deliver(id, secret, "{not json");
@@ -427,6 +554,7 @@ describe("webhooks.handlers", () => {
           cellLink: "not-a-cell-link",
           secretHash: await sha256(secret),
           createdBy: space,
+          creator: user.did(),
           createdAt: "2026-11-12T00:00:00.000Z",
           enabled: true,
         };
@@ -444,7 +572,7 @@ describe("webhooks.handlers", () => {
     it("lists the space's webhooks without their secret hashes", async () => {
       const { id: first } = await createWebhook("first");
       const { id: second } = await createWebhook("second");
-      const res = await app().request(`/api/webhooks?space=${space}`);
+      const res = await signed(`/api/webhooks?space=${space}`);
       expect(res.status).toBe(200);
       const { webhooks } = await res.json();
       expect(webhooks.map((w: { id: string }) => w.id).sort()).toEqual(
@@ -456,28 +584,33 @@ describe("webhooks.handlers", () => {
 
     it("lists nothing for a space with no webhooks", async () => {
       await createWebhook();
-      const res = await app().request(`/api/webhooks?space=${otherSpace}`);
+      const res = await signed(`/api/webhooks?space=${otherSpace}`, {}, other);
       expect(await res.json()).toEqual({ webhooks: [] });
     });
 
     it("returns 400 for an empty space", async () => {
-      const res = await app().request("/api/webhooks?space=");
+      const res = await signed("/api/webhooks?space=");
       expect(res.status).toBe(400);
+    });
+
+    it("returns 403 to a caller who may not write the space, listing nothing", async () => {
+      await createWebhook();
+      const res = await signed(`/api/webhooks?space=${space}`, {}, other);
+      expect(res.status).toBe(403);
+      expect(JSON.stringify(await res.json())).not.toContain("wh_");
     });
   });
 
   describe("remove", () => {
     beforeEach(start);
 
-    const remove = (id: string, owner: string) =>
-      app().request(`/api/webhooks/${id}?space=${owner}`, {
-        method: "DELETE",
-      });
+    const remove = (id: string, signer: Identity = user) =>
+      signed(`/api/webhooks/${id}`, { method: "DELETE" }, signer);
 
     it("deletes the registration and drops it from the index", async () => {
       const { id, secret } = await createWebhook();
       const { id: kept } = await createWebhook("kept");
-      const res = await remove(id, space);
+      const res = await remove(id);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ deleted: true });
       expect(await getRegistration(runtime, id)).toBe(null);
@@ -486,13 +619,13 @@ describe("webhooks.handlers", () => {
     });
 
     it("returns 404 for an unknown webhook", async () => {
-      const res = await remove("wh_unknown", space);
+      const res = await remove("wh_unknown");
       expect(res.status).toBe(404);
     });
 
-    it("returns 404 to a space other than the creator's, deleting nothing", async () => {
+    it("returns 404 to a caller who may not write the webhook's space, deleting nothing", async () => {
       const { id } = await createWebhook();
-      const res = await remove(id, otherSpace);
+      const res = await remove(id, other);
       expect(res.status).toBe(404);
       expect(await getRegistration(runtime, id)).not.toBe(null);
     });
@@ -507,14 +640,307 @@ describe("webhooks.handlers", () => {
         createdAt: "2026-11-12T00:00:00.000Z",
         enabled: true,
       });
-      const res = await remove("wh_corrupt", space);
+      const res = await remove("wh_corrupt");
       expect(res.status).toBe(200);
       expect(await getRegistration(runtime, "wh_corrupt")).toBe(null);
     });
+  });
 
-    it("returns 400 for an empty space", async () => {
-      const res = await remove("wh_any", "");
-      expect(res.status).toBe(400);
+  describe("authorization", () => {
+    beforeEach(start);
+
+    /**
+     * Returns a cell in the other identity's space, under `name`, whose
+     * writes lead to `target`.
+     */
+    const redirectTo = async (
+      target: Cell<unknown>,
+      name: string,
+      schema?: JSONSchema,
+    ) => {
+      const tx = runtime.edit();
+      const cell = runtime.getCell<unknown>(otherSpace, name, schema, tx);
+      cell.setRaw(target.getAsWriteRedirectLink());
+      await tx.commit().settled;
+      return cell;
+    };
+
+    it("returns 401 to a create without a proof, saving nothing", async () => {
+      const res = await app().request("/api/webhooks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "github",
+          cellLink: wireOf(inbox),
+          confidentialCellLink: wireOf(config),
+        }),
+      });
+
+      expect(res.status).toBe(401);
+      expect(config.get()).toBe(undefined);
+      expect(await getServiceIndex(runtime, space)).toEqual([]);
+    });
+
+    it("returns 401 to a list without a proof", async () => {
+      await createWebhook();
+      const res = await app().request(`/api/webhooks?space=${space}`);
+
+      expect(res.status).toBe(401);
+    });
+
+    it("returns 401 to a delete without a proof, deleting nothing", async () => {
+      const { id } = await createWebhook();
+      const res = await app().request(`/api/webhooks/${id}`, {
+        method: "DELETE",
+      });
+
+      expect(res.status).toBe(401);
+      expect(await getRegistration(runtime, id)).not.toBe(null);
+    });
+
+    describe("a grant short of ownership", () => {
+      /** Creates the webhook as the other identity, given `capability` on the user's space. */
+      const createWith = (capability: string) =>
+        signed(
+          "/api/webhooks",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              name: "github",
+              cellLink: wireOf(inbox),
+              confidentialCellLink: wireOf(config),
+            }),
+          },
+          other,
+          createTestApp(
+            createWebhooksRouter(
+              depsOver(() => runtime, (target) => ({
+                [target]: "OWNER",
+                [otherSpace]: capability,
+              })),
+            ),
+          ),
+        );
+
+      it("admits a caller with a write grant", async () => {
+        const res = await createWith("WRITE");
+
+        expect(res.status).toBe(200);
+        expect(await getServiceIndex(runtime, space)).toHaveLength(1);
+      });
+
+      it("returns 403 to a caller with a read grant, writing nothing", async () => {
+        const res = await createWith("READ");
+
+        expect(res.status).toBe(403);
+        expect(config.get()).toBe(undefined);
+        expect(await getServiceIndex(runtime, space)).toEqual([]);
+      });
+    });
+
+    it("returns 403 to the server's own principals, saving nothing", async () => {
+      const service = await Identity.fromPassphrase("webhooks service");
+      const withService = createTestApp(
+        createWebhooksRouter(
+          depsOver(() => runtime, undefined, [service.did()]),
+        ),
+      );
+      const body = JSON.stringify({
+        name: "github",
+        cellLink: wireOf(inbox),
+        confidentialCellLink: wireOf(config),
+      });
+
+      for (const signer of [service, identity]) {
+        const res = await signed(
+          "/api/webhooks",
+          { method: "POST", body },
+          signer,
+          withService,
+        );
+        expect(res.status).toBe(403);
+      }
+      expect(config.get()).toBe(undefined);
+      expect(await getServiceIndex(runtime, space)).toEqual([]);
+    });
+
+    it("returns 403 to a caller who may not write the inbox's space, saving nothing", async () => {
+      const otherConfig = runtime.getCell(otherSpace, "other-config");
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(inbox),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+
+      expect(res.status).toBe(403);
+      expect(await getServiceIndex(runtime, space)).toEqual([]);
+    });
+
+    it("returns 403 to a caller who may not write the config cell's space, writing nothing to it", async () => {
+      const otherInbox = runtime.getCell(otherSpace, "other-inbox");
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(otherInbox),
+        confidentialCellLink: wireOf(config),
+      }, other);
+
+      expect(res.status).toBe(403);
+      expect(config.get()).toBe(undefined);
+      expect(await getServiceIndex(runtime, otherSpace)).toEqual([]);
+    });
+
+    it("writes the URL and secret through a config cell whose link stays in its space", async () => {
+      const tx = runtime.edit();
+      const bound = runtime.getCell<unknown>(
+        space,
+        "bound-config",
+        undefined,
+        tx,
+      );
+      bound.setRaw(config.getAsWriteRedirectLink());
+      await tx.commit().settled;
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(inbox),
+        confidentialCellLink: wireOf(bound),
+      });
+
+      expect(res.status).toBe(200);
+      const written = runtime.getCellFromLink(
+        config.getAsNormalizedFullLink(),
+        WebhookConfigSchema,
+      );
+      await written.sync();
+      expect(written.get().secret).toMatch(/^whsec_/);
+    });
+
+    it("returns 403 for a config cell whose link leads into another space, writing nothing there", async () => {
+      const otherInbox = runtime.getCell(otherSpace, "other-inbox");
+      const otherConfig = await redirectTo(config, "other-config");
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(otherInbox),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+
+      expect(res.status).toBe(403);
+      expect(config.get()).toBe(undefined);
+      expect(await getServiceIndex(runtime, otherSpace)).toEqual([]);
+    });
+
+    it("returns 403 for a config cell whose fields link into another space, writing nothing there", async () => {
+      const victim = runtime.getCell<unknown>(space, "victim-url");
+      const tx = runtime.edit();
+      const otherConfig = runtime.getCell<unknown>(
+        otherSpace,
+        "other-config",
+        undefined,
+        tx,
+      );
+      otherConfig.setRaw({
+        url: victim.getAsWriteRedirectLink(),
+        secret: config.getAsWriteRedirectLink(),
+      });
+      await tx.commit().settled;
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(runtime.getCell(otherSpace, "other-inbox")),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+
+      expect(res.status).toBe(403);
+      expect(victim.get()).toBe(undefined);
+      expect(config.get()).toBe(undefined);
+      expect(await getServiceIndex(runtime, otherSpace)).toEqual([]);
+    });
+
+    it("returns 403 for a config cell one of whose fields links into another space, writing nothing there", async () => {
+      const victim = runtime.getCell<unknown>(space, "victim-url");
+      const tx = runtime.edit();
+      const otherConfig = runtime.getCell<unknown>(
+        otherSpace,
+        "other-config",
+        undefined,
+        tx,
+      );
+      otherConfig.setRaw({
+        url: victim.getAsWriteRedirectLink(),
+        secret: "kept",
+      });
+      await tx.commit().settled;
+      const res = await create({
+        name: "github",
+        cellLink: wireOf(runtime.getCell(otherSpace, "other-inbox")),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+
+      expect(res.status).toBe(403);
+      expect(victim.get()).toBe(undefined);
+      expect(otherConfig.getRaw()).toMatchObject({ secret: "kept" });
+    });
+
+    it("returns 502 for a delivery to an inbox that is no stream and whose field links into another space, writing nothing there", async () => {
+      const victim = runtime.getCell<unknown>(space, "victim-data");
+      const seed = runtime.edit();
+      victim.withTx(seed).setRaw("original");
+      await seed.commit().settled;
+      const tx = runtime.edit();
+      const hop = runtime.getCell<unknown>(
+        otherSpace,
+        "hop",
+        { type: "object" },
+        tx,
+      );
+      hop.setRaw({ data: victim.getAsWriteRedirectLink() });
+      const otherInbox = runtime.getCell<unknown>(
+        otherSpace,
+        "other-inbox",
+        undefined,
+        tx,
+      );
+      otherInbox.setRaw(hop.getAsWriteRedirectLink({ includeSchema: true }));
+      await tx.commit().settled;
+      const otherConfig = runtime.getCell(otherSpace, "other-config");
+      const created = await create({
+        name: "github",
+        cellLink: wireOf(otherInbox),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+      const { id } = await created.json();
+      const written = runtime.getCellFromLink(
+        otherConfig.getAsNormalizedFullLink(),
+        WebhookConfigSchema,
+      );
+      await written.sync();
+
+      const res = await deliver(id, written.get().secret, '{"data":"EVIL"}');
+
+      expect(res.status).toBe(502);
+      await runtime.scheduler.idle();
+      expect(victim.getRaw()).toBe("original");
+    });
+
+    it("returns 502 for a delivery to an inbox whose link leads into another space, delivering nothing", async () => {
+      const otherInbox = await redirectTo(inbox, "other-inbox", STREAM_SCHEMA);
+      const otherConfig = runtime.getCell(otherSpace, "other-config");
+      const created = await create({
+        name: "github",
+        cellLink: wireOf(otherInbox),
+        confidentialCellLink: wireOf(otherConfig),
+      }, other);
+      expect(created.status).toBe(200);
+      const { id } = await created.json();
+      const written = runtime.getCellFromLink(
+        otherConfig.getAsNormalizedFullLink(),
+        WebhookConfigSchema,
+      );
+      await written.sync();
+
+      const res = await deliver(id, written.get().secret, '{"data":"x"}');
+
+      expect(res.status).toBe(502);
+      await runtime.scheduler.idle();
+      expect(await received.pull()).toBe(null);
     });
   });
 
@@ -553,6 +979,7 @@ describe("webhooks.handlers", () => {
         cellLink: wireOf(inbox),
         secretHash: await sha256(secret),
         createdBy: space,
+        creator: user.did(),
         createdAt: "2026-11-12T00:00:00.000Z",
         enabled: true,
       });
@@ -584,22 +1011,24 @@ describe("webhooks.handlers", () => {
     beforeEach(start);
 
     const broken = () =>
-      createTestApp(createWebhooksRouter({
-        runtime: () => {
-          throw new Error("storage unavailable");
-        },
-      }));
+      createTestApp(createWebhooksRouter(depsOver(() => {
+        throw new Error("storage unavailable");
+      })));
 
     it("returns 500 from create", async () => {
-      const res = await broken().request("/api/webhooks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: "github",
-          cellLink: wireOf(inbox),
-          confidentialCellLink: wireOf(config),
-        }),
-      });
+      const res = await signed(
+        "/api/webhooks",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: "github",
+            cellLink: wireOf(inbox),
+            confidentialCellLink: wireOf(config),
+          }),
+        },
+        user,
+        broken(),
+      );
       expect(res.status).toBe(500);
     });
 
@@ -613,16 +1042,21 @@ describe("webhooks.handlers", () => {
     });
 
     it("returns 500 from list", async () => {
-      const res = await broken().request(`/api/webhooks?space=${space}`);
+      const res = await signed(
+        `/api/webhooks?space=${space}`,
+        {},
+        user,
+        broken(),
+      );
       expect(res.status).toBe(500);
     });
 
     it("returns 500 from remove", async () => {
-      const res = await broken().request(
-        `/api/webhooks/wh_any?space=${space}`,
-        {
-          method: "DELETE",
-        },
+      const res = await signed(
+        "/api/webhooks/wh_any",
+        { method: "DELETE" },
+        user,
+        broken(),
       );
       expect(res.status).toBe(500);
     });
@@ -647,26 +1081,62 @@ describe("webhooks.handlers", () => {
       expect(await res.json()).toEqual({
         error: "Payload too large (max 1MB)",
       });
-      const listed = await app().request(`/api/webhooks?space=${space}`);
+      const listed = await signed(`/api/webhooks?space=${space}`);
       expect(await listed.json()).toEqual({ webhooks: [] });
     });
 
-    it("returns the CORS origin header to a cross-origin create", async () => {
-      const res = await app().request("/api/webhooks", {
+    it("returns no CORS origin header to a cross-origin create", async () => {
+      const body = JSON.stringify({
+        name: "github",
+        cellLink: wireOf(inbox),
+        confidentialCellLink: wireOf(config),
+      });
+      const headers = await signFirstPartyHttpRequest({
+        url: new URL("/api/webhooks", env.API_URL),
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Origin: "https://app.example.com",
         },
-        body: JSON.stringify({
-          name: "github",
-          cellLink: wireOf(inbox),
-          confidentialCellLink: wireOf(config),
-        }),
+        body,
+        signer: user,
+      });
+      const res = await app().request("/api/webhooks", {
+        method: "POST",
+        headers,
+        body,
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBe(null);
+    });
+
+    it("returns the CORS origin header to a cross-origin delivery", async () => {
+      const { id, secret } = await createWebhook();
+      const res = await app().request(`/api/webhooks/${id}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${secret}`,
+          Origin: "https://app.example.com",
+        },
+        body: '{"data":"x"}',
       });
 
       expect(res.status).toBe(200);
       expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    });
+
+    it("allows only delivery in a cross-origin preflight of a webhook's path", async () => {
+      const res = await app().request("/api/webhooks/wh_any", {
+        method: "OPTIONS",
+        headers: {
+          Origin: "https://app.example.com",
+          "Access-Control-Request-Method": "DELETE",
+        },
+      });
+
+      expect(res.headers.get("Access-Control-Allow-Methods")).toBe("POST");
     });
   });
 });

@@ -594,6 +594,25 @@ export default pattern(() => {
     });
   }
 
+  it("returns `internal`, not `forbidden`, when the space's ACL cannot be read", async () => {
+    const result = refused(
+      await processInstantiate(
+        {
+          ...deps,
+          authority: {
+            ...deps.authority,
+            readAcl: () => Promise.reject(new Error("disk unavailable")),
+          },
+        },
+        alice.did(),
+        { space, program: PROGRAM },
+      ),
+    );
+
+    expect(result.code).toBe("internal");
+    expect(host!.stats().lifecycleVerbs.runs).toBe(0);
+  });
+
   it("refuses a caller the ACL names as a reader only, and one it does not name", async () => {
     const mallorySees = refused(
       await processInstantiate(deps, mallory.did(), {

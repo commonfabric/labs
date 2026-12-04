@@ -86,7 +86,7 @@ describe("ingest-push.handlers", () => {
 
   const push = async (to: string, enabled = true) =>
     await createTestApp(createIngestPushRouter({
-      runtime: () => runtime,
+      authority: () => ({ runtime, operatorDid: space, serviceDids: [] }),
       serviceSpace: space,
       keys,
       audience: AUDIENCE,

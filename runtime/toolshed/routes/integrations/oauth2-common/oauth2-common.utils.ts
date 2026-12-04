@@ -254,7 +254,7 @@ export function createLoginSuccessResponse(c: Context, url: string) {
 export function createLoginErrorResponse(
   c: Context,
   errorMessage: string,
-  status: 400 | 403 = 400,
+  status: 400 | 403 | 503 = 400,
 ) {
   return c.json({ error: errorMessage }, status);
 }
@@ -266,7 +266,7 @@ export function createRefreshSuccessResponse(c: Context, message: string) {
 export function createRefreshErrorResponse(
   c: Context,
   errorMessage: string,
-  status: 400 | 403 = 400,
+  status: 400 | 403 | 503 = 400,
 ) {
   return c.json({ error: errorMessage }, status);
 }
@@ -278,7 +278,7 @@ export function createLogoutSuccessResponse(c: Context, message: string) {
 export function createLogoutErrorResponse(
   c: Context,
   errorMessage: string,
-  status: 400 | 403 | 500 = 400,
+  status: 400 | 403 | 500 | 503 = 400,
 ) {
   return c.json({ success: false, error: errorMessage }, status);
 }

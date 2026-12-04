@@ -11,8 +11,10 @@ import type { Context } from "@hono/hono";
 import { deleteCookie, getCookie, setCookie } from "@hono/hono/cookie";
 
 import {
+  ACL_UNREADABLE_MESSAGE,
   authorizeSpaceWriter,
   type SpaceAuthorityDeps,
+  type SpaceWriterAuthority,
 } from "@/lib/space-authority.ts";
 import type { AppBindings } from "@/lib/types.ts";
 import type {
@@ -102,6 +104,15 @@ export interface OAuth2HandlerDeps {
 }
 
 /**
+ * What the OAuth handlers' check of an auth cell decides: the cell to work on,
+ * or the message and status to refuse with, 503 where a space's ACL could not
+ * be read, which decides nothing about the caller, and 403 otherwise.
+ */
+type AuthCellVerdict =
+  | { ok: true; link: NormalizedFullLink }
+  | { ok: false; message: string; status: 403 | 503 };
+
+/**
  * Create a set of OAuth2 route handlers for a given provider.
  *
  * Returns plain async handler functions (not Hono-typed AppRouteHandler).
@@ -139,14 +150,20 @@ export function createOAuth2Handlers(
   async function authorize(
     authCellId: string,
     callerDid: string,
-  ): Promise<
-    { ok: true; link: NormalizedFullLink } | { ok: false; message: string }
-  > {
+  ): Promise<AuthCellVerdict> {
     const authority = deps.authority();
-    const refuse = (logDetail: string) => {
-      logger.warn("Refused an auth cell", callerDid, logDetail);
-      return { ok: false as const, message: NOT_AUTH_CELL_WRITER_MESSAGE };
+    const refuse = (logDetail: string, unreadable = false): AuthCellVerdict => {
+      logger.warn(
+        unreadable ? "Could not check an auth cell" : "Refused an auth cell",
+        callerDid,
+        logDetail,
+      );
+      return unreadable
+        ? { ok: false, message: ACL_UNREADABLE_MESSAGE, status: 503 }
+        : { ok: false, message: NOT_AUTH_CELL_WRITER_MESSAGE, status: 403 };
     };
+    const decline = (denial: Extract<SpaceWriterAuthority, { ok: false }>) =>
+      refuse(denial.logDetail, denial.kind === "acl-unreadable");
     if (
       callerDid === authority.operatorDid ||
       authority.serviceDids.includes(callerDid)
@@ -159,7 +176,7 @@ export function createOAuth2Handlers(
     // server read nothing. Following the links reads each document on the
     // way, whatever its space.
     const verdict = await authorizeSpaceWriter(authority, space, callerDid);
-    if (!verdict.ok) return refuse(verdict.logDetail);
+    if (!verdict.ok) return decline(verdict);
     const link = (await getAuthCell(authority.runtime, named, authSchema))
       .resolveAsCell().getAsNormalizedFullLink();
     if (link.space !== space) {
@@ -168,7 +185,7 @@ export function createOAuth2Handlers(
         link.space,
         callerDid,
       );
-      if (!target.ok) return refuse(target.logDetail);
+      if (!target.ok) return decline(target);
     }
     return { ok: true, link };
   }
@@ -219,7 +236,9 @@ export function createOAuth2Handlers(
       }
 
       const verdict = await authorize(payload.authCellId, callerDid);
-      if (!verdict.ok) return createLoginErrorResponse(c, verdict.message, 403);
+      if (!verdict.ok) {
+        return createLoginErrorResponse(c, verdict.message, verdict.status);
+      }
 
       const redirectUri = redirectUriFor(c);
       const client = createOAuth2Client(config, redirectUri, payload.scopes);
@@ -306,9 +325,13 @@ export function createOAuth2Handlers(
         decodedState.callerDid,
       );
       if (!verdict.ok) {
+        // The cookie is gone, so this page cannot be loaded again; only a new
+        // sign-in can try again.
         return createCallbackResponse(c, {
           success: false,
-          error: verdict.message,
+          error: verdict.status === 503
+            ? "Could not check access to the auth cell. Start the sign-in again."
+            : verdict.message,
         });
       }
 
@@ -391,7 +414,7 @@ export function createOAuth2Handlers(
       }
       const verdict = await authorize(payload.authCellId, callerDid);
       if (!verdict.ok) {
-        return createRefreshErrorResponse(c, verdict.message, 403);
+        return createRefreshErrorResponse(c, verdict.message, verdict.status);
       }
       const { runtime } = deps.authority();
       // Read the value as it is stored, following no link stored on the way
@@ -454,7 +477,7 @@ export function createOAuth2Handlers(
 
       const verdict = await authorize(payload.authCellId, callerDid);
       if (!verdict.ok) {
-        return createLogoutErrorResponse(c, verdict.message, 403);
+        return createLogoutErrorResponse(c, verdict.message, verdict.status);
       }
 
       try {
