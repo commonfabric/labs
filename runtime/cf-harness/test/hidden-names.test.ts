@@ -16,25 +16,26 @@ describe("hidden names", () => {
         ".GIT",
         ".Git",
         ".gIT",
-        ".gıt",
-        ".GİT",
-        ".gİt",
+        ".g\u0131t",
+        ".G\u0130T",
+        ".gI\u0307t",
       ]
     ) {
       assert(spellings.includes(spelling), spelling);
     }
-    // g and t two ways each; i as i, I, ı, İ, and İ decomposed.
+    // g and t two ways each; i five: i, I, the dotless i, the dotted capital I,
+    // and that decomposed.
     assertEquals(spellings.length, 20);
   });
 
   it("include the letters and ligatures APFS folds to ASCII", () => {
     const ssh = hiddenNameSpellings(".ssh");
-    for (const spelling of [".ßh", ".ẞH", ".ſsh", ".sſH"]) {
+    for (const spelling of [".\u00DFh", ".\u1E9EH", ".\u017Fsh", ".s\u017FH"]) {
       assert(ssh.includes(spelling), spelling);
     }
-    assert(hiddenNameSpellings(".kit").includes(".Kit"));
-    assert(hiddenNameSpellings("office").includes("oﬃce"));
-    assert(hiddenNameSpellings("office").includes("oﬀice"));
+    assert(hiddenNameSpellings(".kit").includes(".\u212Ait"));
+    assert(hiddenNameSpellings("office").includes("o\uFB03ce"));
+    assert(hiddenNameSpellings("office").includes("o\uFB00ice"));
   });
 
   it("are matched in any spelling, with ignorable characters dropped, and nothing else", () => {
@@ -42,10 +43,10 @@ describe("hidden names", () => {
       const name of [
         ".git",
         ".GIT",
-        ".gıt",
-        ".gİt",
-        ".g‌it",
-        ".git﻿",
+        ".g\u0131t",
+        ".gI\u0307t",
+        ".g\u200Cit",
+        ".git\uFEFF",
       ]
     ) {
       assert(spellsHiddenName(".git", name), name);
@@ -62,7 +63,7 @@ describe("hidden names", () => {
     ]);
     for (
       const [names, message] of [
-        [[".gït"], "may hide only a name in its root, not `.gït`"],
+        [[".g\u00EFt"], "may hide only a name in its root, not `.g\u00EFt`"],
         [["a b"], "may hide only a name in its root, not `a b`"],
         [[".git", ".GIT"], "m hides `.GIT` twice"],
         [["abcdefghijk"], "may hide only a name with at most 256 spellings"],

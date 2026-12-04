@@ -7,7 +7,7 @@
  * would reach the real `.git` through any spelling the mask does not cover.
  * APFS also folds `ſ` to `s`, `K` (the Kelvin sign) to `k`, `ß` to `ss` and
  * the Latin ligatures to their letters; HFS+ ignores some characters
- * altogether, so it reads `.g‌it` as `.git` too. Hidden names are
+ * altogether, so it reads `.g` + U+200C + `it` as `.git` too. Hidden names are
  * therefore kept to ASCII letters, digits, `.`, `-` and `_`, for which the
  * spellings below are every one a volume that folds case can read as the
  * name, and a volume that ignores characters is found by a probe and
@@ -16,23 +16,23 @@
 
 /**
  * The spellings, beside its ASCII case, that some volume reads as each
- * letter or run of letters: what Unicode's case folding, or its upper- and
- * lower-case mappings, take to ASCII, with `İ`'s decomposed form. Checked
- * against every code point in Unicode 15; APFS folds the first group, and
- * a volume that upper-cases (exFAT, NTFS) may fold `ı` and `İ`.
+ * letter or run of letters: every code point in Unicode 15 whose case
+ * folding, or upper- or lower-case mapping, is ASCII, and `İ` decomposed.
+ * APFS reads all but `ı` and `İ` as the letters; a volume that compares
+ * upper-cased names may read those two as `i`.
  */
 const NON_ASCII_SPELLINGS: ReadonlyArray<readonly [string, readonly string[]]> =
   [
-    ["ffi", ["ﬃ"]],
-    ["ffl", ["ﬄ"]],
-    ["ff", ["ﬀ"]],
-    ["fi", ["ﬁ"]],
-    ["fl", ["ﬂ"]],
-    ["ss", ["ß", "ẞ"]],
-    ["st", ["ﬅ", "ﬆ"]],
-    ["i", ["ı", "İ", "İ"]],
-    ["k", ["K"]],
-    ["s", ["ſ"]],
+    ["ffi", ["\uFB03"]], // ﬃ
+    ["ffl", ["\uFB04"]], // ﬄ
+    ["ff", ["\uFB00"]], // ﬀ
+    ["fi", ["\uFB01"]], // ﬁ
+    ["fl", ["\uFB02"]], // ﬂ
+    ["ss", ["\u00DF", "\u1E9E"]], // ß, ẞ
+    ["st", ["\uFB05", "\uFB06"]], // ﬅ, ﬆ
+    ["i", ["\u0131", "\u0130", "I\u0307"]], // ı, İ, and İ decomposed
+    ["k", ["\u212A"]], // the Kelvin sign
+    ["s", ["\u017F"]], // ſ
   ];
 
 /** The most spellings a hidden name may have: a mask is mounted for each the volume reads as it. */
@@ -104,7 +104,7 @@ export const spellsHiddenName = (name: string, component: string): boolean =>
  * more spellings than masks can cover.
  */
 export const hiddenNameIgnoringProbe = (name: string): string =>
-  `${name.slice(0, 1)}‌${name.slice(1)}`;
+  `${name.slice(0, 1)}\u200C${name.slice(1)}`;
 
 /**
  * `names`, the names a host bind hides, once each is checked: a single name
