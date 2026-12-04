@@ -79,7 +79,8 @@ export default pattern(() => {
 
 /**
  * A Home reduced to the stream a join sends: `registerSharedSpace`, which
- * records each registration and returns `registered`.
+ * records each registration and returns `registered`. It has no chat
+ * manager, so a join of a room says its acceptance is `missing`.
  */
 const homeProgram: RuntimeProgram = {
   main: "/home.tsx",
@@ -703,7 +704,7 @@ describe("social-space requests", () => {
       expect(asked).toEqual(["preview", "redeem"]);
       expect(joined).toEqual({
         space,
-        joined: { decision: "registered", listed: false },
+        joined: { decision: "registered", listed: false, accept: "missing" },
       });
     });
 

@@ -295,6 +295,69 @@ describe("XJoinView", () => {
     expect(commands).toEqual([{ type: "close-join" }]);
   });
 
+  it("opens the space and puts itself away when the join had the chat manager accept the room", async () => {
+    const { view, commands, navigations } = await shown(
+      roomPreview,
+      'id="join-accept"',
+      {
+        space,
+        joined: { decision: "registered", listed: true, accept: "sent" },
+      },
+    );
+
+    await click(view, "join-accept");
+
+    expect(navigations).toEqual([{ spaceDid: space }]);
+    expect(commands).toEqual([{ type: "close-join" }]);
+  });
+
+  it("says a joined chat couldn't be added to the user's chats, and stays, offering it to open", async () => {
+    const mounted = await shown(roomPreview, 'id="join-accept"', {
+      space,
+      joined: { decision: "registered", listed: true, accept: "missing" },
+    });
+
+    const markup = await mounted.until(
+      () => void click(mounted.view, "join-accept"),
+      (markup) => markup.includes('id="join-shortfall"'),
+    );
+
+    expect(markup).toContain("Joined Lunch");
+    expect(markup).toContain(
+      "You've joined this chat, but it couldn't be added to your chats.",
+    );
+    expect(mounted.commands).toEqual([]);
+    expect(mounted.navigations).toEqual([]);
+    click(mounted.view, "join-open-joined");
+    expect(mounted.navigations).toEqual([{ spaceDid: space }]);
+    expect(mounted.commands).toEqual([{ type: "close-join" }]);
+  });
+
+  it("says a joined space couldn't be added to the user's spaces when its registration failed, and stays", async () => {
+    const mounted = await shown(
+      {
+        space,
+        preview: { access: "WRITE", spaceKind: "loom" },
+        member: false,
+      },
+      'id="join-accept"',
+      {
+        space,
+        joined: { decision: "registration-failed", detail: "withheld" },
+      },
+    );
+
+    const markup = await mounted.until(
+      () => void click(mounted.view, "join-accept"),
+      (markup) => markup.includes('id="join-shortfall"'),
+    );
+
+    expect(markup).toContain(
+      "You've joined this Loom, but it couldn't be added to your spaces.",
+    );
+    expect(mounted.navigations).toEqual([]);
+  });
+
   it("says why a join was refused, and stays", async () => {
     const mounted = await shown(roomPreview, 'id="join-accept"', {
       refused: "invite-unavailable",

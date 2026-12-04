@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { fromFileUrl } from "@std/path";
 import { createSession, Identity } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
@@ -8,7 +9,9 @@ import {
   type MemorySpace,
   Runtime,
   type RuntimeProgram,
+  sendEvent,
 } from "@commonfabric/runner";
+import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { namesInstancesByDefault } from "@commonfabric/runner/storage/cache.deno";
 import {
   afterEach,
@@ -23,6 +26,7 @@ import {
 } from "../../../runner/test/support/profile-create-host.ts";
 import { joinSocialSpaceOf } from "../../src/ops/join-social-space.ts";
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
+import { acceptRoom } from "../../src/ops/share-intake.ts";
 import { installCustomRoot } from "../install-custom-root.ts";
 
 /** The principal that owns every space a case makes. */
@@ -34,15 +38,25 @@ const joiner = await Identity.fromPassphrase("social space join joiner");
 /** The origin of the host the test's runtimes are served by. */
 const HOST = "https://home.example";
 
-// A Home reduced to the streams a join sends: `registerSharedSpace`, which
-// records each registration and returns `existing` for one titled
-// `Existing`, and `chatManager.accept`, which records each room accepted.
-const homeProgram: RuntimeProgram = {
-  main: "/home.tsx",
-  files: [{
-    name: "/home.tsx",
-    contents: `
-import { type Cell, handler, pattern, spaceOf, Writable } from "commonfabric";
+/** The repository's pattern tree, which the FabriChat manager is read from. */
+const PATTERNS = fromFileUrl(new URL("../../../../patterns/", import.meta.url));
+
+/**
+ * A Home reduced to the streams a join sends: `registerSharedSpace`, which
+ * records each registration and returns `existing` for one titled
+ * `Existing`, and, as `chatManager` says, a chat manager whose `accept`
+ * records each room accepted (`recording`), the one the Home is given as its
+ * argument (`given`), or none (`none`).
+ */
+function homeProgram(
+  chatManager: "recording" | "given" | "none",
+): RuntimeProgram {
+  return {
+    main: "/home.tsx",
+    files: [{
+      name: "/home.tsx",
+      contents: `
+import { type Cell, handler, pattern, spaceOf, type Stream, Writable } from "commonfabric";
 
 type Registration = {
   space: string;
@@ -71,7 +85,7 @@ const accept = handler<
   accepted.push({ space: spaceOf(event.room), keepArchived: event.keepArchived });
 });
 
-export default pattern(() => {
+export default pattern<{ chatManager?: { accept: Stream<unknown> } }>(({ chatManager }) => {
   const registered = new Writable<Registration[]>([]).for("registered");
   const accepted = new Writable<{ space?: string | undefined; keepArchived?: boolean | undefined }[]>(
     [],
@@ -80,14 +94,28 @@ export default pattern(() => {
     registered,
     accepted,
     registerSharedSpace: registerSharedSpace({ registered }),
-    chatManager: { accept: accept({ accepted }) },
+    ${
+        {
+          recording: "chatManager: { accept: accept({ accepted }) },",
+          given: "chatManager,",
+          none: "",
+        }[chatManager]
+      }
   };
 });`,
-  }],
-};
+    }],
+  };
+}
 
-/** A stand-in for a social space's root, titled `title`, with its roster. */
-function rootProgram(title: string, panels = false): RuntimeProgram {
+/**
+ * A stand-in for a social space's root of `kind`, titled `title`, with its
+ * roster: a room's says it is a group room, as a FabriChat room's records
+ * do, and a Loom's has panels.
+ */
+function rootProgram(
+  title: string,
+  kind: "fabrichat-room" | "loom",
+): RuntimeProgram {
   return {
     main: "/root.tsx",
     files: [{
@@ -124,9 +152,11 @@ export default pattern(() => {
     participants,
     addParticipant: addParticipant({ participants }),
     ${
-        panels
+        kind === "loom"
           ? "panels, addPanel: addPanel({ panels }), removePanel: removePanel({ panels }),"
-          : ""
+          : `about: { kind: "group", title: ${
+            JSON.stringify(title)
+          }, record: { kind: "group" } },`
       }
   };
 });`,
@@ -215,30 +245,117 @@ describe("join-social-space", () => {
     await placeRoot(
       { runtime: ownerRuntime, identity: owner },
       space,
-      rootProgram(title, kind === "loom"),
+      rootProgram(title, kind),
       kind === "fabrichat-room" ? inSpaceRootCause(space) : undefined,
     );
     return space;
   }
 
-  /** The joiner's Home stand-in, running in its home space. */
-  async function home(): Promise<Cell<unknown>> {
+  /**
+   * The joiner's Home stand-in, running in its home space, with the chat
+   * manager `chatManager` says, given `given` when that is `given`.
+   */
+  async function home(
+    chatManager: "recording" | "given" | "none" = "recording",
+    given?: Cell<unknown>,
+  ): Promise<Cell<unknown>> {
     const roots = new PiecesController(
       createSession({ identity: joiner, spaceDid: joiner.did() }),
       runtime,
     );
     await roots.synced();
-    const pattern = await runtime.patternManager.compilePattern(homeProgram, {
-      space: joiner.did(),
-    });
+    const pattern = await runtime.patternManager.compilePattern(
+      homeProgram(chatManager),
+      { space: joiner.did() },
+    );
     let result!: Cell<unknown>;
     const { error } = await runtime.editWithRetry((tx) => {
       result = runtime.getCell(joiner.did(), "join test home", undefined, tx);
-      runtime.run(tx, pattern, {}, result);
+      runtime.run(
+        tx,
+        pattern,
+        given === undefined ? {} : { chatManager: given },
+        result,
+      );
     });
     if (error) throw new Error(error.message);
     await runtime.idle();
     return result;
+  }
+
+  /**
+   * The FabriChat manager, running in the joiner's home space over a catalog
+   * of its own there, which lists nothing to begin with.
+   */
+  async function chatManager(): Promise<Cell<unknown>> {
+    const program = await resolveLocalProgram(
+      runtime.harness.resolve.bind(runtime.harness),
+      { root: PATTERNS, main: `${PATTERNS}system/fabrichat/manager.tsx` },
+    );
+    const pattern = await runtime.patternManager.compilePattern(
+      { ...program, mainExport: "FabriChatManagerCore" },
+      { space: joiner.did() },
+    );
+    let result!: Cell<unknown>;
+    const { error } = await runtime.editWithRetry((tx) => {
+      const catalog = runtime.getCell(
+        joiner.did(),
+        "join test catalog",
+        undefined,
+        tx,
+      );
+      catalog.set({ entries: {}, offers: {} } as never);
+      result = runtime.getCell(
+        joiner.did(),
+        "join test manager",
+        undefined,
+        tx,
+      );
+      runtime.run(tx, pattern, { sharedSpaceCatalog: catalog }, result);
+    });
+    if (error) throw new Error(error.message);
+    await runtime.idle();
+    return result;
+  }
+
+  /**
+   * The rooms `manager` records a membership of, each with its space and
+   * whether the membership is `saved` or `archived`, and the rooms it lists,
+   * each with its space and the revision a forget of it names.
+   */
+  async function chatsOf(manager: Cell<unknown>): Promise<{
+    memberships: { space: string; state: string }[];
+    rooms: { space: string; room: Cell<unknown>; revision: string }[];
+  }> {
+    await runtime.idle();
+    await manager.pull();
+    const entries = (key: string) =>
+      (manager.key(key as never).asSchema({
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            room: { asCell: ["cell"] },
+            state: { type: "string" },
+            revision: { type: "string" },
+          },
+        },
+      }).get() ?? []) as {
+        room: Cell<unknown>;
+        state?: string;
+        revision?: string;
+      }[];
+    return {
+      memberships: entries("roomMembership").map(({ room, state }) => ({
+        space: room.resolveAsCell().space,
+        state: state ?? "",
+      })),
+      rooms: entries("rooms").map(({ room, revision }) => ({
+        space: room.resolveAsCell().space,
+        room,
+        revision: revision ?? "",
+      })),
+    };
   }
 
   /** What the joiner's Home stand-in recorded under `field`. */
@@ -282,7 +399,11 @@ describe("join-social-space", () => {
         profileSpace,
       );
 
-      expect(joined).toEqual({ decision: "registered", listed: true });
+      expect(joined).toEqual({
+        decision: "registered",
+        listed: true,
+        accept: "sent",
+      });
       expect(await recorded(joinerHome, "registered")).toEqual([{
         space,
         host: HOST,
@@ -291,7 +412,7 @@ describe("join-social-space", () => {
         profile: profileSpace,
       }]);
       expect(await recorded(joinerHome, "accepted")).toEqual([
-        { space, keepArchived: true },
+        { space, keepArchived: false },
       ]);
       expect(await rosterOf(space)).toEqual([profileSpace]);
     });
@@ -308,10 +429,91 @@ describe("join-social-space", () => {
         "fabrichat-room",
       );
 
-      expect(joined).toEqual({ decision: "existing", listed: false });
+      expect(joined).toEqual({
+        decision: "existing",
+        listed: false,
+        accept: "sent",
+      });
       expect(await recorded(joinerHome, "accepted")).toEqual([
-        { space, keepArchived: true },
+        { space, keepArchived: false },
       ]);
+    });
+
+    it("lists again a room the person archived, which an acceptance keeping archived entries leaves archived", async () => {
+      const space = await socialSpace("fabrichat-room");
+      const manager = await chatManager();
+      const joinerHome = await home("given", manager);
+      const join = () =>
+        joinSocialSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+          "fabrichat-room",
+        );
+      expect(await join()).toEqual({
+        decision: "registered",
+        listed: false,
+        accept: "sent",
+      });
+      const [listed] = (await chatsOf(manager)).rooms;
+      expect(listed?.space).toBe(space);
+      sendEvent(manager.key("forget" as never), {
+        room: listed.room,
+        revision: listed.revision,
+        requestId: "forget",
+      });
+      expect(await chatsOf(manager)).toEqual({
+        memberships: [{ space, state: "archived" }],
+        rooms: [],
+      });
+      const room = runtime.getSpaceCell(space).key("defaultPattern")
+        .resolveAsCell();
+
+      expect(acceptRoom(joinerHome, room, { keepArchived: true })).toBe(true);
+      const offered = await chatsOf(manager);
+      const joined = await join();
+      const rejoined = await chatsOf(manager);
+
+      expect(offered).toEqual({
+        memberships: [{ space, state: "archived" }],
+        rooms: [],
+      });
+      expect(joined).toEqual({
+        decision: "registered",
+        listed: false,
+        accept: "sent",
+      });
+      expect(rejoined.memberships).toEqual([{ space, state: "saved" }]);
+      expect(rejoined.rooms.map((each) => each.space)).toEqual([space]);
+    });
+
+    it("returns `accept: missing` for a room whose Home has no chat manager `accept`, having registered it and listed the profile", async () => {
+      const space = await socialSpace("fabrichat-room");
+      const listed = await createProfileThroughHome(runtime, "Grace");
+      const profile = runtime.getCellFromLink(listed);
+      await profile.sync();
+      const profileSpace = profile.resolveAsCell().space;
+      const joinerHome = await home("none");
+
+      const joined = await joinSocialSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+        "fabrichat-room",
+        profileSpace,
+      );
+
+      expect(joined).toEqual({
+        decision: "registered",
+        listed: true,
+        accept: "missing",
+      });
+      expect(await recorded(joinerHome, "registered")).toEqual([
+        expect.objectContaining({ space, kind: "fabrichat-room" }),
+      ]);
+      expect(await rosterOf(space)).toEqual([profileSpace]);
     });
 
     it("joins with no profile, registering and listing none, for an addressed profile whose space's root is another space's document", async () => {
@@ -341,7 +543,11 @@ describe("join-social-space", () => {
         named,
       );
 
-      expect(joined).toEqual({ decision: "registered", listed: false });
+      expect(joined).toEqual({
+        decision: "registered",
+        listed: false,
+        accept: "sent",
+      });
       const [registration] = await recorded(joinerHome, "registered");
       expect(registration).toEqual(expect.objectContaining({ space }));
       expect(registration).not.toHaveProperty("profile");

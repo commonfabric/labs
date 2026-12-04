@@ -1063,7 +1063,7 @@ export class ShareIntake {
       (result.status === "conflict" && result.registration === "registered");
     if (admitted && room !== undefined) {
       try {
-        acceptOfferedRoom(this.#home, room);
+        acceptRoom(this.#home, room, { keepArchived: true });
       } catch (error) {
         logger.warn("accept-failed", () => [
           `Sending the chat manager the offer ${receipt}:`,
@@ -1104,20 +1104,24 @@ export class ShareIntake {
 
 /**
  * Has the chat manager of `home`, a Home result, accept `room`, a vetted room
- * Home has just registered, with `keepArchived` set, so that the manager
- * records the room as an acceptance from the room itself would, and an entry
- * archived since it was registered stays archived. Does nothing for a Home
- * whose chat manager has no `accept`.
+ * Home has registered, so that the manager records the room as an acceptance
+ * from the room itself would. With `keepArchived`, an entry the person
+ * archived stays archived, as for a room offered to them; without it, the
+ * acceptance restores such an entry, as for a room the person chose to join.
+ * Returns whether the event was sent, which it is not for a Home whose chat
+ * manager has no `accept`.
  *
  * @throws When the event cannot be sent.
  */
-export function acceptOfferedRoom(
+export function acceptRoom(
   home: Cell<unknown>,
   room: Cell<unknown>,
-): void {
+  { keepArchived }: { keepArchived: boolean },
+): boolean {
   const accept = home.key("chatManager").key("accept");
-  if (accept.getRaw() === undefined) return;
-  sendEvent(accept, { room, keepArchived: true });
+  if (accept.getRaw() === undefined) return false;
+  sendEvent(accept, { room, keepArchived });
+  return true;
 }
 
 /**

@@ -989,6 +989,15 @@ written. A link has no sender to write the roster, as an offer's sender does,
 so the join writes it. A registration whose outcome is withheld from the
 worker is reported as failed, and nothing after it is done.
 
+Unlike the intake's, the join's acceptance does not set `keepArchived`:
+joining by a link is the person's own choice to have the room listed, so a
+room they archived is listed again. A Home whose chat manager has no `accept`
+leaves the room registered and unlisted, and the join reports that as its
+`accept` being `missing`, where it is `sent` for a room the manager was sent.
+The dialog opens the space and puts itself away once a join is done, except
+that a registration that failed, or an `accept` that is `missing`, is said
+in words, with the space offered to open.
+
 What the join does not do: a user with no Home is joined to nothing beyond the
 redemption, with no catalog entry and no roster entry; and an invitation that
 admits only `READ` is joined to nothing either, since the share intake's

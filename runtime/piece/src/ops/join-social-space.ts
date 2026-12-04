@@ -19,7 +19,7 @@ import {
 } from "@commonfabric/runner";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { callVerb, type VerbCallSettled } from "../verb-call.ts";
-import { acceptOfferedRoom, ADMITTED_SPACE_KINDS } from "./share-intake.ts";
+import { acceptRoom, ADMITTED_SPACE_KINDS } from "./share-intake.ts";
 import {
   CHAT_ROOM_SPACE_KIND,
   type SpaceRefusal,
@@ -42,7 +42,8 @@ import {
  *   readable here yet, as a served run's may not be when the call returns;
  *
  * and, beside a registration, whether the profile joined with was added to
- * the space's roster, which is `false` with no profile to add.
+ * the space's roster, which is `false` with no profile to add, and, for a
+ * room the join has Home's chat manager accept, what came of that.
  */
 export type SocialSpaceJoin =
   | { decision: "not-social" | SpaceRefusal }
@@ -50,7 +51,16 @@ export type SocialSpaceJoin =
   | {
     decision: "registered" | "existing" | "conflict" | "sent";
     listed: boolean;
+    accept?: RoomAcceptance;
   };
+
+/**
+ * What came of a join's having Home's chat manager accept a room: `sent`
+ * when the room was sent to its `accept`, and `missing` when Home's chat
+ * manager has no `accept`, so that the room is registered and the person's
+ * chats do not list it.
+ */
+export type RoomAcceptance = "sent" | "missing";
 
 /**
  * Joins `identity`, whose Home's result is `home`, to `space`, a space it was
@@ -64,10 +74,11 @@ export type SocialSpaceJoin =
  *    the intake does for an offer;
  * 3. for a `fabrichat-room` Home holds, newly or already, or registered with
  *    a result not readable here, has Home's chat manager accept the room, as
- *    the intake does for a new one (`acceptOfferedRoom()`), which leaves an
- *    entry the person archived as it is. A room Home holds already is
- *    accepted too, so that a join made again after one whose acceptance
- *    failed accepts it;
+ *    the intake does for a new one (`acceptRoom()`). Joining by a link is
+ *    the person's own choice to have the room listed, so the acceptance
+ *    restores an entry they archived, where the intake's leaves one archived.
+ *    A room Home holds already is accepted too, so that a join made again
+ *    after one whose acceptance failed accepts it;
  * 4. adds the profile joined with to the space's roster, through the root's
  *    `addParticipant`.
  *
@@ -111,11 +122,14 @@ export async function joinSocialSpaceOf(
     return { decision: "registration-failed", detail: registering.message };
   }
   const status = registrationStatus(registering);
+  let accept: RoomAcceptance | undefined;
   if (
     kind === CHAT_ROOM_SPACE_KIND &&
     (status.decision !== "conflict" || status.admitted)
   ) {
-    acceptOfferedRoom(home, root);
+    accept = acceptRoom(home, root, { keepArchived: false })
+      ? "sent"
+      : "missing";
   }
 
   let listed = false;
@@ -128,7 +142,11 @@ export async function joinSocialSpaceOf(
     );
     listed = listing.status === "settled";
   }
-  return { decision: status.decision, listed };
+  return {
+    decision: status.decision,
+    listed,
+    ...(accept === undefined ? {} : { accept }),
+  };
 }
 
 /**
