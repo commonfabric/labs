@@ -43,8 +43,10 @@ const PATTERNS = fromFileUrl(new URL("../../../../patterns/", import.meta.url));
 
 /**
  * A Home reduced to the streams a join sends: `registerSharedSpace`, which
- * records each registration and returns `existing` for one titled
- * `Existing`, and, as `chatManager` says, a chat manager whose `accept`
+ * records each registration and returns `existing` for a space it has
+ * registered already or one titled `Existing`, a `conflict` over the profile
+ * that finds the space for one titled `Conflicted`, and a `conflict` that
+ * writes nothing for one titled `Refused`, and, as `chatManager` says, a chat manager whose `accept`
  * records each room accepted (`recording`), the one the Home is given as its
  * argument (`given`), or none (`none`).
  */
@@ -69,11 +71,17 @@ type Registration = {
 const registerSharedSpace = handler<
   Registration,
   { registered: Writable<Registration[]> },
-  { status: "registered" | "existing"; space: string }
+  | { status: "registered" | "existing"; space: string }
+  | { status: "conflict"; reason: string; space?: string; registration?: "existing" }
 >((event, { registered }) => {
+  const known = registered.get().some((each) => each.space === event.space);
   registered.push(event);
+  if (event.title === "Conflicted") {
+    return { status: "conflict", reason: "profile", space: event.space, registration: "existing" };
+  }
+  if (event.title === "Refused") return { status: "conflict", reason: "kind" };
   return {
-    status: event.title === "Existing" ? "existing" : "registered",
+    status: known || event.title === "Existing" ? "existing" : "registered",
     space: event.space,
   };
 });
@@ -480,7 +488,7 @@ describe("join-social-space", () => {
         rooms: [],
       });
       expect(joined).toEqual({
-        decision: "registered",
+        decision: "existing",
         listed: false,
         accept: "sent",
       });
@@ -514,6 +522,45 @@ describe("join-social-space", () => {
         expect.objectContaining({ space, kind: "fabrichat-room" }),
       ]);
       expect(await rosterOf(space)).toEqual([profileSpace]);
+    });
+
+    it("has the chat manager accept a room a conflict over the profile registered all the same", async () => {
+      const space = await socialSpace("fabrichat-room", "Conflicted");
+      const joinerHome = await home();
+
+      const joined = await joinSocialSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+        "fabrichat-room",
+      );
+
+      expect(joined).toEqual({
+        decision: "conflict",
+        registration: "existing",
+        listed: false,
+        accept: "sent",
+      });
+      expect(await recorded(joinerHome, "accepted")).toEqual([
+        { space, keepArchived: false },
+      ]);
+    });
+
+    it("has no chat manager accept a room whose registration conflict wrote nothing", async () => {
+      const space = await socialSpace("fabrichat-room", "Refused");
+      const joinerHome = await home();
+
+      const joined = await joinSocialSpaceOf(
+        runtime,
+        joinerHome,
+        joiner.did(),
+        space,
+        "fabrichat-room",
+      );
+
+      expect(joined).toEqual({ decision: "conflict", listed: false });
+      expect(await recorded(joinerHome, "accepted")).toEqual([]);
     });
 
     it("joins with no profile, registering and listing none, for an addressed profile whose space's root is another space's document", async () => {

@@ -982,7 +982,8 @@ names none (`joinSocialSpaceOf()` in
 `runtime/piece/src/ops/join-social-space.ts`): it vets the space as that kind,
 has Home register it with its title and the profile joined with, has Home's
 chat manager accept a room Home holds, newly, already, or with a registration
-result the worker cannot read yet, and adds the profile joined with to the
+result the worker cannot read yet, which includes a room a `conflict` over
+the profile registered all the same, and adds the profile joined with to the
 space's roster. That profile is the one the invitation is addressed to, or
 else the one Home's `#profile` puts first; with neither, no roster entry is
 written. A link has no sender to write the roster, as an offer's sender does,
@@ -995,8 +996,8 @@ room they archived is listed again. A Home whose chat manager has no `accept`
 leaves the room registered and unlisted, and the join reports that as its
 `accept` being `missing`, where it is `sent` for a room the manager was sent.
 The dialog opens the space and puts itself away once a join is done, except
-that a registration that failed, or an `accept` that is `missing`, is said
-in words, with the space offered to open.
+that a registration that failed, a `conflict` that registered nothing, or an
+`accept` that is `missing` is said in words, with the space offered to open.
 
 What the join does not do: a user with no Home is joined to nothing beyond the
 redemption, with no catalog entry and no roster entry; and an invitation that

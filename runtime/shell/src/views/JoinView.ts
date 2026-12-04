@@ -34,12 +34,15 @@ type SpaceJoin = Extract<SpaceInviteJoinResponse, { space: DID }>["joined"];
  * when it left nothing undone.
  */
 function shortfallOf(joined: SpaceJoin, noun: string): string | undefined {
-  if (joined?.decision === "registration-failed") {
+  if (joined === undefined || !("listed" in joined)) {
+    return joined?.decision === "registration-failed"
+      ? `You've joined this ${noun}, but it may not have been added to your spaces.`
+      : undefined;
+  }
+  if (joined.decision === "conflict" && joined.registration === undefined) {
     return `You've joined this ${noun}, but it couldn't be added to your spaces.`;
   }
-  if (
-    joined !== undefined && "accept" in joined && joined.accept === "missing"
-  ) {
+  if (joined.accept === "missing") {
     return `You've joined this ${noun}, but it couldn't be added to your chats.`;
   }
   return undefined;

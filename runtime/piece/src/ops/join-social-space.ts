@@ -37,9 +37,14 @@ import {
  *   handling failed, or its outcome was withheld from this runtime, so that
  *   whether it committed is not known, with what went wrong;
  * - `registered` or `existing`: Home's catalog holds the space, newly or
- *   already, or `conflict` when it refused to, as `registerSharedSpace`
- *   returned, or `sent` where its handling settled and its result is not
- *   readable here yet, as a served run's may not be when the call returns;
+ *   already, as `registerSharedSpace` returned, or `sent` where its handling
+ *   settled and its result is not readable here yet, as a served run's may
+ *   not be when the call returns;
+ * - `conflict`, as `registerSharedSpace` returned: with a `registration`
+ *   when the conflict was over the profile joined with and Home registered
+ *   the space all the same, newly or already, as `registration` says, and
+ *   without one when Home wrote nothing, so that its catalog does not hold
+ *   the space;
  *
  * and, beside a registration, whether the profile joined with was added to
  * the space's roster, which is `false` with no profile to add, and, for a
@@ -50,6 +55,7 @@ export type SocialSpaceJoin =
   | { decision: "registration-failed"; detail: string }
   | {
     decision: "registered" | "existing" | "conflict" | "sent";
+    registration?: "registered" | "existing";
     listed: boolean;
     accept?: RoomAcceptance;
   };
@@ -125,7 +131,7 @@ export async function joinSocialSpaceOf(
   let accept: RoomAcceptance | undefined;
   if (
     kind === CHAT_ROOM_SPACE_KIND &&
-    (status.decision !== "conflict" || status.admitted)
+    (status.decision !== "conflict" || status.registration !== undefined)
   ) {
     accept = acceptRoom(home, root, { keepArchived: false })
       ? "sent"
@@ -143,7 +149,7 @@ export async function joinSocialSpaceOf(
     listed = listing.status === "settled";
   }
   return {
-    decision: status.decision,
+    ...status,
     listed,
     ...(accept === undefined ? {} : { accept }),
   };
@@ -151,23 +157,24 @@ export async function joinSocialSpaceOf(
 
 /**
  * Helper for {@link joinSocialSpaceOf}, which returns what `call`, a settled
- * call of Home's `registerSharedSpace`, decided, and whether it admitted a
- * new entry, as the share intake reads a registration's result, or `sent`,
- * admitting it is not known whether, where the call returned no result that
- * says.
+ * call of Home's `registerSharedSpace`, decided, with, for a `conflict` over
+ * the profile, whether Home registered the space newly or found it, or
+ * `sent` where the call returned no result that says.
  */
 function registrationStatus(call: VerbCallSettled): {
   decision: "registered" | "existing" | "conflict" | "sent";
-  admitted?: boolean;
+  registration?: "registered" | "existing";
 } {
   const result = call.result;
   if (!isObjectNotArray(result)) return { decision: "sent" };
   const { status, registration } = result;
   if (status === "registered" || status === "existing") {
-    return { decision: status, admitted: status === "registered" };
+    return { decision: status };
   }
   if (status === "conflict") {
-    return { decision: "conflict", admitted: registration === "registered" };
+    return registration === "registered" || registration === "existing"
+      ? { decision: "conflict", registration }
+      : { decision: "conflict" };
   }
   return { decision: "sent" };
 }

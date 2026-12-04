@@ -333,7 +333,7 @@ describe("XJoinView", () => {
     expect(mounted.commands).toEqual([{ type: "close-join" }]);
   });
 
-  it("says a joined space couldn't be added to the user's spaces when its registration failed, and stays", async () => {
+  it("says a joined space may not have been added to the user's spaces when its registration failed, and stays", async () => {
     const mounted = await shown(
       {
         space,
@@ -353,9 +353,42 @@ describe("XJoinView", () => {
     );
 
     expect(markup).toContain(
-      "You've joined this Loom, but it couldn't be added to your spaces.",
+      "You've joined this Loom, but it may not have been added to your spaces.",
     );
     expect(mounted.navigations).toEqual([]);
+  });
+
+  it("says a joined space couldn't be added to the user's spaces when its registration conflict wrote nothing, and stays", async () => {
+    const mounted = await shown(roomPreview, 'id="join-accept"', {
+      space,
+      joined: { decision: "conflict", listed: true },
+    });
+
+    const markup = await mounted.until(
+      () => void click(mounted.view, "join-accept"),
+      (markup) => markup.includes('id="join-shortfall"'),
+    );
+
+    expect(markup).toContain(
+      "You've joined this chat, but it couldn't be added to your spaces.",
+    );
+    expect(mounted.navigations).toEqual([]);
+  });
+
+  it("opens the space when a conflict over the profile registered it all the same", async () => {
+    const { view, navigations } = await shown(roomPreview, 'id="join-accept"', {
+      space,
+      joined: {
+        decision: "conflict",
+        registration: "existing",
+        listed: true,
+        accept: "sent",
+      },
+    });
+
+    await click(view, "join-accept");
+
+    expect(navigations).toEqual([{ spaceDid: space }]);
   });
 
   it("says why a join was refused, and stays", async () => {
