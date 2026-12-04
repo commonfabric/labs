@@ -1214,9 +1214,10 @@ describe("a host bind's hidden names", () => {
       const lstat = (path: string) => {
         looked.push(path);
         const name = path.slice("/h/".length);
-        return path.startsWith("/h/") && reads(name)
-          ? { isSymlink: false, isDirectory: true, dev: 1, ino: 7 }
-          : undefined;
+        if (path.startsWith("/h/") && reads(name)) {
+          return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+        }
+        throw new Deno.errors.NotFound(path);
       };
       return { lstat, looked };
     };
@@ -1255,14 +1256,47 @@ describe("a host bind's hidden names", () => {
       );
     });
 
-    it("refuses a volume that ignores characters in names, as HFS+ does", () => {
+    it("refuses a volume that ignores characters in names: HFS+, exFAT and FAT", () => {
+      for (
+        const ignored of [
+          /\u200c/g, // HFS+, anywhere in a name
+          /^\uFEFF/, // exFAT on macOS, before a name
+          /\.+$/, // FAT on Linux, after a name
+          / +$/, // Windows over SMB, after a name
+        ]
+      ) {
+        assertThrows(
+          () =>
+            masksOn((name) =>
+              name.replace(ignored, "").toLowerCase() === ".git"
+            ),
+          Error,
+          "ignores some characters in names",
+          String(ignored),
+        );
+      }
+    });
+
+    it("refuses where a spelling cannot be read, or the host gives no inode", () => {
       assertThrows(
         () =>
-          masksOn((name) =>
-            name.replace(/\u200c/g, "").toLowerCase() === ".git"
+          hiddenPathMasksForTestingOnly((path) => {
+            if (path === "/h/.git") {
+              return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+            }
+            throw new Deno.errors.PermissionDenied(path);
+          }, [hidingGit("cabinet", "/h", "/file-cabinet")]),
+        Error,
+        "cannot tell whether /file-cabinet/.git, which a mount hides, exists at /h/",
+      );
+      assertThrows(
+        () =>
+          hiddenPathMasksForTestingOnly(
+            () => ({ isSymlink: false, isDirectory: true, dev: 1, ino: null }),
+            [hidingGit("cabinet", "/h", "/file-cabinet")],
           ),
         Error,
-        "ignores some characters in names",
+        "the host reports no inode for /h/.git",
       );
     });
 
@@ -1283,6 +1317,9 @@ describe("a host bind's hidden names", () => {
     try {
       const cabinet = join(parent, "cabinet");
       await Deno.mkdir(join(cabinet, ".git", "hooks"), { recursive: true });
+      // Another spelling of `.git`, a directory of its own where the volume
+      // does not fold the dotless i, as APFS and ext4 do not.
+      await Deno.mkdir(join(cabinet, ".g\u0131t", "sub"), { recursive: true });
       const hiding = hidingGit("cabinet", cabinet, "/file-cabinet");
       const bind = (
         name: string,
@@ -1305,6 +1342,10 @@ describe("a host bind's hidden names", () => {
           ],
           [
             bind("git", join(cabinet, ".git"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("spelt", join(cabinet, ".g\u0131t", "sub"), true),
             "which host bind cabinet hides: the sandbox would see it there",
           ],
           [

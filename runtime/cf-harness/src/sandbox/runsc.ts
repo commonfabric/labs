@@ -35,7 +35,7 @@ import {
   type RunscCfcResultSidecar,
 } from "./runsc-cfc-result.ts";
 import {
-  hiddenNameIgnoringProbe,
+  hiddenNameIgnoringProbes,
   hiddenNameSpellings,
   requireHiddenMountNames,
   spellsHiddenName,
@@ -1018,21 +1018,36 @@ export const resolveRunscSandboxConfig = (
       }
     }
   }
+  // The name right below `root` on the way to `path`, where `path` lies
+  // below `root`.
+  const nameBelow = (root: string, path: string): string | undefined => {
+    const rootNames = root.split("/").filter(Boolean);
+    const names = path.split("/").filter(Boolean);
+    return names.length > rootNames.length &&
+        rootNames.every((n, i) => comparable(n) === comparable(names[i]))
+      ? names[rootNames.length]
+      : undefined;
+  };
   // What a host bind hides must not be in reach through another mount: not
-  // as the root of a mount or anything inside one, which would show what it
-  // holds, and not inside a mount the sandbox may write, unless that mount
-  // hides it too. A read-only mount of a folder that holds it still shows it,
-  // read-only; hiding is there to keep a job from writing what the host
-  // runs, such as a `.git`.
+  // as the root of a mount or anything inside one, in any spelling of the
+  // name, which would show what it holds, and not inside a mount the sandbox
+  // may write, unless that mount hides it too. A read-only mount of a folder
+  // that holds it still shows it, read-only; hiding is there to keep a job
+  // from writing what the host runs, such as a `.git`.
   for (const hider of hostMounts) {
     for (const name of hider.hidden) {
       const hiddenPaths = hider.canonical.map((root) =>
         joinHostPath(root, name)
       );
       const given = joinHostPath(hider.hostPath, name);
+      const reachesIt = (path: string): boolean =>
+        hider.canonical.some((root) => {
+          const below = nameBelow(root, path);
+          return below !== undefined && spellsHiddenName(name, below);
+        });
       for (const other of hostMounts) {
         if (other === hider) continue;
-        if (other.canonical.some((root) => inside(root, hiddenPaths))) {
+        if (other.canonical.some(reachesIt)) {
           throw new Error(
             `the mount ${other.hostPath} lies inside ${given}, which ${hider.what} hides: the sandbox would see it there`,
           );
@@ -1244,20 +1259,10 @@ export type HiddenEntryInfo = Pick<
 >;
 
 /**
- * Reads what the host path `path` itself is, as `Deno.lstatSync()` reports
- * it, or `undefined` where there is nothing.
+ * Reads what the host path `path` itself is, as `Deno.lstatSync()` does,
+ * throwing `Deno.errors.NotFound` where there is nothing.
  */
-export type HiddenEntryLstat = (path: string) => HiddenEntryInfo | undefined;
-
-/** The {@link HiddenEntryLstat} that reads this host's filesystem. */
-const lstatHiddenEntry: HiddenEntryLstat = (path) => {
-  try {
-    return Deno.lstatSync(path);
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return undefined;
-    throw error;
-  }
-};
+export type HiddenEntryLstat = (path: string) => HiddenEntryInfo;
 
 /**
  * The masks that hide what `mounts` name hidden, from the host as `lstat`
@@ -1276,8 +1281,8 @@ const lstatHiddenEntry: HiddenEntryLstat = (path) => {
  * there. One that is anything but a directory, a link included, is
  * refused: a tmpfs covers only a directory, and runsc would follow a link
  * to mount somewhere else. So is one on a volume that ignores some
- * characters in names, as HFS+ does: such a name has more spellings than
- * masks can cover.
+ * characters in names, as HFS+ ignores zero-width ones and FAT a trailing
+ * dot: such a name has more spellings than masks can cover.
  *
  * Read when the container's spec is written, so it describes the host
  * then. A name the host makes later, while a session's container runs, is
@@ -1302,6 +1307,7 @@ const hiddenPathMasksThrough = (
         try {
           return lstat(spelt);
         } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return undefined;
           throw new Error(
             `cannot tell whether ${sandboxPath}, which a mount hides, exists at ${spelt}: ${
               describeFailure(error)
@@ -1328,9 +1334,11 @@ const hiddenPathMasksThrough = (
       const isEntry = (other: HiddenEntryInfo | undefined): boolean =>
         other !== undefined && other.dev === entry.dev &&
         other.ino === entry.ino;
-      if (isEntry(look(hiddenNameIgnoringProbe(name)))) {
+      if (
+        hiddenNameIgnoringProbes(name).some((probe) => isEntry(look(probe)))
+      ) {
         throw new Error(
-          `refusing to start a container: the volume under ${mount.hostPath} ignores some characters in names, as HFS+ does, so ${sandboxPath} has more spellings there than masks can cover; keep the mount on an APFS or a case-sensitive volume`,
+          `refusing to start a container: the volume under ${mount.hostPath} ignores some characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot, so ${sandboxPath} has more spellings there than masks can cover; keep the mount on an APFS or a case-sensitive volume`,
         );
       }
       return hiddenNameSpellings(name)
@@ -1344,8 +1352,8 @@ const hiddenPathMasksThrough = (
 /**
  * {@link hiddenPathMasksThrough} over the host `lstat` describes. A test
  * reaches through it volumes this host does not have: one that ignores
- * case, one that ignores characters. The suffix is there to keep it from
- * gaining any other caller.
+ * case, one that ignores characters, one that cannot be read. The suffix
+ * is there to keep it from gaining any other caller.
  */
 export const hiddenPathMasksForTestingOnly = hiddenPathMasksThrough;
 
@@ -1699,7 +1707,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
 
   /** See {@link hiddenPathMasksThrough}. */
   #hiddenPathMasks(): OciMount[] {
-    return hiddenPathMasksThrough(lstatHiddenEntry, this.#mounts());
+    return hiddenPathMasksThrough(Deno.lstatSync, this.#mounts());
   }
 
   #mounts(): Array<

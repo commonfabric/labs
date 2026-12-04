@@ -2807,16 +2807,16 @@ see, such as `.git`, each made of ASCII letters, digits, dots, underscores or
 dashes. Where one is a directory on the host, every spelling the host's volume
 reads as it (`.GIT` on a volume that ignores case) is covered by an empty
 read-only one. Where it is a file or a link, or the volume ignores some
-characters in names, as HFS+ does, every container is refused, so the job fails
-at its first command. A name that does not exist is left alone, so a writable
-mount lets a job create it. A narrowed request keeps a selected mount's hidden
-names. Mount names start with an alphanumeric character and contain only
-alphanumerics, dots, underscores, or dashes; names must be unique. Host paths
-resolve relative to the profile file's directory and must name existing non-root
-directories. Sandbox paths must be absolute and non-root. The runner uses
-cf-harness's mount validation when reading the profile file, so an invalid grant
-refuses startup. Fields must fit the harness's comma-separated grammar: no
-commas or surrounding whitespace.
+characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot,
+every container is refused, so the job fails at its first command. A name that
+does not exist is left alone, so a writable mount lets a job create it. A
+narrowed request keeps a selected mount's hidden names. Mount names start with
+an alphanumeric character and contain only alphanumerics, dots, underscores, or
+dashes; names must be unique. Host paths resolve relative to the profile file's
+directory and must name existing non-root directories. Sandbox paths must be
+absolute and non-root. The runner uses cf-harness's mount validation when
+reading the profile file, so an invalid grant refuses startup. Fields must fit
+the harness's comma-separated grammar: no commas or surrounding whitespace.
 
 A request may narrow that grant with `hostMounts: [{name, mode?}]`, selecting
 only profile mounts and optionally lowering `writable` to `readonly`. An omitted

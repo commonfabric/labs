@@ -99,12 +99,21 @@ export const spellsHiddenName = (name: string, component: string): boolean =>
   );
 
 /**
- * `name` with a zero-width non-joiner after its first character. A volume
- * that reads this as `name` ignores characters in names, and gives `name`
- * more spellings than masks can cover.
+ * Names a volume reads as `name` only if it ignores some characters in
+ * names, which gives `name` more spellings than masks can cover:
+ *
+ * - a zero-width non-joiner after its first character, which HFS+ ignores;
+ * - a byte-order mark before it, which exFAT on macOS drops;
+ * - a dot after it, which FAT on Linux drops, as exFAT there does by default
+ *   and Windows does over SMB;
+ * - a space after it, which Windows drops over SMB.
  */
-export const hiddenNameIgnoringProbe = (name: string): string =>
-  `${name.slice(0, 1)}\u200C${name.slice(1)}`;
+export const hiddenNameIgnoringProbes = (name: string): string[] => [
+  `${name.slice(0, 1)}\u200C${name.slice(1)}`,
+  `\uFEFF${name}`,
+  `${name}.`,
+  `${name} `,
+];
 
 /**
  * `names`, the names a host bind hides, once each is checked: a single name

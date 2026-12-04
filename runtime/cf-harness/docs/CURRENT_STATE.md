@@ -729,15 +729,18 @@ The current package provides:
   mount may hide names in its root (`hide=.git`): `runsc` covers each spelling
   the host's volume reads as one that is a directory (`.GIT` too where the
   volume ignores case) with an empty read-only `tmpfs`, refuses a container
-  where one is a file or a link or the volume ignores characters in names, and
-  leaves an absent one alone rather than create it on the host; no tool resolves
-  a path inside one in any spelling, and no other mount may contain one writable
-  or be inside one. What it leaves open: a job with a writable mount can create
-  an absent hidden name, or a `.git` in any folder below the root; a name the
-  host creates while a session's container runs is not masked in it, and gVisor
-  drops a mask when the host replaces the directory under it; a read-only mount
-  of a folder that holds a hidden name shows it. An embedder that runs git over
-  a writable mount should not trust what the folder's own configuration names;
+  where one is a file or a link or the volume ignores characters in names (HFS+,
+  FAT, exFAT), and leaves an absent one alone rather than create it on the host;
+  no tool resolves a path inside one in any spelling, and no other mount may
+  contain one writable or be inside one. What it leaves open: a job with a
+  writable mount can create an absent hidden name, or a `.git` in any folder
+  below the root; a name the host creates while a session's container runs is
+  not masked in it, and gVisor drops a mask when the host replaces the directory
+  under it; a read-only mount of a folder that holds a hidden name shows it;
+  without CFC, `view_image` reads on the host, following links, an image the
+  sandbox has just read, so a job whose session swaps it for a link in between
+  can see an image under a hidden name. An embedder that runs git over a
+  writable mount should not trust what the folder's own configuration names;
 - sandboxed shell, file, image, web-fetch, skills, edit/write, and delegation
   tools, over the direct `runsc` driver as a run names it or its platform
   defaults, with named `bash` sessions; see
