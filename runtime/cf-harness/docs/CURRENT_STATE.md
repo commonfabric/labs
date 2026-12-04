@@ -737,10 +737,8 @@ The current package provides:
   folder below the root; a name the host creates while a session's container
   runs is not masked in it, and gVisor drops a mask when the host replaces the
   directory under it; a read-only mount of a folder that holds a hidden name
-  shows it; without CFC, `view_image` reads on the host, following links, an
-  image the sandbox has just read, so a job whose session swaps it for a link in
-  between can see an image under a hidden name. An embedder that runs git over a
-  writable mount should not trust what the folder's own configuration names;
+  shows it. An embedder that runs git over a writable mount should not trust
+  what the folder's own configuration names;
 - sandboxed shell, file, image, web-fetch, skills, edit/write, and delegation
   tools, over the direct `runsc` driver as a run names it or its platform
   defaults, with named `bash` sessions; see
