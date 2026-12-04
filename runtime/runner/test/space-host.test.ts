@@ -278,6 +278,7 @@ describe("space-host", () => {
           expect(readPublishedMemoryUrl(value, new URL(api))).toEqual({
             refused: `${value} is plain HTTP on another machine, while ` +
               `${api}, which names it, is reached ${reached}`,
+            unprotected: true,
           });
         }
         for (const value of kept) {
@@ -312,6 +313,10 @@ describe("space-host", () => {
       ) {
         expect(readPublishedMemoryUrl(value, api)).toEqual(
           readMemoryUrl(value, api),
+        );
+        // A value refused for its form is not one refused as unprotected.
+        expect("unprotected" in readPublishedMemoryUrl(value, api)).toBe(
+          false,
         );
       }
     });

@@ -567,7 +567,7 @@ describe("deployment-meta", () => {
           );
         const refused = await settingsFrom(publishing);
         expect(refused.memoryHost).toBe(apiUrl);
-        expect(refused.memoryUrlRefused).toBe(
+        expect(refused.memoryUrlUnprotected).toBe(
           "http://192.0.2.10:8001 is plain HTTP on another machine, while " +
             "https://deployment.example, which names it, is reached under TLS",
         );
@@ -577,19 +577,31 @@ describe("deployment-meta", () => {
           "http://192.0.2.10:8001",
         );
 
+        // A published value that is not an origin at all is another matter:
+        // Memory stays on the API URL with its warning, as it always has,
+        // and it is not told as a memory URL less protected than the API.
+        for (const malformed of ["not a URL", "wss://router.example", 7]) {
+          const fellBack = await settingsFrom(() =>
+            Promise.resolve(metaResponse({ memoryUrl: malformed }))
+          );
+          expect(fellBack.memoryHost).toBe(apiUrl);
+          expect("memoryUrlUnprotected" in fellBack).toBe(false);
+        }
+        expect(warn.calls.length).toBe(4);
+
         // An API URL that is itself plain HTTP on another machine is followed.
         const followed = await settingsFrom(publishing, {
           apiUrl: new URL("http://192.0.2.20:8000/"),
         });
         expect(followed.memoryHost.href).toBe("http://192.0.2.10:8001/");
-        expect("memoryUrlRefused" in followed).toBe(false);
+        expect("memoryUrlUnprotected" in followed).toBe(false);
         // And a memory URL that is followed leaves no reason behind.
         const routed = await settingsFrom(() =>
           Promise.resolve(metaResponse({ memoryUrl: router }))
         );
         expect(routed.memoryHost.href).toBe(router);
-        expect("memoryUrlRefused" in routed).toBe(false);
-        expect(warn.calls.length).toBe(1);
+        expect("memoryUrlUnprotected" in routed).toBe(false);
+        expect(warn.calls.length).toBe(4);
       });
 
       it("returns the API URL with a warning naming where the redirect ended, and asks once, when a redirect left the API URL's deployment", async () => {

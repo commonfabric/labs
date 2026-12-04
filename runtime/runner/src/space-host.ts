@@ -292,6 +292,10 @@ export const protectedOnItsWay = (url: URL): boolean =>
  * `apiUrl` is itself plain HTTP on another machine, Memory was on that host
  * before a deployment could name another, and any origin it names is read.
  *
+ * A value refused for that is marked `unprotected`, apart from one refused
+ * for its form: a caller that falls back to `apiUrl` on a malformed value
+ * may still want to stop on this one.
+ *
  * A memory URL the embedder or the operator configures (an option, an
  * environment variable) is theirs to choose, and is read by
  * {@link readMemoryUrl}.
@@ -299,7 +303,9 @@ export const protectedOnItsWay = (url: URL): boolean =>
 export const readPublishedMemoryUrl = (
   value: unknown,
   apiUrl: URL,
-): { memoryUrl: URL | undefined } | { refused: string } => {
+):
+  | { memoryUrl: URL | undefined }
+  | { refused: string; unprotected?: true } => {
   const read = readMemoryUrl(value, apiUrl);
   if ("refused" in read) return read;
   const { memoryUrl } = read;
@@ -311,6 +317,7 @@ export const readPublishedMemoryUrl = (
     refused: `${memoryUrl.origin} is plain HTTP on another machine, while ` +
       `${apiUrl.origin}, which names it, is reached ` +
       (apiUrl.protocol === "https:" ? "under TLS" : "on this machine"),
+    unprotected: true,
   };
 };
 

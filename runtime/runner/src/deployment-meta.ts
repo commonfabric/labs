@@ -448,8 +448,8 @@ export function waitUnlessAborted(ms: number, signal: AbortSignal) {
  * - a value naming `apiUrl`'s own origin;
  * - a published value that is not an HTTP or HTTPS origin, or is one less
  *   protected on its way than `apiUrl` ({@link readPublishedMemoryUrl}),
- *   which is dropped with a warning, as a malformed flag is, and whose reason
- *   is returned as `refused`;
+ *   which is dropped with a warning, as a malformed flag is. The reason is
+ *   returned as `unprotected` for the second, and for no other;
  * - a server that said it has no document;
  * - a response a redirect brought from off the API URL's deployment, whatever
  *   it says: a login or canonical host would otherwise decide where Memory
@@ -466,7 +466,7 @@ export function waitUnlessAborted(ms: number, signal: AbortSignal) {
 function memoryUrlFromMeta(
   meta: DeploymentMeta,
   apiUrl: URL,
-): { memoryUrl?: URL; refused?: string } {
+): { memoryUrl?: URL; unprotected?: string } {
   const metaUrl = metaUrlOf(apiUrl);
   if (meta.redirectedOffOrigin !== undefined) {
     console.warn(
@@ -495,7 +495,7 @@ function memoryUrlFromMeta(
       `[deployment-meta] Ignoring server-published memoryUrl=` +
         debugStr`$quote${declared} — ${parsed.refused}.`,
     );
-    return { refused: parsed.refused };
+    return "unprotected" in parsed ? { unprotected: parsed.refused } : {};
   }
   return { memoryUrl: parsed.memoryUrl };
 }
@@ -667,13 +667,16 @@ export interface DeployedClientSettings {
   memoryHost: URL;
 
   /**
-   * Why the memory URL the deployment published was not followed, where it
-   * was refused ({@link readPublishedMemoryUrl}); `memoryHost` is then
-   * `apiUrl`. A deployment that routes Memory through the host it published
-   * may serve none on `apiUrl`, so a caller that must not report that as a
-   * failed connection reads this. Absent otherwise.
+   * Why the memory URL the deployment published was not followed, where
+   * that is because it is less protected on its way than `apiUrl`
+   * ({@link readPublishedMemoryUrl}); `memoryHost` is then `apiUrl`. A
+   * deployment that routes Memory through the host it published may serve
+   * none on `apiUrl`, so a caller that must not open Memory there, or
+   * report that as a failed connection, reads this. Absent otherwise: a
+   * published value that is malformed leaves Memory on `apiUrl` with its
+   * warning and nothing here, as it did before this rule.
    */
-  memoryUrlRefused?: string;
+  memoryUrlUnprotected?: string;
 }
 
 /**
@@ -744,9 +747,9 @@ export async function settingsForDeployedClient(
         env,
       ),
     memoryHost: memory.memoryUrl ?? params.apiUrl,
-    ...(memory.refused === undefined
+    ...(memory.unprotected === undefined
       ? {}
-      : { memoryUrlRefused: memory.refused }),
+      : { memoryUrlUnprotected: memory.unprotected }),
   };
 }
 
