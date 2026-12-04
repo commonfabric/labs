@@ -385,6 +385,31 @@ describe("margin", () => {
       expect(layout.classList.contains("has-margin")).toBe(false);
     });
 
+    it("leaves a child given to a named slot out of the margin, neither marking the layout nor moving it", async () => {
+      const { host, layout } = openMargin({ a: lineStart(5) });
+      const tip = child(host, 0, 20, "a");
+      tip.slot = "selection";
+      await settle();
+
+      expect(layout.classList.contains("has-margin")).toBe(false);
+      expect(shifts(tip)).toEqual([""]);
+    });
+
+    it("takes a child out of the margin when it is given to a named slot after it is placed, and back when the slot is cleared", async () => {
+      const { host, layout } = openMargin();
+      const note = child(host, 0, 20);
+      await settle();
+      expect(layout.classList.contains("has-margin")).toBe(true);
+
+      note.slot = "selection";
+      await settle();
+      expect(layout.classList.contains("has-margin")).toBe(false);
+
+      note.slot = "";
+      await settle();
+      expect(layout.classList.contains("has-margin")).toBe(true);
+    });
+
     it("moves each child that names an anchor beside the line its anchor is on, with the children after it", async () => {
       const { host } = openMargin({ a: lineStart(5), b: lineStart(12) });
       const header = child(host, 0, 30);

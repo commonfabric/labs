@@ -170,8 +170,8 @@ export class CFText extends BaseElement {
   ];
 
   override render() {
-    return html`
-      <slot></slot>
-    `;
+    // No white space around the slot: a host styled `white-space: pre-wrap`
+    // would draw it as a blank line above the text.
+    return html`<slot></slot>`;
   }
 }
