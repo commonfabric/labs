@@ -204,7 +204,7 @@ cell means none confirmed — check the component source before assuming.
 | `cf-slider` | Range input slider | `$value` |
 | `cf-space-create` | Label field + create button that creates a new space owned by the signed-in identity, with a random DID, and adds it to that identity's Home space list; fires `cf-space-created` with `{ did, label }`; the label is the entry's name | |
 | `cf-space-link` | Renders a space as a clickable navigation pill; opens the space by `spaceDid` when given, else by the legacy `spaceName` | |
-| `cf-submit-input` | Text field + submit button whose real (trusted) click carries the typed text as `event.target.value` with the surface's UI integrity, so it can authorize an owner-protected runtime write; prefer over `cf-message-input` when the submit gesture must be trusted | `$draft` |
+| `cf-submit-input` | Text field (or, with `multiline`, a textarea) + submit button whose real (trusted) click carries the typed text as `event.target.value` with the surface's UI integrity, so it can authorize an owner-protected runtime write; prefer over `cf-message-input` when the submit gesture must be trusted | `$draft` |
 | `cf-suggestions` | Draws the ranked suggestion cards anchored at one thing, at a fixed size; emits take and seen events for the host to bind (see [cf-suggestions](#cf-suggestions)) | `$items`, `$about` |
 | `cf-svg` | Renders SVG content from a string; safe for untrusted content, and anything that would run script is dropped | |
 | `cf-switch` | Toggle switch for binary on/off state | `$checked` |
@@ -241,6 +241,13 @@ Clicking the submit button or pressing Enter sends a trusted click to the host's
 `onClick` handler. Its `target.value` is the exact displayed text. Without a
 binding, the field clears after dispatching that click; `initialValue` can seed
 it once.
+
+With `multiline`, the field is a `<textarea>` showing `rows` lines (3 unless
+given). Enter then starts a new line, and only the button submits.
+
+The text the handler acts on is the text the click carries. A handler that reads
+it from a draft cell instead can run before the draft's latest write has
+reached the store, and act on an older draft.
 
 Bind `$draft` to a writable `{ value: string; revision: string }` cell to keep
 drafts across placements and let the caller decide when to clear them. The field

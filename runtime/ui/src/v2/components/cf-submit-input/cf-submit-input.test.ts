@@ -74,6 +74,8 @@ describe("CFSubmitInput", () => {
     expect(el.placeholder).toBe("");
     expect(el.buttonText).toBe("Submit");
     expect(el.inputId).toBe("");
+    expect(el.multiline).toBe(false);
+    expect(el.rows).toBe(3);
     expect(el.disabled).toBe(false);
     expect(el.initialValue).toBe("");
     expect(el.value).toBe("");
@@ -391,6 +393,40 @@ describe("CFSubmitInput", () => {
       await tick();
       expect(el.value).toBe("");
       expect(fakeInput.value).toBe("");
+    });
+  });
+
+  describe("multiline", () => {
+    /** The markup `render()` produces for the field, in its template's text. */
+    const fieldMarkup = (el: CFSubmitInput): string => {
+      const outer = internals(el).render() as { values: unknown[] };
+      const field = outer.values.find((value) =>
+        (value as { strings?: unknown })?.strings !== undefined
+      ) as { strings: readonly string[] };
+      return field.strings.join("");
+    };
+
+    it("renders a single-line input by default", () => {
+      const markup = fieldMarkup(new CFSubmitInput());
+      expect(markup).toContain("<input");
+      expect(markup).not.toContain("<textarea");
+    });
+
+    it("renders a textarea with `multiline`", () => {
+      const el = new CFSubmitInput();
+      el.multiline = true;
+      const markup = fieldMarkup(el);
+      expect(markup).toContain("<textarea");
+      expect(markup).not.toContain("<input");
+    });
+
+    it("carries a textarea's text, line breaks included, as `value`", () => {
+      const el = new CFSubmitInput();
+      el.multiline = true;
+      internals(el)._onInput(
+        { target: { value: "first line\nsecond line" } } as unknown as Event,
+      );
+      expect(el.value).toBe("first line\nsecond line");
     });
   });
 

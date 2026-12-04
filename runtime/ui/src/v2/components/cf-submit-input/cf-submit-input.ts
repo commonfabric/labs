@@ -42,11 +42,16 @@ export interface SubmitInputDraft {
  * clears only the matching revision after accepting the send. The controller
  * keeps pending local input visible over stale bound-state deliveries.
  *
- * Pressing Enter in the field submits as well. The field sits inside a `<form>`
- * holding a hidden native submit button, so Enter triggers the browser's
- * implicit form submission: the user agent fires a trusted click on that submit
- * button, which bubbles to the host exactly like the visible button's click and
- * carries the same `event.target.value` and UI integrity. A scripted
+ * With `multiline`, the field is a `<textarea>`, for text that runs to several
+ * lines. Its click carries the text exactly as a single-line field's does.
+ *
+ * Pressing Enter in a single-line field submits as well. In a multiline field
+ * Enter starts a new line, and only the button submits. The field sits inside
+ * a `<form>` holding a hidden native submit button, so Enter in a single-line
+ * field triggers the browser's implicit form submission: the user agent fires
+ * a trusted click on that submit button, which bubbles to the host exactly like
+ * the visible button's click and carries the same `event.target.value` and UI
+ * integrity. A scripted
  * `button.click()` would be `isTrusted: false` and carry no integrity, so the
  * keyboard path relies on the browser's own gesture rather than synthesizing
  * one. The form's native submission is cancelled so the page does not navigate.
@@ -62,8 +67,11 @@ export interface SubmitInputDraft {
  *
  * @attr {string} placeholder - Placeholder text for the field
  * @attr {string} button-text - Text for the submit button (default: "Submit")
- * @attr {string} input-id - id forwarded to the inner <input> so callers/tests
+ * @attr {string} input-id - id forwarded to the inner field so callers/tests
  *   can target the field directly
+ * @attr {boolean} multiline - Whether the field is a `<textarea>` rather than a
+ *   single-line `<input>`
+ * @attr {number} rows - Visible lines of a multiline field (default: 3)
  * @attr {boolean} disabled - Whether the field and button are disabled
  * @attr {string} initial-value - Optional one-time seed for an unbound field
  * @attr {string} value - Live field text; read on the host as
@@ -85,7 +93,12 @@ export class CFSubmitInput extends BaseElement {
         align-items: stretch;
       }
 
-      input {
+      :host([multiline]) .container {
+        align-items: end;
+      }
+
+      input,
+      textarea {
         width: 100%;
         box-sizing: border-box;
         font: inherit;
@@ -96,7 +109,12 @@ export class CFSubmitInput extends BaseElement {
         color: var(--cf-theme-color-text, inherit);
       }
 
-      input:focus {
+      textarea {
+        resize: vertical;
+      }
+
+      input:focus,
+      textarea:focus {
         outline: 2px solid var(--cf-theme-color-accent, #0a7);
         outline-offset: -1px;
       }
@@ -111,6 +129,8 @@ export class CFSubmitInput extends BaseElement {
     placeholder: { type: String },
     buttonText: { type: String, attribute: "button-text" },
     inputId: { type: String, attribute: "input-id" },
+    multiline: { type: Boolean, reflect: true },
+    rows: { type: Number },
     disabled: { type: Boolean, reflect: true },
     initialValue: { type: String, attribute: "initial-value" },
     value: { type: String },
@@ -120,6 +140,13 @@ export class CFSubmitInput extends BaseElement {
   declare placeholder: string;
   declare buttonText: string;
   declare inputId: string;
+
+  /** Whether the field is a `<textarea>` rather than a single-line `<input>`. */
+  declare multiline: boolean;
+
+  /** Visible lines of a multiline field. */
+  declare rows: number;
+
   declare disabled: boolean;
 
   /**
@@ -146,6 +173,8 @@ export class CFSubmitInput extends BaseElement {
     this.placeholder = "";
     this.buttonText = "Submit";
     this.inputId = "";
+    this.multiline = false;
+    this.rows = 3;
     this.disabled = false;
     this.initialValue = "";
     this.value = "";
@@ -190,15 +219,22 @@ export class CFSubmitInput extends BaseElement {
     }
   }
 
-  private get _input(): HTMLInputElement | null | undefined {
-    return this.shadowRoot?.querySelector("input");
+  private get _input():
+    | HTMLInputElement
+    | HTMLTextAreaElement
+    | null
+    | undefined {
+    return this.shadowRoot?.querySelector<
+      HTMLInputElement | HTMLTextAreaElement
+    >("input, textarea");
   }
 
   private _onInput(event: Event) {
     // Typing takes the field over: an `initialValue` arriving later must not
     // replace it.
     this._seeded = true;
-    this.value = (event.target as HTMLInputElement).value;
+    this.value = (event.target as HTMLInputElement | HTMLTextAreaElement)
+      .value;
     if (this.draft !== undefined) {
       const revision = crypto.randomUUID();
       this.setAttribute("data-draft-revision", revision);
@@ -287,15 +323,29 @@ export class CFSubmitInput extends BaseElement {
     return html`
       <form @submit="${this._onFormSubmit}" @click="${this._onClick}">
         <div class="container">
-          <input
-            id="${this.inputId}"
-            type="text"
-            .value="${this.value}"
-            placeholder="${this.placeholder}"
-            ?disabled="${this.disabled}"
-            @input="${this._onInput}"
-            part="input"
-          />
+          ${this.multiline
+            ? html`
+              <textarea
+                id="${this.inputId}"
+                rows="${this.rows}"
+                .value="${this.value}"
+                placeholder="${this.placeholder}"
+                ?disabled="${this.disabled}"
+                @input="${this._onInput}"
+                part="input"
+              ></textarea>
+            `
+            : html`
+              <input
+                id="${this.inputId}"
+                type="text"
+                .value="${this.value}"
+                placeholder="${this.placeholder}"
+                ?disabled="${this.disabled}"
+                @input="${this._onInput}"
+                part="input"
+              />
+            `}
           <cf-button
             data-cf-button
             type="button"
