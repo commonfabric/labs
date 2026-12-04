@@ -2800,9 +2800,13 @@ location in the task's prompt slot. The workspace must have that name free.
 Follow-up messages arrive inline in the same conversation and workspace.
 
 A profile may grant `hostMounts`, a list of
-`{name, hostPath, sandboxPath, mode}` objects. Each names an existing host
-directory mounted into the job's sandbox, with `mode: "readonly"` or
-`"writable"`. Names start with an alphanumeric character and contain only
+`{name, hostPath, sandboxPath, mode, hidden?}` objects. Each names an existing
+host directory mounted into the job's sandbox, with `mode: "readonly"` or
+`"writable"`. `hidden` lists names in the directory's root the sandbox does not
+see, such as `.git`: each that is a directory on the host is covered by an empty
+read-only one, a file or link there refuses the job's commands, and a name that
+does not exist is left alone, so a writable mount lets a job create it. A
+narrowed request keeps a selected mount's hidden names. Names start with an alphanumeric character and contain only
 alphanumerics, dots, underscores, or dashes; names must be unique. Host paths
 resolve relative to the profile file's directory and must name existing non-root
 directories. Sandbox paths must be absolute and non-root. The runner uses

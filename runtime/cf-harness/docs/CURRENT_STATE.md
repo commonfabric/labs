@@ -725,7 +725,11 @@ The current package provides:
   parser leaves of a value starting with `-` written as a separate word;
 - persistent provider configuration and structured config/auth control, with
   durable bounded Codex refresh health;
-- workspace, Fabric, and explicit host mounts with path containment;
+- workspace, Fabric, and explicit host mounts with path containment; a host
+  mount may hide names in its root (`hide=.git`): `runsc` covers each that is
+  a directory on the host with an empty read-only `tmpfs`, refuses a container
+  where one is a file or a link, and leaves an absent one alone rather than
+  create it on the host, and no tool resolves a path inside one;
 - sandboxed shell, file, image, web-fetch, skills, edit/write, and delegation
   tools, over the direct `runsc` driver as a run names it or its platform
   defaults, with named `bash` sessions; see

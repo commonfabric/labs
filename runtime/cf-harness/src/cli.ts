@@ -835,7 +835,7 @@ Options:
                                 under their sharing setting, once they use it
   --no-pattern-index-publish    Read the pattern index without contributing to it: a
                                 pattern the model authors and runs is not published back
-  --host-mount <spec>           Extra host bind mount (repeatable: name=<id>,source=<host>,target=<sandbox>,mode=readonly|writable)
+  --host-mount <spec>           Extra host bind mount (repeatable: name=<id>,source=<host>,target=<sandbox>,mode=readonly|writable, and hide=<name> per name in its root the sandbox does not see)
   --max-model-turns <n>         Maximum model turns before aborting (default 32)
   --print-transcript            Print the final transcript JSON after the response
   --describe-capabilities       Print machine-readable capability JSON and exit
@@ -1315,6 +1315,7 @@ interface CfHarnessAllowedHostRoot {
   sandboxPath: string;
   readOnly: boolean;
   name?: string;
+  hidden?: readonly string[];
 }
 
 const createAllowedHostRoots = (
@@ -1331,6 +1332,7 @@ const createAllowedHostRoots = (
     sandboxPath: mount.sandboxPath,
     readOnly: mount.mode === "readonly",
     name: mount.name,
+    ...(mount.hidden !== undefined ? { hidden: mount.hidden } : {}),
   })),
 ];
 
@@ -1384,6 +1386,12 @@ const resolvePathWithinAllowedHostRoots = (
   }
   if (options.requireWritable && root.readOnly) {
     throw new Error(`${flagName} must be inside a writable host mount`);
+  }
+  const hidden = relative(root.hostPath, hostPath).split(/[\\/]/)[0];
+  if (root.hidden?.includes(hidden)) {
+    throw new Error(
+      `${flagName} must not be inside ${hidden}, which host mount ${root.name} hides`,
+    );
   }
   return {
     hostPath,
@@ -2745,7 +2753,13 @@ const appendHostMountInstructions = (
   }
   lines.push("- Additional host mounts are available in the sandbox:");
   for (const mount of hostMounts) {
-    lines.push(`  - ${mount.sandboxPath}: ${mount.mode} (${mount.name})`);
+    lines.push(
+      `  - ${mount.sandboxPath}: ${mount.mode} (${mount.name})${
+        mount.hidden !== undefined
+          ? `; hidden, so not readable or writable: ${mount.hidden.join(", ")}`
+          : ""
+      }`,
+    );
   }
 };
 

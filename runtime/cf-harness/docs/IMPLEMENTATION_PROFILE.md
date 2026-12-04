@@ -67,7 +67,8 @@ The four §18.2.7 obligations that are this package's:
 
 - **Which mounts are CFC-mediated, rootfs, scratch, or out of scope.** Mounts
   are classified as `workspace`, `fabric-fuse`, or `host-bind` and recorded per
-  run with host path, sandbox path, read-only flag, and mode. That inventory is
+  run with host path, sandbox path, read-only flag, mode, and the names a host
+  bind hides. That inventory is
   published and does not carry §18.2.7's classification; no mount carries a
   measured image or rootfs digest.
 - **Where the opaque-handle store and label store live.** The handle table is

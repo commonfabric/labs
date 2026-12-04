@@ -352,3 +352,80 @@ test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mo
     await Deno.remove(cabinet, { recursive: true });
   }
 });
+
+test("CfHarnessEngine's file tools refuse a path a host mount hides, and start no container for it", async () => {
+  // The host-backed mapping (view_image) and the tools that run a shell in
+  // the sandbox (read_file, write_file, edit_file) resolve the path first; a
+  // hidden one is refused there, before a host path or a container exists.
+  const workspace = await Deno.makeTempDir({ prefix: "cf-runsc-workspace-" });
+  const cabinet = await Deno.makeTempDir({ prefix: "cf-runsc-cabinet-" });
+  try {
+    await Deno.mkdir(join(cabinet, ".git"));
+    await Deno.writeFile(join(cabinet, ".git", "pixel.png"), ONE_PIXEL_PNG);
+    await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+    const runner = new RecordingRunner();
+    const engine = new CfHarnessEngine({
+      runId: "run-hidden-mount-paths",
+      workspaceHostPath: workspace,
+      sandboxRuntimeKind: "runsc",
+      sandboxRunscBinary: "/opt/runsc",
+      sandboxRootfs: "/images/kitchensink",
+      cfcEnforcementMode: "observe",
+      additionalMounts: [{
+        kind: "host-bind",
+        name: "cabinet",
+        hostPath: cabinet,
+        sandboxPath: "/file-cabinet",
+        readOnly: false,
+        hidden: [".git"],
+      }],
+      processRunner: runner,
+    });
+    try {
+      const config = "/file-cabinet/.git/config";
+      const calls = {
+        view_image: () =>
+          engine.invokeBuiltinTool("view_image", {
+            path: "/file-cabinet/.git/pixel.png",
+          }),
+        read_file: () =>
+          engine.invokeBuiltinTool("read_file", { path: config }),
+        write_file: () =>
+          engine.invokeBuiltinTool("write_file", {
+            path: config,
+            content: "[core]\n\tfsmonitor = touch /tmp/owned\n",
+          }),
+        edit_file: () =>
+          engine.invokeBuiltinTool("edit_file", {
+            path: config,
+            edits: [{
+              oldText: "[core]",
+              newText: "[core]\n\tfsmonitor = touch /tmp/owned",
+            }],
+          }),
+      };
+      // The run's capability probe starts a container of its own, once.
+      await engine.ensureDiagnosticsInitialized();
+      const probes = runscRunCommandLines(runner).length;
+      for (const [tool, call] of Object.entries(calls)) {
+        const { output } = await call();
+        const detail = "error" in output ? output.error?.detail : undefined;
+        assertEquals(
+          detail?.includes("path is hidden from the sandbox"),
+          true,
+          `${tool}: ${JSON.stringify(output)}`,
+        );
+      }
+      assertEquals(runscRunCommandLines(runner).length, probes);
+      assertEquals(
+        await Deno.readTextFile(join(cabinet, ".git", "config")),
+        "[core]\n",
+      );
+    } finally {
+      await engine.completeRun("assistant_completed");
+    }
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+    await Deno.remove(cabinet, { recursive: true });
+  }
+});
