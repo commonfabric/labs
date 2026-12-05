@@ -40,26 +40,35 @@
  * an earlier one; a session that could revert could discard a person's change
  * without them asking, and what it would buy is a button that already exists.
  *
+ * A revision names the files it changes, and the program it writes is the
+ * piece's current source tree with those files written into it, assembled
+ * from the entry as `cf piece setsrc` assembles a directory — the rule
+ * `revisedPieceSourceProgram` states. A file the revision does not name stays
+ * as it is, so a pattern of many modules is revised by sending the ones that
+ * change.
+ *
  * A binary media file in the source — an image, a font, a sound — is stored
  * as a base64 `data:` URL (`@commonfabric/text/data-file`). The read leaves
  * each such file out and lists it by name, media type, and size, and a
- * revision carries every one over from the current source unchanged. So
- * those bytes never reach the model's context, and a revision cannot drop or
- * corrupt one. A revision sends only the entry's source, so it carries a text
- * data file over unchanged too.
+ * revision cannot write one, so those bytes never reach the model's context
+ * and a revision cannot corrupt one.
  */
 
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { pieceId } from "@commonfabric/piece";
 import {
+  assertSourceFileName,
   type PatternCompatibilityReport,
   type PatternUpdateReceipt,
   type PieceController,
   type PiecesController,
   PieceSourceChangedError,
+  type PieceSourceFileChange,
   type PieceSourceState,
   readPieceSourceState,
+  type RevisedPieceSource,
+  revisedPieceSourceProgram,
 } from "@commonfabric/piece/ops";
 import {
   type Cell,
@@ -89,6 +98,7 @@ import {
   type HarnessForeignSpaces,
 } from "../foreign-spaces.ts";
 import { scrubBareFabricIdentifiers } from "../fabric-identifier-scrub.ts";
+import { applyEdits, type EditFileTextEdit } from "./edit-file.ts";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
@@ -187,7 +197,18 @@ export type ReadPieceSourceToolOutput =
 
 export interface RevisePieceToolInput {
   token: string;
-  sourceText: string;
+
+  /** The new contents of the entry file: one change, naming the entry. */
+  sourceText?: string;
+
+  /** The files the revision changes, each named as the read lists it. */
+  files?: RevisePieceFileInput[];
+
+  /**
+   * The revision the change was written against. Required, on a piece whose
+   * source has a revision, when the source has a code module this revision
+   * does not replace.
+   */
   expectedRevisionId?: string;
 
   /**
@@ -200,11 +221,24 @@ export interface RevisePieceToolInput {
   hashtags?: readonly string[];
 }
 
+/**
+ * One file `revise_piece` changes: its complete new `contents`, or `edits`
+ * applied to what it holds now, as `edit_file` applies them.
+ */
+export interface RevisePieceFileInput {
+  name: string;
+  contents?: string;
+  edits?: EditFileTextEdit[];
+}
+
 export interface RevisePieceToolSuccessOutput {
   outputId: string;
   status: "ok";
 
-  /** The revision the accepted setup transaction appended. */
+  /**
+   * The revision the accepted setup transaction appended, which a further
+   * revision passes as its `expectedRevisionId`.
+   */
   revisionId: string;
 
   /** Reference to the revised piece's result cell. */
@@ -212,6 +246,12 @@ export interface RevisePieceToolSuccessOutput {
 
   /** The origin this update detached, when the piece was following one. */
   detachedOrigin?: string;
+
+  /**
+   * Files of the previous source the revision left out, because nothing the
+   * entry reaches imports or reads them any more.
+   */
+  droppedFiles?: string[];
 
   /**
    * Set when the source update committed but the refresh of the running
@@ -246,7 +286,7 @@ export const readPieceSourceToolDescriptor: HarnessToolDescriptor = {
   toolId: "read_piece_source",
   title: "Read Piece Source",
   description:
-    "Read the current authored source of a piece behind a handle token, so you can revise a piece that already exists rather than write a replacement blind. Returns the source files, their revision, an inputRef to the piece's bound arguments, where the source came from, and its CFC labels. Binary media files (images, fonts, sounds) are listed under omittedFiles by name, media type, and size rather than returned. revise_piece keeps every data file, binary or text, unchanged. Wire inputRef into run_pattern for a before/after check against the actual inputs; it is a reference, not their contents. Reading source puts this context under its labels. Pass sourceRevisionId back to revise_piece so a piece that moved in the meantime refuses the write. To run a revised copy as a new piece instead, pass this token as run_pattern's revises.",
+    "Read the current authored source of a piece behind a handle token, so you can revise a piece that already exists rather than write a replacement blind. files is the piece's whole source tree: entry is the module that runs, every other code module is one it imports, directly or not, and each name is the name revise_piece takes to change that file. Also returns the source's revision, an inputRef to the piece's bound arguments, where the source came from, and its CFC labels. Binary media files (images, fonts, sounds) are listed under omittedFiles by name, media type, and size rather than returned; revise_piece keeps them as they are. Wire inputRef into run_pattern for a before/after check against the actual inputs; it is a reference, not their contents. Reading source puts this context under its labels. Pass sourceRevisionId to revise_piece as expectedRevisionId so a piece that moved in the meantime refuses the write. To run a revised copy of a single-file piece as a new piece instead, pass this token as run_pattern's revises; run_pattern takes one file, so a piece of several modules cannot be tried as a copy before revise_piece applies a change to it.",
   effectClass: "read",
   inputSchema: {
     type: "object",
@@ -323,7 +363,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
   toolId: "revise_piece",
   title: "Revise Piece",
   description:
-    "Replace the source of a piece behind a handle token with a revised program, keeping the piece's data. The piece's data files, the binary ones read_piece_source lists under omittedFiles included, are carried over unchanged at the same paths, so the revised source reads them as the current one does; a piece whose source the space does not hold is refused. The candidate is checked against what the piece holds before it is applied — its argument and result schemas, the links it retains, and the CFC envelope on its argument — and a candidate that does not fit is refused with every reason at once rather than applied and left broken. Returns the new revision's id and a reference to the refreshed result, never source. Use it after read_piece_source when someone asks for a piece they already have to work differently; use run_pattern when there is no such piece. A change that needs a rehearsal against a copy of the space is refused, because that is a person's judgment to make and not this tool's.",
+    "Change the source of a piece behind a handle token, keeping the piece's data. Send only the files you change, each named as read_piece_source lists it; every other file stays as it is. The program is assembled from the entry by following imports, as cf piece setsrc assembles a directory: a module nothing imports any more is left out and listed in droppedFiles, a file you write that nothing imports is refused, a data file the source stops reading is left out too, and the binary files read_piece_source lists under omittedFiles are always kept as they are. A piece whose source the space does not hold is refused. The candidate is checked against what the piece holds before it is applied — its argument and result schemas, the links it retains, and the CFC envelope on its argument — and a candidate that does not fit is refused with every reason at once rather than applied and left broken. Returns the new revision's id, which is the expectedRevisionId for your next revision, and a reference to the refreshed result, never source. Use it after read_piece_source when someone asks for a piece they already have to work differently; use run_pattern when there is no such piece. A change that needs a rehearsal against a copy of the space is refused, because that is a person's judgment to make and not this tool's.",
   effectClass: "side-effect",
   inputSchema: {
     type: "object",
@@ -336,12 +376,43 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
       sourceText: {
         type: "string",
         description:
-          "The complete revised pattern source, written the way run_pattern's sourceText is.",
+          "The complete new contents of the entry file, written the way run_pattern's sourceText is: shorthand for one files entry naming the entry. Give sourceText, files, or both, but not a files entry for the entry as well.",
+      },
+      files: {
+        type: "array",
+        description:
+          "The files to change. Give each either contents, the complete file with nothing left out or abbreviated, or edits, exact replacements applied to what it holds now as edit_file applies them; prefer edits for a small change to a large file. A new module needs an import from a module the entry reaches.",
+        items: {
+          type: "object",
+          properties: {
+            name: {
+              type: "string",
+              description:
+                "The file's name exactly as read_piece_source lists it, such as /lib/util.ts; a new file's name in the same form.",
+            },
+            contents: { type: "string" },
+            edits: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  oldText: { type: "string", minLength: 1 },
+                  newText: { type: "string" },
+                  replaceAll: { type: "boolean" },
+                },
+                required: ["oldText", "newText"],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ["name"],
+          additionalProperties: false,
+        },
       },
       expectedRevisionId: {
         type: "string",
         description:
-          "The sourceRevisionId read_piece_source reported. Supplied, a piece that moved since that read refuses this write rather than taking it.",
+          "The sourceRevisionId read_piece_source reported, or the revisionId your last revise_piece returned. Required whenever the piece has a code module this revision does not replace, which is so for most files revisions and for sourceText on a piece of several modules. A piece that moved since then refuses this write rather than taking it.",
       },
       description: {
         type: "string",
@@ -355,7 +426,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
           "With description: words someone searching for this capability would type.",
       },
     },
-    required: ["token", "sourceText"],
+    required: ["token"],
     additionalProperties: false,
   },
   outputSchema: {
@@ -366,6 +437,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
       revisionId: { type: "string" },
       resultRef: { type: "string" },
       detachedOrigin: { type: "string" },
+      droppedFiles: { type: "array", items: { type: "string" } },
       refreshWarning: { type: "string" },
       message: { type: "string" },
     },
@@ -437,42 +509,99 @@ const withoutBinaryMedia = (
 };
 
 /**
- * The program a revision writes: `sourceText` as `main.tsx`, beside every
- * data file of `current`, the piece's current source, carried over unchanged.
- *
- * A revision sends only its source, so no caller can send a data file back:
- * not a binary media file, which `read_piece_source` leaves out, and not a
- * text one either. A data file is read by a path relative to the module
- * reading it, so `sourceText` is placed in the directory of the entry it
- * replaces, where each path the current source reads names the same file.
- * Code modules other than the entry are not carried over.
+ * The changes a `revise_piece` input names, against `current`, the piece's
+ * source: `sourceText` as the entry's contents, and each of `files` as its
+ * contents or as `edits` applied to the file it names. Throws, in words the
+ * model can act on, for an input that does not say one thing per file.
  */
-const revisedProgram = (
-  sourceText: string,
+const fileChanges = (
+  input: RevisePieceToolInput,
   current: PieceSourceState,
-): {
-  main: string;
-  files: { name: string; contents: string }[];
-  dataFiles?: string[];
-} => {
-  const entry = current.entry ?? "/main.tsx";
-  const main = `${entry.slice(0, entry.lastIndexOf("/"))}/main.tsx`;
-  // A binary media file is always data, whether or not the source lists it.
-  const data = new Set(current.dataFiles);
-  const carried = current.files.filter((file) =>
-    file.name !== main && (data.has(file.name) || isStoredAsDataUrl(file.name))
-  );
-  return {
-    main,
-    files: [
-      { name: main, contents: sourceText },
-      ...carried.map((file) => ({ ...file })),
-    ],
-    ...(carried.length === 0
-      ? {}
-      : { dataFiles: carried.map((file) => file.name) }),
-  };
+): PieceSourceFileChange[] => {
+  const changes: PieceSourceFileChange[] = [];
+  if (
+    typeof input.sourceText === "string" && input.sourceText.length > 0 &&
+    current.entry !== undefined
+  ) {
+    changes.push({ name: current.entry, contents: input.sourceText });
+  }
+  if (input.files !== undefined && !Array.isArray(input.files)) {
+    throw new Error("files must be an array of {name, contents or edits}");
+  }
+  for (const [index, file] of (input.files ?? []).entries()) {
+    const name = isRecord(file) && typeof file.name === "string"
+      ? file.name
+      : undefined;
+    if (name === undefined) {
+      throw new Error(`files[${index}] needs the name of the file it changes`);
+    }
+    if (changes.some((change) => change.name === name)) {
+      throw new Error(
+        name === current.entry && typeof input.sourceText === "string"
+          ? `"${name}" is the entry, which sourceText already changes; give the entry once`
+          : `"${name}" is named more than once in files`,
+      );
+    }
+    assertSourceFileName(name);
+    const hasContents = typeof file.contents === "string";
+    const hasEdits = Array.isArray(file.edits) && file.edits.length > 0;
+    if (hasContents === hasEdits) {
+      throw new Error(
+        `"${name}" needs exactly one of contents and a non-empty edits`,
+      );
+    }
+    if (hasContents) {
+      changes.push({ name, contents: file.contents! });
+      continue;
+    }
+    const held = current.files.find((source) => source.name === name);
+    if (held === undefined) {
+      throw new Error(
+        `"${name}" is not a file of the piece's source, so it has nothing to ` +
+          `edit; give a new file its contents`,
+      );
+    }
+    try {
+      changes.push({
+        name,
+        contents: applyEdits(held.contents, file.edits!).content,
+      });
+    } catch (error) {
+      throw new Error(
+        `the edits to "${name}" do not apply: ${describeFailure(error)}`,
+      );
+    }
+  }
+  return changes;
 };
+
+/**
+ * Whether `current` holds a code module the revision `input` does not write,
+ * which the revised program may then combine with what it does.
+ */
+const keepsUnwrittenCode = (
+  input: RevisePieceToolInput,
+  current: PieceSourceState,
+): boolean => {
+  const written = new Set<string>();
+  if (
+    typeof input.sourceText === "string" && input.sourceText.length > 0 &&
+    current.entry !== undefined
+  ) {
+    written.add(current.entry);
+  }
+  for (const file of Array.isArray(input.files) ? input.files : []) {
+    if (isRecord(file) && typeof file.name === "string") written.add(file.name);
+  }
+  const data = new Set(current.dataFiles);
+  return current.files.some((file) =>
+    !written.has(file.name) && !data.has(file.name) &&
+    !isStoredAsDataUrl(file.name)
+  );
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * The piece a handle token names, or the refusal that says why it names none.
@@ -708,7 +837,7 @@ const stageRevisedVersion = async (
   context: HarnessToolContext,
   input: RevisePieceToolInput,
   revision: {
-    program: ReturnType<typeof revisedProgram>;
+    program: RevisedPieceSource["program"];
     space: string;
     pieceId: string;
     identity: string;
@@ -784,8 +913,14 @@ export const revisePieceTool: HarnessToolDefinition<
     if (ref.length === 0) {
       return fail("revise_piece requires a token naming a piece");
     }
-    if (typeof input.sourceText !== "string" || input.sourceText.length === 0) {
-      return fail("revise_piece requires the revised sourceText");
+    // A files that is not a list is refused, by name, where it is read.
+    const hasFiles = input.files !== undefined &&
+      !(Array.isArray(input.files) && input.files.length === 0);
+    if (
+      !hasFiles &&
+      (typeof input.sourceText !== "string" || input.sourceText.length === 0)
+    ) {
+      return fail("revise_piece requires sourceText or files");
     }
     const session = await sessionPieces("revise_piece", context);
     if (!session.ok) return fail(session.message);
@@ -827,13 +962,32 @@ export const revisePieceTool: HarnessToolDefinition<
       );
     }
 
+    // A change applied to a tree with code it does not replace is only
+    // meaningful against the tree it was written for: applied to one that
+    // moved, it would combine with another writer's newer modules into a
+    // program nobody wrote. So such a revision states the revision it was
+    // written against. Replacing the whole of a single-module source needs
+    // no such statement, since nothing of another writer's survives it.
+    const expected = typeof input.expectedRevisionId === "string" &&
+        input.expectedRevisionId.length > 0
+      ? input.expectedRevisionId
+      : undefined;
+    if (
+      expected === undefined && current.currentRevisionId !== undefined &&
+      keepsUnwrittenCode(input, current)
+    ) {
+      return fail(
+        "revise_piece requires expectedRevisionId when the piece's source " +
+          "has modules the revision does not replace: pass the " +
+          "sourceRevisionId read_piece_source reported, or the revisionId " +
+          "your last revise_piece returned",
+      );
+    }
     // The caller's precondition, checked before anything is compiled: a
     // piece that moved since the read this revision was written against is a
     // different piece to revise, and saying so costs nothing here.
     if (
-      typeof input.expectedRevisionId === "string" &&
-      input.expectedRevisionId.length > 0 &&
-      current.currentRevisionId !== input.expectedRevisionId
+      expected !== undefined && current.currentRevisionId !== expected
     ) {
       return fail(
         "revise_piece refused: the piece has been revised since the " +
@@ -850,7 +1004,25 @@ export const revisePieceTool: HarnessToolDefinition<
           "piece, so the files a revision carries over from it cannot be read",
       );
     }
-    const program = revisedProgram(input.sourceText, current);
+    let revised: RevisedPieceSource;
+    try {
+      revised = await revisedPieceSourceProgram(
+        pieces.runtime,
+        current,
+        fileChanges(input, current),
+      );
+    } catch (error) {
+      return fail(
+        `revise_piece could not assemble the revision: ${
+          describeFailure(error)
+        }`,
+      );
+    }
+    const { program } = revised;
+    // The pattern the revision was assembled against is the one the write
+    // re-checks, so the tree the changes were applied to is the tree they
+    // replace.
+    const pinned = current.pattern ?? previousPattern;
 
     // Preflight, so an incompatible candidate is refused with every reason at
     // once rather than with whichever low-level assertion fires first. The
@@ -892,9 +1064,7 @@ export const revisePieceTool: HarnessToolDefinition<
         // The pin the write transaction re-checks: a concurrent writer
         // landing between the preflight above and this commit is refused by
         // name rather than silently written over.
-        ...(previousPattern === undefined
-          ? {}
-          : { expectedPattern: previousPattern }),
+        ...(pinned === undefined ? {} : { expectedPattern: pinned }),
       });
     } catch (error) {
       // A piece that moved under the pin is said by name and in this tool's
@@ -923,7 +1093,7 @@ export const revisePieceTool: HarnessToolDefinition<
       space: owner.getSpace(),
       pieceId: piece.id,
       identity: receipt.ref.identity,
-      previous: previousPattern?.identity,
+      previous: pinned?.identity,
     });
     return {
       outputId,
@@ -933,6 +1103,7 @@ export const revisePieceTool: HarnessToolDefinition<
       ...(receipt.detachedOrigin !== null
         ? { detachedOrigin: receipt.detachedOrigin }
         : {}),
+      ...(revised.dropped.length > 0 ? { droppedFiles: revised.dropped } : {}),
       ...(receipt.refresh.status === "failed"
         ? {
           refreshWarning: scrubBareFabricIdentifiers(receipt.refresh.warning),

@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import type { Program } from "@commonfabric/js-compiler";
+import { InMemoryProgram } from "@commonfabric/js-compiler/program";
 import {
   afterEach,
   beforeEach,
@@ -346,6 +347,31 @@ describe("Engine fabric imports", () => {
       ),
     ).rejects.toThrow(
       "fabric imports require a space context (options.fabricImports)",
+    );
+  });
+
+  it("resolves a program with a fabric import, leaving the import for the compile to mount", async () => {
+    const program = importerProgram(`cf:pattern:${"A".repeat(43)}`);
+
+    const resolved = await engine.resolve(
+      new InMemoryProgram("/main.tsx", {
+        "/main.tsx": program.files[0].contents,
+      }),
+    );
+
+    expect(resolved.main).toBe("/main.tsx");
+    expect(resolved.files).toEqual(program.files);
+  });
+
+  it("refuses to resolve a malformed fabric import, naming the module that imports it", async () => {
+    await expect(
+      engine.resolve(
+        new InMemoryProgram("/main.tsx", {
+          "/main.tsx": importerProgram("cf:module/x").files[0].contents,
+        }),
+      ),
+    ).rejects.toThrow(
+      `Cannot import "cf:module/x", imported by "/main.tsx": `,
     );
   });
 

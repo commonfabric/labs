@@ -168,6 +168,13 @@ export {
 } from "./piece-origin.ts";
 
 export {
+  assertSourceFileName,
+  type PieceSourceFileChange,
+  type RevisedPieceSource,
+  revisedPieceSourceProgram,
+} from "./source-revision.ts";
+
+export {
   assertPieceInputPath,
   PieceInputPathError,
 } from "./piece-input-path.ts";
