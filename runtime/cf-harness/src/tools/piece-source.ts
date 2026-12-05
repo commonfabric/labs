@@ -58,6 +58,7 @@ import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { pieceId } from "@commonfabric/piece";
 import {
+  assertSourceFileName,
   type PatternCompatibilityReport,
   type PatternUpdateReceipt,
   type PieceController,
@@ -204,8 +205,9 @@ export interface RevisePieceToolInput {
   files?: RevisePieceFileInput[];
 
   /**
-   * The revision the change was written against. Required with `files`, on a
-   * piece whose source has a revision.
+   * The revision the change was written against. Required, on a piece whose
+   * source has a revision, when the source has a code module this revision
+   * does not replace.
    */
   expectedRevisionId?: string;
 
@@ -284,7 +286,7 @@ export const readPieceSourceToolDescriptor: HarnessToolDescriptor = {
   toolId: "read_piece_source",
   title: "Read Piece Source",
   description:
-    "Read the current authored source of a piece behind a handle token, so you can revise a piece that already exists rather than write a replacement blind. files is the piece's whole source tree: entry is the module that runs, every other code module is one it imports, directly or not, and each name is the name revise_piece takes to change that file. Also returns the source's revision, an inputRef to the piece's bound arguments, where the source came from, and its CFC labels. Binary media files (images, fonts, sounds) are listed under omittedFiles by name, media type, and size rather than returned; revise_piece keeps them as they are. Wire inputRef into run_pattern for a before/after check against the actual inputs; it is a reference, not their contents. Reading source puts this context under its labels. Pass sourceRevisionId to revise_piece as expectedRevisionId so a piece that moved in the meantime refuses the write. To run a revised copy of a single-file piece as a new piece instead, pass this token as run_pattern's revises.",
+    "Read the current authored source of a piece behind a handle token, so you can revise a piece that already exists rather than write a replacement blind. files is the piece's whole source tree: entry is the module that runs, every other code module is one it imports, directly or not, and each name is the name revise_piece takes to change that file. Also returns the source's revision, an inputRef to the piece's bound arguments, where the source came from, and its CFC labels. Binary media files (images, fonts, sounds) are listed under omittedFiles by name, media type, and size rather than returned; revise_piece keeps them as they are. Wire inputRef into run_pattern for a before/after check against the actual inputs; it is a reference, not their contents. Reading source puts this context under its labels. Pass sourceRevisionId to revise_piece as expectedRevisionId so a piece that moved in the meantime refuses the write. To run a revised copy of a single-file piece as a new piece instead, pass this token as run_pattern's revises; run_pattern takes one file, so a piece of several modules cannot be tried as a copy before revise_piece applies a change to it.",
   effectClass: "read",
   inputSchema: {
     type: "object",
@@ -361,7 +363,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
   toolId: "revise_piece",
   title: "Revise Piece",
   description:
-    "Change the source of a piece behind a handle token, keeping the piece's data. Send only the files you change, each named as read_piece_source lists it; every other file stays as it is. The program is assembled from the entry by following imports, as cf piece setsrc assembles a directory: a module nothing imports any more is left out and listed in droppedFiles, a file you write that nothing imports is refused, and data files are kept, the binary ones read_piece_source lists under omittedFiles included. A piece whose source the space does not hold is refused. The candidate is checked against what the piece holds before it is applied — its argument and result schemas, the links it retains, and the CFC envelope on its argument — and a candidate that does not fit is refused with every reason at once rather than applied and left broken. Returns the new revision's id, which is the expectedRevisionId for your next revision, and a reference to the refreshed result, never source. Use it after read_piece_source when someone asks for a piece they already have to work differently; use run_pattern when there is no such piece. A change that needs a rehearsal against a copy of the space is refused, because that is a person's judgment to make and not this tool's.",
+    "Change the source of a piece behind a handle token, keeping the piece's data. Send only the files you change, each named as read_piece_source lists it; every other file stays as it is. The program is assembled from the entry by following imports, as cf piece setsrc assembles a directory: a module nothing imports any more is left out and listed in droppedFiles, a file you write that nothing imports is refused, a data file the source stops reading is left out too, and the binary files read_piece_source lists under omittedFiles are always kept as they are. A piece whose source the space does not hold is refused. The candidate is checked against what the piece holds before it is applied — its argument and result schemas, the links it retains, and the CFC envelope on its argument — and a candidate that does not fit is refused with every reason at once rather than applied and left broken. Returns the new revision's id, which is the expectedRevisionId for your next revision, and a reference to the refreshed result, never source. Use it after read_piece_source when someone asks for a piece they already have to work differently; use run_pattern when there is no such piece. A change that needs a rehearsal against a copy of the space is refused, because that is a person's judgment to make and not this tool's.",
   effectClass: "side-effect",
   inputSchema: {
     type: "object",
@@ -410,7 +412,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
       expectedRevisionId: {
         type: "string",
         description:
-          "The sourceRevisionId read_piece_source reported, or the revisionId your last revise_piece returned. Required with files. A piece that moved since then refuses this write rather than taking it.",
+          "The sourceRevisionId read_piece_source reported, or the revisionId your last revise_piece returned. Required whenever the piece has a module this revision does not replace, so with files, and with sourceText on a piece of several modules. A piece that moved since then refuses this write rather than taking it.",
       },
       description: {
         type: "string",
@@ -517,11 +519,14 @@ const fileChanges = (
   current: PieceSourceState,
 ): PieceSourceFileChange[] => {
   const changes: PieceSourceFileChange[] = [];
-  if (typeof input.sourceText === "string" && input.sourceText.length > 0) {
-    changes.push({
-      name: current.entry ?? "/main.tsx",
-      contents: input.sourceText,
-    });
+  if (
+    typeof input.sourceText === "string" && input.sourceText.length > 0 &&
+    current.entry !== undefined
+  ) {
+    changes.push({ name: current.entry, contents: input.sourceText });
+  }
+  if (input.files !== undefined && !Array.isArray(input.files)) {
+    throw new Error("files must be an array of {name, contents or edits}");
   }
   for (const [index, file] of (input.files ?? []).entries()) {
     const name = isRecord(file) && typeof file.name === "string"
@@ -537,11 +542,12 @@ const fileChanges = (
           : `"${name}" is named more than once in files`,
       );
     }
+    assertSourceFileName(name);
     const hasContents = typeof file.contents === "string";
-    const hasEdits = Array.isArray(file.edits);
+    const hasEdits = Array.isArray(file.edits) && file.edits.length > 0;
     if (hasContents === hasEdits) {
       throw new Error(
-        `"${name}" needs exactly one of contents and edits`,
+        `"${name}" needs exactly one of contents and a non-empty edits`,
       );
     }
     if (hasContents) {
@@ -567,6 +573,28 @@ const fileChanges = (
     }
   }
   return changes;
+};
+
+/**
+ * Whether `current` holds a code module the revision `input` does not write,
+ * which the revised program may then combine with what it does.
+ */
+const keepsUnwrittenCode = (
+  input: RevisePieceToolInput,
+  current: PieceSourceState,
+): boolean => {
+  const written = new Set<string>();
+  if (typeof input.sourceText === "string" && current.entry !== undefined) {
+    written.add(current.entry);
+  }
+  for (const file of Array.isArray(input.files) ? input.files : []) {
+    if (isRecord(file) && typeof file.name === "string") written.add(file.name);
+  }
+  const data = new Set(current.dataFiles);
+  return current.files.some((file) =>
+    !written.has(file.name) && !data.has(file.name) &&
+    !isStoredAsDataUrl(file.name)
+  );
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -882,7 +910,9 @@ export const revisePieceTool: HarnessToolDefinition<
     if (ref.length === 0) {
       return fail("revise_piece requires a token naming a piece");
     }
-    const hasFiles = Array.isArray(input.files) && input.files.length > 0;
+    // A files that is not a list is refused, by name, where it is read.
+    const hasFiles = input.files !== undefined &&
+      !(Array.isArray(input.files) && input.files.length === 0);
     if (
       !hasFiles &&
       (typeof input.sourceText !== "string" || input.sourceText.length === 0)
@@ -929,20 +959,23 @@ export const revisePieceTool: HarnessToolDefinition<
       );
     }
 
-    // A change to some files of a tree is only meaningful against the tree
-    // it was written for: applied to one that moved, it would combine with
-    // another writer's newer files into a program nobody wrote. So a revision
-    // naming files states the revision it was written against.
+    // A change applied to a tree with code it does not replace is only
+    // meaningful against the tree it was written for: applied to one that
+    // moved, it would combine with another writer's newer modules into a
+    // program nobody wrote. So such a revision states the revision it was
+    // written against. Replacing the whole of a single-module source needs
+    // no such statement, since nothing of another writer's survives it.
     const expected = typeof input.expectedRevisionId === "string" &&
         input.expectedRevisionId.length > 0
       ? input.expectedRevisionId
       : undefined;
     if (
-      hasFiles && expected === undefined &&
-      current.currentRevisionId !== undefined
+      expected === undefined && current.currentRevisionId !== undefined &&
+      keepsUnwrittenCode(input, current)
     ) {
       return fail(
-        "revise_piece requires expectedRevisionId with files: pass the " +
+        "revise_piece requires expectedRevisionId when the piece's source " +
+          "has modules the revision does not replace: pass the " +
           "sourceRevisionId read_piece_source reported, or the revisionId " +
           "your last revise_piece returned",
       );

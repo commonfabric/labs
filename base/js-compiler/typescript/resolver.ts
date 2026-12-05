@@ -8,8 +8,9 @@ export type UnresolvedModuleHandling =
 
     /**
      * Admits an identifier `identifiers` does not list, for a kind of module
-     * that something later in the pipeline supplies. It may throw to refuse
-     * one of that kind it can already tell is malformed.
+     * that something later in the pipeline supplies. It throws to refuse one
+     * of that kind it can already tell is malformed, and the refusal is
+     * reported naming the module that imported it.
      */
     accepts?: (identifier: string) => boolean;
   }
@@ -87,11 +88,19 @@ function isUnresolvedModuleOk(
     case "allow-all":
       return;
     case "allow": {
-      if (
-        config.identifiers.includes(identifier) || config.accepts?.(identifier)
-      ) {
-        return;
+      if (config.identifiers.includes(identifier)) return;
+      let accepted: boolean | undefined;
+      try {
+        accepted = config.accepts?.(identifier);
+      } catch (error) {
+        throw new Error(
+          `Cannot import "${identifier}", imported by "${importer.name}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          { cause: error },
+        );
       }
+      if (accepted) return;
     }
     /* falls through */
     case "deny":

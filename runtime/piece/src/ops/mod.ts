@@ -168,6 +168,7 @@ export {
 } from "./piece-origin.ts";
 
 export {
+  assertSourceFileName,
   type PieceSourceFileChange,
   type RevisedPieceSource,
   revisedPieceSourceProgram,

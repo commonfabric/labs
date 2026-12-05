@@ -1877,7 +1877,7 @@ export const buildSubagentSystemPrompt = (
         "Pass pattern source inline as the run_pattern `sourceText` argument. You have no write_file or edit_file; do not try to author patterns as workspace files.",
         ...(profileConfig.allowedToolIds.includes("revise_piece")
           ? [
-            "To change a piece you hold, read it with read_piece_source, then send revise_piece only the files you change, named as the read lists them; every other file stays as it is. Use edits for a small change to a large file, and pass the revision you last saw (the read's sourceRevisionId, or your last revise_piece's revisionId) as expectedRevisionId.",
+            "To change a piece you hold, read it with read_piece_source, then send revise_piece only the files you change, named as the read lists them; every other file stays as it is. Use edits for a small change to a large file, and pass the revision you last saw (the read's sourceRevisionId, or your last revise_piece's revisionId) as expectedRevisionId. A module nothing imports any more is left out: check droppedFiles in the result.",
           ]
           : []),
         PATTERN_SOURCE_GUIDANCE,

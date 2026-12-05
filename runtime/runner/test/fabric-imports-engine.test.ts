@@ -363,14 +363,16 @@ describe("Engine fabric imports", () => {
     expect(resolved.files).toEqual(program.files);
   });
 
-  it("refuses to resolve a malformed fabric import, naming why", async () => {
+  it("refuses to resolve a malformed fabric import, naming the module that imports it", async () => {
     await expect(
       engine.resolve(
         new InMemoryProgram("/main.tsx", {
           "/main.tsx": importerProgram("cf:module/x").files[0].contents,
         }),
       ),
-    ).rejects.toThrow("compiler-internal namespaces");
+    ).rejects.toThrow(
+      `Cannot import "cf:module/x", imported by "/main.tsx": `,
+    );
   });
 
   it("rejects unpinned fabric imports unless explicitly allowed", async () => {

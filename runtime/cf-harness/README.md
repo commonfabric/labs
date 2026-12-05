@@ -3552,18 +3552,24 @@ revision writes that nothing imports is refused, since writing it would change
 nothing; and a data file the source reads is attached because the source reads
 it. A data file the source cannot name, which `setsrc` takes as a `--datafile`,
 is carried over. The entry keeps its name, the piece keeps the export it runs,
-and its source roots stay roots. A revision naming `files` states the revision
-it was written against as `expectedRevisionId`, since a change to some files of
-a tree that has since moved would combine with another writer's newer files; the
-`revisionId` it returns is the one the next revision names.
+and its source roots stay roots. A revision of a source with a module it does
+not replace — any revision naming `files`, and `sourceText` on a piece of
+several modules — states the revision it was written against as
+`expectedRevisionId`, since a change applied to a tree that has since moved
+would combine with another writer's newer modules; the `revisionId` it returns
+is the one the next revision names. `run_pattern` takes a single file, so a
+revision to a piece of several modules cannot be tried as a copy before it is
+applied.
 
 A binary media file in a piece's source, an image, a font or a sound, is stored
 as a base64 `data:` URL, and neither tool passes one through the model. The read
 leaves each out of `files` and lists it under `omittedFiles` by name, media type
-and size in bytes, with the reason, and a revision cannot write one, so it keeps
-each as the source holds it. The read refuses a source whose binary file does
-not hold a `data:` URL of its media type, as `cf piece getsrc` does, and both
-tools refuse a piece whose authored source the space does not hold.
+and size in bytes, with the reason. A revision cannot write one, and since its
+caller could never restore one either, it keeps each as the source holds it,
+whether or not the revised source still reads it. The read refuses a source
+whose binary file does not hold a `data:` URL of its media type, as
+`cf piece getsrc` does, and both tools refuse a piece whose authored source the
+space does not hold.
 
 For a classifier or filter change, the child is instructed to evaluate the old
 and new predicates over the same bounded sample before applying the revision.

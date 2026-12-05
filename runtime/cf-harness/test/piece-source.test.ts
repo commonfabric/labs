@@ -536,7 +536,7 @@ describe("piece-source", () => {
       expect(after.dataFiles).toEqual(["/glaze.png", "/note.txt"]);
     });
 
-    it("writes the revision in the directory of the entry it replaces, where the paths the source reads resolve as they did", async () => {
+    it("writes sourceText under the entry's own name, where the paths the source reads resolve as they did", async () => {
       const engine = createEngine();
       const { cell, token } = await createGlazePiece("/donuts/main.tsx");
 
@@ -684,12 +684,13 @@ describe("piece-source", () => {
 
     it("keeps the modules the entry still imports when given only sourceText", async () => {
       const engine = createEngine();
-      const { cell, token } = await createCalendarPiece(engine);
+      const { cell, token, revision } = await createCalendarPiece(engine);
       const entry = calendarEntry().replace("n * FACTOR", "(n + 1) * FACTOR");
 
       const output = (await engine.invokeBuiltinTool("revise_piece", {
         token,
         sourceText: entry,
+        expectedRevisionId: revision,
       })).output as RevisePieceToolSuccessOutput;
 
       expect(output.status).toBe("ok");
@@ -777,6 +778,40 @@ describe("piece-source", () => {
 
       expect(output.status).toBe("error");
       expect(output.message).toContain("expectedRevisionId");
+    });
+
+    it("refuses sourceText without the revision it was written against when the piece has other modules", async () => {
+      // The other modules survive the new entry, so another writer's change
+      // to them since the read would be combined with it.
+
+      const engine = createEngine();
+      const { token } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: calendarEntry(),
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain("expectedRevisionId");
+    });
+
+    it("refuses files that is not a list, saying what it wants", async () => {
+      const engine = createEngine();
+      const { token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        // A model can send any shape; the schema is advice to it.
+        files: {
+          name: "/app/lib/factor.ts",
+          contents: factorModule(3),
+        } as never,
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain("files must be an array");
     });
 
     it("refuses a revision written against a revision the piece has moved past, leaving the source where it was", async () => {

@@ -16,6 +16,12 @@
  * about those and `setsrc` takes each as a `--datafile`. A revision here
  * carries each such file of the current source over itself, since its tree is
  * the current source and nothing else records them.
+ *
+ * A binary media file is the other exception. A person running `setsrc` has
+ * its bytes on disk, but the caller of a revision has none: the source holds
+ * it as a `data:` URL that is never shown, and a revision cannot write one. So
+ * a revision neither writes nor drops one, and each is carried over as the
+ * source holds it, read or not.
  */
 
 import { InMemoryProgram } from "@commonfabric/js-compiler/program";
@@ -91,21 +97,13 @@ export async function revisedPieceSourceProgram(
       { sourceRoots },
     );
 
-  // The data files the current source cannot name: those it carries that
-  // resolving it again does not attach.
-  const declared = current.dataFiles === undefined ||
-      current.dataFiles.length === 0
-    ? new Set<string>()
-    : new Set((await resolve(base)).dataFiles ?? []);
-  const undeclared = (current.dataFiles ?? []).filter((name) =>
-    !declared.has(name)
-  );
+  const carried = await carriedDataFiles(current, () => resolve(base));
 
   const revised = await resolve(tree);
   const files = [...revised.files];
   const dataFiles = [...(revised.dataFiles ?? [])];
   const present = new Set(files.map((file) => file.name));
-  for (const name of undeclared) {
+  for (const name of carried) {
     if (present.has(name)) continue;
     files.push({ name, contents: tree.get(name)! });
     dataFiles.push(name);
@@ -141,11 +139,40 @@ export async function revisedPieceSourceProgram(
 }
 
 /**
+ * The data files of `current` a revision carries over whether or not its
+ * source reads them: each one the source cannot name, which resolving the
+ * current tree again does not attach, and each binary media file.
+ *
+ * A current tree that no longer resolves — one stored before a rule it now
+ * breaks — cannot say which files it names, and refusing would refuse the
+ * revision that repairs it, so then every data file is carried.
+ */
+async function carriedDataFiles(
+  current: Pick<PieceSourceState, "files" | "dataFiles">,
+  resolveCurrent: () => Promise<RuntimeProgram>,
+): Promise<string[]> {
+  const data = new Set(current.dataFiles);
+  for (const file of current.files) {
+    if (isStoredAsDataUrl(file.name)) data.add(file.name);
+  }
+  if (data.size === 0) return [];
+  let declared: ReadonlySet<string>;
+  try {
+    declared = new Set((await resolveCurrent()).dataFiles ?? []);
+  } catch {
+    return [...data];
+  }
+  return [...data].filter((name) =>
+    !declared.has(name) || isStoredAsDataUrl(name)
+  );
+}
+
+/**
  * Throws, naming it, for a file name that is not the grounded, normalized form
  * a source lists its files by: `/` and then segments, none of them empty,
  * `.`, or `..`.
  */
-function assertSourceFileName(name: string): void {
+export function assertSourceFileName(name: string): void {
   const segments = name.split("/");
   if (
     segments[0] !== "" || segments.length < 2 ||

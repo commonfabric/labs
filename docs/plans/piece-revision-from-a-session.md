@@ -146,8 +146,11 @@ What follows from assembling it that way:
 - A data file the source reads with `dataFile()` is attached because the
   source reads it. A data file the source cannot name, which `setsrc` would
   need as a `--datafile`, is carried over from the current source.
-- A binary media file cannot be written, since the read never shows it, so a
-  revision cannot corrupt one.
+- A binary media file can be neither written nor dropped. The read never
+  shows its bytes, so a revision could not write one back, and it is carried
+  over as the source holds it whether or not the revised source reads it.
+- A stored tree that no longer resolves carries all its data files over, so
+  the revision that repairs it is not refused.
 - The entry keeps its name, the piece keeps the export it runs, and its
   source roots stay roots.
 - A fabric (`cf:`) import is left as written, and the compile mounts it from
@@ -157,10 +160,12 @@ A piece whose authored source the space does not hold is refused, as the read
 refuses it: there is no tree to change.
 
 The piece's current source is read before anything is compiled, for its
-files and for the revision it is at. `expectedRevisionId` is required with
-`files` on a piece whose source has a revision: a change to some files of a
-tree that has since moved would combine with another writer's newer files
-into a program nobody wrote. With `sourceText` alone it stays optional.
+files and for the revision it is at. `expectedRevisionId` is required, on a
+piece whose source has a revision, whenever the source has a code module the
+revision does not replace — any revision naming `files`, and `sourceText` on
+a piece of several modules: a change applied to a tree that has since moved
+would combine with another writer's newer modules into a program nobody
+wrote. Replacing the whole of a single-module source needs none.
 Supplied, a mismatch with that revision refuses the write. The `revisionId`
 a revision returns is the one the next names. Independently of it, the write
 carries the pattern the tree was read from as `expectedPattern`, which the
