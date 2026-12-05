@@ -111,6 +111,12 @@ export interface PieceSourceState {
   /** Names among `files` that carry data rather than code. */
   dataFiles?: string[];
 
+  /**
+   * Further entries among `files` whose closures the source retains without
+   * running them, such as its tests.
+   */
+  sourceRoots?: string[];
+
   /** Ordered, append-only source and origin states accepted by the piece. */
   history: PieceSourceRevisionState[];
 
@@ -665,6 +671,9 @@ export async function readPieceSourceState(
       state.entry = program.main;
       state.files = sortSourceFiles(program.files, program.main);
       if (program.dataFiles !== undefined) state.dataFiles = program.dataFiles;
+      if (program.sourceRoots !== undefined) {
+        state.sourceRoots = program.sourceRoots;
+      }
     }
   }
   return state;

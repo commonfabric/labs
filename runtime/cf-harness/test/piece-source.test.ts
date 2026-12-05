@@ -13,7 +13,7 @@ import {
   readPieceSourceMetadata,
   readPieceSourceState,
 } from "@commonfabric/piece/ops";
-import { Runtime } from "@commonfabric/runner";
+import { getPatternIdentityRef, Runtime } from "@commonfabric/runner";
 import { rawMetaWriteAuthorization } from "@commonfabric/runner/meta-seam";
 import { createLLMFriendlyLink } from "@commonfabric/runner/shared";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
@@ -556,6 +556,388 @@ describe("piece-source", () => {
     });
   });
 
+  describe("revising a multi-file piece", () => {
+    // A revision is the piece's current source tree with the named files
+    // changed, assembled from its entry as `cf piece setsrc` assembles a
+    // directory: a file it does not name stays as it is, and a module nothing
+    // imports any more is not part of the program.
+
+    /** The source of the module the calendar entry multiplies by. */
+    const factorModule = (factor: number) =>
+      `export const FACTOR = ${factor};\n`;
+
+    /** A calendar entry importing its factor and, optionally, a label. */
+    const calendarEntry = (withLabel = true) =>
+      [
+        "import { computed, pattern } from 'commonfabric';",
+        "import { FACTOR } from './lib/factor.ts';",
+        ...(withLabel ? ["import { LABEL } from './lib/label.ts';"] : []),
+        "interface Input { n: number; }",
+        "interface Output { doubled: number; }",
+        "export default pattern<Input, Output>(({ n }) => ({",
+        withLabel
+          ? "  doubled: computed(() => n * FACTOR + LABEL.length * 0),"
+          : "  doubled: computed(() => n * FACTOR),",
+        "}));",
+        "",
+      ].join("\n");
+
+    const LABEL_MODULE = "export const LABEL = 'calendar';\n";
+
+    /**
+     * Creates a piece running the calendar entry as `/app/calendar.tsx`, with
+     * its two modules beside it, and returns its cell, its token, and the
+     * revision its source is at.
+     */
+    async function createCalendarPiece(engine: CfHarnessEngine) {
+      const controller = await pieces.create({
+        main: "/app/calendar.tsx",
+        files: [
+          { name: "/app/calendar.tsx", contents: calendarEntry() },
+          { name: "/app/lib/factor.ts", contents: factorModule(2) },
+          { name: "/app/lib/label.ts", contents: LABEL_MODULE },
+        ],
+      }, { input: { n: 21 } });
+      const cell = controller.getCell();
+      const token = createLLMFriendlyLink(
+        cell.getAsNormalizedFullLink(),
+        pieces.getSpace(),
+      );
+      const read = (await engine.invokeBuiltinTool("read_piece_source", {
+        token,
+      })).output as ReadPieceSourceToolSuccessOutput;
+      expect(read.status).toBe("ok");
+      return { cell, token, revision: read.sourceRevisionId };
+    }
+
+    /** The piece's stored files, by name. */
+    const storedFiles = async (
+      cell: Parameters<typeof readPieceSourceState>[1],
+    ) =>
+      Object.fromEntries(
+        (await readPieceSourceState(runtime, cell)).files.map((
+          file,
+        ) => [file.name, file.contents]),
+      );
+
+    it("replaces the one module it names and keeps the entry and the other module as they were", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factor.ts", contents: factorModule(3) }],
+        expectedRevisionId: revision,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect(output.droppedFiles).toBeUndefined();
+      expect(await storedFiles(cell)).toEqual({
+        "/app/calendar.tsx": calendarEntry(),
+        "/app/lib/factor.ts": factorModule(3),
+        "/app/lib/label.ts": LABEL_MODULE,
+      });
+      expect((await readPieceSourceState(runtime, cell)).entry).toBe(
+        "/app/calendar.tsx",
+      );
+    });
+
+    it("applies exact replacements to the module it names", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{
+          name: "/app/lib/factor.ts",
+          edits: [{ oldText: "FACTOR = 2", newText: "FACTOR = 5" }],
+        }],
+        expectedRevisionId: revision,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect((await storedFiles(cell))["/app/lib/factor.ts"]).toBe(
+        factorModule(5),
+      );
+    });
+
+    it("chains a second revision on the revisionId the first returned", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+      const first = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factor.ts", contents: factorModule(3) }],
+        expectedRevisionId: revision,
+      })).output as RevisePieceToolSuccessOutput;
+
+      const second = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factor.ts", contents: factorModule(4) }],
+        expectedRevisionId: first.revisionId,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(second.status).toBe("ok");
+      expect((await storedFiles(cell))["/app/lib/factor.ts"]).toBe(
+        factorModule(4),
+      );
+    });
+
+    it("keeps the modules the entry still imports when given only sourceText", async () => {
+      const engine = createEngine();
+      const { cell, token } = await createCalendarPiece(engine);
+      const entry = calendarEntry().replace("n * FACTOR", "(n + 1) * FACTOR");
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: entry,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect(await storedFiles(cell)).toEqual({
+        "/app/calendar.tsx": entry,
+        "/app/lib/factor.ts": factorModule(2),
+        "/app/lib/label.ts": LABEL_MODULE,
+      });
+    });
+
+    it("leaves out a module nothing imports any more and reports it as dropped", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/calendar.tsx", contents: calendarEntry(false) }],
+        expectedRevisionId: revision,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect(output.droppedFiles).toEqual(["/app/lib/label.ts"]);
+      expect(await storedFiles(cell)).toEqual({
+        "/app/calendar.tsx": calendarEntry(false),
+        "/app/lib/factor.ts": factorModule(2),
+      });
+    });
+
+    it("adds a new module the revised entry imports", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+      const entry = calendarEntry().replace(
+        "import { FACTOR } from './lib/factor.ts';",
+        "import { FACTOR } from './lib/factor.ts';\n" +
+          "import { OFFSET } from './lib/offset.ts';",
+      ).replace("n * FACTOR", "n * FACTOR + OFFSET");
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [
+          { name: "/app/calendar.tsx", contents: entry },
+          {
+            name: "/app/lib/offset.ts",
+            contents: "export const OFFSET = 0;\n",
+          },
+        ],
+        expectedRevisionId: revision,
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect(Object.keys(await storedFiles(cell)).sort()).toEqual([
+        "/app/calendar.tsx",
+        "/app/lib/factor.ts",
+        "/app/lib/label.ts",
+        "/app/lib/offset.ts",
+      ]);
+    });
+
+    it("refuses a written file nothing imports, naming it, and leaves the source as it was", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factr.ts", contents: factorModule(3) }],
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain('"/app/lib/factr.ts"');
+      expect(output.message).toContain("reaches imports it");
+      expect((await storedFiles(cell))["/app/lib/factor.ts"]).toBe(
+        factorModule(2),
+      );
+    });
+
+    it("refuses a revision naming files without the revision it was written against", async () => {
+      const engine = createEngine();
+      const { token } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factor.ts", contents: factorModule(3) }],
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain("expectedRevisionId");
+    });
+
+    it("refuses a revision written against a revision the piece has moved past, leaving the source where it was", async () => {
+      const engine = createEngine();
+      const { cell, token, revision } = await createCalendarPiece(engine);
+      await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/factor.ts", contents: factorModule(3) }],
+        expectedRevisionId: revision,
+      });
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/app/lib/label.ts", contents: LABEL_MODULE }],
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain("revised since");
+      expect((await storedFiles(cell))["/app/lib/factor.ts"]).toBe(
+        factorModule(3),
+      );
+    });
+
+    it("refuses a file name that is not one read_piece_source could list", async () => {
+      const engine = createEngine();
+      const { token, revision } = await createCalendarPiece(engine);
+
+      for (const name of ["app/lib/factor.ts", "/app/../lib/factor.ts"]) {
+        const output = (await engine.invokeBuiltinTool("revise_piece", {
+          token,
+          files: [{ name, contents: factorModule(3) }],
+          expectedRevisionId: revision,
+        })).output as PieceSourceToolErrorOutput;
+
+        expect(output.status).toBe("error");
+        expect(output.message).toContain(`"${name}"`);
+      }
+    });
+
+    it("refuses an edit whose oldText the named module does not hold", async () => {
+      const engine = createEngine();
+      const { token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{
+          name: "/app/lib/factor.ts",
+          edits: [{ oldText: "FACTOR = 9", newText: "FACTOR = 5" }],
+        }],
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain('"/app/lib/factor.ts"');
+      expect(output.message).toContain("oldText was not found");
+    });
+
+    it("refuses sourceText alongside a file naming the entry", async () => {
+      const engine = createEngine();
+      const { token, revision } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: calendarEntry(),
+        files: [{ name: "/app/calendar.tsx", contents: calendarEntry() }],
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain("sourceText");
+    });
+
+    it("refuses to write a binary media file, which it keeps as it is", async () => {
+      const engine = createEngine();
+      const { token, cell } = await createGlazePiece();
+      const revision = (await readPieceSourceState(runtime, cell))
+        .currentRevisionId;
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        files: [{ name: "/glaze.png", contents: "not a picture" }],
+        expectedRevisionId: revision,
+      })).output as PieceSourceToolErrorOutput;
+
+      expect(output.status).toBe("error");
+      expect(output.message).toContain('"/glaze.png"');
+      expect((await readPieceSourceState(runtime, cell)).files).toContainEqual(
+        { name: "/glaze.png", contents: GLAZE_DATA_URL },
+      );
+    });
+
+    it("revises a piece that composes a published pattern, keeping the import", async () => {
+      const engine = createEngine();
+      const dependency = await pieces.create({
+        main: "/main.tsx",
+        files: [{ name: "/main.tsx", contents: DOUBLING_PATTERN_SOURCE }],
+      }, { input: { n: 1 } });
+      const identity = getPatternIdentityRef(dependency.getCell())!.identity;
+      const composer = (factor: number) =>
+        [
+          "import { computed, pattern } from 'commonfabric';",
+          `import doubler from 'cf:pattern:${identity}';`,
+          "interface Input { n: number; }",
+          "interface Output { doubled: number; inner: unknown; }",
+          "export default pattern<Input, Output>(({ n }) => ({",
+          `  doubled: computed(() => n * ${factor}),`,
+          "  inner: doubler({ n }),",
+          "}));",
+          "",
+        ].join("\n");
+      const controller = await pieces.create({
+        main: "/main.tsx",
+        files: [{ name: "/main.tsx", contents: composer(2) }],
+      }, { input: { n: 21 } });
+      const cell = controller.getCell();
+      const token = createLLMFriendlyLink(
+        cell.getAsNormalizedFullLink(),
+        pieces.getSpace(),
+      );
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: composer(3),
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect((await readPieceSourceState(runtime, cell)).files).toEqual([
+        { name: "/main.tsx", contents: composer(3) },
+      ]);
+    });
+
+    it("keeps running the named export the piece ran", async () => {
+      const engine = createEngine();
+      const named = DOUBLING_PATTERN_SOURCE.replace(
+        "export default pattern",
+        "export const doubler = pattern",
+      );
+      const controller = await pieces.create({
+        main: "/main.tsx",
+        mainExport: "doubler",
+        files: [{ name: "/main.tsx", contents: named }],
+      }, { input: { n: 21 } });
+      const cell = controller.getCell();
+      const token = createLLMFriendlyLink(
+        cell.getAsNormalizedFullLink(),
+        pieces.getSpace(),
+      );
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: named.replace("n * 2", "n * 3"),
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect((await readPieceSourceState(runtime, cell)).pattern?.symbol).toBe(
+        "doubler",
+      );
+    });
+  });
+
   describe("refusals", () => {
     // Every one of these is a refusal a caller can reach, and each says which
     // of the mistakes it was rather than failing the call: a run with nothing
@@ -600,7 +982,7 @@ describe("piece-source", () => {
       });
       const output = result.output as PieceSourceToolErrorOutput;
       expect(output.status).toBe("error");
-      expect(output.message).toContain("requires the revised sourceText");
+      expect(output.message).toContain("requires sourceText or files");
     });
 
     it("refuses a token that parses as no reference at all", async () => {
