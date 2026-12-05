@@ -1726,7 +1726,10 @@ finally:
   const renewing = new Client("127.0.0.63");
   clients.push(renewing);
   await renewing.start();
-  await renewing.authenticate(alice, 3, true);
+  // A lease runs from the start of the second it is signed in, so a
+  // five-second one lasts as little as four: two for the pause below and
+  // about two for the renewal to arrive in.
+  await renewing.authenticate(alice, 5, true);
   const renewed = await renewing.request({
     type: "session.open",
     space: spaces[0],
@@ -1737,9 +1740,9 @@ finally:
   const renewedId = (renewed.ok as { sessionId: string }).sessionId;
   for (let i = 0; i < 5; i++) {
     await pause(2000);
-    await renewing.authenticate(alice, 3);
+    await renewing.authenticate(alice, 5);
   }
-  // Ten seconds on, past three of its three-second leases.
+  // Ten seconds on, the first three of its leases have ended.
   const stillOpen = await renewing.request({
     type: "session.watch.set",
     space: spaces[0],
