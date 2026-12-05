@@ -97,6 +97,9 @@ const ensurePrivateInbox = handler<
 
 export default pattern(() => {
   const privateInbox = new Writable<Pointer>({}).for("privateInbox");
+  const privateInboxRefusal = new Writable<{ refusal?: { reason?: string } }>(
+    {},
+  ).for("privateInboxRefusal");
   const profiles = new Writable<{ inbox?: Pointer }[]>([]).for("profiles");
   const defaultProfile = new Writable<
     { profile?: Cell<{ inbox?: Pointer }> }
@@ -119,6 +122,7 @@ export default pattern(() => {
   const order = new Writable<string[]>([]).for("order");
   return {
     privateInbox,
+    privateInboxRefusal,
     profiles,
     defaultProfile,
     mru,
@@ -812,6 +816,194 @@ describe("ensurePrivateInboxOf()", () => {
     });
   });
 
+  describe("a held inbox the event would change nothing for", () => {
+    // Home's handler, sent the event for a held inbox, clears a recorded
+    // refusal and has each profile in its list pointed that points at no
+    // inbox or at one Home retains. Each case here has Home hold an inbox it
+    // made, and reads `ensured`, the count of events Home's handler ran on.
+
+    /** Has Home hold `inbox` as its private inbox. */
+    async function hold(inbox: Cell<unknown>): Promise<void> {
+      await runtime.editWithRetry((tx) =>
+        home.withTx(tx).key("privateInbox" as never).set(
+          { piece: inbox } as never,
+        )
+      );
+    }
+
+    /** How many events Home's ensure has run on. */
+    async function ensured(): Promise<unknown> {
+      return await home.key("ensured" as never).pull();
+    }
+
+    it("sends nothing, and returns `held` as settled, when every listed profile points at the held inbox", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const deciding = await profilePointingAt(held);
+      await listProfiles([deciding, await profilePointingAt(held)]);
+
+      const result = await ensure();
+
+      expect(result.outcome === "held" && result.settled).toBe(true);
+      expect(
+        result.outcome === "held" && result.profile !== undefined
+          ? addressOf(result.profile)
+          : undefined,
+      ).toEqual(addressOf(deciding));
+      expect(await ensured()).toBe(0);
+    });
+
+    it("sends nothing when a listed profile points at the held inbox through another link to it", async () => {
+      const held = await usableInbox();
+      await hold(await documentIn(identity.did(), held));
+      await listProfiles([await profilePointingAt(held)]);
+
+      const result = await ensure();
+
+      expect(result.outcome === "held" && result.settled).toBe(true);
+      expect(await ensured()).toBe(0);
+    });
+
+    it("sends nothing when Home's list is empty", async () => {
+      await hold(await usableInbox());
+      await listProfiles([]);
+
+      const result = await ensure();
+
+      expect(result).toEqual({ outcome: "held", settled: true });
+      expect(await ensured()).toBe(0);
+    });
+
+    it("sends the event when a listed profile points at no inbox", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      await listProfiles([
+        await profilePointingAt(held),
+        await profilePointingAt(undefined),
+      ]);
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when a later profile points at another inbox", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      await listProfiles([
+        await profilePointingAt(held),
+        await profilePointingAt(await usableInbox()),
+      ]);
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when Home records a refusal", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      await listProfiles([await profilePointingAt(held)]);
+      await runtime.editWithRetry((tx) =>
+        home.withTx(tx).key("privateInboxRefusal" as never).set(
+          { refusal: { reason: "inbox-offers-invalid" } } as never,
+        )
+      );
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when Home's list holds a retired profile", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const retired = await profilePointingAt(undefined);
+      await listProfiles([await profilePointingAt(held), retired]);
+      await retire([retired]);
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when Home's list holds a profile whose document is absent", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const absent = runtime.getCell<unknown>(
+        await runtime.createSpace({ grants: { "*": "WRITE" } }),
+        crypto.randomUUID(),
+      );
+      await listProfiles([await profilePointingAt(held), absent]);
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when Home's list holds an entry that is not a profile", async () => {
+      await hold(await usableInbox());
+      await listProfiles([null as unknown as Cell<unknown>]);
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when a profile ordered after the deciding one fails to load", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const failing = await profilePointingAt(held);
+      await listProfiles([await profilePointingAt(held), failing]);
+      const sync = storage.syncCell.bind(storage);
+      using _failed = stub(
+        storage,
+        "syncCell",
+        (cell, options) =>
+          cell.space === failing.space
+            ? Promise.reject(new Error("load failed"))
+            : sync(cell, options),
+      );
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when a profile ordered after the deciding one is in a space that refuses this identity", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const refused = await profilePointingAt(held);
+      await listProfiles([await profilePointingAt(held), refused]);
+      using _refused = stub(
+        storage,
+        "spaceAccessError",
+        (space) =>
+          space === refused.space ? new Error("access refused") : undefined,
+      );
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+  });
+
   describe("an inbox Home did not make", () => {
     /** Has Home hold `inbox` as its private inbox. */
     async function hold(inbox: Cell<unknown>): Promise<void> {
@@ -1054,7 +1246,11 @@ describe("ensurePrivateInboxOf()", () => {
     it("has Home create none while it keeps the inbox it holds", async () => {
       const inbox = await usableInbox();
       await setHome("privateInbox", { piece: inbox });
-      await listProfiles([await profilePointingAt(inbox)]);
+      // The second profile points at no inbox, so the ensure sends its event.
+      await listProfiles([
+        await profilePointingAt(inbox),
+        await profilePointingAt(undefined),
+      ]);
 
       const result = await ensure();
 
