@@ -2,7 +2,17 @@ import ts from "typescript";
 import type { Program, ProgramResolver, Source } from "../interface.ts";
 
 export type UnresolvedModuleHandling =
-  | { type: "allow"; identifiers: string[] }
+  | {
+    type: "allow";
+    identifiers: string[];
+
+    /**
+     * Admits an identifier `identifiers` does not list, for a kind of module
+     * that something later in the pipeline supplies. It may throw to refuse
+     * one of that kind it can already tell is malformed.
+     */
+    accepts?: (identifier: string) => boolean;
+  }
   | { type: "allow-all" }
   | { type: "deny" };
 
@@ -77,7 +87,9 @@ function isUnresolvedModuleOk(
     case "allow-all":
       return;
     case "allow": {
-      if (config.identifiers.includes(identifier)) {
+      if (
+        config.identifiers.includes(identifier) || config.accepts?.(identifier)
+      ) {
         return;
       }
     }
