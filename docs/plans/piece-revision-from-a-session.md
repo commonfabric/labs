@@ -122,30 +122,51 @@ it is a revision-log change in the runner and not a harness one.
 
 ### `revise_piece`
 
-Takes a piece handle and a revised `sourceText`, runs
+Takes a piece handle and the files the revision changes, runs
 `checkPattern` and then `setPattern`, and returns the revision id and a
 handle to the refreshed result. It never returns source.
 
-The program it writes is `sourceText` plus every data file of the piece's
-current source, carried over unchanged at its own path. A revision sends
-only its source, so the child cannot send a data file back: not a binary
-media file, which the read leaves out, and not a text one either. A
-revision therefore cannot drop or corrupt one, and cannot change one.
-`sourceText` is written as `main.tsx` in the directory of the entry it
-replaces, because a data file is read by a path relative to the module
-reading it. Code modules other than the entry are not carried over. A piece
-whose authored source the space does not hold is refused, as the read
-refuses it: which files a revision would have to carry over is then
-unknown.
+A revision names only the files it changes — `files`, each with its complete
+`contents` or with `edits` (`edit_file`'s exact replacements), and
+`sourceText` as shorthand for the entry's contents — and every other file
+stays as it is. The program it writes is the piece's current source tree
+with those files written into it, assembled from the entry by
+`harness.resolve`. That is the operation `cf piece setsrc` runs over a
+directory, so revising in place is `cf piece getsrc`, editing some files,
+and `setsrc` of the entry, done without the directory. It lives in
+`@commonfabric/piece/ops` as `revisedPieceSourceProgram`, for any caller
+that revises a piece's source.
 
-The piece's current source is read before anything is compiled, for those
-files and for the revision it is at. `expectedRevisionId` is optional.
-Supplied, a mismatch with that revision refuses the write: a piece
-that moved since the source being edited was read is a different piece to
-revise. Independently of it, the write carries the piece's current pattern
-as `expectedPattern`, which the apply path re-checks inside the write
-transaction, so a writer landing between the preflight and the commit is
-refused by name rather than written over.
+What follows from assembling it that way:
+
+- A code module nothing the entry reaches imports any more is not part of
+  the program, and the tool lists it in `droppedFiles`. A file the revision
+  writes that nothing imports is refused: writing it would change nothing,
+  and it is almost always a mistyped name.
+- A data file the source reads with `dataFile()` is attached because the
+  source reads it. A data file the source cannot name, which `setsrc` would
+  need as a `--datafile`, is carried over from the current source.
+- A binary media file cannot be written, since the read never shows it, so a
+  revision cannot corrupt one.
+- The entry keeps its name, the piece keeps the export it runs, and its
+  source roots stay roots.
+- A fabric (`cf:`) import is left as written, and the compile mounts it from
+  the space, as it does for any program.
+
+A piece whose authored source the space does not hold is refused, as the read
+refuses it: there is no tree to change.
+
+The piece's current source is read before anything is compiled, for its
+files and for the revision it is at. `expectedRevisionId` is required with
+`files` on a piece whose source has a revision: a change to some files of a
+tree that has since moved would combine with another writer's newer files
+into a program nobody wrote. With `sourceText` alone it stays optional.
+Supplied, a mismatch with that revision refuses the write. The `revisionId`
+a revision returns is the one the next names. Independently of it, the write
+carries the pattern the tree was read from as `expectedPattern`, which the
+apply path re-checks inside the write transaction, so a writer landing
+between the preflight and the commit is refused by name rather than written
+over.
 
 **Neither is atomic, and the residual case is worth naming.** The
 precondition is a read, and the pin names a content-addressed pattern rather

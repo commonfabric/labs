@@ -1875,6 +1875,11 @@ export const buildSubagentSystemPrompt = (
           ]
           : []),
         "Pass pattern source inline as the run_pattern `sourceText` argument. You have no write_file or edit_file; do not try to author patterns as workspace files.",
+        ...(profileConfig.allowedToolIds.includes("revise_piece")
+          ? [
+            "To change a piece you hold, read it with read_piece_source, then send revise_piece only the files you change, named as the read lists them; every other file stays as it is. Use edits for a small change to a large file, and pass the revision you last saw (the read's sourceRevisionId, or your last revise_piece's revisionId) as expectedRevisionId.",
+          ]
+          : []),
         PATTERN_SOURCE_GUIDANCE,
         "Return a durable result object directly — `return { count, $UI: <div>…</div> }`. A whole-result derived wrapper is a known smell, but not a deterministic failure: after instantiation run_pattern checks the actual pattern pointer and refuses a piece materialized under a session-only identity.",
         "You own the write, compile-error, fix loop. A `compile-error` result is normal iteration material: read the diagnostic, correct the source, and call run_pattern again. Do not hand a compile error back to the parent as the answer.",
