@@ -8336,6 +8336,21 @@ test("parseCfHarnessCliArgs reads the host command endpoint from its three flags
   assertEquals(absent.loomCommands, undefined);
 });
 
+test("parseCfHarnessCliArgs reads --web-fetch-record as a path from the working directory", async () => {
+  const flagged = await parseCfHarnessCliArgs(
+    ["--prompt", "hi", "--web-fetch-record", "../records/pictures.jsonl"],
+    { cwd: "/tmp/project", env: {} },
+  );
+  if ("help" in flagged) throw new Error("expected config result");
+  assertEquals(flagged.webFetchRecordPath, "/tmp/records/pictures.jsonl");
+  const absent = await parseCfHarnessCliArgs(
+    ["--prompt", "hi"],
+    { cwd: "/tmp/project", env: {} },
+  );
+  if ("help" in absent) throw new Error("expected config result");
+  assertEquals(absent.webFetchRecordPath, undefined);
+});
+
 test("parseCfHarnessCliArgs reads each repeated --commands-relevant, and refuses one without an endpoint", async () => {
   const endpoint = [
     "--commands-url",

@@ -1,8 +1,26 @@
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
+import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
+import type {
+  CfcNetworkProvenanceAtom,
+  CfcUrlFetchExternalIngestAtom,
+} from "@commonfabric/api/cfc";
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+import {
+  webFetchCaveatLabel,
+  webFetchPictureIngest,
+  webFetchPictureTransport,
+} from "../cfc-web-fetch.ts";
+import type { HarnessImageMediaType } from "../contracts/image.ts";
+import {
+  IMAGE_MEDIA_TYPES,
+  imageMediaTypeOf,
+  MAX_IMAGE_ATTACHMENT_BYTES,
+} from "../image-attachments.ts";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
-import type { HarnessToolDefinition } from "./types.ts";
+import type { ToolOutputId } from "../contracts/tool-result.ts";
+import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 import {
   interfaceNetworks,
   isOpenInternetAddress,
@@ -13,6 +31,12 @@ import {
 
 export interface WebFetchToolInput {
   url: string;
+
+  /**
+   * Save a PNG, JPEG, GIF or WebP reply as a file in the workspace rather
+   * than return text. A call that sets it writes, and is authorized as one.
+   */
+  savePicture?: boolean;
   maxBytes?: number;
   maxTextChars?: number;
   timeoutMs?: number;
@@ -49,11 +73,60 @@ export interface WebFetchToolSuccessOutput {
   fetchedAt: string;
 }
 
+/**
+ * A picture web_fetch saved in the workspace. Its bytes are in the file at
+ * `path` and nowhere in the result.
+ */
+export interface WebFetchToolFileOutput {
+  type: "cf-harness.web-fetch-file";
+  outputId: string;
+  url: string;
+  finalUrl: string;
+  status: number;
+
+  /** The format the file's leading bytes show it to be. */
+  mediaType: HarnessImageMediaType;
+  bytes: number;
+
+  /** `sha256:` and the hexadecimal SHA-256 of the file's bytes. */
+  digest: string;
+
+  /** Where the file is, as the sandbox names it. */
+  path: string;
+  redirects?: readonly WebFetchRedirect[];
+  fetchedAt: string;
+}
+
+/**
+ * One picture web_fetch received to save, as the host records it for the run
+ * before the picture is written.
+ */
+export interface WebFetchPictureRecord {
+  type: "cf-harness.web-fetch-picture";
+  runId: string;
+  picture: WebFetchToolFileOutput;
+
+  /** The caveats the saved file carries. */
+  label: IFCLabel;
+
+  /**
+   * The provenance a stored copy carries only where its bytes' digest is
+   * `ingest.valueDigest`.
+   */
+  ingest: CfcUrlFetchExternalIngestAtom;
+
+  /** The transport facts a stored copy carries on the same condition. */
+  transport: CfcNetworkProvenanceAtom;
+}
+
 export type WebFetchErrorCode =
   | "invalid_url"
   | "blocked_url"
   | "too_many_redirects"
   | "unsupported_content_type"
+  | "not_admitted"
+  | "too_large"
+  | "write_failed"
   | "fetch_failed"
   | "timeout";
 
@@ -66,15 +139,18 @@ export interface WebFetchToolErrorOutput {
   finalUrl?: string;
   status?: number;
   contentType?: string;
+  redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
 }
 
 export type WebFetchToolOutput =
   | WebFetchToolSuccessOutput
+  | WebFetchToolFileOutput
   | WebFetchToolErrorOutput;
 
 export type WebFetchModelFacingOutput =
   | Omit<WebFetchToolSuccessOutput, "rawContent">
+  | WebFetchToolFileOutput
   | WebFetchToolErrorOutput;
 
 type WebFetchBytes = Uint8Array;
@@ -183,6 +259,8 @@ const MAX_MAX_TEXT_CHARS = 100_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 5;
+/** The workspace directory saved pictures go in, under the default one. */
+const PICTURE_DIRECTORY = "web-fetch";
 const MAX_LINKS = 50;
 const MAX_CHUNKED_LINE_BYTES = 4096;
 const MAX_CHUNKED_TRAILER_BYTES = 16 * 1024;
@@ -190,16 +268,31 @@ const MAX_CHUNKED_TRAILER_LINES = 100;
 
 const USER_AGENT = "cf-harness-web-fetch/1.0";
 
+const REDIRECTS_SCHEMA = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      status: { type: "number" },
+      url: { type: "string" },
+      location: { type: "string" },
+    },
+    required: ["status", "url", "location"],
+    additionalProperties: false,
+  },
+} as const satisfies JSONSchema;
+
 export const webFetchToolDescriptor: HarnessToolDescriptor = {
   toolId: "web_fetch",
   title: "Web Fetch",
   description:
-    "Fetch an HTTP(S) URL on the open internet, with bounded output, redirect validation and extracted text. Refuses local, private, reserved and this device's own network addresses. Uses no cookies or browser state.",
+    "Fetch an HTTP(S) URL on the open internet, with bounded output, redirect validation and extracted text. With savePicture, a PNG, JPEG, GIF or WebP picture of at most 20 MB is saved as a file in the workspace instead, and the result names its path, type, size and digest. Refuses local, private, reserved and this device's own network addresses. Uses no cookies or browser state.",
   effectClass: "read",
   inputSchema: {
     type: "object",
     properties: {
       url: { type: "string" },
+      savePicture: { type: "boolean" },
       maxBytes: {
         type: "integer",
         minimum: 1,
@@ -249,19 +342,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
             additionalProperties: false,
           },
         },
-        redirects: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              status: { type: "number" },
-              url: { type: "string" },
-              location: { type: "string" },
-            },
-            required: ["status", "url", "location"],
-            additionalProperties: false,
-          },
-        },
+        redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
       },
       required: [
@@ -283,6 +364,37 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
     }, {
       type: "object",
       properties: {
+        type: { type: "string", const: "cf-harness.web-fetch-file" },
+        outputId: { type: "string" },
+        url: { type: "string" },
+        finalUrl: { type: "string" },
+        status: { type: "number" },
+        mediaType: {
+          type: "string",
+          enum: ["image/png", "image/jpeg", "image/gif", "image/webp"],
+        },
+        bytes: { type: "number" },
+        digest: { type: "string" },
+        path: { type: "string" },
+        redirects: REDIRECTS_SCHEMA,
+        fetchedAt: { type: "string" },
+      },
+      required: [
+        "type",
+        "outputId",
+        "url",
+        "finalUrl",
+        "status",
+        "mediaType",
+        "bytes",
+        "digest",
+        "path",
+        "fetchedAt",
+      ],
+      additionalProperties: false,
+    }, {
+      type: "object",
+      properties: {
         type: { type: "string", const: "cf-harness.web-fetch-error" },
         outputId: { type: "string" },
         url: { type: "string" },
@@ -293,6 +405,9 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
             "blocked_url",
             "too_many_redirects",
             "unsupported_content_type",
+            "not_admitted",
+            "too_large",
+            "write_failed",
             "fetch_failed",
             "timeout",
           ],
@@ -301,6 +416,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
         finalUrl: { type: "string" },
         status: { type: "number" },
         contentType: { type: "string" },
+        redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
       },
       required: ["type", "outputId", "url", "code", "message", "fetchedAt"],
@@ -328,9 +444,37 @@ export const createWebFetchTool = <
     : webFetchEnvironment(options.network, localNetworks);
   return {
     descriptor: webFetchToolDescriptor,
+    effectClassOf: (input) => input.savePicture === true ? "write" : "read",
     async invoke(context, input) {
+      if (
+        input.savePicture === true &&
+        (input.maxBytes !== undefined || input.maxTextChars !== undefined)
+      ) {
+        throw new Error(
+          "web_fetch maxBytes and maxTextChars limit text; a saved picture takes neither",
+        );
+      }
       const outputId = context.nextOutputId("web_fetch");
       const fetchedAt = context.now();
+      // What a fetch returns comes under the caveats of a web page, so a run
+      // whose read ceiling and observation policy do not admit them asks the
+      // network nothing.
+      if (
+        !cfcObservationFitsBound(
+          webFetchCaveatLabel([input.url]).confidentiality ?? [],
+          context.cfcReadMaxConfidentiality,
+          context,
+        )
+      ) {
+        return webFetchError({
+          outputId,
+          url: input.url,
+          code: "not_admitted",
+          message:
+            "this run's read ceiling does not admit what a web page writes, so web_fetch fetched nothing",
+          fetchedAt,
+        });
+      }
       const maxBytes = boundedIntegerOrDefault(
         input.maxBytes,
         DEFAULT_MAX_BYTES,
@@ -353,106 +497,184 @@ export const createWebFetchTool = <
       const timer = setTimeout(() => {
         controller.abort(createWebFetchAbortError());
       }, timeoutMs);
+      const redirects: WebFetchRedirect[] = [];
       let resultUrl = input.url;
-      try {
-        const initialUrl = await validatePublicHttpUrl(
-          input.url,
-          environment,
-          controller.signal,
-        );
-        if (!initialUrl.ok) {
-          return webFetchError({
-            outputId,
-            url: input.url,
-            code: initialUrl.code,
-            message: initialUrl.message,
-            fetchedAt,
-          });
-        }
-        resultUrl = initialUrl.url;
-        const fetchResult = await fetchWithRedirects({
-          url: initialUrl.url,
-          environment,
-          signal: controller.signal,
-        });
-
-        if (!fetchResult.ok) {
-          return webFetchError({
-            outputId,
-            url: initialUrl.url,
-            code: fetchResult.code,
-            message: fetchResult.message,
-            finalUrl: fetchResult.finalUrl,
-            fetchedAt,
-          });
-        }
-
-        const response = fetchResult.response;
-        const contentType = response.headers.get("content-type") ?? undefined;
-        if (!isSupportedContentType(contentType)) {
-          await response.body?.cancel();
-          return webFetchError({
-            outputId,
-            url: initialUrl.url,
-            code: "unsupported_content_type",
-            message: contentType === undefined
-              ? "web_fetch response did not include a supported text content-type"
-              : `web_fetch content-type ${contentType} is not supported`,
-            finalUrl: fetchResult.finalUrl,
-            status: response.status,
-            contentType,
-            fetchedAt,
-          });
-        }
-
-        const body = await readResponseBody(
-          response,
-          maxBytes,
-          controller.signal,
-        );
-        const rawContent = new TextDecoder().decode(body.bytes);
-        const extraction = extractText(
-          rawContent,
-          fetchResult.finalUrl,
-          contentType,
-        );
-        const text = truncateString(extraction.text, maxTextChars);
-        return {
-          type: "cf-harness.web-fetch-result",
-          outputId,
-          url: initialUrl.url,
-          finalUrl: fetchResult.finalUrl,
-          status: response.status,
-          ok: response.ok,
-          ...(contentType !== undefined ? { contentType } : {}),
-          bytes: body.bytes.byteLength,
-          rawContentDigest: await digestBytes(body.bytes),
-          rawContentTruncated: body.truncated,
-          rawContent,
-          text: text.value,
-          textTruncated: text.truncated,
-          ...(extraction.title !== undefined
-            ? { title: extraction.title }
-            : {}),
-          ...(extraction.links.length > 0
-            ? { links: extraction.links.slice(0, MAX_LINKS) }
-            : {}),
-          ...(fetchResult.redirects.length > 0
-            ? { redirects: fetchResult.redirects }
-            : {}),
-          fetchedAt,
-        };
-      } catch (error) {
-        return webFetchError({
+      let finalUrl: string | undefined;
+      const error = (
+        options: Omit<
+          WebFetchErrorOptions,
+          "outputId" | "url" | "redirects" | "fetchedAt"
+        >,
+      ) =>
+        webFetchError({
           outputId,
           url: resultUrl,
-          code: isAbortError(error) ? "timeout" : "fetch_failed",
-          message: describeFailure(error),
+          ...(finalUrl !== undefined ? { finalUrl } : {}),
+          redirects,
           fetchedAt,
+          ...options,
         });
-      } finally {
-        clearTimeout(timer);
-      }
+      // What the network gives: a result, or a picture to save. Saving it
+      // runs in the sandbox, after the network's timeout no longer applies,
+      // and a failure there is the run's and not the fetch's.
+      const fetched = await (async (): Promise<
+        WebFetchToolOutput | PictureToSave
+      > => {
+        try {
+          const initialUrl = await validatePublicHttpUrl(
+            input.url,
+            environment,
+            controller.signal,
+          );
+          if (!initialUrl.ok) {
+            return error({
+              code: initialUrl.code,
+              message: initialUrl.message,
+            });
+          }
+          resultUrl = initialUrl.url;
+          const fetchResult = await fetchWithRedirects({
+            url: initialUrl.url,
+            environment,
+            signal: controller.signal,
+            redirects,
+          });
+          finalUrl = fetchResult.finalUrl;
+          if (!fetchResult.ok) {
+            return error({
+              code: fetchResult.code,
+              message: fetchResult.message,
+            });
+          }
+
+          const response = fetchResult.response;
+          const contentType = response.headers.get("content-type") ??
+            undefined;
+          const refuse = (code: WebFetchErrorCode, message: string) =>
+            error({
+              code,
+              message,
+              status: response.status,
+              ...(contentType !== undefined ? { contentType } : {}),
+            });
+          if (input.savePicture === true) {
+            if (!isPictureContentType(contentType)) {
+              await response.body?.cancel();
+              return refuse(
+                "unsupported_content_type",
+                `web_fetch saves only PNG, JPEG, GIF and WebP pictures, not ${
+                  contentType ?? "a response with no content-type"
+                }`,
+              );
+            }
+            if (!response.ok) {
+              await response.body?.cancel();
+              return refuse(
+                "fetch_failed",
+                `web_fetch received status ${response.status} for a picture`,
+              );
+            }
+            const body = await readResponseBody(
+              response,
+              MAX_IMAGE_ATTACHMENT_BYTES,
+              controller.signal,
+            );
+            if (body.truncated) {
+              return refuse(
+                "too_large",
+                `web_fetch saves pictures of at most ${MAX_IMAGE_ATTACHMENT_BYTES} bytes`,
+              );
+            }
+            const mediaType = imageMediaTypeOf(body.bytes);
+            if (mediaType === undefined) {
+              return refuse(
+                "unsupported_content_type",
+                "web_fetch response is not a PNG, JPEG, GIF or WebP picture",
+              );
+            }
+            const digest = await digestBytes(body.bytes);
+            const directory =
+              `${context.sandbox.defaultWorkingDirectory()}/${PICTURE_DIRECTORY}`;
+            return {
+              type: "picture-to-save",
+              outputId,
+              bytes: body.bytes,
+              receivedAt: context.now(),
+              directory,
+              picture: {
+                type: "cf-harness.web-fetch-file",
+                outputId,
+                url: initialUrl.url,
+                finalUrl: fetchResult.finalUrl,
+                status: response.status,
+                mediaType,
+                bytes: body.bytes.byteLength,
+                digest,
+                path: `${directory}/${digest.slice("sha256:".length)}.${
+                  mediaType.slice("image/".length)
+                }`,
+                ...(redirects.length > 0 ? { redirects } : {}),
+                fetchedAt,
+              },
+            };
+          }
+          if (!isSupportedContentType(contentType)) {
+            await response.body?.cancel();
+            return refuse(
+              "unsupported_content_type",
+              contentType === undefined
+                ? "web_fetch response did not include a supported text content-type"
+                : `web_fetch content-type ${contentType} is not supported`,
+            );
+          }
+
+          const body = await readResponseBody(
+            response,
+            maxBytes,
+            controller.signal,
+          );
+          const rawContent = new TextDecoder().decode(body.bytes);
+          const extraction = extractText(
+            rawContent,
+            fetchResult.finalUrl,
+            contentType,
+          );
+          const text = truncateString(extraction.text, maxTextChars);
+          return {
+            type: "cf-harness.web-fetch-result",
+            outputId,
+            url: initialUrl.url,
+            finalUrl: fetchResult.finalUrl,
+            status: response.status,
+            ok: response.ok,
+            ...(contentType !== undefined ? { contentType } : {}),
+            bytes: body.bytes.byteLength,
+            rawContentDigest: await digestBytes(body.bytes),
+            rawContentTruncated: body.truncated,
+            rawContent,
+            text: text.value,
+            textTruncated: text.truncated,
+            ...(extraction.title !== undefined
+              ? { title: extraction.title }
+              : {}),
+            ...(extraction.links.length > 0
+              ? { links: extraction.links.slice(0, MAX_LINKS) }
+              : {}),
+            ...(redirects.length > 0 ? { redirects } : {}),
+            fetchedAt,
+          };
+        } catch (caught) {
+          return error({
+            code: isAbortError(caught) ? "timeout" : "fetch_failed",
+            message: describeFailure(caught),
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      })();
+      return fetched.type === "picture-to-save"
+        ? await savePicture(context, fetched, error)
+        : fetched;
     },
   };
 };
@@ -485,6 +707,19 @@ export const toModelFacingWebFetchOutput = (
   return modelFacing;
 };
 
+/**
+ * Every address whose server answered, or may have answered, the fetch that
+ * produced `output`: the one asked for, each one a redirect named, and the
+ * one that answered last.
+ */
+export const webFetchOutputUrls = (
+  output: WebFetchToolOutput,
+): [string, ...string[]] => [
+  output.url,
+  ...(output.redirects ?? []).map((hop) => hop.location),
+  ...(output.finalUrl !== undefined ? [output.finalUrl] : []),
+];
+
 interface WebFetchErrorOptions {
   outputId: string;
   url: string;
@@ -493,6 +728,7 @@ interface WebFetchErrorOptions {
   finalUrl?: string;
   status?: number;
   contentType?: string;
+  redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
 }
 
@@ -508,6 +744,9 @@ const webFetchError = (
   ...(options.status !== undefined ? { status: options.status } : {}),
   ...(options.contentType !== undefined
     ? { contentType: options.contentType }
+    : {}),
+  ...(options.redirects !== undefined && options.redirects.length > 0
+    ? { redirects: options.redirects }
     : {}),
   fetchedAt: options.fetchedAt,
 });
@@ -823,7 +1062,7 @@ const serializeHttpRequest = (url: URL): string => {
     `Host: ${url.host}`,
     "Connection: close",
     "Accept-Encoding: identity",
-    "Accept: text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.1",
+    "Accept: text/html,application/xhtml+xml,text/plain,application/json;q=0.9,image/png,image/jpeg,image/gif,image/webp;q=0.8,*/*;q=0.1",
     `User-Agent: ${USER_AGENT}`,
   ];
   return `${lines.join("\r\n")}\r\n\r\n`;
@@ -1185,6 +1424,9 @@ interface FetchWithRedirectsOptions {
   url: string;
   environment: WebFetchEnvironment;
   signal: AbortSignal;
+
+  /** Each redirect followed is added here as it is followed. */
+  redirects: WebFetchRedirect[];
 }
 
 type FetchWithRedirectsResult =
@@ -1192,7 +1434,6 @@ type FetchWithRedirectsResult =
     ok: true;
     response: Response;
     finalUrl: string;
-    redirects: WebFetchRedirect[];
   }
   | {
     ok: false;
@@ -1205,7 +1446,7 @@ const fetchWithRedirects = async (
   options: FetchWithRedirectsOptions,
 ): Promise<FetchWithRedirectsResult> => {
   let currentUrl = options.url;
-  const redirects: WebFetchRedirect[] = [];
+  const redirects = options.redirects;
   for (let redirectCount = 0;; redirectCount += 1) {
     options.signal.throwIfAborted();
     let response: Response;
@@ -1232,12 +1473,7 @@ const fetchWithRedirects = async (
       response.status >= 400 ||
       location === null
     ) {
-      return {
-        ok: true,
-        response,
-        finalUrl: currentUrl,
-        redirects,
-      };
+      return { ok: true, response, finalUrl: currentUrl };
     }
     if (redirectCount === MAX_REDIRECTS) {
       await response.body?.cancel();
@@ -1332,6 +1568,102 @@ const isSupportedContentType = (contentType: string | undefined): boolean => {
     normalized === "text/plain" ||
     normalized === "application/json" ||
     normalized.endsWith("+json");
+};
+
+/** Whether `contentType` declares one of the picture formats web_fetch saves. */
+const isPictureContentType = (contentType: string | undefined): boolean =>
+  IMAGE_MEDIA_TYPES.has(
+    contentType?.split(";")[0]?.trim().toLowerCase() ?? "",
+  );
+
+/** A picture read from the network, which `savePicture` writes. */
+interface PictureToSave {
+  type: "picture-to-save";
+  outputId: ToolOutputId;
+  bytes: Uint8Array;
+
+  /** When the last of the bytes arrived. */
+  receivedAt: string;
+  directory: string;
+
+  /** The result once the bytes are written. */
+  picture: WebFetchToolFileOutput;
+}
+
+/**
+ * Records `pending` for the run, then writes its bytes into the workspace
+ * through the sandbox, under the caveats of every origin the fetch asked and
+ * the run's own model
+ * context, so whatever the sandbox derives from the file carries them. The
+ * bytes go to a new file renamed over the target, so a link planted at the
+ * target is replaced rather than followed, and a directory there is refused. The file is named by the bytes'
+ * whole digest, so one picture fetched twice is one file and two pictures
+ * are never one.
+ */
+const savePicture = async (
+  context: HarnessToolContext,
+  pending: PictureToSave,
+  error: (
+    options: { code: WebFetchErrorCode; message: string },
+  ) => WebFetchToolErrorOutput,
+): Promise<WebFetchToolOutput> => {
+  const { picture, directory } = pending;
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/120
+  const label = webFetchCaveatLabel(webFetchOutputUrls(picture));
+  // Recorded before the write: the record says what the host received, and a
+  // record that cannot be kept stops the save before the workspace changes.
+  await context.recordWebFetchPicture?.({
+    type: "cf-harness.web-fetch-picture",
+    runId: context.runId,
+    picture,
+    label,
+    ingest: webFetchPictureIngest(picture, pending.receivedAt),
+    transport: webFetchPictureTransport(picture),
+  });
+  const command = [
+    "set -eu",
+    'if [ -L "$1" ]; then echo "$1 is a link" >&2; exit 1; fi',
+    'mkdir -p "$1"',
+    'partial="$(mktemp "$1/.partial.XXXXXX")"',
+    "trap 'rm -f \"$partial\"' EXIT",
+    'cat > "$partial"',
+    'if [ -e "$2" ] && [ ! -f "$2" ]; then echo "$2 is not a file" >&2; exit 1; fi',
+    'chmod 644 "$partial"',
+    'mv -f "$partial" "$2"',
+  ].join("\n");
+  const args = [directory, picture.path];
+  const cwd = context.sandbox.defaultWorkingDirectory();
+  const written = await context.sandbox.runShell({
+    command,
+    args,
+    cwd,
+    stdin: pending.bytes,
+    cfcInvocationContext: await context.createCfcInvocationContext({
+      toolId: "web_fetch",
+      toolOutputId: pending.outputId,
+      operation: "shell",
+      cwd,
+      command,
+      args,
+      stdin: pending.bytes,
+      // The bytes are the website's, under its caveats, as is the file's
+      // name, their digest. Both answer a request the model made; only the
+      // destination is the prompt's doing.
+      cfcInputLabels: {
+        version: 1,
+        entries: [{ path: ["stdin"], label }, { path: ["args"], label }],
+      },
+      cfcModelContextInputLabelPaths: [["args"], ["stdin"]],
+      cfcPromptSlotInputLabelPaths: [["args"]],
+    }),
+  });
+  if (written.exitCode !== 0) {
+    return error({
+      code: "write_failed",
+      message: "web_fetch could not save the picture",
+    });
+  }
+  return picture;
 };
 
 export const webFetchTool = createWebFetchTool();

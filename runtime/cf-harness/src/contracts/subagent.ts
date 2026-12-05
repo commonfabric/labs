@@ -402,6 +402,12 @@ export interface HarnessSubagentProfileConfig {
   returnContractAuthority?: HarnessSubagentReturnContractAuthority;
 
   returnPolicy: HarnessSubagentReturnPolicy;
+
+  /**
+   * Whether every call the child makes must be a read: a call its tool
+   * classes as a write or a side effect, on the input given, is refused.
+   */
+  readOnly?: true;
 }
 
 /** Helper for {@link BROWSING_AGENT_PROFILE_CONFIGS}. */
@@ -490,6 +496,7 @@ export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
   hostToolIds: NO_HOST_TOOL_IDS,
   maxModelTurns: DEFAULT_SUBAGENT_MAX_MODEL_TURNS,
   returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
+  readOnly: true,
 };
 
 export const WEB_SEARCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig =

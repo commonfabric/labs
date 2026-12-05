@@ -780,7 +780,7 @@ export const editFileTool: HarnessToolDefinition<
       command: WRITE_FILE_COMMAND,
       args: writeArgs,
       cwd: context.currentDir,
-      stdinText: edited.content,
+      stdin: edited.content,
       cfcInvocationContext: await context.createCfcInvocationContext({
         toolId: "edit_file",
         toolOutputId: outputId,
@@ -788,7 +788,7 @@ export const editFileTool: HarnessToolDefinition<
         cwd: context.currentDir,
         command: WRITE_FILE_COMMAND,
         args: writeArgs,
-        stdinText: edited.content,
+        stdin: edited.content,
         ...(writeInputLabels !== undefined
           ? { cfcInputLabels: writeInputLabels }
           : {}),

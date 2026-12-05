@@ -320,7 +320,27 @@ What works today:
   interfaces is on, such as a home network's public IPv6 prefix; an IPv6
   interface's network counts as at least the /64 that holds its address. The
   process running it needs `--allow-sys=networkInterfaces` to read those
-  networks
+  networks. A call with `savePicture: true` saves a PNG, JPEG, GIF or WebP reply
+  of at most 20 MB as a file under `web-fetch/` in the workspace, named by the
+  whole SHA-256 of its bytes and typed by what its leading bytes show, whatever
+  type the server declared; the result names its path, type, size and digest,
+  and the bytes never reach the model. Such a call is a write, so the policy
+  gate authorizes it as it does `write_file`, and a read-only subagent profile
+  such as `web_fetch` is refused it. An SVG, a text reply and any other type are
+  `unsupported_content_type`. Every result the model is shown carries the
+  prompt-injection and prompt-influence caveats, each sourced to the web page at
+  every origin the fetch asked (`src/cfc-web-fetch.ts`). A run whose read
+  ceiling and observation policy do not admit those caveats is answered
+  `not_admitted`, and the network is asked nothing; a result they do not admit
+  is withheld. Where the sandbox runs under a CFC policy, a saved file carries
+  the same caveats, with the run's model-context label, as the label of the
+  bytes written. With `--web-fetch-record <path>`, the run appends one JSON line
+  for each picture it receives to save, before writing it
+  (`WebFetchPictureRecord`): the result, the file's label joined with all the
+  run's model had read, the URL fetch's `ExternalIngest` atom, and the
+  `NetworkProvenance` of the address that answered, which a host is to attach to
+  a stored copy only when its bytes have that digest. The run refuses a record
+  file in the workspace or any mount, where the sandbox could forge a line
 - provider-neutral bounded prompt/tool loop with OpenAI-compatible gateway and
   opt-in ChatGPT/Codex subscription transports
 - interactive chat NDJSON stdio transport with opt-in SQLite session, turn, and
@@ -3471,10 +3491,11 @@ Markdown answer rather than a named piece.
 
 The `web_fetch` profile is the preferred first-pass path for web page
 inspection. It gives the child only the `web_fetch` tool: no shell, no browser,
-no workspace reads, and no workspace writes. This keeps external web content in
-the child run and returns only the normal sanitized subagent summary/state to
-the parent. Use this profile when a task needs to inspect public HTTP(S) pages
-but does not need authenticated browser state or general web search.
+no workspace reads, and no workspace writes: the profile is read-only, so a call
+that would save a picture is refused. This keeps external web content in the
+child run and returns only the normal sanitized subagent summary/state to the
+parent. Use this profile when a task needs to inspect public HTTP(S) pages but
+does not need authenticated browser state or general web search.
 
 ```bash
 deno task run -- \

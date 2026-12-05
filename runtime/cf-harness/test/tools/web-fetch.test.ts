@@ -1,9 +1,14 @@
 import { expect } from "@std/expect";
+import { join } from "@std/path";
 import { FakeTime } from "@std/testing/time";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 
 import { createHarnessCfcInvocationContext } from "../../src/contracts/cfc-invocation-context.ts";
 import { createToolOutputId } from "../../src/contracts/tool-result.ts";
-import type { SandboxRuntime } from "../../src/sandbox/types.ts";
+import type {
+  SandboxRuntime,
+  SandboxShellRequest,
+} from "../../src/sandbox/types.ts";
 import {
   createWebFetchTool,
   type CreateWebFetchToolOptions,
@@ -13,6 +18,8 @@ import {
   toModelFacingWebFetchOutput,
   type WebFetchConnection,
   type WebFetchNetwork,
+  webFetchOutputUrls,
+  type WebFetchPictureRecord,
   type WebFetchTlsOptions,
   type WebFetchToolErrorOutput,
   type WebFetchToolInput,
@@ -33,6 +40,8 @@ import {
   TEST_TLS_COMMON_NAME_ONLY,
   TEST_TLS_SERVER,
 } from "../support/web-fetch-network.ts";
+import { MAX_IMAGE_ATTACHMENT_BYTES } from "../../src/image-attachments.ts";
+import { DenoProcessRunner } from "../../src/sandbox/process-runner.ts";
 import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
 const FETCHED_AT = "2026-05-01T17:54:00.000Z";
@@ -56,7 +65,7 @@ const unusedSandbox: SandboxRuntime = {
   runShell: () => Promise.reject(new Error("web_fetch runs no sandbox shell")),
 };
 
-const createContext = (): HarnessToolContext => {
+const createContext = (sandbox = unusedSandbox): HarnessToolContext => {
   let sequence = 0;
   return {
     runId: "run-1",
@@ -64,7 +73,7 @@ const createContext = (): HarnessToolContext => {
     workspaceHostPath: "/tmp/cf-harness-workspace",
     skillScriptExecutionTarget: "sandbox",
     currentDir: "/workspace",
-    sandbox: unusedSandbox,
+    sandbox,
     hostProcessRunner: {
       run: () => Promise.reject(new Error("web_fetch runs no host process")),
     },
@@ -96,13 +105,14 @@ const createContext = (): HarnessToolContext => {
 const invoke = <Conn extends WebFetchConnection>(
   options: CreateWebFetchToolOptions<Conn>,
   input: WebFetchToolInput,
+  sandbox = unusedSandbox,
 ): Promise<WebFetchToolOutput> =>
   createWebFetchTool<Conn>({
     localNetworks: () => [],
     network: offlineNetwork,
     ...options,
   }).invoke(
-    createContext(),
+    createContext(sandbox),
     input,
   );
 
@@ -269,11 +279,12 @@ describe("web-fetch", () => {
     handler: RawHttpHandler,
     url = "http://public.example/page",
     input: Omit<WebFetchToolInput, "url"> = {},
+    sandbox = unusedSandbox,
   ) => {
     await server?.close();
     const { port } = startServer(handler);
     const network = servedNetwork(port);
-    const output = await invoke({ network }, { url, ...input });
+    const output = await invoke({ network }, { url, ...input }, sandbox);
     return { output, network };
   };
 
@@ -1380,6 +1391,472 @@ describe("web-fetch", () => {
         expect(success.bytes).toBe(0);
         expect(success.rawContent).toBe("");
       }
+    });
+  });
+
+  describe("pictures", () => {
+    /** A PNG's signature and two bytes after it. */
+    const PNG = new Uint8Array([
+      0x89,
+      0x50,
+      0x4e,
+      0x47,
+      0x0d,
+      0x0a,
+      0x1a,
+      0x0a,
+      0x00,
+      0xff,
+    ]);
+    const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const SAVE = { savePicture: true };
+
+    /** A complete response with `contentType` whose body is `body`. */
+    const picture = (body: Uint8Array, contentType: string, status = 200) => {
+      const headBytes = new TextEncoder().encode(head([
+        `HTTP/1.1 ${status} Status`,
+        `Content-Type: ${contentType}`,
+        `Content-Length: ${body.byteLength}`,
+      ]));
+      const response = new Uint8Array(headBytes.byteLength + body.byteLength);
+      response.set(headBytes);
+      response.set(body, headBytes.byteLength);
+      return respondWith(response);
+    };
+
+    /**
+     * A sandbox that records each shell it runs and answers `exitCode`, or
+     * fails as a broken sandbox does when `exitCode` is an error.
+     */
+    const recordingSandbox = (exitCode: number | Error = 0) => {
+      const shells: SandboxShellRequest[] = [];
+      const sandbox: SandboxRuntime = {
+        ...unusedSandbox,
+        runShell: (request) => {
+          shells.push(request);
+          return exitCode instanceof Error
+            ? Promise.reject(exitCode)
+            : Promise.resolve({ stdout: "", stderr: "", exitCode });
+        },
+      };
+      return { sandbox, shells };
+    };
+
+    const sha256Bytes = async (bytes: Uint8Array<ArrayBuffer>) =>
+      `sha256:${
+        [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("")
+      }`;
+
+    /** Both prompt caveats, sourced to the web page at `origin`. */
+    const caveatsOf = (origin: string) => {
+      const page = cfcAtom.resource("WebPage", origin);
+      return [
+        cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+        cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+      ];
+    };
+
+    /** A server whose `/start` redirects to `http://cdn.example/harbor.png`. */
+    const redirectingTo = (
+      answer: RawHttpHandler,
+    ): RawHttpHandler =>
+    (conn, requestHead) =>
+      requestHead.startsWith("GET /start ")
+        ? respondWith(head([
+          "HTTP/1.1 302 Found",
+          "Location: http://cdn.example/harbor.png",
+        ]))(conn, requestHead)
+        : answer(conn, requestHead);
+
+    it("is a write when it saves a picture, and a read otherwise", () => {
+      const tool = createWebFetchTool();
+      const context = createContext();
+
+      expect(
+        tool.effectClassOf?.({ url: "https://a.example/", ...SAVE }, context),
+      )
+        .toBe("write");
+      expect(tool.effectClassOf?.({ url: "https://a.example/" }, context))
+        .toBe("read");
+    });
+
+    it("saves a picture in the workspace through the sandbox and returns its path, type, size and digest", async () => {
+      const { sandbox, shells } = recordingSandbox();
+      const digest = await sha256Bytes(PNG);
+
+      const { output } = await fetchFromServer(
+        picture(PNG, "image/png"),
+        "http://public.example/harbor.png",
+        SAVE,
+        sandbox,
+      );
+
+      const path = `/workspace/web-fetch/${digest.slice(7)}.png`;
+      expect(output).toEqual({
+        type: "cf-harness.web-fetch-file",
+        outputId: "run-1:web_fetch:1",
+        url: "http://public.example/harbor.png",
+        finalUrl: "http://public.example/harbor.png",
+        status: 200,
+        mediaType: "image/png",
+        bytes: PNG.byteLength,
+        digest,
+        path,
+        fetchedAt: FETCHED_AT,
+      });
+      expect(isWebFetchToolSuccessOutput(output)).toBe(false);
+      expect(toModelFacingWebFetchOutput(output)).toEqual(output);
+      expect(shells).toHaveLength(1);
+      expect(shells[0]!.stdin).toEqual(PNG);
+      expect(shells[0]!.args).toEqual(["/workspace/web-fetch", path]);
+      expect(shells[0]!.command).toContain('mv -f "$partial" "$2"');
+      expect(shells[0]!.cfcInvocationContext?.inputs.stdin).toEqual({
+        type: "cf-harness.redacted-text-summary",
+        bytes: PNG.byteLength,
+        digest,
+      });
+    });
+
+    it("labels the bytes it writes with the caveats of every origin the fetch asked, and no other", async () => {
+      const { sandbox, shells } = recordingSandbox();
+
+      const { output } = await fetchFromServer(
+        redirectingTo(picture(PNG, "image/png")),
+        "http://public.example/start",
+        SAVE,
+        sandbox,
+      );
+
+      expect(output).toMatchObject({
+        type: "cf-harness.web-fetch-file",
+        finalUrl: "http://cdn.example/harbor.png",
+        redirects: [{
+          status: 302,
+          url: "http://public.example/start",
+          location: "http://cdn.example/harbor.png",
+        }],
+      });
+      const labels = shells[0]!.cfcInvocationContext?.cfcInputLabels;
+      const label = {
+        confidentiality: [
+          ...caveatsOf("http://public.example"),
+          ...caveatsOf("http://cdn.example"),
+        ],
+      };
+      expect(labels?.entries).toEqual([
+        { path: ["args"], label },
+        { path: ["stdin"], label },
+      ]);
+
+      const { output: direct } = await fetchFromServer(
+        picture(PNG, "image/png"),
+        "http://cdn.example/harbor.png",
+        SAVE,
+        sandbox,
+      );
+      expect(direct).toMatchObject({ type: "cf-harness.web-fetch-file" });
+      const cdn = { confidentiality: caveatsOf("http://cdn.example") };
+      expect(shells[1]!.cfcInvocationContext?.cfcInputLabels?.entries).toEqual([
+        { path: ["args"], label: cdn },
+        { path: ["stdin"], label: cdn },
+      ]);
+    });
+
+    it("keeps the redirects on an error that comes after them, so the caveats name every origin the fetch asked", async () => {
+      const { sandbox, shells } = recordingSandbox();
+
+      const { output } = await fetchFromServer(
+        redirectingTo(picture(PNG, "image/png", 404)),
+        "http://public.example/start",
+        SAVE,
+        sandbox,
+      );
+
+      expect(expectError(output)).toMatchObject({
+        code: "fetch_failed",
+        status: 404,
+        finalUrl: "http://cdn.example/harbor.png",
+        redirects: [{ location: "http://cdn.example/harbor.png" }],
+      });
+      expect(webFetchOutputUrls(output)).toEqual([
+        "http://public.example/start",
+        "http://cdn.example/harbor.png",
+        "http://cdn.example/harbor.png",
+      ]);
+      expect(shells).toHaveLength(0);
+    });
+
+    it("names the file by what its bytes are, whatever type the server declared", async () => {
+      const { sandbox } = recordingSandbox();
+
+      const { output } = await fetchFromServer(
+        picture(JPEG, "image/png"),
+        "http://public.example/harbor.png",
+        SAVE,
+        sandbox,
+      );
+
+      expect(output).toMatchObject({
+        mediaType: "image/jpeg",
+        path: expect.stringMatching(/\.jpeg$/),
+      });
+    });
+
+    it("returns `unsupported_content_type`, writing nothing, for a declared picture whose bytes are not one, an SVG, and text", async () => {
+      const { sandbox, shells } = recordingSandbox();
+      const svg = new TextEncoder().encode("<svg></svg>");
+
+      for (
+        const [body, contentType] of [
+          [svg, "image/png"],
+          [svg, "image/svg+xml"],
+          [new TextEncoder().encode("words"), "text/plain"],
+        ] as const
+      ) {
+        const { output } = await fetchFromServer(
+          picture(body, contentType),
+          "http://public.example/harbor",
+          SAVE,
+          sandbox,
+        );
+        expect(expectError(output)).toMatchObject({
+          code: "unsupported_content_type",
+          contentType,
+        });
+      }
+      expect(shells).toHaveLength(0);
+    });
+
+    it("returns `too_large` for a picture over the size limit, writing nothing, and saves one of exactly the limit", async () => {
+      const { sandbox, shells } = recordingSandbox();
+      const over = new Uint8Array(MAX_IMAGE_ATTACHMENT_BYTES + 1);
+      over.set(PNG);
+
+      const { output } = await fetchFromServer(
+        picture(over, "image/png"),
+        "http://public.example/huge.png",
+        SAVE,
+        sandbox,
+      );
+      expect(expectError(output).code).toBe("too_large");
+      expect(shells).toHaveLength(0);
+
+      const { output: saved } = await fetchFromServer(
+        picture(over.subarray(0, MAX_IMAGE_ATTACHMENT_BYTES), "image/png"),
+        "http://public.example/large.png",
+        SAVE,
+        sandbox,
+      );
+      expect(saved).toMatchObject({ bytes: MAX_IMAGE_ATTACHMENT_BYTES });
+      expect(shells).toHaveLength(1);
+    });
+
+    it("returns `write_failed` when the sandbox cannot write the file", async () => {
+      const { sandbox } = recordingSandbox(1);
+
+      const { output } = await fetchFromServer(
+        picture(PNG, "image/png"),
+        "http://public.example/harbor.png",
+        SAVE,
+        sandbox,
+      );
+
+      expect(expectError(output)).toMatchObject({
+        code: "write_failed",
+        finalUrl: "http://public.example/harbor.png",
+      });
+    });
+
+    describe("the run's record of saved pictures", () => {
+      /** web_fetch's output, and its records, with `sandbox` and `record`. */
+      const fetchRecording = async (
+        sandbox: SandboxRuntime,
+        record: (record: WebFetchPictureRecord) => Promise<void> = () =>
+          Promise.resolve(),
+      ) => {
+        await server?.close();
+        const { port } = startServer(picture(PNG, "image/png"));
+        const records: WebFetchPictureRecord[] = [];
+        const output = createWebFetchTool({
+          localNetworks: () => [],
+          network: servedNetwork(port),
+        }).invoke(
+          {
+            ...createContext(sandbox),
+            recordWebFetchPicture: (given) => {
+              records.push(given);
+              return record(given);
+            },
+          },
+          { url: "http://public.example/harbor.png", ...SAVE },
+        );
+        return { output, records };
+      };
+
+      it("records the saved picture with its caveats and its URL fetch's provenance", async () => {
+        const saved = await fetchRecording(recordingSandbox().sandbox);
+        const output = await saved.output;
+        const digest = await sha256Bytes(PNG);
+
+        expect(saved.records).toEqual([{
+          type: "cf-harness.web-fetch-picture",
+          runId: "run-1",
+          picture: output,
+          label: { confidentiality: caveatsOf("http://public.example") },
+          ingest: cfcAtom.externalUrlFetchIngest(
+            "http://public.example/harbor.png",
+            "http://public.example/harbor.png",
+            FETCHED_AT,
+            digest,
+          ),
+          transport: cfcAtom.networkProvenance("public.example", false),
+        }]);
+      });
+
+      it("records what it received before writing, so a failed write leaves a record", async () => {
+        const failed = await fetchRecording(recordingSandbox(1).sandbox);
+
+        expect(await failed.output).toMatchObject({ code: "write_failed" });
+        expect(failed.records).toHaveLength(1);
+      });
+
+      it("throws, rather than answer a fetch error, when the sandbox or the record fails, writing nothing in the second case", async () => {
+        const broken = await fetchRecording(
+          recordingSandbox(new Error("sandbox gone")).sandbox,
+        );
+        await expect(broken.output).rejects.toThrow("sandbox gone");
+
+        const { sandbox, shells } = recordingSandbox();
+        const unrecorded = await fetchRecording(
+          sandbox,
+          () => Promise.reject(new Error("disk full")),
+        );
+        await expect(unrecorded.output).rejects.toThrow("disk full");
+        expect(shells).toHaveLength(0);
+      });
+    });
+
+    it("returns `not_admitted`, asking the network nothing, in a run whose read ceiling does not admit a page's caveats", async () => {
+      await server?.close();
+      const { port } = startServer(picture(PNG, "image/png"));
+      const fetchUnder = (cfcReadCaveatKinds?: string[]) =>
+        createWebFetchTool({
+          localNetworks: () => [],
+          network: servedNetwork(port),
+        }).invoke(
+          {
+            ...createContext(recordingSandbox().sandbox),
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
+          },
+          { url: "http://public.example/harbor.png", ...SAVE },
+        );
+
+      expect(await fetchUnder()).toMatchObject({ code: "not_admitted" });
+      expect(server!.requests).toHaveLength(0);
+      expect(
+        await fetchUnder([
+          CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+          CFC_CONCEPT_KIND.PromptInfluence,
+        ]),
+      ).toMatchObject({ type: "cf-harness.web-fetch-file" });
+      expect(server!.requests).toHaveLength(1);
+    });
+
+    it("throws for a text limit given with savePicture", async () => {
+      for (const limit of [{ maxBytes: 10 }, { maxTextChars: 10 }]) {
+        await expect(
+          invoke({}, { url: "https://public.example/", ...SAVE, ...limit }),
+        ).rejects.toThrow("a saved picture takes neither");
+      }
+    });
+
+    describe("the write, run by a shell on this host", () => {
+      /**
+       * A sandbox whose shell is this host's `/bin/sh`, in `root`, which
+       * stands for the workspace.
+       */
+      const hostShellSandbox = (root: string): SandboxRuntime => ({
+        ...unusedSandbox,
+        defaultWorkingDirectory: () => root,
+        runShell: (request) =>
+          new DenoProcessRunner().run({
+            command: "/bin/sh",
+            args: ["-c", request.command, "sh", ...(request.args ?? [])],
+            cwd: root,
+            ...(request.stdin !== undefined ? { stdin: request.stdin } : {}),
+          }),
+      });
+
+      /** The names in `directory`, sorted. */
+      const namesIn = async (directory: string) =>
+        (await Array.fromAsync(Deno.readDir(directory)))
+          .map((entry) => entry.name).sort();
+
+      it("leaves the picture's bytes at the path it names, and no partial file", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const { output } = await fetchFromServer(
+            picture(PNG, "image/png"),
+            "http://public.example/harbor.png",
+            SAVE,
+            hostShellSandbox(root),
+          );
+
+          const path = (output as { path: string }).path;
+          expect(await Deno.readFile(path)).toEqual(PNG);
+          expect(await namesIn(join(root, "web-fetch"))).toEqual([
+            path.slice(path.lastIndexOf("/") + 1),
+          ]);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("returns `write_failed`, leaving no partial file, for a directory at the path or a link as the directory", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        const elsewhere = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const digest = await sha256Bytes(PNG);
+          const target = join(root, "web-fetch", `${digest.slice(7)}.png`);
+          await Deno.mkdir(target, { recursive: true });
+          const { output: blocked } = await fetchFromServer(
+            picture(PNG, "image/png"),
+            "http://public.example/harbor.png",
+            SAVE,
+            hostShellSandbox(root),
+          );
+          expect(blocked).toMatchObject({ code: "write_failed" });
+          expect(await namesIn(join(root, "web-fetch"))).toEqual([
+            `${digest.slice(7)}.png`,
+          ]);
+          expect(await namesIn(target)).toEqual([]);
+
+          await Deno.remove(join(root, "web-fetch"), { recursive: true });
+          await Deno.symlink(elsewhere, join(root, "web-fetch"));
+          const { output: linked } = await fetchFromServer(
+            picture(PNG, "image/png"),
+            "http://public.example/harbor.png",
+            SAVE,
+            hostShellSandbox(root),
+          );
+          expect(linked).toMatchObject({ code: "write_failed" });
+          expect(await namesIn(elsewhere)).toEqual([]);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+          await Deno.remove(elsewhere, { recursive: true });
+        }
+      });
+    });
+
+    it("asks servers for the picture formats it saves", async () => {
+      await fetchFromServer(respondWith(`${PLAIN_HEAD}text`));
+
+      expect(server!.requests[0]).toContain(
+        "image/png,image/jpeg,image/gif,image/webp;q=0.8",
+      );
     });
   });
 

@@ -205,7 +205,7 @@ class FakeRunSandboxRuntime extends FakeSandboxRuntime {
       command: request.argv.join(" "),
       cwd: request.cwd,
       env: request.env,
-      stdinText: request.stdinText,
+      stdin: request.stdin,
       timeoutMs: request.timeoutMs,
       cfcInvocationContext: request.cfcInvocationContext,
     });
@@ -6926,7 +6926,7 @@ test("CfHarnessPromptLoop activates browser subagent skills and host skill scrip
         CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
         AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
       },
-      stdinText: scriptSource,
+      stdin: scriptSource,
       timeoutMs: 60000,
     });
     const delegateToolMessage = result.transcript.at(-2);
@@ -12681,6 +12681,179 @@ describe("CfHarnessPromptLoop web_fetch results", () => {
     expect(result.runState.toolOutputs.map((ref) => ref.toolId)).toEqual([
       "web_fetch",
     ]);
+  });
+
+  it("adds both prompt caveats, sourced to the fetched address's origin, to the model's context", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-caveats",
+        model: "gpt-test",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      code: "blocked_url",
+    });
+    const page = cfcAtom.resource("WebPage", "http://localhost:8080");
+    expect(result.runState.cfcModelContext?.observations).toMatchObject([{
+      toolId: "web_fetch",
+      outputId: "run-web-fetch-caveats:web_fetch:1",
+      channels: ["output"],
+      label: {
+        confidentiality: [
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+        ],
+      },
+    }]);
+  });
+
+  it("withholds a result whose caveats the run's read ceiling does not admit, and passes one its observation policy admits", async () => {
+    const resultUnder = async (cfcReadCaveatKinds?: string[]) => {
+      const loop = new CfHarnessPromptLoop({
+        engine: new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+          runId: "run-web-fetch-ceiling",
+          model: "gpt-test",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
+          },
+        }),
+        allowedToolIds: ["web_fetch"],
+        modelClient: scriptedModelClient([
+          toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+          toolCallsTurn([["finish_task", {
+            outcome: "completed",
+            message: "Done.",
+          }]]),
+        ]),
+      });
+      const result = await loop.runPrompt({
+        prompt: "Fetch it.",
+        promptSlotBinding: directPromptSlotBinding,
+      });
+      return {
+        content: toolMessageContent(result.transcript, "call-1"),
+        observations: result.runState.cfcModelContext?.observations ?? [],
+      };
+    };
+
+    const withheld = await resultUnder();
+    expect(withheld.content).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-observable",
+    });
+    expect(JSON.stringify(withheld.content)).not.toContain("localhost");
+    expect(withheld.observations).toEqual([]);
+
+    const admitted = await resultUnder([
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      CFC_CONCEPT_KIND.PromptInfluence,
+    ]);
+    expect(admitted.content).toMatchObject({ code: "blocked_url" });
+    expect(admitted.observations).toHaveLength(1);
+  });
+
+  it("refuses to save a picture without a direct command under enforce-explicit, and fetches text", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-context",
+        model: "gpt-test",
+        cfcEnforcementMode: "enforce-explicit",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([
+          ["web_fetch", {
+            url: "https://images.example/harbor.png",
+            savePicture: true,
+          }],
+          ["web_fetch", { url: "http://localhost:8080/page" }],
+        ]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: contextPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+    });
+    expect(toolMessageContent(result.transcript, "call-2")).toMatchObject({
+      code: "blocked_url",
+    });
+  });
+
+  it("refuses a web_fetch subagent's call to save a picture, as its profile only reads, and lets it read", async () => {
+    const childTranscripts: HarnessTranscriptMessage[][] = [];
+    const turns: HarnessAssistantTranscriptMessage[] = [
+      toolCallsTurn([["delegate_task", {
+        profile: "web_fetch",
+        goal: "Save the harbor picture.",
+      }]]),
+      toolCallsTurn([
+        ["web_fetch", { url: "http://localhost:8080/harbor.png" }],
+        ["web_fetch", {
+          url: "https://images.example/harbor.png",
+          savePicture: true,
+        }],
+      ]),
+      { role: "assistant", content: "Could not save it." },
+      { role: "assistant", content: "Done." },
+    ];
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-child",
+        model: "gpt-test",
+        cfcEnforcementMode: "disabled",
+      }),
+      allowedSubagentProfiles: ["web_fetch"],
+      modelClient: {
+        providerId: "openai-compatible-gateway",
+        complete(request) {
+          if (request.runId !== "run-web-fetch-child") {
+            childTranscripts.push([...request.transcript]);
+          }
+          return Promise.resolve({
+            assistant: turns.shift() ?? { role: "assistant", content: "Done." },
+          });
+        },
+      },
+    });
+
+    await loop.runPrompt({
+      prompt: "Save it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(childTranscripts.at(-1)!, "call-1"))
+      .toMatchObject({ code: "blocked_url" });
+    const answer = toolMessageContent(childTranscripts.at(-1)!, "call-2");
+    expect(answer).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+      detail:
+        "web_fetch would write here, and this subagent's profile only reads",
+    });
   });
 });
 

@@ -1,5 +1,6 @@
 /** Checks transport attribution and receipt evidence for host Loom commands. */
 
+import { stdinText } from "./support/stdin-text.ts";
 import { expect } from "@std/expect";
 
 import {
@@ -131,7 +132,7 @@ describe("loom-authoring", () => {
           "--expect",
           "1",
         ]);
-        expect(JSON.parse(request.stdinText!)).toEqual(input);
+        expect(JSON.parse(stdinText(request.stdin))).toEqual(input);
         return runner.run();
       },
     });
@@ -380,7 +381,7 @@ describe("loom-authoring", () => {
         "-",
         "--json",
       ]);
-      expect(JSON.parse(calls[0].stdinText!)).toEqual(input);
+      expect(JSON.parse(stdinText(calls[0].stdin))).toEqual(input);
       expect(calls[0].clearEnv).toBe(true);
       expect(calls[0].env?.LOOM_PAGE_RPC_QUEUE).toBe("/trusted/queue");
       expect(result.status).toBe("ok");

@@ -183,6 +183,9 @@ export interface HarnessSessionConfig {
   /** Explicit host-owned endpoint for the commands the host offers. */
   loomCommands?: HarnessLoomCommandsConfig;
 
+  /** Where the run records the pictures `web_fetch` saves, if anywhere. */
+  webFetchRecordPath?: string;
+
   patternIndex?: HarnessPatternIndexConfig;
   skillsSh?: HarnessSkillsShConfig;
 
@@ -409,6 +412,9 @@ export const harnessSessionEngineOptions = (
       : {}),
     ...(config.loomCommands !== undefined
       ? { loomCommands: config.loomCommands }
+      : {}),
+    ...(config.webFetchRecordPath !== undefined
+      ? { webFetchRecordPath: config.webFetchRecordPath }
       : {}),
     ...(config.patternIndex !== undefined
       ? { patternIndex: config.patternIndex }

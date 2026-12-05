@@ -471,6 +471,26 @@ describe("runHarnessJob()", () => {
     expect(seen.loopOptions!.loomCommands).toEqual(commands);
   });
 
+  it("passes the spec's picture record file into the harness, and none when the spec names none", async () => {
+    const records = await Deno.realPath(await Deno.makeTempDir());
+    try {
+      const path = join(records, "job-own-id.jsonl");
+      const named = await runScripted(
+        plainSpec({ tools: ["web_fetch"], webFetchRecordPath: path }),
+        answering("Titan"),
+      );
+      expect(named.result.outcome).toBe("completed");
+      expect(named.seen.loopOptions!.webFetchRecordPath).toBe(path);
+      const unnamed = await runScripted(
+        plainSpec({ tools: ["web_fetch"] }),
+        answering("Titan"),
+      );
+      expect(unnamed.seen.loopOptions!.webFetchRecordPath).toBeUndefined();
+    } finally {
+      await Deno.remove(records, { recursive: true });
+    }
+  });
+
   it("hands a browser host to the run's engine, with the subagent profiles the spec allows", async () => {
     const host = new LocalJobBrowserHost();
     const { result, seen } = await runScripted(

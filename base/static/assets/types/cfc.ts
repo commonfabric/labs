@@ -59,6 +59,8 @@ export declare const CFC_ATOM_TYPE: {
   readonly InjectionSafe: "https://commonfabric.org/cfc/atom/InjectionSafe";
   readonly LinkReference: "https://commonfabric.org/cfc/atom/LinkReference";
   readonly LlmDerived: "https://commonfabric.org/cfc/atom/LlmDerived";
+  readonly NetworkProvenance:
+    "https://commonfabric.org/cfc/atom/NetworkProvenance";
   readonly Origin: "https://commonfabric.org/cfc/atom/Origin";
   readonly Policy: "https://commonfabric.org/cfc/atom/Policy";
   readonly PolicyCertified: "https://commonfabric.org/cfc/atom/PolicyCertified";
@@ -141,9 +143,26 @@ export type CfcFetchExternalIngestAtom = CfcAtomObject & {
   readonly channel?: never;
   readonly audience?: never;
 };
+export type CfcUrlFetchExternalIngestAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.ExternalIngest;
+  readonly kind: "url-fetch";
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly receivedAt: string;
+  readonly valueDigest: string;
+  readonly pinnedSource?: never;
+  readonly channel?: never;
+  readonly audience?: never;
+};
+export type CfcNetworkProvenanceAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.NetworkProvenance;
+  readonly host: string;
+  readonly tls: boolean;
+};
 export type CfcExternalIngestAtom =
   | CfcVouchedChannelExternalIngestAtom
-  | CfcFetchExternalIngestAtom;
+  | CfcFetchExternalIngestAtom
+  | CfcUrlFetchExternalIngestAtom;
 export type CfcUserAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.User;
   readonly subject: string;
@@ -389,6 +408,16 @@ export declare const cfcAtom: {
     receivedAt: string,
     valueDigest: string,
   ) => CfcFetchExternalIngestAtom;
+  readonly networkProvenance: (
+    host: string,
+    tls: boolean,
+  ) => CfcNetworkProvenanceAtom;
+  readonly externalUrlFetchIngest: (
+    url: string,
+    finalUrl: string,
+    receivedAt: string,
+    valueDigest: string,
+  ) => CfcUrlFetchExternalIngestAtom;
   readonly promptSlotBound: <Source extends CfcAtom, Role extends string>(
     source: Source,
     role: Role,
