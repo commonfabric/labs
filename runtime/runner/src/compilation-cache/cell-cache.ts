@@ -331,6 +331,19 @@ export function deriveModuleDelegations<
 }
 
 /**
+ * The revision of the rules {@link deriveModulePredecessors} matches by, which
+ * a piece's `pieceSourceDelegations` member records beside the edges it
+ * re-derived its history under (`succession-replay.ts`). Raise it with any
+ * change that lets the matcher match a module it did not match before, and
+ * every piece re-derives its earlier source updates under the new rules at its
+ * next one. A new entry in `MOVED_PATTERN_KEYS` does not raise it: a pattern
+ * and its entry land together, and a runtime whose table lacks an entry the
+ * patterns route's has does not follow that route's releases
+ * (`PATTERN_KEY_MOVES_HEADER`).
+ */
+export const MODULE_SUCCESSION_RULES = 1;
+
+/**
  * The match {@link deriveModuleDelegations} makes for each successor in
  * `next`, kept apart: the previous module it succeeds (itself, for a module
  * the update leaves unchanged), and the attested list that module's record

@@ -1155,9 +1155,20 @@ gets the list as written and no earlier successor of the predecessor or of the
 successor sees it (`composeRecordedEdges`), and closes the candidate's modules,
 before the transaction opens, so the transaction is pinned to the closed set;
 the transition is refused as a source that moved if the member has changed
-since. Any other transition carries `edges` and closes the next pattern's
-modules over them, so a module the next pattern keeps or brings back keeps its
-grant and a new module gets none. Once a source update's transition commits, the
+since. Before it composes, a source update whose runtime's succession rules
+(`MODULE_SUCCESSION_RULES` in `cell-cache.ts`) are later than the revision the
+member's `successionRules` names, or whose member names none, re-derives each
+earlier transition of the piece that the record shows was a source update, and
+adds each successor's edge to the module it succeeds, as this runtime matches
+them, at the position that transition recorded at (`replaySuccession` in
+`succession-replay.ts`); the update then writes its runtime's revision. The
+evidence that a transition was a source update is the edge between its two
+entry modules at its position, which every source update records, or, before
+the earliest position the edges hold, the next entry's source document listing
+the previous entry, which its staging writes. Any other transition carries
+`edges` and `successionRules` and closes the next pattern's modules over them,
+so a module the next pattern keeps or brings back keeps its grant and a new
+module gets none. Once a source update's transition commits, the
 runtime registers its delegations and stages them on the successor's source and
 compiled cache records, on a cache transaction of its own that reads only those
 records (`#stageCommittedDelegations`). A staging that fails is not retried; the
@@ -1177,6 +1188,13 @@ cache records it delegates through, so it does not satisfy the correspondence
 procedure's step 4. Its two deciding sites, the recording in
 `applyPieceSourceTransition` and the registration in `PatternManager`, carry its
 `SPEC-PENDING` marker.
+
+The re-derivation amends that design ahead of the same ruling, at strict and
+with no dial. Against the pin it admits more, since a successor inherits the
+authority of a module an earlier update recorded no edge to, and it changes
+what the member stores, so it does not satisfy the correspondence procedure's
+step 4 either. Its deciding site, `PatternManager`'s `#replayedSuccession`,
+carries the specs#101 `SPEC-PENDING` marker.
 
 **Residuals.**
 
@@ -1210,6 +1228,18 @@ procedure's step 4. Its two deciding sites, the recording in
   hundred files composes in about 90 milliseconds, measured. Only a forged
   member makes the edges dense, and one with a million edges costs one
   preparation about twelve seconds, measured.
+- A re-derivation re-runs only what an earlier source update matched, and
+  adds none of the attested lists that update took in, so a module reaches a
+  list only through edges re-derived down to the module that holds it. A
+  transition whose staging failed before the member recorded it, or whose
+  member a runtime from before the member then left naming another pattern,
+  shows no evidence, and is not re-derived. The first update after the
+  revision rises loads every earlier pattern's verified source closure once: on
+  a Home with 96 revisions over 45 patterns, about 4 to 6 seconds against a
+  remote store and 0.6 seconds with the documents loaded, and the matching
+  itself under 10 milliseconds, measured. It adds an edge per module per
+  earlier source update not already recorded at that position, 514 on that
+  Home.
 - A grant whose staging failed. The piece's own authority does not depend on
   the staging, but the grant stays missing from the cache records where nothing
   of the piece's carries it to them, so three readers of the records alone are
