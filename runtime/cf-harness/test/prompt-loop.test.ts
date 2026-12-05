@@ -40,6 +40,7 @@ import type { HarnessSkillActivations } from "../src/contracts/skill.ts";
 import {
   BROWSER_SUBAGENT_PROFILE_CONFIG,
   type HarnessSubagentRunRef,
+  PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
   PATTERN_AUTHOR_SUBAGENT_SKILL_NAMES,
 } from "../src/contracts/subagent.ts";
 import type { HarnessRunReport } from "../src/contracts/run-report.ts";
@@ -6667,6 +6668,28 @@ test("buildSubagentSystemPrompt tells a child about host skill script execution 
   });
   assertStringIncludes(sandboxPrompt, scriptsLine);
   assertEquals(sandboxPrompt.includes(hostLine), false);
+});
+
+test("buildSubagentSystemPrompt tells a pattern author how to revise a piece only when it may call revise_piece", () => {
+  const reviseLine =
+    "send revise_piece only the files you change, named as the read lists them";
+  const withRevise = buildSubagentSystemPrompt("/workspace", {
+    ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
+    allowedToolIds: [
+      ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG.allowedToolIds.filter((id) =>
+        id !== "revise_piece"
+      ),
+      "revise_piece",
+    ],
+  });
+  assertStringIncludes(withRevise, reviseLine);
+
+  const withoutRevise = buildSubagentSystemPrompt("/workspace", {
+    ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
+    allowedToolIds: PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG.allowedToolIds
+      .filter((id) => id !== "revise_piece"),
+  });
+  assertEquals(withoutRevise.includes(reviseLine), false);
 });
 
 test("CfHarnessPromptLoop activates browser subagent skills and host skill scripts", async () => {

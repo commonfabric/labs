@@ -134,6 +134,27 @@ describe("source-revision", () => {
       expect(dropped).toEqual([]);
     });
 
+    it("keeps a binary media file the revised source still reads, once", async () => {
+      const { program } = await revisedPieceSourceProgram(
+        runtime,
+        {
+          entry: "/main.tsx",
+          files: [
+            { name: "/main.tsx", contents: entryReading("./hero.png") },
+            { name: "/hero.png", contents: PICTURE },
+          ],
+          dataFiles: ["/hero.png"],
+        },
+        [{
+          name: "/main.tsx",
+          contents: entryReading("./hero.png") + "// revised\n",
+        }],
+      );
+
+      expect(names(program)).toEqual(["/hero.png", "/main.tsx"]);
+      expect(program.dataFiles).toEqual(["/hero.png"]);
+    });
+
     it("carries every data file when the current source no longer resolves", async () => {
       // The current entry imports a module the tree lacks; the revision is
       // what fixes it, so it has to be accepted.
@@ -194,6 +215,40 @@ describe("source-revision", () => {
         },
         [{ name: "/lib/orphan.ts", contents: "export const y = 1;\n" }],
       )).rejects.toThrow('"/lib/orphan.ts" would not be part of');
+    });
+
+    it("refuses to write a binary media file, naming it", async () => {
+      await expect(revisedPieceSourceProgram(
+        runtime,
+        {
+          entry: "/main.tsx",
+          files: [
+            { name: "/main.tsx", contents: entryReading("./hero.png") },
+            { name: "/hero.png", contents: PICTURE },
+          ],
+          dataFiles: ["/hero.png"],
+        },
+        [{ name: "/hero.png", contents: "not a picture" }],
+      )).rejects.toThrow('"/hero.png" is a binary media file');
+    });
+
+    it("refuses a file changed twice, naming it", async () => {
+      await expect(revisedPieceSourceProgram(
+        runtime,
+        {
+          entry: "/main.tsx",
+          files: [{ name: "/main.tsx", contents: entryReading() }],
+        },
+        [
+          { name: "/main.tsx", contents: entryReading() },
+          { name: "/main.tsx", contents: entryReading() },
+        ],
+      )).rejects.toThrow('"/main.tsx" is changed more than once');
+    });
+
+    it("refuses a piece that holds no authored source", async () => {
+      await expect(revisedPieceSourceProgram(runtime, { files: [] }, []))
+        .rejects.toThrow("holds no authored source");
     });
 
     it("refuses a name that is not grounded and normalized, naming it", async () => {

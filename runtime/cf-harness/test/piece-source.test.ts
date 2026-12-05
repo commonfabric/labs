@@ -893,6 +893,43 @@ describe("piece-source", () => {
       expect(output.message).toContain("oldText was not found");
     });
 
+    it("refuses a malformed files entry, saying what it needs", async () => {
+      const engine = createEngine();
+      const { token, revision } = await createCalendarPiece(engine);
+      const cases: Array<[unknown[], string]> = [
+        [[{ contents: factorModule(3) }], "files[0] needs the name"],
+        [
+          [
+            { name: "/app/lib/factor.ts", contents: factorModule(3) },
+            { name: "/app/lib/factor.ts", contents: factorModule(4) },
+          ],
+          '"/app/lib/factor.ts" is named more than once',
+        ],
+        [
+          [{ name: "/app/lib/factor.ts" }],
+          '"/app/lib/factor.ts" needs exactly one of contents and a non-empty edits',
+        ],
+        [
+          [{
+            name: "/app/lib/new.ts",
+            edits: [{ oldText: "a", newText: "b" }],
+          }],
+          '"/app/lib/new.ts" is not a file of the piece\'s source',
+        ],
+      ];
+
+      for (const [files, message] of cases) {
+        const output = (await engine.invokeBuiltinTool("revise_piece", {
+          token,
+          files: files as never,
+          expectedRevisionId: revision,
+        })).output as PieceSourceToolErrorOutput;
+
+        expect(output.status).toBe("error");
+        expect(output.message).toContain(message);
+      }
+    });
+
     it("refuses sourceText alongside a file naming the entry", async () => {
       const engine = createEngine();
       const { token, revision } = await createCalendarPiece(engine);
