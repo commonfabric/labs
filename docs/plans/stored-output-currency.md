@@ -11,7 +11,8 @@ not measured at all. Stages 6 to 8 are not started. Of stage 9, marking by
 path, parts 9a and 9b are built: a revision marks a slice only where it
 wrote a root field of the document that the slice's row names, in the
 slice's own space and across spaces, as "Marking by path" says; parts 9c
-and 9d are not built.
+and 9d are not built. Stage 10, starting only the piece beneath a root that
+refuses it, is a design to be ruled on.
 [`stored-output-currency-across-spaces.md`](stored-output-currency-across-spaces.md)
 continues this plan for a piece that reads another space or a wish, and its
 steps 1 to 3 come before stage 5.
@@ -611,7 +612,9 @@ slice changed. So:
 One thing this leaves as it is. A slot that is rewritten each time the set
 of viewers changes costs the returning viewer a start, because a start is
 what writes the slot for them: the index is then right about such a piece
-and no faster for it.
+and no faster for it. Where that piece is beneath another root, the start
+is of the root's piece; "Starting only the piece beneath a root that
+refuses it" proposes starting the slot's piece alone instead.
 
 ## Checking it before relying on it
 
@@ -1239,6 +1242,278 @@ sound only while no recorded computation reads a record-only field or a
 document's root, which nothing enforces. With paths in the rows the index decides it for
 each row.
 
+## Starting only the piece beneath a root that refuses it
+
+Not built. This section is a design to be ruled on; the questions it leaves
+open are listed at its end, none of them ruled. Stage 10 and acceptance
+tests 42 to 50 are how it would be built.
+
+A root is judged on its own piece and on every recorded piece beneath it
+("What the demand pass does with it"), and a root the judgment refuses is
+loaded, which starts its own piece. Where the refusal comes only from a
+piece beneath the root, that start derives nothing the store does not hold
+except what the piece beneath derives.
+
+The Topics board shows the case. A `#profile` wish of the board's piece
+creates, for a viewer with no profile, a profile creation piece beneath the
+board's piece. That piece's view is a derived document whose instance at the
+space's key each session's run decides ("An instance a run at another key
+decides"): the run writes there a link to the session's own instance of a
+cell. A new session's chain holds no row for that slot, so the judgment
+refuses the creation piece with `unvouched-instance`, and with it every root
+the creation piece is beneath, the board's root among them. A page load of
+the shell opens a new session, so every visit of such a viewer starts the
+board's piece. On a clone of the production board, after a restart with a
+later release time, the board's root was refused this way at every visit,
+for this reason only, while up to some 16,400 of the roots the session
+demanded were served from the store. The viewer's Home piece holds three
+pieces of the same shape beneath it: profile creation, the chat list and the
+social spaces list.
+
+The board piece's start runs the board's own computations, the one that maps
+every Topic among them, instantiates every piece beneath it, and runs each
+demanded computation of those ("Known limits"). Starting the creation piece
+alone derives the new session's view of it and nothing else.
+
+### When a root stays unloaded while a piece beneath it starts
+
+For a refused root, the judgment returns the pieces that failed a demand
+row, each with its reason. A root is **refused beneath** when:
+
+1. its own piece passes: the piece's `space` slice is clean and of the
+   epoch, and every demand row that the piece itself writes or owns passes,
+   as for a root the store can serve;
+2. every failing piece is recorded beneath the root (`currency_under`),
+   with one of the reasons a start of that piece clears:
+   `unvouched-instance`, `absent-owned` or `owner-not-clean`; and
+3. no slice the root rests on is stale only upstream. A root that is also
+   held keeps the rules of "Starting what is stale upstream".
+
+A refusal of the root's own piece, by `no-record`, `marked` or
+`other-epoch`, or by a demand row the piece writes or owns, fails the first
+condition, and the root is loaded as it is now.
+
+Under `skip` and `start-upstream` a root refused beneath is left unloaded, as
+a root the store can serve is, and the loop starts each failing piece alone,
+with the root named as one that encloses it ("Starting a piece beneath a
+root without the root's piece", below). The pieces between the root and a
+failing piece stay unstarted too: each passed its own rows, or it would be
+among the failing pieces.
+Under `record` the root is loaded as now, and `currency.nestedServable`
+counts it. A root refused any other way is loaded in every mode, as now.
+
+Leaving the root unloaded is sound for the root's own outputs on the terms
+that make any servable root sound. Every instance its piece vouches for is
+what a run of it would write, since the piece passes, and so is every link
+its outputs hold to a document of a piece beneath it. What the root's piece
+instantiated beneath it was decided by its pattern and by its computations'
+reads. A change to either marks the root's own piece: the pattern pointer is
+a root field that touches every path, and a read is decided by its row. A
+change to what it instantiates therefore fails the first condition, and the
+root is loaded.
+
+Where a failing piece's start ends without the piece running, as a load of
+a root with no pattern pointer or a refused start does, the loop loads the
+root as a refused one is, and counts it in `currency.nestedAbandoned`. The
+rule's failure costs the start of the root's piece, which is what happens
+now.
+
+### What the started piece's writes do to the root
+
+The failing piece runs for the root's demanders and commits what it
+derives. Each commit is an input, and an advance decides it by path as any
+other ("When a revision is ahead of a row"):
+
+- a slice of the root's own piece whose row the commit is ahead of is
+  marked. The root is re-armed at the commit's sequence number, as a commit
+  that marks a root's piece re-arms it now, and the next judgment refuses
+  the root through its own piece, so it is loaded and its piece starts;
+- a slice of another piece beneath the root whose row the commit is ahead
+  of is marked. The root is then refused beneath again, with that piece
+  among the failing ones, and that piece starts alone;
+- a slice none of whose rows the commit is ahead of stays as it was, and
+  the root stays unloaded. The failing piece's record then vouches for the
+  new session's instances, and the next judgment passes the root.
+
+This converges. Each judgment of the root passes it, starts a piece that
+was not running, the root's own piece or one beneath it, or finds every
+failing piece running already, which leaves the root unloaded and starts
+nothing: a running piece answers what a session demands of it by running,
+as it does now. A piece that runs stays running for the tenure, and a root
+found running is loaded, as it is now. A root has finitely many pieces
+beneath it, so the starts its judgments make end, at the latest, with its
+own piece started.
+
+No reader is served a value from before the failing piece's write as
+current. A commit that marks a root's piece, or a piece beneath it, re-arms
+the root at the commit's sequence number, and the watermark stays below
+that commit until the piece has started and derived (`serving-loop.md` §1).
+The failing piece's commits are such commits; nothing in this rule exempts
+them. Before the failing piece's first commit, the instances the new session
+demands of it are absent or another run's, and the failing piece's root,
+which the loop has loaded, holds the watermark as any loading root does.
+
+### Starting a piece beneath a root without the root's piece
+
+A piece started alone runs from what the store holds. Its result document
+names its pattern, and its argument document holds what the enclosing
+piece's instantiation passed it: links into the enclosing piece's cells, and
+constants. The enclosing piece passes, so those cells hold what it would
+write. The piece runs at the scope of its result document, and its
+computations narrow to each viewer they run for, as when the enclosing
+piece starts it.
+
+What a piece started alone lacks is its enclosing roots. A piece's demand
+roots are the roots of the pieces that instantiated it, ending with itself
+(`Runner.#demandRootChains`), and a computation's run finds the sessions it
+runs for through them (`serverRunDemandersFor()`). A piece started alone has
+only its own root, so its per-viewer computations run for the sessions that
+demand its own roots, and not for those that demand a root it is beneath.
+
+**The demanders of an enclosing root count as demanders of each piece
+beneath it, however the piece was started.** A start of the enclosing piece
+gives the piece beneath exactly that, and the judgment depends on it. A
+demand row for an instance the piece beneath writes, held by a session that
+demands only the enclosing root, is answered only by a run of that piece for
+that session. Without that run, the root stays refused beneath, and the
+loop starts a piece that never runs for the session it was started for.
+
+Topic top/3803 records the runner defect this depends on. A nested piece
+started alone, whose enclosing piece starts later in the same tenure, keeps
+the chain it was started with. Each node copies its demand roots when it is
+instantiated, and the enclosing piece's start of a child that already runs
+returns early in `#startWithTx()`, before the chain is extended. The nested
+piece's per-user computations then run once, for no demander: the Topic's
+reproduction runs a nested piece's per-user derivation for each of the
+enclosing root's demanders when the enclosing piece starts first, and once,
+for none, when the nested piece starts first.
+
+So stage 10a, a prerequisite, changes the runner:
+
+- a piece can be started with the roots that enclose it named, without
+  starting them, and its chain is then those roots and itself;
+- a computation reads its piece's demand roots as the chain stands when it
+  runs, and not as a copy taken when it was instantiated;
+- a start of an enclosing piece that finds a child running extends the
+  child's chain, so that the child's computations are re-armed for the
+  demanders the extension adds, and leaves the child's registration as it
+  is;
+- the record of a piece names the enclosing roots of its chain as it
+  stands, so a piece started with its enclosing roots named is recorded
+  beneath them.
+
+The loop takes the roots that enclose a failing piece from the index
+(`currency_under`), and names each of them that a demanding session
+demands.
+
+### Letting the space slice answer for a slot every session writes alike
+
+The other way to leave the board's piece unstarted is to let a new session
+pass on the rows other sessions' slices hold for the slot, where each of
+those runs wrote it alike. The rule under "An instance a run at another key
+decides" files a row under the slice of the run that wrote the slot,
+because a broader slice that answered for it would vouch for a document
+none of its reads decide; the FabriChat benchmark counted that as false
+clean pieces.
+
+Passing a new session on other sessions' rows is sound only where the
+value a run writes to the slot cannot depend on which session ran it:
+
+- every slice that holds a row for the slot, at the slot's head, read no
+  instance at a user's or a session's key, so a new session's run reads
+  the same instances; and
+- the run's value depends on nothing about its viewer that is not a read.
+
+The index can test the first from the slices' read rows. It cannot test the
+second: a run's identity reaches what it writes through more than its
+reads, as through the scope its links resolve under and a wish that
+resolves for each viewer. Where a creation piece's view reads the session's
+own form state, the first test fails as well, and the rule saves nothing.
+
+The nested start makes the same saving without widening what a slice
+answers for, and it serves the case where the runs do not write alike.
+This alternative is not part of the design.
+
+### Changing the patterns
+
+Profile creation, the chat list and the social spaces list are system
+patterns, and a change to them removes these refusals with no runtime
+change. The refusal comes from a per-session piece being beneath a shared
+root. A wish that returns a link to a creation surface held elsewhere, such
+as a piece in the viewer's home space that the shell renders, leaves no
+such piece beneath the board, and the board's root passes. A piece that
+writes its per-session view only at the session's key does not help: a new
+session's demand of its own instance is refused until the piece runs for
+it, and with it the root above.
+
+The pattern change is the cheaper fix for these four pieces, and it does
+nothing for another pattern of the same shape. The nested start is the
+general rule.
+
+The measured refusal is that of a viewer with no profile, whose board
+renders the creation surface. Whether a viewer whose wish finds a profile
+still demands the creation piece's view is to be measured with stage 10's
+experiment.
+
+### Counters
+
+Among the `currency` counters (`serving-loop.md` §7):
+
+- `nestedRoots`: roots left unloaded while pieces beneath them started.
+- `nestedStarts`: pieces started alone for a root refused beneath, by the
+  reason they failed for.
+- `nestedEscalated`: roots left unloaded so that a later judgment in the
+  same tenure refused through their own piece, which then started.
+- `nestedAbandoned`: roots loaded because a failing piece's start ended
+  without the piece running.
+- `nestedServable`: under `record`, the roots that would have been left
+  unloaded.
+
+### The experiment
+
+On a clone of a board's space and of a viewer's home space, as under
+"Measuring it": a tenure that records the board, then a restart with a later
+`TOOLSHED_RELEASED_AT`, then a visit by the same viewer, which opens a new
+session; three times over, under `skip` and then under `record`, for a
+viewer with no profile and for one with a profile.
+
+Under `skip`, at the visit after the restart:
+
+- no computation of the board's piece runs, and its root is not loaded;
+- `nestedStarts` counts the creation piece beneath the board and the three
+  pieces beneath Home, and nothing else starts;
+- `nestedEscalated` and `nestedAbandoned` are zero;
+- the settled text of the board is byte-identical to that of a visit at
+  which the board's piece started;
+- `falseClean` and `falseCleanUndecided` are zero.
+
+Under `record`, `nestedServable` counts the same roots, and `falseClean`
+stays zero.
+
+### Questions to rule on
+
+None of these is ruled.
+
+1. **Whether the rule applies under `skip`.** Recommended: under `skip` and
+   `start-upstream` once stage 10a is built and the experiment under
+   `record` shows `falseClean` at zero, with no mode of its own.
+2. **Which reasons of a failing piece qualify.** Recommended: all three a
+   demand row returns (`unvouched-instance`, `absent-owned`,
+   `owner-not-clean`). Each is cleared by a start of that piece, and a
+   marked piece beneath a clean root is the case where the saving is
+   largest.
+3. **The space slice answering for a slot every session writes alike.**
+   Recommended: not built, for the reason above.
+4. **The pattern change for profile creation, the chat list and the social
+   spaces list.** Recommended: made as well, by those patterns' owners,
+   since it removes the refusal for every viewer before stage 10 lands.
+5. **What a failing piece's start that does not run does.** Recommended:
+   the root is loaded, as a refused one is.
+6. **How the loop names the enclosing roots.** Recommended: from
+   `currency_under`, through the runner's chain (stage 10a), and not as
+   demand rows the loop carries, which would make the failing piece run for
+   the root's demanders only while the rows stand.
+
 ## What changes in the specifications
 
 - `serving-loop.md` §3b and §6: the persisted scheduler state gains the
@@ -1265,6 +1540,19 @@ each row.
   change: a write to a document's `cfc` field touches every path, so a
   change to a label marks each reader of the document, which is ruled a
   host arrangement ("What a revision touched").
+- For starting only the piece beneath a root that refuses it, with stage 10:
+  §1, "A root the store can serve", says that a root whose own piece passes
+  and whose demand rows fail only for recorded pieces beneath it is left
+  unloaded under `skip` and `start-upstream`, that those pieces are started
+  alone with the root named as one that encloses them, and that a start of
+  theirs that does not run has the root loaded; its sentence "A root the
+  judgment does not pass is loaded in every mode but one case" names this
+  as the second case. §3b's account of the currency index says that a
+  judgment returns, for a refused root, the pieces that failed and whether
+  its own piece passes, and that a piece's demand roots are its chain as it
+  stands, extended by an enclosing piece's start, so that a piece beneath a
+  root runs for the root's demanders however it was started. §7 holds the
+  counters.
 
 ## Known limits
 
@@ -1453,6 +1741,14 @@ each row.
    "The order to build it in": 9a, paths of one component in one space,
    built; 9b, the same across spaces, built; 9c, paths at their full
    depth; 9d, the measurement.
+10. **Starting only the piece beneath a root that refuses it**, a design to
+    be ruled on, in three parts. 10a, the runner's demand chain: a piece
+    started with its enclosing roots named, a chain read as it stands, and
+    a running child's chain extended by its enclosing piece's start (Topic
+    top/3803). Tests 42 to 44. 10b, the judgment returns, for a refused
+    root, its failing pieces and whether its own piece passes, and the loop
+    leaves a root refused beneath unloaded and starts those pieces, with
+    the counters. Tests 45 to 49. 10c, the experiment. Test 50.
 
 ## Acceptance tests
 
@@ -1639,6 +1935,47 @@ For the serving loop, in `space-server-currency.test.ts`:
     start when the first piece's pattern pointer moves.
 41. The experiment under "Measuring it", run on a clone of a board's space
     and of a viewer's home space, with its counts recorded.
+
+For starting only the piece beneath a root that refuses it, the runner's
+demand chain, in `runtime/runner/test/`:
+
+42. A nested piece started alone, whose enclosing piece starts later in the
+    same tenure, runs a per-user derivation once for each demander of the
+    enclosing root, as it does when the enclosing piece starts first.
+43. A nested piece started with its enclosing root named, and that root's
+    piece not started, runs a per-user derivation once for each demander of
+    the enclosing root, and its record names the enclosing root among those
+    it is beneath.
+44. A demand that arrives at an enclosing root re-arms the computations of
+    a piece beneath it that was started alone.
+
+For the judgment, in `runtime/memory/test/`:
+
+45. A root whose own piece passes, and whose demand rows fail only for
+    recorded pieces beneath it, is returned with those pieces and their
+    reasons. A root whose own piece fails, by its `space` slice or by a
+    demand row it writes or owns, is returned refused as now, whatever is
+    beneath it.
+
+For the serving loop, in `space-server-currency.test.ts`:
+
+46. Under `skip`, a new session demanding a recorded enclosing piece whose
+    nested piece's slot at the space's key only other sessions' runs
+    decided: the enclosing piece does not start, the nested piece starts
+    and runs for the session, its record vouches for the session's
+    instance, the next judgment passes the root, and the session reads what
+    it reads where the enclosing piece starts.
+47. Under `skip`, where the nested piece's run writes a document the
+    enclosing piece read: the enclosing root is re-armed at that write's
+    sequence number, the next judgment refuses it through its own piece,
+    and the enclosing piece starts; the watermark does not pass the write
+    before the enclosing piece has derived.
+48. Under `skip`, where the nested piece's start ends without the piece
+    running, the enclosing root is loaded, and `nestedAbandoned` counts it.
+49. Under `record`, every root is loaded, `nestedServable` counts the root
+    of test 46, and `falseClean` stays zero.
+50. The experiment under "Starting only the piece beneath a root that
+    refuses it", with its counts recorded.
 
 ## Related
 
