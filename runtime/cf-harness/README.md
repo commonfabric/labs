@@ -3541,25 +3541,26 @@ wires that reference into `run_pattern` to check the inputs the piece actually
 uses. `revise_piece` applies a compatible revision in place; a successful
 receipt establishes the source update, not the behavior the user asked for.
 
-A revision names the files it changes, and every other file stays as it is.
-`files` gives each its complete `contents` or `edits`, the exact replacements
-`edit_file` applies; `sourceText` is shorthand for the entry's contents. The
-program written is the current tree with those files written into it, assembled
-from the entry by `harness.resolve`, as `cf piece setsrc` assembles a directory
-(`revisedPieceSourceProgram` in `@commonfabric/piece/ops`). So a module nothing
-imports any more is left out, and reported in `droppedFiles`; a file the
-revision writes that nothing imports is refused, since writing it would change
-nothing; and a data file the source reads is attached because the source reads
-it. A data file the source cannot name, which `setsrc` takes as a `--datafile`,
-is carried over. The entry keeps its name, the piece keeps the export it runs,
-and its source roots stay roots. A revision of a source with a module it does
-not replace — any revision naming `files`, and `sourceText` on a piece of
-several modules — states the revision it was written against as
-`expectedRevisionId`, since a change applied to a tree that has since moved
-would combine with another writer's newer modules; the `revisionId` it returns
-is the one the next revision names. `run_pattern` takes a single file, so a
-revision to a piece of several modules cannot be tried as a copy before it is
-applied.
+A revision names the files it changes. Every other code module stays as it is
+while something the entry reaches imports it, and every other data file as
+described below. `files` gives each its complete `contents` or `edits`, the
+exact replacements `edit_file` applies; `sourceText` is shorthand for the
+entry's contents. The program written is the current tree with those files
+written into it, assembled from the entry by `harness.resolve`, as
+`cf piece setsrc` assembles a directory (`revisedPieceSourceProgram` in
+`@commonfabric/piece/ops`). So a module nothing imports any more is left out,
+and reported in `droppedFiles`; a file the revision writes that nothing imports
+is refused, since writing it would change nothing; and a data file the source
+reads is attached because the source reads it. A data file the source cannot
+name, which `setsrc` takes as a `--datafile`, is carried over. The entry keeps
+its name, the piece keeps the export it runs, and its source roots stay roots. A
+revision of a source with a module it does not replace — whether it names them
+in `files` or gives `sourceText` on a piece of several modules — states the
+revision it was written against as `expectedRevisionId`, since a change applied
+to a tree that has since moved would combine with another writer's newer
+modules; the `revisionId` it returns is the one the next revision names.
+`run_pattern` takes a single file, so a revision to a piece of several modules
+cannot be tried as a copy before it is applied.
 
 A binary media file in a piece's source, an image, a font or a sound, is stored
 as a base64 `data:` URL, and neither tool passes one through the model. The read

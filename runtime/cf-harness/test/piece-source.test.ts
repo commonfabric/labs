@@ -796,6 +796,29 @@ describe("piece-source", () => {
       expect(output.message).toContain("expectedRevisionId");
     });
 
+    it("needs no expectedRevisionId for a revision that replaces every module", async () => {
+      // Nothing of another writer's survives it. An empty sourceText writes
+      // nothing, so it does not count as replacing the entry.
+
+      const engine = createEngine();
+      const { cell, token } = await createCalendarPiece(engine);
+
+      const output = (await engine.invokeBuiltinTool("revise_piece", {
+        token,
+        sourceText: "",
+        files: [
+          { name: "/app/calendar.tsx", contents: calendarEntry() },
+          { name: "/app/lib/factor.ts", contents: factorModule(6) },
+          { name: "/app/lib/label.ts", contents: LABEL_MODULE },
+        ],
+      })).output as RevisePieceToolSuccessOutput;
+
+      expect(output.status).toBe("ok");
+      expect((await storedFiles(cell))["/app/lib/factor.ts"]).toBe(
+        factorModule(6),
+      );
+    });
+
     it("refuses files that is not a list, saying what it wants", async () => {
       const engine = createEngine();
       const { token, revision } = await createCalendarPiece(engine);

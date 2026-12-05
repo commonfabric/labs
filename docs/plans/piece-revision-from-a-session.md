@@ -162,8 +162,8 @@ refuses it: there is no tree to change.
 The piece's current source is read before anything is compiled, for its
 files and for the revision it is at. `expectedRevisionId` is required, on a
 piece whose source has a revision, whenever the source has a code module the
-revision does not replace — any revision naming `files`, and `sourceText` on
-a piece of several modules: a change applied to a tree that has since moved
+revision does not replace, whether the revision names its files in `files`
+or gives `sourceText` on a piece of several modules: a change applied to a tree that has since moved
 would combine with another writer's newer modules into a program nobody
 wrote. Replacing the whole of a single-module source needs none.
 Supplied, a mismatch with that revision refuses the write. The `revisionId`

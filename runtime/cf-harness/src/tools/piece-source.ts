@@ -412,7 +412,7 @@ export const revisePieceToolDescriptor: HarnessToolDescriptor = {
       expectedRevisionId: {
         type: "string",
         description:
-          "The sourceRevisionId read_piece_source reported, or the revisionId your last revise_piece returned. Required whenever the piece has a module this revision does not replace, so with files, and with sourceText on a piece of several modules. A piece that moved since then refuses this write rather than taking it.",
+          "The sourceRevisionId read_piece_source reported, or the revisionId your last revise_piece returned. Required whenever the piece has a code module this revision does not replace, which is so for most files revisions and for sourceText on a piece of several modules. A piece that moved since then refuses this write rather than taking it.",
       },
       description: {
         type: "string",
@@ -584,7 +584,10 @@ const keepsUnwrittenCode = (
   current: PieceSourceState,
 ): boolean => {
   const written = new Set<string>();
-  if (typeof input.sourceText === "string" && current.entry !== undefined) {
+  if (
+    typeof input.sourceText === "string" && input.sourceText.length > 0 &&
+    current.entry !== undefined
+  ) {
     written.add(current.entry);
   }
   for (const file of Array.isArray(input.files) ? input.files : []) {

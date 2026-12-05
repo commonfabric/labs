@@ -685,6 +685,12 @@ export interface PieceSourceRevisionSource {
 
   /** Names among `files` that carry data rather than code. */
   dataFiles?: string[];
+
+  /**
+   * Further entries among `files` whose closures the source retains without
+   * running them, such as its tests.
+   */
+  sourceRoots?: string[];
 }
 
 /** Read the retained authored files for one recorded source revision. */
@@ -713,6 +719,9 @@ export async function readPieceSourceRevision(
     ...(program?.dataFiles === undefined
       ? {}
       : { dataFiles: program.dataFiles }),
+    ...(program?.sourceRoots === undefined
+      ? {}
+      : { sourceRoots: program.sourceRoots }),
   };
 }
 
