@@ -291,6 +291,91 @@ describe("runsc-linux-live", () => {
 
   it({
     name:
+      "hides a mount's hidden directory, which a call can neither read, write, remove, rename nor unmount, and makes none where the host has none",
+    ignore: home === undefined || Deno.build.os !== "linux",
+    fn: async () => {
+      const selection = await resolveSandboxRuntimeSelection(
+        { HOME: home },
+        {},
+        { platform: "linux", flags: false, homeDir: home },
+      );
+      const workspace = await Deno.makeTempDir({ prefix: "runsc-live-" });
+      const cabinet = await Deno.makeTempDir({ prefix: "runsc-live-hide-" });
+      const bare = await Deno.makeTempDir({ prefix: "runsc-live-bare-" });
+      const hidingGit = (name: string, hostPath: string) => ({
+        kind: "host-bind" as const,
+        name,
+        hostPath,
+        sandboxPath: `/${name}`,
+        readOnly: false,
+        hidden: [".git"],
+      });
+      const runtime = new RunscSandboxRuntime(resolveRunscSandboxConfig({
+        workspaceHostPath: workspace,
+        rootfs: selection.sandboxRootfs,
+        runscBinary: selection.sandboxRunscBinary,
+        cfcPolicyPath: selection.sandboxCfcPolicy,
+        rootless: selection.sandboxRunscRootless === true,
+        networkMode: "none",
+        platform: "linux",
+        homeDir: home,
+        additionalMounts: [
+          hidingGit("cabinet", cabinet),
+          hidingGit("bare", bare),
+        ],
+      }));
+      try {
+        await Deno.mkdir(join(cabinet, ".git"));
+        await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+        const tried = await runtime.runShell({
+          command: [
+            'try() { if eval "$2" >/dev/null 2>&1; then echo "$1 yes"; else echo "$1 no"; fi; }',
+            "try read 'cat /cabinet/.git/config'",
+            "try write 'echo x > /cabinet/.git/config'",
+            "try create 'touch /cabinet/.git/hooks'",
+            "try remove 'rmdir /cabinet/.git'",
+            "try rename 'mv /cabinet/.git /cabinet/moved'",
+            "try replace 'mkdir /cabinet/other && mv -T /cabinet/other /cabinet/.git'",
+            "try unmount 'umount /cabinet/.git'",
+            "try beside 'echo edited > /cabinet/notes.md'",
+          ].join("\n"),
+        });
+        expect([tried.exitCode, tried.stdout]).toEqual([
+          0,
+          [
+            "read no",
+            "write no",
+            "create no",
+            "remove no",
+            "rename no",
+            "replace no",
+            "unmount no",
+            "beside yes",
+            "",
+          ].join("\n"),
+        ]);
+        expect(await Deno.readTextFile(join(cabinet, ".git", "config"))).toBe(
+          "[core]\n",
+        );
+        expect(await Deno.readTextFile(join(cabinet, "notes.md"))).toBe(
+          "edited\n",
+        );
+        // Masking it would have made the mount point inside the writable
+        // bind, so on the host.
+        await expect(Deno.lstat(join(bare, ".git"))).rejects.toBeInstanceOf(
+          Deno.errors.NotFound,
+        );
+      } finally {
+        await runtime.close();
+        for (const dir of [workspace, cabinet, bare]) {
+          await Deno.remove(dir, { recursive: true });
+        }
+      }
+    },
+  });
+
+  it({
+    name:
       "reaches the host ports a run forwards at `host.docker.internal`, and no other port of the host's loopback, with egress kept",
     ignore: home === undefined || Deno.build.os !== "linux",
     fn: async () => {

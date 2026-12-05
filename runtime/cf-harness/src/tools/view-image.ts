@@ -221,6 +221,20 @@ export const viewImageTool: HarnessToolDefinition<
         context.cfcEnforcementMode !== "observe")
     ) {
       return withheld();
+    } else if (result.exitCode !== 0) {
+      return createStructuredFileToolErrorOutput(context, "view_image", {
+        path: resolvedPath,
+        code: classifyFileToolShellFailure({
+          exitCode: result.exitCode,
+          stdout: "",
+          stderr: result.stderr,
+        }),
+      });
+    } else {
+      // The bytes the sandbox read, not a second read on the host: that one
+      // would follow links, and a session could swap the image for a link to
+      // a name a mount hides in between.
+      observedBase64 = result.stdout.replace(/[\r\n]/g, "");
     }
     try {
       const imageAttachment = await createHarnessImageAttachment({

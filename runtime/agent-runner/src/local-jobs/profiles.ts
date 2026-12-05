@@ -441,7 +441,7 @@ const profileOf = async (
         if (!isObjectNotArray(mount)) {
           return fail("each `hostMounts` entry must be an object");
         }
-        const { name, hostPath, sandboxPath, mode } = mount;
+        const { name, hostPath, sandboxPath, mode, hidden } = mount;
         if (
           typeof name !== "string" || typeof hostPath !== "string" ||
           typeof sandboxPath !== "string" || typeof mode !== "string"
@@ -450,7 +450,22 @@ const profileOf = async (
             "`hostMounts` entries require string name, hostPath, sandboxPath, and mode fields",
           );
         }
-        return formatHostMountSpec({ name, hostPath, sandboxPath, mode });
+        if (
+          hidden !== undefined &&
+          !(Array.isArray(hidden) &&
+            hidden.every((entry) => typeof entry === "string"))
+        ) {
+          return fail(
+            "a `hostMounts` entry's `hidden` must be a list of names",
+          );
+        }
+        return formatHostMountSpec({
+          name,
+          hostPath,
+          sandboxPath,
+          mode,
+          ...(hidden !== undefined ? { hidden } : {}),
+        });
       });
       mounts = await parseHostMountSpecs(specs, cwd);
       // Resolving a symlink can introduce characters the CLI grammar cannot

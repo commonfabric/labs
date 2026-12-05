@@ -109,18 +109,27 @@ describe("view-image", () => {
     await Deno.remove(tempDir, { recursive: true });
   });
 
-  const view = (
+  /** Views `path` through a sandbox that prints what the workspace holds there. */
+  const view = async (
     path: string,
     options: Omit<ToolsSmallContextOptions, "workspaceHostPath"> = {},
-  ): Promise<ViewImageToolOutput> =>
-    viewImageTool.invoke(
+  ): Promise<ViewImageToolOutput> => {
+    const bytes = await Deno.readFile(join(workspace, path)).catch(() =>
+      new Uint8Array()
+    );
+    return viewImageTool.invoke(
       createToolsSmallContext({
-        sandbox: new ScriptedSandbox([{ stdout: "", stderr: "", exitCode: 0 }]),
+        sandbox: new ScriptedSandbox([{
+          stdout: encodeBase64(bytes),
+          stderr: "",
+          exitCode: 0,
+        }]),
         ...options,
         workspaceHostPath: workspace,
       }),
       { path },
     );
+  };
 
   const errorOf = (output: ViewImageToolOutput) => {
     if (isViewImageToolSuccessOutput(output)) {
