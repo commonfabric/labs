@@ -32,6 +32,15 @@
  * differed would move between them on every open. The release time the host
  * sends beside its identity orders the two (`pattern-release-time.ts`).
  *
+ * Nor is one adopted by a runtime whose table of moved pattern keys holds
+ * fewer moves than the host's, as the count the host sends beside its identity
+ * says (`PATTERN_KEY_MOVES_HEADER`). Adopting a release records, for each of
+ * its modules, the module of the running pattern it succeeds, which a module
+ * that moved matches only through the table; a runtime lacking the move
+ * records no predecessor for it, and the module loses, for good, the
+ * authority to write what its predecessor wrote. A runtime that knows the
+ * move adopts the release instead.
+ *
  * `docs/specs/piece-source-lifecycle.md` is the design of record.
  * `piece-origin-kind.ts` enumerates the origins this dispatches on.
  *
@@ -56,6 +65,11 @@ import type { Cell } from "./cell.ts";
 import { readStoredCfcSchemaHash } from "./cfc/metadata.ts";
 import { prepareSourceClosureVerification } from "./compilation-cache/cell-cache.ts";
 import type { RuntimeProgram } from "./harness/types.ts";
+import {
+  parsePatternKeyMoveCount,
+  PATTERN_KEY_MOVE_COUNT,
+  PATTERN_KEY_MOVES_HEADER,
+} from "./pattern-key-moves.ts";
 import type { PreparedSourceUpdate } from "./pattern-manager.ts";
 import {
   parseReleaseTime,
@@ -136,6 +150,9 @@ const logger = getLogger("runner.source-reconcile", {
  *   it has nothing to start, unless its history records its move from that
  *   release to the one it runs: then this runtime is behind the running
  *   release, and the piece keeps it.
+ * - `behind`: the origin offered a `system:` release from a host whose table
+ *   of moved pattern keys holds more moves than this runtime's, which this
+ *   runtime leaves to one that knows them. The piece keeps what it runs.
  * - `incompatible`: the origin offered source that cannot replace what the
  *   piece runs, and its owner has not said to take it anyway.
  * - `rejected`: the write that adopts the origin's source was refused for
@@ -165,6 +182,7 @@ export type ReconcileOutcome =
   | "migrated"
   | "updated"
   | "ahead"
+  | "behind"
   | "incompatible"
   | "rejected"
   | "invalid"
@@ -193,6 +211,8 @@ const RECORDED_OUTCOME: Record<
   ahead: { outcome: "followed" },
   unavailable: { outcome: "unreachable" },
   unapplied: { outcome: "unapplied" },
+  // The piece can take the release; a runtime that knows the moves writes it.
+  behind: { outcome: "unapplied" },
   // The reason travels with the result rather than being inferred from the
   // outcome, so a second kind of refusal has to say which one it is instead
   // of inheriting this one.
@@ -328,6 +348,12 @@ type AdvertisedSource = {
 
   /** Milliseconds since the epoch (`pattern-release-time.ts`). */
   releasedAt?: number;
+
+  /**
+   * How many moves the host's table of moved pattern keys records
+   * (`PATTERN_KEY_MOVES_HEADER`), when it says.
+   */
+  moves?: number;
 };
 
 /** A piece that records an origin, which is every piece following one. */
@@ -1019,6 +1045,18 @@ export class SourceReconciler {
       state.offered = { ...state.running };
       return "ahead";
     }
+    if (answer.moves !== undefined && answer.moves > PATTERN_KEY_MOVE_COUNT) {
+      logger.debug("reconcile-behind-moves", () => [
+        "not adopting a release from a host that knows more pattern moves",
+        state.space,
+        resultCell.sourceURI,
+        offered,
+      ]);
+      state.detail = `the origin knows ${answer.moves} pattern moves and ` +
+        `this runtime ${PATTERN_KEY_MOVE_COUNT}, so a runtime that knows ` +
+        "them adopts its release";
+      return "behind";
+    }
     if (this.#refusedBefore(resultCell, state, offered)) return "rejected";
 
     const resolved = await this.#runtime.harness.resolve(
@@ -1083,8 +1121,19 @@ export class SourceReconciler {
     if (advertised.length === 0) {
       return { detail: "the origin did not say which version it is offering" };
     }
+    const movesHeader = response.headers.get(PATTERN_KEY_MOVES_HEADER);
+    const moves = movesHeader === null
+      ? undefined
+      : parsePatternKeyMoveCount(movesHeader.trim());
+    if (movesHeader !== null && moves === undefined) {
+      return {
+        detail:
+          debugStr`the origin's pattern move count is not a count: $quote${movesHeader}`,
+      };
+    }
+    const counted = moves === undefined ? {} : { moves };
     const releaseHeader = response.headers.get(RELEASED_AT_HEADER);
-    if (releaseHeader === null) return { identity: advertised };
+    if (releaseHeader === null) return { identity: advertised, ...counted };
     const releasedAt = parseReleaseTime(releaseHeader.trim());
     if (releasedAt === undefined) {
       return {
@@ -1092,7 +1141,7 @@ export class SourceReconciler {
           debugStr`the origin's release time is not a time: $quote${releaseHeader}`,
       };
     }
-    return { identity: advertised, releasedAt };
+    return { identity: advertised, releasedAt, ...counted };
   }
 
   /** Whether this space can still load a pattern, without throwing to say no. */

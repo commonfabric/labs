@@ -55,6 +55,7 @@ import {
   parseFabricRef,
   parseLinkOrThrow,
   type Pattern,
+  PATTERN_KEY_MOVE_COUNT,
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
   PIECE_RELEASE_OVERTAKEN,
@@ -111,7 +112,7 @@ import { isCfcMigrationRejection } from "./cfc-migration-rejection.ts";
 import { assertPieceInputPath } from "./piece-input-path.ts";
 import {
   acceptEnteredOrigin,
-  advertisedSystemRelease,
+  advertisedSystemOffer,
   classifyOrigin,
   PieceOriginError,
   qualifyFabricOrigin,
@@ -510,7 +511,7 @@ export interface PreparedPieceSourceChange {
   /**
    * When the deployment serving a `system:` origin released `candidate`, where
    * its patterns route states one beside the candidate's identity
-   * (`advertisedSystemRelease`). The revision that adopts the candidate
+   * (`advertisedSystemOffer`). The revision that adopts the candidate
    * records it.
    */
   releasedAt?: number;
@@ -4997,16 +4998,16 @@ export class PieceController<T = unknown> {
       const error = new Error("the candidate source has no pattern identity");
       throw origin === null ? error : originFailure(error);
     }
-    // Only an origin says when what it serves was released; a restore
-    // adopts retained source, which no deployment is serving.
-    const releasedAt = origin === null
-      ? undefined
-      : await advertisedSystemRelease(
-        this.#pieces.runtime,
-        this.#pieces.getSpace(),
-        origin,
-        candidateRef.identity,
-      );
+    // Only an origin says when what it serves was released, and how many
+    // pattern moves it knows; a restore adopts retained source, which no
+    // deployment is serving.
+    const offer = origin === null ? undefined : await advertisedSystemOffer(
+      this.#pieces.runtime,
+      this.#pieces.getSpace(),
+      origin,
+      candidateRef.identity,
+    );
+    const releasedAt = offer?.releasedAt;
     if (
       action.kind === "adopt" &&
       candidateRef.identity === previousRef.identity &&
@@ -5027,6 +5028,23 @@ export class PieceController<T = unknown> {
           : { confirmed: { identity: candidateRef.identity, releasedAt } }),
       });
       return { status: "current" };
+    }
+    // A runtime whose table of moved pattern keys holds fewer moves than the
+    // origin's cannot match a module of the release to the one it succeeds
+    // across a move it lacks, and a module it leaves unmatched loses its
+    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`).
+    if (offer?.moves !== undefined && offer.moves > PATTERN_KEY_MOVE_COUNT) {
+      const detail = `the origin knows ${offer.moves} pattern moves and ` +
+        `this runtime ${PATTERN_KEY_MOVE_COUNT}; a runtime that knows them ` +
+        "has to adopt its release";
+      if (action.kind === "adopt") {
+        await this.#recordReconciliation(expected, origin!, {
+          outcome: "unapplied",
+          offered: candidateRef,
+          detail,
+        });
+      }
+      throw new PieceOriginError(detail);
     }
     const prepared: PreparedPieceSourceChange = {
       action,

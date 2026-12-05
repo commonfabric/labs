@@ -37,6 +37,10 @@ import { decode } from "@commonfabric/text/utf8";
 import { stringTupleKey } from "@commonfabric/collections/string-tuple-key";
 
 import {
+  PATTERN_KEY_MOVE_COUNT,
+  PATTERN_KEY_MOVES_HEADER,
+} from "../pattern-key-moves.ts";
+import {
   formatReleaseTime,
   RELEASED_AT_HEADER,
 } from "../pattern-release-time.ts";
@@ -302,8 +306,10 @@ export class PatternsRoute {
 
 /**
  * Headers shared by source and `?identity` responses, with the deployment's
- * release time when `releasedAt` is given. Both validator and release time are
- * exposed, so a runtime served from another origin can read them.
+ * release time when `releasedAt` is given, and always how many pattern moves
+ * this deployment's table records (`PATTERN_KEY_MOVES_HEADER`). The
+ * validator, the release time and the move count are exposed, so a runtime
+ * served from another origin can read them.
  */
 export function patternResponseHeaders(
   contentType: string,
@@ -316,10 +322,12 @@ export function patternResponseHeaders(
     ...(releasedAt === undefined
       ? {}
       : { [RELEASED_AT_HEADER]: formatReleaseTime(releasedAt) }),
+    [PATTERN_KEY_MOVES_HEADER]: String(PATTERN_KEY_MOVE_COUNT),
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
-    "Access-Control-Expose-Headers": `ETag, ${RELEASED_AT_HEADER}`,
+    "Access-Control-Expose-Headers":
+      `ETag, ${RELEASED_AT_HEADER}, ${PATTERN_KEY_MOVES_HEADER}`,
   };
 }
 
