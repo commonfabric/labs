@@ -145,9 +145,9 @@ export interface CompileLocalPatternOptions {
 /**
  * Assembles the program `main` and its relative imports make, and compiles
  * it in `space`. An import of a published pattern (`cf:pattern:<id>`) is
- * left as written by the assembly and mounted by the compile from `space`,
- * so one `space` does not hold fails there; a malformed one fails the
- * assembly, naming the module that imports it.
+ * left as written by the assembly and mounted by the compile from `space`:
+ * the compile fails when `space` does not hold the imported pattern. A
+ * malformed import fails the assembly, naming the module that imports it.
  *
  * @throws whatever the assembly or the compile throws, quoting the caller's
  *   own source.
