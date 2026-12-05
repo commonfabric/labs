@@ -227,9 +227,10 @@ export class RunnersView {
    * ended, and every other that has gone simply going. Shown `afresh`, as
    * when the page opens, the board starts again: nothing
    * leaves, pools are set out in order, and queues drop into their heaps from
-   * just above. Shown to `regrow`, the board lets its balls grow again, and
+   * just above. Shown to `regrow`, the board lets its circles grow again, and
    * forgets the pools and boxes it was keeping empty, as it otherwise does
-   * only once keeping them would make the balls smaller. While the system
+   * only once keeping them would make the balls smaller; a queue's heap still
+   * sizes its balls as `HeapWorld.plan()` says. While the system
    * asks for less motion, the board changes without moving anything.
    */
   show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
