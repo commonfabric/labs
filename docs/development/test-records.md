@@ -67,6 +67,26 @@ Every reader takes the directory as a single set of
 aliases, so which file holds a line changes nothing about what it means;
 the division keeps two changes that rename tests in different test files
 from appending to the same file, and so from conflicting when they merge.
+Two renames that land in one alias file — the same test file, or test files
+sharing a last path segment — do still append to it, and `.gitattributes` gives
+the directory's files the `union` merge driver, which keeps both sides' lines
+rather than raising a conflict. Keeping both is usually right, and the merge is
+then silent.
+
+A silent merge is not evidence that the result is good. The driver settles only
+the hunks it has to resolve, and the merge behaves normally everywhere else, so
+it can drop a line one side deleted, and it can leave two copies of a line both
+sides appended. `deno task check-test-aliases` judges whatever the merge
+produced, and its message names what broke. Read that message rather than
+assuming which case you are in. A run that finds nothing means the rules it
+checks hold, which is less than the aliases saying where every test went.
+
+Resolve what the gate named on your branch, rather than in the file's history.
+The gate takes its merge base against main, so in the merge commit GitHub builds
+to test a pull request, every line already on main counts as committed: a line
+the merge dropped goes back, and the line you can still change is one your
+branch added.
+
 `deno task check-test-aliases` holds the directory to append-only,
 no-double-mapping, acyclic rules: each file only ever grows, none goes
 away, and no identity is mapped twice across all of them. It also fails a
