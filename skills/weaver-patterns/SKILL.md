@@ -63,7 +63,9 @@ Weaver's settings show it, or `http://localhost:<port>` when it runs on this Mac
 Add `"actor": "user"` only where a step below says so: it claims the person is
 acting, which only a command they asked for should carry. An answer looks like
 `{"ok": true, "outputs": {…}}`; a refusal is `ok: false` with a `code` and a
-`reason`, and `cf fetch` exits 1 with the status.
+`reason`, and `cf fetch` exits 1 with the status. A refusal saying their service
+takes no changes from another device is their setting: say so, say only they can
+change it on their service, and never look for another way in.
 
 ## Setup ("set me up")
 
@@ -102,7 +104,11 @@ command names the service and the key itself: `<key>` is
    Run the same again whenever an index command says the chain lapsed or was
    refused: only the service renews it, and a chain lasts about three months. If
    the service answers `not-a-member`, it has not joined either: ask them to
-   copy their invite link and run `pbpaste | cf index join -i <key>`.
+   copy their invite link and run `pbpaste | cf index join -i <key>`. If it
+   answers `unknown-command`, their service cannot hand its membership over yet:
+   go on without the index, and say that saving works now, and that undo,
+   sharing, links and opening someone else's pattern wait until their service
+   can. Do not join another way in its place.
 6. **Settings remembered.** Write `my-patterns/CLAUDE.md` and
    `my-patterns/.claude/settings.json` from `templates/`, replacing every `<…>`
    placeholder with the value steps 2 and 3 found and the labs root's absolute
@@ -180,6 +186,25 @@ command names the service and the key itself: `<key>` is
   calendar): build on that pattern. Never copy its data into the new one, write
   a piece id into source, or save its real output as a test fixture; a fixture
   is made-up data in the shape of the input type.
+- **their messages** ("what came in this week"): their service keeps a read-only
+  piece of their recent messages in their favorites, tagged `#messages`; build
+  on it as **whichever one**, searching their home (`scope: ["~"]`) with
+  `headless: true`, since it has nothing to show. It outputs `db`, a database to
+  query (`docs/common/capabilities/sqlite.md`); `fresh`, whose `gen` and `epoch`
+  go in the query's `reactOn` so a new message re-runs it; and `error`, which
+  says why there is no `db`: show that, never an empty list. Its `messages`
+  table has `message_id`, `person_handle`, `channel`, `from_self` (1 when they
+  sent it), `content` and `timestamp` (epoch milliseconds); filter on
+  `timestamp`, as it is kept for about 30 days, and give every query a `LIMIT`.
+  A test hands the pattern a made-up database in that shape, never their rows.
+  Picking out one person's messages by name, and a view like this of their mail
+  or calendar, are not built yet.
+- **when it shows nothing, or an error**: `cf piece inspect --cell my-<name>`
+  shows what the piece holds;
+  `cf fetch '<service>/client-errors?kind=pattern-runtime&limit=20'` lists the
+  errors their Weaver's panels reported, newest last (lost when their service
+  restarts, so open the panel again if it is empty). Then `pattern-debug`. Their
+  service's logs are not readable from here; say so.
 - **checkpoint** right after the save that finishes something they asked for:
   `cf pattern checkpoint --cell my-<name> <entry>`. It keeps a version, the
   point undo goes back to: one per request, never one per save. Like any
@@ -213,10 +238,20 @@ command names the service and the key itself: `<key>` is
   `cf` reads paths from the folder the session started in, `my-patterns/`, so a
   pattern's folder is `<name>/`.
   - **One of theirs** they made here is already in `<name>/`. On another Mac,
-    the same path is the same history: `cf pattern history <name>/main.tsx`
-    lists its versions, and `cf pattern rollback <name>/main.tsx <version>` with
-    the newest one writes the files into the empty folder. That needs the entry
-    file's name, so keep it `main.tsx`.
+    the folder is empty and what their Weaver runs is the truth, since it may be
+    newer than any checkpoint. Ask which loom it is on, Making when they do not
+    know; when `cf piece inspect --cell my-<name>` does not find it there, look
+    in `/config`'s `homeSpace`, as **save** does for a pattern with no
+    `loom.json`. Write `<name>/loom.json` for where it was found, and
+    `cf piece getsrc --cell my-<name> <name>/` writes the files it runs. History
+    carries on from the other Mac; when it has checkpoints, checkpoint these
+    files first, so undo can come back to them: the one checkpoint no request
+    finishes. When this Mac is not in the index (setup, step 5), there is no
+    history to carry on: say undo waits. Only when the piece is in neither
+    place, `cf pattern history <name>/main.tsx` lists its versions and
+    `cf pattern rollback <name>/main.tsx <version>` with the newest one writes
+    that into the empty folder. That needs the entry file's name, so keep it
+    `main.tsx`.
   - **One in their Weaver with no history** (their Weaver's agent made it):
     `cf piece getsrc --cell <piece> <name>/` gets its source, and
     `cf piece set-slug my-<name> <piece>` gives the piece its slug, so every
