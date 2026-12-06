@@ -12493,10 +12493,12 @@ export type ConsumedPayloadRead = {
 
   /**
    * The confidentiality of each stored entry at `path`, and of each entry
-   * above it that applies below its own path. These are the clauses that
-   * hold for the whole of what the read took in; an entry below `path` labels
-   * a part of it, and is not among them. Empty where nothing stored covers
-   * the read.
+   * above it that applies below its own path, that a read of this kind
+   * consumes: a read of a value consumes the entries that label the value,
+   * and not one that labels only which reference sits in a slot. These are
+   * the clauses that hold for the whole of what the read took in; an entry
+   * below `path` labels a part of it, and is not among them. Empty where
+   * nothing stored covers the read.
    */
   readonly covering: readonly CfcConfClause[];
 
@@ -12573,25 +12575,12 @@ const collectConsumedLabelImpl = (
   // `payloadReads()`.
   const labelEntries = new Map<string, readonly LabelMapEntry[]>();
   const payloadReadsSeen: {
-    read: ConsumedReadAddress;
+    read: ConsumedReadAddress & Pick<IReadActivity, "space" | "id">;
     path: ValuePath;
-    entries: readonly LabelMapEntry[];
   }[] = [];
-  // The slots the transaction followed a reference out of. A read of one
-  // observes which reference sits there, and the content it leads to is read
-  // at the reference's target.
-  let followed: Set<string> | undefined;
-  const followedSlots = (): Set<string> =>
-    followed ??= new Set(
-      tx.getCfcState().dereferenceTraces.map((trace) =>
-        stringTupleKey([
-          trace.source.space,
-          trace.source.id,
-          normalizeCellScope(trace.source.scope),
-          pathKey(canonicalizeLogicalPath(trace.source.path)),
-        ])
-      ),
-    );
+  // The slots the transaction has followed a reference out of so far, which
+  // `payloadReads()` leaves out.
+  const followedSoFar = [...tx.getCfcState().dereferenceTraces];
   // Integrity evidence riding the same consumed entries, pooled the way the
   // confidentiality union is. The release gates evaluate rules over
   // `locations()` instead, and use this union only to tell whether any
@@ -12721,28 +12710,9 @@ const collectConsumedLabelImpl = (
     if (
       !isLinkResolutionProbe(read.meta) &&
       !isSchedulerDependencyRead(read.meta) &&
-      !read.id.startsWith("cid:") &&
-      !followedSlots().has(
-        stringTupleKey([
-          read.space,
-          read.id,
-          normalizeCellScope(read.scope),
-          pathKey(path),
-        ]),
-      )
+      !read.id.startsWith("cid:")
     ) {
-      payloadReadsSeen.push({
-        read,
-        path,
-        entries: labelEntries.get(
-          stringTupleKey([
-            read.space,
-            read.id,
-            normalizeCellScope(read.scope),
-            read.type ?? "application/json",
-          ]),
-        )!,
-      });
+      payloadReadsSeen.push({ read, path });
     }
     if (labels === undefined) continue;
     collectAt(read, labels, path, read.nonRecursive);
@@ -12821,10 +12791,63 @@ const collectConsumedLabelImpl = (
   }
   let locations: readonly ConsumedLocation[] | undefined;
   let payloadReads: readonly ConsumedPayloadRead[] | undefined;
-  // Structural dedup (deep-equal) — the same dedup the rest of CFC uses.
-  return {
-    payloadReads: () =>
-      payloadReads ??= payloadReadsSeen.map(({ read, path, entries }) => ({
+  const documentKey = (
+    address: {
+      space: MemorySpace;
+      id: string;
+      scope?: ConsumedReadAddress["scope"];
+    },
+  ) =>
+    stringTupleKey([
+      address.space,
+      address.id,
+      normalizeCellScope(address.scope),
+    ]);
+  const resolvePayloadReads = (): ConsumedPayloadRead[] => {
+    const followed = new Set(
+      followedSoFar.map((trace) =>
+        stringTupleKey([
+          documentKey(trace.source),
+          pathKey(canonicalizeLogicalPath(trace.source.path)),
+        ])
+      ),
+    );
+    const resolved: ConsumedPayloadRead[] = [];
+    for (const { read, path } of payloadReadsSeen) {
+      if (followed.has(stringTupleKey([documentKey(read), pathKey(path)]))) {
+        continue;
+      }
+      const entries = labelEntries.get(
+        stringTupleKey([
+          read.space,
+          read.id,
+          normalizeCellScope(read.scope),
+          read.type ?? "application/json",
+        ]),
+      ) ?? [];
+      // What the read observed decides which entries speak for it, as it
+      // does for the labels the read consumes.
+      const shape = read.nonRecursive === true ? "shape" : "value";
+      const covering: CfcConfClause[] = [];
+      for (const entry of entries) {
+        if (
+          isPrefix(entry.path, path) &&
+          (entry.path.length === path.length ||
+            !appliesAtItsPathOnly(
+              entry,
+              isRuntimeMintedTemplate({
+                origin: entry.origin,
+                path: entry.path,
+              }),
+            )) &&
+          readConsumesEntry(shape, entry)
+        ) {
+          for (const clause of entry.label.confidentiality ?? []) {
+            covering.push(clause);
+          }
+        }
+      }
+      resolved.push({
         space: read.space,
         id: read.id,
         scope: normalizeCellScope(read.scope),
@@ -12832,22 +12855,14 @@ const collectConsumedLabelImpl = (
         labeled: entries.some((entry) =>
           isPrefix(entry.path, path) || isPrefix(path, entry.path)
         ),
-        covering: uniqueCfcAtoms(
-          entries.flatMap((entry) =>
-            isPrefix(entry.path, path) &&
-              (entry.path.length === path.length ||
-                !appliesAtItsPathOnly(
-                  entry,
-                  isRuntimeMintedTemplate({
-                    origin: entry.origin,
-                    path: entry.path,
-                  }),
-                ))
-              ? [...(entry.label.confidentiality ?? [])]
-              : []
-          ),
-        ) as readonly CfcConfClause[],
-      })),
+        covering: uniqueCfcAtoms(covering),
+      });
+    }
+    return resolved;
+  };
+  // Structural dedup (deep-equal) — the same dedup the rest of CFC uses.
+  return {
+    payloadReads: () => payloadReads ??= resolvePayloadReads(),
     confidentiality: uniqueCfcAtoms(atoms),
     integrity: uniqueCfcAtoms(integrityAtoms),
     modulePolicySpaces,

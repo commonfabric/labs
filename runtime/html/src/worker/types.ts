@@ -288,6 +288,17 @@ export interface ReconcileContext {
    */
   emittedSpace?: string;
 
+  /**
+   * Where the nearest view node above that a cell delivered is stored: the
+   * place its children's slots are found under.
+   */
+  viewSource?: {
+    readonly space: string;
+    readonly id: string;
+    readonly scope: string;
+    readonly path: readonly string[];
+  };
+
   /** Function to emit VDOM operations */
   emit: (
     ops: VDomOp[],

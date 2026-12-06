@@ -153,23 +153,28 @@ const CFC_TEXT_INTEGRITY_PLACEHOLDER = "Content hidden by integrity policy";
  */
 const CFC_SHELF_TAG = "cf-shelf";
 
-/**
- * The attribute that makes one element a Shelf of its own, its own props and
- * bindings included, as a single private field in a row everyone shares is.
- */
-const SHELF_MARK_PROPS: readonly string[] = ["shelf-mark", "shelfMark"];
-
 /** The prop a Shelf element is told through that a value in it was refused. */
 const SHELF_BLOCKED_PROP = "blockedInside";
 
 /** What stands in for a value a Shelf's audience refused. */
 const CFC_SHELF_PLACEHOLDER_TEXT = "Not shown: this part isn't private.";
 
-/** Whether `key` names the Shelf mark, as a prop or as a binding. */
+/** Whether `key` names {@link SHELF_BLOCKED_PROP}, as a prop or a binding. */
+function isShelfBlockedProp(key: string): boolean {
+  return key.replace(/^\$/, "").replaceAll("-", "").toLowerCase() ===
+    "blockedinside";
+}
+
+/**
+ * Whether `key` names the Shelf mark, as a prop or as a binding: the prop
+ * that makes one element a Shelf of its own, its own props and bindings
+ * included, as a single private field in a row everyone shares is.
+ */
 function isShelfMarkProp(key: string): boolean {
   return key.replace(/^\$/, "").replaceAll("-", "").toLowerCase() ===
     "shelfmark";
 }
+
 const TEXT_INTEGRITY_PROP_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
   new Map([
     ["cf-chat-message", new Set(["name", "content"])],
@@ -474,8 +479,15 @@ export class WorkerReconciler {
   /** The elements whose Shelf mark holds their own props to its audience. */
   #shelfMarked = new Set<number>();
 
-  /** For each Shelf, the places inside it whose value its audience refused. */
-  #shelfBlocks = new Map<number, Set<unknown>>();
+  /**
+   * For each Shelf, the places inside it whose value its audience refused: a
+   * child's state, or a prop's element and name as one string.
+   */
+  #shelfBlocks = new Map<number, Set<ChildNodeState | string>>();
+
+  /** The props whose refusal is taken back when their binding is torn down. */
+  #shelfPropSites = new Set<string>();
+
   #flushScheduled = false;
 
   /** The actual root child node (not the container). */
@@ -620,6 +632,7 @@ export class WorkerReconciler {
     if (isCell(vnode)) {
       const rootSpace = this.#spaceOfCell(vnode);
       if (rootSpace) ctx = { ...ctx, space: rootSpace };
+      ctx = { ...ctx, viewSource: this.#viewSourceOf(vnode) };
     }
     const [cancel, addCancel] = useCancelGroup();
 
@@ -840,28 +853,43 @@ export class WorkerReconciler {
       ) {
         continue;
       }
+      // What a Shelf is told of a refusal inside it comes from the renderer
+      // alone ({@link #noteShelfRefusal}), never from a view.
+      if (
+        op.op === "set-prop" && isShelfBlockedProp(op.key) ||
+        op.op === "set-binding" && isShelfBlockedProp(op.propName)
+      ) {
+        continue;
+      }
       this.#pendingOps.push(op);
     }
     this.#scheduleFlush();
   }
 
   /**
-   * Whether the read of `cell` that consumed `read` took in text a stored
-   * view node holds among its own children: `cell` is a slot under a
-   * `children` list, and every payload read was of that slot itself, so no
+   * Whether the read of `cell` that consumed `read` took in text that the
+   * view node stored at `viewSource` holds among its own children: `cell` is
+   * a slot under that node's `children`, at any depth of nested view nodes
+   * and lists, and every payload read was of that slot itself, so no
    * reference led the read to another place.
    */
   #isInlineViewText(
     cell: Cell<unknown>,
     read: SinkConsumedLabel | undefined,
+    viewSource: ReconcileContext["viewSource"],
   ): boolean {
-    if (read === undefined) return false;
+    if (read === undefined || viewSource === undefined) return false;
     try {
       const { space, id, scope, path } = cell.getAsNormalizedFullLink();
-      const children = path.lastIndexOf("children");
+      const below = path.slice(viewSource.path.length);
       const payload = read.payloadReads();
-      return children >= 0 && children < path.length - 1 &&
-        path.slice(children + 1).every((segment) => /^\d+$/.test(segment)) &&
+      return space === viewSource.space && id === viewSource.id &&
+        (scope ?? "space") === viewSource.scope &&
+        viewSource.path.every((segment, index) => segment === path[index]) &&
+        below[0] === "children" &&
+        below.every((segment) =>
+          segment === "children" || /^\d+$/.test(segment)
+        ) &&
         payload.length > 0 &&
         payload.every((made) =>
           made.space === space && made.id === id &&
@@ -874,11 +902,34 @@ export class WorkerReconciler {
     }
   }
 
-  /** Whether `node` carries the Shelf mark, whatever its value. */
+  /** Where `cell` is stored, as {@link ReconcileContext.viewSource} holds it. */
+  #viewSourceOf(cell: Cell<unknown>): ReconcileContext["viewSource"] {
+    try {
+      const { space, id, scope, path } = cell.getAsNormalizedFullLink();
+      return { space, id, scope: scope ?? "space", path };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether `node` carries the Shelf mark where the element `state` does
+   * not, or the reverse. An element is not updated in place across that
+   * change: its props and bindings were decided under the other policy.
+   */
+  #shelfMarkChanged(state: NodeState, node: WorkerVNode): boolean {
+    return this.#shelfMarked.has(state.nodeId) !== this.#hasShelfMark(node);
+  }
+
+  /**
+   * Whether `node` carries the Shelf mark: a prop whose name is the mark's,
+   * in any casing, whatever its value. A mark that is `false`, or that a cell
+   * holds, makes a Shelf all the same, since the prop may still reach the
+   * page.
+   */
   #hasShelfMark(node: WorkerVNode): boolean {
     const props = this.#propsForRenderPolicy(node);
-    return isObjectNotArray(props) &&
-      SHELF_MARK_PROPS.some((key) => key in props);
+    return isObjectNotArray(props) && Object.keys(props).some(isShelfMarkProp);
   }
 
   /**
@@ -925,7 +976,7 @@ export class WorkerReconciler {
    */
   #noteShelfRefusal(
     policy: RenderPolicy,
-    site: unknown,
+    site: ChildNodeState | string,
     refused: boolean,
   ): void {
     for (const nodeId of policy.shelfNodeIds ?? []) {
@@ -943,12 +994,13 @@ export class WorkerReconciler {
       }
       const now = sites !== undefined && sites.size > 0;
       if (was !== now) {
-        this.#queueOps([{
+        this.#pendingOps.push({
           op: "set-prop",
           nodeId,
           key: SHELF_BLOCKED_PROP,
           value: now,
-        }]);
+        });
+        this.#scheduleFlush();
       }
     }
   }
@@ -1070,7 +1122,9 @@ export class WorkerReconciler {
     let policy = node.name.toLowerCase() === "style"
       ? this.#remoteLoadPolicyOf(parentPolicy)
       : parentPolicy;
-    if (node.name === CFC_SHELF_TAG || this.#hasShelfMark(node)) {
+    if (
+      node.name.toLowerCase() === CFC_SHELF_TAG || this.#hasShelfMark(node)
+    ) {
       policy = this.#withShelfAudience(policy, nodeId);
     }
 
@@ -1632,8 +1686,12 @@ export class WorkerReconciler {
       const site = `${state.nodeId}\u0000${key}`;
       const outside = refused?.reachable === true &&
         refused.refusal.outsideAudience === true;
-      if (outside && shown !== false) {
-        watch.addCancel(() => this.#noteShelfRefusal(policy, site, false));
+      if (outside && !this.#shelfPropSites.has(site)) {
+        this.#shelfPropSites.add(site);
+        watch.addCancel(() => {
+          this.#shelfPropSites.delete(site);
+          this.#noteShelfRefusal(policy, site, false);
+        });
       }
       this.#noteShelfRefusal(policy, site, outside);
     }
@@ -2968,7 +3026,8 @@ export class WorkerReconciler {
     if (
       !oldTagName || !newVNode?.name || oldTagName !== newVNode.name ||
       !sanitized ||
-      !this.#sameRemoteLoadDecision(oldState.renderPolicy, policy)
+      !this.#sameRemoteLoadDecision(oldState.renderPolicy, policy) ||
+      this.#shelfMarkChanged(oldState, sanitized)
     ) {
       return false;
     }
@@ -3343,8 +3402,11 @@ export class WorkerReconciler {
     stored: Record<string, unknown> | undefined,
     keys: readonly string[],
   ): ReadonlySet<string> {
+    // The check below is against the ceiling alone, so inside a Shelf every
+    // key is decided on its own read, which the audience is fitted on.
     if (
       stored === undefined ||
+      state.renderPolicy.privateAudience !== undefined ||
       !canRenderCellUnderPolicy(propsCell, state.renderPolicy, this.#fitSources)
     ) {
       return new Set(keys);
@@ -4694,7 +4756,10 @@ export class WorkerReconciler {
     if (!newVNode) return false;
 
     const sanitized = this.#sanitizeNode(newVNode);
-    if (!sanitized || sanitized.name !== childState.elementState.tagName) {
+    if (
+      !sanitized || sanitized.name !== childState.elementState.tagName ||
+      this.#shelfMarkChanged(childState.elementState, sanitized)
+    ) {
       return false;
     }
 
@@ -4809,6 +4874,10 @@ export class WorkerReconciler {
     if (cellSpace !== undefined && cellSpace !== ctx.space) {
       ctx = { ...ctx, space: cellSpace };
     }
+    // What this cell delivers is stored at the cell, so the children of a
+    // view node it delivers are slots under it.
+    const parentViewSource = ctx.viewSource;
+    ctx = { ...ctx, viewSource: this.#viewSourceOf(cell) };
     const [cancel, addCancel] = useCancelGroup();
 
     // Create child state that will track the current node
@@ -4863,10 +4932,12 @@ export class WorkerReconciler {
         policy,
         this.#fitSources,
         watch,
-        // A view node, text a view node holds itself, and a child that
-        // delivers nothing are markup; anything else is a value.
-        typeof resolvedChild === "object" || resolvedChild === undefined ||
-          this.#isInlineViewText(cell, consumed),
+        // A view node, text a view node holds among its own children, and
+        // a child that delivers nothing are markup; anything else, a list
+        // among them, is a value.
+        resolvedChild === undefined || resolvedChild === null ||
+          this.#extractVNode(resolvedChild) !== null ||
+          this.#isInlineViewText(cell, consumed, parentViewSource),
       );
       const refusedSpace = this.#refusedSpaceOf(cell);
       const outsideAudience = refusedSpace === undefined &&
@@ -5053,7 +5124,8 @@ export class WorkerReconciler {
             const sanitized = this.#sanitizeNode(newVNode);
             if (
               sanitized &&
-              sanitized.name === childState.elementState.tagName
+              sanitized.name === childState.elementState.tagName &&
+              !this.#shelfMarkChanged(childState.elementState, sanitized)
             ) {
               const childPolicy = this.#childRenderPolicyForNode(
                 sanitized,

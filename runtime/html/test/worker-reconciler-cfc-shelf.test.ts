@@ -24,6 +24,7 @@ import {
   writeSeedEnvelopeDoc,
 } from "../../runner/test/cfc-seed-envelope.ts";
 import type { VDomOp } from "../src/vdom-ops.ts";
+import { valueCell } from "./value-cell.ts";
 import { WorkerReconciler } from "../src/worker/reconciler.ts";
 import type {
   RenderConfidentialityCeiling,
@@ -225,12 +226,13 @@ describe("worker-reconciler-cfc-shelf", () => {
       );
       view.cancel();
 
+      const outside = await mounted(
+        element("div", [element("cf-thing", [], { data: cells.row })]),
+      );
+      outside.cancel();
+
       expect(view.props("data")).toEqual([]);
-      expect(
-        (await mounted(element("div", [
-          element("cf-thing", [], { data: cells.row }),
-        ]))).props("data"),
-      ).toHaveLength(1);
+      expect(outside.props("data")).toHaveLength(1);
     });
 
     it("blocks everything where the ceiling names no person", async () => {
@@ -242,6 +244,64 @@ describe("worker-reconciler-cfc-shelf", () => {
 
       expect(view.texts()).toEqual([NOT_PRIVATE]);
     });
+
+    it("blocks an unlabeled list", async () => {
+      const tx = runtime.edit();
+      const list = runtime.getCell<unknown>(me, "list", undefined, tx);
+      list.set(["anyone's"]);
+      runtime.prepareTxForCommit(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      expect(await textsIn("cf-shelf", [list])).toEqual([NOT_PRIVATE]);
+    });
+
+    it("blocks an unlabeled record", async () => {
+      expect(await textsIn("cf-shelf", [cells.row])).toEqual([NOT_PRIVATE]);
+    });
+
+    it("blocks text at a `children` field of an unlabeled record", async () => {
+      const tx = runtime.edit();
+      const family = runtime.getCell<{ children: string[] }>(
+        me,
+        "family",
+        undefined,
+        tx,
+      );
+      family.set({ children: ["anyone's"] });
+      runtime.prepareTxForCommit(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      expect(
+        await textsIn("cf-shelf", [family.key("children").key(0)]),
+      ).toEqual([NOT_PRIVATE]);
+    });
+
+    it("blocks an unlabeled value in a Shelf whose tag is written in capitals", async () => {
+      expect(await textsIn("CF-SHELF", [cells.plain])).toEqual([NOT_PRIVATE]);
+    });
+
+    for (const name of ["plain", "spaceOnly"] as const) {
+      it(`withholds every prop of an element whose props are the ${name} cell`, async () => {
+        const tx = runtime.edit();
+        cells[name].withTx(tx).set({ title: "anyone's" });
+        runtime.prepareTxForCommit(tx);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        const thing: WorkerVNode = {
+          type: "vnode",
+          name: "cf-thing",
+          props: cells[name] as WorkerVNode["props"],
+          children: [],
+        };
+
+        const inside = await mounted(element("cf-shelf", [thing]));
+        inside.cancel();
+        const outside = await mounted(element("div", [thing]));
+        outside.cancel();
+
+        expect(inside.props("title")).toEqual([]);
+        expect(outside.props("title")).toEqual(["anyone's"]);
+      });
+    }
 
     it("renders literal text", async () => {
       expect(await textsIn("cf-shelf", ["Only you"])).toEqual(["Only you"]);
@@ -331,7 +391,7 @@ describe("worker-reconciler-cfc-shelf", () => {
       expect(plain.props("blockedInside")).toEqual([true]);
     });
 
-    it("is not set on an element that takes it as a binding", async () => {
+    it("makes a Shelf of an element that takes it as a binding", async () => {
       const view = await mounted(
         element("div", [
           element("cf-input", [], {
@@ -342,8 +402,56 @@ describe("worker-reconciler-cfc-shelf", () => {
       );
       view.cancel();
 
-      expect(view.bindings()).toEqual(["value"]);
-      expect(view.props("shelf-mark")).toEqual([]);
+      expect(view.bindings()).toEqual(["shelf-mark"]);
+    });
+
+    it("withholds the unlabeled props of an element whose props are a cell holding the mark", async () => {
+      const tx = runtime.edit();
+      const props = runtime.getCell<unknown>(me, "marked props", undefined, tx);
+      props.set({ "shelf-mark": true, title: "anyone's" });
+      runtime.prepareTxForCommit(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      const view = await mounted(
+        element("div", [{
+          type: "vnode",
+          name: "div",
+          props,
+          children: [],
+        }]),
+      );
+      view.cancel();
+
+      expect(view.props("title")).toEqual([]);
+    });
+
+    it("replaces an element that gains it, so that a prop set before is decided again", async () => {
+      const titled = (props: Record<string, unknown>) =>
+        element("div", [], { title: cells.plain, ...props });
+      const root = valueCell(runtime, me, titled({}));
+      const ops: VDomOp[] = [];
+      const cancel = new WorkerReconciler({
+        onOps: (emitted) => {
+          for (const op of emitted) ops.push(op);
+        },
+        renderConfidentialityCeiling: defaultDisplayCeiling(me),
+      }).mount(root.cell);
+      await clock.settle();
+      const before = ops.length;
+
+      root.set(titled({ "shelf-mark": true }));
+      await clock.settle();
+      cancel();
+
+      const after = ops.slice(before);
+      expect(
+        ops.slice(0, before).some((op) =>
+          op.op === "set-prop" && op.key === "title"
+        ),
+      ).toBe(true);
+      expect(after.some((op) => op.op === "remove-node")).toBe(true);
+      expect(after.some((op) => op.op === "set-prop" && op.key === "title"))
+        .toBe(false);
     });
   });
 
@@ -376,6 +484,15 @@ describe("worker-reconciler-cfc-shelf", () => {
       view.cancel();
 
       expect(view.props("blockedInside")).toEqual([true, true]);
+    });
+
+    it("is not what a view sets on it", async () => {
+      const view = await mounted(
+        element("cf-shelf", [cells.plain], { blockedInside: false }),
+      );
+      view.cancel();
+
+      expect(view.props("blockedInside")).toEqual([true]);
     });
 
     it("is that nothing is blocked once the blocked value is labeled for the viewer", async () => {
