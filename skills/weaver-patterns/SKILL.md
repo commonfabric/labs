@@ -246,8 +246,9 @@ command names the service and the key itself: `<key>` is
     `cf piece getsrc --cell my-<name> <name>/` writes the files it runs. History
     carries on from the other Mac; when it has checkpoints, checkpoint these
     files first, so undo can come back to them: the one checkpoint no request
-    finishes. Only when the piece is in neither place,
-    `cf pattern history <name>/main.tsx` lists its versions and
+    finishes. When this Mac is not in the index (setup, step 5), there is no
+    history to carry on: say undo waits. Only when the piece is in neither
+    place, `cf pattern history <name>/main.tsx` lists its versions and
     `cf pattern rollback <name>/main.tsx <version>` with the newest one writes
     that into the empty folder. That needs the entry file's name, so keep it
     `main.tsx`.
