@@ -561,23 +561,28 @@ const allergies = new Writable.perUser<Private<string>>("");
 ```
 
 What a person types into a control bound to that cell is stored in their own
-instance, readable by them alone. The label follows the value: a value a
-`computed()` or a handler makes from it carries it too, so nothing made from a
-private value is readable by anyone else. A private value reaches other people
-only when its person releases it, as
-[`cf-share-snapshot`](../components/COMPONENTS.md#cf-share-snapshot) does with their consent,
-never through a plain write.
+instance, which the store serves to no one else, under a label naming them
+alone. The label follows the value: a value a `computed()` or a handler makes
+from it carries it too, and a view shows nothing that carries it to anyone
+else.
 
 Keep a private value out of shared state. Under the default `enforce-strict`
 mode, a handler that writes one into a cell its piece made is not refused: the
-write commits, the cell takes the label, and from then on only the writer can
-read it. Everyone else sees it blocked, nothing reports an error, and writing
-an unlabeled value over it later does not make it readable again. A cell whose
+write commits, the cell takes the label, and from then on it renders for the
+writer alone. Everyone else sees it blocked, nothing reports an error, and
+writing an unlabeled value over it later does not bring it back. A cell whose
 schema declares its own readers refuses the write instead.
 `docs/specs/cfc-enforcement-matrix.md`, "Runtime-owned-store derived
 admission", describes the route. `cf test --cfc-shell-posture` runs at
 `enforce-explicit`, one step below the default, where such a write is recorded
 and flagged.
+
+The label is checked where a value is shown, and that is the extent of it. A
+labeled value written into shared state is still delivered to the other
+members' runtimes, which decline to show it, and no default ceiling keeps a
+pattern from passing one to `fetchData` or to a language model. The way to
+show a private value to other people is a release its person agrees to, as
+[`cf-share-snapshot`](../components/COMPONENTS.md#cf-share-snapshot) makes.
 
 Put `Private<T>` on the type the cell is constructed with and nowhere else.
 In handler state, and in the pattern's argument and result types, name the

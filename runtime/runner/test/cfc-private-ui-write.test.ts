@@ -183,22 +183,21 @@ describe("cfc-private-ui-write", () => {
   };
 
   /**
-   * What the owner reads at the cell `piece`'s `field` resolves to, from a
-   * runtime opened after every write, whose read ceiling admits the owner
-   * alone: the value, or the message of the refusal.
+   * What `as` reads at the cell `piece`'s `field` resolves to for them, from
+   * a runtime opened after every write, whose read ceiling admits them alone:
+   * the value, or the message of the refusal.
    */
-  const readAsOwner = async (
+  const readAs = async (
+    as: Identity,
     piece: Cell<Record<string, unknown>>,
     field: string,
   ): Promise<{ value: unknown } | { refused: string }> => {
     const link = piece.key(field).resolveAsCell().getAsNormalizedFullLink();
-    const storageManager = EmulatedStorageManager.connectTo(server, {
-      as: owner,
-    });
+    const storageManager = EmulatedStorageManager.connectTo(server, { as });
     const runtime = new Runtime({
       apiUrl: new URL(import.meta.url),
       storageManager,
-      cfcReadMaxConfidentiality: [cfcAtom.user(owner.did())],
+      cfcReadMaxConfidentiality: [cfcAtom.user(as.did())],
     });
     try {
       const cell = runtime.getCellFromLink(link);
@@ -234,9 +233,33 @@ describe("cfc-private-ui-write", () => {
     expect(storedReaders(visitorRuntime, visitorPiece, "draft")).toEqual([
       cfcAtom.user(visitor.did()),
     ]);
-    expect(await readAsOwner(ownerPiece, "draft")).toEqual({
+    expect(await readAs(owner, ownerPiece, "draft")).toEqual({
       value: "owner's",
     });
+  });
+
+  it("labels a person's instance for them when what they type is its first write", async () => {
+    // The visitor loads the piece and never starts it, so nothing has filled
+    // their instance of the draft when the write arrives.
+
+    const [ownerRuntime, visitorRuntime] = runtimes as [Runtime, Runtime];
+    const ownerPiece = await openPiece(ownerRuntime, true);
+    const visitorPiece = visitorRuntime.getCell<Record<string, unknown>>(
+      space,
+      "private-ui-write-piece",
+      ownerPiece.schema,
+    );
+    await visitorPiece.sync();
+    expect(storedReaders(visitorRuntime, visitorPiece, "draft")).toEqual([]);
+
+    expect(
+      (await typeInto(visitorRuntime, visitorPiece, "draft", "visitor's"))
+        .error,
+    ).toBeUndefined();
+
+    expect(storedReaders(visitorRuntime, visitorPiece, "draft")).toEqual([
+      cfcAtom.user(visitor.did()),
+    ]);
   });
 
   it("stores what a person types into an unlabeled per-user cell with no reader clause", async () => {
@@ -288,8 +311,8 @@ describe("cfc-private-ui-write", () => {
     it("refuses the other person's read of the cell, and not of the control", async () => {
       const { piece } = await posted();
 
-      expect(await readAsOwner(piece, "board")).toEqual({ value: "a note" });
-      expect(await readAsOwner(piece, "wall")).toEqual({
+      expect(await readAs(owner, piece, "board")).toEqual({ value: "a note" });
+      expect(await readAs(owner, piece, "wall")).toEqual({
         refused: expect.stringMatching(/read ceiling/),
       });
     });
@@ -300,7 +323,7 @@ describe("cfc-private-ui-write", () => {
       await send(visitorRuntime, piece, "overwrite");
 
       expect(piece.key("wall").get()).toBe("a note");
-      expect(await readAsOwner(piece, "wall")).toEqual({
+      expect(await readAs(owner, piece, "wall")).toEqual({
         refused: expect.stringMatching(/read ceiling/),
       });
     });

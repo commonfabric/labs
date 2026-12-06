@@ -1130,8 +1130,8 @@ export type PerAny<T> = Scoped<T, "any">;
  * `T`, private to each person who uses the piece: a value in that person's own
  * `PerUser` instance, labeled so that only they may read it. `PerUser` alone
  * selects whose instance a read or write reaches and labels nothing. The label
- * follows the value into whatever is made from it, so nothing a handler or a
- * computation writes it into is readable by anyone else. It belongs on the
+ * follows the value into whatever a handler or a computation makes from it, and
+ * a view shows nothing that carries it to anyone else. It belongs on the
  * type the cell is constructed with, `new Writable.perUser<Private<T>>(…)`,
  * and not on a pattern's argument or result type, where it labels the
  * document every person shares.
