@@ -234,11 +234,9 @@ currency. The existing overlay and retirement rules below still apply.
      outside this protection, matching main: a scoped row already
      written elsewhere (another device; a cold or lagging serving
      replica) is transit, not knowledge — such a mid-arrival read
-     reads `undefined`, and the run commits what it derives from that
-     and runs again when the row arrives, unless it is a served run and
-     the row's load is in flight, which withdraws it (below). No shipped
-     pattern routes link chains through user-scoped docs (the #6179
-     review's population audit).
+     takes main's interim-undefined-then-heal. No shipped pattern
+     routes link chains through user-scoped docs (the #6179 review's
+     population audit).
      A serving runtime's commit reads one such row differently (a
      corollary that narrows the ruling above): an absent user- or
      session-scoped instance of a document that another derivation
@@ -305,8 +303,10 @@ currency. The existing overlay and retirement rules below still apply.
   default or nothing, and the run goes on to derive a result from that:
   a list with the entry left out, a fallback label. On a serving runtime
   such a run is withdrawn at its commit (serving-loop.md §3d) when it
-  consumed the data of a document whose load is in flight and of which
-  the replica holds nothing, neither a revision nor a confirmed absence.
+  consumed the data of a space-scoped document whose load is in flight
+  and of which the replica holds nothing, neither a revision nor a
+  confirmed absence. A user- or session-scoped instance withdraws
+  nothing: its absence is knowledge, as clause 1 above rules.
   The withdrawn run commits nothing, so its output keeps the value it
   holds, and a first run leaves its output absent; a throw from it is not
   reported; and the currency index is told the run is not clean, so no

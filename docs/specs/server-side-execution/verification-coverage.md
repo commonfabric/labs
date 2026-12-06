@@ -10750,7 +10750,12 @@ supply; OW29/OW32/OW34 closed):
   absent, and one that fails, are each followed by one run that commits
   what it derives from the absence; a throw from the withdrawn run is not
   reported; the piece's currency snapshot reports `not-clean` while the
-  run waits; and a client's computation commits what it derived.
+  run waits; and a client's computation commits what it derived. That
+  a missing user- or session-scoped instance withdraws nothing is pinned
+  in `runtime/runner/test/scheduler-derivation-unproduced-instance.test.ts`
+  ("commits the output of a served derivation that read a missing scoped
+  instance"), and the foreign space-scoped document found absent in
+  `runtime/runner/test/scheduler-derivation-refused-read.test.ts`.
 
 ## 4. Standing rule
 

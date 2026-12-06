@@ -2269,8 +2269,9 @@ or dropped meanwhile; that refusal is retried like a stale read.
   not reported: the throw came from the same absence its writes did. A
   throw from the run once the instance is produced is reported as any
   other.
-- A derivation run that consumed the data of a document whose load is in
-  flight, and of which the replica holds nothing, aborts its tx the same
+- A derivation run that consumed the data of a space-scoped document
+  whose load is in flight, and of which the replica holds nothing, aborts
+  its tx the same
   way: what it read is the schema's default, or nothing, in place of the
   document's state (speculation.md §2, "A served run that read a document
   still loading commits nothing"). Unlike the two cases above, nothing

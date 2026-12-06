@@ -547,20 +547,23 @@ function unproducedReadOf(
  * For each action, the keys (`entityKey()`) of the documents a served run of
  * it was withdrawn for while they loaded (`servedLoadingReadsOf()`) whose load
  * then settled leaving the replica no basis for the document: a load that
- * failed, or one from a space that refuses this replica. Each read of such a
- * document asks for its load again, so a later run is not withdrawn for it,
- * and commits what it derives from the document's absence. A load that
+ * failed, or one from a space that refuses this replica. A read of such a
+ * document can ask for its load again, so a later run is not withdrawn for
+ * it, and commits what it derives from the document's absence. A load that
  * delivered its document, or confirmed it absent, is not recorded.
  */
 const loadsSettledWithoutBasis = new WeakMap<Action, Set<string>>();
 
 /**
- * The documents the served run of `action` in `tx` consumed the data of while
- * each one's load was in flight and the replica had no local basis for it
- * (`loadingReadsIn()`), by key, apart from those `loadsSettledWithoutBasis`
- * records for `action`. What the run read of such a document reflects only
- * that it has not arrived, so the run is withdrawn and runs again once those
- * loads settle (speculation.md §2). None on a runtime that serves no space.
+ * The space-scoped documents the served run of `action` in `tx` consumed the
+ * data of while each one's load was in flight and the replica had no local
+ * basis for it (`loadingReadsIn()`), by key, apart from those
+ * `loadsSettledWithoutBasis` records for `action`. What the run read of such
+ * a document reflects only that it has not arrived, so the run is withdrawn
+ * and runs again once those loads settle (speculation.md §2). A user- or
+ * session-scoped instance is left out: one exists only once its principal
+ * writes it, so a run reads its absence as its state. None on a runtime that
+ * serves no space.
  */
 function servedLoadingReadsOf(
   runtime: Runtime,
@@ -574,9 +577,9 @@ function servedLoadingReadsOf(
   ) return new Map();
   const reads = loadingReadsIn(runtime, tx, () => false);
   const settled = loadsSettledWithoutBasis.get(action);
-  if (settled !== undefined) {
-    for (const key of [...reads.keys()]) {
-      if (settled.has(key)) reads.delete(key);
+  for (const [key, read] of [...reads]) {
+    if (normalizeCellScope(read.scope) !== "space" || settled?.has(key)) {
+      reads.delete(key);
     }
   }
   return reads;
@@ -1702,6 +1705,12 @@ function finalizeReactiveActionCommit(
         !commitState.canRetry() || !canRunAgain()
       ) return;
       runAgain(node);
+    }).catch((error) => {
+      logger.error(
+        "loading-read-rearm-failed",
+        "Could not run again a reactive run withdrawn for loading documents",
+        error,
+      );
     });
   }
   // Sealing is not durable acceptance. A withdrawn contribution can have read
