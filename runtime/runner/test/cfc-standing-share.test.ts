@@ -201,25 +201,35 @@ describe("commitStandingShare", () => {
     }
   });
 
-  it("refuses a member's write of the owner's address that declares authorship under no lock", async () => {
+  it("refuses a write whose acting principal is no longer the one its address was derived for", async () => {
     const fixture = setup();
     try {
-      const runtime = fixture.runtimeFor(member);
-      const tx = runtime.edit();
-      runtime.getCell(loom, standingSheetCause(owner.did(), 0), {
-        type: "object",
-        additionalProperties: true,
-        ifc: {
-          addIntegrity: [{
-            kind: "authored-by",
-            subject: { __ctCurrentPrincipal: true },
-          }],
+      const principals = [owner.did(), member.did()];
+      const runtime = new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager: fixture.storage,
+        trustSnapshotProvider: () => {
+          const principal = principals.length > 1
+            ? principals.shift()!
+            : principals[0]!;
+          return { id: principal, actingPrincipal: principal };
         },
-      }, tx).setRawUntyped({ owner: owner.did(), shares: {} }, true);
+        cfcEnforcementMode: "enforce-strict",
+        cfcFlowLabels: "persist",
+      });
+      try {
+        await expect(commitStandingShare(runtime, {
+          space: loom,
+          shareId: "mail",
+          value: { rows: [] },
+          sourceLabel: [ownerAtom],
+        })).rejects.toMatchObject({ reason: "unauthenticated" });
+      } finally {
+        await runtime.dispose();
+      }
+      await fixture.storage.synced();
 
-      expect((await tx.commit().settled).error?.message).toContain(
-        "current-principal integrity requires writeAuthorizedBy",
-      );
+      expect(fixture.storedIntegrity()).toEqual([]);
     } finally {
       await fixture.dispose();
     }

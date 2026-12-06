@@ -315,6 +315,15 @@ export async function commitStandingShare(
   await Promise.all(addresses.map((cell) => cell.sync()));
   const tx = runtime.edit();
   try {
+    // The address, the sheet's `owner` and its label all name `actor`, and
+    // the runtime resolves the sheet's authorship from this transaction's own
+    // principal, so the two have to be the same person.
+    if (tx.getCfcState().trustSnapshot?.actingPrincipal !== actor) {
+      throw new StandingShareError(
+        "unauthenticated",
+        "Standing share's acting principal changed before its write",
+      );
+    }
     const slots = addresses.map((cell, attempt) => {
       const link = cell.getAsNormalizedFullLink();
       return { attempt, link, slot: readSheetSlot(tx, link, actor, label) };
