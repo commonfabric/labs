@@ -3693,6 +3693,14 @@ interface CFSharedFromAttributes<T> extends CFHTMLAttributes<T> {
   "density"?: "panel" | "row" | "inline";
 }
 
+interface CFShelfAttributes<T> extends CFHTMLAttributes<T> {
+  /**
+   * How much room the chip takes: `panel` (the default), `row` for one row of
+   * a list, or `inline` for one line of text.
+   */
+  "density"?: "panel" | "row" | "inline";
+}
+
 interface CFCFCRenderBoundaryAttributes<T> extends CFHTMLAttributes<T> {
   "$value"?: CellLike<unknown>;
   "value"?: unknown;
@@ -5390,7 +5398,7 @@ declare global {
         CFCFCLabelElement
       >;
       "cf-shelf": CFDOM.DetailedHTMLProps<
-        CFHTMLAttributes<CFShelfElement>,
+        CFShelfAttributes<CFShelfElement>,
         CFShelfElement
       >;
       "cf-cfc-render-boundary": CFDOM.DetailedHTMLProps<
