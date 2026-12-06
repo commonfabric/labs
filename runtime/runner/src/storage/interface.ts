@@ -1269,6 +1269,19 @@ export interface IStorageProvider {
   ): Promise<Result<Unit, Error>>;
 
   /**
+   * Like {@link sync}, for a document the runtime watches on its own account
+   * because the space is open: the provider keeps the document and its watch
+   * through every release pass, and counts neither as a use of the space, so
+   * the watch lasts until the space is released ("Releasing a space's
+   * session" in `docs/features/document-release.md`).
+   */
+  syncWhileOpen(
+    uri: URI,
+    selector?: SchemaPathSelector,
+    scope?: CellScope,
+  ): Promise<Result<Unit, Error>>;
+
+  /**
    * Wait for all pending syncs to complete, that is all pending document syncs
    * and all pending commits.
    *

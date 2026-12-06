@@ -68,6 +68,16 @@ A replica keeps a document while any of these holds:
   requirement is in
   [`../specs/server-side-execution/speculation.md`](../specs/server-side-execution/speculation.md),
   section 4).
+- The runtime watches it on its own account for as long as the space is open
+  (`IStorageProvider.syncWhileOpen()`). Under server execution the
+  client-effect channel watches its session's effects document in every space
+  the runtime opens this way (`EffectsChannel` in
+  `runtime/runner/src/speculation/effects-channel.ts`). The channel reads the
+  document from the replica directly, so no action and no cell holds it, and
+  the memory server delivers a navigation intent only to a session whose
+  watches reach that document
+  ([`../specs/server-side-execution/protocol.md`](../specs/server-side-execution/protocol.md),
+  section 5).
 
 A release pass also keeps the watches rooted at a document that was loaded, or
 read through the replica, since the previous pass began. A value read lazily,
@@ -259,7 +269,9 @@ Two subscriptions the runtime makes for itself are not uses: the replica's
 watch of the space's access list (`SpaceReplica.#watchAccessList()`), and the
 client-effect channel's subscription to the space's effects document
 (`EffectsChannel`). Each exists because the space is open, so counting it
-would keep every opened space open. Releasing the space ends both.
+would keep every opened space open. A release pass keeps both while the space
+stays open, and releasing the space ends both. A write to either document
+that has not settled is a use, as a pending write to any document is.
 
 A pass releases no space while a commit spanning several spaces is still
 applying.

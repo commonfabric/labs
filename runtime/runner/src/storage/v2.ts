@@ -5307,6 +5307,14 @@ type SpaceReplicaOptions = Omit<ProviderOptions, "createSession"> & {
   watchDocument: (
     address: LocalDocAddress,
   ) => Promise<Result<Unit, Error>>;
+
+  /**
+   * The documents the replica's owner watches for as long as the space is
+   * open (`Provider.syncWhileOpen()`). The replica keeps each through its
+   * release passes and counts none as a use of the space. Absent: there are
+   * none.
+   */
+  keptWhileOpen?: () => Iterable<LocalDocAddress>;
 };
 
 /**
@@ -5394,6 +5402,12 @@ class Provider
     Map<SchemaPathSelector, ProviderSyncRequest>
   >();
 
+  /**
+   * Documents `syncWhileOpen()` loaded, keyed as `#syncRequests` is. They
+   * belong to the provider, so a replacement replica keeps them too.
+   */
+  #keptWhileOpen = new Map<string, LocalDocAddress>();
+
   #destroyed = false;
 
   /** The retry `retryAccess()` last started, which the next one waits for. */
@@ -5438,6 +5452,7 @@ class Provider
           address.scope,
           address.scopeKey,
         ),
+      keptWhileOpen: () => this.#keptWhileOpen.values(),
       // Observers belong to the provider, so a replacement replica's session
       // reports to the same ones.
       onServerSeq: (serverSeq) => {
@@ -5503,6 +5518,21 @@ class Provider
     ) as Promise<
       Result<Unit, Error>
     >;
+  }
+
+  /** @inheritDoc */
+  syncWhileOpen(
+    uri: URI,
+    selector?: SchemaPathSelector,
+    scope?: CellScope,
+  ): Promise<Result<Unit, Error>> {
+    // Recorded before the load, so a release pass that runs while the load
+    // is on its way already keeps the document.
+    this.#keptWhileOpen.set(docKey(uri, normalizeCellScope(scope)), {
+      id: uri,
+      scope,
+    });
+    return this.sync(uri, selector, scope);
   }
 
   /** See {@link SpaceReplica.unexaminedAbsences}. */
@@ -6485,6 +6515,7 @@ export class SpaceReplica
     | ((roots: readonly WatchAddress[]) => void)
     | undefined;
   readonly #watchDocument: SpaceReplicaOptions["watchDocument"];
+  readonly #keptWhileOpen: () => Iterable<LocalDocAddress>;
 
   /** The store read-through this replica serves misses from (see
    * ProviderOptions.storeReadThrough). */
@@ -6826,6 +6857,7 @@ export class SpaceReplica
     this.#onDocumentsDropped = options.onDocumentsDropped;
     this.#onWatchesReleased = options.onWatchesReleased;
     this.#watchDocument = options.watchDocument;
+    this.#keptWhileOpen = options.keptWhileOpen ?? (() => []);
     // Eager queue init (LT9; verdict blocker, 2026-08-12): a dead
     // predecessor replica's intents in the manager-shared store must
     // discharge WITHOUT waiting for a fresh fire. The constructor's
@@ -9171,12 +9203,24 @@ export class SpaceReplica
 
   /**
    * Whether the replica keeps the document at `address`: a local write to it
-   * is pending, a sink is registered on it, or something in the runtime
-   * reads it.
+   * is pending, a sink is registered on it, something in the runtime reads
+   * it, or the replica's owner watches it for as long as the space is open.
    */
   #holds(address: LocalDocAddress, key = this.#docKeyOf(address)): boolean {
     return (this.#docs.get(key)?.pending.length ?? 0) > 0 ||
-      this.#sinks.has(key) || this.#isRead(address);
+      this.#sinks.has(key) || this.#isRead(address) ||
+      this.#isKeptWhileOpen(key);
+  }
+
+  /**
+   * Whether `key` is that of a document `SpaceReplicaOptions.keptWhileOpen`
+   * names.
+   */
+  #isKeptWhileOpen(key: string): boolean {
+    for (const address of this.#keptWhileOpen()) {
+      if (this.#docKeyOf(address) === key) return true;
+    }
+    return false;
   }
 
   /**
@@ -9186,20 +9230,30 @@ export class SpaceReplica
    * is under way, nothing subscribes through it, and its session is neither
    * being opened nor refused. The watch of the space's access list that a
    * gated replica keeps for itself, and the access list it keeps loaded, do
-   * not count. Only a provider not yet destroyed asks, so the replica it
-   * asks has not closed.
+   * not count, and neither do the documents its owner watches for as long as
+   * the space is open (`SpaceReplicaOptions.keptWhileOpen`), unless a write
+   * to one is pending. Only a provider not yet destroyed asks, so the
+   * replica it asks has not closed.
    */
   isUnused(): boolean {
-    const own = this.#accessListWatch === undefined
+    const accessList = this.#accessListWatch === undefined
       ? undefined
       : docKey(aclDocId(this.#space) as URI, "space");
+    const own = new Set<string>(accessList === undefined ? [] : [accessList]);
+    for (const address of this.#keptWhileOpen()) {
+      own.add(this.#docKeyOf(address));
+    }
     const onlyOwn = (keys: Iterable<string>): boolean => {
-      for (const key of keys) if (key !== own) return false;
+      for (const key of keys) if (!own.has(key)) return false;
       return true;
     };
-    const ownSinks = own === undefined ? 0 : this.#sinks.get(own)?.size ?? 0;
-    return onlyOwn(this.#docs.keys()) &&
-      (own === undefined || (this.#docs.get(own)?.pending.length ?? 0) === 0) &&
+    const ownSinks = accessList === undefined
+      ? 0
+      : this.#sinks.get(accessList)?.size ?? 0;
+    const ownWritePending = [...own].some((key) =>
+      (this.#docs.get(key)?.pending.length ?? 0) > 0
+    );
+    return onlyOwn(this.#docs.keys()) && !ownWritePending &&
       onlyOwn(this.#rootWatches.keys()) && onlyOwn(this.#delivered.keys()) &&
       this.#owedWatches.size === 0 && this.#retractedHeld.size === 0 &&
       this.#quarantined.size === 0 && this.#sinkCount === ownSinks &&

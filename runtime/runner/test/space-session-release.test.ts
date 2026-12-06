@@ -2,6 +2,11 @@ import { expect } from "@std/expect";
 import { spy, stub } from "@std/testing/mock";
 import { Identity } from "@commonfabric/identity";
 import type { MemorySpace, URI } from "@commonfabric/memory/interface";
+import {
+  resolvePrincipalSessionKey,
+  SERVER_EXECUTION_EFFECTS_DOC_ID,
+  toDirtyKey,
+} from "@commonfabric/memory/v2";
 import { connect, loopback } from "@commonfabric/memory/v2/client";
 import { Server, SessionRegistry } from "@commonfabric/memory/v2/server";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
@@ -265,6 +270,46 @@ describe("space-session-release", () => {
       await storage.releaseUnreadDocuments();
 
       expect(storage.openedSpaces()).not.toContain(space);
+    } finally {
+      await runtime.dispose();
+      await storage.close();
+    }
+  });
+
+  it("keeps the effects channel's watch of a space something else keeps open", async () => {
+    // The memory server delivers a navigation intent only to a session
+    // whose watches reach its effects document, so the case reads what the
+    // server tracks for the session once the release passes have run.
+
+    const storage = EmulatedStorageManager.connectTo(server, { as: signer });
+    const runtime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: storage,
+      experimental: { serverExecution: true },
+    });
+    try {
+      const { space } = await spaceWith(1);
+      const counter = runtime.getCell(space, "counter", counterSchema);
+      const cancel = counter.sink(() => {});
+      await runtime.idle();
+      await storage.synced();
+      const effects = toDirtyKey(
+        SERVER_EXECUTION_EFFECTS_DOC_ID,
+        resolvePrincipalSessionKey(signer.did(), storage.id),
+      );
+      const tracksEffects = () =>
+        sessions.sessionsForSpace(space).some((session) =>
+          session.trackedIds.has(effects)
+        );
+      expect(tracksEffects()).toBe(true);
+
+      await runtime.scheduler.idle();
+      await storage.releaseUnreadDocuments();
+      await storage.releaseUnreadDocuments();
+
+      expect(storage.openedSpaces()).toContain(space);
+      expect(tracksEffects()).toBe(true);
+      cancel();
     } finally {
       await runtime.dispose();
       await storage.close();
