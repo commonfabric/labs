@@ -267,7 +267,8 @@ need no such rule while Home runs, since Home's own actions read each profile,
 and an action's reads keep what it read
 (`runtime/piece/test/space-session-release-home.test.ts`).
 
-Two subscriptions the runtime makes for itself are not uses: the replica's
+Two subscriptions the runtime makes for itself are not uses while the
+session's connection is connected: the replica's
 watch of the space's access list (`SpaceReplica.#watchAccessList()`), and the
 client-effect channel's subscription to the space's effects document
 (`EffectsChannel`). Each exists because the space is open, so counting it
