@@ -40,6 +40,7 @@ import { getLogger } from "@commonfabric/logger";
 import {
   atomRenderableUnderPolicy,
   confidentialityFitsPolicy,
+  confidentialityWithinAudience,
   integrityLabels,
 } from "./display-fit-atoms.ts";
 import type { RenderPolicy, WorkerReconcilerOptions } from "./types.ts";
@@ -48,11 +49,13 @@ export {
   atomRenderableUnderPolicy,
   canRenderConfidentialityAtom,
   confidentialityFitsPolicy,
+  confidentialityWithinAudience,
   defaultDisplayFit,
   integrityLabels,
   type LabelDisplayFit,
   normalizeAtomBound,
   rootRenderPolicyFor,
+  viewerAudienceOf,
 } from "./display-fit-atoms.ts";
 
 const logger = getLogger("display-fit", { enabled: false, level: "debug" });
@@ -88,6 +91,12 @@ export type RenderLabelSummary = {
   labelSource: "stored" | "schema" | "consumed" | "unreadable";
   confidentiality: readonly CfcConfClause[];
   integrity: readonly CfcAtom[];
+
+  /**
+   * Set when what refused is a Shelf's audience: the value can be read by
+   * someone the Shelf does not name, whatever the ceiling makes of it.
+   */
+  outsideAudience?: true;
 };
 
 /** The decision on a read whose labels could not be read at all. */
@@ -112,10 +121,74 @@ export type FitWatch = {
   reeval: () => void;
 };
 
-/** Whether `policy` admits every cell, having no ceiling to fit. */
+/**
+ * Whether `policy` admits every cell, having no ceiling to fit and no Shelf
+ * audience to hold what it shows to.
+ */
 export function admitsEverything(policy: RenderPolicy): boolean {
   return policy.maxConfidentiality === undefined &&
-    policy.declassifyConfidentiality.length === 0;
+    policy.declassifyConfidentiality.length === 0 &&
+    policy.privateAudience === undefined;
+}
+
+/**
+ * What keeps the Shelf audience of `policy` from admitting what `reads`
+ * show, or undefined when it admits them or the policy names no audience.
+ * Each read of a document's payload has to be covered by a stored clause
+ * that admits no reader outside the audience
+ * (`confidentialityWithinAudience()`), in the label in force at the path it
+ * was made at and in the label in force at each labeled path below it that
+ * it took in. The reads are fitted one by
+ * one and as stored: the labels they consumed are a join, which holds the
+ * clauses of the most restricted part read and is silent about a part with
+ * no label, and an exchange rule rewrites a clause naming a space into one
+ * naming the viewer for each of the space's readers. Reads that reported no
+ * labels refuse, and so does a value behind which no payload was read, since
+ * nothing then says who can read it.
+ *
+ * `markup` says the reads delivered a part of the view itself: a view node,
+ * or text stored in one. A pattern's view is stored in documents its setup
+ * writes, which carry no label, so a read of markup that no stored entry
+ * labels is admitted as the pattern's own source. A read of markup that an
+ * entry does label, as the output of a computation over labeled data is, is
+ * held to the audience like any other. What this leaves open is a pattern
+ * that copies an unlabeled value into its markup as literal content.
+ */
+export function audienceRefusal(
+  reads: readonly (SinkConsumedLabel | undefined)[],
+  policy: RenderPolicy,
+  markup = false,
+): RenderLabelSummary | undefined {
+  const audience = policy.privateAudience;
+  if (audience === undefined) return undefined;
+  if (reads.some((read) => read === undefined)) {
+    return { ...UNREADABLE_LABELS, outsideAudience: true };
+  }
+  const payload = reads.flatMap((read) => read?.payloadReads() ?? []);
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/124 §8.10.6 gives a display one audience, the acting user, and a ceiling to fit; a display region that declares an audience and admits only what no one outside it can read is not in it.
+  if (
+    payload.length > 0 &&
+    payload.every((read) =>
+      confidentialityWithinAudience(read.covering, audience) &&
+        read.parts.every((part) =>
+          confidentialityWithinAudience(part, audience)
+        ) ||
+      // CFC debt: unlabeled markup is admitted by its shape. Real CFC would
+      // admit it on an integrity claim the runtime mints on a view document,
+      // naming the pattern that wrote it; no such claim exists. "CFC debt:
+      // the markup rule" in docs/specs/cfc-render-boundary-composition.md
+      // lists what this admits beyond a pattern's own source.
+      markup && !read.labeled
+    )
+  ) {
+    return undefined;
+  }
+  return {
+    labelSource: "consumed",
+    confidentiality: reads.flatMap((read) => read?.confidentiality ?? []),
+    integrity: [],
+    outsideAudience: true,
+  };
 }
 
 /**
@@ -141,8 +214,11 @@ export function readRefusal(
   policy: RenderPolicy,
   sources: DisplayFitSources,
   watch?: FitWatch,
+  markup = false,
 ): RenderLabelSummary | undefined {
   if (admitsEverything(policy)) return undefined;
+  const outside = audienceRefusal(reads, policy, markup);
+  if (outside !== undefined) return outside;
   const confidentiality = reads.flatMap((read) =>
     read?.confidentiality ?? [CFC_LABEL_READ_FAILED_ATOM]
   );

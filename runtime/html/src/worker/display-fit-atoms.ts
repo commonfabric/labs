@@ -164,6 +164,45 @@ export function confidentialityFitsPolicy(
   return true;
 }
 
+/**
+ * The audience of a Shelf that shows each viewer their own: the atoms of
+ * `ceiling` that name one person, `User(<principal>)`. The ceiling's other
+ * entries for the acting user are left out, since a personal space can have
+ * readers besides its owner and a bare DID is not a principal atom. A ceiling
+ * naming no one gives the empty audience, under which only markup renders.
+ */
+export function viewerAudienceOf(
+  ceiling: readonly CfcConfClause[] | undefined,
+): readonly CfcConfClause[] {
+  return (ceiling ?? []).filter((atom) =>
+    isObjectOrArray(atom) && "type" in atom &&
+    atom.type === CFC_ATOM_TYPE.User && "subject" in atom &&
+    typeof atom.subject === "string"
+  );
+}
+
+/**
+ * Whether `confidentiality` admits no reader outside `audience`: one of its
+ * clauses has every alternative in the audience. A label's readers have to
+ * satisfy every clause, so one such clause bounds them. The test is
+ * sufficient and not necessary, and it is made on the clauses as given, so a
+ * caller that wants who can read a stored value passes its label as stored
+ * and not as an exchange rule rewrote it for one viewer. No clause at all
+ * admits everyone.
+ */
+export function confidentialityWithinAudience(
+  confidentiality: readonly CfcConfClause[],
+  audience: readonly CfcConfClause[],
+): boolean {
+  return confidentiality.some((clause) => {
+    const alternatives = clauseAlternatives(clause);
+    return alternatives.length > 0 &&
+      alternatives.every((alternative) =>
+        audience.some((member) => deepEqual(member, alternative))
+      );
+  });
+}
+
 /** Whether a value with a label may be shown on a display. */
 export type LabelDisplayFit = (label: IFCLabel) => boolean;
 
