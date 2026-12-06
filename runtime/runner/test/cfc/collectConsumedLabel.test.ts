@@ -437,6 +437,25 @@ describe("collectConsumedLabel()", () => {
       ).toEqual([{ path: ["note"], covering: ["note"] }]);
     });
 
+    it("reports a `length` that scheduled a run as a read of its array too", () => {
+      const tx = transaction([], [], [{
+        path: ["items"],
+        label: { confidentiality: ["items"] },
+      }]);
+      Object.assign(tx.getCfcState(), {
+        triggerReadGating: true,
+        triggerReads: [{ ...address, path: ["items", "length"] }],
+      });
+
+      expect(
+        collectConsumedLabel(tx).payloadReads()
+          .map(({ path, covering }) => ({ path, covering })),
+      ).toEqual([
+        { path: ["items", "length"], covering: ["items"] },
+        { path: ["items"], covering: ["items"] },
+      ]);
+    });
+
     it("reports a read of a document with no label entry, covered by nothing", () => {
       expect(covering([read(["value", "title"])], [])).toEqual([
         { path: ["title"], covering: [] },

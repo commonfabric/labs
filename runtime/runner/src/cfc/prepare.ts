@@ -12722,21 +12722,26 @@ const collectConsumedLabelImpl = (
     // A read of one of the document's own members observes no payload.
     const path = canonicalizeDocumentPath(read.path);
     if (path === undefined) continue;
-    if (
-      !isLinkResolutionProbe(read.meta) &&
+    const payload = !isLinkResolutionProbe(read.meta) &&
       !isSchedulerDependencyRead(read.meta) &&
-      !read.id.startsWith("cid:")
-    ) {
-      payloadReadsSeen.push({ read, path });
-    }
-    if (labels === undefined) continue;
-    collectAt(read, labels, path, read.nonRecursive);
+      !read.id.startsWith("cid:");
+    if (payload) payloadReadsSeen.push({ read, path });
     const lengthOf = isLinkResolutionProbe(read.meta)
       ? undefined
       : nativeLengthParent(tx, read);
     const lengthPath = lengthOf === undefined
       ? undefined
       : canonicalizeDocumentPath(lengthOf);
+    // A read of a `length` observes which members its array has, so it is a
+    // shape read of the array as well.
+    if (payload && lengthPath !== undefined) {
+      payloadReadsSeen.push({
+        read: { ...read, nonRecursive: true },
+        path: lengthPath,
+      });
+    }
+    if (labels === undefined) continue;
+    collectAt(read, labels, path, read.nonRecursive);
     if (lengthPath !== undefined) collectAt(read, labels, lengthPath, true);
   }
   // §8.9.2 / SC-3 (H5): a handler scheduled by a confidential write must not
@@ -12752,6 +12757,17 @@ const collectConsumedLabelImpl = (
       read,
       path: canonicalizeLogicalPath(read.path),
     });
+    // A probe's trigger, read shallowly at its slot, is no read of a
+    // `length`.
+    const lengthOf = read.nonRecursive
+      ? undefined
+      : triggerReadLengthParent(read.path);
+    if (lengthOf !== undefined) {
+      payloadReadsSeen.push({
+        read: { ...read, nonRecursive: true },
+        path: lengthOf,
+      });
+    }
     const labels = labelsOf(read);
     if (labels === undefined) continue;
     collectAt(
@@ -12760,11 +12776,6 @@ const collectConsumedLabelImpl = (
       canonicalizeLogicalPath(read.path),
       read.nonRecursive,
     );
-    // A probe's trigger, read shallowly at its slot, is no read of a
-    // `length`.
-    const lengthOf = read.nonRecursive
-      ? undefined
-      : triggerReadLengthParent(read.path);
     if (lengthOf !== undefined) {
       collectAt(read, labels, lengthOf, true);
     }
