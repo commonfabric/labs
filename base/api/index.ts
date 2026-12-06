@@ -18,7 +18,12 @@ import type {
   FabricValuePlus,
 } from "@commonfabric/data-model/api";
 
-import type { Cfc, CurrentPrincipal, WriteAuthorizedBy } from "./cfc.ts";
+import type {
+  Cfc,
+  Confidential,
+  CurrentPrincipal,
+  WriteAuthorizedBy,
+} from "./cfc.ts";
 
 //
 // Common internal definitions
@@ -269,6 +274,24 @@ export type PerSpace<T> = Scoped<T, "space">;
 export type PerUser<T> = Scoped<T, "user">;
 export type PerSession<T> = Scoped<T, "session">;
 export type PerAny<T> = Scoped<T, "any">;
+
+/**
+ * `T`, private to each person who uses the piece: a value in that person's own
+ * `PerUser` instance, labeled so that only they may read it. `PerUser` alone
+ * selects whose instance a read or write reaches and labels nothing. With the
+ * label, under strict enforcement, a handler's write of the value into an
+ * unlabeled cell of the space is refused, and a value computed from it is
+ * readable by that person alone.
+ */
+export type Private<T> = PerUser<
+  Confidential<
+    T,
+    readonly [{
+      readonly type: "https://commonfabric.org/cfc/atom/User";
+      readonly subject: CurrentPrincipal;
+    }]
+  >
+>;
 
 type ScopedConstructorResult<
   Scope extends CellScope,
