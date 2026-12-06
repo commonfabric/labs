@@ -760,8 +760,11 @@ describe("SpaceServer", () => {
         await fixture.pass();
         expect(check()[3]).toEqual([s4]);
 
-        await fixture.pass([]);
+        // A park clears the registry before its first wait and detaches the
+        // run supply after it, so a run in between is supplied no demander.
+        const parking = fixture.serving.park("test");
         expect(check()).toEqual(roots.map(() => []));
+        await settle(parking);
       });
     });
   });
