@@ -12547,9 +12547,10 @@ const collectConsumedLabelImpl = (
    * union above is a join, which holds the clauses of the most restricted
    * part read and says nothing of a part with no label, so a boundary that
    * vouches for who else can read what it shows fits these instead. A
-   * link-resolution probe, which observes a reference and no content, is
-   * left out; a read of a slot that holds a reference is not, since nothing
-   * here reads the slot to tell.
+   * read that observes a reference and none of the content is left out: a
+   * link-resolution probe, and a read of a slot the transaction followed a
+   * reference out of. So are a scheduler's dependency reads and reads of a
+   * content-addressed document, which hold no value a pattern wrote.
    */
   payloadReads: () => readonly ConsumedPayloadRead[];
 } => {
@@ -12568,6 +12569,21 @@ const collectConsumedLabelImpl = (
     path: ValuePath;
     entries: readonly LabelMapEntry[];
   }[] = [];
+  // The slots the transaction followed a reference out of. A read of one
+  // observes which reference sits there, and the content it leads to is read
+  // at the reference's target.
+  let followed: Set<string> | undefined;
+  const followedSlots = (): Set<string> =>
+    followed ??= new Set(
+      tx.getCfcState().dereferenceTraces.map((trace) =>
+        stringTupleKey([
+          trace.source.space,
+          trace.source.id,
+          normalizeCellScope(trace.source.scope),
+          pathKey(canonicalizeLogicalPath(trace.source.path)),
+        ])
+      ),
+    );
   // Integrity evidence riding the same consumed entries, pooled the way the
   // confidentiality union is. The release gates evaluate rules over
   // `locations()` instead, and use this union only to tell whether any
@@ -12694,7 +12710,19 @@ const collectConsumedLabelImpl = (
     // A read of one of the document's own members observes no payload.
     const path = canonicalizeDocumentPath(read.path);
     if (path === undefined) continue;
-    if (!isLinkResolutionProbe(read.meta)) {
+    if (
+      !isLinkResolutionProbe(read.meta) &&
+      !isSchedulerDependencyRead(read.meta) &&
+      !read.id.startsWith("cid:") &&
+      !followedSlots().has(
+        stringTupleKey([
+          read.space,
+          read.id,
+          normalizeCellScope(read.scope),
+          pathKey(path),
+        ]),
+      )
+    ) {
       payloadReadsSeen.push({
         read,
         path,

@@ -9,6 +9,7 @@ import { collectConsumedLabel } from "../../src/cfc/prepare.ts";
 import { describeRefusalInputs } from "../../src/cfc/refusal-detail.ts";
 import type {
   CfcAddress,
+  CfcDereferenceTrace,
   CfcExternalContentObservation,
   CfcLabelMetadataObservation,
 } from "../../src/cfc/types.ts";
@@ -16,6 +17,7 @@ import type {
   IExtendedStorageTransaction,
   IReadActivity,
 } from "../../src/storage/interface.ts";
+import { linkResolutionProbe } from "../../src/storage/reactivity-log.ts";
 
 const address = {
   space: "did:key:source",
@@ -30,9 +32,11 @@ function transaction(
   reads: readonly IReadActivity[] = [],
   entries: FabricValue = [],
   externalContentObservations: readonly CfcExternalContentObservation[] = [],
+  dereferenceTraces: readonly CfcDereferenceTrace[] = [],
 ): IExtendedStorageTransaction {
   const state = {
     triggerReadGating: false,
+    dereferenceTraces: [...dereferenceTraces],
     labelMetadataObservations: [...observations],
     externalContentObservations: [...externalContentObservations],
   } satisfies Partial<ReturnType<IExtendedStorageTransaction["getCfcState"]>>;
@@ -397,5 +401,75 @@ describe("collectConsumedLabel()", () => {
       { path: ["other"], label: { confidentiality: "invalid" } },
     ]);
     expect(() => collectConsumedLabel(tx)).toThrow();
+  });
+
+  describe("payloadReads()", () => {
+    const read = (path: string[], meta: IReadActivity["meta"] = {}) =>
+      ({
+        ...address,
+        path: toDocumentPath(path),
+        meta,
+      }) satisfies IReadActivity;
+    const covering = (
+      reads: readonly IReadActivity[],
+      entries: FabricValue,
+      traces: readonly CfcDereferenceTrace[] = [],
+    ) =>
+      collectConsumedLabel(transaction([], reads, entries, [], traces))
+        .payloadReads().map(({ path, covering }) => ({ path, covering }));
+
+    it("reports a read of a document with no label entry, covered by nothing", () => {
+      expect(covering([read(["value", "title"])], [])).toEqual([
+        { path: ["title"], covering: [] },
+      ]);
+    });
+
+    it("covers a read with the entries at and above its path, and not those below", () => {
+      const entries = [
+        { path: [], label: { confidentiality: ["root"] } },
+        { path: ["note"], label: { confidentiality: ["note"] } },
+        { path: ["note", "body"], label: { confidentiality: ["body"] } },
+        { path: ["title"], label: { confidentiality: ["title"] } },
+      ];
+
+      expect(covering([read(["value", "note"])], entries)).toEqual([
+        { path: ["note"], covering: ["root", "note"] },
+      ]);
+    });
+
+    it("reports a read above a labeled field as covered by nothing, where the union holds the field's clause", () => {
+      const entries = [{
+        path: ["note"],
+        label: { confidentiality: ["note"] },
+      }];
+      const result = collectConsumedLabel(
+        transaction([], [read(["value"])], entries),
+      );
+
+      expect(result.confidentiality).toEqual(["note"]);
+      expect(result.payloadReads()).toMatchObject([{ path: [], covering: [] }]);
+    });
+
+    it("leaves out a link-resolution probe, a read of a document's own member, and a read of a content-addressed document", () => {
+      expect(covering([
+        read(["value", "note"], linkResolutionProbe),
+        read(["cfc"]),
+        { ...read(["value"]), id: "cid:schema" as IReadActivity["id"] },
+      ], [])).toEqual([]);
+    });
+
+    it("leaves out a read of a slot a reference was followed out of, and not a read beside it", () => {
+      const trace: CfcDereferenceTrace = {
+        source: { ...address, path: ["note"] },
+        target: { ...address, id: "of:target", path: [] },
+        kind: "value",
+      };
+
+      expect(covering(
+        [read(["value", "note"]), read(["value", "title"])],
+        [],
+        [trace],
+      )).toEqual([{ path: ["title"], covering: [] }]);
+    });
   });
 });
