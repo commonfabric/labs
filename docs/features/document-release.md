@@ -252,6 +252,8 @@ A space is in use while any of these holds:
 - Something subscribes to it through the provider: a sink on the replica
   (`SpaceReplica.sinkDocument()`), an operation subscription, or a presence
   membership.
+- Its replica still watches a document, one of the runtime's own included,
+  and its session's connection is not connected.
 - Its session's last answer was a refusal of access, or the session is being
   opened and has not answered yet. A refused space stays open so that its
   readers, and `unreachableSpaces()` and `retrySpaceAccess()`, go on finding
@@ -286,10 +288,19 @@ replica that resumes this one holds nothing, so a watch left in place would
 bring that replica only the document's later changes. With the watches
 removed, the reopened space's own watch of each loads the document as the
 server holds it, an effects document with an intent stored while the space
-was released among them. Where the session's connection is not connected, or
-its server does not advertise `watchRemoveV1`, the watches stay and the
-reopened replica receives each such document when it next changes. Closing
-the storage manager does not wait for the server's answer to the removal.
+was released among them.
+
+A space whose replica still has such a watch is in use while its session's
+connection is not connected, since the removal could not be asked: a pass
+leaves it open, without waiting, and the next pass anything asks for once the
+connection is back releases it. Nothing asks for a pass because a connection
+returned. If the connection drops while the removal is unanswered, the removal
+waits for the session to be restored, and the released session is resumed
+with the token that restore gave it. A session opened in the space meanwhile
+waits for that, as it waits for the close. Closing the storage manager does
+not: it closes each session still being released at once. Where the server
+does not advertise `watchRemoveV1`, the watches stay and the reopened replica
+receives each such document when it next changes.
 
 Releasing a space then closes its session, and then the session's connection
 when the session has one of its own; a shared connection stays open for its

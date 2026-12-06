@@ -3884,7 +3884,12 @@ export class StorageManager implements IStorageManager {
       this.#forgetSpace(space);
       const released = provider.replica.releasedSession();
       if (released !== undefined) this.#releasedSessions.set(space, released);
-      const closing = provider.release().catch((error) => {
+      const closing = provider.release((resumable) => {
+        // Unless the manager closed meanwhile, which forgot the session.
+        if (this.#releasedSessions.get(space) === released) {
+          this.#releasedSessions.set(space, resumable);
+        }
+      }).catch((error) => {
         logger.warn("release-space-failed", () => [
           `closing the session of the released space ${space}:`,
           error,
@@ -6101,11 +6106,21 @@ class Provider
    * Like `destroy()`, for a space a release pass releases: first removes the
    * watches the replica still has from its session
    * (`SpaceReplica.removeWatchesForRelease()`), so that the replica that
-   * resumes the session loads what it watches.
+   * resumes the session loads what it watches, and then hands `resumable`
+   * what the session needs to be resumed as it stands once the server has
+   * answered.
    */
-  async release(): Promise<void> {
+  async release(
+    resumable: (released: ReleasedSession) => void,
+  ): Promise<void> {
     if (this.#destroyed) return;
     await this.replica.removeWatchesForRelease();
+    // A connection that dropped while the removal was unanswered restored
+    // the session, which gave it a new token. A provider destroyed
+    // meanwhile belongs to a manager that is closing, which resumes nothing.
+    if (this.#destroyed) return;
+    const released = this.replica.releasedSession();
+    if (released !== undefined) resumable(released);
     await this.destroy();
   }
 
@@ -9268,8 +9283,9 @@ export class SpaceReplica
    * gated replica keeps for itself, and the access list it keeps loaded, do
    * not count, and neither do the documents its owner watches for as long as
    * the space is open (`SpaceReplicaOptions.keptWhileOpen`), unless a write
-   * to one is pending. Only a provider not yet destroyed asks, so the
-   * replica it asks has not closed.
+   * to one is pending. A replica that still watches a document while its
+   * connection is not connected is in use. Only a provider not yet destroyed
+   * asks, so the replica it asks has not closed.
    */
   isUnused(): boolean {
     const accessList = this.#accessListWatch === undefined
@@ -9312,7 +9328,12 @@ export class SpaceReplica
       this.#viewOwnerRetired === undefined && this.#viewPlans.length === 0 &&
       !(this.#sessionHandle !== undefined && !this.sessionAnswered()) &&
       this.#sessionAdmissionError === undefined &&
-      this.authorizationError() === undefined;
+      this.authorizationError() === undefined &&
+      // Releasing the space asks the session to remove the watches the
+      // replica still has (`removeWatchesForRelease()`), which a session
+      // that is not connected cannot answer. A later pass releases it.
+      (this.#rootWatches.size === 0 ||
+        this.#sessionClient?.connectionState === "connected");
   }
 
   /**
@@ -9500,11 +9521,14 @@ export class SpaceReplica
    * server remembers what it delivered to a session for as long as the
    * session can be resumed, and the replica that resumes this one starts
    * with nothing, so a watch left in place would bring that replica only
-   * the document's later changes. Where the session's connection is not
-   * connected, or its server cannot remove a watch by id (`watchRemoveV1`),
-   * the watches stay, and the resuming replica receives each such document
-   * when it next changes. A removal whose answer has not arrived ends, as a
-   * failed one, when the replica closes.
+   * the document's later changes. A replica whose connection is not
+   * connected is in use (`isUnused()`), so the removal is asked of a
+   * connected session; if the connection drops before the answer, the
+   * removal waits for the session to be restored. Where the server cannot
+   * remove a watch by id (`watchRemoveV1`), the watches stay, and the
+   * resuming replica receives each such document when it next changes. A
+   * removal whose answer has not arrived ends, as a failed one, when the
+   * replica closes.
    */
   async removeWatchesForRelease(): Promise<void> {
     const session = this.#sessionSession;
@@ -9513,8 +9537,7 @@ export class SpaceReplica
     ]);
     if (
       session === undefined || watchIds.length === 0 ||
-      this.#sessionClient?.connectionState !== "connected" ||
-      this.#sessionClient.serverFlags?.watchRemoveV1 !== true
+      this.#sessionClient?.serverFlags?.watchRemoveV1 !== true
     ) {
       return;
     }
