@@ -22,6 +22,8 @@ import {
   NAME,
   normalizePatternSource,
   parseFabricRef,
+  parsePatternKeyMoveCount,
+  PATTERN_KEY_MOVES_HEADER,
   type PieceReconciliation,
   type ReconcileOutcome,
   resolveSystemPatternSource,
@@ -194,15 +196,58 @@ export function qualifyFabricOrigin(
 }
 
 /**
- * When the deployment serving the `system:` origin `recorded` released the
- * program whose content identity is `identity`, as its patterns route states
- * beside the identity it advertises (`?identity`, `pattern-release-time.ts`).
+ * What the deployment serving the `system:` origin `recorded` says beside the
+ * identity it advertises, when that is `identity`: when it released the
+ * program (`?identity`, `pattern-release-time.ts`), and how many moves its
+ * table of moved pattern keys records (`PATTERN_KEY_MOVES_HEADER`), each
+ * where it states one that reads.
  *
  * `undefined` when the origin is not a `system:` one, when the route
- * advertises another identity or states no time, and when it cannot be asked
- * at all. The time is about the program the route advertises, so it says
- * nothing about any other, and a candidate it does not cover is one whose
- * release is unknown.
+ * advertises another identity, and when it cannot be asked at all. What it
+ * says is about the program the route advertises, so it says nothing about
+ * any other, and a candidate it does not cover is one whose release is
+ * unknown.
+ */
+export async function advertisedSystemOffer(
+  runtime: Runtime,
+  space: MemorySpace,
+  recorded: string,
+  identity: string,
+): Promise<{ releasedAt?: number; moves?: number } | undefined> {
+  const origin = classifyOrigin(runtime, space, recorded);
+  if (origin.kind !== "system") return undefined;
+  const url = new URL(origin.url);
+  url.searchParams.set("identity", "");
+  let advertised: string;
+  let released: string | null;
+  let moves: string | null;
+  try {
+    const response = await runtime.fetch(url, { cache: "no-cache" });
+    if (!response.ok) return undefined;
+    advertised = (await response.text()).trim();
+    released = response.headers.get(RELEASED_AT_HEADER);
+    moves = response.headers.get(PATTERN_KEY_MOVES_HEADER);
+  } catch {
+    return undefined;
+  }
+  if (advertised !== identity) return undefined;
+  const releasedAt = released === null
+    ? undefined
+    : parseReleaseTime(released.trim());
+  const count = moves === null
+    ? undefined
+    : parsePatternKeyMoveCount(moves.trim());
+  return {
+    ...(releasedAt === undefined ? {} : { releasedAt }),
+    ...(count === undefined ? {} : { moves: count }),
+  };
+}
+
+/**
+ * When the deployment serving the `system:` origin `recorded` released the
+ * program whose content identity is `identity`, as its patterns route states
+ * beside the identity it advertises ({@link advertisedSystemOffer}).
+ * `undefined` where that states no time it can read.
  */
 export async function advertisedSystemRelease(
   runtime: Runtime,
@@ -210,22 +255,8 @@ export async function advertisedSystemRelease(
   recorded: string,
   identity: string,
 ): Promise<number | undefined> {
-  const origin = classifyOrigin(runtime, space, recorded);
-  if (origin.kind !== "system") return undefined;
-  const url = new URL(origin.url);
-  url.searchParams.set("identity", "");
-  let advertised: string;
-  let header: string | null;
-  try {
-    const response = await runtime.fetch(url, { cache: "no-cache" });
-    if (!response.ok) return undefined;
-    advertised = (await response.text()).trim();
-    header = response.headers.get(RELEASED_AT_HEADER);
-  } catch {
-    return undefined;
-  }
-  if (advertised !== identity || header === null) return undefined;
-  return parseReleaseTime(header.trim());
+  return (await advertisedSystemOffer(runtime, space, recorded, identity))
+    ?.releasedAt;
 }
 
 /**

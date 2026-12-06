@@ -11,6 +11,7 @@ import {
   PatternsRoute,
   type PatternsRouteOptions,
 } from "../src/harness/patterns-route.deno.ts";
+import { PATTERN_KEY_MOVE_COUNT } from "../src/pattern-key-moves.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 
@@ -397,6 +398,22 @@ describe("PatternsRoute", () => {
       } finally {
         await Deno.remove(root, { recursive: true });
       }
+    });
+  });
+
+  describe("pattern move count", () => {
+    it("sends how many moves the table of moved pattern keys records beside an identity, and exposes it", async () => {
+      await withRoute({ "main.tsx": ENTRY }, async (route) => {
+        const response = await route.serve(
+          get("/api/patterns/main.tsx?identity"),
+        );
+        expect(response?.status).toBe(200);
+        expect(response?.headers.get("CF-Pattern-Key-Moves")).toBe(
+          String(PATTERN_KEY_MOVE_COUNT),
+        );
+        expect(response?.headers.get("Access-Control-Expose-Headers"))
+          .toContain("CF-Pattern-Key-Moves");
+      });
     });
   });
 

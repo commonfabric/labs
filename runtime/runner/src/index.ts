@@ -258,6 +258,9 @@ export {
   formerPatternKey,
   formerPatternKeys,
   mainNamesPattern,
+  parsePatternKeyMoveCount,
+  PATTERN_KEY_MOVE_COUNT,
+  PATTERN_KEY_MOVES_HEADER,
   type PatternKeyMoves,
   patternKeyMovesIn,
 } from "./pattern-key-moves.ts";

@@ -560,3 +560,30 @@ export function mainNamesPattern(main: string, key: string): boolean {
       main === `/${former}` || main.endsWith(`/patterns/${former}`)
     );
 }
+
+/**
+ * How many moves {@link MOVED_PATTERN_KEYS} records. The table only grows, so
+ * a runtime built later counts at least as many as one built earlier, and one
+ * that counts fewer than the host serving a pattern lacks a move that host's
+ * patterns may have made. Such a runtime cannot match a module of a release
+ * to the module it succeeds across that move
+ * (`deriveModulePredecessors()` in `compilation-cache/cell-cache.ts`), so it
+ * does not follow that host's releases (`SourceReconciler`).
+ */
+export const PATTERN_KEY_MOVE_COUNT = Object.keys(MOVED_PATTERN_KEYS).length;
+
+/**
+ * The response header in which the patterns route sends its
+ * {@link PATTERN_KEY_MOVE_COUNT}, as decimal digits.
+ */
+export const PATTERN_KEY_MOVES_HEADER = "CF-Pattern-Key-Moves";
+
+/**
+ * Reads a move count as {@link PATTERN_KEY_MOVES_HEADER} carries it, returning
+ * `undefined` for anything but decimal digits naming a safe integer.
+ */
+export function parsePatternKeyMoveCount(text: string): number | undefined {
+  if (!/^\d+$/.test(text)) return undefined;
+  const count = Number(text);
+  return Number.isSafeInteger(count) ? count : undefined;
+}

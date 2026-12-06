@@ -10,6 +10,7 @@ import {
   getPieceReconciliation,
   getPieceSourceRevisions,
   getPieceSourceSnapshot,
+  PATTERN_KEY_MOVE_COUNT,
   Runtime,
   type RuntimeProgram,
   setPatternSource,
@@ -223,6 +224,7 @@ function installFetchStub(
   onFetch: () => void = () => {},
   releases: Record<string, string> = {},
   identities: Record<string, string> = {},
+  moves: Record<string, string> = {},
 ): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request) => {
@@ -235,11 +237,12 @@ function installFetchStub(
     );
     onFetch();
     // As the patterns route answers: `?identity` with the identity the
-    // program compiles to and the release time beside it, and the source
-    // itself with neither.
+    // program compiles to, and the release time and the pattern move count
+    // beside it, and the source itself with none of them.
     if (url.searchParams.has("identity")) {
       const identity = identities[url.pathname];
       const releasedAt = releases[url.pathname];
+      const counted = moves[url.pathname];
       return Promise.resolve(
         identity === undefined
           ? new Response("not found", { status: 404 })
@@ -250,6 +253,9 @@ function installFetchStub(
               ...(releasedAt === undefined
                 ? {}
                 : { "CF-Released-At": releasedAt }),
+              ...(counted === undefined
+                ? {}
+                : { "CF-Pattern-Key-Moves": counted }),
             },
           }),
       );
@@ -278,6 +284,7 @@ describe("piece source lifecycle", () => {
   let webSources: Record<string, RuntimeProgram>;
   let webReleases: Record<string, string>;
   let webIdentities: Record<string, string>;
+  let webMoves: Record<string, string>;
   let webFetches: number;
   let restoreFetch: () => void;
 
@@ -285,12 +292,14 @@ describe("piece source lifecycle", () => {
     webSources = {};
     webReleases = {};
     webIdentities = {};
+    webMoves = {};
     webFetches = 0;
     restoreFetch = installFetchStub(
       webSources,
       () => webFetches++,
       webReleases,
       webIdentities,
+      webMoves,
     );
     storageManager = StorageManager.emulate({ as: signer });
     runtime = new Runtime({
@@ -2402,6 +2411,58 @@ describe("piece source lifecycle", () => {
         reason: "argument-mismatch",
         origin,
       });
+    });
+
+    it("is refused, and recorded unapplied, when the origin's table of moved pattern keys records more moves than this runtime's", async () => {
+      const origin = "system:moves-ahead.tsx";
+      const route = "/api/patterns/moves-ahead.tsx";
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await repointTo(
+        piece,
+        origin,
+        route,
+        versionProgram("origin-v1"),
+        earlier,
+      );
+      await offer(route, versionProgram("origin-v2"), later);
+      webMoves[route] = String(PATTERN_KEY_MOVE_COUNT + 1);
+      const detail =
+        `the origin knows ${
+          PATTERN_KEY_MOVE_COUNT + 1
+        } pattern moves and this runtime ${PATTERN_KEY_MOVE_COUNT}; a ` +
+        "runtime that knows them has to adopt its release";
+
+      await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+        detail,
+      );
+
+      expect(await piece.result.get(["version"])).toBe("origin-v1");
+      expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+        outcome: "unapplied",
+        origin,
+        detail,
+      });
+    });
+
+    it("is applied when the origin's table of moved pattern keys records as many moves as this runtime's", async () => {
+      const origin = "system:moves-even.tsx";
+      const route = "/api/patterns/moves-even.tsx";
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await repointTo(
+        piece,
+        origin,
+        route,
+        versionProgram("origin-v1"),
+        earlier,
+      );
+      await offer(route, versionProgram("origin-v2"), later);
+      webMoves[route] = String(PATTERN_KEY_MOVE_COUNT);
+
+      expect(await piece.changeSource({ kind: "adopt" })).toEqual({
+        status: "applied",
+      });
+
+      expect(await piece.result.get(["version"])).toBe("origin-v2");
     });
   });
 
