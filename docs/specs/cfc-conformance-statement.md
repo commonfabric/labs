@@ -1341,11 +1341,13 @@ procedure allows for a fail-closed rule.
 
 **What the fit does not establish.**
 
-- A view node that no stored entry labels is admitted as the pattern's own
-  markup, so a pattern that copies an unlabeled value into its markup shows it
-  inside a Shelf. With `cfcFlowLabels` below `persist`, a computation over
-  labeled data stores no label on the view node it returns, and that copy is
-  admitted too.
+- View-shaped content in a document that no stored entry labels is admitted
+  as markup. A pattern that copies an unlabeled value into a view node shows
+  it inside a Shelf, and so does anyone who writes a view node into an
+  unlabeled document a Shelf shows. With `cfcFlowLabels` below `persist`, a
+  computation over labeled data stores no label on the view node it returns,
+  and that copy is admitted too. This is an open problem, and the markup rule
+  is proposed until it is decided.
 - The fit is over the stored value shown. A value made from a private input
   and a shared one is stored under the private input's clause and fits.
 - The fit is over the display alone: it says nothing of a value's other routes

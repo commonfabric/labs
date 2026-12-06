@@ -344,10 +344,12 @@ through:
 
 - It fits the reads one at a time, as `collectConsumedLabel()` reports them
   in `payloadReads()`: every read of a document's payload, of a labeled
-  document or not, with the confidentiality of the stored entries that cover
-  the whole of what the read took in and that a read of its kind consumes. A
-  read fits when one of those clauses has every alternative in the audience
-  (`confidentialityWithinAudience()`). The labels a read consumed are a join,
+  document or not, with the confidentiality in force at the path it was made
+  at, an entry replacing the one above it within its component, and the
+  confidentiality in force at each labeled path below that it took in. A read
+  fits when each of those labels holds a clause whose every alternative is in
+  the audience (`confidentialityWithinAudience()`), so a field released from a
+  private record does not fit under the record's own clause. The labels a read consumed are a join,
   which carries the clauses of the most restricted part read and is silent
   about a part with no label: a read of a row holding an unlabeled title and
   a reference to a private note consumes the note's clause and nothing else.
@@ -365,21 +367,33 @@ through:
 - The ceiling fit runs afterwards, unchanged. A value has to pass both.
 
 **Markup.** A compiled pattern's view is stored in documents its setup writes,
-which carry no label, and each child of a view node is delivered through a
-cell. Three things a child cell delivers are fitted as markup: a view node,
-text held among the children of the view node the child was found in
-(`#isInlineViewText`), and nothing at all. A read of markup that no stored
-entry labels, at, above or below its path, is admitted as the pattern's own
-source. A read of markup that an entry does label, as the output of a
-computation over labeled data is while `cfcFlowLabels` is `persist`, is fitted
-like any other read. A list, a record, text delivered through a reference, a
-prop value and a binding are never markup, and an element whose props are a
-cell has every prop decided on its own read.
+which carry no label, and each child and each prop of a view node is delivered
+through a cell. Four things are fitted as markup: a view node a child cell
+delivers; text held among the children of the view node the child was found
+in, and the value of one of that view node's own props (`#isInlineViewPart`);
+and a child that delivers nothing. A read of markup that no stored entry
+labels, at, above or below its path, is admitted. A read of markup that an
+entry does label, as the output of a computation over labeled data is while
+`cfcFlowLabels` is `persist`, is fitted like any other read. A list, a record,
+a value delivered through a reference, and a binding are never markup.
 
-A pattern that copies an unlabeled value into its markup as literal content,
-as a computation that returns a view node built from a value it read does,
-renders that copy inside a Shelf. Nothing stored tells such a view node from
-the markup a pattern's setup wrote.
+The markup rule is proposed, and is the part of this fit most likely to
+change. What it admits is view-shaped content in a document with no label,
+which is wider than a pattern's own source:
+
+- A pattern that copies an unlabeled value into a view node it returns, as a
+  computation building JSX from a value it read does, renders that copy
+  inside a Shelf.
+- Anyone who can write an unlabeled document can write a view node into it. A
+  shared row whose field holds a view node in place of a string renders inside
+  a Shelf that shows that field, and so does an edit to the view document
+  itself.
+
+Nothing stored tells such content from the markup a pattern's setup wrote.
+Closing this needs a claim on view documents that says what wrote them, or a
+label that unlabeled data of a space takes from where it lives. A document
+whose only entry labels its shape or its membership, and not its values, also
+counts as covered.
 
 **Composition.** A Shelf only adds a refusal:
 
