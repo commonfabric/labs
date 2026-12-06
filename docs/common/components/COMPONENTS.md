@@ -200,6 +200,7 @@ cell means none confirmed — check the component source before assuming.
 | `cf-select` | Dropdown taking `{ label, value }` items — not `<option>` elements | `$value` |
 | `cf-separator` | Visual divider line between content sections | |
 | `cf-share-snapshot` | Native confirmation of an exact JSON snapshot and runtime-verified audience (see [snapshot sharing](#cf-share-snapshot)) | `$source`, `$recipient`, `$result` |
+| `cf-shared-from` | Marks one person's data shared with everyone here, by a label the renderer verifies (see [cf-shared-from](#cf-shared-from)) | `$source`, `$profile` |
 | `cf-skeleton` | Animated loading placeholder | |
 | `cf-slider` | Range input slider | `$value` |
 | `cf-space-create` | Label field + create button that creates a new space owned by the signed-in identity, with a random DID, and adds it to that identity's Home space list; fires `cf-space-created` with `{ did, label }`; the label is the entry's name | |
@@ -1301,6 +1302,45 @@ verified audience changed after preparation. Once the released link is stored
 successfully, the component emits `cf-shared` with no payload. A consuming
 handler reads its bound result cell; the event does not carry source values or
 identity claims.
+
+## cf-shared-from
+
+`cf-shared-from` marks a standing share: one person's data that their host
+keeps shared with everyone in a space. The person who shared it sees "Shared".
+Everyone else sees "From" and that person's profile badge, or "From someone
+here" where no profile is verified for them.
+
+```tsx
+// Shown inside a pattern body.
+const share = new Writable.perSpace<{ title: string }>({ title: "" });
+const sharer = new Writable.perSpace<{ name: string }>({ name: "" });
+const view = (
+  <cf-shared-from $source={share} $profile={sharer}>
+    <span>{share.key("title")}</span>
+  </cf-shared-from>
+);
+```
+
+The cells in that example are stand-ins: a mark is drawn only when `$source`
+is, or lies inside, a standing share sheet. The pattern does not say whose
+data it is, and the element reads no owner from a field. The renderer checks
+three things that have to agree: the document carries the share writer's lock,
+its label says one person authored it, and it sits at the address derived for
+that person. It then tells the element whether that person is the viewer.
+
+`$profile` is a hint: the profile to show for that person, as a roster passes
+one. The badge is drawn only when the profile's own label says it represents
+the same person. Otherwise the mark reads "From someone here", with no name.
+
+When nothing is established, the element draws no mark and shows its content
+as any element would: with no `$source`, a source that is not a standing
+share, a share stored in another space than the piece being viewed, a share the viewer may
+not read, or a display that does not name one viewer.
+
+The mark names a share. It does not check what is inside it: the content
+renders under the display's ordinary rules, and a pattern can put anything
+there. `density` is `panel` (the default), `row` for one row of a list, or
+`inline` for one line of text.
 
 ## cf-suggestions
 

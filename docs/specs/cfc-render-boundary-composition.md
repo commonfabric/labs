@@ -432,6 +432,26 @@ whose space is out of reach, is not counted. The denial is reported as
 Regression guards: `test/worker-reconciler-cfc-shelf.test.ts`, and
 `test/shelf-compiled-view.test.ts` for the view a compiled pattern stores.
 
+## What the renderer tells `cf-shared-from`
+
+`cf-shared-from` shows whose standing share its `$source` is. The reconciler
+decides that (`#observeShare`) and tells the element through two props a view
+cannot set, `shareState` and `profileVerified`; `#queueOps` drops a view's own
+writes and removals of either on such an element.
+
+The source has to be a standing share sheet as `standingSheetOwnerOf()` in
+`runtime/runner/src/cfc/standing-share.ts` accepts one, which is the rule
+[`cfc-persisted-declassification.md`](cfc-persisted-declassification.md) §3.1
+states for a reader: the writer's lock, one author in the label, and that
+author's address, all three. The sheet also has to be stored in the space of the piece the view was
+mounted from, since the mark calls that space's readers everyone here; the
+space of a fragment the view transcludes does not count.
+The verdict is given only while the node's render policy admits the source and
+the root ceiling names exactly one person, and it
+is decided again when the element's props, the source or the profile change.
+It adds no refusal and releases nothing: what renders inside the element is
+decided as it is anywhere else.
+
 ## Nested pattern outputs
 
 A pattern embedded in another pattern's view reaches the reconciler as one

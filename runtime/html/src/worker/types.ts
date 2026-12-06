@@ -288,6 +288,13 @@ export interface ReconcileContext {
   space?: string;
 
   /**
+   * The space of the cell the whole view was mounted from: the piece the
+   * viewer opened. Unlike `space`, it stays as it is where a cell is
+   * followed.
+   */
+  rootSpace?: string;
+
+  /**
    * The space stamped on the nearest ancestor create-element op.
    * Elements only carry `space` when it differs from this (seefeldb's
    * elision: leave it off when the parent's space is the same).
