@@ -808,21 +808,28 @@ const demanderPairKey = (identity: ScopeKeyIdentity): string =>
  * once: the pairs `demandersByKey` records for every registry key that one of
  * `keyIndexes` files under one of the roots, then `transient`. A key an index
  * still files under a root after its pairs were retired contributes none.
+ *
+ * `recordedByRoot` holds, by pair key, the recorded pairs of each root it has
+ * an entry for, and gains an entry for each root it lacks one for. Its
+ * entries hold only while the registry is unchanged, so the caller empties it
+ * at every change to `keyIndexes` or `demandersByKey`.
  */
 export function demandersOfRoots(
   pieceRootIds: readonly string[],
   keyIndexes: ReadonlyArray<ReadonlyMap<string, ReadonlySet<string>>>,
   demandersByKey: ReadonlyMap<string, ReadonlyMap<string, ScopeKeyIdentity>>,
   transient: Iterable<ScopeKeyIdentity>,
+  recordedByRoot = new Map<string, ReadonlyMap<string, ScopeKeyIdentity>>(),
 ): ScopeKeyIdentity[] {
   const demanders = new Map<string, ScopeKeyIdentity>();
   for (const rootId of pieceRootIds) {
-    for (const index of keyIndexes) {
-      for (const key of index.get(rootId) ?? []) {
-        for (const [pairKey, identity] of demandersByKey.get(key) ?? []) {
-          if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
-        }
-      }
+    let recorded = recordedByRoot.get(rootId);
+    if (recorded === undefined) {
+      recorded = recordedDemandersOfRoot(rootId, keyIndexes, demandersByKey);
+      recordedByRoot.set(rootId, recorded);
+    }
+    for (const [pairKey, identity] of recorded) {
+      if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
     }
   }
   for (const identity of transient) {
@@ -830,6 +837,28 @@ export function demandersOfRoots(
     if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
   }
   return [...demanders.values()];
+}
+
+/**
+ * Helper for `demandersOfRoots()`, which returns the pairs `demandersByKey`
+ * records for the keys `keyIndexes` file under `rootId`, by pair key, each
+ * pair once and in the order the indexes, their keys, and each key's pairs
+ * are listed.
+ */
+function recordedDemandersOfRoot(
+  rootId: string,
+  keyIndexes: ReadonlyArray<ReadonlyMap<string, ReadonlySet<string>>>,
+  demandersByKey: ReadonlyMap<string, ReadonlyMap<string, ScopeKeyIdentity>>,
+): Map<string, ScopeKeyIdentity> {
+  const recorded = new Map<string, ScopeKeyIdentity>();
+  for (const index of keyIndexes) {
+    for (const key of index.get(rootId) ?? []) {
+      for (const [pairKey, identity] of demandersByKey.get(key) ?? []) {
+        if (!recorded.has(pairKey)) recorded.set(pairKey, identity);
+      }
+    }
+  }
+  return recorded;
 }
 
 /**
@@ -1547,6 +1576,18 @@ export class SpaceServer implements TransactionSealDestination {
   readonly #demandersByKey = new Map<string, Map<string, ScopeKeyIdentity>>();
 
   /**
+   * Piece root id → the pairs `#demandersByKey` records for the keys
+   * `#keysByRootId` and `#keysByResolvedRoot` file under that root, for the
+   * roots `#demandersFor()` has been asked about since the registry last
+   * changed. `#demandRegistryChanged()` empties it at every change to one of
+   * those three maps.
+   */
+  readonly #recordedDemandersByRoot = new Map<
+    string,
+    ReadonlyMap<string, ScopeKeyIdentity>
+  >();
+
+  /**
    * Demanding pair → how many demand keys of the client demand set name that
    * pair's own session instance of a document that can lead to a piece
    * (`isOwnSessionKey()`), as `#sessionDemandByKey` holds them. A pair
@@ -1949,13 +1990,17 @@ export class SpaceServer implements TransactionSealDestination {
    * step that records one, which a test drives past the set's bound; and the
    * ids of the documents whose keys the demand pass has structure-loaded as
    * roots this tenure, while a session still demands them; and the view
-   * planner.
+   * planner; and the demand registry with its two indexes, from which a test
+   * computes the run supply's demanders afresh.
    */
   get accessForTestingOnly(): {
     readonly ownDerivedSeqs: Set<number>;
     recordOwnDerivedCommit(seq: number, hasContent: boolean): void;
     readonly demandedRootIds: ReadonlySet<string>;
     readonly viewPlanPublisher: ViewPlanPublisher;
+    readonly demandersByKey: Map<string, Map<string, ScopeKeyIdentity>>;
+    readonly keysByRootId: Map<string, Set<string>>;
+    readonly keysByResolvedRoot: Map<string, Set<string>>;
   } {
     return {
       viewPlanPublisher: this.#viewPlanPublisher,
@@ -1965,6 +2010,9 @@ export class SpaceServer implements TransactionSealDestination {
       demandedRootIds: new Set(
         [...this.#demandedRoots].map((key) => key.slice(key.indexOf("\0") + 1)),
       ),
+      demandersByKey: this.#demandersByKey,
+      keysByRootId: this.#keysByRootId,
+      keysByResolvedRoot: this.#keysByResolvedRoot,
     };
   }
 
@@ -3477,6 +3525,7 @@ export class SpaceServer implements TransactionSealDestination {
       [this.#keysByRootId, this.#keysByResolvedRoot],
       this.#demandersByKey,
       this.#runtime?.scheduler.transientEventDemandersFor(pieceRootIds) ?? [],
+      this.#recordedDemandersByRoot,
     );
   }
 
@@ -6534,6 +6583,7 @@ export class SpaceServer implements TransactionSealDestination {
       for (const pairKey of [...known.keys()]) {
         if (pairs.has(pairKey)) continue;
         known.delete(pairKey);
+        this.#demandRegistryChanged();
         this.#demandedPairCount -= 1;
       }
       for (const [pairKey, identity] of pairs) {
@@ -6543,6 +6593,7 @@ export class SpaceServer implements TransactionSealDestination {
           identity,
         );
         known.set(pairKey, identity);
+        this.#demandRegistryChanged();
         this.#demandedPairCount += 1;
         identityByPair.set(pairKey, identity);
         if (this.#demandedRoots.has(key)) arrivals.add(key);
@@ -7362,6 +7413,7 @@ export class SpaceServer implements TransactionSealDestination {
       this.#keysByRootId.set(id, keys);
     }
     keys.add(key);
+    this.#demandRegistryChanged();
   }
 
   #indexResolvedRoot(key: string, rootId: string): void {
@@ -7371,6 +7423,15 @@ export class SpaceServer implements TransactionSealDestination {
       this.#keysByResolvedRoot.set(rootId, keys);
     }
     keys.add(key);
+    this.#demandRegistryChanged();
+  }
+
+  /**
+   * Forgets the demanders `#recordedDemandersByRoot` holds, for a change to
+   * `#demandersByKey`, `#keysByRootId` or `#keysByResolvedRoot`.
+   */
+  #demandRegistryChanged(): void {
+    this.#recordedDemandersByRoot.clear();
   }
 
   /**
@@ -7633,6 +7694,7 @@ export class SpaceServer implements TransactionSealDestination {
     this.#demandedRoots.delete(key);
     this.#readRootKeys.delete(key);
     this.#unindexDemandKey(key);
+    this.#demandRegistryChanged();
     this.#pieceRootByDemandKey.delete(key);
     this.#pieceRootAddressByDemandKey.delete(key);
     this.#pendingStructureLoads.delete(key);
@@ -10118,6 +10180,7 @@ export class SpaceServer implements TransactionSealDestination {
     this.#passedOverByRoot.clear();
     this.#keysByRootId.clear();
     this.#keysByResolvedRoot.clear();
+    this.#demandRegistryChanged();
     this.#enclosingRootsByDemandKey.clear();
     this.#enclosingRootsByOwningRoot.clear();
     this.#demandRootAddresses.clear();
