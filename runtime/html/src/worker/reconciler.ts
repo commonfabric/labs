@@ -187,7 +187,8 @@ const TEXT_INTEGRITY_PROP_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
  * each reference to a worker operation and shows only what that operation
  * answers, so the operation, not the render policy, decides what the
  * component may show; a value it reads through one serves only as a signal
- * to ask again.
+ * to ask again. Inside a Shelf the binding is decided like any other, and is
+ * withheld when what it reads is outside the Shelf's audience.
  */
 const REFERENCE_BINDING_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
   new Map([
@@ -872,7 +873,8 @@ export class WorkerReconciler {
       // What a Shelf is told of a refusal inside it comes from the renderer
       // alone ({@link #noteShelfRefusal}), never from a view.
       if (
-        op.op === "set-prop" && isShelfBlockedProp(op.key) ||
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+          isShelfBlockedProp(op.key) ||
         op.op === "set-binding" && isShelfBlockedProp(op.propName)
       ) {
         continue;

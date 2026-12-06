@@ -490,14 +490,22 @@ ahead of the ruling, without a flag, on 2026-11-14. The conformance statement's
 The Shelf's audience fit at a display (§8.10.6) runs ahead of a ruling. Inside
 a `cf-shelf`, or an element carrying `shelfMark`, the render worker shows a
 value only when each payload read behind it is covered by a stored clause that
-admits no reader but the viewer, fitted before the exchange rules. The pinned
-text has no display region that declares an audience. The rule is fail-closed
-against it: the ceiling fit runs afterwards unchanged, a display with no Shelf
-decides as before, and nothing is persisted, so it runs at the strict default
-under one `SPEC-PENDING` marker, at `audienceRefusal()` in
-`runtime/html/src/worker/display-fit.ts`. That marker also stands for the reads
-`payloadReads()` in `cfc/prepare.ts` leaves out of the fit and for the markup
-admission. The conformance statement's §13 records the gap.
+admits no reader but the viewer, fitted before the exchange rules. One kind of
+read is admitted without such a clause: view-shaped content in a document no
+label touches, which is how a pattern's own markup is stored, and which also
+covers an unlabeled value a pattern copies into a view node and a view node
+written into an unlabeled document. The pinned text has no display region that
+declares an audience. Against that text the rule only adds refusals: the
+ceiling fit runs afterwards unchanged, a display with no Shelf decides as
+before, and nothing is persisted, so it runs at the strict default under one
+`SPEC-PENDING` marker, at `audienceRefusal()` in
+`runtime/html/src/worker/display-fit.ts`. Against the rule's own stricter
+reading, under which an unlabeled value fails wherever it is stored, the
+markup admission is not fail-closed and has no dial, so in that respect the
+rule does not satisfy step 4 above, and is recorded here as an exception. The
+marker also stands for the reads `payloadReads()` in `cfc/prepare.ts` leaves
+out of the fit and for the markup admission. The conformance statement's §13
+records the gap.
 
 The owner release by intent (§8.12.7 route 2d) implements
 [specs#90](https://github.com/commonfabric/specs/pull/90) ahead of its ruling.

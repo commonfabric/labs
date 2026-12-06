@@ -12746,6 +12746,12 @@ const collectConsumedLabelImpl = (
   // its parent as a shape read (`triggerReadLengthParent`), as the journal's
   // read of that `length` does.
   for (const read of triggerReadSources(tx)) {
+    // The change that scheduled the run is a payload read too, though the
+    // run never read it again.
+    payloadReadsSeen.push({
+      read,
+      path: canonicalizeLogicalPath(read.path),
+    });
     const labels = labelsOf(read);
     if (labels === undefined) continue;
     collectAt(

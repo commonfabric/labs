@@ -536,6 +536,28 @@ describe("worker-reconciler-cfc-shelf", () => {
       expect(view.props("blockedInside")).toEqual([true]);
     });
 
+    it("is not taken away when a view drops a `blockedInside` it had set", async () => {
+      const shelf = (props: Record<string, unknown>) =>
+        element("cf-shelf", [cells.plain], props);
+      const root = valueCell(runtime, me, shelf({ blockedInside: false }));
+      const ops: VDomOp[] = [];
+      const cancel = new WorkerReconciler({
+        onOps: (emitted) => {
+          for (const op of emitted) ops.push(op);
+        },
+        renderConfidentialityCeiling: defaultDisplayCeiling(me),
+      }).mount(root.cell);
+      await clock.settle();
+
+      root.set(shelf({}));
+      await clock.settle();
+      cancel();
+
+      expect(
+        ops.some((op) => op.op === "remove-prop" && op.key === "blockedInside"),
+      ).toBe(false);
+    });
+
     it("is that nothing is blocked once the blocked value is labeled for the viewer", async () => {
       const view = await mounted(element("cf-shelf", [cells.released]));
       const tx = runtime.edit();

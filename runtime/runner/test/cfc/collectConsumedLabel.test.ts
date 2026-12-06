@@ -421,6 +421,22 @@ describe("collectConsumedLabel()", () => {
       collectConsumedLabel(transaction([], reads, entries)).payloadReads()
         .map((read) => read.labeled);
 
+    it("reports the change that scheduled a run as a payload read, though the run did not read it again", () => {
+      const tx = transaction([], [], [{
+        path: ["note"],
+        label: { confidentiality: ["note"] },
+      }]);
+      Object.assign(tx.getCfcState(), {
+        triggerReadGating: true,
+        triggerReads: [{ ...address, path: ["note"] }],
+      });
+
+      expect(
+        collectConsumedLabel(tx).payloadReads()
+          .map(({ path, covering }) => ({ path, covering })),
+      ).toEqual([{ path: ["note"], covering: ["note"] }]);
+    });
+
     it("reports a read of a document with no label entry, covered by nothing", () => {
       expect(covering([read(["value", "title"])], [])).toEqual([
         { path: ["title"], covering: [] },

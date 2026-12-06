@@ -169,7 +169,7 @@ export function confidentialityFitsPolicy(
  * `ceiling` that name one person, `User(<principal>)`. The ceiling's other
  * entries for the acting user are left out, since a personal space can have
  * readers besides its owner and a bare DID is not a principal atom. A ceiling
- * naming no one gives the empty audience, under which nothing renders.
+ * naming no one gives the empty audience, under which only markup renders.
  */
 export function viewerAudienceOf(
   ceiling: readonly CfcConfClause[] | undefined,
