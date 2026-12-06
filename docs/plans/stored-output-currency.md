@@ -194,30 +194,32 @@ sequence numbers of the loop's own derived commits above it, the wave's
 included, travel with it as seen.
 
 A piece whose program registers no computation under it has no node in the
-scheduler, so the registry never reports it: a piece of handlers alone, and a
-piece that only instantiates others, as each element of a map over a pattern
-is. The snapshot covers it because its program was installed, and its record
-names no slice and no write, beside the cells it owns, its source origin and
-the pieces that enclose it, which the runner reports
-(`Runner.pieceCurrencyFacts()`). The index stores a `space` slice for a record
-that names none, and every slice reads its piece's result document, so the
-piece holds one clean slice whose only read is that document. A write to its
-pattern pointer, to its argument or result links, or under its `value` marks
-the slice, and the next install of its program, at a start or when the running
-piece takes on the new pattern, records it again. A start of such a piece
-writes nothing but what setup writes, so the store holds everything a start of
-it would produce but the default of an owned cell a session holds no instance
-of, which the owned rows of the record refuse a root for as they do for any
-piece. A piece it instantiates is a piece of its own, recorded beneath it at
-the same quiescent point, and a stale or unvouched instance of that piece
-refuses the root above as it does under any enclosing piece. With the record, a
-cell of the piece is one its setup wrote and no longer one "no computation may
-have produced yet" ("How a mark is cleared"), so a slice that reads the result
-of a map element with no computation is not held stale by it. An event to one
-of its streams starts it whether or not its root was left unstarted, and the
-handler runs on the started piece. The runner reports a piece as computing
-nothing only when every node of the program its pattern pointer names is a
-handler or instantiates another piece.
+scheduler, so the registry never reports it: a piece of handlers alone, a piece
+that only instantiates others, as each element of a map over a pattern is, and
+a piece whose program has no node at all. The snapshot covers it because its
+program was installed, and its record names no slice and no write, beside the
+cells it owns, its source origin and the pieces that enclose it, which the
+runner reports (`Runner.pieceCurrencyFacts()`). The index stores a `space`
+slice for a record that names none, and every slice reads its piece's result
+document, so the piece holds one clean slice whose only read is that document.
+A write to its pattern pointer, to its argument or result links, or under its
+`value` marks the slice, and the next install of its program, at a start or
+when the running piece takes on the new pattern, records it again. A start of
+such a piece writes nothing but what setup writes, so the store holds
+everything a start of it would produce but the default of an owned cell a
+session holds no instance of, which the owned rows of the record refuse a root
+for as they do for any piece. A piece it instantiates in its own space is a
+piece of its own, recorded beneath it at the same quiescent point, and a stale
+or unvouched instance of that piece refuses the root above as it does under any
+enclosing piece. One it instantiates in another space is run, recorded and
+judged by that space's loop. With the record, a cell of the piece is one its
+setup wrote and no longer one "no computation may have produced yet" ("How a
+mark is cleared"), so a slice that reads the result of a map element with no
+computation is not held stale by it. An event to one of its streams starts it
+whether or not its root was left unstarted, and the handler runs on the started
+piece. The runner reports a piece as computing nothing only when every node of
+the program its pattern pointer names is a handler or instantiates another
+piece.
 
 A slice is **not vouched for**, and is stored marked, when any of these hold
 of its runs at the snapshot:

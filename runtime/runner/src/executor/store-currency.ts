@@ -501,9 +501,8 @@ export class StoreCurrency {
    * whose program was installed, since the last snapshot, and each piece a
    * snapshot is owed. A piece the scheduler holds no node of is recorded
    * where its program registers no computation (`computationlessSnapshot()`).
-   * The caller has
-   * established that the scheduler is idle and that no effect is
-   * outstanding. `asOf` is the input seq the settle covered and `ownSeqs` the
+   * The caller has established that the scheduler is idle and that no effect
+   * is outstanding. `asOf` is the input seq the settle covered and `ownSeqs` the
    * loop's own derived commits. Returns `undefined` when no piece is due.
    */
   snapshot(
