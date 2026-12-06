@@ -10,6 +10,7 @@ import {
   commitStandingShare,
   readStandingSheet,
   standingSheetCause,
+  standingSheetOwnerOf,
 } from "../src/cfc/standing-share.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
@@ -233,6 +234,65 @@ describe("commitStandingShare", () => {
     } finally {
       await fixture.dispose();
     }
+  });
+
+  describe("standingSheetOwnerOf()", () => {
+    /** The owner a reader finds for the document at the owner's `attempt`. */
+    const ownerAt = (
+      fixture: ReturnType<typeof setup>,
+      link: NonNullable<Awaited<ReturnType<typeof commitStandingShare>>>,
+    ) => {
+      const runtime = fixture.runtimeFor(member);
+      const tx = runtime.edit();
+      try {
+        return standingSheetOwnerOf(runtime, tx, link);
+      } finally {
+        tx.abort("owner read");
+      }
+    };
+
+    it("returns the owner of a sheet, read at the sheet or at a share inside it", async () => {
+      const fixture = setup();
+      try {
+        const link = (await fixture.share("mail", { rows: [] }))!;
+
+        expect(ownerAt(fixture, link)).toBe(owner.did());
+        expect(ownerAt(fixture, { ...link, path: ["shares", "mail"] })).toBe(
+          owner.did(),
+        );
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it("returns `undefined` for a sheet stored without the owner's authorship", async () => {
+      const fixture = setup();
+      try {
+        const runtime = fixture.runtimeFor(owner);
+        const tx = runtime.edit();
+        setCfcImplementationIdentity(tx, {
+          kind: "builtin",
+          builtinId: SNAPSHOT_SHARE_WRITER,
+        });
+        const cell = runtime.getCell(loom, standingSheetCause(owner.did(), 0), {
+          type: "object",
+          additionalProperties: true,
+          ifc: {
+            confidentiality: [{ anyOf: [ownerAtom, cfcAtom.space(loom)] }],
+            writeAuthorizedBy: [SNAPSHOT_SHARE_WRITER],
+          },
+        }, tx);
+        cell.setRawUntyped({ owner: owner.did(), shares: {} }, true);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await fixture.storage.synced();
+
+        expect(ownerAt(fixture, cell.getAsNormalizedFullLink())).toBe(
+          undefined,
+        );
+      } finally {
+        await fixture.dispose();
+      }
+    });
   });
 
   it("replaces one share and keeps the owner's others", async () => {

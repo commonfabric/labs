@@ -2960,6 +2960,7 @@ interface CFCFCAuthorshipElement extends CFHTMLElement {}
 interface CFCFCLabelElement extends CFHTMLElement {}
 interface CFCFCRenderBoundaryElement extends CFHTMLElement {}
 interface CFShelfElement extends CFHTMLElement {}
+interface CFSharedFromElement extends CFHTMLElement {}
 interface CFDragSourceElement extends CFHTMLElement {}
 interface CFDropZoneElement extends CFHTMLElement {}
 interface CFChatMessageElement extends CFHTMLElement {}
@@ -3672,6 +3673,24 @@ interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
   "allowLiteralText"?: boolean;
   "requiredTextIntegrity"?: unknown | readonly unknown[];
   "textIntegrityState"?: "ok" | "blocked";
+}
+
+interface CFSharedFromAttributes<T> extends CFHTMLAttributes<T> {
+  /**
+   * The shared copy. The renderer reads its label to learn who shared it, and
+   * the element shows nothing of its value.
+   */
+  "$source"?: CellLike<unknown>;
+  /**
+   * The profile to show for the person who shared, drawn only when its own
+   * label says it represents them.
+   */
+  "$profile"?: CellLike<any>;
+  /**
+   * How much room the mark takes: `panel` (the default), `row` for one row of
+   * a list, or `inline` for one line of text.
+   */
+  "density"?: "panel" | "row" | "inline";
 }
 
 interface CFCFCRenderBoundaryAttributes<T> extends CFHTMLAttributes<T> {
@@ -5581,6 +5600,10 @@ declare global {
       "cf-profile-badge": CFDOM.DetailedHTMLProps<
         CFProfileBadgeAttributes<CFProfileBadgeElement>,
         CFProfileBadgeElement
+      >;
+      "cf-shared-from": CFDOM.DetailedHTMLProps<
+        CFSharedFromAttributes<CFSharedFromElement>,
+        CFSharedFromElement
       >;
       "cf-share-snapshot": CFDOM.DetailedHTMLProps<
         CFShareSnapshotAttributes<CFShareSnapshotElement>,

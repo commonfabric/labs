@@ -51,6 +51,7 @@ import {
   NestedRenderReferenceSchema,
 } from "@commonfabric/runner/component-read-contract";
 import { authorPrincipalCandidates } from "@commonfabric/runner/cfc/represents-principal";
+import { standingSheetOwnerOf } from "@commonfabric/runner/cfc/standing-share";
 import {
   type CfcLabelView,
   cfcLabelViewForCell,
@@ -143,6 +144,41 @@ interface PolicyChildren {
 const CFC_RENDER_BOUNDARY_TAG = "cf-cfc-render-boundary";
 const CFC_AUTHORSHIP_TAG = "cf-cfc-authorship";
 const CFC_BLOCKED_PLACEHOLDER_TAG = "cf-cfc-blocked";
+
+/**
+ * The element that says whose shared data it holds. It is told whose standing
+ * share its `$source` is ({@link SHARE_STATE_PROP},
+ * {@link SHARE_PROFILE_VERIFIED_PROP}), and never reads an owner from data.
+ */
+const CFC_SHARED_FROM_TAG = "cf-shared-from";
+
+/**
+ * The prop a `cf-shared-from` is told the verdict on its source through:
+ * `mine` when the source is the viewer's own standing share, `theirs` when
+ * it is one other person's, and `unverified` otherwise.
+ */
+const SHARE_STATE_PROP = "shareState";
+
+/**
+ * The prop a `cf-shared-from` is told through whether the profile it was
+ * handed represents the person its source's label names.
+ */
+const SHARE_PROFILE_VERIFIED_PROP = "profileVerified";
+
+/** The verdict a `cf-shared-from` is told on its source. */
+type ShareState = "mine" | "theirs" | "unverified";
+
+/** Whether `key` names a prop a `cf-shared-from` takes only as a binding. */
+function isShareBoundProp(key: string): boolean {
+  const name = key.toLowerCase();
+  return name === "profile" || name === "source";
+}
+
+/** Whether `key` names a prop only the renderer tells a `cf-shared-from`. */
+function isShareVerdictProp(key: string): boolean {
+  const name = key.replace(/^\$/, "").replaceAll("-", "").toLowerCase();
+  return name === "sharestate" || name === "profileverified";
+}
 const CFC_TEXT_INTEGRITY_PLACEHOLDER = "Content hidden by integrity policy";
 
 /**
@@ -492,6 +528,8 @@ export class WorkerReconciler {
   /** The props whose refusal is taken back when their binding is torn down. */
   #shelfPropSites = new Set<string>();
 
+  /** The `cf-shared-from` elements, whose verdict props a view cannot set. */
+  #shareNodes = new Set<number>();
   #flushScheduled = false;
 
   /** The actual root child node (not the container). */
@@ -635,7 +673,7 @@ export class WorkerReconciler {
     let ctx = this.#createContext();
     if (isCell(vnode)) {
       const rootSpace = this.#spaceOfCell(vnode);
-      if (rootSpace) ctx = { ...ctx, space: rootSpace };
+      if (rootSpace) ctx = { ...ctx, space: rootSpace, rootSpace };
       ctx = { ...ctx, viewSource: this.#viewSourceOf(vnode) };
     }
     const [cancel, addCancel] = useCancelGroup();
@@ -875,7 +913,16 @@ export class WorkerReconciler {
       if (
         (op.op === "set-prop" || op.op === "remove-prop") &&
           isShelfBlockedProp(op.key) ||
-        op.op === "set-binding" && isShelfBlockedProp(op.propName)
+        op.op === "set-binding" && isShelfBlockedProp(op.propName) ||
+        // What a `cf-shared-from` is told of its source comes from the
+        // renderer alone ({@link #observeShare}), never from a view. Nor does
+        // a view set its source or profile as a plain prop, which would stand
+        // in for the binding the verdict was decided on.
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+          this.#shareNodes.has(op.nodeId) &&
+          (isShareVerdictProp(op.key) || isShareBoundProp(op.key)) ||
+        op.op === "set-binding" && this.#shareNodes.has(op.nodeId) &&
+          isShareVerdictProp(op.propName)
       ) {
         continue;
       }
@@ -1027,6 +1074,160 @@ export class WorkerReconciler {
         });
         this.#scheduleFlush();
       }
+    }
+  }
+
+  /**
+   * Tells a `cf-shared-from` element whose standing share its `$source` is,
+   * now and whenever its props, the source or its `$profile` change, and
+   * returns what stops it. The source has to be a standing share sheet, as
+   * `standingSheetOwnerOf()` accepts one: the writer's lock, a single author
+   * the runtime minted, and that author's address. That person is the one
+   * the share is from, and the viewer is the one person the root ceiling
+   * names. The sheet has to be stored in `viewSpace`, the space of the piece
+   * the view was mounted from, whose readers the mark calls everyone here.
+   * The verdict is decided again when the membership or a policy the
+   * source's label names changes. It is `unverified`, and the element draws
+   * no mark, with no such sheet, with no single viewer to compare with, and
+   * while the node's render policy does not admit the source, so that the
+   * mark says nothing of a document the viewer may not read. The profile is
+   * verified when its own label says it represents the sheet's owner and no
+   * one else.
+   */
+  #observeShare(
+    node: WorkerVNode,
+    state: NodeState,
+    viewSpace: string | undefined,
+  ): Cancel {
+    const [cancel, addCancel] = useCancelGroup();
+    this.#shareNodes.add(state.nodeId);
+    addCancel(() => this.#shareNodes.delete(state.nodeId));
+    let told: { state: ShareState; profile: boolean } | undefined;
+    const tell = (next: { state: ShareState; profile: boolean }) => {
+      if (told?.state !== next.state) {
+        this.#pendingOps.push({
+          op: "set-prop",
+          nodeId: state.nodeId,
+          key: SHARE_STATE_PROP,
+          value: next.state,
+        });
+      }
+      if (told?.profile !== next.profile) {
+        this.#pendingOps.push({
+          op: "set-prop",
+          nodeId: state.nodeId,
+          key: SHARE_PROFILE_VERIFIED_PROP,
+          value: next.profile,
+        });
+      }
+      told = next;
+      this.#scheduleFlush();
+    };
+    // The cells the element is bound to now, read from its props each time,
+    // and what watches each of them.
+    let watched: { cells: Cell<unknown>[]; cancel: Cancel } = {
+      cells: [],
+      cancel: () => {},
+    };
+    addCancel(() => watched.cancel());
+    // The membership and the policies the source's label names, so that the
+    // verdict is decided again when one of them changes.
+    const watch: FitWatch = {
+      watched: new Set<string>(),
+      addCancel,
+      reeval: () => decide(),
+    };
+    const decide = () => {
+      const source = this.#nodePropForRenderPolicy(node, "$source");
+      const profile = this.#nodePropForRenderPolicy(node, "$profile");
+      const cells = [source, profile].filter((cell): cell is Cell<unknown> =>
+        isCell(cell)
+      );
+      if (
+        cells.length !== watched.cells.length ||
+        cells.some((cell, index) => !areLinksSame(cell, watched.cells[index]))
+      ) {
+        watched.cancel();
+        const [stop, addStop] = useCancelGroup();
+        watched = { cells, cancel: stop };
+        for (const cell of cells) {
+          addStop(
+            cell.sink(() => decide(), {
+              readOnly: true,
+              includeCfcLabel: true,
+            }),
+          );
+        }
+      }
+      const viewers = (this.#rootRenderPolicy.maxConfidentiality ?? [])
+        .flatMap((atom) =>
+          isObjectNotArray(atom) && "type" in atom &&
+            atom.type === CFC_ATOM_TYPE.User && "subject" in atom &&
+            typeof atom.subject === "string"
+            ? [atom.subject]
+            : []
+        );
+      const owner = isCell(source) && viewers.length === 1 &&
+          canRenderCellUnderPolicy(
+            source as Cell<unknown>,
+            state.renderPolicy,
+            this.#fitSources,
+            watch,
+          )
+        ? this.#standingShareOwner(source as Cell<unknown>, viewSpace)
+        : undefined;
+      if (owner === undefined) {
+        tell({ state: "unverified", profile: false });
+        return;
+      }
+      let represented: string[] = [];
+      if (isCell(profile)) {
+        try {
+          represented = this.#representedPrincipalsForCell(
+            profile as Cell<unknown>,
+          );
+        } catch {
+          represented = [];
+        }
+      }
+      tell({
+        state: viewers[0] === owner ? "mine" : "theirs",
+        profile: represented.length === 1 && represented[0] === owner,
+      });
+    };
+    if (isCell(node.props)) {
+      addCancel(
+        (node.props as Cell<unknown>).sink(() => decide(), { readOnly: true }),
+      );
+    }
+    decide();
+    return cancel;
+  }
+
+  /**
+   * The owner of the standing share sheet that holds `cell`'s value, as
+   * `standingSheetOwnerOf()` reads it from the document the value is stored
+   * in; undefined when that document is no such sheet, cannot be read, or is
+   * stored in a space other than `viewSpace`, the space of the piece the view
+   * was mounted from.
+   */
+  #standingShareOwner(
+    cell: Cell<unknown>,
+    viewSpace: string | undefined,
+  ): string | undefined {
+    const runtime = cellRuntime(cell);
+    const tx = runtime.edit();
+    try {
+      const link = cell.withTx(tx).resolveAsCell().getAsNormalizedFullLink();
+      // The mark says the share is with everyone here, and a sheet's readers
+      // are those of the space it is stored in.
+      return link.space === viewSpace
+        ? standingSheetOwnerOf(runtime, tx, link)
+        : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      tx.abort();
     }
   }
 
@@ -3058,11 +3259,14 @@ export class WorkerReconciler {
     const newVNode = this.#extractVNode(node);
     const sanitized = newVNode === null ? null : this.#sanitizeNode(newVNode);
     const oldTagName = "tagName" in oldState ? oldState.tagName : null;
+    // A `cf-shared-from` is replaced, so that what it is told follows the
+    // source and the profile the new node names.
     if (
       !oldTagName || !newVNode?.name || oldTagName !== newVNode.name ||
       !sanitized ||
       !this.#sameRemoteLoadDecision(oldState.renderPolicy, policy) ||
-      this.#shelfMarkChanged(oldState, sanitized)
+      this.#shelfMarkChanged(oldState, sanitized) ||
+      oldTagName.toLowerCase() === CFC_SHARED_FROM_TAG
     ) {
       return false;
     }
@@ -4110,6 +4314,9 @@ export class WorkerReconciler {
     addCancel(() => this.#cleanupNodeHandlers(state));
     addCancel(() => this.#cancelNodeSubscriptions(state));
     this.#initializeTextIntegrityBoundary(childPolicy, nodeId);
+    if (sanitized.name.toLowerCase() === CFC_SHARED_FROM_TAG) {
+      addCancel(this.#observeShare(sanitized, state, ctx.rootSpace));
+    }
 
     // Bind props. Cell<Props> can synchronously resolve boundary policy props;
     // bind children from the current state policy after props are bound.
@@ -4794,7 +5001,8 @@ export class WorkerReconciler {
     const sanitized = this.#sanitizeNode(newVNode);
     if (
       !sanitized || sanitized.name !== childState.elementState.tagName ||
-      this.#shelfMarkChanged(childState.elementState, sanitized)
+      this.#shelfMarkChanged(childState.elementState, sanitized) ||
+      sanitized.name.toLowerCase() === CFC_SHARED_FROM_TAG
     ) {
       return false;
     }
@@ -5161,7 +5369,8 @@ export class WorkerReconciler {
             if (
               sanitized &&
               sanitized.name === childState.elementState.tagName &&
-              !this.#shelfMarkChanged(childState.elementState, sanitized)
+              !this.#shelfMarkChanged(childState.elementState, sanitized) &&
+              sanitized.name.toLowerCase() !== CFC_SHARED_FROM_TAG
             ) {
               const childPolicy = this.#childRenderPolicyForNode(
                 sanitized,

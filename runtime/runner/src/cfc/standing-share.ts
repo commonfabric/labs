@@ -153,6 +153,49 @@ export function readStandingSheet(
 }
 
 /**
+ * The owner of the standing sheet stored in the document `link` names, or
+ * undefined when that document is not one a reader may show an owner for.
+ * Three things have to agree: the stored root schema carries the snapshot
+ * writer's lock; the stored root label says exactly one principal authored
+ * it, in the form the runtime mints; and the document's address is one of
+ * those derived for that principal in its space. A document that carries the
+ * claim under some other writer's lock, or at some other address, has an
+ * author and is no one's standing share.
+ */
+export function standingSheetOwnerOf(
+  runtime: Runtime,
+  tx: IExtendedStorageTransaction,
+  link: NormalizedFullLink,
+): string | undefined {
+  const root = { ...link, path: [] };
+  const schema = storedRootSchema(tx, root);
+  if (schema === "unreadable" || !carriesSheetLock(schema)) return undefined;
+  const authors = new Set<string>();
+  for (const entry of readStoredCfcMetadata(tx, root)?.labelMap.entries ?? []) {
+    if (entry.path.length !== 0) continue;
+    for (const atom of entry.label.integrity ?? []) {
+      if (!isObjectNotArray(atom) || atom.kind !== "authored-by") continue;
+      if (Object.keys(atom).length !== 2 || !isDID(atom.subject)) {
+        return undefined;
+      }
+      authors.add(atom.subject);
+    }
+  }
+  if (authors.size !== 1) return undefined;
+  const [owner] = authors;
+  for (let attempt = 0; attempt < STANDING_SHEET_ATTEMPTS; attempt++) {
+    const derived = runtime.getCell(
+      link.space,
+      standingSheetCause(owner!, attempt),
+    ).getAsNormalizedFullLink();
+    if (derived.id === link.id && (link.scope ?? "space") === "space") {
+      return owner;
+    }
+  }
+  return undefined;
+}
+
+/**
  * The sheet's schema: its label, the snapshot writer's lock, and the claim
  * that the principal each write acts for authored it, which the lock is what
  * admits.
