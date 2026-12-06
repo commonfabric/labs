@@ -186,6 +186,30 @@ describe("CFShelf", () => {
       expect(control.hasAttribute("aria-description")).toBe(false);
     });
 
+    it("describes a field marked before it is connected, which has no control yet", () => {
+      const field = new CFInput();
+
+      field.setAttribute("shelf-mark", "");
+
+      expect(field.getAttribute("aria-description")).toBe(
+        "Private, only you can see this",
+      );
+    });
+
+    it("leaves a control with no `aria-describedby` once its other descriptions are gone and the mark is taken away", async () => {
+      const field = await mount(new CFInput());
+      const control = field.shadowRoot!.querySelector("input")!;
+      control.setAttribute("aria-describedby", "hint");
+      field.shelfMark = true;
+      await field.updateComplete;
+
+      control.setAttribute("aria-describedby", "cf-shelf-mark-note");
+      field.shelfMark = false;
+      await field.updateComplete;
+
+      expect(control.hasAttribute("aria-describedby")).toBe(false);
+    });
+
     it("gives a control that names its description by id a note to name as well", async () => {
       const field = await mount(new CFInput());
       const control = field.shadowRoot!.querySelector("input")!;
