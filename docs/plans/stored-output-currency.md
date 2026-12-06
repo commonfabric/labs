@@ -522,9 +522,10 @@ document, and a change to its pattern pointer marks every slice of it.
 
 What the judgment reads is the index and, for an owned instance, whether
 the store holds a live document at the row's key. It reads no document's
-value under any identity. A root that passes is left unloaded, so the
-serving identity's instance and the space's are not read for it, where a
-load reads both. A root that is refused is loaded. The cost is one
+value under any identity. Under `skip` and `start-upstream` a root that
+passes is left unloaded, so the serving identity's instance and the space's
+are not read for it, where a load reads both. Under `record` it is counted
+and loaded. A root that is refused is loaded in every mode. The cost is one
 indexed lookup in `currency_write` for each such root id, in the request
 that judges the pass's other roots.
 
@@ -533,9 +534,14 @@ it finds a back-link, as above. The piece's own result document is usually
 demanded by the same session, and is refused with it, which is what starts
 the piece.
 
-One finding is returned for an id. Where a pass holds a root of an id at
-the space's scope and another narrower, the narrower one is not judged in
-that pass and is loaded.
+The memory server returns one finding for an id, and judges an id named as
+demanded narrower than the space by its one recorded writer whichever key
+asked. So where a pass holds a root that is no `computed:` document at the
+space's scope and another of the same id narrower, the loop
+(`StoreCurrency.judge()`) leaves the narrower one out of the request: the id
+is judged at the space's scope, by its back-links, and the narrower root is
+loaded. A `computed:` id is judged the same way at either scope, and both
+its roots take the one finding.
 
 ### Starting what is stale upstream
 

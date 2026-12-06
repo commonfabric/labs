@@ -2740,8 +2740,8 @@ the per-epic implementation notes).
   sync for the park, is loaded at once instead. Such a document is read as
   the store holds it until its writer runs for another reason.
   A root demanded at a user's or a session's own instance that is no
-  `computed:` document is judged as the one piece recorded as writing or
-  owning it, and is loaded where no one piece is
+  `computed:` document is judged as the piece recorded as writing or owning
+  it, and is loaded unless exactly one piece is so recorded
   ([the plan](../plans/stored-output-currency.md), "A root narrower than the
   space").
   That is all `skip` does, and it carries no demand, into another space or

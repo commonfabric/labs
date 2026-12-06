@@ -461,12 +461,13 @@ run under the serving identity left, as a run with no demander leaves at
 `user:<serving identity>`, is in that identity's slice and vouches for no
 viewer's instance. The judgment reads rows of the index and whether an owned
 instance is live, and reads no document's value under any identity. A root
-that passes is left unloaded as any other is, so the serving identity's
-instance and the space's are not read for it either. A loop names the roots
+that passes is left unloaded under `skip` and `start-upstream`, as any other
+is, so the serving identity's instance and the space's are not read for it
+either; under `record` it is counted and loaded. A loop names the roots
 demanded narrower than the space to the memory server
-(`judgeCurrencyRoots()`, `scoped`), and does not judge such a root while a
-root of the same id is judged at the space's scope, since one finding is
-returned for an id.
+(`judgeCurrencyRoots()`, `scoped`). One finding is returned for an id, so
+the loop leaves such a root out of the request, and loads it, while a root
+of the same id is judged at the space's scope.
 
 The store can serve a root
 when the piece's `space` slice is clean and of the current epoch, and every
