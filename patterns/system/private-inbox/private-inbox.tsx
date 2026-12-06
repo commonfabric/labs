@@ -731,8 +731,8 @@ export type EnsurePrivateInboxEvent = {
  * The pointing is a second step, queued behind this one, so that it points the
  * profiles at the inbox this run leaves Home holding once the run has
  * committed. It is queued only when it would change a profile: this run leaves
- * Home holding an inbox, and a profile in the list points at none, or at one
- * Home retains.
+ * Home holding an inbox, and a profile in the list that has a `setInbox`
+ * points at none, or at one Home retains.
  */
 export const ensurePrivateInbox = handler<
   EnsurePrivateInboxEvent,
@@ -885,12 +885,12 @@ function decidePrivateInbox(
     privateInboxRefusal.set({});
   }
   // The pointing changes a profile only while Home holds an inbox, and only
-  // one that points at none or at an inbox Home retains.
+  // one with a `setInbox` that points at none or at an inbox Home retains.
   if (holding === undefined) return;
   const retained = retainedPrivateInboxes.get();
   if (
     (profiles ?? []).some((profile) =>
-      profile !== undefined &&
+      profile !== undefined && profile?.setInbox !== undefined &&
       (profile?.inbox?.piece === undefined ||
         retainedPointedAt(profile, retained) !== undefined)
     )

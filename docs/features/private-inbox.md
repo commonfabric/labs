@@ -151,8 +151,9 @@ Home that keeps the inbox it holds, that handling does two things: it clears a
 refusal Home records, and it has each profile in Home's list pointed at Home's
 inbox that points at none or at one Home retains. So the host sends nothing
 when Home holds an inbox it made, records no refusal, and every entry in its
-list is a profile the host has read that points at that inbox, which is every
-later bring-up for a person whose profiles Home has pointed. An entry the host
+list is a profile the host has read that points at that inbox, which holds at
+a later bring-up for as long as the list and the pointers stand as Home left
+them. An entry the host
 does not read, such as a retired profile or one whose document is absent or
 failed to load, leaves that undecided, and the host sends the event. Under
 server execution an event starts Home on the server, so a bring-up that sends
@@ -274,10 +275,10 @@ second event, queued behind the one that gives Home its inbox, so that it points
 the profiles at the inbox that event leaves Home holding, once that event's
 transaction has committed. The handler queues it only when it would change a
 profile: the event leaves Home holding an inbox, and a profile in the list
-points at none or at one Home retains. It reads the list as a value too, for
-the same reason as the ensure. A profile of any vintage with a
-`setInbox` is pointed this way; one predating `setInbox` drops the event, and
-the runtime logs a warning that no handler took it.
+that has a `setInbox` points at none or at one Home retains. It reads the list
+as a value too, for the same reason as the ensure. A profile of any vintage
+with a `setInbox` is pointed this way; one predating `setInbox` drops the
+event, and the runtime logs a warning that no handler took it.
 
 The host, the handler, the pointing and re-pointing steps, the seed step and
 the answers to requests for the inbox read each profile's pointer, and the

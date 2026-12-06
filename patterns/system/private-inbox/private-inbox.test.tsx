@@ -128,6 +128,14 @@ const EarlierVintageProfile = pattern<
   return { inbox, setInbox: setStandInInbox({ inbox }) };
 });
 
+/**
+ * Stands in for a profile of a vintage without `setInbox`: a pointer, which
+ * nothing can set.
+ */
+const UnpointableProfile = pattern<Record<never, never>, { inbox: Pointer }>(
+  () => ({ inbox: new Writable<Pointer>({}).for("inbox") }),
+);
+
 /** The string a malformed stored pointer holds instead of an object. */
 const MALFORMED_POINTER = "broken-pointer-container";
 
@@ -2102,6 +2110,12 @@ export default pattern(() => {
     // deno-lint-ignore no-explicit-any
     profiles: [inboxlessUnpointed] as any,
   });
+  const unpointableHome = CountingHome({
+    privateInbox: home,
+    retainedPrivateInboxes: new Writable<RetainedPrivateInboxes>([]),
+    // deno-lint-ignore no-explicit-any
+    profiles: [UnpointableProfile({})] as any,
+  });
   const action_point_the_counted_profiles = action(() => {
     settledPointed.setInbox.send({
       inbox: home.get().piece!.resolveAsCell(),
@@ -2116,6 +2130,7 @@ export default pattern(() => {
     unsettledHome.ensure.send({});
     retainingHome.ensure.send({});
     inboxlessHome.ensure.send({});
+    unpointableHome.ensure.send({});
   });
   const assert_no_pointing_when_every_profile_points_at_an_unretained_inbox =
     assert(() => settledHome.pointings === 0);
@@ -2127,6 +2142,9 @@ export default pattern(() => {
   );
   const assert_no_pointing_while_home_holds_no_inbox = assert(() =>
     inboxlessHome.pointings === 0
+  );
+  const assert_no_pointing_for_a_profile_without_set_inbox = assert(() =>
+    unpointableHome.pointings === 0
   );
 
   return {
@@ -2364,6 +2382,7 @@ export default pattern(() => {
         assertion: assert_a_pointing_for_a_profile_pointing_at_a_retained_inbox,
       },
       { assertion: assert_no_pointing_while_home_holds_no_inbox },
+      { assertion: assert_no_pointing_for_a_profile_without_set_inbox },
     ],
   };
 });
