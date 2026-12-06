@@ -222,6 +222,10 @@ import {
   type PreparedSourceUpdate,
 } from "./pattern-manager.ts";
 import {
+  pieceSourceTransitions,
+  type SuccessionTransition,
+} from "./succession-replay.ts";
+import {
   isCellResultForDereferencing,
   snapshotQueryResult,
 } from "./query-result-proxy.ts";
@@ -336,6 +340,7 @@ import {
   type TrustSnapshot,
 } from "./cfc/types.ts";
 import {
+  MODULE_SUCCESSION_RULES,
   type ModuleDelegationMap,
   prepareSourceClosureVerification,
   readVerifiedSourceClosure,
@@ -2338,6 +2343,16 @@ export interface PieceSourceDelegations {
     identity: string;
     predecessors: { identity: string; at: number[]; terminal: number[] }[];
   }[];
+
+  /**
+   * The revision of the succession rules (`MODULE_SUCCESSION_RULES`) under
+   * which `edges` hold every earlier source update of the piece re-derived:
+   * the revision of the runtime whose source update wrote the member, carried
+   * unchanged by any other transition. Absent where no source update by a
+   * runtime that records it has written the member since, so the next one
+   * re-derives them (`succession-replay.ts`).
+   */
+  successionRules?: number;
 }
 
 export interface PieceSourceSnapshot {
@@ -18789,28 +18804,43 @@ export function getPieceSourceDelegations(
 
 /**
  * What the piece's `pieceSourceDelegations` member records for
- * `patternIdentity`, both fields, for a transition that records the member:
- * empty when the member is absent, names another pattern, or either field
- * is malformed, but in every case read at the piece's history length.
+ * `patternIdentity`, for a transition that records the member: empty when
+ * the member is absent, names another pattern, or its `delegations` or
+ * `edges` are malformed, and without succession rules where those are; in
+ * every case read at the piece's history length, with the history's
+ * transitions (`pieceSourceTransitions()`).
  */
 export function getPieceSourceRecord(
   resultCell: Cell<unknown>,
   patternIdentity: string,
 ): PieceSourceRecord {
   let position = 0;
+  let transitions: SuccessionTransition[] = [];
   try {
+    const history = getPieceSourceRevisions(resultCell);
     // One past the history's length, so that a piece with no history yet
     // still records at a position above 0.
-    position = getPieceSourceRevisions(resultCell).length + 1;
+    position = history.length + 1;
+    transitions = pieceSourceTransitions(history);
   } catch {
     // An invalid history admits no stamp; the transition reports it.
   }
   const raw = pieceSourceDelegationsFor(resultCell, patternIdentity);
   const delegations = pieceSourceDelegationEntries(raw?.delegations);
   const edges = pieceSourceStampedEdges(raw?.edges, position);
-  return delegations === undefined || edges === undefined
-    ? emptyPieceSourceRecord(position)
-    : { delegations, edges, position };
+  if (delegations === undefined || edges === undefined) {
+    return emptyPieceSourceRecord(position, transitions);
+  }
+  const rules = raw?.successionRules;
+  return {
+    delegations,
+    edges,
+    position,
+    ...(transitions.length === 0 ? {} : { transitions }),
+    ...(Number.isSafeInteger(rules) && (rules as number) > 0
+      ? { successionRules: rules as number }
+      : {}),
+  };
 }
 
 /**
@@ -19507,13 +19537,24 @@ export function applyPieceSourceTransition(
       edges: recorded.edges,
     };
   }
+  // A source update re-derived the piece's earlier ones under this runtime's
+  // rules unless the member said a later revision had, and derived its own
+  // under them, so it records this runtime's revision either way. Any other
+  // transition derives nothing.
+  const successionRules = options.sourceUpdate !== undefined
+    ? MODULE_SUCCESSION_RULES
+    : recorded.successionRules;
   candidate.setMetaRaw(
     "pieceSourceDelegations",
-    next.delegations.size === 0 && next.edges.size === 0 ? undefined : {
-      identity: nextPattern.identity,
-      delegations: pieceSourceDelegationList(next.delegations),
-      edges: pieceSourceStampedEdgeList(next.edges),
-    },
+    next.delegations.size === 0 && next.edges.size === 0 &&
+      successionRules === undefined
+      ? undefined
+      : {
+        identity: nextPattern.identity,
+        delegations: pieceSourceDelegationList(next.delegations),
+        edges: pieceSourceStampedEdgeList(next.edges),
+        ...(successionRules === undefined ? {} : { successionRules }),
+      },
     rawMetaWriteAuthorization,
   );
   if (needsBaseline && transition.baseline.kind === "retain") {

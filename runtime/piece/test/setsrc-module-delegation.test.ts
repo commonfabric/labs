@@ -19,6 +19,7 @@ import {
 import {
   loadCompiledClosure,
   loadVerifiedSourceClosure,
+  MODULE_SUCCESSION_RULES,
   setCompileCacheRuntimeVersionForTesting,
   sourceDocKey,
 } from "../../runner/src/compilation-cache/cell-cache.ts";
@@ -521,6 +522,7 @@ export default pattern<{seed?: ${seedType}}>(() => {
               terminal: number[];
             }[];
           }[];
+          successionRules?: number;
         }
         | undefined;
 
@@ -1678,6 +1680,111 @@ export default pattern<{seed?: ${seedType}}>(() => {
       } finally {
         await fresh.dispose({ closeStorage: false });
       }
+    });
+
+    describe("after an update whose record holds the entry's edge and not the writer's", () => {
+      // v0 to v1 changes the writer, and its staging never lands. The member
+      // is then put back holding only the entry's edge, without succession
+      // rules, as a runtime whose matcher missed the writer leaves it, so the
+      // piece's record is the only place the transition is evidenced.
+      const updateLosingTheWriter = async (
+        successionRules?: number,
+      ): Promise<Piece> => {
+        const piece = await pieces.create(splitWriterProgram("w0", "e0"), {
+          input: {},
+        });
+        const updater = await pieces.get(piece.id, true);
+        expect(await invokeSetName(updater, "a")).toBe("w0:a");
+        {
+          using _noStaging = refuseDelegationStaging(runtime);
+          await piece.setPattern(splitWriterProgram("w1", "e1"));
+        }
+        const e1 = getPatternIdentityRef(piece.getCell())!.identity;
+        const left = recordedMember(piece)!;
+        await replaceMember(piece, {
+          identity: left.identity,
+          delegations: left.delegations.filter(({ identity }) =>
+            identity === e1
+          ),
+          edges: left.edges.filter(({ identity }) => identity === e1),
+          ...(successionRules === undefined ? {} : { successionRules }),
+        });
+        return piece;
+      };
+
+      it("authorizes the next successor's writes through the writer's predecessor, which the next update re-derives", async () => {
+        const { on: fresh, controller: freshPieces } = await freshController();
+        try {
+          const piece = await updateLosingTheWriter();
+
+          await piece.setPattern(splitWriterProgram("w2", "e2"));
+          await runtime.patternManager.flushCompileCacheWrites();
+          await pieces.synced();
+
+          expect(recordedMember(piece)?.successionRules).toBe(
+            MODULE_SUCCESSION_RULES,
+          );
+          const observed = await freshPieces.get(piece.id, true);
+          expect(await invokeSetName(observed, "b")).toBe("w2:b");
+        } finally {
+          await fresh.dispose({ closeStorage: false });
+        }
+      });
+
+      it("refuses the next successor's writes when the member says its edges were re-derived under this runtime's succession rules", async () => {
+        const { on: fresh, controller: freshPieces } = await freshController();
+        try {
+          const piece = await updateLosingTheWriter(MODULE_SUCCESSION_RULES);
+
+          await piece.setPattern(splitWriterProgram("w2", "e2"));
+          await runtime.patternManager.flushCompileCacheWrites();
+          await pieces.synced();
+
+          const observed = await freshPieces.get(piece.id, true);
+          expect(await invokeSetName(observed, "b")).toBe("w0:a");
+        } finally {
+          await fresh.dispose({ closeStorage: false });
+        }
+      });
+    });
+
+    it("re-derives no earlier transition that was no source update", async () => {
+      const { on: fresh, controller: freshPieces } = await freshController();
+      try {
+        const piece = await pieces.create(splitWriterProgram("w0", "e0"), {
+          input: {},
+        });
+        const updater = await pieces.get(piece.id, true);
+        expect(await invokeSetName(updater, "a")).toBe("w0:a");
+        await moveWithoutUpdate(piece, splitWriterProgram("w1", "e1"));
+
+        await piece.setPattern(splitWriterProgram("w2", "e2"));
+        await runtime.patternManager.flushCompileCacheWrites();
+        await pieces.synced();
+
+        const observed = await freshPieces.get(piece.id, true);
+        expect(await invokeSetName(observed, "b")).toBe("w0:a");
+      } finally {
+        await fresh.dispose({ closeStorage: false });
+      }
+    });
+
+    it("records this runtime's succession rules with a source update, and keeps them across a transition that is no source update", async () => {
+      const piece = await pieces.create(splitWriterProgram("w0", "e0"), {
+        input: {},
+      });
+      await piece.setPattern(splitWriterProgram("w1", "e1"));
+      expect(recordedMember(piece)?.successionRules).toBe(
+        MODULE_SUCCESSION_RULES,
+      );
+
+      await moveWithoutUpdate(piece, splitWriterProgram("w2", "e2"));
+
+      const member = recordedMember(piece);
+      expect(member?.identity).toBe(
+        getPatternIdentityRef(piece.getCell())!.identity,
+      );
+      expect(member?.successionRules).toBe(MODULE_SUCCESSION_RULES);
     });
 
     it("keeps the recorded grant of a module two updates leave unchanged", async () => {
