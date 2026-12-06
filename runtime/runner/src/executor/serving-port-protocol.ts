@@ -263,6 +263,7 @@ export type PlaneRequests = {
       excludePrincipal: string | undefined;
       epoch: string;
       running: string[] | undefined;
+      scoped: string[] | undefined;
     };
     result: Awaited<ReturnType<Server["judgeCurrencyRoots"]>>;
   };

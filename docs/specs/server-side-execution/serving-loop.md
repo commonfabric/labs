@@ -410,7 +410,8 @@ notice at all, so a subscribed client saw them only on its next own
 sync. Beneficial (staleness removed), never load-bearing: no client in
 the ruled flows subscribes to setup docs before activation.
 
-**A root the store can serve.** *(AMENDED 2026-11-19; behind
+**A root the store can serve.** *(AMENDED 2026-11-19, and 2026-12-06 for
+a root narrower than the space; behind
 `SpaceServerPolicy.currencyIndex`, which a toolshed sets to `skip` unless
 SERVER_EXECUTION_CURRENCY_INDEX says otherwise.)* The policy keeps the
 currency index (§3b) in one of three modes: `record`, `skip`, and
@@ -436,7 +437,37 @@ that piece runs, and one written by something the index cannot account
 for, a client or a lift's write through `Writable.for(...).set()`, is read
 as the store holds it until its writer runs for another reason. That
 staleness is accepted in preference to starting a writer for each such
-document. A root demanded at a narrower scope is loaded.
+document. A root demanded at a narrower scope is never plain.
+
+A root demanded at an instance narrower than the space, a user's or a
+session's, that is no `computed:` document is judged as the one piece the
+index records as writing it or as owning it as a cell owed a default (the
+rows of `currency_write` for its id), with no document read. A structure
+load of such a root reads the serving identity's own instance of it and
+then the space's (`#attemptStructureLoad()` in
+`runtime/runner/src/executor/space-server.ts`), and neither is the instance
+demanded, so no back-link the load would follow says which piece keeps the
+demanded instance. The record does. Where the records of no piece or of
+several name the id, the root is judged as no piece, counted as `no-record`
+and loaded, as a result document that is itself narrower than the space is.
+The root's instance for each viewer who demands it is among the demand
+rows, so the piece passes on the terms below and no others: a written
+instance needs a vouch row in that viewer's own slice, which only a run
+made for that viewer leaves, and an owned one needs a live document at that
+viewer's key unless its default is a scalar. A user who has not visited, and
+a session that is new, hold no vouch row, so a root that names a written
+instance of theirs is refused as `unvouched-instance` and loaded. A row a
+run under the serving identity left, as a run with no demander leaves at
+`user:<serving identity>`, is in that identity's slice and vouches for no
+viewer's instance. The judgment reads rows of the index and whether an owned
+instance is live, and reads no document's value under any identity. A root
+that passes is left unloaded as any other is, so the serving identity's
+instance and the space's are not read for it either. A loop names the roots
+demanded narrower than the space to the memory server
+(`judgeCurrencyRoots()`, `scoped`), and does not judge such a root while a
+root of the same id is judged at the space's scope, since one finding is
+returned for an id.
+
 The store can serve a root
 when the piece's `space` slice is clean and of the current epoch, and every
 demand row of every session whose id the piece writes or owns, or a recorded
@@ -470,11 +501,10 @@ the piece has started and derived. A root that rests on a piece recording
 a source origin, its own or one beneath it, is left unstarted on the same
 terms, and the loop follows that origin where the tenure has not (§3e): a
 piece that adopted new source has the root loaded at the next pass. A warm
-request's root, a root with no
-record, and a root narrower than the space that is no `computed:` document
-are loaded as before. A `computed:` root narrower than the space is judged
-as a space-scoped one is: its instance is one of the demand rows the piece
-that writes it has to vouch for. In the
+request's root and a root with no
+record are loaded as before. A `computed:` root narrower than the space is
+judged as a space-scoped one is: its instance is one of the demand rows the
+piece that writes it has to vouch for. In the
 `record` mode the same judgment is made and counted, and every root is
 loaded. A root the judgment does not pass is loaded in every mode but one
 case: `start-upstream` holds a root that is stale only upstream, as the
@@ -482,8 +512,12 @@ next paragraphs say. The epoch is the one the loop's policy names
 (`SpaceServerPolicy.currencyEpoch`), and one fixed value shared by every
 build where it names none, so a record is trusted by a later build until an
 input marks it or the policy names another epoch. Impl: `StoreCurrency` in `runtime/runner/src/executor/store-currency.ts`,
-`judgeCurrencyRoots()` in `runtime/memory/v2/currency-index.ts`; pinned in
-`runtime/runner/test/executor/space-server-currency.test.ts`.
+`judgeCurrencyRoots()` and `selectCurrencySoleOwner()` in
+`runtime/memory/v2/currency-index.ts`, `Server.judgeCurrencyRoots()` in
+`runtime/memory/v2/server.ts`; pinned in
+`runtime/runner/test/executor/space-server-currency.test.ts`,
+`runtime/runner/test/executor/space-server-currency-wish.test.ts` and
+`runtime/memory/test/v2-server-currency.test.ts`.
 
 **A piece a handler starts.** A handler's result pattern runs on the serving
 runtime so that its setup stages into the wave, and each pattern it starts

@@ -3519,6 +3519,25 @@ export const selectCurrencyDeriver = (
 };
 
 /**
+ * The one piece of `space` whose record says it writes the document `id` or
+ * owns it as a cell owed a default, at any instance of it. `undefined` when
+ * the records of no piece or of several name the document.
+ */
+export const selectCurrencySoleOwner = (
+  engine: Engine,
+  options: { space: string; id: string },
+): string | undefined => {
+  const context = contextFor(engine, options.space);
+  const owners = new Set(
+    (context.statements.selectOwners.all({
+      branch: context.branch,
+      id: options.id,
+    }) as Array<{ piece: string }>).map(({ piece }) => piece),
+  );
+  return owners.size === 1 ? owners.values().next().value : undefined;
+};
+
+/**
  * What `space`'s index last worked out of the instance `(id, scopeKey)` for
  * the spaces that read it, or `undefined` where no space registered it: its
  * head, and whether a piece here computes it and does not answer for it at

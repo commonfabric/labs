@@ -740,12 +740,17 @@ export class StoreCurrency {
   }
 
   /**
-   * Judges the roots of `rootKeys` that are space-scoped or `computed:`
-   * documents and that `eligible` passes: the ones awaiting their first
-   * structure load that are not warm demand. A root whose piece is running
-   * here is not judged. `demandChanged` says whether any session's rows
-   * changed since the last call. The pieces that run here and are stale
-   * upstream are asked about with them, and alone where no root is.
+   * Judges the roots of `rootKeys` that `eligible` passes: the ones awaiting
+   * their first structure load that are not warm demand. A root demanded
+   * narrower than the space is named to the memory server as one, which
+   * judges it, where it is no `computed:` document, as the one piece
+   * recorded as writing or owning it (serving-loop.md §1). Such a root is
+   * not judged while a root of the same id is judged at the space's scope,
+   * since the memory server returns one finding for an id. A root whose
+   * piece is running here is not judged. `demandChanged` says whether any
+   * session's rows changed since the last call. The pieces that run here
+   * and are stale upstream are asked about with them, and alone where no
+   * root is.
    *
    * @returns The keys the store can serve, which the caller leaves unloaded
    * where the loop skips (`skips`) and loads anyway under `record`, with the
@@ -772,16 +777,32 @@ export class StoreCurrency {
       rearm: CurrencyRearm[];
     }
   > {
-    const eligibleRoots = new Map<string, string>();
+    const passing = new Map<string, { id: string; scope: string }>();
     for (const [key, root] of rootKeys) {
-      // A root narrower than the space is judged only where it is a
-      // `computed:` document, which the judgment reads as the piece that
-      // writes it and as one of the demanded instances that piece vouches
-      // for.
+      if (eligible(key, root)) passing.set(key, root);
+    }
+    // The ids judged at the space's scope, which the memory server judges
+    // as the piece their back-links lead to.
+    const atSpace = new Set(
+      [...passing.values()].filter(({ scope }) => scope === "space").map((
+        { id },
+      ) => id),
+    );
+    const eligibleRoots = new Map<string, string>();
+    /** The ids of the roots judged narrower than the space. */
+    const scoped = new Set<string>();
+    for (const [key, root] of rootKeys) {
+      // The memory server reads a `computed:` root as the piece that writes
+      // it at any scope. It reads any other root narrower than the space as
+      // the one piece recorded as writing or owning it, and returns one
+      // finding for an id, so such a root is left out while the same id is
+      // judged at the space's scope.
       const judgeable = root.scope === "space" ||
-        entityKindOfIdString(root.id) === "computed";
-      if (judgeable && eligible(key, root)) {
+        entityKindOfIdString(root.id) === "computed" ||
+        !atSpace.has(root.id);
+      if (judgeable && passing.has(key)) {
         eligibleRoots.set(key, root.id);
+        if (root.scope !== "space") scoped.add(root.id);
       } else {
         this.#served.delete(key);
         this.#held.delete(key);
@@ -833,6 +854,7 @@ export class StoreCurrency {
         excludePrincipal: this.#serviceIdentity,
         epoch: this.#epoch,
         ...(asked.size > 0 && { running: [...asked] }),
+        ...(scoped.size > 0 && { scoped: [...scoped] }),
       },
     ).finally(() => {
       this.#judging -= 1;

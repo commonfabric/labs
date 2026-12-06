@@ -4,7 +4,9 @@ import { stub } from "@std/testing/mock";
 import {
   type EntityDocument,
   resetServerExecutionConfig,
+  resolveScopeKey,
   setServerExecutionConfig,
+  toDirtyKey,
 } from "../v2.ts";
 import type { CurrencyRecord } from "../v2/currency-index.ts";
 import * as Engine from "../v2/engine.ts";
@@ -602,6 +604,342 @@ describe("Server", () => {
               marked: [],
             });
           });
+        });
+      });
+
+      describe("for a root named as demanded narrower than the space", () => {
+        const STATE = "of:state";
+        const ALICE = { principal: "did:key:alice", sessionId: "alice-one" };
+        const BOB = { principal: "did:key:bob", sessionId: "bob-one" };
+        const SERVICE = { principal: "did:key:service", sessionId: "serving" };
+
+        /** Writes `id` at the instance `scope` resolves to for `viewer`. */
+        const writeAs = (
+          viewer: { principal: string; sessionId: string },
+          id: string,
+          scope: "user" | "session",
+        ): number =>
+          Engine.applyCommit(engine, {
+            space: SPACE,
+            sessionId: viewer.sessionId,
+            principal: viewer.principal,
+            commit: {
+              localSeq: ++localSeq,
+              reads: { confirmed: [], pending: [] },
+              operations: [{
+                op: "set" as const,
+                id,
+                scope,
+                value: { value: { by: viewer.principal } },
+              }],
+            },
+          }).seq;
+
+        /**
+         * Makes the space's demand `id` at the instance `scope` resolves to
+         * for each of `viewers`, each demanded by that viewer's session as a
+         * root.
+         */
+        const demand = (
+          id: string,
+          scope: "user" | "session",
+          ...viewers: Array<{ principal: string; sessionId: string }>
+        ) =>
+          stub(server, "demandForSpace", () =>
+            viewers.map((viewer) => {
+              const scopeKey = resolveScopeKey(scope, viewer);
+              return {
+                sessionId: viewer.sessionId,
+                rows: new Map([[toDirtyKey(id, scopeKey), {
+                  id,
+                  scope,
+                  scopeKey,
+                  identity: viewer,
+                  root: true,
+                }]]),
+              };
+            }));
+
+        /**
+         * Stores a record of `piece` that writes `STATE`, with a slice that
+         * vouches for it at each of `keys` beside the `space` slice.
+         */
+        const storeWriter = async (
+          asOf: number,
+          piece: string,
+          ...keys: string[]
+        ): Promise<void> => {
+          await server.storeCurrencyRecords(SPACE, {
+            asOf,
+            seen: [],
+            epoch: EPOCH,
+            records: [{
+              piece,
+              under: [],
+              vouched: true,
+              writes: [STATE],
+              owned: [],
+              slices: [
+                {
+                  key: "space",
+                  vouched: true,
+                  reads: [{
+                    space: SPACE,
+                    id: INPUT,
+                    scopeKey: "space",
+                    derived: false,
+                  }],
+                  vouches: [],
+                },
+                ...keys.map((key) => ({
+                  key,
+                  vouched: true,
+                  reads: [],
+                  vouches: [STATE],
+                })),
+              ],
+            }],
+          });
+        };
+
+        it("returns the one piece recorded as writing it, where the demanding user's slice vouches for that user's instance", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toEqual({
+            servable: [{ root: STATE, piece: PIECE, origins: [] }],
+            held: [],
+            upstream: [],
+            refused: {},
+            marked: [],
+          });
+        });
+
+        it("returns the one piece recorded as owning it, where the cell reads as its default while absent and the session holds no instance", async () => {
+          const asOf = write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          await server.storeCurrencyRecords(SPACE, {
+            asOf,
+            seen: [],
+            epoch: EPOCH,
+            records: [{
+              ...record(),
+              owned: [STATE],
+              absentAsDefault: [STATE],
+            }],
+          });
+          using _demand = demand(STATE, "session", ALICE);
+
+          expect(
+            (await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            })).servable,
+          ).toEqual([{ root: STATE, piece: PIECE, origins: [] }]);
+        });
+
+        it("counts it as refused for an absent owned cell, where the cell does not read as its default while absent and the session holds no instance", async () => {
+          const asOf = write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          await server.storeCurrencyRecords(SPACE, {
+            asOf,
+            seen: [],
+            epoch: EPOCH,
+            records: [{ ...record(), owned: [STATE] }],
+          });
+          using _demand = demand(STATE, "session", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({ servable: [], refused: { "absent-owned": 1 } });
+        });
+
+        it("counts it as refused for an instance not vouched for, where the demanding user's slice holds no row for it", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", BOB);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({
+            servable: [],
+            refused: { "unvouched-instance": 1 },
+          });
+        });
+
+        it("counts it as refused for an instance not vouched for, where only a run under the serving identity wrote it", async () => {
+          // A run with no demander writes a user's document at the instance
+          // of the identity it ran under, and vouches for that instance.
+
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(SERVICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", SERVICE));
+          using _demand = demand(STATE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({
+            servable: [],
+            refused: { "unvouched-instance": 1 },
+          });
+        });
+
+        it("counts it as refused for every session, where one of two demanding users holds no vouch row", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", ALICE, BOB);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({
+            servable: [],
+            refused: { "unvouched-instance": 1 },
+          });
+        });
+
+        it("counts it as refused for an instance not vouched for, where a session's slice of an earlier session of the user vouches for it", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const earlier = { ...ALICE, sessionId: "alice-earlier" };
+          const asOf = writeAs(earlier, STATE, "session");
+          await storeWriter(asOf, PIECE, resolveScopeKey("session", earlier));
+          using _demand = demand(STATE, "session", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({
+            servable: [],
+            refused: { "unvouched-instance": 1 },
+          });
+        });
+
+        it("counts it as marked once an input of the piece that writes it changed", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", ALICE);
+          write({ [INPUT]: { value: 2 } });
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({ servable: [], refused: { marked: 1 } });
+        });
+
+        it("counts it as marked once the pattern pointer of the piece that writes it moved", async () => {
+          write({ [PIECE]: { value: {} }, [INPUT]: { value: 1 } });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", ALICE);
+          write({
+            [PIECE]: {
+              value: {},
+              patternIdentity: { identity: "another", symbol: "default" },
+            },
+          });
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({ servable: [], refused: { marked: 1 } });
+        });
+
+        it("counts it as having no record where two pieces are recorded as writing it", async () => {
+          write({
+            [PIECE]: { value: {} },
+            "of:other": { value: {} },
+            [INPUT]: { value: 1 },
+          });
+          const asOf = writeAs(ALICE, STATE, "user");
+          await storeWriter(asOf, PIECE, resolveScopeKey("user", ALICE));
+          await storeWriter(asOf, "of:other", resolveScopeKey("user", ALICE));
+          using _demand = demand(STATE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toEqual({
+            servable: [],
+            held: [],
+            upstream: [],
+            refused: { "no-record": 1 },
+            marked: [],
+          });
+        });
+
+        it("counts it as having no record where no piece is recorded as writing it, though its space instance links back to a recorded piece", async () => {
+          // A load of such a root reads the instance at the narrower scope
+          // before the space's, so the space's back-link does not say which
+          // piece the load starts.
+
+          await seed();
+          write({ [STATE]: { value: 1, result: link(PIECE) } });
+          using _demand = demand(STATE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toMatchObject({ servable: [], refused: { "no-record": 1 } });
+        });
+
+        it("counts it as having no record, and not as plain, where its space instance carries neither a back-link nor a pattern pointer", async () => {
+          await seed();
+          write({ [STATE]: { value: 1 } });
+          using _demand = demand(STATE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [STATE], {
+              epoch: EPOCH,
+              scoped: [STATE],
+            }),
+          ).toEqual({
+            servable: [],
+            held: [],
+            upstream: [],
+            refused: { "no-record": 1 },
+            marked: [],
+          });
+        });
+
+        it("counts it as having no record where it is a recorded piece's own result document", async () => {
+          await seed();
+          using _demand = demand(PIECE, "user", ALICE);
+
+          expect(
+            await server.judgeCurrencyRoots(SPACE, [PIECE], {
+              epoch: EPOCH,
+              scoped: [PIECE],
+            }),
+          ).toMatchObject({ servable: [], refused: { "no-record": 1 } });
         });
       });
 
