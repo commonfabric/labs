@@ -51,6 +51,7 @@ const program = {
         board: Writable<string>;
         postDraft: ReturnType<typeof post>;
         postNote: ReturnType<typeof post>;
+        overwrite: ReturnType<typeof post>;
       }>(() => {
         const draft = new Writable.perUser<Private<string>>("");
         const note = new Writable.perUser<string>("");
@@ -63,6 +64,7 @@ const program = {
           board,
           postDraft: post({ from: draft, to: wall }),
           postNote: post({ from: note, to: board }),
+          overwrite: post({ from: note, to: wall }),
         };
       });
     `,
@@ -129,7 +131,7 @@ describe("cfc-private-ui-write", () => {
   };
 
   /** Writes `value` at `piece`'s `field` as a `$value` binding does. */
-  const type = async (
+  const typeInto = async (
     runtime: Runtime,
     piece: Cell<Record<string, unknown>>,
     field: string,
@@ -218,10 +220,10 @@ describe("cfc-private-ui-write", () => {
     const visitorPiece = await openPiece(visitorRuntime, false);
 
     expect(
-      (await type(visitorRuntime, visitorPiece, "draft", "visitor's"))
+      (await typeInto(visitorRuntime, visitorPiece, "draft", "visitor's"))
         .error,
     ).toBeUndefined();
-    expect((await type(ownerRuntime, ownerPiece, "draft", "owner's")).error)
+    expect((await typeInto(ownerRuntime, ownerPiece, "draft", "owner's")).error)
       .toBeUndefined();
 
     expect(ownerPiece.key("draft").get()).toBe("owner's");
@@ -232,40 +234,75 @@ describe("cfc-private-ui-write", () => {
     expect(storedReaders(visitorRuntime, visitorPiece, "draft")).toEqual([
       cfcAtom.user(visitor.did()),
     ]);
+    expect(await readAsOwner(ownerPiece, "draft")).toEqual({
+      value: "owner's",
+    });
   });
 
   it("stores what a person types into an unlabeled per-user cell with no reader clause", async () => {
     const [ownerRuntime] = runtimes as [Runtime, Runtime];
     const piece = await openPiece(ownerRuntime, true);
 
-    expect((await type(ownerRuntime, piece, "note", "a note")).error)
+    expect((await typeInto(ownerRuntime, piece, "note", "a note")).error)
       .toBeUndefined();
 
     expect(piece.key("note").get()).toBe("a note");
     expect(storedReaders(ownerRuntime, piece, "note")).toEqual([]);
   });
 
-  it("labels a shared cell for the writer alone when a handler writes a typed `Private` value into it, where the other person's read is refused", async () => {
-    // A cell the piece owns takes the label of what a handler writes into it
-    // and the write commits. The unlabeled note beside the draft is the
-    // control: the same handler over it leaves the shared cell readable.
+  describe("a handler's write of a typed `Private` value into a cell its piece made", () => {
+    // A cell a piece made is a store the runtime owns, which takes the label
+    // of what is written into it in place of refusing the write (§8.12.5, as
+    // `docs/specs/cfc-enforcement-matrix.md` arranges it under
+    // "Runtime-owned-store derived admission"). The unlabeled note beside the
+    // draft is the control: the same handler over it leaves its shared cell
+    // readable.
 
-    const [ownerRuntime, visitorRuntime] = runtimes as [Runtime, Runtime];
-    await openPiece(ownerRuntime, true);
-    const piece = await openPiece(visitorRuntime, false);
-    await type(visitorRuntime, piece, "draft", "a secret");
-    await type(visitorRuntime, piece, "note", "a note");
+    /** The visitor's piece, with the draft and the note typed and posted. */
+    const posted = async () => {
+      const [ownerRuntime, visitorRuntime] = runtimes as [Runtime, Runtime];
+      await openPiece(ownerRuntime, true);
+      const piece = await openPiece(visitorRuntime, false);
+      for (
+        const [field, value] of [["draft", "a secret"], ["note", "a note"]]
+      ) {
+        expect((await typeInto(visitorRuntime, piece, field!, value!)).error)
+          .toBeUndefined();
+      }
+      await send(visitorRuntime, piece, "postNote");
+      await send(visitorRuntime, piece, "postDraft");
+      return { visitorRuntime, piece };
+    };
 
-    await send(visitorRuntime, piece, "postNote");
-    await send(visitorRuntime, piece, "postDraft");
+    it("commits, and labels the cell for the writer alone", async () => {
+      const { visitorRuntime, piece } = await posted();
 
-    expect(storedReaders(visitorRuntime, piece, "board")).toEqual([]);
-    expect(new Set(storedReaders(visitorRuntime, piece, "wall"))).toEqual(
-      new Set([cfcAtom.user(visitor.did())]),
-    );
-    expect(await readAsOwner(piece, "board")).toEqual({ value: "a note" });
-    expect(await readAsOwner(piece, "wall")).toEqual({
-      refused: expect.stringMatching(/read ceiling/),
+      expect(piece.key("wall").get()).toBe("a secret");
+      expect(new Set(storedReaders(visitorRuntime, piece, "wall"))).toEqual(
+        new Set([cfcAtom.user(visitor.did())]),
+      );
+      expect(piece.key("board").get()).toBe("a note");
+      expect(storedReaders(visitorRuntime, piece, "board")).toEqual([]);
+    });
+
+    it("refuses the other person's read of the cell, and not of the control", async () => {
+      const { piece } = await posted();
+
+      expect(await readAsOwner(piece, "board")).toEqual({ value: "a note" });
+      expect(await readAsOwner(piece, "wall")).toEqual({
+        refused: expect.stringMatching(/read ceiling/),
+      });
+    });
+
+    it("still refuses the other person's read after an unlabeled value is written over it", async () => {
+      const { visitorRuntime, piece } = await posted();
+
+      await send(visitorRuntime, piece, "overwrite");
+
+      expect(piece.key("wall").get()).toBe("a note");
+      expect(await readAsOwner(piece, "wall")).toEqual({
+        refused: expect.stringMatching(/read ceiling/),
+      });
     });
   });
 });
