@@ -150,13 +150,18 @@ export const LibraryView = pattern<LibraryViewInput, ViewOutput>(
                   </p>
                   {books.length === 0
                     ? <p>Your shelf is waiting for its first book.</p>
-                    : null}
-                  {books.map((book) => (
-                    <cf-vstack gap="1">
-                      <strong>{book.title}</strong>
-                      <span>{book.author}</span>
-                    </cf-vstack>
-                  ))}
+                    : (
+                      <cf-shelf>
+                        <cf-vstack gap="3">
+                          {books.map((book) => (
+                            <cf-vstack gap="1">
+                              <strong>{book.title}</strong>
+                              <span>{book.author}</span>
+                            </cf-vstack>
+                          ))}
+                        </cf-vstack>
+                      </cf-shelf>
+                    )}
                   <cf-input
                     id="library-title"
                     aria-label="Book title"
@@ -180,9 +185,14 @@ export const LibraryView = pattern<LibraryViewInput, ViewOutput>(
               <cf-card>
                 <cf-vstack gap="3">
                   <cf-heading level={2}>Favorite authors</cf-heading>
-                  <cf-hstack gap="2" wrap>
-                    {favoriteAuthors.map((name) => <cf-chip>{name}</cf-chip>)}
-                  </cf-hstack>
+                  {favoriteAuthors.length === 0 ? null : (
+                    <cf-shelf>
+                      <cf-hstack gap="2" wrap>
+                        {favoriteAuthors.map((name) => <cf-chip>{name}
+                        </cf-chip>)}
+                      </cf-hstack>
+                    </cf-shelf>
+                  )}
                   <cf-input
                     id="favorite-author"
                     aria-label="Favorite author"
