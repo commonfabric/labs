@@ -9,6 +9,7 @@ import {
   navigateTo,
   pattern,
   type PerUser,
+  type Private,
   type Stream,
   UI,
   type VNode,
@@ -21,7 +22,6 @@ import Invitation, {
   type LibrarySlot,
   type SharedInvitationOutput,
 } from "../shared-invitation.tsx";
-import { type ReaderPrivate } from "../privacy.tsx";
 import { LibraryView, type Profile } from "../views.tsx";
 
 /** The shelf combines agent suggestions with the reader's own additions. */
@@ -73,8 +73,8 @@ const openInvitation = handler<void, { invitation: SharedInvitationOutput }>(
 export default pattern<Record<string, never>, LibraryOutput>(() => {
   const profile = wish<Cell<Profile>>({ query: "#profile" });
   const seed = SeedLibrary.asScope("user")({});
-  const addedBooks = new Writable.perUser<ReaderPrivate<Book[]>>([]);
-  const addedAuthors = new Writable.perUser<ReaderPrivate<string[]>>([]);
+  const addedBooks = new Writable.perUser<Private<Book[]>>([]);
+  const addedAuthors = new Writable.perUser<Private<string[]>>([]);
   const invitations = new Writable.perUser<PreviousInvitationOutput[]>([]);
   const invitationReady = new Writable.perUser(false);
   const publishedLibrary = new Writable.perSpace<LibrarySlot>({});
