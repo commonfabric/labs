@@ -845,6 +845,35 @@ export class WorkerReconciler {
     this.#scheduleFlush();
   }
 
+  /**
+   * Whether the read of `cell` that consumed `read` took in text a stored
+   * view node holds among its own children: `cell` is a slot under a
+   * `children` list, and every payload read was of that slot itself, so no
+   * reference led the read to another place.
+   */
+  #isInlineViewText(
+    cell: Cell<unknown>,
+    read: SinkConsumedLabel | undefined,
+  ): boolean {
+    if (read === undefined) return false;
+    try {
+      const { space, id, scope, path } = cell.getAsNormalizedFullLink();
+      const children = path.lastIndexOf("children");
+      const payload = read.payloadReads();
+      return children >= 0 && children < path.length - 1 &&
+        path.slice(children + 1).every((segment) => /^\d+$/.test(segment)) &&
+        payload.length > 0 &&
+        payload.every((made) =>
+          made.space === space && made.id === id &&
+          made.scope === (scope ?? "space") &&
+          made.path.length === path.length &&
+          made.path.every((segment, index) => segment === path[index])
+        );
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether `node` carries the Shelf mark, whatever its value. */
   #hasShelfMark(node: WorkerVNode): boolean {
     const props = this.#propsForRenderPolicy(node);
@@ -4834,6 +4863,10 @@ export class WorkerReconciler {
         policy,
         this.#fitSources,
         watch,
+        // A view node, text a view node holds itself, and a child that
+        // delivers nothing are markup; anything else is a value.
+        typeof resolvedChild === "object" || resolvedChild === undefined ||
+          this.#isInlineViewText(cell, consumed),
       );
       const refusedSpace = this.#refusedSpaceOf(cell);
       const outsideAudience = refusedSpace === undefined &&

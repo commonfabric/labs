@@ -2801,7 +2801,13 @@ declare namespace CFDOM {
 
 interface CFHTMLElement extends CFDOM.HTMLElement {}
 // Extend this to add attributes to only the CF elements.
-interface CFHTMLAttributes<T> extends CFDOM.HTMLAttributes<T> {}
+interface CFHTMLAttributes<T> extends CFDOM.HTMLAttributes<T> {
+  /**
+   * Marks one element as a Shelf of its own: its props and bindings, and what
+   * renders inside it, show only what its viewer alone can read.
+   */
+  "shelfMark"?: boolean;
+}
 
 // Theme typing for cf-theme
 type CFColorToken = string | {
@@ -2953,6 +2959,7 @@ interface CFRenderElement extends CFHTMLElement {}
 interface CFCFCAuthorshipElement extends CFHTMLElement {}
 interface CFCFCLabelElement extends CFHTMLElement {}
 interface CFCFCRenderBoundaryElement extends CFHTMLElement {}
+interface CFShelfElement extends CFHTMLElement {}
 interface CFDragSourceElement extends CFHTMLElement {}
 interface CFDropZoneElement extends CFHTMLElement {}
 interface CFChatMessageElement extends CFHTMLElement {}
@@ -5362,6 +5369,10 @@ declare global {
       "cf-cfc-label": CFDOM.DetailedHTMLProps<
         CFCFCLabelAttributes<CFCFCLabelElement>,
         CFCFCLabelElement
+      >;
+      "cf-shelf": CFDOM.DetailedHTMLProps<
+        CFHTMLAttributes<CFShelfElement>,
+        CFShelfElement
       >;
       "cf-cfc-render-boundary": CFDOM.DetailedHTMLProps<
         CFCFCRenderBoundaryAttributes<CFCFCRenderBoundaryElement>,

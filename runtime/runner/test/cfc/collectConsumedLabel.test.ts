@@ -417,6 +417,9 @@ describe("collectConsumedLabel()", () => {
     ) =>
       collectConsumedLabel(transaction([], reads, entries, [], traces))
         .payloadReads().map(({ path, covering }) => ({ path, covering }));
+    const labeled = (reads: readonly IReadActivity[], entries: FabricValue) =>
+      collectConsumedLabel(transaction([], reads, entries)).payloadReads()
+        .map((read) => read.labeled);
 
     it("reports a read of a document with no label entry, covered by nothing", () => {
       expect(covering([read(["value", "title"])], [])).toEqual([
@@ -448,6 +451,19 @@ describe("collectConsumedLabel()", () => {
 
       expect(result.confidentiality).toEqual(["note"]);
       expect(result.payloadReads()).toMatchObject([{ path: [], covering: [] }]);
+    });
+
+    it("reports whether any entry labels what a read could have taken in", () => {
+      const entries = [{
+        path: ["note"],
+        label: { confidentiality: ["note"] },
+      }];
+
+      expect(labeled([
+        read(["value"]),
+        read(["value", "note", "body"]),
+        read(["value", "title"]),
+      ], entries)).toEqual([true, true, false]);
     });
 
     it("leaves out a link-resolution probe, a read of a document's own member, and a read of a content-addressed document", () => {

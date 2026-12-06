@@ -8,9 +8,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 /**
  * Tags the renderer in `runtime/html` acts on itself, which no component
- * defines: a render boundary only scopes what its subtree may show.
+ * defines: a render boundary and a Shelf only scope what their subtrees may
+ * show.
  */
-const RENDERER_TAGS = new Set(["cf-cfc-render-boundary"]);
+const RENDERER_TAGS = new Set(["cf-cfc-render-boundary", "cf-shelf"]);
 
 /** The `cf-` tags that the JSX typing lets a pattern write for a component. */
 async function declaredTags(): Promise<string[]> {

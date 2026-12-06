@@ -143,10 +143,19 @@ export function admitsEverything(policy: RenderPolicy): boolean {
  * naming the viewer for each of the space's readers. Reads that reported no
  * labels refuse, and so does a value behind which no payload was read, since
  * nothing then says who can read it.
+ *
+ * `markup` says the reads delivered a part of the view itself: a view node,
+ * or text stored in one. A pattern's view is stored in documents its setup
+ * writes, which carry no label, so a read of markup that no stored entry
+ * labels is admitted as the pattern's own source. A read of markup that an
+ * entry does label, as the output of a computation over labeled data is, is
+ * held to the audience like any other. What this leaves open is a pattern
+ * that copies an unlabeled value into its markup as literal content.
  */
 export function audienceRefusal(
   reads: readonly (SinkConsumedLabel | undefined)[],
   policy: RenderPolicy,
+  markup = false,
 ): RenderLabelSummary | undefined {
   const audience = policy.privateAudience;
   if (audience === undefined) return undefined;
@@ -158,7 +167,8 @@ export function audienceRefusal(
   if (
     payload.length > 0 &&
     payload.every((read) =>
-      confidentialityWithinAudience(read.covering, audience)
+      confidentialityWithinAudience(read.covering, audience) ||
+      markup && !read.labeled
     )
   ) {
     return undefined;
@@ -194,9 +204,10 @@ export function readRefusal(
   policy: RenderPolicy,
   sources: DisplayFitSources,
   watch?: FitWatch,
+  markup = false,
 ): RenderLabelSummary | undefined {
   if (admitsEverything(policy)) return undefined;
-  const outside = audienceRefusal(reads, policy);
+  const outside = audienceRefusal(reads, policy, markup);
   if (outside !== undefined) return outside;
   const confidentiality = reads.flatMap((read) =>
     read?.confidentiality ?? [CFC_LABEL_READ_FAILED_ATOM]

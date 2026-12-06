@@ -12492,12 +12492,20 @@ export type ConsumedPayloadRead = {
   readonly path: ValuePath;
 
   /**
-   * The confidentiality of each stored entry at or above `path` that a read
-   * of the value there consumes. These are the clauses that hold for the
-   * whole of what the read took in; an entry below `path` labels a part of
-   * it, and is not among them. Empty where nothing stored covers the read.
+   * The confidentiality of each stored entry at `path`, and of each entry
+   * above it that applies below its own path. These are the clauses that
+   * hold for the whole of what the read took in; an entry below `path` labels
+   * a part of it, and is not among them. Empty where nothing stored covers
+   * the read.
    */
   readonly covering: readonly CfcConfClause[];
+
+  /**
+   * Whether any stored entry labels something the read could have taken in:
+   * one at or above `path`, or one below it. Where this is false, nothing
+   * stored says anything about who may read what was read.
+   */
+  readonly labeled: boolean;
 };
 
 /**
@@ -12821,17 +12829,20 @@ const collectConsumedLabelImpl = (
         id: read.id,
         scope: normalizeCellScope(read.scope),
         path,
+        labeled: entries.some((entry) =>
+          isPrefix(entry.path, path) || isPrefix(path, entry.path)
+        ),
         covering: uniqueCfcAtoms(
           entries.flatMap((entry) =>
             isPrefix(entry.path, path) &&
-              !appliesAtItsPathOnly(
-                entry,
-                isRuntimeMintedTemplate({
-                  origin: entry.origin,
-                  path: entry.path,
-                }),
-              ) &&
-              readConsumesEntry("value", entry)
+              (entry.path.length === path.length ||
+                !appliesAtItsPathOnly(
+                  entry,
+                  isRuntimeMintedTemplate({
+                    origin: entry.origin,
+                    path: entry.path,
+                  }),
+                ))
               ? [...(entry.label.confidentiality ?? [])]
               : []
           ),
