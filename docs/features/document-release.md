@@ -68,6 +68,16 @@ A replica keeps a document while any of these holds:
   requirement is in
   [`../specs/server-side-execution/speculation.md`](../specs/server-side-execution/speculation.md),
   section 4).
+- The runtime watches it on its own account for as long as the space is open
+  (`IStorageProvider.syncWhileOpen()`). Under server execution the
+  client-effect channel watches its session's effects document in every space
+  the runtime opens this way (`EffectsChannel` in
+  `runtime/runner/src/speculation/effects-channel.ts`). The channel reads the
+  document from the replica directly, so no action and no cell holds it, and
+  the memory server delivers a navigation intent only to a session whose
+  watches reach that document
+  ([`../specs/server-side-execution/protocol.md`](../specs/server-side-execution/protocol.md),
+  sections 3 and 5).
 
 A release pass also keeps the watches rooted at a document that was loaded, or
 read through the replica, since the previous pass began. A value read lazily,
@@ -231,8 +241,8 @@ uses any more: it closes the space's session and drops its provider
 A space is in use while any of these holds:
 
 - Its replica keeps a document, for any of the reasons in "What keeps a
-  document", or for a holder of one the server retracted, or still watches
-  one.
+  document" but the last, or for a holder of one the server retracted, or
+  still watches one. The two subscriptions below are the exception.
 - A hold token for one of its documents is still reachable
   (`IStorageManager.holdDocument()`), whether or not the document is loaded.
 - A write to it is pending: a commit that has not settled, or an event append
@@ -259,12 +269,29 @@ Two subscriptions the runtime makes for itself are not uses: the replica's
 watch of the space's access list (`SpaceReplica.#watchAccessList()`), and the
 client-effect channel's subscription to the space's effects document
 (`EffectsChannel`). Each exists because the space is open, so counting it
-would keep every opened space open. Releasing the space ends both.
+would keep every opened space open. A release pass keeps both while the space
+stays open, and releasing the space ends both. A write to either document
+that has not settled is a use, as a pending write to any document is. The
+effects document is no use either while the replica keeps it after the server
+retracted it.
 
 A pass releases no space while a commit spanning several spaces is still
 applying.
 
-Releasing a space closes its session, and then the session's connection
+Releasing a space first removes from its session the watches the replica
+still has, which are the two the runtime makes for itself
+(`SpaceReplica.removeWatchesForRelease()`). The memory server remembers what
+it delivered to a session for as long as the session can be resumed, and the
+replica that resumes this one holds nothing, so a watch left in place would
+bring that replica only the document's later changes. With the watches
+removed, the reopened space's own watch of each loads the document as the
+server holds it, an effects document with an intent stored while the space
+was released among them. Where the session's connection is not connected, or
+its server does not advertise `watchRemoveV1`, the watches stay and the
+reopened replica receives each such document when it next changes. Closing
+the storage manager does not wait for the server's answer to the removal.
+
+Releasing a space then closes its session, and then the session's connection
 when the session has one of its own; a shared connection stays open for its
 other sessions. The close is a `session.close` where the server advertises
 `sessionClose`, which ends the session's client demand there at once. A

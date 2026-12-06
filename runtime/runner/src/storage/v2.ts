@@ -1988,6 +1988,13 @@ export class StorageManager implements IStorageManager {
   readonly #releasingSessions = new Map<MemorySpace, Promise<void>>();
 
   /**
+   * The provider of each space in `#releasingSessions`, which closing this
+   * manager destroys at once, so that the close does not wait for a server
+   * to answer the release's removal of watches.
+   */
+  readonly #releasingProviders = new Map<MemorySpace, Provider>();
+
+  /**
    * The session each released space left, which the next session opened
    * there resumes: the server keeps a closed session resumable for a while,
    * and refuses to open its id again without its token.
@@ -3344,7 +3351,7 @@ export class StorageManager implements IStorageManager {
       // The providers have ended their sessions, and so have the spaces
       // released before, so whatever connection the factory kept open for
       // them has nothing left on it.
-      await Promise.allSettled([...this.#releasingSessions.values()]);
+      await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
       this.#schemaRegistryLease = undefined;
@@ -3370,6 +3377,21 @@ export class StorageManager implements IStorageManager {
     );
   }
 
+  /**
+   * Helper for `close()` and `closeNow()`, which resolves once the session of
+   * each space still being released has closed. It destroys each such
+   * provider first: a release that is waiting for a server to answer its
+   * removal of watches then ends with the replica's close.
+   */
+  async #finishReleases(): Promise<void> {
+    await Promise.allSettled(
+      [...this.#releasingProviders.values()].map((provider) =>
+        provider.destroy()
+      ),
+    );
+    await Promise.allSettled([...this.#releasingSessions.values()]);
+  }
+
   async closeNow(): Promise<void> {
     this.#forgetFollowUps();
     this.#detachedSessionResumes.clear();
@@ -3393,7 +3415,7 @@ export class StorageManager implements IStorageManager {
       this.#dataURISyncs.clear();
       this.#sessionId = crypto.randomUUID();
     } finally {
-      await Promise.allSettled([...this.#releasingSessions.values()]);
+      await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
       this.#schemaRegistryLease = undefined;
@@ -3862,7 +3884,7 @@ export class StorageManager implements IStorageManager {
       this.#forgetSpace(space);
       const released = provider.replica.releasedSession();
       if (released !== undefined) this.#releasedSessions.set(space, released);
-      const closing = provider.destroy().catch((error) => {
+      const closing = provider.release().catch((error) => {
         logger.warn("release-space-failed", () => [
           `closing the session of the released space ${space}:`,
           error,
@@ -3870,9 +3892,11 @@ export class StorageManager implements IStorageManager {
       }).finally(() => {
         if (this.#releasingSessions.get(space) === closing) {
           this.#releasingSessions.delete(space);
+          this.#releasingProviders.delete(space);
         }
       });
       this.#releasingSessions.set(space, closing);
+      this.#releasingProviders.set(space, provider);
       for (const observer of [...this.#spacesReleasedObservers]) {
         try {
           observer(space);
@@ -5307,6 +5331,14 @@ type SpaceReplicaOptions = Omit<ProviderOptions, "createSession"> & {
   watchDocument: (
     address: LocalDocAddress,
   ) => Promise<Result<Unit, Error>>;
+
+  /**
+   * The documents the replica's owner watches for as long as the space is
+   * open (`Provider.syncWhileOpen()`). The replica keeps each through its
+   * release passes and counts none as a use of the space. Absent: there are
+   * none.
+   */
+  keptWhileOpen?: () => Iterable<LocalDocAddress>;
 };
 
 /**
@@ -5394,6 +5426,12 @@ class Provider
     Map<SchemaPathSelector, ProviderSyncRequest>
   >();
 
+  /**
+   * Documents `syncWhileOpen()` loaded, keyed as `#syncRequests` is. They
+   * belong to the provider, so a replacement replica keeps them too.
+   */
+  #keptWhileOpen = new Map<string, LocalDocAddress>();
+
   #destroyed = false;
 
   /** The retry `retryAccess()` last started, which the next one waits for. */
@@ -5438,6 +5476,7 @@ class Provider
           address.scope,
           address.scopeKey,
         ),
+      keptWhileOpen: () => this.#keptWhileOpen.values(),
       // Observers belong to the provider, so a replacement replica's session
       // reports to the same ones.
       onServerSeq: (serverSeq) => {
@@ -5503,6 +5542,21 @@ class Provider
     ) as Promise<
       Result<Unit, Error>
     >;
+  }
+
+  /** @inheritDoc */
+  syncWhileOpen(
+    uri: URI,
+    selector?: SchemaPathSelector,
+    scope?: CellScope,
+  ): Promise<Result<Unit, Error>> {
+    // Recorded before the load, so a release pass that runs while the load
+    // is on its way already keeps the document.
+    this.#keptWhileOpen.set(docKey(uri, normalizeCellScope(scope)), {
+      id: uri,
+      scope,
+    });
+    return this.sync(uri, selector, scope);
   }
 
   /** See {@link SpaceReplica.unexaminedAbsences}. */
@@ -6043,6 +6097,18 @@ class Provider
     return this.replica.sinkDocument(uri, callback);
   }
 
+  /**
+   * Like `destroy()`, for a space a release pass releases: first removes the
+   * watches the replica still has from its session
+   * (`SpaceReplica.removeWatchesForRelease()`), so that the replica that
+   * resumes the session loads what it watches.
+   */
+  async release(): Promise<void> {
+    if (this.#destroyed) return;
+    await this.replica.removeWatchesForRelease();
+    await this.destroy();
+  }
+
   async destroy(): Promise<void> {
     if (this.#destroyed) {
       return;
@@ -6485,6 +6551,7 @@ export class SpaceReplica
     | ((roots: readonly WatchAddress[]) => void)
     | undefined;
   readonly #watchDocument: SpaceReplicaOptions["watchDocument"];
+  readonly #keptWhileOpen: () => Iterable<LocalDocAddress>;
 
   /** The store read-through this replica serves misses from (see
    * ProviderOptions.storeReadThrough). */
@@ -6826,6 +6893,7 @@ export class SpaceReplica
     this.#onDocumentsDropped = options.onDocumentsDropped;
     this.#onWatchesReleased = options.onWatchesReleased;
     this.#watchDocument = options.watchDocument;
+    this.#keptWhileOpen = options.keptWhileOpen ?? (() => []);
     // Eager queue init (LT9; verdict blocker, 2026-08-12): a dead
     // predecessor replica's intents in the manager-shared store must
     // discharge WITHOUT waiting for a fresh fire. The constructor's
@@ -9171,12 +9239,24 @@ export class SpaceReplica
 
   /**
    * Whether the replica keeps the document at `address`: a local write to it
-   * is pending, a sink is registered on it, or something in the runtime
-   * reads it.
+   * is pending, a sink is registered on it, something in the runtime reads
+   * it, or the replica's owner watches it for as long as the space is open.
    */
   #holds(address: LocalDocAddress, key = this.#docKeyOf(address)): boolean {
     return (this.#docs.get(key)?.pending.length ?? 0) > 0 ||
-      this.#sinks.has(key) || this.#isRead(address);
+      this.#sinks.has(key) || this.#isRead(address) ||
+      this.#isKeptWhileOpen(key);
+  }
+
+  /**
+   * Whether `key` is that of a document `SpaceReplicaOptions.keptWhileOpen`
+   * names.
+   */
+  #isKeptWhileOpen(key: string): boolean {
+    for (const address of this.#keptWhileOpen()) {
+      if (this.#docKeyOf(address) === key) return true;
+    }
+    return false;
   }
 
   /**
@@ -9186,22 +9266,40 @@ export class SpaceReplica
    * is under way, nothing subscribes through it, and its session is neither
    * being opened nor refused. The watch of the space's access list that a
    * gated replica keeps for itself, and the access list it keeps loaded, do
-   * not count. Only a provider not yet destroyed asks, so the replica it
-   * asks has not closed.
+   * not count, and neither do the documents its owner watches for as long as
+   * the space is open (`SpaceReplicaOptions.keptWhileOpen`), unless a write
+   * to one is pending. Only a provider not yet destroyed asks, so the
+   * replica it asks has not closed.
    */
   isUnused(): boolean {
-    const own = this.#accessListWatch === undefined
+    const accessList = this.#accessListWatch === undefined
       ? undefined
       : docKey(aclDocId(this.#space) as URI, "space");
-    const onlyOwn = (keys: Iterable<string>): boolean => {
-      for (const key of keys) if (key !== own) return false;
+    const kept = new Set<string>();
+    for (const address of this.#keptWhileOpen()) {
+      kept.add(this.#docKeyOf(address));
+    }
+    const own = new Set(kept);
+    if (accessList !== undefined) own.add(accessList);
+    const only = (among: Set<string>, keys: Iterable<string>): boolean => {
+      for (const key of keys) if (!among.has(key)) return false;
       return true;
     };
-    const ownSinks = own === undefined ? 0 : this.#sinks.get(own)?.size ?? 0;
-    return onlyOwn(this.#docs.keys()) &&
-      (own === undefined || (this.#docs.get(own)?.pending.length ?? 0) === 0) &&
+    const onlyOwn = (keys: Iterable<string>) => only(own, keys);
+    // A document kept while the space is open is always held, so one the
+    // server retracted stays recorded as held for as long as the space is
+    // open, and does not keep it open.
+    const onlyKept = (keys: Iterable<string>) => only(kept, keys);
+    const ownSinks = accessList === undefined
+      ? 0
+      : this.#sinks.get(accessList)?.size ?? 0;
+    const ownWritePending = [...own].some((key) =>
+      (this.#docs.get(key)?.pending.length ?? 0) > 0
+    );
+    return onlyOwn(this.#docs.keys()) && !ownWritePending &&
       onlyOwn(this.#rootWatches.keys()) && onlyOwn(this.#delivered.keys()) &&
-      this.#owedWatches.size === 0 && this.#retractedHeld.size === 0 &&
+      onlyKept(this.#owedWatches.keys()) &&
+      onlyKept(this.#retractedHeld.keys()) &&
       this.#quarantined.size === 0 && this.#sinkCount === ownSinks &&
       this.#operationSinks.size === 0 && this.#syncTasks.size === 0 &&
       this.#syncPromises.size === 0 && this.#commitPromises.size === 0 &&
@@ -9392,6 +9490,45 @@ export class SpaceReplica
       return { released: [], deferred };
     }
     return { released: roots, deferred };
+  }
+
+  /**
+   * Removes from the session every watch this replica still has, ahead of
+   * the close that releases its space. A replica nothing uses has only the
+   * watches it keeps for itself, the access list's and those of
+   * `SpaceReplicaOptions.keptWhileOpen`, which no release pass removes. The
+   * server remembers what it delivered to a session for as long as the
+   * session can be resumed, and the replica that resumes this one starts
+   * with nothing, so a watch left in place would bring that replica only
+   * the document's later changes. Where the session's connection is not
+   * connected, or its server cannot remove a watch by id (`watchRemoveV1`),
+   * the watches stay, and the resuming replica receives each such document
+   * when it next changes. A removal whose answer has not arrived ends, as a
+   * failed one, when the replica closes.
+   */
+  async removeWatchesForRelease(): Promise<void> {
+    const session = this.#sessionSession;
+    const watchIds = [...this.#rootWatches.values()].flatMap((root) => [
+      ...root.watches.keys(),
+    ]);
+    if (
+      session === undefined || watchIds.length === 0 ||
+      this.#sessionClient?.connectionState !== "connected" ||
+      this.#sessionClient.serverFlags?.watchRemoveV1 !== true
+    ) {
+      return;
+    }
+    try {
+      // The answer is not applied: the replica closes next, and its
+      // documents go with it.
+      await session.watchRemoveSync(watchIds);
+    } catch (error) {
+      if (this.#closed) return;
+      logger.warn("release-space-watches-failed", () => [
+        `failed to remove the watches of the released space ${this.#space}:`,
+        error,
+      ]);
+    }
   }
 
   /**
