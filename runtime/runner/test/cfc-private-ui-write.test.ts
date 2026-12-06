@@ -217,8 +217,10 @@ describe("cfc-private-ui-write", () => {
     const ownerPiece = await openPiece(ownerRuntime, true);
     const visitorPiece = await openPiece(visitorRuntime, false);
 
-    expect((await type(visitorRuntime, visitorPiece, "draft", "visitor's"))
-      .error).toBeUndefined();
+    expect(
+      (await type(visitorRuntime, visitorPiece, "draft", "visitor's"))
+        .error,
+    ).toBeUndefined();
     expect((await type(ownerRuntime, ownerPiece, "draft", "owner's")).error)
       .toBeUndefined();
 

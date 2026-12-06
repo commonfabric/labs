@@ -548,6 +548,43 @@ Plain `new Writable(...)` inherits the containing pattern or factory scope. Use
 the scoped constructors when the local cell must have a specific sharing
 boundary.
 
+## Private State
+
+A scope is an address, not a label: `PerUser<T>` selects whose instance a read
+or write reaches, and a handler may copy what it reads there into shared state.
+For a value its person would not want anyone else to see, construct the cell
+as `Private<T>`, which is `PerUser<T>` labeled for that person alone:
+
+```ts
+// Shown inside a pattern body.
+const allergies = new Writable.perUser<Private<string>>("");
+```
+
+What a person types into a control bound to that cell is stored in their own
+instance, readable by them alone. The label follows the value. A value a
+`computed()` or a handler makes from it carries it too, so under the default
+`enforce-strict` mode a shared cell that a handler writes such a value into
+becomes readable by the writer alone, and everyone else sees it blocked. A
+private value reaches other people only through a release the person agrees
+to, never through a plain write.
+
+Declare the label where the cell is constructed, and name the cell by its
+scope alone in handler state and in the pattern's result type:
+
+```ts
+// Shown at module scope.
+const clear = handler<void, { allergies: PerUser<Writable<string>> }>(
+  (_, { allergies }) => allergies.set(""),
+);
+```
+
+A result field typed `Private<T>` puts the label on the piece's shared result
+document as well, naming whoever created the piece, and every other person's
+read through that field then carries the creator's label.
+
+Use `Private<T>` for what a person would be upset to see leak. A chat
+composer whose text a send handler posts stays unlabeled `PerUser<T>`.
+
 ## Authorization And Admin Roles
 
 Scopes decide which data instance a user sees. They do not decide who may write
@@ -1079,6 +1116,7 @@ See:
 
 - Shared canonical data is `PerSpace<T>`.
 - User-owned durable data is `PerUser<T>`.
+- State a person would not want others to see is constructed as `Private<T>`.
 - Tab/session-local UI state is `PerSession<T>`.
 - Handlers use scoped `Writable` aliases when they need stable cell handles.
 - The pattern does not store user ids or session ids to fake isolation.

@@ -150,6 +150,13 @@ interface MultiUserUiState {
 }
 ```
 
+A scope selects an instance and labels nothing. State a person would not want
+anyone else to see is constructed as `Private<T>`
+(`new Writable.perUser<Private<string>>("")`), which labels it for that person
+alone; `docs/common/patterns/multi-user-patterns.md`, "Private State", says
+where the label is declared and what a write of such a value into shared state
+does.
+
 Use ordinary data-shaped inputs when the public API should stay simple. Use
 `Writable` cell aliases inside the scope wrapper when handlers need stable cell
 handles for `.key(...)`, `.equals(...)`, or per-item bindings.
