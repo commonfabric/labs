@@ -1316,28 +1316,39 @@ repository.
 
 §8.10.6 gives a display sink one audience, the acting user, and a ceiling the
 consumed labels have to fit after exchange-rule evaluation. It has no display
-region that declares an audience of its own and admits only what no one
-outside it can read.
+region that declares an audience of its own and admits only a stored value no
+one outside it can read.
 
 **What the runtime does.** Inside a Shelf (`cf-shelf`, or an element carrying
 `shelfMark`) the render worker fits, before the exchange rules and the ceiling,
 each payload read behind a value against the viewer's `User` atoms:
 `audienceRefusal()` in `runtime/html/src/worker/display-fit.ts`, over the reads
-`collectConsumedLabel()` reports in `payloadReads()`.
+`collectConsumedLabel()` reports in `payloadReads()`
+(`runtime/runner/src/cfc/prepare.ts`).
 [`cfc-render-boundary-composition.md`](cfc-render-boundary-composition.md),
-"Shelf audience", states the fit, the reads it leaves out, and how it treats a
-view's own markup.
+"Shelf audience", states the fit, the four kinds of read it leaves out, and
+how it treats a view's own markup.
 
 **Direction.** It refuses more than the pinned text and admits nothing the
 pinned text refuses: the ceiling fit of §8.10.6 runs after it, unchanged, and a
 display with no Shelf decides as before. It reads labels the render already
-reads and persists nothing. The deciding site carries the request's
-`SPEC-PENDING` marker and runs at the `enforce-strict` default, as step 4 of
-the correspondence procedure allows for a fail-closed rule.
+reads and persists nothing. The one `SPEC-PENDING` marker, at the fit, stands
+for the whole of the rule: the fit, the reads `payloadReads()` leaves out, and
+the markup admission. Each of those can make a Shelf show more than a stricter
+reading would, and none can make any display show what the ceiling refuses.
+It runs at the `enforce-strict` default, as step 4 of the correspondence
+procedure allows for a fail-closed rule.
 
-**What the fit does not establish.** A view node that no stored entry labels is
-admitted as the pattern's own markup, so a pattern that copies an unlabeled
-value into its markup shows it inside a Shelf. The fit is over the display
-alone: it says nothing of a value's other routes out, which the sink ceilings
-and the store's read rules decide.
+**What the fit does not establish.**
 
+- A view node that no stored entry labels is admitted as the pattern's own
+  markup, so a pattern that copies an unlabeled value into its markup shows it
+  inside a Shelf. With `cfcFlowLabels` below `persist`, a computation over
+  labeled data stores no label on the view node it returns, and that copy is
+  admitted too.
+- The fit is over the stored value shown. A value made from a private input
+  and a shared one is stored under the private input's clause and fits.
+- The fit is over the display alone: it says nothing of a value's other routes
+  out, which the sink ceilings and the store's read rules decide.
+- The audience is read from the root ceiling. A host that configures no
+  ceiling gets a Shelf that shows only markup.

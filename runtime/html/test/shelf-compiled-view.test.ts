@@ -148,7 +148,7 @@ describe("shelf-compiled-view", () => {
     }
   };
 
-  it("renders a Shelf's markup, private values and what is computed from them, and blocks a shared value there", async () => {
+  it("renders a Shelf's markup, private values and values computed from one, a shared input among them, and blocks a shared value there", async () => {
     const held = await rendered();
 
     expect(held).toContainEqual(["b", "Notes"]);

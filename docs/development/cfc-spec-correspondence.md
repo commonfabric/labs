@@ -487,6 +487,18 @@ until the next regeneration after the ruling. @danfuzz authorized landing this
 ahead of the ruling, without a flag, on 2026-11-14. The conformance statement's
 §9 records the gap.
 
+The Shelf's audience fit at a display (§8.10.6) runs ahead of a ruling. Inside
+a `cf-shelf`, or an element carrying `shelfMark`, the render worker shows a
+value only when each payload read behind it is covered by a stored clause that
+admits no reader but the viewer, fitted before the exchange rules. The pinned
+text has no display region that declares an audience. The rule is fail-closed
+against it: the ceiling fit runs afterwards unchanged, a display with no Shelf
+decides as before, and nothing is persisted, so it runs at the strict default
+under one `SPEC-PENDING` marker, at `audienceRefusal()` in
+`runtime/html/src/worker/display-fit.ts`. That marker also stands for the reads
+`payloadReads()` in `cfc/prepare.ts` leaves out of the fit and for the markup
+admission. The conformance statement's §13 records the gap.
+
 The owner release by intent (§8.12.7 route 2d) implements
 [specs#90](https://github.com/commonfabric/specs/pull/90) ahead of its ruling.
 A space's owner, on a request they sign and the store verifies, removes named

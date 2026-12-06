@@ -314,21 +314,29 @@ element one, its own props and bindings included
 (`#childRenderPolicyForNode`, `#ownRenderPolicyForNode`). Inside a Shelf the
 render policy carries an audience, `RenderPolicy.privateAudience`, beside the
 ceiling. The ceiling asks whether this viewer may see a value. The audience
-asks whether anyone else may, which the ceiling cannot: it admits a value with
-no label, a clause of alternatives one of which names the viewer, and a space
-the viewer reads.
+asks whether the stored value shown is one that anyone else may read, which
+the ceiling cannot: it admits a value with no label, a clause of alternatives
+one of which names the viewer, and a space the viewer reads.
+
+The statement is about the stored value that is shown, not about what it was
+made from. A value a computation makes from a private input and a shared one
+is stored under the private input's clause, and renders inside a Shelf: the
+shared input is still readable by its readers, and the value made from it is
+not.
 
 The specification gives a display one audience, the acting user, and a ceiling
 to fit (§8.10.6). It has no region that declares an audience of its own. The
-fit below runs ahead of a ruling under the `SPEC-PENDING` marker in
-`audienceRefusal()` (`runtime/html/src/worker/display-fit.ts`), which
+fit below, and the choice of which reads it fits, run ahead of a ruling under
+the `SPEC-PENDING` marker in `audienceRefusal()`
+(`runtime/html/src/worker/display-fit.ts`), which
 [`cfc-conformance-statement.md`](cfc-conformance-statement.md) §13 records.
 
 **The audience.** It is the `User(<principal>)` atoms of the host's configured
 root ceiling (`viewerAudienceOf()`). The ceiling's `PersonalSpace` entry and
-its bare DID are left out. A root ceiling that names no person gives the empty
-audience, under which nothing fits. Boundary props are read statically, so a
-Shelf takes no audience from its props.
+its bare DID are left out. A root ceiling that names no person, as a host with
+the display ceiling turned off has, gives the empty audience, under which
+nothing fits. Boundary props are read statically, so a Shelf takes no audience
+from its props, and a Shelf inside a Shelf has the same audience.
 
 **The fit.** `audienceRefusal()` runs first in `readRefusal()`, before the
 exchange rules and the ceiling fit, on each read that a value reaches the page
@@ -337,58 +345,69 @@ through:
 - It fits the reads one at a time, as `collectConsumedLabel()` reports them
   in `payloadReads()`: every read of a document's payload, of a labeled
   document or not, with the confidentiality of the stored entries that cover
-  the whole of what the read took in. Each has to hold a clause whose every
-  alternative is in the audience (`confidentialityWithinAudience()`). The
-  labels a read consumed are a join, which carries the clauses of the most
-  restricted part read and is silent about a part with no label: a read of a
-  row holding an unlabeled title and a reference to a private note consumes
-  the note's clause and nothing else.
+  the whole of what the read took in and that a read of its kind consumes. A
+  read fits when one of those clauses has every alternative in the audience
+  (`confidentialityWithinAudience()`). The labels a read consumed are a join,
+  which carries the clauses of the most restricted part read and is silent
+  about a part with no label: a read of a row holding an unlabeled title and
+  a reference to a private note consumes the note's clause and nothing else.
 - It fits the clauses as stored. The exchange rules resolve a clause naming a
   space to one naming the viewer for every reader of the space, so a value
   released to a space fits the viewer's ceiling for each of them.
 - A read covered by no clause does not fit, and neither does a value behind
   which no payload was read or whose labels could not be read.
-- A read that observes a reference and none of the content is not among the
-  reads fitted: a link-resolution probe, and a read of a slot the same read
-  followed a reference out of. The content is fitted where the reference
-  leads. One private field of a row everyone shares fits; the row does not.
+- Four kinds of read are not among those fitted. A link-resolution probe, and
+  a read of a slot the same read followed a reference out of, observe a
+  reference and none of the content, which is fitted where the reference
+  leads: one private field of a row everyone shares fits, and the row does
+  not. A scheduler's dependency read and a read of a content-addressed
+  document hold no value a pattern wrote.
 - The ceiling fit runs afterwards, unchanged. A value has to pass both.
 
 **Markup.** A compiled pattern's view is stored in documents its setup writes,
 which carry no label, and each child of a view node is delivered through a
-cell. A view node, and text a view node holds among its own children, are
-fitted as markup: a read of markup that no stored entry labels, at, above or
-below its path, is admitted as the pattern's own source. A read of markup
-that an entry does label, as the output of a computation over labeled data
-is, is fitted like any other read. Text delivered through a reference, a prop
-value and a binding are never markup. What this leaves open is a pattern that
-copies an unlabeled value into its markup as literal content, as a
-computation that returns a view node built from a value it read does; the
-copy then renders inside a Shelf.
+cell. Three things a child cell delivers are fitted as markup: a view node,
+text held among the children of the view node the child was found in
+(`#isInlineViewText`), and nothing at all. A read of markup that no stored
+entry labels, at, above or below its path, is admitted as the pattern's own
+source. A read of markup that an entry does label, as the output of a
+computation over labeled data is while `cfcFlowLabels` is `persist`, is fitted
+like any other read. A list, a record, text delivered through a reference, a
+prop value and a binding are never markup, and an element whose props are a
+cell has every prop decided on its own read.
 
-**Composition.** A Shelf only narrows:
+A pattern that copies an unlabeled value into its markup as literal content,
+as a computation that returns a view node built from a value it read does,
+renders that copy inside a Shelf. Nothing stored tells such a view node from
+the markup a pattern's setup wrote.
 
-- A Shelf inside a Shelf takes the audience the two have in common
-  (`#withShelfAudience`).
+**Composition.** A Shelf only adds a refusal:
+
 - A render boundary inside a Shelf keeps the audience, whatever it
   declassifies. Declassification is a release against the ceiling and does not
   change who can read a stored value.
 - A nested render inside a Shelf is decided on everything the bound cell
   reaches (`#rootPolicyCovers` is false there), since the render mounted from
-  it starts from the root policy and carries no audience.
+  it starts from the root policy and carries no audience. A sub-piece's view is
+  stored without a label, so a nested render of one shows nothing inside a
+  Shelf.
 - A reference sink a trusted component hands to a worker operation
   (`REFERENCE_BINDING_SINKS`) is decided like any other binding inside a
   Shelf.
 - The mark reaches the page only on an element whose props are held to the
   audience: `#queueOps` drops a `shelf-mark` prop or binding for any other
-  element.
+  element. An element that gains or loses the mark is replaced, not updated
+  in place, so that the props set on it are decided again
+  (`#shelfMarkChanged`).
 
 **What a refusal shows.** A refused child is replaced by the blocked
 placeholder with the text "Not shown: this part isn't private." A refused prop
 or binding is withheld. Each Shelf above the refused value is told through its
 `blockedInside` prop, set when the first value inside it is refused and
-cleared when the last one no longer is (`#noteShelfRefusal`). The denial is
-reported as `render-shelf-audience`.
+cleared when the last one no longer is (`#noteShelfRefusal`); a view's own
+`blockedInside` prop is dropped. A value refused by the ceiling alone, or
+whose space is out of reach, is not counted. The denial is reported as
+`render-shelf-audience`.
 
 Regression guards: `test/worker-reconciler-cfc-shelf.test.ts`, and
 `test/shelf-compiled-view.test.ts` for the view a compiled pattern stores.
