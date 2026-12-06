@@ -11632,10 +11632,7 @@ const cachedDocumentForRevision = (
  * - The rebuild of a later patched revision resumes from the newest cached
  *   revision below it, so the one revision it needs is the one being
  *   retained here.
- * - A read at an older seq — a query or a `cf` read at a past seq, the
- *   currency index comparing an instance with what it held at a seq, a
- *   restore from history, a check of a handler's stale read, a child
- *   branch's read of what it inherited — takes the copy a reader still holds
+ * - A read at an older seq takes the copy a reader still holds
  *   ({@link Engine.heldDocuments}) and otherwise rebuilds the revision from
  *   its base or snapshot. What it rebuilds is cached and stays until a newer
  *   revision of the document is cached again.
