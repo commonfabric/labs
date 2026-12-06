@@ -1988,6 +1988,13 @@ export class StorageManager implements IStorageManager {
   readonly #releasingSessions = new Map<MemorySpace, Promise<void>>();
 
   /**
+   * The provider of each space in `#releasingSessions`, which closing this
+   * manager destroys at once, so that the close does not wait for a server
+   * to answer the release's removal of watches.
+   */
+  readonly #releasingProviders = new Map<MemorySpace, Provider>();
+
+  /**
    * The session each released space left, which the next session opened
    * there resumes: the server keeps a closed session resumable for a while,
    * and refuses to open its id again without its token.
@@ -3344,7 +3351,7 @@ export class StorageManager implements IStorageManager {
       // The providers have ended their sessions, and so have the spaces
       // released before, so whatever connection the factory kept open for
       // them has nothing left on it.
-      await Promise.allSettled([...this.#releasingSessions.values()]);
+      await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
       this.#schemaRegistryLease = undefined;
@@ -3370,6 +3377,21 @@ export class StorageManager implements IStorageManager {
     );
   }
 
+  /**
+   * Helper for `close()` and `closeNow()`, which resolves once the session of
+   * each space still being released has closed. It destroys each such
+   * provider first: a release that is waiting for a server to answer its
+   * removal of watches then ends with the replica's close.
+   */
+  async #finishReleases(): Promise<void> {
+    await Promise.allSettled(
+      [...this.#releasingProviders.values()].map((provider) =>
+        provider.destroy()
+      ),
+    );
+    await Promise.allSettled([...this.#releasingSessions.values()]);
+  }
+
   async closeNow(): Promise<void> {
     this.#forgetFollowUps();
     this.#detachedSessionResumes.clear();
@@ -3393,7 +3415,7 @@ export class StorageManager implements IStorageManager {
       this.#dataURISyncs.clear();
       this.#sessionId = crypto.randomUUID();
     } finally {
-      await Promise.allSettled([...this.#releasingSessions.values()]);
+      await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
       this.#schemaRegistryLease = undefined;
@@ -3870,9 +3892,11 @@ export class StorageManager implements IStorageManager {
       }).finally(() => {
         if (this.#releasingSessions.get(space) === closing) {
           this.#releasingSessions.delete(space);
+          this.#releasingProviders.delete(space);
         }
       });
       this.#releasingSessions.set(space, closing);
+      this.#releasingProviders.set(space, provider);
       for (const observer of [...this.#spacesReleasedObservers]) {
         try {
           observer(space);
@@ -9476,10 +9500,11 @@ export class SpaceReplica
    * server remembers what it delivered to a session for as long as the
    * session can be resumed, and the replica that resumes this one starts
    * with nothing, so a watch left in place would bring that replica only
-   * the document's later changes. Where the session cannot be asked, or its
-   * server cannot remove a watch by id (`watchRemoveV1`), the watches stay,
-   * and the resuming replica receives each such document when it next
-   * changes.
+   * the document's later changes. Where the session's connection is not
+   * connected, or its server cannot remove a watch by id (`watchRemoveV1`),
+   * the watches stay, and the resuming replica receives each such document
+   * when it next changes. A removal whose answer has not arrived ends, as a
+   * failed one, when the replica closes.
    */
   async removeWatchesForRelease(): Promise<void> {
     const session = this.#sessionSession;
@@ -9488,7 +9513,8 @@ export class SpaceReplica
     ]);
     if (
       session === undefined || watchIds.length === 0 ||
-      this.#sessionClient?.serverFlags?.watchRemoveV1 !== true
+      this.#sessionClient?.connectionState !== "connected" ||
+      this.#sessionClient.serverFlags?.watchRemoveV1 !== true
     ) {
       return;
     }
@@ -9497,6 +9523,7 @@ export class SpaceReplica
       // documents go with it.
       await session.watchRemoveSync(watchIds);
     } catch (error) {
+      if (this.#closed) return;
       logger.warn("release-space-watches-failed", () => [
         `failed to remove the watches of the released space ${this.#space}:`,
         error,

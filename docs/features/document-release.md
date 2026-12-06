@@ -286,9 +286,10 @@ replica that resumes this one holds nothing, so a watch left in place would
 bring that replica only the document's later changes. With the watches
 removed, the reopened space's own watch of each loads the document as the
 server holds it, an effects document with an intent stored while the space
-was released among them. Where the session cannot be asked, or its server
-does not advertise `watchRemoveV1`, the watches stay and the reopened replica
-receives each such document when it next changes.
+was released among them. Where the session's connection is not connected, or
+its server does not advertise `watchRemoveV1`, the watches stay and the
+reopened replica receives each such document when it next changes. Closing
+the storage manager does not wait for the server's answer to the removal.
 
 Releasing a space then closes its session, and then the session's connection
 when the session has one of its own; a shared connection stays open for its
