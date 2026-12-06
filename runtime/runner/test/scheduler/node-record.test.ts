@@ -250,6 +250,27 @@ describe("NodeRegistry", () => {
       });
     });
 
+    describe("notePieceInstalled()", () => {
+      it("puts the piece among the changed pieces, though no node names it", () => {
+        const nodes = new NodeRegistry();
+        nodes.trackChangedPieces();
+
+        nodes.notePieceInstalled("box");
+
+        expect(nodes.takeChangedPieces()).toEqual(["box"]);
+        expect(nodes.takeChangedPieces()).toEqual([]);
+      });
+
+      it("records nothing while changed pieces are not tracked", () => {
+        const nodes = new NodeRegistry();
+
+        nodes.notePieceInstalled("box");
+        nodes.trackChangedPieces();
+
+        expect(nodes.takeChangedPieces()).toEqual([]);
+      });
+    });
+
     describe("nodesUnderDemandRoots()", () => {
       const named = (
         name: string,

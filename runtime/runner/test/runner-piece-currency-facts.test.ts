@@ -21,6 +21,7 @@ import {
 import type { Pattern } from "../src/builder/types.ts";
 import type { Cell } from "../src/cell.ts";
 import { getDerivedInternalCell } from "../src/link-utils.ts";
+import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 import {
@@ -65,6 +66,55 @@ const PLAIN_PROGRAM = {
       "export default pattern<{ value: number }, { doubled: number }>(",
       "  ({ value }) => ({ doubled: computed(() => value * 2) }),",
       ");",
+    ].join("\n"),
+  }],
+};
+
+/** A piece with a handler and no computation. */
+const HANDLER_PROGRAM = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { handler, pattern, type Stream, Writable } from 'commonfabric';",
+      "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+      "  (event, { notes }) => { notes.push(event.text); },",
+      ");",
+      "export default pattern<",
+      "  { n?: number },",
+      "  { notes: string[]; add: Stream<{ text: string }> }",
+      ">(() => {",
+      "  const notes = new Writable<string[]>([]).for('notes');",
+      "  return { notes, add: add({ notes }) };",
+      "});",
+    ].join("\n"),
+  }],
+};
+
+/**
+ * A piece with no computation of its own that instantiates another, `inner`,
+ * which has a handler and no computation.
+ */
+const ENCLOSING_PROGRAM = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { handler, pattern, type Stream, Writable } from 'commonfabric';",
+      "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+      "  (event, { notes }) => { notes.push(event.text); },",
+      ");",
+      "const Inner = pattern<",
+      "  { n?: number },",
+      "  { notes: string[]; add: Stream<{ text: string }> }",
+      ">(() => {",
+      "  const notes = new Writable<string[]>([]).for('notes');",
+      "  return { notes, add: add({ notes }) };",
+      "});",
+      "export default pattern<",
+      "  { n?: number },",
+      "  { inner: { notes: string[] } }",
+      ">(() => ({ inner: Inner({}) }));",
     ].join("\n"),
   }],
 };
@@ -120,6 +170,127 @@ describe("Runner.pieceCurrencyFacts()", () => {
       );
     });
 
+    it("says a piece whose program registers a handler and nothing else computes nothing", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        HANDLER_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "handler piece");
+      await runtime.runSynced(result, pattern, {});
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing).toBe(
+        true,
+      );
+    });
+
+    it("says a piece whose program registers nothing computes nothing", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        OWNING_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "nodeless piece");
+      await runtime.runSynced(result, pattern, {});
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing).toBe(
+        true,
+      );
+    });
+
+    it("says a piece that only instantiates another computes nothing, and names it as enclosing that one", async () => {
+      const pattern = await runtime.patternManager.compilePattern(
+        ENCLOSING_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell<{ inner: unknown }>(
+        space,
+        "enclosing piece",
+      );
+      await runtime.runSynced(result, pattern, {});
+      const inner = result.key("inner").resolveAsCell();
+
+      expect(runtime.runner.pieceCurrencyFacts(result)).toMatchObject({
+        computesNothing: true,
+        enclosing: [],
+      });
+      expect(runtime.runner.pieceCurrencyFacts(inner)).toMatchObject({
+        computesNothing: true,
+        enclosing: [result.getAsNormalizedFullLink().id],
+      });
+    });
+
+    for (
+      const [builtin, lines] of [
+        ["ifElse", [
+          "import { ifElse, pattern } from 'commonfabric';",
+          "export default pattern<{ flag: boolean }, { out: string }>(",
+          "  ({ flag }) => ({ out: ifElse(flag, 'a', 'b') }),",
+          ");",
+        ]],
+        ["map", [
+          "import { pattern } from 'commonfabric';",
+          "export default pattern<{ names: string[] }, { out: string[] }>(",
+          "  ({ names }) => ({ out: names.map((name) => name) }),",
+          ");",
+        ]],
+        ["str", [
+          "import { pattern, str } from 'commonfabric';",
+          "export default pattern<{ name: string }, { out: string }>(",
+          "  ({ name }) => ({ out: str`hi ${name}` }),",
+          ");",
+        ]],
+      ] as const
+    ) {
+      it(`says a piece whose program registers only \`${builtin}\` computes something`, async () => {
+        const pattern = await runtime.patternManager.compilePattern(
+          {
+            main: "/main.tsx",
+            files: [{ name: "/main.tsx", contents: lines.join("\n") }],
+          },
+          { space },
+        );
+        const result = runtime.getCell(space, `${builtin} piece`);
+        await runtime.runSynced(
+          result,
+          pattern,
+          { flag: true, names: ["a"], name: "a" },
+        );
+
+        expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+          .toBe(false);
+      });
+    }
+
+    it("says a piece computes something while the program installed is not the one its pattern pointer names, and nothing once the pointer's program of handlers is installed", async () => {
+      // The pointer moves to a program of handlers alone while the piece
+      // still runs the one that computes, until the runner swaps them.
+
+      const computing = await runtime.patternManager.compilePattern(
+        PLAIN_PROGRAM,
+        { space },
+      );
+      const handling = await runtime.patternManager.compilePattern(
+        HANDLER_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "swapping piece");
+      await runtime.runSynced(result, computing, { value: 2 });
+      const ref = runtime.patternManager.getArtifactEntryRef(handling)!;
+      const tx = runtime.edit();
+      result.withTx(tx).setMetaRaw(
+        "patternIdentity",
+        { identity: ref.identity, symbol: ref.symbol },
+        rawMetaWriteAuthorization,
+      );
+      tx.commit();
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+        .toBe(false);
+      await runtime.idle();
+      await runtime.runner.patternPointerFollowed(result);
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+        .toBe(true);
+    });
+
     it("names no owned cell for a piece that owns none narrower than itself", async () => {
       const pattern = await runtime.patternManager.compilePattern(
         PLAIN_PROGRAM,
@@ -129,6 +300,8 @@ describe("Runner.pieceCurrencyFacts()", () => {
       await runtime.runSynced(result, pattern, { value: 2 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
+        computesNothing: false,
+        enclosing: [],
         followsOrigin: false,
         owned: [],
         absentAsDefault: [],
@@ -293,6 +466,8 @@ describe("Runner.pieceCurrencyFacts()", () => {
       expect(await result.pull()).toEqual({ doubled: 6 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
+        computesNothing: false,
+        enclosing: [],
         followsOrigin: false,
         owned: [],
         absentAsDefault: [],
