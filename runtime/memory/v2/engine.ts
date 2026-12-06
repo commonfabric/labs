@@ -1380,6 +1380,29 @@ export type DocumentCacheEntry = {
   weight: number;
 };
 
+/**
+ * One stored revision of a document, as the document cache addresses it: the
+ * key it is cached under, and where it sits in its document's history.
+ */
+export type DocumentRevision = {
+  /** The cache key, from {@link documentCacheKey}. */
+  key: string;
+
+  /** The document this is a revision of: its branch, id and scope key. */
+  address: string;
+
+  /** The commit that wrote the revision. */
+  seq: number;
+
+  /** The revision's operation within that commit. */
+  opIndex: number;
+};
+
+/** A {@link DocumentCacheEntry} the cache holds, with the revision it is. */
+export type CachedDocument = DocumentCacheEntry & {
+  revision: DocumentRevision;
+};
+
 /** One engine's lifetime counters: the document cache's own events, and the
  * replay a rebuild pays where the cache did not shorten it. */
 export type DocumentCacheStats = {
@@ -1394,7 +1417,14 @@ export type DocumentCacheStats = {
 
   /** Reads that decoded or rebuilt the revision. */
   misses: number;
+
+  /** Entries dropped to hold the byte budget or the entry cap, the engine's
+   * own or the coordinator's. */
   evictions: number;
+
+  /** Entries dropped because a newer revision of the same document was
+   * cached; see {@link cacheDocumentForRevision}. */
+  superseded: number;
 
   /** Rebuilds that started from a revision the cache still held, replaying
    * only the rows after it rather than the chain since the base or snapshot.
@@ -1475,12 +1505,26 @@ export type Engine = {
    * a new one. Reconstructed documents go in too, which is the larger saving:
    * a patched revision costs a base document plus every patch over it.
    *
+   * It holds the newest revision of each document it has cached, not its
+   * history: caching a revision drops every older revision of the same
+   * document (see {@link cacheDocumentForRevision}). A document that grows
+   * with every commit, such as a board that lists everything on it, would
+   * otherwise be kept once per commit until the budget evicted it.
+   *
    * Insertion order is the eviction order: a lookup that finds an entry
    * re-inserts it, so the least
    * recently read entry goes first, against the byte budget and entry cap
    * below (see DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES for the sizing).
    */
-  documentCache: Map<string, DocumentCacheEntry>;
+  documentCache: Map<string, CachedDocument>;
+
+  /**
+   * The revisions {@link Engine.documentCache} holds, by the document each is
+   * a revision of ({@link DocumentRevision.address}). Every entry the cache
+   * holds is here and nothing else is, so caching a revision finds the older
+   * revisions it supersedes without walking the cache.
+   */
+  documentCacheRevisions: Map<string, Set<DocumentRevision>>;
 
   /** Sum of the live entries' weights. */
   documentCacheBytes: number;
@@ -1514,7 +1558,7 @@ export type Engine = {
    * open, so they reach {@link Engine.documentCache} only once its rows are
    * durable. Absent outside {@link applyCommit}.
    */
-  stagedDocumentCache?: Map<string, DocumentCacheEntry>;
+  stagedDocumentCache?: Map<string, CachedDocument>;
 
   /**
    * What is known of each branch whose row was read outside a transaction,
@@ -2040,8 +2084,9 @@ export const DEFAULT_OPERATION_CHECKPOINT_INTERVAL = 100;
  * across spaces (its `documentCacheTotalBudgetBytes`), and a host lowers
  * either through the toolshed's MEMORY_DOCUMENT_CACHE_* variables.
  * `documentCaches` on /api/health/stats shows `evictions` when a space does
- * not fit. Superseded revisions, read once more at most, age out on their
- * own, which is what the old bound existed for.
+ * not fit. The budget is spent on current revisions: a revision leaves the
+ * cache as soon as a newer revision of its document is cached, and is counted
+ * in `superseded` rather than `evictions`.
  */
 export const DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES = 65_536;
@@ -2825,6 +2870,7 @@ export const open = async (
     prepare: prepared,
     executionLeases,
     documentCache: new Map(),
+    documentCacheRevisions: new Map(),
     documentCacheBytes: 0,
     documentCacheBudgetBytes,
     documentCacheMaxEntries,
@@ -2833,6 +2879,7 @@ export const open = async (
       heldHits: 0,
       misses: 0,
       evictions: 0,
+      superseded: 0,
       patchReplays: 0,
       resumes: 0,
     },
@@ -2874,17 +2921,28 @@ export const evictDocumentCacheEntries = (
   return freed;
 };
 
-/** Drop the least recently read entry and return its weight. Every eviction
- * passes here, so the engine's byte count and its coordinator's total move
- * together. */
+/** Drop the least recently read entry and return its weight. */
 const dropOldestDocumentCacheEntry = (engine: Engine): number => {
-  const oldestKey = engine.documentCache.keys().next().value!;
-  const oldest = engine.documentCache.get(oldestKey)!;
-  engine.documentCache.delete(oldestKey);
-  engine.documentCacheBytes -= oldest.weight;
+  const oldest = engine.documentCache.values().next().value!;
+  removeDocumentCacheEntry(engine, oldest);
   engine.documentCacheStats.evictions++;
-  engine.documentCacheCoordinator?.released(oldest.weight);
   return oldest.weight;
+};
+
+/** Removes `entry` from the cache. Every removal but `close()` passes here,
+ * so the engine's byte count, its coordinator's total and
+ * {@link Engine.documentCacheRevisions} move together. */
+const removeDocumentCacheEntry = (
+  engine: Engine,
+  entry: CachedDocument,
+): void => {
+  const { key, address } = entry.revision;
+  engine.documentCache.delete(key);
+  const revisions = engine.documentCacheRevisions.get(address)!;
+  revisions.delete(entry.revision);
+  if (revisions.size === 0) engine.documentCacheRevisions.delete(address);
+  engine.documentCacheBytes -= entry.weight;
+  engine.documentCacheCoordinator?.released(entry.weight);
 };
 
 const utf8Encoder = new TextEncoder();
@@ -2899,6 +2957,7 @@ export const close = (engine: Engine): void => {
   // The cache goes with the engine, and its coordinator stops counting it.
   engine.documentCacheCoordinator?.removed(engine);
   engine.documentCache.clear();
+  engine.documentCacheRevisions.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
   engine.database.close();
@@ -3371,15 +3430,21 @@ const readStateForScopeKey = (
   const { row, branch: resolvedBranch } = resolved;
   // The revision this read resolved to. What it decodes to cannot change, so
   // a hit here is the same answer the work below would produce.
-  const cacheKey = documentCacheKey(
-    resolvedBranch,
-    id,
-    scopeKey,
-    row.seq,
-    row.op_index,
-    row.op,
-    row.data?.length ?? -1,
-  );
+  const revision: DocumentRevision = {
+    key: documentCacheKey(
+      resolvedBranch,
+      id,
+      scopeKey,
+      row.seq,
+      row.op_index,
+      row.op,
+      row.data?.length ?? -1,
+    ),
+    address: revisionKey(resolvedBranch, id, scopeKey),
+    seq: row.seq,
+    opIndex: row.op_index,
+  };
+  const cacheKey = revision.key;
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
   // A copy is recorded only of a durable revision
@@ -3420,7 +3485,7 @@ const readStateForScopeKey = (
         // `sqlite` ops are never stored as revisions; unreachable.
         throw new Error(`unexpected stored revision op: ${row.op}`);
     }
-    document = cacheDocumentForRevision(engine, cacheKey, {
+    document = cacheDocumentForRevision(engine, revision, {
       document,
       weight,
     });
@@ -4700,7 +4765,7 @@ export const runAtomicCommit = <T>(
   if (previousSync !== undefined) {
     engine.database.exec("PRAGMA synchronous = FULL");
   }
-  const staged = new Map<string, DocumentCacheEntry>();
+  const staged = new Map<string, CachedDocument>();
   engine.stagedDocumentCache = staged;
   // Every commit the operation applied, as the observer will be told of it
   // once the transaction has settled: one that threw is rejected either
@@ -4736,7 +4801,7 @@ export const runAtomicCommit = <T>(
     engine.stagedDocumentCache = undefined;
     for (const [key, entry] of staged) {
       if (!engine.documentCache.has(key)) {
-        cacheDocumentForRevision(engine, key, entry);
+        cacheDocumentForRevision(engine, entry.revision, entry);
       }
     }
     return applied;
@@ -11564,13 +11629,32 @@ const cachedDocumentForRevision = (
  * content. A read in an arbitrary external transaction can use durable entries
  * but declines to record newly decoded revisions.
  *
+ * Retaining a revision drops every older revision of the same document
+ * (branch, id and scope key) that the cache holds, and counts each in
+ * `superseded`. What reads an older revision once a newer one is cached:
+ *
+ * - The rebuild of a later patched revision resumes from the newest cached
+ *   revision below it, so the one revision it needs is the one being
+ *   retained here.
+ * - A read at an older seq — a query or a `cf` read at a past seq, the
+ *   currency index comparing an instance with what it held at a seq, a
+ *   restore from history, a check of a handler's stale read, a child
+ *   branch's read of what it inherited — takes the copy a reader still holds
+ *   ({@link Engine.heldDocuments}) and otherwise rebuilds the revision from
+ *   its base or snapshot. What it rebuilds is cached and stays until a newer
+ *   revision of the document is cached again.
+ *
+ * A revision older than one the cache already holds is retained as well, and
+ * drops only the revisions older than itself.
+ *
  * Eviction is least-recently-read, against a byte budget and an entry cap
  * (see DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES): a working set that fits stays
  * resident across every walk that reads it, and what ages out is what was
- * not read again — superseded revisions foremost. An entry heavier than the
- * whole budget is served but not retained. The engine's coordinator, if it
- * has one, hears of each insertion and trims across engines then, the one
- * moment its total grows.
+ * not read again. An entry heavier than the whole budget is served but not
+ * retained, and then drops nothing, since the older revision it would have
+ * superseded is still where the next rebuild resumes. The engine's
+ * coordinator, if it has one, hears of each insertion and trims across
+ * engines then, the one moment its total grows.
  *
  * A durable revision's copy is the one {@link Engine.heldDocuments} holds, so
  * a revision decoded again while a reader holds an earlier copy returns that
@@ -11579,11 +11663,11 @@ const cachedDocumentForRevision = (
  */
 const cacheDocumentForRevision = (
   engine: Engine,
-  key: string,
+  revision: DocumentRevision,
   entry: DocumentCacheEntry,
 ): EntityDocument | null => {
   if (engine.stagedDocumentCache !== undefined) {
-    engine.stagedDocumentCache.set(key, entry);
+    engine.stagedDocumentCache.set(revision.key, { ...entry, revision });
     return entry.document;
   }
   if (engine.database.inTransaction) {
@@ -11591,12 +11675,16 @@ const cacheDocumentForRevision = (
   }
   const document = entry.document === null
     ? null
-    : engine.heldDocuments.intern(key, entry.document);
+    : engine.heldDocuments.intern(revision.key, entry.document);
   // A weight of at least one keeps the byte budget a real bound even for
   // rows with no data (a delete).
   const weight = Math.max(entry.weight, 1);
   if (weight > engine.documentCacheBudgetBytes) {
     return document;
+  }
+  let revisions = engine.documentCacheRevisions.get(revision.address);
+  if (revisions !== undefined) {
+    dropSupersededRevisions(engine, revisions, revision);
   }
   while (
     engine.documentCache.size > 0 &&
@@ -11605,10 +11693,38 @@ const cacheDocumentForRevision = (
   ) {
     dropOldestDocumentCacheEntry(engine);
   }
-  engine.documentCache.set(key, { document, weight });
+  // Evicting may have emptied and removed the document's set.
+  revisions = engine.documentCacheRevisions.get(revision.address);
+  if (revisions === undefined) {
+    revisions = new Set();
+    engine.documentCacheRevisions.set(revision.address, revisions);
+  }
+  revisions.add(revision);
+  engine.documentCache.set(revision.key, { document, weight, revision });
   engine.documentCacheBytes += weight;
   engine.documentCacheCoordinator?.admitted(engine, weight);
   return document;
+};
+
+/**
+ * Helper for {@link cacheDocumentForRevision}, which removes from the cache
+ * every revision in `revisions`, the cached revisions of one document, that
+ * is older than `newer`.
+ */
+const dropSupersededRevisions = (
+  engine: Engine,
+  revisions: Set<DocumentRevision>,
+  newer: DocumentRevision,
+): void => {
+  for (const older of revisions) {
+    if (
+      older.seq < newer.seq ||
+      (older.seq === newer.seq && older.opIndex < newer.opIndex)
+    ) {
+      removeDocumentCacheEntry(engine, engine.documentCache.get(older.key)!);
+      engine.documentCacheStats.superseded++;
+    }
+  }
 };
 
 const decodeStoredDocument = (data: string | null): EntityDocument =>

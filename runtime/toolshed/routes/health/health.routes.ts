@@ -69,6 +69,7 @@ export const StatsResponseSchema = z.object({
         heldHits: z.number().int().nonnegative(),
         misses: z.number().int().nonnegative(),
         evictions: z.number().int().nonnegative(),
+        superseded: z.number().int().nonnegative(),
         patchReplays: z.number().int().nonnegative(),
         resumes: z.number().int().nonnegative(),
         entries: z.number().int().nonnegative(),
