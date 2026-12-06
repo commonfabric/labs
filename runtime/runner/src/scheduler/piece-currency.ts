@@ -341,7 +341,7 @@ const runsOf = (state: PieceCurrencyState, node: SchedulerNode): NodeRun[] => {
       key: "space",
       identity: undefined,
       log: state.dependencies.get(node.action),
-      clean: node.status === "clean",
+      clean: node.status === "clean" && node.awaitsLoads !== true,
     }];
   }
   // The node's one status is invalid while any instance is owed a run. Which
@@ -352,7 +352,7 @@ const runsOf = (state: PieceCurrencyState, node: SchedulerNode): NodeRun[] => {
     key,
     identity: instance.identity,
     log: instance.log,
-    clean: fanOut.clean.has(key),
+    clean: fanOut.clean.has(key) && instance.awaitsLoads !== true,
     holds: (scopeKey, id) => fanOutHoldsSlot(fanOut, key, scopeKey, id),
   }));
 };

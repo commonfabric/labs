@@ -52,6 +52,11 @@ export interface SchedulerNode {
    * for a read it could not take as state: its output, absent or not, is what
    * it produced. */
   produced?: boolean;
+  /** Whether the latest run of this registration was withdrawn for reading a
+   * document still loading, and runs again once the loads settle. What the
+   * registration's output holds is then not known to be current, so the
+   * currency index is told the run is not clean. */
+  awaitsLoads?: boolean;
   /** The latest sealed run that can still owe dependency-withdrawal recovery. */
   pendingWaveRun?: object;
 

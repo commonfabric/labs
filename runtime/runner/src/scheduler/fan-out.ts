@@ -57,6 +57,9 @@ interface InstanceRecord {
    * for a read it could not take as state: its output, absent or not, is
    * what it produced. */
   produced?: boolean;
+  /** Whether the latest run of this instance was withdrawn for reading a
+   * document still loading (`SchedulerNode.awaitsLoads`). */
+  awaitsLoads?: boolean;
   /** The latest sealed publication; write-free reruns retain its obligation. */
   pendingWaveRun?: object;
 

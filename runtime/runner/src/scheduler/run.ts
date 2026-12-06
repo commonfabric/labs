@@ -61,6 +61,11 @@ import {
 } from "./diagnostics.ts";
 import { refusedReadIn } from "./events.ts";
 import {
+  hasLocalBasis,
+  type LoadingRead,
+  loadingReadsIn,
+} from "./handler-load-wait.ts";
+import {
   dirtyFanOutKey,
   type FanOutInstance,
   fanOutInstances,
@@ -80,7 +85,7 @@ import {
   restoreInvalidCauses,
   takeInvalidCauses,
 } from "./invalidation.ts";
-import type { NodeRegistry } from "./node-record.ts";
+import type { NodeRegistry, SchedulerNode } from "./node-record.ts";
 import { diagnosticPrefix } from "../storage/diagnostics.ts";
 import { txToReactivityLog } from "./reactivity.ts";
 import { RetryImmediately } from "./retry-immediately.ts";
@@ -536,6 +541,45 @@ function unproducedReadOf(
     id,
     scopeKey: resolveScopeKey(scope, instance.identity),
   };
+}
+
+/**
+ * For each action, the keys (`entityKey()`) of the documents a served run of
+ * it was withdrawn for while they loaded (`servedLoadingReadsOf()`) whose load
+ * then settled leaving the replica no basis for the document: a load that
+ * failed, or one from a space that refuses this replica. Each read of such a
+ * document asks for its load again, so a later run is not withdrawn for it,
+ * and commits what it derives from the document's absence. A load that
+ * delivered its document, or confirmed it absent, is not recorded.
+ */
+const loadsSettledWithoutBasis = new WeakMap<Action, Set<string>>();
+
+/**
+ * The documents the served run of `action` in `tx` consumed the data of while
+ * each one's load was in flight and the replica had no local basis for it
+ * (`loadingReadsIn()`), by key, apart from those `loadsSettledWithoutBasis`
+ * records for `action`. What the run read of such a document reflects only
+ * that it has not arrived, so the run is withdrawn and runs again once those
+ * loads settle (speculation.md §2). None on a runtime that serves no space.
+ */
+function servedLoadingReadsOf(
+  runtime: Runtime,
+  action: Action,
+  tx: IExtendedStorageTransaction,
+): Map<string, LoadingRead> {
+  const { storageManager } = runtime;
+  if (
+    storageManager.servingHomeSpace === undefined ||
+    storageManager.loadsSettled === undefined
+  ) return new Map();
+  const reads = loadingReadsIn(runtime, tx, () => false);
+  const settled = loadsSettledWithoutBasis.get(action);
+  if (settled !== undefined) {
+    for (const key of [...reads.keys()]) {
+      if (settled.has(key)) reads.delete(key);
+    }
+  }
+  return reads;
 }
 
 export function appendActionRunTrace(state: {
@@ -1174,8 +1218,12 @@ function finalizeSchedulerAction(
     // from that absence; a throw is one more thing it derived from it, so it
     // is withdrawn with the run rather than reported. The run's read of the
     // instance stays subscribed, and a throw once the instance is produced is
-    // reported as any other.
-    if (args.error && args.tx.tx.unproducedScopedInstance === undefined) {
+    // reported as any other. A served run that read a document still loading
+    // is withdrawn the same way, and so is its throw.
+    if (
+      args.error && args.tx.tx.unproducedScopedInstance === undefined &&
+      servedLoadingReadsOf(state.runtime, args.action, args.tx).size === 0
+    ) {
       logger.error("schedule-error", () => [
         `[RUN] Action failed: ${args.actionId}`,
         `Error: ${args.error}`,
@@ -1184,7 +1232,7 @@ function finalizeSchedulerAction(
     } else if (args.error) {
       logger.debug("schedule-withdrawn-error", () => [
         `[RUN] Action threw after reading a scoped instance not yet ` +
-        `produced, withdrawn: ${args.actionId}`,
+        `produced or a document still loading, withdrawn: ${args.actionId}`,
         `Error: ${args.error}`,
       ]);
     }
@@ -1364,6 +1412,16 @@ function finalizeReactiveActionCommit(
     ? undefined
     : refusedReadIn(state.runtime.storageManager, args.tx.tx);
   const unproduced = args.tx.tx.unproducedScopedInstance;
+  // A served run that read a document whose load is in flight, and of which
+  // the replica holds nothing, is withdrawn as well: it read the schema's
+  // default, or nothing, in place of what the document holds. No arrival is
+  // promised to run it again, since a load can end with the document absent
+  // or fail, so it is run again once those loads settle, below.
+  const loading = refused === undefined && unproduced === undefined
+    ? servedLoadingReadsOf(state.runtime, args.action, args.tx)
+    : new Map<string, LoadingRead>();
+  const withdrawn = refused !== undefined || unproduced !== undefined ||
+    loading.size > 0;
   if (args.tx.status().status === "ready") {
     if (refused !== undefined) {
       args.tx.abort(
@@ -1379,6 +1437,13 @@ function finalizeReactiveActionCommit(
         new Error(
           "served derivation read a scoped instance not yet produced: " +
             `${unproduced.space}/${unproduced.scope}/${unproduced.id}`,
+        ),
+      );
+    } else if (loading.size > 0) {
+      args.tx.abort(
+        new Error(
+          `served derivation read ${loading.size} document(s) still ` +
+            `loading: ${[...loading.keys()].join(", ")}`,
         ),
       );
     }
@@ -1461,7 +1526,7 @@ function finalizeReactiveActionCommit(
     action: args.action,
     tx: args.tx,
     log: committedLog,
-    withdrawn: refused !== undefined || unproduced !== undefined,
+    withdrawn,
     retries: state.retries,
     offBudgetRetries: state.offBudgetRetries,
     pending: state.pending,
@@ -1579,10 +1644,11 @@ function finalizeReactiveActionCommit(
   // A run that was not withdrawn also wakes whoever watches the documents it
   // writes (`Scheduler.watchProducedDocument()`): one that left its instance
   // absent commits no write there to wake them otherwise.
-  if (refused === undefined && unproduced === undefined) {
+  if (!withdrawn) {
     if (owner !== undefined) owner.produced = true;
     state.noteProduced?.(args.action);
   }
+  if (owner !== undefined) owner.awaitsLoads = loading.size > 0;
   if (args.fanOutRun !== undefined) {
     state.noteUnproducedRead?.(
       args.action,
@@ -1593,6 +1659,51 @@ function finalizeReactiveActionCommit(
     );
   }
   const registrationToken = args.registrationToken;
+  // Unsubscribing an action deletes its fan-out state. A fanned-out run can
+  // run again only while its registration keeps the fan-out state and
+  // instance it ran at.
+  const canRunAgain = () =>
+    fanOutRun === undefined ||
+    (node?.fanOut === fanOutRun.state &&
+      fanOutRun.state.instances.get(
+          keyAtRatchet(fanOutRun.state, fanOutRun.instance.identity) ??
+            fanOutRun.instance.key,
+        ) === instanceRecord);
+  /** Queues this run again, past the freshness gates of `record`. */
+  const runAgain = (record: SchedulerNode) => {
+    for (const cause of args.invalidCauses ?? []) {
+      addInvalidCause(record, cause);
+    }
+    commitState.markInvalid(args.action, { retry: true });
+    state.pending.add(args.action);
+    state.queueExecution();
+  };
+  if (loading.size > 0) {
+    // The loads notify this wait, as they do an event parked on them
+    // (`parkHeadEventForLoads`). Each key is waited for on its own, so that
+    // one load's failure does not end the wait for the others.
+    const { storageManager } = state.runtime;
+    const identity = args.tx.tx.scopeKeyIdentity ??
+      state.runtime.scopeKeyIdentity;
+    void Promise.allSettled(
+      [...loading.keys()].map((key) => storageManager.loadsSettled!([key])),
+    ).then(() => {
+      for (const [key, read] of loading) {
+        if (hasLocalBasis(state.runtime, read, identity)) continue;
+        let settled = loadsSettledWithoutBasis.get(args.action);
+        if (settled === undefined) {
+          settled = new Set();
+          loadsSettledWithoutBasis.set(args.action, settled);
+        }
+        settled.add(key);
+      }
+      if (
+        node === undefined || node.registrationToken !== registrationToken ||
+        !commitState.canRetry() || !canRunAgain()
+      ) return;
+      runAgain(node);
+    });
+  }
   // Sealing is not durable acceptance. A withdrawn contribution can have read
   // an unchanged field through another contribution's pending document; rolling
   // that document back produces no value change at the field to wake its reader.
@@ -1612,17 +1723,8 @@ function finalizeReactiveActionCommit(
     owner.pendingWaveRun = token;
     const outcome = await settlement;
     if (owner.pendingWaveRun !== token) return;
-    // Unsubscribing an action deletes its node's `pendingWaveRun` and fan-out
-    // state, so a node that still holds `token` is registered as it was when
-    // it ran. A fanned-out run can run again only while its node keeps the
-    // fan-out state and instance it ran at.
-    const canRunAgain = () =>
-      fanOutRun === undefined ||
-      (node.fanOut === fanOutRun.state &&
-        fanOutRun.state.instances.get(
-            keyAtRatchet(fanOutRun.state, fanOutRun.instance.identity) ??
-              fanOutRun.instance.key,
-          ) === instanceRecord);
+    // Unsubscribing an action deletes its node's `pendingWaveRun`, so a node
+    // that still holds `token` is registered as it was when it ran.
     const superseded = outcome.error?.supersededOutputs ??
       outcome.ok?.supersededOutputs;
     let owed: boolean | Promise<boolean> = outcome.error?.rerunOwed === true;
@@ -1636,12 +1738,7 @@ function finalizeReactiveActionCommit(
     }
     delete owner.pendingWaveRun;
     if (!owed || !canRunAgain()) return;
-    for (const cause of args.invalidCauses ?? []) {
-      addInvalidCause(node, cause);
-    }
-    commitState.markInvalid(args.action, { retry: true });
-    state.pending.add(args.action);
-    state.queueExecution();
+    runAgain(node);
   }).catch((error) => {
     logger.error(
       "wave-withdrawal-rearm-failed",

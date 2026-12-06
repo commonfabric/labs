@@ -23,8 +23,9 @@ import { entityKey } from "./keys.ts";
  * once the load lands (`dispatchedHandlerNotRun`), and `reason` is what the
  * withdrawal reports. A withdrawal therefore always has a load to wait on,
  * and a document that does not exist withdraws the handler at most until its
- * absence is confirmed. A reactive computation needs none of this, since the
- * load's arrival runs it again.
+ * absence is confirmed. A reactive computation needs none of this: the
+ * load's arrival runs it again, and a served run that read the document
+ * before then is withdrawn at its commit (`loadingReadsIn()`).
  *
  * A document in a deleted space withdraws no handler that only reads it: its
  * load never lands. With `write`, when the handler is about to write through
@@ -74,20 +75,44 @@ export function loadingReadKeysIn(
   tx: IExtendedStorageTransaction,
   validated: (space: MemorySpace) => boolean,
 ): string[] {
+  return [...loadingReadsIn(runtime, tx, validated).keys()];
+}
+
+/**
+ * The documents `loadingReadKeysIn()` returns the keys of, each by its key:
+ * those the run in `tx` consumed the data of while the document's load was in
+ * flight and the replica had no local basis for it. A served reactive run
+ * that read one is withdrawn for it as a handler is, and runs again once the
+ * loads settle (`finalizeReactiveActionCommit()` in `run.ts`).
+ */
+export function loadingReadsIn(
+  runtime: Runtime,
+  tx: IExtendedStorageTransaction,
+  validated: (space: MemorySpace) => boolean,
+): Map<string, LoadingRead> {
   const { storageManager } = runtime;
-  if ((storageManager.pendingLoadAddresses?.() ?? []).length === 0) return [];
+  const reads = new Map<string, LoadingRead>();
+  if ((storageManager.pendingLoadAddresses?.() ?? []).length === 0) {
+    return reads;
+  }
   const identity = tx.tx.scopeKeyIdentity ?? runtime.scopeKeyIdentity;
-  const keys = new Set<string>();
   for (const read of consumedReadsOf(tx.tx)) {
     if (
       validated(read.space) ||
       storageManager.spaceAccessError?.(read.space) !== undefined ||
       !isLoadingWithoutLocalBasis(runtime, read, identity)
     ) continue;
-    keys.add(entityKey(read, identity));
+    reads.set(entityKey(read, identity), {
+      space: read.space,
+      id: read.id,
+      scope: read.scope,
+    });
   }
-  return [...keys];
+  return reads;
 }
+
+/** A document a run read while it was loading (`loadingReadsIn()`). */
+export type LoadingRead = Pick<IMemorySpaceAddress, "space" | "id" | "scope">;
 
 /**
  * The reads `tx` records natively that consume a document's data. A read of
@@ -125,13 +150,24 @@ function isLoadingWithoutLocalBasis(
   address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
   identity: ScopeKeyIdentity,
 ): boolean {
-  const { storageManager } = runtime;
   const key = entityKey(address, identity);
-  if (storageManager.pendingLoadGeneration?.(key) === undefined) return false;
-  const { replica } = storageManager.open(address.space);
+  return runtime.storageManager.pendingLoadGeneration?.(key) !== undefined &&
+    !hasLocalBasis(runtime, address, identity);
+}
+
+/**
+ * Whether the replica has a local basis for the document `address` names, as
+ * the instance `identity` reaches: a revision of it, or a confirmed absence.
+ */
+export function hasLocalBasis(
+  runtime: Runtime,
+  address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
+  identity: ScopeKeyIdentity,
+): boolean {
+  const { replica } = runtime.storageManager.open(address.space);
   return replica.hasLocalDocumentCoverage?.(
     address.id,
     address.scope,
     identity,
-  ) !== true;
+  ) === true;
 }
