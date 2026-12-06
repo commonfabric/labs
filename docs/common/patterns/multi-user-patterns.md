@@ -561,12 +561,12 @@ const allergies = new Writable.perUser<Private<string>>("");
 ```
 
 What a person types into a control bound to that cell is stored in their own
-instance, which the store serves to no one else, under a label naming them
-alone. The label follows the value: a value a `computed()` or a handler makes
-from it carries it too, and a view shows nothing that carries it to anyone
-else.
+instance, which the store serves to no other member of the space, under a
+label naming them alone. The label follows the value: a value a `computed()`
+or a handler makes from it carries it too, and while the display ceiling is
+on, as it is by default, a view shows nothing that carries it to anyone else.
 
-Keep a private value out of shared state. Under the default `enforce-strict`
+Keep a private value out of shared state. Under the shell's `enforce-strict`
 mode, a handler that writes one into a cell its piece made is not refused: the
 write commits, the cell takes the label, and from then on it renders for the
 writer alone. Everyone else sees it blocked, nothing reports an error, and
@@ -574,10 +574,10 @@ writing an unlabeled value over it later does not bring it back. A cell whose
 schema declares its own readers refuses the write instead.
 `docs/specs/cfc-enforcement-matrix.md`, "Runtime-owned-store derived
 admission", describes the route. `cf test --cfc-shell-posture` runs at
-`enforce-explicit`, one step below the default, where such a write is recorded
-and flagged.
+`enforce-explicit`, one step below the shell's, where such a write is recorded
+and flagged; `--cfc-enforcement-mode enforce-strict` reproduces the shell.
 
-The label is checked where a value is shown, and that is the extent of it. A
+Beyond that refusal, the label is checked only where a value is shown. A
 labeled value written into shared state is still delivered to the other
 members' runtimes, which decline to show it, and no default ceiling keeps a
 pattern from passing one to `fetchData` or to a language model. The way to
@@ -595,9 +595,10 @@ const clear = handler<void, { allergies: PerUser<Writable<string>> }>(
 );
 ```
 
-An argument or result field typed `Private<T>` puts the label on the piece's
-shared document as well, naming whoever created the piece, and every other
-person's read or write through that field then carries the creator's label.
+A result field typed `Private<T>` puts the label on the piece's shared
+document, naming whoever created the piece, so every other person's read
+through that field carries the creator's label. An argument field declares the
+label on a shared document in the same way.
 `docs/features/current-principal.md`, "A reader named `CurrentPrincipal`",
 says how the reader is bound.
 

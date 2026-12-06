@@ -159,7 +159,10 @@ describe("cfc-private-ui-write", () => {
       const link = piece.key(field).withTx(tx).resolveAsCell()
         .getAsNormalizedFullLink();
       const envelope = loadStoredCfcEnvelope(tx, link);
-      if (envelope.status !== "loaded") return [];
+      if (envelope.status === "none") return [];
+      if (envelope.status !== "loaded") {
+        throw new Error(`Stored envelope is ${envelope.status}`);
+      }
       return envelope.metadata.labelMap.entries.flatMap((entry) =>
         entry.label.confidentiality ?? []
       );
@@ -275,11 +278,10 @@ describe("cfc-private-ui-write", () => {
 
   describe("a handler's write of a typed `Private` value into a cell its piece made", () => {
     // A cell a piece made is a store the runtime owns, which takes the label
-    // of what is written into it in place of refusing the write (§8.12.5, as
-    // `docs/specs/cfc-enforcement-matrix.md` arranges it under
-    // "Runtime-owned-store derived admission"). The unlabeled note beside the
-    // draft is the control: the same handler over it leaves its shared cell
-    // readable.
+    // of what is written into it in place of refusing the write, under
+    // `docs/specs/cfc-enforcement-matrix.md`, "Runtime-owned-store derived
+    // admission". The unlabeled note beside the draft is the control: the same
+    // handler over it leaves its shared cell readable.
 
     /** The visitor's piece, with the draft and the note typed and posted. */
     const posted = async () => {
@@ -300,6 +302,7 @@ describe("cfc-private-ui-write", () => {
     it("commits, and labels the cell for the writer alone", async () => {
       const { visitorRuntime, piece } = await posted();
 
+      // The cell's existence entry and its value entry each name the visitor.
       expect(piece.key("wall").get()).toBe("a secret");
       expect(new Set(storedReaders(visitorRuntime, piece, "wall"))).toEqual(
         new Set([cfcAtom.user(visitor.did())]),
@@ -308,7 +311,7 @@ describe("cfc-private-ui-write", () => {
       expect(storedReaders(visitorRuntime, piece, "board")).toEqual([]);
     });
 
-    it("refuses the other person's read of the cell, and not of the control", async () => {
+    it("refuses the other person's read of the cell under a read ceiling admitting them alone, and not their read of the control", async () => {
       const { piece } = await posted();
 
       expect(await readAs(owner, piece, "board")).toEqual({ value: "a note" });
@@ -317,7 +320,7 @@ describe("cfc-private-ui-write", () => {
       });
     });
 
-    it("still refuses the other person's read after an unlabeled value is written over it", async () => {
+    it("still refuses that read after an unlabeled value is written over the cell", async () => {
       const { visitorRuntime, piece } = await posted();
 
       await send(visitorRuntime, piece, "overwrite");
