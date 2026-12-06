@@ -51,6 +51,15 @@ relying on a detail here.
 
 Both files come from this skill's `templates/`.
 
+**A pattern they already keep in a repository of their own stays there.** The
+loop below works on it in place: `<name>/` is its folder in that repository,
+`loom.json` sits beside its entry, and its history follows the repository's
+remote and the file's path in it, so it is the same history on any Mac that
+clones it. Do not copy it into `my-patterns/`: a second path is a second
+history. A session started there has none of the settings above, so name the
+service and pass `-i <key>` yourself, and ask before leaving `loom.json` where
+their repository would commit it.
+
 ## Their service
 
 Everything below that asks the person's Common Fabric service something goes
@@ -63,7 +72,11 @@ Weaver's settings show it, or `http://localhost:<port>` when it runs on this Mac
 Add `"actor": "user"` only where a step below says so: it claims the person is
 acting, which only a command they asked for should carry. An answer looks like
 `{"ok": true, "outputs": {…}}`; a refusal is `ok: false` with a `code` and a
-`reason`, and `cf fetch` exits 1 with the status.
+`reason`, and `cf fetch` exits 1 with the status. A refusal with the code
+`seam_remote_writes_disabled`, or one that says the command takes no changes
+from another device, means their service is set not to accept changes from other
+devices: say so, and that turning that back on is theirs to do on their service;
+never look for another way in.
 
 ## Setup ("set me up")
 
@@ -102,7 +115,11 @@ command names the service and the key itself: `<key>` is
    Run the same again whenever an index command says the chain lapsed or was
    refused: only the service renews it, and a chain lasts about three months. If
    the service answers `not-a-member`, it has not joined either: ask them to
-   copy their invite link and run `pbpaste | cf index join -i <key>`.
+   copy their invite link and run `pbpaste | cf index join -i <key>`. If it
+   answers `unknown-command`, their service cannot hand its membership over yet:
+   go on without the index, and say that saving works now and that undo and
+   sharing wait until their service is updated. Do not join another way in its
+   place.
 6. **Settings remembered.** Write `my-patterns/CLAUDE.md` and
    `my-patterns/.claude/settings.json` from `templates/`, replacing every `<…>`
    placeholder with the value steps 2 and 3 found and the labs root's absolute
@@ -180,6 +197,31 @@ command names the service and the key itself: `<key>` is
   calendar): build on that pattern. Never copy its data into the new one, write
   a piece id into source, or save its real output as a test fixture; a fixture
   is made-up data in the shape of the input type.
+- **their messages** ("show what Ana last said"): their service keeps a
+  read-only view of their recent messages, across every channel it has
+  connected, for their own patterns to read. It is **build on**'s "whichever
+  one", already favorited for them and found in their home:
+  `wish<{ db?: SqliteDb; fresh?: { gen?: number; epoch?: number } }>({ query: "#messages", scope: ["~"], headless: true })`.
+  Query `result.db` with `db.query` (`docs/common/capabilities/sqlite.md`),
+  passing `reactOn: computed(() => ({ gen: fresh?.gen, epoch: fresh?.epoch }))`
+  so a new message re-runs it. The view is one table, `messages`, of about the
+  last 30 days: `message_id`, `person_handle` (who sent it, as their service
+  names people; null for the person themself or no one person), `channel`,
+  `from_self` (1 when they sent it), `content`, `timestamp` (epoch
+  milliseconds). Columns are added, never renamed, so a row type names only the
+  columns the pattern reads. When there is no `db`, show that the messages are
+  not available, never an empty list. Give the pattern an optional `db` input
+  that takes the place of the wish, so a test hands it a made-up database in
+  that shape; never their rows. It shows each person who uses the pattern their
+  own messages, which is what makes it safe to share. Their mail, their calendar
+  or one particular account has no view like this yet: say it is not built yet.
+- **when it shows nothing, or an error**: read before guessing.
+  `cf piece inspect --cell my-<name>` shows what the piece holds now.
+  `cf fetch '<service>/client-errors?kind=pattern-runtime&limit=20'` lists the
+  errors pattern panels in their Weaver reported to their service, newest last;
+  the service forgets them when it restarts, so open the panel again first if
+  the list is empty. Use `pattern-debug` from there. Their service's own logs
+  are not readable from here: say so rather than asking them for a shell.
 - **checkpoint** right after the save that finishes something they asked for:
   `cf pattern checkpoint --cell my-<name> <entry>`. It keeps a version, the
   point undo goes back to: one per request, never one per save. Like any
@@ -213,10 +255,15 @@ command names the service and the key itself: `<key>` is
   `cf` reads paths from the folder the session started in, `my-patterns/`, so a
   pattern's folder is `<name>/`.
   - **One of theirs** they made here is already in `<name>/`. On another Mac,
-    the same path is the same history: `cf pattern history <name>/main.tsx`
-    lists its versions, and `cf pattern rollback <name>/main.tsx <version>` with
-    the newest one writes the files into the empty folder. That needs the entry
-    file's name, so keep it `main.tsx`.
+    the folder is empty and what their Weaver runs is the truth, since it may be
+    newer than any checkpoint: find the pattern's loom (**Which loom**), write
+    `<name>/loom.json`, and `cf piece getsrc --cell my-<name> <name>/` writes
+    the files it runs. The same path is the same history, so undo and the next
+    checkpoint carry on from where the other Mac left off. Only when the piece
+    is gone, `cf pattern history <name>/main.tsx` lists its versions and
+    `cf pattern rollback <name>/main.tsx <version>` with the newest one writes
+    that into the empty folder. That needs the entry file's name, so keep it
+    `main.tsx`.
   - **One in their Weaver with no history** (their Weaver's agent made it):
     `cf piece getsrc --cell <piece> <name>/` gets its source, and
     `cf piece set-slug my-<name> <piece>` gives the piece its slug, so every
