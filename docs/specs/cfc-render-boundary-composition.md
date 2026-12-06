@@ -379,9 +379,14 @@ entry does label, as the output of a computation over labeled data is while
 `cfcFlowLabels` is `persist`, is fitted like any other read. A list, a record,
 a value delivered through a reference, and a binding are never markup.
 
-The markup rule is proposed, and is the part of this fit most likely to
-change. What it admits is view-shaped content in a document with no label,
-which is wider than a pattern's own source:
+**CFC debt: the markup rule.** The intended policy is that a Shelf shows a
+value only if no one but its viewer can read it, and shows the pattern's own
+source, which is not a value anyone wrote at run time. Principled CFC would
+tell the two apart by a claim the runtime mints on a view document, naming the
+compiled pattern that wrote it, and would admit markup only under that claim.
+No such claim exists, so the rule is enforced in the render worker by shape:
+it admits view-shaped content in a document with no label, which is wider than
+a pattern's own source:
 
 - A pattern that copies an unlabeled value into a view node it returns, as a
   computation building JSX from a value it read does, renders that copy
@@ -392,8 +397,9 @@ which is wider than a pattern's own source:
   itself.
 
 Nothing stored tells such content from the markup a pattern's setup wrote.
-Closing this needs a claim on view documents that says what wrote them, or a
-label that unlabeled data of a space takes from where it lives.
+Paying the debt down needs one of two things CFC lacks: an integrity claim on
+view documents that says what wrote them, or a label that unlabeled data of a
+space takes from where it lives.
 
 **Composition.** A Shelf only adds a refusal:
 

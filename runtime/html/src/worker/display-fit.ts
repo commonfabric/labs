@@ -173,6 +173,11 @@ export function audienceRefusal(
         read.parts.every((part) =>
           confidentialityWithinAudience(part, audience)
         ) ||
+      // CFC debt: unlabeled markup is admitted by its shape. Real CFC would
+      // admit it on an integrity claim the runtime mints on a view document,
+      // naming the pattern that wrote it; no such claim exists. "CFC debt:
+      // the markup rule" in docs/specs/cfc-render-boundary-composition.md
+      // lists what this admits beyond a pattern's own source.
       markup && !read.labeled
     )
   ) {
