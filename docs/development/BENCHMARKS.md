@@ -157,6 +157,16 @@ nothing has written since the last read, and stays flat across the sizes;
 key, and grows with the session's closure. The fixture's watch evaluation stays
 outside timing.
 
+`runtime/runner/test/demanders-of-roots.bench.ts` measures `demandersOfRoots()`,
+which a serving loop calls for each run of an action to find the demanding
+pairs of the action's demand roots. Its registry is shaped like a served chat
+room: a room piece with 164 demand keys and 200 message-row pieces with 36
+each, every key demanded by 8 sessions. One iteration resolves the room's roots
+once and each row's once. `recomputed` keeps nothing between calls, so each
+call walks every key under its roots, as the first calls after a change to the
+registry do; `recorded` keeps each root's pairs across iterations, as the calls
+between two changes do. Building the registry stays outside timing.
+
 `runtime/runner/test/view-producer-proof.bench.ts` measures a client's currency
 proof over 10, 14, 18, and 36 producers, where each producer reads the preceding
 two outputs. This shared ancestry exercises repeated paths to the same upstream
