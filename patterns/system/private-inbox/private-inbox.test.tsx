@@ -128,6 +128,14 @@ const EarlierVintageProfile = pattern<
   return { inbox, setInbox: setStandInInbox({ inbox }) };
 });
 
+/**
+ * Stands in for a profile of a vintage without `setInbox`: a pointer, which
+ * nothing can set.
+ */
+const UnpointableProfile = pattern<Record<never, never>, { inbox: Pointer }>(
+  () => ({ inbox: new Writable<Pointer>({}).for("inbox") }),
+);
+
 /** The string a malformed stored pointer holds instead of an object. */
 const MALFORMED_POINTER = "broken-pointer-container";
 
@@ -252,6 +260,40 @@ const SeededEnsuringHome = pattern<
         }),
       }),
     }),
+  };
+});
+
+/** Counts the events its stream is sent, in `pointings`. */
+const countPointing = handler<void, { pointings: Writable<number> }>(
+  (_event, { pointings }) => {
+    pointings.set(pointings.get() + 1);
+  },
+);
+
+/**
+ * A Home whose ensure never asks for an inbox of its own, and whose pointing
+ * step is replaced by one that counts the events the ensure sends it, in
+ * `pointings`.
+ */
+const CountingHome = pattern<
+  {
+    privateInbox: Writable<PrivateInboxHolder>;
+    retainedPrivateInboxes: Writable<RetainedPrivateInboxes>;
+    profiles: PointTarget[];
+  },
+  { ensure: Stream<EnsurePrivateInboxEvent>; pointings: number }
+>(({ privateInbox, retainedPrivateInboxes, profiles }) => {
+  const pointings = new Writable(0);
+  return {
+    ensure: ensurePrivateInboxOnly({
+      privateInbox,
+      ownPrivateInbox: new Writable<PrivateInboxHolder>({}),
+      retainedPrivateInboxes,
+      privateInboxRefusal: new Writable<PrivateInboxRefusalHolder>({}),
+      profiles,
+      pointProfiles: countPointing({ pointings }),
+    }),
+    pointings,
   };
 });
 
@@ -2036,6 +2078,75 @@ export default pattern(() => {
     replaceUnrefused.repoint.send();
   });
 
+  // The ensure has the profiles pointed only when the pointing would change
+  // one: Home holds an inbox, and a profile points at none or at one Home
+  // retains.
+  const settledPointed = ProfileHome({ initialName: "Settled pointed" });
+  const settledHome = CountingHome({
+    privateInbox: home,
+    retainedPrivateInboxes: new Writable<RetainedPrivateInboxes>([]),
+    // deno-lint-ignore no-explicit-any
+    profiles: [settledPointed] as any,
+  });
+  const unsettledUnpointed = ProfileHome({ initialName: "Unsettled" });
+  const unsettledHome = CountingHome({
+    privateInbox: home,
+    retainedPrivateInboxes: new Writable<RetainedPrivateInboxes>([]),
+    // deno-lint-ignore no-explicit-any
+    profiles: [settledPointed, unsettledUnpointed] as any,
+  });
+  const pointedAtRetained = ProfileHome({ initialName: "At retained" });
+  const retainedElsewhere = new Writable<RetainedPrivateInboxes>([]);
+  const retainingHome = CountingHome({
+    privateInbox: home,
+    retainedPrivateInboxes: retainedElsewhere,
+    // deno-lint-ignore no-explicit-any
+    profiles: [pointedAtRetained] as any,
+  });
+  const inboxlessUnpointed = ProfileHome({ initialName: "Inboxless" });
+  const inboxlessHome = CountingHome({
+    privateInbox: new Writable<PrivateInboxHolder>({}),
+    retainedPrivateInboxes: new Writable<RetainedPrivateInboxes>([]),
+    // deno-lint-ignore no-explicit-any
+    profiles: [inboxlessUnpointed] as any,
+  });
+  const unpointableHome = CountingHome({
+    privateInbox: home,
+    retainedPrivateInboxes: new Writable<RetainedPrivateInboxes>([]),
+    // deno-lint-ignore no-explicit-any
+    profiles: [UnpointableProfile({})] as any,
+  });
+  const action_point_the_counted_profiles = action(() => {
+    settledPointed.setInbox.send({
+      inbox: home.get().piece!.resolveAsCell(),
+    });
+    pointedAtRetained.setInbox.send({
+      inbox: elsewhere.get().piece!.resolveAsCell(),
+    });
+    retainedElsewhere.set([elsewhere.get().piece!]);
+  });
+  const action_ensure_the_counting_homes = action(() => {
+    settledHome.ensure.send({});
+    unsettledHome.ensure.send({});
+    retainingHome.ensure.send({});
+    inboxlessHome.ensure.send({});
+    unpointableHome.ensure.send({});
+  });
+  const assert_no_pointing_when_every_profile_points_at_an_unretained_inbox =
+    assert(() => settledHome.pointings === 0);
+  const assert_a_pointing_for_a_profile_pointing_at_no_inbox = assert(() =>
+    unsettledHome.pointings === 1
+  );
+  const assert_a_pointing_for_a_profile_pointing_at_a_retained_inbox = assert(
+    () => retainingHome.pointings === 1,
+  );
+  const assert_no_pointing_while_home_holds_no_inbox = assert(() =>
+    inboxlessHome.pointings === 0
+  );
+  const assert_no_pointing_for_a_profile_without_set_inbox = assert(() =>
+    unpointableHome.pointings === 0
+  );
+
   return {
     [TESTS]: [
       { action: action_introduce },
@@ -2260,6 +2371,18 @@ export default pattern(() => {
           assert_the_profiles_pointing_at_the_refused_inbox_point_at_home_inbox,
       },
       { assertion: assert_replacing_with_no_refusal_does_nothing },
+      { action: action_point_the_counted_profiles },
+      { action: action_ensure_the_counting_homes },
+      {
+        assertion:
+          assert_no_pointing_when_every_profile_points_at_an_unretained_inbox,
+      },
+      { assertion: assert_a_pointing_for_a_profile_pointing_at_no_inbox },
+      {
+        assertion: assert_a_pointing_for_a_profile_pointing_at_a_retained_inbox,
+      },
+      { assertion: assert_no_pointing_while_home_holds_no_inbox },
+      { assertion: assert_no_pointing_for_a_profile_without_set_inbox },
     ],
   };
 });
