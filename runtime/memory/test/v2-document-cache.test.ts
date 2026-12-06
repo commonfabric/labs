@@ -1353,6 +1353,28 @@ describe("v2 document cache", () => {
       }, { snapshotInterval: 0 });
     });
 
+    it("serves a read at an older seq without evicting to cache it when the cache is full", async () => {
+      // Snapshots off, as above, so the older revision is decoded only by
+      // the read here.
+
+      await withEngine((engine) => {
+        seed(engine, 1, () => ({}));
+        for (let n = 1; n <= 20; n++) commitGrowth(engine, n + 1, n);
+        const head = storedValue(engine, 0);
+
+        const before = documentCacheDiagnostics(engine);
+        const older = read(engine, { id: entityId(0), seq: 10 } as never);
+        expect(Object.keys((older as { value: object }).value).length).toBe(9);
+        const after = documentCacheDiagnostics(engine);
+        expect(after.misses - before.misses).toBe(1);
+        expect(after.entries).toBe(1);
+        expect(after.evictions - before.evictions).toBe(0);
+
+        expect(storedValue(engine, 0)).toBe(head);
+        expect(documentCacheDiagnostics(engine).hits - after.hits).toBe(1);
+      }, { snapshotInterval: 0, documentCacheMaxEntries: 1 });
+    });
+
     it("serves a superseded revision a reader still holds from that reader's copy", async () => {
       await withEngine((engine) => {
         seed(engine, 1, () => ({}));

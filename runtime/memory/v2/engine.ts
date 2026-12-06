@@ -1505,11 +1505,13 @@ export type Engine = {
    * a new one. Reconstructed documents go in too, which is the larger saving:
    * a patched revision costs a base document plus every patch over it.
    *
-   * It holds the newest revision of each document it has cached, not its
-   * history: caching a revision drops every older revision of the same
-   * document (see {@link cacheDocumentForRevision}). A document that grows
-   * with every commit, such as a board that lists everything on it, would
-   * otherwise be kept once per commit until the budget evicted it.
+   * It does not keep a document's history: caching a revision drops every
+   * older revision of the same document, and a read at an older seq adds an
+   * older revision beside the newest only while it fits without evicting
+   * anything, until a newer revision supersedes both (see
+   * {@link cacheDocumentForRevision}). A document that grows with every
+   * commit, such as a board that lists everything on it, would otherwise be
+   * kept once per commit until the budget evicted it.
    *
    * Insertion order is the eviction order: a lookup that finds an entry
    * re-inserts it, so the least
@@ -2086,7 +2088,8 @@ export const DEFAULT_OPERATION_CHECKPOINT_INTERVAL = 100;
  * `documentCaches` on /api/health/stats shows `evictions` when a space does
  * not fit. The budget is spent on current revisions: a revision leaves the
  * cache as soon as a newer revision of its document is cached, and is counted
- * in `superseded` rather than `evictions`.
+ * in `superseded` rather than `evictions`, and a read at an older seq is
+ * retained only where it fits without evicting anything.
  */
 export const DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES = 65_536;
@@ -11637,8 +11640,9 @@ const cachedDocumentForRevision = (
  *   its base or snapshot. What it rebuilds is cached and stays until a newer
  *   revision of the document is cached again.
  *
- * A revision older than one the cache already holds is retained as well, and
- * drops only the revisions older than itself.
+ * A revision older than one the cache already holds is retained beside it
+ * only if it fits without evicting anything, so a read at an older seq never
+ * displaces a current revision; it drops the revisions older than itself.
  *
  * Eviction is least-recently-read, against a byte budget and an entry cap
  * (see DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES): a working set that fits stays
@@ -11677,6 +11681,12 @@ const cacheDocumentForRevision = (
   }
   let revisions = engine.documentCacheRevisions.get(revision.address);
   if (revisions !== undefined) {
+    if (
+      !fitsWithoutEviction(engine, weight) &&
+      hasNewerRevision(revisions, revision)
+    ) {
+      return document;
+    }
     dropSupersededRevisions(engine, revisions, revision);
   }
   while (
@@ -11700,6 +11710,33 @@ const cacheDocumentForRevision = (
 };
 
 /**
+ * Helper for {@link cacheDocumentForRevision}, which returns whether an entry
+ * of `weight` bytes can be retained without evicting another.
+ */
+const fitsWithoutEviction = (engine: Engine, weight: number): boolean =>
+  engine.documentCache.size < engine.documentCacheMaxEntries &&
+  engine.documentCacheBytes + weight <= engine.documentCacheBudgetBytes;
+
+/** Returns whether revision `a` precedes revision `b` of the same document. */
+const isOlderRevision = (a: DocumentRevision, b: DocumentRevision): boolean =>
+  a.seq < b.seq || (a.seq === b.seq && a.opIndex < b.opIndex);
+
+/**
+ * Helper for {@link cacheDocumentForRevision}, which returns whether
+ * `revisions`, the cached revisions of one document, holds one newer than
+ * `revision`.
+ */
+const hasNewerRevision = (
+  revisions: Set<DocumentRevision>,
+  revision: DocumentRevision,
+): boolean => {
+  for (const cached of revisions) {
+    if (isOlderRevision(revision, cached)) return true;
+  }
+  return false;
+};
+
+/**
  * Helper for {@link cacheDocumentForRevision}, which removes from the cache
  * every revision in `revisions`, the cached revisions of one document, that
  * is older than `newer`.
@@ -11710,10 +11747,7 @@ const dropSupersededRevisions = (
   newer: DocumentRevision,
 ): void => {
   for (const older of revisions) {
-    if (
-      older.seq < newer.seq ||
-      (older.seq === newer.seq && older.opIndex < newer.opIndex)
-    ) {
+    if (isOlderRevision(older, newer)) {
       removeDocumentCacheEntry(engine, engine.documentCache.get(older.key)!);
       engine.documentCacheStats.superseded++;
     }

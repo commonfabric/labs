@@ -730,12 +730,15 @@ process:
   rising only with
   commits. A commit misses, on the revision it has just written. The lookup of
   the revision before it, where rebuilding that document resumes, is not a read
-  of the document and moves `resumes` rather than `hits`. The cache holds the
-  newest revision it has seen of each document, not the document's history:
-  caching a revision drops the older revisions of the same document, and
-  `superseded` counts those, so it climbs with commits to documents that are
-  read again and is not a sign of pressure. A read at an older seq rebuilds
-  the revision it asks for unless a reader still holds a copy of it.
+  of the document and moves `resumes` rather than `hits`. The cache does not
+  keep a document's history: caching a revision drops the older revisions of
+  the same document, and `superseded` counts those, so it climbs with commits
+  to documents that are read again and is not a sign of pressure. Two cases
+  leave an older revision cached. A read at an older seq rebuilds the revision
+  it asks for unless a reader still holds a copy of it, and caches it beside
+  the newest only while it fits without evicting anything, until a newer
+  revision supersedes both. A revision heavier than `budgetBytes` is served
+  but not cached, so it supersedes nothing and the revision before it stays.
   `evictions` counts only what the bounds drop, and climbing while a corpus is
   being walked means its working set does not fit the budget.
   Where sessions hold that working set, the walk still decodes nothing and
