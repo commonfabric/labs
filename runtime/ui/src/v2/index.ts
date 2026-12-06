@@ -90,6 +90,7 @@ export * from "./components/cf-kbd/index.ts";
 export * from "./components/cf-theme/index.ts";
 export * from "./components/cf-scroll-area/index.ts";
 export * from "./components/cf-separator/index.ts";
+export * from "./components/cf-shelf/index.ts";
 export * from "./components/cf-skeleton/index.ts";
 export * from "./components/cf-slider/index.ts";
 export * from "./components/cf-switch/index.ts";

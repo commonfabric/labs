@@ -111,6 +111,7 @@ Useful references:
 | `cf-list-item` | `cf-resizable-handle` | `cf-resizable-panel` | `cf-resizable-panel-group` |
 | `cf-screen`    | `cf-scroll-area`      | `cf-separator`       | `cf-table`                 |
 | `cf-tile`      | `cf-vgroup`           | `cf-vscroll`         | `cf-vstack`                |
+| `cf-shelf`     |                       |                      |                            |
 
 ### Display And Text
 
