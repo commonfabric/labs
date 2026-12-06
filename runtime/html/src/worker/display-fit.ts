@@ -165,7 +165,7 @@ export function audienceRefusal(
     return { ...UNREADABLE_LABELS, outsideAudience: true };
   }
   const payload = reads.flatMap((read) => read?.payloadReads() ?? []);
-  // SPEC-PENDING https://github.com/commonfabric/specs/pull/SPECS_PR_NUMBER_NEEDED §8.10.6 gives a display one audience, the acting user, and a ceiling to fit; a display region that declares an audience and admits only what no one outside it can read is not in it.
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/124 §8.10.6 gives a display one audience, the acting user, and a ceiling to fit; a display region that declares an audience and admits only what no one outside it can read is not in it.
   if (
     payload.length > 0 &&
     payload.every((read) =>
