@@ -49,13 +49,14 @@ describe("CFShelf", () => {
   });
 
   describe("the chip", () => {
-    it("is a closed button holding a glyph and the words `Only you`", async () => {
+    it("is a closed button holding a lock, the words `Only you` and a chevron", async () => {
       const chip = chipOf(await mountShelf())!;
 
       expect(chip.getAttribute("type")).toBe("button");
       expect(chip.getAttribute("aria-expanded")).toBe("false");
       expect(chip.querySelector("svg.glyph")).not.toBeNull();
-      expect(squeezed(chip.textContent)).toBe("Only you ▾");
+      expect(chip.querySelector("svg.caret")).not.toBeNull();
+      expect(squeezed(chip.textContent)).toBe("Only you");
     });
 
     it("shows one line of explanation when it is pressed, and hides it when pressed again", async () => {
@@ -84,7 +85,8 @@ describe("CFShelf", () => {
       const chip = chipOf(await mountShelf({ density: "row" }))!;
 
       expect(chip.querySelector("svg.glyph")).not.toBeNull();
-      expect(squeezed(chip.textContent)).toBe("▾");
+      expect(chip.querySelector("svg.caret")).toBeNull();
+      expect(squeezed(chip.textContent)).toBe("");
       expect(chip.getAttribute("aria-label")).toBe("Only you");
       expect(chip.getAttribute("title")).toBe("Only you");
     });
@@ -94,6 +96,7 @@ describe("CFShelf", () => {
     const shelf = await mountShelf({ density: "inline" });
 
     expect(chipOf(shelf)).toBeNull();
+    expect(shelf.shadowRoot!.querySelector(".lead svg.glyph")).not.toBeNull();
     expect(squeezed(shelf.shadowRoot!.textContent)).toBe("Only you ·");
     expect(shelf.shadowRoot!.querySelector("button")).toBeNull();
     expect(shelf.shadowRoot!.querySelector("slot")).not.toBeNull();

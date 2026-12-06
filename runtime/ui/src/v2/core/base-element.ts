@@ -13,6 +13,12 @@ import {
 } from "lit";
 import { variablesCSS } from "../styles/variables.ts";
 import { DebugController } from "./debug-controller.ts";
+import {
+  shelfEdge,
+  shelfInk,
+  shelfLockImage,
+  shelfTint,
+} from "./shelf-look.ts";
 
 // Set to `true` to render outlines everytime a
 // LitElement renders.
@@ -49,58 +55,66 @@ const SHELF_MARK_NOTE_STYLE =
 
 /**
  * The Shelf mark: the look of a Shelf on one field, for a host carrying the
- * `shelf-mark` attribute. The surface is the Shelf's, a lock sits at the
- * trailing edge, and the words show under the field while it holds focus.
- * The host keeps room for both: padding at its trailing edge for the lock,
- * and a margin under it for the words.
- * The lock and the words each say it, and no color carries it alone. Both
- * are given empty alternative text, so that the description the element
- * carries is the one thing assistive technology reads; each is declared
- * plainly first, for an engine that does not take alternative text.
+ * `shelf-mark` attribute. The host takes the Shelf's tint and edge, a lock
+ * sits at its trailing edge, and the words "Only you" show on its top edge
+ * while the field holds focus.
+ * The room for the lock is padding inside the host's own box, so that the
+ * lock covers none of the field's text. The edge is an outline and the words
+ * are laid over it, so neither takes room, and the host keeps its place and
+ * its size among its neighbors whether or not it holds focus.
+ * The lock and the words each say it, and no color carries it alone. The
+ * words are given empty alternative text, so that the description the
+ * element carries is the one thing assistive technology reads; they are
+ * declared plainly first, for an engine that does not take alternative text.
  */
 const shelfMarkHostStyles = css`
   :host([shelf-mark]) {
     position: relative;
+    box-sizing: border-box;
     border-radius: var(
       --cf-shelf-radius,
       var(--cf-theme-border-radius, 0.5rem)
     );
-    outline: 1px dashed var(
-      --cf-shelf-border,
-      var(--cf-theme-color-border, hsl(220, 14%, 80%))
-    );
-    outline-offset: 2px;
-    background: var(
-      --cf-shelf-surface,
-      var(--cf-theme-color-surface, hsl(220, 20%, 97%))
-    );
-    /* Room for the lock beside the field and for the words under it, so
-      that neither covers the field's own text or what follows it. */
-    box-sizing: border-box;
-    padding-inline-end: var(--cf-shelf-mark-lock-space, 1.5rem);
-    margin-block-end: var(--cf-shelf-mark-note-space, 1.25rem);
+    outline: 1px solid ${shelfEdge};
+    background: ${shelfTint};
+    padding-inline-end: var(--cf-shelf-mark-lock-space, 1.625rem);
   }
 
   :host([shelf-mark])::after {
-    content: "\\1F512";
-    content: "\\1F512" / "";
+    content: "";
     position: absolute;
-    inset-inline-end: 0.5rem;
-    top: 50%;
+    inset-inline-end: 0.4375rem;
+    /* Level with the first line of a field taller than one line. */
+    top: min(50%, 1rem);
     transform: translateY(-50%);
-    font-size: 0.75rem;
-    line-height: 1;
+    inline-size: 0.8125rem;
+    block-size: 0.8125rem;
+    background: ${shelfInk};
+    -webkit-mask: ${shelfLockImage} center / contain no-repeat;
+    mask: ${shelfLockImage} center / contain no-repeat;
     pointer-events: none;
   }
 
+  /* The words sit on the host's top edge, as the chip of a Shelf does, where
+    they lie over the edge and the field's own padding and over no text. */
   :host([shelf-mark]:focus-within)::before {
-    content: "Only you can see this";
-    content: "Only you can see this" / "";
+    content: "Only you";
+    content: "Only you" / "";
     position: absolute;
-    inset-inline-start: 0;
-    top: calc(100% + 4px);
-    font-size: 0.75rem;
-    line-height: 1.2;
+    z-index: 1;
+    inset-inline-end: 0.375rem;
+    top: 0;
+    transform: translateY(-62%);
+    padding: 0 0.375rem;
+    border: 1px solid ${shelfEdge};
+    border-radius: var(--cf-theme-border-radius-full, 999px);
+    background:
+      linear-gradient(${shelfTint}, ${shelfTint}),
+      var(--cf-theme-color-surface, #fff);
+    color: ${shelfInk};
+    font-size: 0.625rem;
+    font-weight: 500;
+    line-height: 0.8125rem;
     white-space: nowrap;
     pointer-events: none;
   }
@@ -170,16 +184,17 @@ export abstract class BaseElement extends LitElement {
 
   /**
    * Adds `hiddenHostStyles` and the Shelf mark's styles to a component's own
-   * styles. A component with no styles of its own gives its host no display,
-   * so the browser's `[hidden]` rule already applies to it, and it takes the
-   * mark's styles alone.
+   * styles. A component with no styles of its own takes neither: it gives its
+   * host no display, so the browser's `[hidden]` rule already applies to it,
+   * and it adopts no style sheet, so it can be constructed where there is no
+   * document.
    */
   protected static override finalizeStyles(
     styles?: CSSResultGroup,
   ): Array<CSSResultOrNative> {
     const own = super.finalizeStyles(styles);
     return own.length === 0
-      ? [shelfMarkHostStyles]
+      ? own
       : [...own, hiddenHostStyles, shelfMarkHostStyles];
   }
 

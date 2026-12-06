@@ -1274,8 +1274,9 @@ different persona. The predicate selects presentation; CFC labels govern reads.
 ## cf-shelf
 
 `cf-shelf` is where a pattern puts what is private to each viewer. It draws a
-surface and a small chip, a lock and the words "Only you". Pressing the chip
-shows one line: "Only you can see this. Each person here sees their own."
+tinted surface and, on its top edge, a small chip: a lock and the words "Only
+you". Pressing the chip shows one line: "Only you can see this. Each person
+here sees their own."
 
 A Shelf makes nothing private. The renderer checks what is put on one: a value
 renders inside a Shelf only if its stored label says no one but the viewer can
@@ -1304,8 +1305,7 @@ What does not: a value with no label, a value a space's readers can read, and
 a value released to a space, each of which belongs outside the Shelf. In its
 place the renderer shows "Not shown: this part isn't private.", withholds the
 prop or the binding, and reports `render-shelf-audience` to the console once.
-While something inside is refused, the Shelf says above its content that a
-part is not shown.
+While something inside is refused, the Shelf says that a part is not shown.
 
 Branching a Shelf's content on shared state is refused in the same way: the
 branch that `ifElse(shared, …)` picks is a value made from shared state. Put
@@ -1320,9 +1320,17 @@ const allergies = new Writable.perUser<Private<string>>("");
 const field = <cf-input shelfMark $value={allergies} />;
 ```
 
+The field takes the Shelf's tint and edge and a lock at its trailing end, and
+shows the words "Only you" on its top edge while it holds focus.
+
 `density` sets how much room the chip takes: `panel` (the default), `row` for
-one row of a list, where the chip is the lock alone, and `inline` for one line
-of text led by the words "Only you".
+one row of a list, where the surface is the tint alone and the chip is the
+lock alone, and `inline` for one tinted line of text led by the lock and the
+words "Only you".
+
+The tint, the edge, and the color of the lock and its words are made from the
+theme's primary color. Set `--cf-shelf-accent` on a Shelf, a marked field, or
+an ancestor of either to make them from another color.
 
 The look itself proves nothing: a pattern can draw something that resembles a
 Shelf. What a real `cf-shelf`, or a field carrying `shelfMark`, adds is that
