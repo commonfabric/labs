@@ -156,5 +156,50 @@ describe("CFShelf", () => {
       expect(marked.hasAttribute("shelf-mark")).toBe(false);
       expect(marked.hasAttribute("aria-description")).toBe(false);
     });
+
+    it("describes the field again when a description an author set is taken away", async () => {
+      const field = new CFInput();
+      field.setAttribute("aria-description", "Allergies");
+      await mount(Object.assign(field, { shelfMark: true }));
+
+      field.removeAttribute("aria-description");
+
+      expect(field.getAttribute("aria-description")).toBe(
+        "Private, only you can see this",
+      );
+    });
+
+    it("describes the native control inside the field, and takes that away with the mark", async () => {
+      const field = await mount(
+        Object.assign(new CFInput(), { shelfMark: true }),
+      );
+      const control = field.shadowRoot!.querySelector("input")!;
+      const marked = control.getAttribute("aria-description");
+
+      field.shelfMark = false;
+      await field.updateComplete;
+
+      expect(marked).toBe("Private, only you can see this");
+      expect(control.hasAttribute("aria-description")).toBe(false);
+    });
+
+    it("gives a control that names its description by id a note to name as well", async () => {
+      const field = await mount(new CFInput());
+      const control = field.shadowRoot!.querySelector("input")!;
+      control.setAttribute("aria-describedby", "hint");
+
+      field.shelfMark = true;
+      await field.updateComplete;
+      const note = field.shadowRoot!.getElementById("cf-shelf-mark-note");
+      const marked = control.getAttribute("aria-describedby");
+      field.shelfMark = false;
+      await field.updateComplete;
+
+      expect(marked).toBe("hint cf-shelf-mark-note");
+      expect(note?.textContent).toBe("Private, only you can see this");
+      expect(control.hasAttribute("aria-description")).toBe(false);
+      expect(control.getAttribute("aria-describedby")).toBe("hint");
+      expect(field.shadowRoot!.getElementById("cf-shelf-mark-note")).toBeNull();
+    });
   });
 });

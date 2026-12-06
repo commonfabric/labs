@@ -35,10 +35,24 @@ const hiddenHostStyles = css`
 /** What a marked field says of itself to assistive technology. */
 const SHELF_MARK_DESCRIPTION = "Private, only you can see this";
 
+/** The native controls a field component renders, which take the focus. */
+const NATIVE_CONTROLS =
+  'input:not([type="hidden"]), textarea, select, [contenteditable="true"]';
+
+/** The id of the note a marked field adds for a control described by ids. */
+const SHELF_MARK_NOTE_ID = "cf-shelf-mark-note";
+
+/** Keeps the note out of sight and in the accessibility tree. */
+const SHELF_MARK_NOTE_STYLE =
+  "position:absolute;width:1px;height:1px;overflow:hidden;" +
+  "clip-path:inset(50%);white-space:nowrap";
+
 /**
  * The Shelf mark: the look of a Shelf on one field, for a host carrying the
  * `shelf-mark` attribute. The surface is the Shelf's, a lock sits at the
  * trailing edge, and the words show under the field while it holds focus.
+ * The host keeps room for both: padding at its trailing edge for the lock,
+ * and a margin under it for the words.
  * The lock and the words each say it, and no color carries it alone. Both
  * are given empty alternative text, so that the description the element
  * carries is the one thing assistive technology reads; each is declared
@@ -60,6 +74,11 @@ const shelfMarkHostStyles = css`
       --cf-shelf-surface,
       var(--cf-theme-color-surface, hsl(220, 20%, 97%))
     );
+    /* Room for the lock beside the field and for the words under it, so
+      that neither covers the field's own text or what follows it. */
+    box-sizing: border-box;
+    padding-inline-end: var(--cf-shelf-mark-lock-space, 1.5rem);
+    margin-block-end: var(--cf-shelf-mark-note-space, 1.25rem);
   }
 
   :host([shelf-mark])::after {
@@ -103,6 +122,25 @@ export abstract class BaseElement extends LitElement {
 
   /** Whether the description the element carries is the one the mark set. */
   #describedByMark = false;
+
+  /** The native controls whose description is the one the mark set. */
+  #describedControls = new Set<Element>();
+
+  /**
+   * Observes `aria-description` beside the reactive properties, so that the
+   * mark's description comes back when a description an author set is taken
+   * away.
+   */
+  static override get observedAttributes(): string[] {
+    return [...super.observedAttributes, "aria-description"];
+  }
+
+  constructor() {
+    super();
+    // A render can replace the native control or its attributes, so what the
+    // mark says to it is set again after each one.
+    this.addController({ hostUpdated: () => this.#describeControls() });
+  }
 
   /**
    * Get base styles including CSS variables
@@ -154,16 +192,75 @@ export abstract class BaseElement extends LitElement {
     old: string | null,
     value: string | null,
   ): void {
-    super.attributeChangedCallback(name, old, value);
-    if (name !== "shelf-mark") return;
-    if (value !== null && !this.hasAttribute("aria-description")) {
-      this.setAttribute("aria-description", SHELF_MARK_DESCRIPTION);
+    if (name !== "aria-description") {
+      super.attributeChangedCallback(name, old, value);
+    }
+    if (name !== "shelf-mark" && name !== "aria-description") return;
+    const marked = this.hasAttribute("shelf-mark");
+    if (marked && !this.hasAttribute("aria-description")) {
       this.#describedByMark = true;
-    } else if (value === null && this.#describedByMark) {
+      this.setAttribute("aria-description", SHELF_MARK_DESCRIPTION);
+    } else if (!marked && this.#describedByMark) {
       this.#describedByMark = false;
       if (this.getAttribute("aria-description") === SHELF_MARK_DESCRIPTION) {
         this.removeAttribute("aria-description");
       }
     }
+    if (name === "shelf-mark") this.#describeControls();
+  }
+
+  /**
+   * Describes each native control in the shadow root as private while the
+   * element carries the mark, since the control and not the host is what
+   * takes the focus. A control that names its description by id
+   * (`aria-describedby`, which outranks `aria-description`) is given a note
+   * in the shadow root to name as well; any other control with no description
+   * of its own takes `aria-description`. Both are taken back with the mark.
+   */
+  #describeControls(): void {
+    const root = this.shadowRoot;
+    if (!root) return;
+    const marked = this.hasAttribute("shelf-mark");
+    let note = root.getElementById(SHELF_MARK_NOTE_ID);
+    let noteUsed = false;
+    for (const control of root.querySelectorAll(NATIVE_CONTROLS)) {
+      const ids = (control.getAttribute("aria-describedby") ?? "")
+        .split(/\s+/).filter((id) => id !== "" && id !== SHELF_MARK_NOTE_ID);
+      if (marked && ids.length > 0) {
+        if (!note) {
+          note = document.createElement("span");
+          note.id = SHELF_MARK_NOTE_ID;
+          note.setAttribute("style", SHELF_MARK_NOTE_STYLE);
+          note.textContent = SHELF_MARK_DESCRIPTION;
+          root.append(note);
+        }
+        noteUsed = true;
+        control.setAttribute(
+          "aria-describedby",
+          [...ids, SHELF_MARK_NOTE_ID].join(" "),
+        );
+      } else if (
+        (control.getAttribute("aria-describedby") ?? "").split(/\s+/)
+          .includes(SHELF_MARK_NOTE_ID)
+      ) {
+        if (ids.length > 0) {
+          control.setAttribute("aria-describedby", ids.join(" "));
+        } else control.removeAttribute("aria-describedby");
+      }
+      const byIds = marked && ids.length > 0;
+      if (marked && !byIds && !control.hasAttribute("aria-description")) {
+        control.setAttribute("aria-description", SHELF_MARK_DESCRIPTION);
+        this.#describedControls.add(control);
+      } else if (
+        (!marked || byIds) && this.#describedControls.delete(control)
+      ) {
+        if (
+          control.getAttribute("aria-description") === SHELF_MARK_DESCRIPTION
+        ) {
+          control.removeAttribute("aria-description");
+        }
+      }
+    }
+    if (note && !noteUsed) note.remove();
   }
 }
