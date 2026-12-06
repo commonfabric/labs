@@ -553,11 +553,14 @@ boundary.
 A scope is an address, not a label: `PerUser<T>` selects whose instance a read
 or write reaches, and a handler may copy what it reads there into shared state.
 For a value its person would not want anyone else to see, construct the cell
-as `Private<T>`, which is `PerUser<T>` labeled for that person alone:
+with the value type `Private<T>`, which labels the value for the person whose
+write creates it. Private state is a `PerUser` or `PerSession` cell whose value
+type is `Private<T>`:
 
 ```ts
 // Shown inside a pattern body.
 const allergies = new Writable.perUser<Private<string>>("");
+const openNote = new Writable.perSession<Private<string>>("");
 ```
 
 What a person types into a control bound to that cell is stored in their own

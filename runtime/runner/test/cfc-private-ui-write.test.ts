@@ -23,8 +23,9 @@ const visitor = await Identity.fromPassphrase("private ui write visitor");
 const space = (await Identity.fromPassphrase("private ui write space")).did();
 
 /**
- * A piece with a `Private<string>` draft and an unlabeled per-user note, each
- * with a handler that writes it into a cell the whole space shares. The label
+ * A piece with a per-user `Private<string>` draft, a per-session one, and an
+ * unlabeled per-user note; the draft and the note each have a handler that
+ * writes them into a cell the whole space shares. The label
  * is declared where the draft is constructed, and the handler and the result
  * name the cell by its scope alone.
  */
@@ -36,6 +37,7 @@ const program = {
       import {
         handler,
         pattern,
+        type PerSession,
         type PerUser,
         type Private,
         Writable,
@@ -46,6 +48,7 @@ const program = {
       >((_, { from, to }) => to.set(from.get()));
       export default pattern<Record<string, never>, {
         draft: PerUser<Writable<string>>;
+        tab: PerSession<Writable<string>>;
         note: PerUser<Writable<string>>;
         wall: Writable<string>;
         board: Writable<string>;
@@ -54,11 +57,13 @@ const program = {
         overwrite: ReturnType<typeof post>;
       }>(() => {
         const draft = new Writable.perUser<Private<string>>("");
+        const tab = new Writable.perSession<Private<string>>("");
         const note = new Writable.perUser<string>("");
         const wall = new Writable.perSpace<string>("");
         const board = new Writable.perSpace<string>("");
         return {
           draft,
+          tab,
           note,
           wall,
           board,
@@ -262,6 +267,19 @@ describe("cfc-private-ui-write", () => {
 
     expect(storedReaders(visitorRuntime, visitorPiece, "draft")).toEqual([
       cfcAtom.user(visitor.did()),
+    ]);
+  });
+
+  it("labels what a person types into a per-session `Private` cell for them alone", async () => {
+    const [ownerRuntime] = runtimes as [Runtime, Runtime];
+    const piece = await openPiece(ownerRuntime, true);
+
+    expect((await typeInto(ownerRuntime, piece, "tab", "this tab's")).error)
+      .toBeUndefined();
+
+    expect(piece.key("tab").get()).toBe("this tab's");
+    expect(storedReaders(ownerRuntime, piece, "tab")).toEqual([
+      cfcAtom.user(owner.did()),
     ]);
   });
 
