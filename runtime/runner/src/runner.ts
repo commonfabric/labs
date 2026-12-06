@@ -6914,10 +6914,24 @@ export class Runner {
     // between the retirement a refused instantiation commit performs and the
     // instantiation that replaces it.
     cancel.graphIsInstalled = () => cancelNodes !== undefined;
-    cancel.installedProgram = () =>
-      cancelNodes === undefined
-        ? undefined
-        : { ref: runningRef, computesNothing: installedComputesNothing };
+    cancel.installedProgram = () => {
+      if (cancelNodes === undefined || installedPattern === undefined) {
+        return undefined;
+      }
+      const ref = this.#runtime.patternManager.getArtifactEntryRef(
+        installedPattern,
+      );
+      return {
+        ...(ref !== undefined &&
+          !PatternManager.isKeylessPatternIdentity(ref.identity) && { ref }),
+        // A node whose module is named by a ref is one of the registry's
+        // modules, and is not counted as computing nothing.
+        computesNothing: installedPattern.nodes.every(({ module }) =>
+          (module.type === "javascript" && module.wrapper === "handler") ||
+          module.type === "pattern"
+        ),
+      };
+    };
     registrations.set(key, cancel);
     this.#allCancels.add(cancel);
 
@@ -6962,11 +6976,12 @@ export class Runner {
     // value's module-addressed PRODUCER — the first real entry ref up its
     // derivation chain (`resolveProducerEntryRef`).
     let runningPattern: Pattern | undefined;
-    // Whether the pattern whose nodes are live registers no computation
-    // under the piece: every node of it is a handler or instantiates another
-    // piece. A node whose module is named by a ref is one of the registry's
-    // modules, and is not counted as computing nothing.
-    let installedComputesNothing = false;
+    // The pattern every node of which was instantiated by the instantiation
+    // made last, which `installedProgram()` reads both its pointer and its
+    // nodes from, so the two are of one program. It stands empty from the
+    // moment an instantiation begins until its last node is in, so one that
+    // throws part way names no program.
+    let installedPattern: Pattern | undefined;
     let cancelNodes: Cancel | undefined;
     let initialSchedulerRehydrationAvailable = true;
     // The cold-start setup repair `instantiateInitialPattern` found owed for
@@ -7163,10 +7178,7 @@ export class Runner {
             schedulerRehydration,
           ));
         }
-        installedComputesNothing = pattern.nodes.every(({ module }) =>
-          (module.type === "javascript" && module.wrapper === "handler") ||
-          module.type === "pattern"
-        );
+        installedPattern = undefined;
         // A program that registers no computation changes no node of the
         // scheduler's, so the piece is reported as changed here, for a
         // serving loop that records it (`pieceCurrencyFacts()`). A variant
@@ -7194,6 +7206,7 @@ export class Runner {
             },
           );
         }
+        installedPattern = pattern;
       } finally {
         if (shouldCommit) {
           this.#runtime.prepareTxForCommit(actualTx);
@@ -13460,9 +13473,9 @@ export class Runner {
    * store holds may then be another program's; for a program with no durable
    * pointer; and for a piece whose result document is narrower than the
    * space. `enclosing` are the roots of the pieces whose start instantiated
-   * this one in this runtime, none for a piece started alone. Returns `undefined` for a piece that is not running
-   * here, or whose pattern this runtime cannot name from what its replica
-   * holds.
+   * this one in this runtime, none for a piece started alone. Returns
+   * `undefined` for a piece that is not running here, or whose pattern this
+   * runtime cannot name from what its replica holds.
    */
   pieceCurrencyFacts(
     resultCell: Cell<any>,

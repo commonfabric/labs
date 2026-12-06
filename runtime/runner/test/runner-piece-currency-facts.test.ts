@@ -260,7 +260,7 @@ describe("Runner.pieceCurrencyFacts()", () => {
       });
     }
 
-    it("says a piece computes something while the program installed is not the one its pattern pointer names", async () => {
+    it("says a piece computes something while the program installed is not the one its pattern pointer names, and nothing once the pointer's program of handlers is installed", async () => {
       // The pointer moves to a program of handlers alone while the piece
       // still runs the one that computes, until the runner swaps them.
 
@@ -286,6 +286,9 @@ describe("Runner.pieceCurrencyFacts()", () => {
       expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
         .toBe(false);
       await runtime.idle();
+      await runtime.runner.patternPointerFollowed(result);
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+        .toBe(true);
     });
 
     it("names no owned cell for a piece that owns none narrower than itself", async () => {
