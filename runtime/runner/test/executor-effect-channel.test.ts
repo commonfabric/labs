@@ -695,6 +695,46 @@ describe("Phase 4 client-effect channel", () => {
     cancelDemand();
   });
 
+  it("acks and retires the intent of a fire that follows document-release passes in a space the client keeps open", async () => {
+    // The ack is the channel's answer to the intent arriving, so a retired
+    // instance says the session still received its effects document after
+    // the passes removed the watches nothing held.
+
+    const navigations = new NavigationLog();
+    ({ manager: clientManager, runtime: clientRuntime } = openClient(
+      aliceSigner,
+      { navigations },
+    ));
+    const engine = await server.engineForSpace(space);
+    const { result } = await standUp(clientRuntime, NAVIGATE_PATTERN, {
+      arg: "release-arg",
+      result: "release-result",
+    });
+    const cancelDemand = result.sink(() => {});
+    await clientRuntime.idle();
+    await clientRuntime.storageManager.synced();
+
+    // Two passes: the first keeps what was loaded since the runtime began.
+    await clientRuntime.scheduler.idle();
+    await clientManager.releaseUnreadDocuments();
+    await clientManager.releaseUnreadDocuments();
+    expect(clientManager.openedSpaces()).toContain(space);
+
+    host = newHost();
+    result.key("go").send({});
+    await navigations.reached(1);
+    await clientRuntime.idle();
+    await clientRuntime.storageManager.synced();
+    await awaitReplica(
+      clientManager,
+      () => retiredInstance(engine, aliceSigner.did(), clientManager.id),
+    );
+    await settleServing(engine, clientRuntime);
+    expect(navigations.targets.length).toBe(1);
+
+    cancelDemand();
+  });
+
   it("cascade × capable client (review M1): the cascade hop's navigateTo enacts EXACTLY once — one navigation, one target", async () => {
     // The independent review's probe 6, as a test: on a CASCADE hop the
     // client's speculative run and the server's authoritative run mint
