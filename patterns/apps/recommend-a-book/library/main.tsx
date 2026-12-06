@@ -41,18 +41,28 @@ export interface LibraryOutput {
   addAuthor: Stream<{ name: string }>;
 }
 
-/** Adds a title and author supplied by the reader. */
-const addBook = handler<Book, { books: Writable<Book[]> }>(
+/**
+ * Adds a title and author supplied by the reader. The handler writes the
+ * whole list, so the addition is stored under the list's label; an item
+ * appended on its own is stored with none, and a Shelf does not show it.
+ */
+const addBook = handler<Book, { books: PerUser<Writable<Book[]>> }>(
   ({ title, author }, { books }) => {
     if (title.trim() === "") return;
-    books.push({ title: title.trim(), author: author.trim() });
+    books.set([
+      ...books.get(),
+      { title: title.trim(), author: author.trim() },
+    ]);
   },
 );
 
-/** Adds an author supplied by the reader. */
-const addAuthor = handler<{ name: string }, { authors: Writable<string[]> }>(
+/** Adds an author supplied by the reader, writing the whole list as `addBook` does. */
+const addAuthor = handler<
+  { name: string },
+  { authors: PerUser<Writable<string[]>> }
+>(
   ({ name }, { authors }) => {
-    if (name.trim() !== "") authors.push(name.trim());
+    if (name.trim() !== "") authors.set([...authors.get(), name.trim()]);
   },
 );
 
@@ -78,7 +88,11 @@ export default pattern<Record<string, never>, LibraryOutput>(() => {
   const invitations = new Writable.perUser<PreviousInvitationOutput[]>([]);
   const invitationReady = new Writable.perUser(false);
   const publishedLibrary = new Writable.perSpace<LibrarySlot>({});
-  const reading = computed((): LibrarySeed => ({
+  // Each reader's shelf, and the display made from it, is stored for that
+  // reader. A value made from a reader's private additions carries their
+  // label, and one document holding two readers' values is readable by
+  // neither of them.
+  const readingForUser = computed((): PerUser<LibrarySeed> => ({
     books: [...(seed.state.result?.books ?? []), ...addedBooks.get()],
     favoriteAuthors: [
       ...new Set([
@@ -97,14 +111,14 @@ export default pattern<Record<string, never>, LibraryOutput>(() => {
   });
   const appendBook = addBook({ books: addedBooks });
   const appendAuthor = addAuthor({ authors: addedAuthors });
-  const view = LibraryView({
+  const viewForUser = LibraryView.asScope("user")({
     profile: profile.result!,
-    books: reading.books,
-    favoriteAuthors: reading.favoriteAuthors,
-    agentStatus: computed(() =>
+    books: readingForUser.books,
+    favoriteAuthors: readingForUser.favoriteAuthors,
+    agentStatus: computed((): PerUser<string> =>
       seed.state.pending ? "Finding books and authors you may enjoy…" : ""
     ),
-    agentError: computed(() => seed.state.error ?? ""),
+    agentError: computed((): PerUser<string> => seed.state.error ?? ""),
     addBook: appendBook,
     addAuthor: appendAuthor,
     createInvitation: create,
@@ -115,12 +129,12 @@ export default pattern<Record<string, never>, LibraryOutput>(() => {
     [UI]: (
       <cf-vstack>
         {profile[UI]}
-        {view}
+        {viewForUser}
         {invitationReady.get()
           ? (
             <cf-vstack>
               <cf-share-snapshot
-                $source={reading}
+                $source={readingForUser}
                 $recipient={invitation}
                 audienceKind="space"
                 $result={publishedLibrary.key("value")}
@@ -133,7 +147,7 @@ export default pattern<Record<string, never>, LibraryOutput>(() => {
           : null}
       </cf-vstack>
     ),
-    reading,
+    reading: readingForUser,
     seeding: seed.state,
     addedBooks,
     addedAuthors,
