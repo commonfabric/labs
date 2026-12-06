@@ -466,10 +466,38 @@ describe("collectConsumedLabel()", () => {
 
       expect(reads.map(({ covering, parts }) => ({ covering, parts })))
         .toEqual([
-          { covering: ["anyone"], parts: [] },
-          { covering: ["mine"], parts: [["anyone"]] },
+          { covering: ["anyone"], parts: [["anyone"]] },
+          { covering: ["mine"], parts: [["mine"], ["anyone"], ["anyone"]] },
           { covering: ["mine"], parts: [] },
         ]);
+    });
+
+    it("gives a container's contents the label in force below it, which an entry on its membership alone is not part of", () => {
+      const entries = [
+        { path: [], label: { confidentiality: [] } },
+        {
+          path: [],
+          observes: "enumerate",
+          label: { confidentiality: ["mine"] },
+        },
+      ];
+      const [whole] = collectConsumedLabel(
+        transaction([], [read(["value"])], entries),
+      ).payloadReads();
+
+      expect(whole).toMatchObject({ covering: ["mine"], parts: [[]] });
+    });
+
+    it("gives an item under a `*` entry that entry's label, and not a named sibling's", () => {
+      const entries = [
+        { path: ["items", "*"], label: { confidentiality: ["anyone"] } },
+        { path: ["items", "0"], label: { confidentiality: ["mine"] } },
+      ];
+      const [list] = collectConsumedLabel(
+        transaction([], [read(["value", "items"])], entries),
+      ).payloadReads();
+
+      expect(list!.parts).toContainEqual(["anyone"]);
     });
 
     it("reports whether any entry labels what a read could have taken in", () => {

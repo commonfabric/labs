@@ -12480,6 +12480,13 @@ type ConsumedReadAddress = Pick<
 >;
 
 /**
+ * A path segment no stored entry names, which only a `*` entry matches.
+ * {@link collectConsumedLabel} resolves the label of a container's contents
+ * at it.
+ */
+const UNNAMED_MEMBER = "\u0000";
+
+/**
  * One read of a document's payload, as {@link collectConsumedLabel} reports
  * it to a boundary that has to fit each read on its own.
  */
@@ -12501,11 +12508,12 @@ export type ConsumedPayloadRead = {
   readonly covering: readonly CfcConfClause[];
 
   /**
-   * The confidentiality in force at each labeled path below `path`, for a
-   * read that took in what lies below it. An entry there can replace a
-   * clause of `covering`, as one on a field released from a private record
-   * does, so each is the label of a part of what was read. None for a read
-   * of the value at `path` alone.
+   * For a read that took in what lies below `path`, the confidentiality in
+   * force over each part of it: the contents at `path`, which an entry that
+   * applies at `path` alone does not speak for, and each labeled path below
+   * with its own contents. An entry there can replace a clause of
+   * `covering`, as one on a field released from a private record does. None
+   * for a read of the value at `path` alone.
    */
   readonly parts: readonly (readonly CfcConfClause[])[];
 
@@ -12832,24 +12840,44 @@ const collectConsumedLabelImpl = (
           read.type ?? "application/json",
         ]),
       ) ?? [];
+      // What the read observed decides which entries speak for it, as it
+      // does for the labels the read consumes: an entry that labels only
+      // which reference sits in a slot says nothing of a value.
+      const shape = read.nonRecursive === true ? "shape" : "value";
+      const speaking = entries.filter((entry) =>
+        readConsumesEntry(shape, entry)
+      );
       // The label in force at a path is what the entries at and above it
       // resolve to, an entry replacing the one above it within its component.
       const inForce = (at: readonly string[]): CfcConfClause[] => {
         const clauses: CfcConfClause[] = [];
         for (
-          const clause of labelForEntriesAtPath(entries, at)?.confidentiality ??
-            []
+          const clause of labelForEntriesAtPath(speaking, at)
+            ?.confidentiality ?? []
         ) {
           clauses.push(clause);
         }
         return uniqueCfcAtoms(clauses);
       };
-      const below = new Map<string, readonly string[]>();
+      // A member no entry names: a segment only a `*` entry matches. The
+      // label in force there is the label of a container's contents, which
+      // leaves out an entry that applies at the container's own path alone,
+      // and for a `*` path it is the label of an item no sibling's entry
+      // speaks for.
+      const unnamed = (at: readonly string[]) =>
+        at.map((segment) => segment === "*" ? UNNAMED_MEMBER : segment);
+      const parts: CfcConfClause[][] = [];
       if (read.nonRecursive !== true) {
-        for (const entry of entries) {
+        const below = new Map<string, readonly string[]>();
+        for (const entry of speaking) {
           if (entry.path.length > path.length && isPrefix(path, entry.path)) {
             below.set(pathKey(entry.path), entry.path);
           }
+        }
+        parts.push(inForce([...path, UNNAMED_MEMBER]));
+        for (const at of below.values()) {
+          parts.push(inForce(unnamed(at)));
+          parts.push(inForce([...unnamed(at), UNNAMED_MEMBER]));
         }
       }
       resolved.push({
@@ -12861,7 +12889,7 @@ const collectConsumedLabelImpl = (
           isPrefix(entry.path, path) || isPrefix(path, entry.path)
         ),
         covering: inForce(path),
-        parts: [...below.values()].map(inForce),
+        parts,
       });
     }
     return resolved;

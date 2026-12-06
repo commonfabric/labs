@@ -443,7 +443,7 @@ describe("worker-reconciler-cfc-shelf", () => {
       );
       view.cancel();
 
-      expect(view.bindings()).toEqual(["shelf-mark"]);
+      expect(view.bindings()).toEqual(["shelfMark"]);
     });
 
     it("withholds the unlabeled props of an element whose props are a cell holding the mark", async () => {

@@ -334,8 +334,8 @@ the `SPEC-PENDING` marker in `audienceRefusal()`
 **The audience.** It is the `User(<principal>)` atoms of the host's configured
 root ceiling (`viewerAudienceOf()`). The ceiling's `PersonalSpace` entry and
 its bare DID are left out. A root ceiling that names no person, as a host with
-the display ceiling turned off has, gives the empty audience, under which
-nothing fits. Boundary props are read statically, so a Shelf takes no audience
+the display ceiling turned off has, gives the empty audience, under which only markup
+shows. Boundary props are read statically, so a Shelf takes no audience
 from its props, and a Shelf inside a Shelf has the same audience.
 
 **The fit.** `audienceRefusal()` runs first in `readRefusal()`, before the
@@ -346,7 +346,9 @@ through:
   in `payloadReads()`: every read of a document's payload, of a labeled
   document or not, with the confidentiality in force at the path it was made
   at, an entry replacing the one above it within its component, and the
-  confidentiality in force at each labeled path below that it took in. A read
+  confidentiality in force over each part below that it took in: the
+  contents at its path, which an entry labeling only a container's shape or
+  membership does not speak for, and each labeled path below. A read
   fits when each of those labels holds a clause whose every alternative is in
   the audience (`confidentialityWithinAudience()`), so a field released from a
   private record does not fit under the record's own clause. The labels a read consumed are a join,
@@ -391,9 +393,7 @@ which is wider than a pattern's own source:
 
 Nothing stored tells such content from the markup a pattern's setup wrote.
 Closing this needs a claim on view documents that says what wrote them, or a
-label that unlabeled data of a space takes from where it lives. A document
-whose only entry labels its shape or its membership, and not its values, also
-counts as covered.
+label that unlabeled data of a space takes from where it lives.
 
 **Composition.** A Shelf only adds a refusal:
 

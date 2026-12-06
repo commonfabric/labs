@@ -858,8 +858,15 @@ export class WorkerReconciler {
       }
       // However a view writes the mark, the element is given the one
       // property that draws it.
-      if (op.op === "set-prop" && isShelfMarkProp(op.key)) {
+      if (
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+        isShelfMarkProp(op.key)
+      ) {
         this.#pendingOps.push({ ...op, key: SHELF_MARK_PROP });
+        continue;
+      }
+      if (op.op === "set-binding" && isShelfMarkProp(op.propName)) {
+        this.#pendingOps.push({ ...op, propName: SHELF_MARK_PROP });
         continue;
       }
       // What a Shelf is told of a refusal inside it comes from the renderer
