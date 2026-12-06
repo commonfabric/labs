@@ -31,6 +31,7 @@ import {
   testSessionOpenAuthFactory,
   TestStorageManager,
 } from "./memory-v2-test-utils.ts";
+import { flushMicrotasks } from "./speculation-intent-test-utils.ts";
 
 const signer = await Identity.fromPassphrase("space-release-outage");
 
@@ -51,6 +52,7 @@ class OutageTransport implements MemoryV2Client.Transport {
   readonly removalDropped = defer<void>();
 
   readonly #server: MemoryV2Server.Server;
+  #closed = false;
   #online = defer<void>();
   #offline = false;
   #receiver: (payload: string) => void = () => {};
@@ -60,6 +62,11 @@ class OutageTransport implements MemoryV2Client.Transport {
   /** Constructs an instance which connects to `server` on its first send. */
   constructor(server: MemoryV2Server.Server) {
     this.#server = server;
+  }
+
+  /** Whether the client has closed this transport. */
+  get closed(): boolean {
+    return this.#closed;
   }
 
   /** @inheritDoc */
@@ -80,6 +87,7 @@ class OutageTransport implements MemoryV2Client.Transport {
 
   /** @inheritDoc */
   close(): Promise<void> {
+    this.#closed = true;
     this.#connection?.close();
     this.#connection = null;
     return Promise.resolve();
@@ -121,9 +129,12 @@ describe("a space released around a connection outage", () => {
   let id: URI;
 
   /** The transport and client of the reader's session in `space`. */
-  let link: { transport: OutageTransport; client: MemoryV2Client.Client };
+  let link:
+    | { transport: OutageTransport; client: MemoryV2Client.Client }
+    | undefined;
 
   beforeEach(async () => {
+    link = undefined;
     server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
     writerStorage = EmulatedStorageManager.connectTo(server, { as: signer });
     writer = new Runtime({
@@ -141,7 +152,8 @@ describe("a space released around a connection outage", () => {
           instanceNames: namesInstancesByDefault(),
           transport,
         });
-        if (opened === space) link = { transport, client };
+        // The first session in `space` is the one the cases release.
+        if (opened === space) link ??= { transport, client };
         const session = await client.mount(
           opened,
           mountOptions,
@@ -193,14 +205,28 @@ describe("a space released around a connection outage", () => {
 
   const isOpen = () => readerStorage.openedSpaces().includes(space);
 
+  /**
+   * Watches the counter again, which opens `space` again, and resolves once
+   * that watch has asked for the session, which the release holds back, to
+   * the watch still under way.
+   */
+  const reopening = async (): Promise<
+    { watched: ReturnType<typeof watch> }
+  > => {
+    const watched = watch();
+    // The watch asks for its session in a microtask of its own.
+    await flushMicrotasks();
+    return { watched };
+  };
+
   /** Resolves once the connection the reader opened `space` on is `state`. */
   const connection = async (state: MemoryV2Client.ConnectionState) => {
-    const { client } = link;
+    const { client } = link!;
     while (client.connectionState !== state) await client.whenStateChanged();
   };
 
   it("keeps a space open through a pass while its connection is down, and loads its watched document as the server holds it once a later pass has released it and it reopens", async () => {
-    const { transport } = link;
+    const { transport } = link!;
     transport.goOffline();
     await connection("reconnecting");
     await releaseTwice();
@@ -217,7 +243,7 @@ describe("a space released around a connection outage", () => {
   });
 
   it("opens a released space again after its connection dropped while the removal of its watches was unanswered", async () => {
-    const { transport } = link;
+    const { transport } = link!;
     transport.dropRemovals = true;
     await releaseTwice();
     expect(isOpen()).toBe(false);
@@ -234,7 +260,7 @@ describe("a space released around a connection outage", () => {
   });
 
   it("closes its storage manager while the removal of a released space's watches is unanswered", async () => {
-    const { transport } = link;
+    const { transport } = link!;
     transport.dropRemovals = true;
     await releaseTwice();
     await transport.removalDropped.promise;
@@ -245,7 +271,7 @@ describe("a space released around a connection outage", () => {
   });
 
   it("closes its storage manager while the connection is down and the removal of a released space's watches is unanswered", async () => {
-    const { transport } = link;
+    const { transport } = link!;
     transport.dropRemovals = true;
     await releaseTwice();
     await transport.removalDropped.promise;
@@ -257,8 +283,79 @@ describe("a space released around a connection outage", () => {
     expect(readerStorage.openedSpaces()).toEqual([]);
   });
 
+  for (const how of ["close", "closeNow"] as const) {
+    it(`settles \`${how}()\` while a reopening of a released space waits for the unanswered removal of its watches`, async () => {
+      const { transport } = link!;
+      transport.dropRemovals = true;
+      await releaseTwice();
+      await transport.removalDropped.promise;
+      const { watched } = await reopening();
+
+      await readerStorage[how]();
+
+      expect((await watched).error).toBeDefined();
+      expect(transport.closed).toBe(true);
+    });
+  }
+
+  it("closes its storage manager while the connection is down and a reopening of a released space waits for the unanswered removal of its watches", async () => {
+    const { transport } = link!;
+    transport.dropRemovals = true;
+    await releaseTwice();
+    await transport.removalDropped.promise;
+    transport.dropRemovals = false;
+    transport.goOffline();
+    await connection("reconnecting");
+    const { watched } = await reopening();
+
+    await readerStorage.close();
+
+    expect((await watched).error).toBeDefined();
+  });
+
+  describe("a space opened again, with no session, while its release waits for the removal of its watches", () => {
+    // Reading a document by address opens the space without opening a
+    // session in it, so nothing of the reopened space is in use.
+
+    /** Releases `space`, and opens it again once the removal is dropped. */
+    const reopenedDuringRelease = async () => {
+      const { transport } = link!;
+      transport.dropRemovals = true;
+      await releaseTwice();
+      await transport.removalDropped.promise;
+      readerStorage.open(space);
+      await readerStorage.releaseUnreadDocuments();
+      return transport;
+    };
+
+    it("stays open through a pass", async () => {
+      await reopenedDuringRelease();
+
+      expect(isOpen()).toBe(true);
+    });
+
+    it("loads its watched document once the connection dropped and returned", async () => {
+      const transport = await reopenedDuringRelease();
+      transport.dropRemovals = false;
+      transport.goOffline();
+      await connection("reconnecting");
+      transport.goOnline();
+
+      expect((await watch()).error).toBeUndefined();
+      expect(held()).toEqual({ n: 1 });
+    });
+
+    it("has the released session's connection closed when its storage manager closes", async () => {
+      const transport = await reopenedDuringRelease();
+
+      await readerStorage.close();
+
+      expect(transport.closed).toBe(true);
+    });
+  });
+
   it("closes its storage manager while the connection of a space it kept open is down", async () => {
-    link.transport.goOffline();
+    link!.transport.goOffline();
     await connection("reconnecting");
     await releaseTwice();
     expect(isOpen()).toBe(true);

@@ -3320,6 +3320,10 @@ export class StorageManager implements IStorageManager {
     // presenting it afterwards would mount the OLD id under a stale token.
     this.#detachedSessionResumes.clear();
     this.#releasedSessions.clear();
+    // Begun before the providers are destroyed: a provider of a space whose
+    // release is unanswered waits for that release to open its session, and
+    // its own teardown waits for that open.
+    const releasesFinished = this.#finishReleases();
     // The lease releases AFTER teardown drains: a queued sync frame applied
     // during provider destruction still registers its schema documents
     // inside this session's epoch, not after the clear.
@@ -3350,7 +3354,9 @@ export class StorageManager implements IStorageManager {
     } finally {
       // The providers have ended their sessions, and so have the spaces
       // released before, so whatever connection the factory kept open for
-      // them has nothing left on it.
+      // them has nothing left on it. A pass under way when the close began
+      // may have released a space since, which the second call ends.
+      await releasesFinished;
       await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
@@ -3396,6 +3402,8 @@ export class StorageManager implements IStorageManager {
     this.#forgetFollowUps();
     this.#detachedSessionResumes.clear();
     this.#releasedSessions.clear();
+    // Begun before the providers are destroyed, as in `close()`.
+    const releasesFinished = this.#finishReleases();
     try {
       if (this.#providers.size === 0) {
         return;
@@ -3415,6 +3423,7 @@ export class StorageManager implements IStorageManager {
       this.#dataURISyncs.clear();
       this.#sessionId = crypto.randomUUID();
     } finally {
+      await releasesFinished;
       await this.#finishReleases();
       await this.#sessionFactory.close?.();
       this.#schemaRegistryLease?.();
@@ -3917,7 +3926,8 @@ export class StorageManager implements IStorageManager {
    * `space`, whose provider is `provider`. This manager's own spaces, the
    * signer's home and a serving manager's home, are always in use, and so
    * is a space opened since the pass began, one whose session was refused,
-   * and one a load is pending in.
+   * one whose earlier release has not finished, and one a load is pending
+   * in.
    */
   #isUnusedSpace(space: MemorySpace, provider: Provider): boolean {
     if (
@@ -3926,6 +3936,10 @@ export class StorageManager implements IStorageManager {
     ) {
       return false;
     }
+    // A space still being released is released once: a second release
+    // would take the first one's place, and the next open would no longer
+    // wait for the first to finish.
+    if (this.#releasingSessions.has(space)) return false;
     // A crossing load registers as a pending load too.
     for (const entry of this.#pendingLoads.values()) {
       if (entry.address.space === space) return false;
@@ -3992,7 +4006,12 @@ export class StorageManager implements IStorageManager {
       return resume === undefined ? opened : this.#afterResume(space, opened);
     };
     const releasing = this.#releasingSessions.get(space);
-    return releasing === undefined ? open() : releasing.then(open);
+    if (releasing === undefined) return open();
+    return releasing.then(() => {
+      // A provider destroyed while it waited opens no session.
+      routeSignal.throwIfAborted();
+      return open();
+    });
   }
 
   /**

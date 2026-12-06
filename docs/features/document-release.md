@@ -298,8 +298,11 @@ connection is back releases it. Nothing asks for a pass because a connection
 returned. If the connection drops while the removal is unanswered, the removal
 waits for the session to be restored, and the released session is resumed
 with the token that restore gave it. A session opened in the space meanwhile
-waits for that, as it waits for the close. Closing the storage manager does
-not: it closes each session still being released at once. Where the server
+waits for that, as it waits for the close, and a pass does not release the
+space a second time until the first release has finished. Closing the storage
+manager does not wait: it closes each session still being released at once,
+before its other sessions, and a session that was waiting to open in such a
+space is not opened. Where the server
 does not advertise `watchRemoveV1`, the watches stay and the reopened replica
 receives each such document when it next changes.
 
