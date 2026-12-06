@@ -43,6 +43,7 @@ export const CFC_DENIAL_CODES = [
   "write-prepare-invalidated",
   "write-prepared-digest-mismatch",
   "render-confidentiality-ceiling",
+  "render-shelf-audience",
   "render-remote-load",
   "render-text-integrity",
   "render-literal-text-integrity",

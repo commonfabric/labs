@@ -127,6 +127,23 @@ export interface RenderPolicy {
   remoteLoadsBlocked?: boolean;
 
   /**
+   * The principals a Shelf above this subtree names as its audience. When
+   * set, a value renders in the subtree only if every read behind it is
+   * covered by a clause that admits no reader outside this list, fitted on
+   * the label as stored, before any exchange rule
+   * (`docs/specs/cfc-render-boundary-composition.md`, "Shelf"). An empty list
+   * admits nothing. Undefined means no Shelf is above. Inherited, and only
+   * ever narrowed on the way down.
+   */
+  privateAudience?: readonly CfcConfClause[];
+
+  /**
+   * The Shelf elements above this subtree, each of which is told when a value
+   * inside it is refused for its audience. Set with `privateAudience`.
+   */
+  shelfNodeIds?: ReadonlySet<number>;
+
+  /**
    * Confidentiality atoms this subtree may declassify before applying the max bound.
    * This is a temporary low-level capability hook for trusted UI experiments.
    */

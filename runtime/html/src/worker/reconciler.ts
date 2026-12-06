@@ -95,6 +95,7 @@ import {
   rootRenderPolicyFor,
   schemaLabelSummary,
   UNREADABLE_LABELS,
+  viewerAudienceOf,
 } from "./display-fit.ts";
 import { generateChildKeys } from "./keying.ts";
 import type {
@@ -143,6 +144,32 @@ const CFC_RENDER_BOUNDARY_TAG = "cf-cfc-render-boundary";
 const CFC_AUTHORSHIP_TAG = "cf-cfc-authorship";
 const CFC_BLOCKED_PLACEHOLDER_TAG = "cf-cfc-blocked";
 const CFC_TEXT_INTEGRITY_PLACEHOLDER = "Content hidden by integrity policy";
+
+/**
+ * The element that says what it holds is private to its viewer. What renders
+ * inside one is held to its audience (`RenderPolicy.privateAudience`), and
+ * the element is told when something inside it was refused
+ * ({@link SHELF_BLOCKED_PROP}).
+ */
+const CFC_SHELF_TAG = "cf-shelf";
+
+/**
+ * The attribute that makes one element a Shelf of its own, its own props and
+ * bindings included, as a single private field in a row everyone shares is.
+ */
+const SHELF_MARK_PROPS: readonly string[] = ["shelf-mark", "shelfMark"];
+
+/** The prop a Shelf element is told through that a value in it was refused. */
+const SHELF_BLOCKED_PROP = "blockedInside";
+
+/** What stands in for a value a Shelf's audience refused. */
+const CFC_SHELF_PLACEHOLDER_TEXT = "Not shown: this part isn't private.";
+
+/** Whether `key` names the Shelf mark, as a prop or as a binding. */
+function isShelfMarkProp(key: string): boolean {
+  return key.replace(/^\$/, "").replaceAll("-", "").toLowerCase() ===
+    "shelfmark";
+}
 const TEXT_INTEGRITY_PROP_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
   new Map([
     ["cf-chat-message", new Set(["name", "content"])],
@@ -440,6 +467,15 @@ export class WorkerReconciler {
   #pendingRetiredHandlers = new Set<number>();
   #batchIdCounter = 0;
   #pendingOps: VDomOp[] = [];
+
+  /** The elements that are Shelves now, by tag or by mark. */
+  #liveShelves = new Set<number>();
+
+  /** The elements whose Shelf mark holds their own props to its audience. */
+  #shelfMarked = new Set<number>();
+
+  /** For each Shelf, the places inside it whose value its audience refused. */
+  #shelfBlocks = new Map<number, Set<unknown>>();
   #flushScheduled = false;
 
   /** The actual root child node (not the container). */
@@ -792,8 +828,100 @@ export class WorkerReconciler {
    * Queue operations to be sent to the main thread.
    */
   #queueOps(ops: VDomOp[]): void {
-    for (const op of ops) this.#pendingOps.push(op);
+    for (const op of ops) {
+      // The mark reaches the page only on an element whose props are held to
+      // the audience it claims. An element that came by the mark some other
+      // way, through a props cell that gained it or a binding, does not wear
+      // it.
+      if (
+        (op.op === "set-prop" && isShelfMarkProp(op.key) ||
+          op.op === "set-binding" && isShelfMarkProp(op.propName)) &&
+        !this.#shelfMarked.has(op.nodeId)
+      ) {
+        continue;
+      }
+      this.#pendingOps.push(op);
+    }
     this.#scheduleFlush();
+  }
+
+  /** Whether `node` carries the Shelf mark, whatever its value. */
+  #hasShelfMark(node: WorkerVNode): boolean {
+    const props = this.#propsForRenderPolicy(node);
+    return isObjectNotArray(props) &&
+      SHELF_MARK_PROPS.some((key) => key in props);
+  }
+
+  /**
+   * `policy` held to the audience of the Shelf that the element `nodeId` is:
+   * the viewer, as the root ceiling names them, or what an enclosing Shelf's
+   * audience and that have in common. A Shelf only narrows.
+   */
+  #withShelfAudience(policy: RenderPolicy, nodeId: number): RenderPolicy {
+    const viewer = viewerAudienceOf(this.#rootRenderPolicy.maxConfidentiality);
+    const outer = policy.privateAudience;
+    this.#liveShelves.add(nodeId);
+    return {
+      ...policy,
+      privateAudience: outer === undefined
+        ? viewer
+        : outer.filter((atom) =>
+          viewer.some((member) => deepEqual(member, atom))
+        ),
+      shelfNodeIds: new Set([...(policy.shelfNodeIds ?? []), nodeId]),
+    };
+  }
+
+  /**
+   * The policy the element `nodeId`'s own props and bindings are decided
+   * under: `policy`, held to a Shelf's audience when `node` carries the mark.
+   */
+  #ownRenderPolicyForNode(
+    node: WorkerVNode,
+    policy: RenderPolicy,
+    nodeId: number,
+  ): RenderPolicy {
+    if (!this.#hasShelfMark(node)) {
+      this.#shelfMarked.delete(nodeId);
+      return policy;
+    }
+    this.#shelfMarked.add(nodeId);
+    return this.#withShelfAudience(policy, nodeId);
+  }
+
+  /**
+   * Records whether the Shelf audience of `policy` refuses the value at
+   * `site`, and tells each Shelf above it when the first value inside it is
+   * refused and when the last one no longer is.
+   */
+  #noteShelfRefusal(
+    policy: RenderPolicy,
+    site: unknown,
+    refused: boolean,
+  ): void {
+    for (const nodeId of policy.shelfNodeIds ?? []) {
+      if (!this.#liveShelves.has(nodeId)) continue;
+      let sites = this.#shelfBlocks.get(nodeId);
+      const was = sites !== undefined && sites.size > 0;
+      if (refused) {
+        if (sites === undefined) {
+          sites = new Set();
+          this.#shelfBlocks.set(nodeId, sites);
+        }
+        sites.add(site);
+      } else {
+        sites?.delete(site);
+      }
+      const now = sites !== undefined && sites.size > 0;
+      if (was !== now) {
+        this.#queueOps([{
+          op: "set-prop",
+          nodeId,
+          key: SHELF_BLOCKED_PROP,
+          value: now,
+        }]);
+      }
+    }
   }
 
   /**
@@ -826,6 +954,11 @@ export class WorkerReconciler {
   #cleanupNodeHandlers(state: NodeState | ChildNodeState): void {
     // Clean up element state handlers if present
     const elementState = "elementState" in state ? state.elementState : state;
+    if (elementState !== undefined) {
+      this.#liveShelves.delete(elementState.nodeId);
+      this.#shelfMarked.delete(elementState.nodeId);
+      this.#shelfBlocks.delete(elementState.nodeId);
+    }
     if (elementState && "eventHandlers" in elementState) {
       for (const handlerId of elementState.eventHandlers.values()) {
         this.#retireHandlerId(handlerId);
@@ -908,6 +1041,9 @@ export class WorkerReconciler {
     let policy = node.name.toLowerCase() === "style"
       ? this.#remoteLoadPolicyOf(parentPolicy)
       : parentPolicy;
+    if (node.name === CFC_SHELF_TAG || this.#hasShelfMark(node)) {
+      policy = this.#withShelfAudience(policy, nodeId);
+    }
 
     if (node.name === CFC_RENDER_BOUNDARY_TAG) {
       const props = this.#propsForRenderPolicy(node);
@@ -936,7 +1072,7 @@ export class WorkerReconciler {
       // allowance, the text-integrity policy, and the subtree's remote-load
       // block. A boundary narrows maxConfidentiality and never sheds a field.
       policy = {
-        ...parentPolicy,
+        ...policy,
         maxConfidentiality: this.#narrowMaxConfidentiality(
           parentPolicy.maxConfidentiality,
           localMax,
@@ -1164,8 +1300,11 @@ export class WorkerReconciler {
         propName,
         cellRef: this.#cellRefForBinding(cell),
       }]);
+    // Inside a Shelf a reference sink is decided like any other binding: the
+    // operation it hands the reference to is not held to the audience.
     if (
-      REFERENCE_BINDING_SINKS.get(state.tagName)?.has(propName) ||
+      (REFERENCE_BINDING_SINKS.get(state.tagName)?.has(propName) &&
+        state.renderPolicy.privateAudience === undefined) ||
       admitsEverything(state.renderPolicy)
     ) {
       bind();
@@ -1460,6 +1599,15 @@ export class WorkerReconciler {
     const refused = firstRefusal(({ source, reads }) =>
       readRefusal(source, reads, policy, this.#fitSources, watch)
     );
+    if (policy.shelfNodeIds !== undefined) {
+      const site = `${state.nodeId}\u0000${key}`;
+      const outside = refused?.reachable === true &&
+        refused.refusal.outsideAudience === true;
+      if (outside && shown !== false) {
+        watch.addCancel(() => this.#noteShelfRefusal(policy, site, false));
+      }
+      this.#noteShelfRefusal(policy, site, outside);
+    }
     const remoteRefused =
       refused === undefined && this.#isRemoteLoadProp(state, key, value)
         ? firstRefusal(({ source, reads }) =>
@@ -2073,7 +2221,15 @@ export class WorkerReconciler {
         left.declassifyConfidentiality,
         right.declassifyConfidentiality,
       ) &&
-      this.#textIntegrityPolicyEquals(left, right);
+      this.#textIntegrityPolicyEquals(left, right) &&
+      (left.privateAudience === undefined ||
+          right.privateAudience === undefined
+        ? left.privateAudience === right.privateAudience
+        : this.#atomListsEqual(left.privateAudience, right.privateAudience)) &&
+      this.#boundaryNodeIdsEqual(
+        left.shelfNodeIds ?? new Set(),
+        right.shelfNodeIds ?? new Set(),
+      );
   }
 
   #textIntegrityPolicyEquals(
@@ -2117,8 +2273,8 @@ export class WorkerReconciler {
    * Whether a render mounted from a reference, which starts from the root
    * policy, holds what it shows to everything `policy` holds an element to:
    * the policy's ceiling holds every clause (`CfcConfClause`) of the root
-   * ceiling, and no text-integrity requirement is in force, since a nested
-   * render applies none. A boundary only narrows a ceiling and only adds
+   * ceiling, and neither a text-integrity requirement nor a Shelf's audience
+   * is in force, since a nested render applies neither. A boundary only narrows a ceiling and only adds
    * declassification, so the first condition holds exactly when no boundary
    * above the element lowered the ceiling.
    */
@@ -2126,6 +2282,7 @@ export class WorkerReconciler {
     const root = this.#rootRenderPolicy.maxConfidentiality;
     const own = policy.maxConfidentiality;
     return policy.textIntegrity === undefined &&
+      policy.privateAudience === undefined &&
       (root === undefined ? own === undefined : own !== undefined &&
         root.every((atom) => own.some((held) => deepEqual(atom, held))));
   }
@@ -2180,6 +2337,18 @@ export class WorkerReconciler {
     summary: () => RenderLabelSummary,
     policy: RenderPolicy,
   ): void {
+    if (policy.privateAudience !== undefined) {
+      const refusal = summary();
+      if (refusal.outsideAudience) {
+        reportCfcDenial(
+          "render-shelf-audience",
+          "a value inside a Shelf can be read by someone outside its " +
+            "audience, or carries no label that says who can read it",
+          () => ({ ...refusal, audience: policy.privateAudience }),
+        );
+        return;
+      }
+    }
     reportCfcDenial(
       "render-confidentiality-ceiling",
       "the render policy did not admit a cell's confidentiality label",
@@ -2787,7 +2956,11 @@ export class WorkerReconciler {
       oldState.childRenderPolicy,
       childPolicy,
     ) || oldState.childrenBlockedByPolicy !== policyChildren.blocked;
-    oldState.renderPolicy = policy;
+    oldState.renderPolicy = this.#ownRenderPolicyForNode(
+      sanitized,
+      policy,
+      oldState.nodeId,
+    );
     oldState.childRenderPolicy = childPolicy;
     this.#setChildrenBlocked(oldState, policyChildren, childPolicy);
     oldState.sourceChildren = sanitized.children;
@@ -3796,7 +3969,7 @@ export class WorkerReconciler {
       propSubscriptions: new Map(),
       eventHandlers: new Map(),
       childOrder: [],
-      renderPolicy: policy,
+      renderPolicy: this.#ownRenderPolicyForNode(sanitized, policy, nodeId),
       childRenderPolicy: childPolicy,
       // Set from `activePolicyChildren` below, once binding props has had its
       // chance to resolve a boundary policy prop into `childRenderPolicy`.
@@ -3886,13 +4059,15 @@ export class WorkerReconciler {
   #createBlockedPlaceholder(
     ctx: ReconcileContext,
     policy: RenderPolicy,
-    reason: "policy" | "integrity" = "policy",
+    reason: "policy" | "integrity" | "audience" = "policy",
   ): NodeState {
     const nodeId = ctx.nextNodeId();
     const textId = ctx.nextNodeId();
     const integrityBlocked = reason === "integrity";
     const text = integrityBlocked
       ? CFC_TEXT_INTEGRITY_PLACEHOLDER
+      : reason === "audience"
+      ? CFC_SHELF_PLACEHOLDER_TEXT
       : CFC_POLICY_PLACEHOLDER_TEXT;
     if (integrityBlocked) {
       this.#markTextIntegrityBlocked(policy);
@@ -3912,6 +4087,8 @@ export class WorkerReconciler {
         key: "title",
         value: integrityBlocked
           ? "CFC text integrity policy blocked this content"
+          : reason === "audience"
+          ? CFC_SHELF_PLACEHOLDER_TEXT
           : "CFC render policy blocked this content",
       },
       { op: "create-text", nodeId: textId, text },
@@ -4508,7 +4685,11 @@ export class WorkerReconciler {
         policyChildren.blocked;
 
     childState.currentValue = child;
-    childState.elementState.renderPolicy = policy;
+    childState.elementState.renderPolicy = this.#ownRenderPolicyForNode(
+      sanitized,
+      policy,
+      childState.elementState.nodeId,
+    );
     childState.elementState.childRenderPolicy = childPolicy;
     this.#setChildrenBlocked(
       childState.elementState,
@@ -4637,6 +4818,7 @@ export class WorkerReconciler {
       addCancel,
       reeval: () => renderResolved(childState.currentValue),
     };
+    addCancel(() => this.#noteShelfRefusal(policy, childState, false));
 
     const renderResolved = (resolvedChild: unknown) => {
       const isInitialRender = childState.nodeId === -1;
@@ -4654,6 +4836,9 @@ export class WorkerReconciler {
         watch,
       );
       const refusedSpace = this.#refusedSpaceOf(cell);
+      const outsideAudience = refusedSpace === undefined &&
+        refusal?.outsideAudience === true;
+      this.#noteShelfRefusal(policy, childState, outsideAudience);
       const blockedByPolicy = refusedSpace !== undefined ||
         refusal !== undefined;
       const blockedByIntegrity = !blockedByPolicy &&
@@ -4680,6 +4865,8 @@ export class WorkerReconciler {
 
       const placeholder = refusedSpace !== undefined
         ? this.#accessPlaceholderKey(refusedSpace)
+        : outsideAudience
+        ? "audience"
         : "policy";
       if (!isInitialRender && valueUnchanged) {
         if (blockedByPolicy && currentContentState === "policy-blocked") {
@@ -4736,7 +4923,11 @@ export class WorkerReconciler {
 
         const blockedState = refusedSpace !== undefined
           ? this.#createAccessPlaceholder(ctx, policy, refusedSpace)
-          : this.#createBlockedPlaceholder(ctx, policy);
+          : this.#createBlockedPlaceholder(
+            ctx,
+            policy,
+            outsideAudience ? "audience" : "policy",
+          );
         childState.nodeId = blockedState.nodeId;
         childState.elementState = blockedState;
         childState.isText = false;
@@ -4846,7 +5037,12 @@ export class WorkerReconciler {
               ) ||
                 childState.elementState.childrenBlockedByPolicy !==
                   policyChildren.blocked;
-              childState.elementState.renderPolicy = contentPolicy;
+              childState.elementState.renderPolicy = this
+                .#ownRenderPolicyForNode(
+                  sanitized,
+                  contentPolicy,
+                  childState.elementState.nodeId,
+                );
               childState.elementState.childRenderPolicy = childPolicy;
               this.#setChildrenBlocked(
                 childState.elementState,
