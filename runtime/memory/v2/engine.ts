@@ -11630,7 +11630,11 @@ const cachedDocumentForRevision = (
  *
  * Retaining a revision drops every older revision of the same document
  * (branch, id and scope key) that the cache holds, and counts each in
- * `superseded`. What reads an older revision once a newer one is cached:
+ * `superseded`. Every revision the cache holds is durable, since what a
+ * transaction reads is staged until its rows are and discarded if it rolls
+ * back, so a newer revision is never taken back and the older one is never
+ * the document's head again. A conflicting commit is refused before it
+ * writes anything. What reads an older revision once a newer one is cached:
  *
  * - The rebuild of a later patched revision resumes from the newest cached
  *   revision below it, so the one revision it needs is the one being
