@@ -40,6 +40,7 @@ import {
   HeapWorld,
   LEAVE,
   leaveStep,
+  REGROWING,
   startLeaving,
   steerStep,
 } from "./runner-physics.ts";
@@ -79,6 +80,7 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   LEAVE,
   MOST_PLACES,
   OUTCOME_COLORS,
+  REGROWING,
   RUN_PALETTES,
   RUNNER_MAXIMUMS,
   SOCKET_CHECK_MS,
