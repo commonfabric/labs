@@ -734,8 +734,9 @@ process:
   keep a document's history: caching a revision drops the older revisions of
   the same document, and `superseded` counts those, so it climbs with commits
   to documents that are read again and is not a sign of pressure. Two cases
-  leave an older revision cached. A read at an older seq rebuilds the revision
-  it asks for unless a reader still holds a copy of it, and caches it beside
+  leave an older revision cached. A read at an older seq that the cache does
+  not serve rebuilds the revision it asks for unless a reader still holds a
+  copy of it, and caches it beside
   the newest only while it fits without evicting anything, until a newer
   revision supersedes both. A revision heavier than `budgetBytes` is served
   but not cached, so it supersedes nothing and the revision before it stays.
