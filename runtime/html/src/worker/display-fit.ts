@@ -134,9 +134,11 @@ export function admitsEverything(policy: RenderPolicy): boolean {
 /**
  * What keeps the Shelf audience of `policy` from admitting what `reads`
  * show, or undefined when it admits them or the policy names no audience.
- * Each read of a document's payload has to be covered, at or above the path
- * it was made at, by a stored clause that admits no reader outside the
- * audience (`confidentialityWithinAudience()`). The reads are fitted one by
+ * Each read of a document's payload has to be covered by a stored clause
+ * that admits no reader outside the audience
+ * (`confidentialityWithinAudience()`), in the label in force at the path it
+ * was made at and in the label in force at each labeled path below it that
+ * it took in. The reads are fitted one by
  * one and as stored: the labels they consumed are a join, which holds the
  * clauses of the most restricted part read and is silent about a part with
  * no label, and an exchange rule rewrites a clause naming a space into one
@@ -167,7 +169,10 @@ export function audienceRefusal(
   if (
     payload.length > 0 &&
     payload.every((read) =>
-      confidentialityWithinAudience(read.covering, audience) ||
+      confidentialityWithinAudience(read.covering, audience) &&
+        read.parts.every((part) =>
+          confidentialityWithinAudience(part, audience)
+        ) ||
       markup && !read.labeled
     )
   ) {

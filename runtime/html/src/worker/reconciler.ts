@@ -153,6 +153,9 @@ const CFC_TEXT_INTEGRITY_PLACEHOLDER = "Content hidden by integrity policy";
  */
 const CFC_SHELF_TAG = "cf-shelf";
 
+/** The property a marked element draws the mark from. */
+const SHELF_MARK_PROP = "shelfMark";
+
 /** The prop a Shelf element is told through that a value in it was refused. */
 const SHELF_BLOCKED_PROP = "blockedInside";
 
@@ -853,6 +856,12 @@ export class WorkerReconciler {
       ) {
         continue;
       }
+      // However a view writes the mark, the element is given the one
+      // property that draws it.
+      if (op.op === "set-prop" && isShelfMarkProp(op.key)) {
+        this.#pendingOps.push({ ...op, key: SHELF_MARK_PROP });
+        continue;
+      }
       // What a Shelf is told of a refusal inside it comes from the renderer
       // alone ({@link #noteShelfRefusal}), never from a view.
       if (
@@ -867,13 +876,15 @@ export class WorkerReconciler {
   }
 
   /**
-   * Whether the read of `cell` that consumed `read` took in text that the
-   * view node stored at `viewSource` holds among its own children: `cell` is
-   * a slot under that node's `children`, at any depth of nested view nodes
-   * and lists, and every payload read was of that slot itself, so no
-   * reference led the read to another place.
+   * Whether the read of `cell` that consumed `read` took in something the
+   * view node stored at `viewSource` holds itself, and no reference to it:
+   * text among its children when `part` is `text`, or the value of one of its
+   * props when `part` is `prop`, at any depth of nested view nodes and lists.
+   * `cell` is that slot, and every payload read was of the slot or, for a
+   * prop, of something under it, so no reference led the read elsewhere.
    */
-  #isInlineViewText(
+  #isInlineViewPart(
+    part: "text" | "prop",
     cell: Cell<unknown>,
     read: SinkConsumedLabel | undefined,
     viewSource: ReconcileContext["viewSource"],
@@ -882,20 +893,25 @@ export class WorkerReconciler {
     try {
       const { space, id, scope, path } = cell.getAsNormalizedFullLink();
       const below = path.slice(viewSource.path.length);
+      const nested = (segments: readonly string[]) =>
+        segments.every((segment) =>
+          segment === "children" || /^\d+$/.test(segment)
+        );
+      const shaped = part === "text"
+        ? below[0] === "children" && nested(below)
+        : below.at(-2) === "props" && nested(below.slice(0, -2));
       const payload = read.payloadReads();
-      return space === viewSource.space && id === viewSource.id &&
+      return shaped && space === viewSource.space && id === viewSource.id &&
         (scope ?? "space") === viewSource.scope &&
         viewSource.path.every((segment, index) => segment === path[index]) &&
-        below[0] === "children" &&
-        below.every((segment) =>
-          segment === "children" || /^\d+$/.test(segment)
-        ) &&
         payload.length > 0 &&
         payload.every((made) =>
           made.space === space && made.id === id &&
           made.scope === (scope ?? "space") &&
-          made.path.length === path.length &&
-          made.path.every((segment, index) => segment === path[index])
+          (part === "text"
+            ? made.path.length === path.length
+            : made.path.length >= path.length) &&
+          path.every((segment, index) => segment === made.path[index])
         );
     } catch {
       return false;
@@ -1679,8 +1695,18 @@ export class WorkerReconciler {
       }
       return undefined;
     };
+    // A prop a view node holds the value of itself is markup, as the text
+    // among its children is.
     const refused = firstRefusal(({ source, reads }) =>
-      readRefusal(source, reads, policy, this.#fitSources, watch)
+      readRefusal(
+        source,
+        reads,
+        policy,
+        this.#fitSources,
+        watch,
+        policy.privateAudience !== undefined && reads.length === 1 &&
+          this.#isInlineViewPart("prop", source, reads[0], state.viewSource),
+      )
     );
     if (policy.shelfNodeIds !== undefined) {
       const site = `${state.nodeId}\u0000${key}`;
@@ -4070,6 +4096,7 @@ export class WorkerReconciler {
       // `ctx` carries the stamp this node just emitted, if it emitted one, so
       // this is what its descendants inherit.
       childEmittedSpace: ctx.emittedSpace,
+      viewSource: ctx.viewSource,
     };
     addCancel(() => this.#cleanupNodeHandlers(state));
     addCancel(() => this.#cancelNodeSubscriptions(state));
@@ -4937,7 +4964,7 @@ export class WorkerReconciler {
         // among them, is a value.
         resolvedChild === undefined || resolvedChild === null ||
           this.#extractVNode(resolvedChild) !== null ||
-          this.#isInlineViewText(cell, consumed, parentViewSource),
+          this.#isInlineViewPart("text", cell, consumed, parentViewSource),
       );
       const refusedSpace = this.#refusedSpaceOf(cell);
       const outsideAudience = refusedSpace === undefined &&

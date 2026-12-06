@@ -12492,15 +12492,22 @@ export type ConsumedPayloadRead = {
   readonly path: ValuePath;
 
   /**
-   * The confidentiality of each stored entry at `path`, and of each entry
-   * above it that applies below its own path, that a read of this kind
-   * consumes: a read of a value consumes the entries that label the value,
-   * and not one that labels only which reference sits in a slot. These are
-   * the clauses that hold for the whole of what the read took in; an entry
-   * below `path` labels a part of it, and is not among them. Empty where
-   * nothing stored covers the read.
+   * The confidentiality in force at `path`: what the stored entries at and
+   * above it resolve to, an entry replacing the one above it within its
+   * component (`labelForEntriesAtPath()`). These are the clauses that hold
+   * for what the read took in at `path` itself. Empty where nothing stored
+   * covers the read.
    */
   readonly covering: readonly CfcConfClause[];
+
+  /**
+   * The confidentiality in force at each labeled path below `path`, for a
+   * read that took in what lies below it. An entry there can replace a
+   * clause of `covering`, as one on a field released from a private record
+   * does, so each is the label of a part of what was read. None for a read
+   * of the value at `path` alone.
+   */
+  readonly parts: readonly (readonly CfcConfClause[])[];
 
   /**
    * Whether any stored entry labels something the read could have taken in:
@@ -12825,25 +12832,23 @@ const collectConsumedLabelImpl = (
           read.type ?? "application/json",
         ]),
       ) ?? [];
-      // What the read observed decides which entries speak for it, as it
-      // does for the labels the read consumes.
-      const shape = read.nonRecursive === true ? "shape" : "value";
-      const covering: CfcConfClause[] = [];
-      for (const entry of entries) {
-        if (
-          isPrefix(entry.path, path) &&
-          (entry.path.length === path.length ||
-            !appliesAtItsPathOnly(
-              entry,
-              isRuntimeMintedTemplate({
-                origin: entry.origin,
-                path: entry.path,
-              }),
-            )) &&
-          readConsumesEntry(shape, entry)
+      // The label in force at a path is what the entries at and above it
+      // resolve to, an entry replacing the one above it within its component.
+      const inForce = (at: readonly string[]): CfcConfClause[] => {
+        const clauses: CfcConfClause[] = [];
+        for (
+          const clause of labelForEntriesAtPath(entries, at)?.confidentiality ??
+            []
         ) {
-          for (const clause of entry.label.confidentiality ?? []) {
-            covering.push(clause);
+          clauses.push(clause);
+        }
+        return uniqueCfcAtoms(clauses);
+      };
+      const below = new Map<string, readonly string[]>();
+      if (read.nonRecursive !== true) {
+        for (const entry of entries) {
+          if (entry.path.length > path.length && isPrefix(path, entry.path)) {
+            below.set(pathKey(entry.path), entry.path);
           }
         }
       }
@@ -12855,7 +12860,8 @@ const collectConsumedLabelImpl = (
         labeled: entries.some((entry) =>
           isPrefix(entry.path, path) || isPrefix(path, entry.path)
         ),
-        covering: uniqueCfcAtoms(covering),
+        covering: inForce(path),
+        parts: [...below.values()].map(inForce),
       });
     }
     return resolved;

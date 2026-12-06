@@ -303,6 +303,47 @@ describe("worker-reconciler-cfc-shelf", () => {
       });
     }
 
+    it("blocks a field of a private record that is stored as released to a space", async () => {
+      const tx = runtime.edit();
+      const record = runtime.getCell<unknown>(me, "record", undefined, tx);
+      seedStoredEnvelope(tx, {
+        space: me,
+        id: record.getAsNormalizedFullLink().id!,
+        type: "application/json",
+        path: [],
+      }, {
+        value: { kept: "mine", released: "everyone's" },
+        cfc: {
+          version: 1,
+          schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+          labelMap: {
+            version: 1,
+            entries: [
+              { path: [], label: { confidentiality: [cfcAtom.user(me)] } },
+              {
+                path: ["released"],
+                label: {
+                  confidentiality: [{
+                    anyOf: [cfcAtom.user(me), cfcAtom.space(me)],
+                  }],
+                },
+              },
+            ],
+          },
+        },
+      } as never);
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      expect(
+        await textsIn("cf-shelf", [record.key("kept"), record.key("released")]),
+      ).toEqual(["mine", NOT_PRIVATE]);
+      expect(
+        (await mounted(
+          element("cf-shelf", [element("cf-thing", [], { data: record })]),
+        )).props("data"),
+      ).toEqual([]);
+    });
+
     it("renders literal text", async () => {
       expect(await textsIn("cf-shelf", ["Only you"])).toEqual(["Only you"]);
     });
@@ -386,7 +427,7 @@ describe("worker-reconciler-cfc-shelf", () => {
       plain.cancel();
 
       expect(mine.bindings()).toEqual(["value"]);
-      expect(mine.props("shelf-mark")).toEqual([true]);
+      expect(mine.props("shelfMark")).toEqual([true]);
       expect(plain.bindings()).toEqual([]);
       expect(plain.props("blockedInside")).toEqual([true]);
     });

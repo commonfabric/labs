@@ -427,7 +427,7 @@ describe("collectConsumedLabel()", () => {
       ]);
     });
 
-    it("covers a read with the entries at and above its path, and not those below", () => {
+    it("covers a read with the entry nearest above its path, and not those below", () => {
       const entries = [
         { path: [], label: { confidentiality: ["root"] } },
         { path: ["note"], label: { confidentiality: ["note"] } },
@@ -436,7 +436,7 @@ describe("collectConsumedLabel()", () => {
       ];
 
       expect(covering([read(["value", "note"])], entries)).toEqual([
-        { path: ["note"], covering: ["root", "note"] },
+        { path: ["note"], covering: ["note"] },
       ]);
     });
 
@@ -451,6 +451,25 @@ describe("collectConsumedLabel()", () => {
 
       expect(result.confidentiality).toEqual(["note"]);
       expect(result.payloadReads()).toMatchObject([{ path: [], covering: [] }]);
+    });
+
+    it("covers a read with the label in force at its path, where an entry below replaces the one above", () => {
+      const entries = [
+        { path: [], label: { confidentiality: ["mine"] } },
+        { path: ["released"], label: { confidentiality: ["anyone"] } },
+      ];
+      const reads = collectConsumedLabel(transaction([], [
+        read(["value", "released"]),
+        read(["value"]),
+        { ...read(["value"]), nonRecursive: true },
+      ], entries)).payloadReads();
+
+      expect(reads.map(({ covering, parts }) => ({ covering, parts })))
+        .toEqual([
+          { covering: ["anyone"], parts: [] },
+          { covering: ["mine"], parts: [["anyone"]] },
+          { covering: ["mine"], parts: [] },
+        ]);
     });
 
     it("reports whether any entry labels what a read could have taken in", () => {

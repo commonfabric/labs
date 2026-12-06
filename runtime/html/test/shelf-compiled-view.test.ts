@@ -47,7 +47,7 @@ const PROGRAM = {
           [UI]: (
             <div>
               <cf-shelf>
-                <b>Notes</b>
+                <b title="A heading">Notes</b>
                 <cf-input $value={draft} />
                 <span>{draft}</span>
                 <span>{shout}</span>
@@ -72,8 +72,9 @@ describe("shelf-compiled-view", () => {
 
   /**
    * What the pattern's view holds once its viewer's display has rendered it
-   * and settled: each text with the tag of the element holding it, and each
-   * binding as `$<prop>` with the tag of the element it is set on.
+   * and settled: each text with the tag of the element holding it, each
+   * binding as `$<prop>` and each `title` prop as `title=<value>`, with the
+   * tag of the element it is set on.
    */
   const rendered = async (): Promise<[string, string][]> => {
     const storageManager = StorageManager.emulate({ as: viewer });
@@ -121,6 +122,9 @@ describe("shelf-compiled-view", () => {
         if (op.op === "update-text") texts.set(op.nodeId, op.text);
         if (op.op === "remove-node") removed.add(op.nodeId);
         if (op.op === "insert-child") parents.set(op.childId, op.parentId);
+        if (op.op === "set-prop" && op.key === "title") {
+          held.push([tags.get(op.nodeId)!, `title=${String(op.value)}`]);
+        }
         if (op.op === "set-binding") {
           held.push([tags.get(op.nodeId)!, `$${op.propName}`]);
         }
@@ -152,6 +156,7 @@ describe("shelf-compiled-view", () => {
     const held = await rendered();
 
     expect(held).toContainEqual(["b", "Notes"]);
+    expect(held).toContainEqual(["b", "title=A heading"]);
     expect(held).toContainEqual(["span", "my draft"]);
     expect(held).toContainEqual(["span", "MY DRAFT"]);
     expect(held).toContainEqual(["span", "my draft and the space's"]);

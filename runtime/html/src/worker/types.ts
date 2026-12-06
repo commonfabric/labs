@@ -210,6 +210,12 @@ export interface NodeState {
   /** Policy that should apply to this node's descendants. */
   childRenderPolicy: RenderPolicy;
 
+  /**
+   * Where the view node this element was rendered from is stored, as
+   * {@link ReconcileContext.viewSource} held it when the element was made.
+   */
+  viewSource?: ReconcileContext["viewSource"];
+
   /** Whether this node's own render-policy boundary blocked its children. */
   childrenBlockedByPolicy: boolean;
 
