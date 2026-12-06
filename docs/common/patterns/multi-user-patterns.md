@@ -548,6 +548,67 @@ Plain `new Writable(...)` inherits the containing pattern or factory scope. Use
 the scoped constructors when the local cell must have a specific sharing
 boundary.
 
+## Private State
+
+A scope is an address, not a label: `PerUser<T>` selects whose instance a read
+or write reaches, and a handler may copy what it reads there into shared state.
+For a value its person would not want anyone else to see, construct the cell
+with the value type `Private<T>`, which labels the value for the person whose
+write creates it. Private state is a `PerUser` or `PerSession` cell whose value
+type is `Private<T>`:
+
+```ts
+// Shown inside a pattern body.
+const allergies = new Writable.perUser<Private<string>>("");
+const openNote = new Writable.perSession<Private<string>>("");
+```
+
+What a person types into a control bound to that cell is stored in their own
+instance, which the store serves to no other member of the space, under a
+label naming them alone. The label follows the value: a value a `computed()`
+or a handler makes from it carries it too, and while the display ceiling is
+on, as it is by default, a view shows nothing that carries it to anyone else.
+
+Keep a private value out of shared state. Under the shell's `enforce-strict`
+mode, a handler that writes one into a cell its piece made is not refused: the
+write commits, the cell takes the label, and from then on it renders for the
+writer alone. Everyone else sees it blocked, nothing reports an error, and
+writing an unlabeled value over it later does not bring it back. A cell whose
+schema declares its own readers refuses the write instead.
+`docs/specs/cfc-enforcement-matrix.md`, "Runtime-owned-store derived
+admission", describes the route. `cf test --cfc-shell-posture` runs at
+`enforce-explicit`, one step below the shell's, where such a write is recorded
+and flagged; `--cfc-enforcement-mode enforce-strict` reproduces the shell.
+
+Beyond that refusal, the label is checked where a value is shown and at a
+sink that has a ceiling configured. A
+labeled value written into shared state is still delivered to the other
+members' runtimes, which decline to show it, and no default ceiling keeps a
+pattern from passing one to `fetchData` or to a language model. The way to
+show a private value to other people is a release its person agrees to, as
+[`cf-share-snapshot`](../components/COMPONENTS.md#cf-share-snapshot) makes.
+
+Put `Private<T>` on the type the cell is constructed with and nowhere else.
+In handler state, and in the pattern's argument and result types, name the
+cell by its scope alone:
+
+```ts
+// Shown at module scope.
+const clear = handler<void, { allergies: PerUser<Writable<string>> }>(
+  (_, { allergies }) => allergies.set(""),
+);
+```
+
+A result field typed `Private<T>` puts the label on the piece's shared
+document, naming whoever created the piece, so every other person's read
+through that field carries the creator's label. An argument field declares the
+label on a shared document in the same way.
+`docs/features/current-principal.md`, "A reader named `CurrentPrincipal`",
+says how the reader is bound.
+
+Use `Private<T>` for what a person would be upset to see leak. A chat
+composer whose text a send handler posts stays unlabeled `PerUser<T>`.
+
 ## Authorization And Admin Roles
 
 Scopes decide which data instance a user sees. They do not decide who may write
@@ -1079,6 +1140,7 @@ See:
 
 - Shared canonical data is `PerSpace<T>`.
 - User-owned durable data is `PerUser<T>`.
+- State a person would not want others to see is constructed as `Private<T>`.
 - Tab/session-local UI state is `PerSession<T>`.
 - Handlers use scoped `Writable` aliases when they need stable cell handles.
 - The pattern does not store user ids or session ids to fake isolation.
