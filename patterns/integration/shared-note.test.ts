@@ -23,7 +23,6 @@ import {
   clickCfButton,
   clickTrustedAction,
   fillCfInput,
-  fillCfTextarea,
   waitForActiveSpaceRoot,
   waitForDisabled,
   waitForRuntimeIdle,
@@ -179,6 +178,24 @@ const anchoredRange = (
 const composerShown = (probe: ProbeApi): boolean =>
   probe.collect("#shared-note-composer").some((composer) =>
     getComputedStyle(composer).display !== "none"
+  );
+
+/** Whether the focus is on the Comment button at the selection. */
+const commentButtonFocused = (probe: ProbeApi): boolean =>
+  probe.collect("#shared-note-comment-button").some((button) =>
+    button.matches(":focus-within")
+  );
+
+/** Whether the focus is in the composer's text field. */
+const draftFocused = (probe: ProbeApi): boolean =>
+  probe.collect("#shared-note-comment-draft").some((draft) =>
+    draft.matches(":focus-within")
+  );
+
+/** Whether the composer's text field holds `text`. */
+const draftHolds = (probe: ProbeApi, text: string): boolean =>
+  probe.collect("#shared-note-comment-draft").some((draft) =>
+    draft.shadowRoot?.querySelector("textarea")?.value === text
   );
 
 /** Whether a comment's row in the editor's margin shows `text`. */
@@ -429,21 +446,33 @@ describe("shared-note", () => {
       ensureProfile(gracePage, "Grace Hopper"),
     ]);
 
-    // Ada selects "Café" and comments on it.
+    // Ada selects "Café" and comments on it from the keyboard alone. The
+    // note indents on Tab, so CodeMirror's tab-focus key comes first, and
+    // Tab then reaches the Comment button ahead of the margin's controls.
     const before = await editorState(adaPage);
     const cafe = before.indexOf("Café");
     expect(cafe).toBeGreaterThan(-1);
-    await editorState(adaPage, { anchor: cafe, head: cafe + "Café".length });
+    await editorState(adaPage, { anchor: cafe, head: cafe });
+    await adaPage.keyboard.down("Shift");
+    for (const _ of "Café") await adaPage.keyboard.press("ArrowRight");
+    await adaPage.keyboard.up("Shift");
     await waitForDisabled(adaPage, "#shared-note-comment-button", false);
-    await clickCfButton(adaPage, "#shared-note-comment-button");
-    // A person types once the composer is shown; typing before then writes
-    // the draft ahead of the handler that opens the composer.
+    const tabFocus = Deno.build.os === "darwin"
+      ? ["Shift", "Alt"] as const
+      : ["Control"] as const;
+    for (const key of tabFocus) await adaPage.keyboard.down(key);
+    await adaPage.keyboard.press("m");
+    for (const key of tabFocus.toReversed()) await adaPage.keyboard.up(key);
+    await adaPage.keyboard.press("Tab");
+    await waitForCondition(adaPage, commentButtonFocused);
+    await adaPage.keyboard.press("Enter");
+    // The composer takes the focus as it opens, so what Ada types next goes
+    // to the comment and leaves the selected "Café" in the note.
     await waitForCondition(adaPage, composerShown);
-    await fillCfTextarea(
-      adaPage,
-      "#shared-note-comment-draft",
-      "Which café?",
-    );
+    await waitForCondition(adaPage, draftFocused);
+    await adaPage.keyboard.type("Which café?");
+    await waitForCondition(adaPage, draftHolds, { args: ["Which café?"] });
+    expect(await editorState(adaPage)).toBe(before);
 
     // Grace types ahead of "Café" while Ada's composer is open. The composer
     // anchored the selection when it opened, so Memory moves the anchors
