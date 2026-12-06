@@ -1536,13 +1536,16 @@ executing:
   deadline, with the scheduler idle and no effect outstanding, for the
   pieces a computation of which changed and the pieces whose program was
   installed, once the wave has committed every contribution. A piece whose
-  program registers handlers and nothing else has no computation to change:
-  it is recorded when its program is installed, and its record names no
-  slice and no write, so the index holds a `space` slice of it whose only
-  read is the piece's result document. A start of such a piece runs nothing,
+  program registers no computation under it, handlers alone or pieces it
+  instantiates, has no computation to change: it is recorded when its
+  program is installed, and its record names no slice and no write, so the
+  index holds a `space` slice of it whose only read is the piece's result
+  document. A start of such a piece writes nothing but what setup writes,
   so a root that leads to it is served from the store while that slice is
-  clean and its owned cells pass, and an event to one of its streams starts
-  it as it starts any piece left unstarted. A record names the slices a live
+  clean, its owned cells pass and the pieces beneath it pass, and an event
+  to one of its streams starts it as it starts any piece left unstarted. Its
+  cells are ones setup wrote, so a slice that reads one is not stale for
+  it. A record names the slices a live
   computation of the piece
   ran at, which are those of the viewers demanding the piece then, and
   replaces them; a viewer's slice it does not name keeps its rows and its

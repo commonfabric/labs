@@ -13423,11 +13423,11 @@ export class Runner {
    * than the space, `resultCell` is at that scope, and the answer is taken
    * over every viewer's instance: whether any of them records an origin,
    * and the cells owned under any program the instances point at.
-   * `handlersOnly` is whether the program the piece's pattern pointer names
-   * registers handlers and nothing else, so that a start of the piece runs
-   * no computation, instantiates no other piece, and writes nothing a
-   * reader of its result waits on; it is `false` for a piece whose result
-   * document is narrower than the space. `enclosing` are the roots of the
+   * `computesNothing` is whether the program the piece's pattern pointer names
+   * registers no computation under the piece: every node of it is a handler
+   * or instantiates another piece, which is a piece of its own. A start of
+   * such a piece writes nothing but what setup writes. It is `false` for a
+   * piece whose result document is narrower than the space. `enclosing` are the roots of the
    * pieces whose start instantiated this one in this runtime, none for a
    * piece started alone. Returns `undefined` for a piece that is not running
    * here, or whose pattern this runtime cannot name from what its replica
@@ -13440,7 +13440,7 @@ export class Runner {
       followsOrigin: boolean;
       owned: string[];
       absentAsDefault: string[];
-      handlersOnly: boolean;
+      computesNothing: boolean;
       enclosing: string[];
     }
     | undefined {
@@ -13477,7 +13477,7 @@ export class Runner {
     if (scoped !== undefined) {
       if (scoped.programs.size === 0) return undefined;
       return {
-        handlersOnly: false,
+        computesNothing: false,
         enclosing,
         followsOrigin: scoped.originInstances.size > 0,
         ...ownedBy(
@@ -13513,9 +13513,10 @@ export class Runner {
     const pattern = this.#resolveToPattern(loaded as Pattern);
     return {
       // A node whose module is named by a ref is one of the registry's
-      // modules, none of which is a handler.
-      handlersOnly: pattern.nodes.every(({ module }) =>
-        module.type === "javascript" && module.wrapper === "handler"
+      // modules, each of which registers a computation.
+      computesNothing: pattern.nodes.every(({ module }) =>
+        (module.type === "javascript" && module.wrapper === "handler") ||
+        module.type === "pattern"
       ),
       enclosing,
       followsOrigin,

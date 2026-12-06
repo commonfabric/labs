@@ -167,6 +167,31 @@ const DRAFT_NOTES_PROGRAM: RuntimeProgram = {
   }],
 };
 
+// A piece whose `labels` joins the names its map's elements hold. Each
+// element is a piece with no computation of its own, written by the map.
+const CHIPS_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import { computed, pattern } from 'commonfabric';",
+      "const Chip = pattern<{ name: string }, { name: string }>(",
+      "  ({ name }) => ({ name }),",
+      ");",
+      "export default pattern<",
+      "  { names: { name: string }[] },",
+      "  { chips: { name: string }[]; labels: string }",
+      ">(({ names }) => {",
+      "  const chips = names.map((each) => Chip({ name: each.name }));",
+      "  return {",
+      "    chips,",
+      "    labels: computed(() => chips.map((chip) => chip.name).join(',')),",
+      "  };",
+      "});",
+    ].join("\n"),
+  }],
+};
+
 // A piece with no computation of its own that instantiates another, which
 // derives `doubled`.
 const WRAPPER_PROGRAM: RuntimeProgram = {
@@ -2281,44 +2306,162 @@ describe("SpaceServer", () => {
         });
       });
 
-      it("keeps no record of a piece with no computation of its own that instantiates another, and starts it in a later tenure, under `skip`", async () => {
+      describe("with a piece with no computation of its own that instantiates another", () => {
+        /**
+         * Sets up the wrapper with `value` 2 as a runtime that then stops
+         * it. Returns its root and the document that holds the inner piece's
+         * `doubled`.
+         */
+        const setUpWrapper = async () => {
+          const setup = openRuntime(setupSigner);
+          const compiled = await setup.patternManager.compilePattern(
+            WRAPPER_PROGRAM,
+            { space },
+          );
+          const argument = setup.getCell<{ value: number }>(
+            space,
+            "currency wrapper argument",
+            compiled.argumentSchema,
+          );
+          const result = setup.getCell<{ inner: { doubled: number } }>(
+            space,
+            "currency wrapper result",
+            compiled.resultSchema,
+          );
+          const tx = setup.edit();
+          argument.withTx(tx).set({ value: 2 });
+          setup.run(tx, compiled, argument, result);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          await result.pull();
+          const doubled = {
+            ...result.key("inner").key("doubled").resolveAsCell()
+              .getAsNormalizedFullLink(),
+            path: [],
+          } as NormalizedFullLink;
+          setup.runner.stop(result);
+          await setup.idle();
+          await setup.storageManager.synced();
+          await closeLastRuntime();
+          return { root: result.getAsNormalizedFullLink(), doubled };
+        };
+
+        /** Sets the wrapper's `value`, as a runtime that runs nothing. */
+        const setWrapperValue = async (value: number) => {
+          const writer = openRuntime(setupSigner);
+          const argument = writer.getCell<{ value: number }>(
+            space,
+            "currency wrapper argument",
+            { type: "object", properties: { value: { type: "number" } } },
+          );
+          await argument.sync();
+          const tx = writer.edit();
+          argument.withTx(tx).key("value").set(value);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          await writer.storageManager.synced();
+          await closeLastRuntime();
+        };
+
+        it("records it clean, and leaves it unstarted in a later tenure while the piece beneath it is current, under `skip`", async () => {
+          host = newHost("skip");
+          const piece = await setUpWrapper();
+          const demanded = [
+            { link: piece.root, root: true },
+            { link: piece.doubled, root: false },
+          ];
+          await demand(...demanded);
+          await awaitEach(cycles, () => serves(piece.root));
+          await settled();
+          expect(await recordOf(piece.root)).toEqual({
+            mark: 0,
+            epoch: EPOCH,
+          });
+          await host.spaceServer(space)!.park("test-park");
+
+          await touchSpace();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.servedFromStore === 1,
+          );
+          await settled();
+
+          expect(serves(piece.root)).toBe(false);
+        });
+
+        it("starts it when an input of the piece beneath it changed while nothing served the space, under `skip`", async () => {
+          host = newHost("skip");
+          const piece = await setUpWrapper();
+          await demand(
+            { link: piece.root, root: true },
+            { link: piece.doubled, root: false },
+          );
+          await awaitEach(cycles, () => serves(piece.root));
+          await settled();
+          await host.spaceServer(space)!.park("test-park");
+
+          await setWrapperValue(5);
+          await awaitEach(cycles, () => serves(piece.root));
+          await settled();
+
+          const reader = openRuntime(aliceSigner);
+          const doubled = reader.getCellFromLink(piece.doubled).asSchema<
+            number
+          >({ type: "number" });
+          await waitForCellValue(
+            reader,
+            doubled,
+            (value: number | undefined) => value === 10,
+            { stuckLabel: "the inner piece's `doubled` to be 10" },
+          );
+          expect(host.stats().currency.servedFromStore).toBe(0);
+        });
+      });
+
+      it("stores clean a piece whose computation reads the results of map elements with no computation of their own, and leaves it unstarted in a later tenure, under `skip`", async () => {
         host = newHost("skip");
         const setup = openRuntime(setupSigner);
         const compiled = await setup.patternManager.compilePattern(
-          WRAPPER_PROGRAM,
+          CHIPS_PROGRAM,
           { space },
         );
-        const argument = setup.getCell<{ value: number }>(
+        const argument = setup.getCell<{ names: { name: string }[] }>(
           space,
-          "currency wrapper argument",
+          "currency chips argument",
           compiled.argumentSchema,
         );
-        const result = setup.getCell<{ inner: { doubled: number } }>(
+        const result = setup.getCell<{ labels: string }>(
           space,
-          "currency wrapper result",
+          "currency chips result",
           compiled.resultSchema,
         );
         const tx = setup.edit();
-        argument.withTx(tx).set({ value: 2 });
+        argument.withTx(tx).set({ names: [{ name: "a" }, { name: "b" }] });
         setup.run(tx, compiled, argument, result);
         expect((await tx.commit().settled).error).toBeUndefined();
         await result.pull();
         const root = result.getAsNormalizedFullLink();
+        const labels = {
+          ...result.key("labels").resolveAsCell().getAsNormalizedFullLink(),
+          path: [],
+        } as NormalizedFullLink;
         setup.runner.stop(result);
         await setup.idle();
         await setup.storageManager.synced();
         await closeLastRuntime();
-        await demand({ link: root, root: true });
+        await demand({ link: root, root: true }, { link: labels, root: false });
         await awaitEach(cycles, () => serves(root));
         await settled();
+        expect(await recordOf(root)).toEqual({ mark: 0, epoch: EPOCH });
         await host.spaceServer(space)!.park("test-park");
 
         await touchSpace();
-        await awaitEach(cycles, () => serves(root));
+        await awaitEach(
+          cycles,
+          () => host!.stats().currency.servedFromStore === 1,
+        );
         await settled();
 
-        expect(await recordOf(root)).toBeUndefined();
-        expect(host.stats().currency.servedFromStore).toBe(0);
+        expect(serves(root)).toBe(false);
+        expect(await recordOf(root)).toEqual({ mark: 0, epoch: EPOCH });
       });
 
       describe("with a piece that records a source origin", () => {

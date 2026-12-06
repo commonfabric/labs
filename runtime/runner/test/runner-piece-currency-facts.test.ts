@@ -169,7 +169,7 @@ describe("Runner.pieceCurrencyFacts()", () => {
       );
     });
 
-    it("says a piece whose program registers a handler and nothing else has handlers only", async () => {
+    it("says a piece whose program registers a handler and nothing else computes nothing", async () => {
       const pattern = await runtime.patternManager.compilePattern(
         HANDLER_PROGRAM,
         { space },
@@ -177,12 +177,12 @@ describe("Runner.pieceCurrencyFacts()", () => {
       const result = runtime.getCell(space, "handler piece");
       await runtime.runSynced(result, pattern, {});
 
-      expect(runtime.runner.pieceCurrencyFacts(result)?.handlersOnly).toBe(
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing).toBe(
         true,
       );
     });
 
-    it("says a piece whose program registers nothing has handlers only", async () => {
+    it("says a piece whose program registers nothing computes nothing", async () => {
       const pattern = await runtime.patternManager.compilePattern(
         OWNING_PROGRAM,
         { space },
@@ -190,12 +190,12 @@ describe("Runner.pieceCurrencyFacts()", () => {
       const result = runtime.getCell(space, "nodeless piece");
       await runtime.runSynced(result, pattern, {});
 
-      expect(runtime.runner.pieceCurrencyFacts(result)?.handlersOnly).toBe(
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing).toBe(
         true,
       );
     });
 
-    it("says a piece that instantiates another has more than handlers, and names it as enclosing that one", async () => {
+    it("says a piece that only instantiates another computes nothing, and names it as enclosing that one", async () => {
       const pattern = await runtime.patternManager.compilePattern(
         ENCLOSING_PROGRAM,
         { space },
@@ -208,11 +208,11 @@ describe("Runner.pieceCurrencyFacts()", () => {
       const inner = result.key("inner").resolveAsCell();
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toMatchObject({
-        handlersOnly: false,
+        computesNothing: true,
         enclosing: [],
       });
       expect(runtime.runner.pieceCurrencyFacts(inner)).toMatchObject({
-        handlersOnly: true,
+        computesNothing: true,
         enclosing: [result.getAsNormalizedFullLink().id],
       });
     });
@@ -226,7 +226,7 @@ describe("Runner.pieceCurrencyFacts()", () => {
       await runtime.runSynced(result, pattern, { value: 2 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
-        handlersOnly: false,
+        computesNothing: false,
         enclosing: [],
         followsOrigin: false,
         owned: [],
@@ -392,7 +392,7 @@ describe("Runner.pieceCurrencyFacts()", () => {
       expect(await result.pull()).toEqual({ doubled: 6 });
 
       expect(runtime.runner.pieceCurrencyFacts(result)).toEqual({
-        handlersOnly: false,
+        computesNothing: false,
         enclosing: [],
         followsOrigin: false,
         owned: [],

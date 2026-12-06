@@ -718,7 +718,7 @@ describe("StoreCurrency", () => {
       describe("for a piece the scheduler holds no node of", () => {
         /** A runtime whose runner reports `facts` for every piece. */
         const reporting = (facts: {
-          handlersOnly: boolean;
+          computesNothing: boolean;
           enclosing: string[];
           owned: string[];
           absentAsDefault: string[];
@@ -733,10 +733,10 @@ describe("StoreCurrency", () => {
           changed = ["of:piece"];
         });
 
-        it("records one that runs handlers alone with no slice and no write, under the pieces that enclose it", () => {
+        it("records one that computes nothing with no slice and no write, under the pieces that enclose it", () => {
           const snapshot = currency.snapshot(
             reporting({
-              handlersOnly: true,
+              computesNothing: true,
               enclosing: ["of:outer"],
               owned: ["of:owned"],
               absentAsDefault: [],
@@ -757,11 +757,11 @@ describe("StoreCurrency", () => {
           }]);
         });
 
-        it("returns no record of one that runs more than handlers", () => {
+        it("returns no record of one whose program registers a computation", () => {
           expect(
             currency.snapshot(
               reporting({
-                handlersOnly: false,
+                computesNothing: false,
                 enclosing: [],
                 owned: [],
                 absentAsDefault: [],

@@ -115,18 +115,20 @@ const isDocumentId = (id: string): id is URI => id.includes(":");
 /**
  * What there is to record of `piece` where the scheduler holds no node of
  * it: a snapshot with no slice and no write, for a piece `facts` says runs
- * under a program that registers handlers and nothing else, and `undefined`
- * for any other. The store holds all of such a piece that a start would
- * produce, since a start of it runs no computation. Its record names no
- * slice, so the index holds a `space` slice of it that read the piece's
- * result document and nothing else, which a change to its pattern pointer
- * marks.
+ * under a program that registers no computation under it, and `undefined`
+ * for any other. The store holds all of such a piece that a start of it
+ * would write, since that is what setup writes; a piece it instantiates is
+ * recorded as a piece of its own, beneath it. Its record names no slice, so
+ * the index holds a `space` slice of it that read the piece's result
+ * document and nothing else, which a change to its pattern pointer marks.
+ * With the record, the index reads the piece's cells as ones setup wrote,
+ * and not as ones a computation may be yet to produce.
  */
-const handlersOnlySnapshot = (
+const computationlessSnapshot = (
   piece: string,
   facts: ReturnType<Runtime["runner"]["pieceCurrencyFacts"]>,
 ): PieceCurrencySnapshot | undefined =>
-  facts?.handlersOnly === true
+  facts?.computesNothing === true
     ? {
       piece,
       rootScope: "space",
@@ -539,7 +541,7 @@ export class StoreCurrency {
           scope: computing?.rootScope ?? "space",
         }),
       );
-      const taken = computing ?? handlersOnlySnapshot(piece, facts);
+      const taken = computing ?? computationlessSnapshot(piece, facts);
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
