@@ -3430,21 +3430,15 @@ const readStateForScopeKey = (
   const { row, branch: resolvedBranch } = resolved;
   // The revision this read resolved to. What it decodes to cannot change, so
   // a hit here is the same answer the work below would produce.
-  const revision: DocumentRevision = {
-    key: documentCacheKey(
-      resolvedBranch,
-      id,
-      scopeKey,
-      row.seq,
-      row.op_index,
-      row.op,
-      row.data?.length ?? -1,
-    ),
-    address: revisionKey(resolvedBranch, id, scopeKey),
-    seq: row.seq,
-    opIndex: row.op_index,
-  };
-  const cacheKey = revision.key;
+  const cacheKey = documentCacheKey(
+    resolvedBranch,
+    id,
+    scopeKey,
+    row.seq,
+    row.op_index,
+    row.op,
+    row.data?.length ?? -1,
+  );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
   // A copy is recorded only of a durable revision
@@ -3485,10 +3479,12 @@ const readStateForScopeKey = (
         // `sqlite` ops are never stored as revisions; unreachable.
         throw new Error(`unexpected stored revision op: ${row.op}`);
     }
-    document = cacheDocumentForRevision(engine, revision, {
-      document,
-      weight,
-    });
+    document = cacheDocumentForRevision(engine, {
+      key: cacheKey,
+      address: revisionKey(resolvedBranch, id, scopeKey),
+      seq: row.seq,
+      opIndex: row.op_index,
+    }, { document, weight });
   }
 
   return {
