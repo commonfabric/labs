@@ -21,6 +21,7 @@ import {
 import type { Pattern } from "../src/builder/types.ts";
 import type { Cell } from "../src/cell.ts";
 import { getDerivedInternalCell } from "../src/link-utils.ts";
+import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
 import { Runtime } from "../src/runtime.ts";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 import {
@@ -215,6 +216,76 @@ describe("Runner.pieceCurrencyFacts()", () => {
         computesNothing: true,
         enclosing: [result.getAsNormalizedFullLink().id],
       });
+    });
+
+    for (
+      const [builtin, lines] of [
+        ["ifElse", [
+          "import { ifElse, pattern } from 'commonfabric';",
+          "export default pattern<{ flag: boolean }, { out: string }>(",
+          "  ({ flag }) => ({ out: ifElse(flag, 'a', 'b') }),",
+          ");",
+        ]],
+        ["map", [
+          "import { pattern } from 'commonfabric';",
+          "export default pattern<{ names: string[] }, { out: string[] }>(",
+          "  ({ names }) => ({ out: names.map((name) => name) }),",
+          ");",
+        ]],
+        ["str", [
+          "import { pattern, str } from 'commonfabric';",
+          "export default pattern<{ name: string }, { out: string }>(",
+          "  ({ name }) => ({ out: str`hi ${name}` }),",
+          ");",
+        ]],
+      ] as const
+    ) {
+      it(`says a piece whose program registers only \`${builtin}\` computes something`, async () => {
+        const pattern = await runtime.patternManager.compilePattern(
+          {
+            main: "/main.tsx",
+            files: [{ name: "/main.tsx", contents: lines.join("\n") }],
+          },
+          { space },
+        );
+        const result = runtime.getCell(space, `${builtin} piece`);
+        await runtime.runSynced(
+          result,
+          pattern,
+          { flag: true, names: ["a"], name: "a" },
+        );
+
+        expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+          .toBe(false);
+      });
+    }
+
+    it("says a piece computes something while the program installed is not the one its pattern pointer names", async () => {
+      // The pointer moves to a program of handlers alone while the piece
+      // still runs the one that computes, until the runner swaps them.
+
+      const computing = await runtime.patternManager.compilePattern(
+        PLAIN_PROGRAM,
+        { space },
+      );
+      const handling = await runtime.patternManager.compilePattern(
+        HANDLER_PROGRAM,
+        { space },
+      );
+      const result = runtime.getCell(space, "swapping piece");
+      await runtime.runSynced(result, computing, { value: 2 });
+      const ref = runtime.patternManager.getArtifactEntryRef(handling)!;
+      const tx = runtime.edit();
+      result.withTx(tx).setMetaRaw(
+        "patternIdentity",
+        { identity: ref.identity, symbol: ref.symbol },
+        rawMetaWriteAuthorization,
+      );
+      tx.commit();
+
+      expect(runtime.runner.pieceCurrencyFacts(result)?.computesNothing)
+        .toBe(false);
+      await runtime.idle();
     });
 
     it("names no owned cell for a piece that owns none narrower than itself", async () => {

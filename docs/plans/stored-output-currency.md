@@ -218,8 +218,9 @@ mark is cleared"), so a slice that reads the result of a map element with no
 computation is not held stale by it. An event to one of its streams starts it
 whether or not its root was left unstarted, and the handler runs on the started
 piece. The runner reports a piece as computing nothing only when every node of
-the program its pattern pointer names is a handler or instantiates another
-piece.
+the program installed for it is a handler or instantiates another piece, and
+that program is the one its pattern pointer names; "Known limits" lists the
+pieces this leaves without a record.
 
 A slice is **not vouched for**, and is stored marked, when any of these hold
 of its runs at the snapshot:
@@ -1400,6 +1401,20 @@ each row.
   writer's inputs refuses that root and its start runs the writer. Where
   neither is demanded, a client reads what the store holds of the document,
   with the index or without it.
+- **Three kinds of piece with no computation of their own have no record.**
+  A piece whose result document is narrower than the space, of which each
+  viewer holds an instance; a piece whose program has a `passthrough` node,
+  which the runner does not count as computing nothing; and a piece while the
+  program installed for it is not the one its pattern pointer names, as
+  while a swap to the pointer's program is under way, or whose program has no
+  durable pointer. A root that leads to one is loaded, and a slice that reads
+  a cell of one is stored stale, as "How a mark is cleared" says of a cell of
+  a piece the index holds no record of.
+- **A map over a pattern stores a record for each element.** A map of N
+  elements with no computation of their own stores about 2N + 1 records at
+  its first settle, one for each element's piece and one for the piece each
+  instantiates, where the enclosing piece alone was recorded. Replacing the
+  whole list installs every element's program again, and records each again.
 - **A write a computation makes outside its declared surface is not in the
   write rows.** A document written that way reads as an input nothing
   computes. The documents a lift writes through `Writable.for(...).set()`,

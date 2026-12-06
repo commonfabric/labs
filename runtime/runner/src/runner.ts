@@ -2953,7 +2953,20 @@ function atEveryScope(
  * so a caller asking what the piece can serve right now reads the probe
  * rather than the registration's presence.
  */
-type PieceRegistration = Cancel & { graphIsInstalled: () => boolean };
+type PieceRegistration = Cancel & {
+  graphIsInstalled: () => boolean;
+
+  /**
+   * The program whose graph is installed, for a registration that tracks it:
+   * the pattern pointer it was instantiated as, absent for a pattern with no
+   * durable pointer, and whether it registers no computation under the piece
+   * (`Runner.pieceCurrencyFacts()`). `undefined` while no graph is installed.
+   */
+  installedProgram?: () => {
+    ref?: { identity: string; symbol: string };
+    computesNothing: boolean;
+  } | undefined;
+};
 
 /**
  * A piece-start commit that failed, as `Runner.#reportPieceStartCommitFailure()`
@@ -6901,6 +6914,10 @@ export class Runner {
     // between the retirement a refused instantiation commit performs and the
     // instantiation that replaces it.
     cancel.graphIsInstalled = () => cancelNodes !== undefined;
+    cancel.installedProgram = () =>
+      cancelNodes === undefined
+        ? undefined
+        : { ref: runningRef, computesNothing: installedComputesNothing };
     registrations.set(key, cancel);
     this.#allCancels.add(cancel);
 
@@ -6945,6 +6962,11 @@ export class Runner {
     // value's module-addressed PRODUCER — the first real entry ref up its
     // derivation chain (`resolveProducerEntryRef`).
     let runningPattern: Pattern | undefined;
+    // Whether the pattern whose nodes are live registers no computation
+    // under the piece: every node of it is a handler or instantiates another
+    // piece. A node whose module is named by a ref is one of the registry's
+    // modules, and is not counted as computing nothing.
+    let installedComputesNothing = false;
     let cancelNodes: Cancel | undefined;
     let initialSchedulerRehydrationAvailable = true;
     // The cold-start setup repair `instantiateInitialPattern` found owed for
@@ -7141,9 +7163,15 @@ export class Runner {
             schedulerRehydration,
           ));
         }
+        installedComputesNothing = pattern.nodes.every(({ module }) =>
+          (module.type === "javascript" && module.wrapper === "handler") ||
+          module.type === "pattern"
+        );
         // A program that registers no computation changes no node of the
         // scheduler's, so the piece is reported as changed here, for a
-        // serving loop that records it (`pieceCurrencyFacts()`).
+        // serving loop that records it (`pieceCurrencyFacts()`). A variant
+        // is one program of a piece whose result each viewer holds an
+        // instance of, which always has the node that selects its programs.
         if (variantRegistration === undefined) {
           this.#runtime.scheduler.notePieceInstalled(
             resultCell.getAsNormalizedFullLink().id,
@@ -13423,13 +13451,16 @@ export class Runner {
    * than the space, `resultCell` is at that scope, and the answer is taken
    * over every viewer's instance: whether any of them records an origin,
    * and the cells owned under any program the instances point at.
-   * `computesNothing` is whether the program the piece's pattern pointer names
-   * registers no computation under the piece: every node of it is a handler
-   * or instantiates another piece, which is a piece of its own. A start of
-   * such a piece writes nothing but what setup writes. It is `false` for a
-   * piece whose result document is narrower than the space. `enclosing` are the roots of the
-   * pieces whose start instantiated this one in this runtime, none for a
-   * piece started alone. Returns `undefined` for a piece that is not running
+   * `computesNothing` is whether the program installed for the piece
+   * registers no computation under it: every node of it is a handler or
+   * instantiates another piece, which is a piece of its own. A start of such
+   * a piece writes nothing but what setup writes. It is `false` while the
+   * program installed is not the one the piece's pattern pointer names, as
+   * while a swap to the pointer's program is under way, since the setup the
+   * store holds may then be another program's; for a program with no durable
+   * pointer; and for a piece whose result document is narrower than the
+   * space. `enclosing` are the roots of the pieces whose start instantiated
+   * this one in this runtime, none for a piece started alone. Returns `undefined` for a piece that is not running
    * here, or whose pattern this runtime cannot name from what its replica
    * holds.
    */
@@ -13511,13 +13542,12 @@ export class Runner {
       );
     if (loaded === undefined) return undefined;
     const pattern = this.#resolveToPattern(loaded as Pattern);
+    const installed = this.#cancels.get(this.#getDocKey(rootCell))
+      ?.installedProgram?.();
     return {
-      // A node whose module is named by a ref is one of the registry's
-      // modules, each of which registers a computation.
-      computesNothing: pattern.nodes.every(({ module }) =>
-        (module.type === "javascript" && module.wrapper === "handler") ||
-        module.type === "pattern"
-      ),
+      computesNothing: installed?.computesNothing === true &&
+        installed.ref !== undefined &&
+        patternIdentityKey(installed.ref) === patternIdentityKey(ref),
       enclosing,
       followsOrigin,
       ...ownedBy([pattern]),

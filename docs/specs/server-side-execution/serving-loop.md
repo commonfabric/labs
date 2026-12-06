@@ -1545,10 +1545,13 @@ executing:
   clean, its owned cells pass and the pieces beneath it pass, and an event
   to one of its streams starts it as it starts any piece left unstarted. Its
   cells are ones setup wrote, so a slice that reads one is not stale for
-  it. A record names the slices a live
-  computation of the piece
-  ran at, which are those of the viewers demanding the piece then, and
-  replaces them; a viewer's slice it does not name keeps its rows and its
+  it. Three such pieces are not recorded this way, and a root that leads to
+  one is loaded: a piece whose result document is narrower than the space,
+  a piece whose program has a `passthrough` node, and a piece while the
+  program installed for it is not the one its pattern pointer names, as
+  while a swap is under way. A record names the slices a live computation of
+  the piece ran at, which are those of the viewers demanding the piece then,
+  and replaces them; a viewer's slice it does not name keeps its rows and its
   mark. A record that names no `space` slice was taken while nothing live
   ran at the space's key, as a runtime takes of a piece an enclosing start
   instantiated while no session demands what it writes. Where the record

@@ -2464,6 +2464,288 @@ describe("SpaceServer", () => {
         expect(await recordOf(root)).toEqual({ mark: 0, epoch: EPOCH });
       });
 
+      describe("with pieces with no computation of their own beneath a root left unstarted", () => {
+        // A piece that only instantiates a piece with a handler, `inner`.
+        const NESTED_NOTES: RuntimeProgram = {
+          main: "/main.tsx",
+          files: [{
+            name: "/main.tsx",
+            contents: [
+              "import { handler, pattern, type Stream, Writable } from 'commonfabric';",
+              "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+              "  (event, { notes }) => { notes.push(event.text); },",
+              ");",
+              "const Inner = pattern<",
+              "  { n?: number },",
+              "  { notes: string[]; add: Stream<{ text: string }> }",
+              ">(() => {",
+              "  const notes = new Writable<string[]>([]).for('notes');",
+              "  return { notes, add: add({ notes }) };",
+              "});",
+              "export default pattern<",
+              "  { n?: number },",
+              "  { inner: { notes: string[]; add: Stream<{ text: string }> } }",
+              ">(() => ({ inner: Inner({}) }));",
+            ].join("\n"),
+          }],
+        };
+
+        // A piece whose `total` sums the `count` of its map's elements, each
+        // a piece with a handler, `bump`, and no computation.
+        const COUNTERS: RuntimeProgram = {
+          main: "/main.tsx",
+          files: [{
+            name: "/main.tsx",
+            contents: [
+              "import {",
+              "  computed, handler, pattern, type Stream, Writable,",
+              "} from 'commonfabric';",
+              "const bump = handler<{ by: number }, { count: Writable<number> }>(",
+              "  (event, { count }) => { count.set(count.get() + event.by); },",
+              ");",
+              "const Item = pattern<",
+              "  { name: string },",
+              "  { name: string; count: number; bump: Stream<{ by: number }> }",
+              ">(({ name }) => {",
+              "  const count = new Writable<number>(0).for('count');",
+              "  return { name, count, bump: bump({ count }) };",
+              "});",
+              "export default pattern<",
+              "  { names: { name: string }[] },",
+              "  {",
+              "    items: {",
+              "      name: string;",
+              "      count: number;",
+              "      bump: Stream<{ by: number }>;",
+              "    }[];",
+              "    total: number;",
+              "    labels: string;",
+              "  }",
+              ">(({ names }) => {",
+              "  const items = names.map((each) => Item({ name: each.name }));",
+              "  return {",
+              "    items,",
+              "    total: computed(() =>",
+              "      items.reduce((sum, item) => sum + item.count, 0)",
+              "    ),",
+              "    labels: computed(() => items.map((item) => item.name).join(',')),",
+              "  };",
+              "});",
+            ].join("\n"),
+          }],
+        };
+
+        /** A client of alice's whose watches are the space's demand. */
+        const openAlice = () => {
+          delete (server as { demandForSpace?: unknown }).demandForSpace;
+          const manager = EmulatedStorageManager.connectTo(server, {
+            as: aliceSigner,
+          });
+          const alice = new Runtime({
+            apiUrl: new URL(import.meta.url),
+            storageManager: manager,
+            experimental: { serverExecution: true },
+          });
+          opened.push({ runtime: alice, manager });
+          return alice;
+        };
+
+        it("runs the handler of a piece nested in a piece left unstarted, for an event to its stream, under `skip`", async () => {
+          host = newHost("skip");
+          const alice = openAlice();
+          const compiled = await alice.patternManager.compilePattern(
+            NESTED_NOTES,
+            { space },
+          );
+          const argument = alice.getCell<{ n?: number }>(
+            space,
+            "currency beneath nested argument",
+            compiled.argumentSchema,
+          );
+          const result = alice.getCell<
+            { inner: { notes: string[]; add: { text: string } } }
+          >(space, "currency beneath nested result", compiled.resultSchema);
+          await argument.sync();
+          await result.sync();
+          const tx = alice.edit();
+          argument.withTx(tx).set({});
+          alice.run(tx, compiled, argument, result);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          const cancel = result.sink(() => {});
+          const root = result.getAsNormalizedFullLink();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.recordsStored > 0 && serves(root),
+          );
+          await settled();
+          const inner = {
+            ...result.key("inner").resolveAsCell().getAsNormalizedFullLink(),
+            path: [],
+          } as NormalizedFullLink;
+          await host.spaceServer(space)!.park("test-park");
+          await touchSpace();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.servedFromStore > 0,
+          );
+          await settled();
+          expect(serves(root)).toBe(false);
+
+          result.key("inner").key("add").send({ text: "nested" });
+
+          const reader = openRuntime(setupSigner);
+          const stored = reader.getCellFromLink(inner).asSchema<
+            { notes: string[] }
+          >({
+            type: "object",
+            properties: {
+              notes: { type: "array", items: { type: "string" } },
+            },
+          });
+          await waitForCellValue(
+            reader,
+            stored.key("notes"),
+            (notes: string[] | undefined) => notes?.length === 1,
+            { stuckLabel: "the nested handler's note in the store" },
+          );
+          expect(stored.key("notes").get()).toEqual(["nested"]);
+          cancel();
+        });
+
+        it("recomputes a piece left unstarted once the handler of one of its map's elements writes a cell its computation reads, under `skip`", async () => {
+          host = newHost("skip");
+          const alice = openAlice();
+          const compiled = await alice.patternManager.compilePattern(
+            COUNTERS,
+            { space },
+          );
+          const argument = alice.getCell<{ names: { name: string }[] }>(
+            space,
+            "currency beneath counters argument",
+            compiled.argumentSchema,
+          );
+          const result = alice.getCell<
+            {
+              items: { name: string; count: number; bump: { by: number } }[];
+              total: number;
+              labels: string;
+            }
+          >(space, "currency beneath counters result", compiled.resultSchema);
+          await argument.sync();
+          await result.sync();
+          const tx = alice.edit();
+          argument.withTx(tx).set({ names: [{ name: "a" }, { name: "b" }] });
+          alice.run(tx, compiled, argument, result);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          const cancel = result.sink(() => {});
+          const root = result.getAsNormalizedFullLink();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.recordsStored > 0 && serves(root),
+          );
+          await settled();
+          await host.spaceServer(space)!.park("test-park");
+          await touchSpace();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.servedFromStore > 0,
+          );
+          await settled();
+          expect(serves(root)).toBe(false);
+
+          result.key("items").key(1).key("bump").send({ by: 5 });
+
+          const reader = openRuntime(setupSigner);
+          const stored = reader.getCellFromLink(root).asSchema<
+            { total: number }
+          >({
+            type: "object",
+            properties: { total: { type: "number" } },
+          });
+          await waitForCellValue(
+            reader,
+            stored.key("total"),
+            (total: number | undefined) => total === 5,
+            { stuckLabel: "the piece's `total` to follow the element's count" },
+          );
+          expect(stored.key("total").get()).toBe(5);
+          cancel();
+        });
+
+        it("starts a piece it left unstarted when an input of the piece beneath it changes, and the inner output follows, under `skip`", async () => {
+          host = newHost("skip");
+          const setup = openRuntime(setupSigner);
+          const compiled = await setup.patternManager.compilePattern(
+            WRAPPER_PROGRAM,
+            { space },
+          );
+          const argument = setup.getCell<{ value: number }>(
+            space,
+            "currency beneath wrapper argument",
+            compiled.argumentSchema,
+          );
+          const result = setup.getCell<{ inner: { doubled: number } }>(
+            space,
+            "currency beneath wrapper result",
+            compiled.resultSchema,
+          );
+          const tx = setup.edit();
+          argument.withTx(tx).set({ value: 2 });
+          setup.run(tx, compiled, argument, result);
+          expect((await tx.commit().settled).error).toBeUndefined();
+          await result.pull();
+          const doubled = {
+            ...result.key("inner").key("doubled").resolveAsCell()
+              .getAsNormalizedFullLink(),
+            path: [],
+          } as NormalizedFullLink;
+          const root = result.getAsNormalizedFullLink();
+          setup.runner.stop(result);
+          await setup.idle();
+          await setup.storageManager.synced();
+          await closeLastRuntime();
+          await demand({ link: root, root: true }, {
+            link: doubled,
+            root: false,
+          });
+          await awaitEach(cycles, () => serves(root));
+          await settled();
+          await host.spaceServer(space)!.park("test-park");
+          await touchSpace();
+          await awaitEach(
+            cycles,
+            () => host!.stats().currency.servedFromStore === 1,
+          );
+          await settled();
+          expect(serves(root)).toBe(false);
+
+          const writer = openRuntime(setupSigner);
+          const arg = writer.getCell<{ value: number }>(
+            space,
+            "currency beneath wrapper argument",
+            { type: "object", properties: { value: { type: "number" } } },
+          );
+          await arg.sync();
+          const wtx = writer.edit();
+          arg.withTx(wtx).key("value").set(7);
+          expect((await wtx.commit().settled).error).toBeUndefined();
+          await writer.storageManager.synced();
+          await closeLastRuntime();
+
+          const reader = openRuntime(aliceSigner);
+          const cell = reader.getCellFromLink(doubled).asSchema<number>({
+            type: "number",
+          });
+          await waitForCellValue(
+            reader,
+            cell,
+            (value: number | undefined) => value === 14,
+            { stuckLabel: "the inner piece's `doubled` to be 14" },
+          );
+          expect(host.stats().currency.rearmed).toBe(1);
+        });
+      });
+
       describe("with a piece that records a source origin", () => {
         /**
          * Sets up the tripler with a source origin recorded on its root, as
