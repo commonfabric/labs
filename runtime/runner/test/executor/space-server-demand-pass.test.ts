@@ -646,11 +646,12 @@ describe("SpaceServer", () => {
         expect(fixture.stats.demand.demandedRows).toBe(0);
       });
 
-      it("supplies runs the demanders a computation afresh over the demand registry returns, after every change of demand", async () => {
-        // Each check asks the run supply before computing afresh, so the
-        // supply has answered for every root here before the change that
-        // follows; an answer that change left standing shows at the next
-        // check. Each of the first changes is the only kind its pass makes.
+      it("supplies runs the demanders a recomputation over the demand registry returns, after every change of demand", async () => {
+        // Each check asks the run supply before recomputing, so the supply
+        // has answered for every root here before the change that follows,
+        // and an answer that change left standing fails the next check. The
+        // first passes each make one kind of change to the registry: a pair
+        // entering a key, a pair leaving one, and a key retiring.
 
         const roots = [
           ["computed:a"],
@@ -686,7 +687,10 @@ describe("SpaceServer", () => {
         const { demandersByKey, keysByRootId, keysByResolvedRoot } =
           fixture.serving.accessForTestingOnly;
         const scheduler = fixture.runtime.scheduler;
-        /** What the run supply returns for each of `roots`, checked. */
+        /**
+         * Returns what the run supply returns for each of `roots`, once it
+         * has checked that against a recomputation over the registry.
+         */
         const check = () => {
           const supplied = roots.map((ids) =>
             fixture.runtime.serverRunDemandersFor(ids)

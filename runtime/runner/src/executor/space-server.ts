@@ -7431,7 +7431,11 @@ export class SpaceServer implements TransactionSealDestination {
    * `#demandersByKey`, `#keysByRootId` or `#keysByResolvedRoot`.
    */
   #demandRegistryChanged(): void {
-    this.#recordedDemandersByRoot.clear();
+    // The demand pass calls this once for each pair it enters or retires, and
+    // a clear allocates a new table even for an empty map.
+    if (this.#recordedDemandersByRoot.size > 0) {
+      this.#recordedDemandersByRoot.clear();
+    }
   }
 
   /**
