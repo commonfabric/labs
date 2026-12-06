@@ -12480,6 +12480,27 @@ type ConsumedReadAddress = Pick<
 >;
 
 /**
+ * One read of a document's payload, as {@link collectConsumedLabel} reports
+ * it to a boundary that has to fit each read on its own.
+ */
+export type ConsumedPayloadRead = {
+  readonly space: MemorySpace;
+  readonly id: URI;
+  readonly scope: ReturnType<typeof normalizeCellScope>;
+
+  /** The payload path the read was made at. */
+  readonly path: ValuePath;
+
+  /**
+   * The confidentiality of each stored entry at or above `path` that a read
+   * of the value there consumes. These are the clauses that hold for the
+   * whole of what the read took in; an entry below `path` labels a part of
+   * it, and is not among them. Empty where nothing stored covers the read.
+   */
+  readonly covering: readonly CfcConfClause[];
+};
+
+/**
  * Join confidentiality and integrity across the transaction's non-internal
  * labeled reads, retaining each source in first-seen order for refusal details.
  * A sink request can depend on any handler read, so the consumed set is
@@ -12519,6 +12540,18 @@ const collectConsumedLabelImpl = (
    * never over the union above.
    */
   locations: () => readonly ConsumedLocation[];
+
+  /**
+   * Every read of a document's payload the transaction made, of a labeled
+   * document or not, each with what covers it, resolved on first ask. The
+   * union above is a join, which holds the clauses of the most restricted
+   * part read and says nothing of a part with no label, so a boundary that
+   * vouches for who else can read what it shows fits these instead. A
+   * link-resolution probe, which observes a reference and no content, is
+   * left out; a read of a slot that holds a reference is not, since nothing
+   * here reads the slot to tell.
+   */
+  payloadReads: () => readonly ConsumedPayloadRead[];
 } => {
   tx.noteCfcConsumedLabelWalk?.();
   const atoms: unknown[] = [];
@@ -12527,6 +12560,14 @@ const collectConsumedLabelImpl = (
   // Collection is synchronous and read-only. Share one validated metadata
   // snapshot per document here; another collection observes its current view.
   const labelIndexes = new Map<string, ConsumedLabelIndex | undefined>();
+  // The payload reads, each with the entries of the document it read, for
+  // `payloadReads()`.
+  const labelEntries = new Map<string, readonly LabelMapEntry[]>();
+  const payloadReadsSeen: {
+    read: ConsumedReadAddress;
+    path: ValuePath;
+    entries: readonly LabelMapEntry[];
+  }[] = [];
   // Integrity evidence riding the same consumed entries, pooled the way the
   // confidentiality union is. The release gates evaluate rules over
   // `locations()` instead, and use this union only to tell whether any
@@ -12557,6 +12598,7 @@ const collectConsumedLabelImpl = (
         type,
         options.subscribe ? SUBSCRIBED_ENVELOPE_META : INTERNAL_VERIFIER_META,
       );
+      labelEntries.set(metadataKey, metadata?.labelMap.entries ?? []);
       labelIndexes.set(
         metadataKey,
         metadata === undefined
@@ -12649,10 +12691,24 @@ const collectConsumedLabelImpl = (
   for (const read of tx.getReadActivities?.() ?? []) {
     if (isInternalVerifierRead(read.meta)) continue;
     const labels = labelsOf(read);
-    if (labels === undefined) continue;
     // A read of one of the document's own members observes no payload.
     const path = canonicalizeDocumentPath(read.path);
     if (path === undefined) continue;
+    if (!isLinkResolutionProbe(read.meta)) {
+      payloadReadsSeen.push({
+        read,
+        path,
+        entries: labelEntries.get(
+          stringTupleKey([
+            read.space,
+            read.id,
+            normalizeCellScope(read.scope),
+            read.type ?? "application/json",
+          ]),
+        )!,
+      });
+    }
+    if (labels === undefined) continue;
     collectAt(read, labels, path, read.nonRecursive);
     const lengthOf = isLinkResolutionProbe(read.meta)
       ? undefined
@@ -12728,8 +12784,31 @@ const collectConsumedLabelImpl = (
     }
   }
   let locations: readonly ConsumedLocation[] | undefined;
+  let payloadReads: readonly ConsumedPayloadRead[] | undefined;
   // Structural dedup (deep-equal) — the same dedup the rest of CFC uses.
   return {
+    payloadReads: () =>
+      payloadReads ??= payloadReadsSeen.map(({ read, path, entries }) => ({
+        space: read.space,
+        id: read.id,
+        scope: normalizeCellScope(read.scope),
+        path,
+        covering: uniqueCfcAtoms(
+          entries.flatMap((entry) =>
+            isPrefix(entry.path, path) &&
+              !appliesAtItsPathOnly(
+                entry,
+                isRuntimeMintedTemplate({
+                  origin: entry.origin,
+                  path: entry.path,
+                }),
+              ) &&
+              readConsumesEntry("value", entry)
+              ? [...(entry.label.confidentiality ?? [])]
+              : []
+          ),
+        ) as readonly CfcConfClause[],
+      })),
     confidentiality: uniqueCfcAtoms(atoms),
     integrity: uniqueCfcAtoms(integrityAtoms),
     modulePolicySpaces,
