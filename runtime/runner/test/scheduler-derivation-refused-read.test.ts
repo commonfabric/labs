@@ -83,11 +83,8 @@ describe("scheduler-derivation-refused-read", () => {
           }, { isEffect: true });
           await runtime.idle();
           await runtime.storageManager.synced();
-          // A run that read the space-scoped document while it was loading
-          // is withdrawn, and runs again once the load finds it absent.
-          await runtime.idle();
 
-          expect(runs).toBe(scope.refused ? 1 : 2);
+          expect(runs).toBe(1);
           expect(output.get()).toBe(
             scope.refused ? "as it was" : "derived from nothing",
           );

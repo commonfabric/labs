@@ -321,10 +321,15 @@ describe("served-run-loading-read", () => {
      * the input space's document `id`, reads its `name` by address, and
      * writes the names it read, none where the document reads as absent, to
      * `live`, which holds `initial` when given. The input space is held from
-     * before the action's first run. Returns the runtime, `live`, and how
+     * before the action's first run. The action is annotated as a JavaScript
+     * derivation's, or as `moduleType` names. Returns the runtime, `live`, and how
      * many times the action has run.
      */
-    const subscribeReader = async (id: string, initial?: string[]) => {
+    const subscribeReader = async (
+      id: string,
+      initial?: string[],
+      moduleType = "javascript",
+    ) => {
       const client = open(false);
       {
         const tx = client.edit();
@@ -356,6 +361,9 @@ describe("served-run-loading-read", () => {
         );
         live.withTx(tx).set(typeof name === "string" ? [name] : []);
       };
+      // The annotation a JavaScript derivation's action carries, or a
+      // builtin's when the case names another type.
+      Object.assign(reader, { module: { type: moduleType } });
       runtime.scheduler.subscribe(reader, {
         reads: [],
         shallowReads: [],
@@ -393,6 +401,12 @@ describe("served-run-loading-read", () => {
 
       await releaseInput(runtime);
       expect(runs()).toBe(2);
+      expect(live.get()).toEqual([]);
+    });
+
+    it("writes what it derives while the document is loading when it is not a JavaScript derivation", async () => {
+      const { live, runs } = await subscribeReader("input", ["abc"], "raw");
+      expect(runs()).toBe(1);
       expect(live.get()).toEqual([]);
     });
 

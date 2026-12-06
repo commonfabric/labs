@@ -302,7 +302,7 @@ currency. The existing overlay and retirement rules below still apply.
   made by address as `profileOwnerOf()` makes its reads, returns the
   default or nothing, and the run goes on to derive a result from that:
   a list with the entry left out, a fallback label. On a serving runtime
-  such a run is withdrawn at its commit (serving-loop.md §3d) when it
+  such a run of a JavaScript derivation is withdrawn at its commit (serving-loop.md §3d) when it
   consumed the data of a space-scoped document whose load is in flight
   and of which the replica holds nothing, neither a revision nor a
   confirmed absence. A user- or session-scoped instance withdraws
@@ -316,10 +316,12 @@ currency. The existing overlay and retirement rules below still apply.
   replica a basis for it, so that run commits what it derives, from the
   absence where the document does not exist. A load that failed, or that
   settled leaving the replica no basis, as one from a space that refuses
-  this replica does, is recorded for the computation, and a later run of
+  this replica does, is recorded for the computation, and the next run of
   it is not withdrawn for that document: it commits what it derives from
-  the document's absence, so a document that cannot be loaded withdraws a
-  computation once. The reads that count are those that consume the
+  the document's absence, so a load that cannot deliver its document
+  withdraws a computation once. A builtin's run is not withdrawn: it acts
+  on what becomes of its transaction, and its output can land after its
+  run returns. The reads that count are those that consume the
   document's value (`consumedReadsOf()`), in a space whose access the
   runtime has not lost. A document no load is in flight for withdraws
   nothing, and a client's run is not withdrawn: each commits what it

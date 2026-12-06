@@ -241,9 +241,11 @@ export function watchReactiveActionCommit(state: {
 
   /**
    * Whether the run's transaction was withdrawn before the commit for what it
-   * read: a document its runtime refuses by construction, or a scoped
-   * instance not yet produced. A retry cannot fare better; the run's reads
-   * are what run it again.
+   * read: a document its runtime refuses by construction, a scoped instance
+   * not yet produced, or a document still loading. A retry of the commit
+   * cannot fare better. The run's reads are what run it again, and one
+   * withdrawn for loading documents is also queued again by its caller once
+   * their loads settle.
    */
   readonly withdrawn?: boolean;
 
@@ -544,39 +546,34 @@ function unproducedReadOf(
 }
 
 /**
- * For each action, the keys (`entityKey()`) of the documents a served run of
- * it was withdrawn for while they loaded (`servedLoadingReadsOf()`) whose load
- * then settled leaving the replica no basis for the document: a load that
- * failed, or one from a space that refuses this replica. A read of such a
- * document can ask for its load again, so a later run is not withdrawn for
- * it, and commits what it derives from the document's absence. A load that
- * delivered its document, or confirmed it absent, is not recorded.
- */
-const loadsSettledWithoutBasis = new WeakMap<Action, Set<string>>();
-
-/**
  * The space-scoped documents the served run of `action` in `tx` consumed the
  * data of while each one's load was in flight and the replica had no local
- * basis for it (`loadingReadsIn()`), by key, apart from those
- * `loadsSettledWithoutBasis` records for `action`. What the run read of such
- * a document reflects only that it has not arrived, so the run is withdrawn
- * and runs again once those loads settle (speculation.md §2). A user- or
- * session-scoped instance is left out: one exists only once its principal
- * writes it, so a run reads its absence as its state. None on a runtime that
- * serves no space.
+ * basis for it (`loadingReadsIn()`), by key, apart from those `record`, the
+ * action's registration, lists as `loadsSettledWithoutBasis`. What the run
+ * read of such a document reflects only that it has not arrived, so the run
+ * is withdrawn and runs again once those loads settle (speculation.md §2).
+ *
+ * Only a JavaScript derivation has any: it writes its whole result in its
+ * run, so withdrawing the run leaves its output as it was, where a builtin
+ * acts on what becomes of its transaction. A user- or session-scoped
+ * instance is left out: one exists only once its principal writes it, so a
+ * run reads its absence as its state. None on a runtime that serves no
+ * space.
  */
 function servedLoadingReadsOf(
   runtime: Runtime,
   action: Action,
+  record: SchedulerNode | undefined,
   tx: IExtendedStorageTransaction,
 ): Map<string, LoadingRead> {
   const { storageManager } = runtime;
   if (
     storageManager.servingHomeSpace === undefined ||
-    storageManager.loadsSettled === undefined
+    storageManager.loadsSettled === undefined ||
+    (action as Partial<TelemetryAnnotations>).module?.type !== "javascript"
   ) return new Map();
   const reads = loadingReadsIn(runtime, tx, () => false);
-  const settled = loadsSettledWithoutBasis.get(action);
+  const settled = record?.loadsSettledWithoutBasis;
   for (const [key, read] of [...reads]) {
     if (normalizeCellScope(read.scope) !== "space" || settled?.has(key)) {
       reads.delete(key);
@@ -1225,7 +1222,12 @@ function finalizeSchedulerAction(
     // is withdrawn the same way, and so is its throw.
     if (
       args.error && args.tx.tx.unproducedScopedInstance === undefined &&
-      servedLoadingReadsOf(state.runtime, args.action, args.tx).size === 0
+      servedLoadingReadsOf(
+          state.runtime,
+          args.action,
+          state.nodes.get(args.action),
+          args.tx,
+        ).size === 0
     ) {
       logger.error("schedule-error", () => [
         `[RUN] Action failed: ${args.actionId}`,
@@ -1420,9 +1422,13 @@ function finalizeReactiveActionCommit(
   // default, or nothing, in place of what the document holds. No arrival is
   // promised to run it again, since a load can end with the document absent
   // or fail, so it is run again once those loads settle, below.
+  const ran = state.nodes.get(args.action);
   const loading = refused === undefined && unproduced === undefined
-    ? servedLoadingReadsOf(state.runtime, args.action, args.tx)
+    ? servedLoadingReadsOf(state.runtime, args.action, ran, args.tx)
     : new Map<string, LoadingRead>();
+  // The list lets one run through, this one, and a load asked for since is
+  // waited for again.
+  if (ran !== undefined) delete ran.loadsSettledWithoutBasis;
   const withdrawn = refused !== undefined || unproduced !== undefined ||
     loading.size > 0;
   if (args.tx.status().status === "ready") {
@@ -1691,19 +1697,14 @@ function finalizeReactiveActionCommit(
     void Promise.allSettled(
       [...loading.keys()].map((key) => storageManager.loadsSettled!([key])),
     ).then(() => {
-      for (const [key, read] of loading) {
-        if (hasLocalBasis(state.runtime, read, identity)) continue;
-        let settled = loadsSettledWithoutBasis.get(args.action);
-        if (settled === undefined) {
-          settled = new Set();
-          loadsSettledWithoutBasis.set(args.action, settled);
-        }
-        settled.add(key);
-      }
       if (
         node === undefined || node.registrationToken !== registrationToken ||
         !commitState.canRetry() || !canRunAgain()
       ) return;
+      for (const [key, read] of loading) {
+        if (hasLocalBasis(state.runtime, read, identity)) continue;
+        (node.loadsSettledWithoutBasis ??= new Set()).add(key);
+      }
       runAgain(node);
     }).catch((error) => {
       logger.error(
