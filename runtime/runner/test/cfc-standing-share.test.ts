@@ -93,12 +93,29 @@ const setup = () => {
       tx.abort("label read");
     }
   };
+  /** The integrity stored at the root of the sheet at `attempt`. */
+  const storedIntegrity = (attempt = 0) => {
+    const runtime = runtimeFor(owner);
+    const tx = runtime.edit();
+    try {
+      const link = runtime.getCell(
+        loom,
+        standingSheetCause(owner.did(), attempt),
+      ).getAsNormalizedFullLink();
+      return (readStoredCfcMetadata(tx, link)?.labelMap.entries ?? [])
+        .filter((entry) => entry.path.length === 0)
+        .flatMap((entry) => entry.label.integrity ?? []);
+    } finally {
+      tx.abort("label read");
+    }
+  };
   return {
     storage,
     runtimeFor,
     share,
     memberReads,
     storedLabel,
+    storedIntegrity,
     async dispose() {
       await storage.synced();
       for (const runtime of opened) await runtime.dispose();
@@ -123,6 +140,86 @@ describe("commitStandingShare", () => {
       expect(label).toContainEqual({
         anyOf: expect.arrayContaining([ownerAtom, cfcAtom.space(loom)]),
       });
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("labels the sheet as authored by its owner", async () => {
+    const fixture = setup();
+    try {
+      await fixture.share("mail", { rows: [] });
+
+      expect(fixture.storedIntegrity()).toEqual([{
+        kind: "authored-by",
+        subject: owner.did(),
+      }]);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("adds the owner's authorship to a sheet stored without it", async () => {
+    // A sheet as the writer stored one before it declared the claim: the
+    // lock and the label, and no integrity.
+
+    const fixture = setup();
+    try {
+      const runtime = fixture.runtimeFor(owner);
+      const tx = runtime.edit();
+      setCfcImplementationIdentity(tx, {
+        kind: "builtin",
+        builtinId: SNAPSHOT_SHARE_WRITER,
+      });
+      runtime.getCell(loom, standingSheetCause(owner.did(), 0), {
+        type: "object",
+        additionalProperties: true,
+        ifc: {
+          confidentiality: [{ anyOf: [ownerAtom, cfcAtom.space(loom)] }],
+          writeAuthorizedBy: [SNAPSHOT_SHARE_WRITER],
+        },
+      }, tx).setRawUntyped(
+        { owner: owner.did(), shares: { old: { rows: [] } } },
+        true,
+      );
+      expect((await tx.commit().settled).error).toBeUndefined();
+      await fixture.storage.synced();
+      expect(fixture.storedIntegrity()).toEqual([]);
+
+      await fixture.share("mail", { rows: [] }, [ownerAtom]);
+
+      expect(fixture.storedIntegrity()).toEqual([{
+        kind: "authored-by",
+        subject: owner.did(),
+      }]);
+      expect(await fixture.memberReads()).toEqual({
+        owner: owner.did(),
+        shares: { old: { rows: [] }, mail: { rows: [] } },
+      });
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it("refuses a member's write of the owner's address that declares authorship under no lock", async () => {
+    const fixture = setup();
+    try {
+      const runtime = fixture.runtimeFor(member);
+      const tx = runtime.edit();
+      runtime.getCell(loom, standingSheetCause(owner.did(), 0), {
+        type: "object",
+        additionalProperties: true,
+        ifc: {
+          addIntegrity: [{
+            kind: "authored-by",
+            subject: { __ctCurrentPrincipal: true },
+          }],
+        },
+      }, tx).setRawUntyped({ owner: owner.did(), shares: {} }, true);
+
+      expect((await tx.commit().settled).error?.message).toContain(
+        "current-principal integrity requires writeAuthorizedBy",
+      );
     } finally {
       await fixture.dispose();
     }

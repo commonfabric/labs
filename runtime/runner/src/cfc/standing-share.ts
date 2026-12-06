@@ -152,7 +152,11 @@ export function readStandingSheet(
   return undefined;
 }
 
-/** The sheet's schema: its label and the snapshot writer's lock. */
+/**
+ * The sheet's schema: its label, the snapshot writer's lock, and the claim
+ * that the principal each write acts for authored it, which the lock is what
+ * admits.
+ */
 const sheetSchema = (confidentiality: readonly CfcConfClause[]) =>
   ({
     type: "object",
@@ -160,6 +164,10 @@ const sheetSchema = (confidentiality: readonly CfcConfClause[]) =>
     ifc: {
       confidentiality: [...confidentiality],
       writeAuthorizedBy: [SNAPSHOT_SHARE_WRITER],
+      addIntegrity: [{
+        kind: "authored-by",
+        subject: { __ctCurrentPrincipal: true },
+      }],
     },
   }) as const satisfies JSONSchema;
 
@@ -246,7 +254,8 @@ function readSheetSlot(
  * {@link STANDING_SHEET_ATTEMPTS} addresses that holds the actor's sheet or
  * is free; its label is `anyOf(User(actor), Space(space))`, the clauses
  * `shareCopyRetainedClauses()` keeps from `sourceLabel`, and every clause the
- * stored sheet already carries. Refusals are {@link StandingShareError}s.
+ * stored sheet already carries, and its root is labeled `authored-by` the
+ * actor. Refusals are {@link StandingShareError}s.
  */
 export async function commitStandingShare(
   runtime: Runtime,
