@@ -149,20 +149,20 @@ and nothing otherwise. A Home pattern without the stream is left alone.
 The host sends no event when Home's handling of it would change nothing. For a
 Home that keeps the inbox it holds, that handling does two things: it clears a
 refusal Home records, and it has each profile in Home's list pointed at Home's
-inbox that points at none or at one Home retains. So the host sends nothing
-when Home holds an inbox it made, records no refusal, and every entry in its
-list is a profile the host has read that points at that inbox, which holds at
-a later bring-up for as long as the list and the pointers stand as Home left
-them. An entry the host
-does not read, such as a retired profile or one whose document is absent or
-failed to load, leaves that undecided, and the host sends the event. Under
-server execution an event starts Home on the server, so a bring-up that sends
-none leaves a Home the server is serving from its store as it is.
+inbox that points at none or at one Home retains. So the host sends nothing when
+Home holds an inbox it made, records no refusal, and every entry in its list is
+a profile the host has read that points at that inbox, which holds at a later
+bring-up for as long as the list and the pointers stand as Home left them. An
+entry the host does not read, such as a retired profile or one whose document is
+absent or failed to load, leaves that undecided, and so does a pointer the host
+cannot read or one naming an inbox whose document fails to load: the host then
+sends the event. Under server execution an event starts Home on the server, so a
+bring-up that sends none leaves a Home the server is serving from its store as
+it is.
 
-Home's handler
-checks the host's decision rather than repeating it, against the profiles'
-pointers as it reads them, so a pointer that moved after the host vetted it
-is decided by where it now points:
+Home's handler checks the host's decision rather than repeating it, against the
+profiles' pointers as it reads them, so a pointer that moved after the host
+vetted it is decided by where it now points:
 
 - When the event names an inbox, Home adopts it if the profile the event names
   is in Home's list and still points at that inbox, comparisons of links that

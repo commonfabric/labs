@@ -904,6 +904,57 @@ describe("ensurePrivateInboxOf()", () => {
       expect(await ensured()).toBe(1);
     });
 
+    it("sends the event when a later profile points at an inbox whose document fails to load", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const unloadable = await inboxHomeDidNotMake();
+      await listProfiles([
+        await profilePointingAt(held),
+        await profilePointingAt(unloadable),
+      ]);
+      const sync = storage.syncCell.bind(storage);
+      using _failed = stub(
+        storage,
+        "syncCell",
+        (cell, options) =>
+          cell.space === unloadable.space
+            ? Promise.reject(new Error("load failed"))
+            : sync(cell, options),
+      );
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
+    it("sends the event when a profile points at no inbox after one whose inbox fails to load", async () => {
+      const held = await usableInbox();
+      await hold(held);
+      const unloadable = await inboxHomeDidNotMake();
+      await listProfiles([
+        await profilePointingAt(held),
+        await profilePointingAt(unloadable),
+        await profilePointingAt(undefined),
+      ]);
+      const sync = storage.syncCell.bind(storage);
+      using _failed = stub(
+        storage,
+        "syncCell",
+        (cell, options) =>
+          cell.space === unloadable.space
+            ? Promise.reject(new Error("load failed"))
+            : sync(cell, options),
+      );
+
+      const result = await ensure();
+
+      expect(result.outcome).toBe("held");
+      expect(result).not.toHaveProperty("settled");
+      expect(await ensured()).toBe(1);
+    });
+
     it("sends the event when Home records a refusal", async () => {
       const held = await usableInbox();
       await hold(held);

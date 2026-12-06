@@ -374,9 +374,11 @@ sees their own profile.
 The home default pattern holds the user's private inbox in
 `defaultPattern.privateInbox.piece`: a share inbox piece, in a space of its own,
 where other people deliver offers to the user. The user has one inbox, whichever
-side creates it. The host sends Home's `ensurePrivateInbox` stream the first
-time a runtime worker brings up Home, and again at the worker's next bring-up of
-Home if that ensure failed. A worker brings up Home when a client asks it to
+side creates it. The host ensures the inbox the first time a runtime worker
+brings up Home, and again at the worker's next bring-up of Home if that ensure
+failed: it reads Home's holder and the profiles' pointers, and sends Home's
+`ensurePrivateInbox` stream an event unless Home's handling of it would change
+nothing, as [`private-inbox.md`](../../features/private-inbox.md) says. A worker brings up Home when a client asks it to
 ensure Home is running, to create a space, or to run the Home space's root.
 The shell asks for Home's root when it shows Home, and on every page, once per
 runtime, asks for an existing Home to be running once the first piece the page

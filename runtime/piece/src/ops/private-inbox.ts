@@ -523,7 +523,10 @@ async function vetAdvertisedInbox(
  * when Home records no refusal and every entry in Home's list points at
  * `held`, which Home never retains. Only a profile among `listed`'s candidates
  * that loaded is read here, so any other entry in Home's stored list, which
- * is counted against them, makes this `false`.
+ * is counted against them, makes this `false`. So does a pointer that cannot
+ * be read, or one naming an inbox whose document fails to load: a read that
+ * fails here settles nothing, and never fails the ensure, which read none of
+ * these pointers to reach its finding.
  */
 async function isSettled(
   home: Cell<unknown>,
@@ -536,9 +539,15 @@ async function isSettled(
   if (candidates.length !== entries) return false;
   const refusal = await storedHolder(home.key("privateInboxRefusal"));
   if (refusal?.refusal !== undefined) return false;
-  for (const profile of candidates) {
-    const piece = await storedPointer(profile.key("inbox"));
-    if (piece === undefined || !await isSameDocument(piece, held)) return false;
+  try {
+    for (const profile of candidates) {
+      const piece = await storedPointer(profile.key("inbox"));
+      if (piece === undefined || !await isSameDocument(piece, held)) {
+        return false;
+      }
+    }
+  } catch {
+    return false;
   }
   return true;
 }
