@@ -276,8 +276,10 @@ export type PerSession<T> = Scoped<T, "session">;
 export type PerAny<T> = Scoped<T, "any">;
 
 /**
- * `T`, labeled so that only the person whose write creates it may read it; a
+ * `T`, labeled with the person whose write creates it as its only reader; a
  * value created beneath a stored private value takes that value's readers.
+ * A read by anyone else is refused where a ceiling is enforced, which by
+ * default is the display.
  * It is the value type of a private cell, whose scope the cell's constructor
  * states: `new Writable.perUser<Private<T>>(…)` for state each person keeps,
  * `new Writable.perSession<Private<T>>(…)` for state of one session. A scope

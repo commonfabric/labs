@@ -580,7 +580,8 @@ admission", describes the route. `cf test --cfc-shell-posture` runs at
 `enforce-explicit`, one step below the shell's, where such a write is recorded
 and flagged; `--cfc-enforcement-mode enforce-strict` reproduces the shell.
 
-Beyond that refusal, the label is checked only where a value is shown. A
+Beyond that refusal, the label is checked where a value is shown and at a
+sink that has a ceiling configured. A
 labeled value written into shared state is still delivered to the other
 members' runtimes, which decline to show it, and no default ceiling keeps a
 pattern from passing one to `fetchData` or to a language model. The way to
