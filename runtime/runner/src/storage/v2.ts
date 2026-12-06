@@ -9247,6 +9247,13 @@ export class SpaceReplica
       for (const key of keys) if (!own.has(key)) return false;
       return true;
     };
+    // A document kept while the space is open is always held, so one the
+    // server retracted stays recorded as held for as long as the space is
+    // open, and does not keep it open.
+    const onlyKept = (keys: Iterable<string>): boolean => {
+      for (const key of keys) if (!this.#isKeptWhileOpen(key)) return false;
+      return true;
+    };
     const ownSinks = accessList === undefined
       ? 0
       : this.#sinks.get(accessList)?.size ?? 0;
@@ -9255,7 +9262,8 @@ export class SpaceReplica
     );
     return onlyOwn(this.#docs.keys()) && !ownWritePending &&
       onlyOwn(this.#rootWatches.keys()) && onlyOwn(this.#delivered.keys()) &&
-      this.#owedWatches.size === 0 && this.#retractedHeld.size === 0 &&
+      onlyKept(this.#owedWatches.keys()) &&
+      onlyKept(this.#retractedHeld.keys()) &&
       this.#quarantined.size === 0 && this.#sinkCount === ownSinks &&
       this.#operationSinks.size === 0 && this.#syncTasks.size === 0 &&
       this.#syncPromises.size === 0 && this.#commitPromises.size === 0 &&

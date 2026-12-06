@@ -77,7 +77,7 @@ A replica keeps a document while any of these holds:
   the memory server delivers a navigation intent only to a session whose
   watches reach that document
   ([`../specs/server-side-execution/protocol.md`](../specs/server-side-execution/protocol.md),
-  section 5).
+  sections 3 and 5).
 
 A release pass also keeps the watches rooted at a document that was loaded, or
 read through the replica, since the previous pass began. A value read lazily,
@@ -241,8 +241,8 @@ uses any more: it closes the space's session and drops its provider
 A space is in use while any of these holds:
 
 - Its replica keeps a document, for any of the reasons in "What keeps a
-  document", or for a holder of one the server retracted, or still watches
-  one.
+  document" but the last, or for a holder of one the server retracted, or
+  still watches one. The two subscriptions below are the exception.
 - A hold token for one of its documents is still reachable
   (`IStorageManager.holdDocument()`), whether or not the document is loaded.
 - A write to it is pending: a commit that has not settled, or an event append
@@ -271,7 +271,9 @@ client-effect channel's subscription to the space's effects document
 (`EffectsChannel`). Each exists because the space is open, so counting it
 would keep every opened space open. A release pass keeps both while the space
 stays open, and releasing the space ends both. A write to either document
-that has not settled is a use, as a pending write to any document is.
+that has not settled is a use, as a pending write to any document is. The
+effects document is no use either while the replica keeps it after the server
+retracted it.
 
 A pass releases no space while a commit spanning several spaces is still
 applying.
