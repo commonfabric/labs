@@ -2269,6 +2269,17 @@ or dropped meanwhile; that refusal is retried like a stale read.
   not reported: the throw came from the same absence its writes did. A
   throw from the run once the instance is produced is reported as any
   other.
+- A derivation run that consumed the data of a document whose load is in
+  flight, and of which the replica holds nothing, aborts its tx the same
+  way: what it read is the schema's default, or nothing, in place of the
+  document's state (speculation.md §2, "A served run that read a document
+  still loading commits nothing"). Unlike the two cases above, nothing
+  promises a change to run it again, since a load can find the document
+  absent or fail, so the run is queued again once those loads have
+  settled. A load that settled leaving the replica no basis for the
+  document does not withdraw the next run. While the run waits, the
+  currency index (§3b) is told it is not clean. A run that threw after
+  such a read is withdrawn the same way and its error is not reported.
 - On a client (OFF arm, and speculation in the ON arm) seal == commit /
   overlay-apply as today — one abstraction, two destinations. Anchor:
   `runtime/runner/src/storage/extended-storage-transaction.ts`.

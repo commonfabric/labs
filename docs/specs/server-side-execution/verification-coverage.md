@@ -10740,6 +10740,18 @@ supply; OW29/OW32/OW34 closed):
   `runtime/runner/test/scheduler/supersededOutputsOwed.test.ts` (the
   verdict, and the wait for the commit that decides it).
 
+- **A served run that read a document still loading commits nothing
+  (RULED 2026-12-06; speculation.md §2, serving-loop.md §3d).**
+  Impl-gate: pinned in
+  `runtime/runner/test/served-run-loading-read.test.ts` — a pattern's
+  computation and a run reading by address each keep what their output
+  holds while the document loads and commit the document's result once
+  it arrives; a first run writes nothing; a load that finds the document
+  absent, and one that fails, are each followed by one run that commits
+  what it derives from the absence; a throw from the withdrawn run is not
+  reported; the piece's currency snapshot reports `not-clean` while the
+  run waits; and a client's computation commits what it derived.
+
 ## 4. Standing rule
 
 A ruling batch that adds a BINDING sentence adds its coverage row

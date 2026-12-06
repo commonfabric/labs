@@ -234,9 +234,11 @@ currency. The existing overlay and retirement rules below still apply.
      outside this protection, matching main: a scoped row already
      written elsewhere (another device; a cold or lagging serving
      replica) is transit, not knowledge — such a mid-arrival read
-     takes main's interim-undefined-then-heal. No shipped pattern
-     routes link chains through user-scoped docs (the #6179 review's
-     population audit).
+     reads `undefined`, and the run commits what it derives from that
+     and runs again when the row arrives, unless it is a served run and
+     the row's load is in flight, which withdraws it (below). No shipped
+     pattern routes link chains through user-scoped docs (the #6179
+     review's population audit).
      A serving runtime's commit reads one such row differently (a
      corollary that narrows the ruling above): an absent user- or
      session-scoped instance of a document that another derivation
@@ -293,6 +295,36 @@ currency. The existing overlay and retirement rules below still apply.
   the stored result, blanking it for every client until the inputs
   arrived and the run came again. — decided by @danfuzz, 2026-11-19;
   @seefeldb, who made the 2026-08-21 ruling, is informed.
+
+  **A served run that read a document still loading commits nothing
+  (RULED 2026-12-06, owner: "let's try it, avoid extra complexity due to
+  it").** The refusal above covers a read the schema cannot answer
+  without the document. A read that can be answered without it, one whose
+  schema declares a default or allows the value to be missing, or one
+  made by address as `profileOwnerOf()` makes its reads, returns the
+  default or nothing, and the run goes on to derive a result from that:
+  a list with the entry left out, a fallback label. On a serving runtime
+  such a run is withdrawn at its commit (serving-loop.md §3d) when it
+  consumed the data of a document whose load is in flight and of which
+  the replica holds nothing, neither a revision nor a confirmed absence.
+  The withdrawn run commits nothing, so its output keeps the value it
+  holds, and a first run leaves its output absent; a throw from it is not
+  reported; and the currency index is told the run is not clean, so no
+  record vouches for the output while it waits. The run runs again once
+  each of those loads has settled, notified by the loads themselves. A
+  load that delivered the document, or confirmed it absent, leaves the
+  replica a basis for it, so that run commits what it derives, from the
+  absence where the document does not exist. A load that failed, or that
+  settled leaving the replica no basis, as one from a space that refuses
+  this replica does, is recorded for the computation, and a later run of
+  it is not withdrawn for that document: it commits what it derives from
+  the document's absence, so a document that cannot be loaded withdraws a
+  computation once. The reads that count are those that consume the
+  document's value (`consumedReadsOf()`), in a space whose access the
+  runtime has not lost. A document no load is in flight for withdraws
+  nothing, and a client's run is not withdrawn: each commits what it
+  derived and runs again when the document arrives. Pinned in
+  `runtime/runner/test/served-run-loading-read.test.ts`.
 
   **The serving-side re-trigger, explicit (RULED 2026-08-21 — the
   option-3 ruling on the demand-closure fork):**
