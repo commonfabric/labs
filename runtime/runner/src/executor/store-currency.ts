@@ -497,8 +497,11 @@ export class StoreCurrency {
   }
 
   /**
-   * Snapshots each piece of `runtime` a computation of which changed since
-   * the last snapshot, and each piece a snapshot is owed. The caller has
+   * Snapshots each piece of `runtime` a computation of which changed, or
+   * whose program was installed, since the last snapshot, and each piece a
+   * snapshot is owed. A piece the scheduler holds no node of is recorded
+   * where its program registers no computation (`computationlessSnapshot()`).
+   * The caller has
    * established that the scheduler is idle and that no effect is
    * outstanding. `asOf` is the input seq the settle covered and `ownSeqs` the
    * loop's own derived commits. Returns `undefined` when no piece is due.
