@@ -26,6 +26,10 @@ import { setCfcImplementationIdentity } from "../storage/extended-storage-transa
 import { droppedStoredClaim } from "./claim-preservation.ts";
 import { normalizeClause } from "./clause.ts";
 import { readStoredCfcMetadata } from "./metadata.ts";
+import {
+  principalClaimSpelling,
+  principalClaimSubject,
+} from "./represents-principal.ts";
 import { loadStoredCfcEnvelope } from "./prepare.ts";
 import {
   shareCopyRetainedClauses,
@@ -170,18 +174,28 @@ export function standingSheetOwnerOf(
   const root = { ...link, path: [] };
   const schema = storedRootSchema(tx, root);
   if (schema === "unreadable" || !carriesSheetLock(schema)) return undefined;
-  const authors = new Set<string>();
+  // One claim, in the form the runtime mints. A principal claim spelled as a
+  // string, a second claim even for the same person, or a claim with another
+  // key may have been written by someone other than the principal it names.
+  const authors: string[] = [];
   for (const entry of readStoredCfcMetadata(tx, root)?.labelMap.entries ?? []) {
     if (entry.path.length !== 0) continue;
     for (const atom of entry.label.integrity ?? []) {
-      if (!isObjectNotArray(atom) || atom.kind !== "authored-by") continue;
-      if (Object.keys(atom).length !== 2 || !isDID(atom.subject)) {
+      const spelling = principalClaimSpelling(atom);
+      if (spelling === "string") return undefined;
+      if (spelling !== "object") continue;
+      const subject = principalClaimSubject(atom, "authored-by");
+      if (subject === undefined) continue;
+      if (
+        Object.keys(atom as Record<string, unknown>).length !== 2 ||
+        !isDID(subject)
+      ) {
         return undefined;
       }
-      authors.add(atom.subject);
+      authors.push(subject);
     }
   }
-  if (authors.size !== 1) return undefined;
+  if (authors.length !== 1) return undefined;
   const [owner] = authors;
   for (let attempt = 0; attempt < STANDING_SHEET_ATTEMPTS; attempt++) {
     const derived = runtime.getCell(

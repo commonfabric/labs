@@ -205,5 +205,3 @@ export class CFSharedFrom extends BaseElement {
     `;
   }
 }
-
-globalThis.customElements.define("cf-shared-from", CFSharedFrom);

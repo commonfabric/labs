@@ -1307,7 +1307,8 @@ identity claims.
 
 `cf-shared-from` marks a standing share: one person's data that their host
 keeps shared with everyone in a space. The person who shared it sees "Shared".
-Everyone else sees "From" and that person's profile badge.
+Everyone else sees "From" and that person's profile badge, or "From someone
+here" where no profile is verified for them.
 
 ```tsx
 // Shown inside a pattern body.
