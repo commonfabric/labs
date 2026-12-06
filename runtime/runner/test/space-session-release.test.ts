@@ -8,6 +8,7 @@ import {
   toDirtyKey,
 } from "@commonfabric/memory/v2";
 import { connect, loopback } from "@commonfabric/memory/v2/client";
+import * as Engine from "@commonfabric/memory/v2/engine";
 import { Server, SessionRegistry } from "@commonfabric/memory/v2/server";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import {
@@ -310,6 +311,91 @@ describe("space-session-release", () => {
       expect(storage.openedSpaces()).toContain(space);
       expect(tracksEffects()).toBe(true);
       cancel();
+    } finally {
+      await runtime.dispose();
+      await storage.close();
+    }
+  });
+
+  it("loads a document `syncWhileOpen()` watched again, as the server now holds it, once its released space reopens", async () => {
+    // The reader holds no cell of the counter, so nothing but the watch
+    // decides what its replica holds.
+
+    const { space, id } = await spaceWith(1);
+    const watch = () =>
+      readerStorage.open(space).syncWhileOpen(id, { path: [], schema: false });
+    expect((await watch()).error).toBeUndefined();
+    await releaseTwice();
+    expect(isOpen(space)).toBe(false);
+    await write(space, 2);
+
+    expect((await watch()).error).toBeUndefined();
+
+    expect(readerStorage.open(space).replica.getDocument(id)?.value).toEqual({
+      n: 2,
+    });
+  });
+
+  it("enacts, once a released space reopens, an intent stored in the session's effects document while it was released", async () => {
+    // The intent is written at the store, as the session's own, while no
+    // session of the runtime is open in the space, so only the load the
+    // reopening makes can bring it.
+
+    const navigated: string[] = [];
+    const storage = EmulatedStorageManager.connectTo(server, { as: signer });
+    const runtime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: storage,
+      experimental: { serverExecution: true },
+      navigateCallback: (target) => {
+        navigated.push(target.getAsNormalizedFullLink().id);
+      },
+    });
+    try {
+      const { space, id } = await spaceWith(1);
+      expect(
+        (await storage.open(space).sync(id, { path: [], schema: false }))
+          .error,
+      ).toBeUndefined();
+      await runtime.idle();
+      await storage.synced();
+      await runtime.scheduler.idle();
+      await storage.releaseUnreadDocuments();
+      await storage.releaseUnreadDocuments();
+      expect(storage.openedSpaces()).not.toContain(space);
+      Engine.applyCommit(await server.engineForSpace(space), {
+        sessionId: storage.id,
+        principal: signer.did(),
+        commit: {
+          // Far past any local sequence the session itself has used.
+          localSeq: 1_000_000,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: SERVER_EXECUTION_EFFECTS_DOC_ID,
+            scope: "session",
+            value: {
+              value: {
+                entries: [{
+                  nonce: "stored-while-released",
+                  kind: "navigate",
+                  args: { target: { id, path: [] } },
+                  issuedIn: null,
+                }],
+              },
+            },
+          }],
+        },
+      });
+
+      expect(
+        (await storage.open(space).sync(id, { path: [], schema: false }))
+          .error,
+      ).toBeUndefined();
+      await runtime.idle();
+      await storage.synced();
+
+      expect(navigated).toEqual([id]);
     } finally {
       await runtime.dispose();
       await storage.close();

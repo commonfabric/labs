@@ -3862,7 +3862,7 @@ export class StorageManager implements IStorageManager {
       this.#forgetSpace(space);
       const released = provider.replica.releasedSession();
       if (released !== undefined) this.#releasedSessions.set(space, released);
-      const closing = provider.destroy().catch((error) => {
+      const closing = provider.release().catch((error) => {
         logger.warn("release-space-failed", () => [
           `closing the session of the released space ${space}:`,
           error,
@@ -6071,6 +6071,18 @@ class Provider
     callback: (value: EntityDocument | undefined) => void,
   ): Cancel {
     return this.replica.sinkDocument(uri, callback);
+  }
+
+  /**
+   * Like `destroy()`, for a space a release pass releases: first removes the
+   * watches the replica still has from its session
+   * (`SpaceReplica.removeWatchesForRelease()`), so that the replica that
+   * resumes the session loads what it watches.
+   */
+  async release(): Promise<void> {
+    if (this.#destroyed) return;
+    await this.replica.removeWatchesForRelease();
+    await this.destroy();
   }
 
   async destroy(): Promise<void> {
@@ -9239,21 +9251,21 @@ export class SpaceReplica
     const accessList = this.#accessListWatch === undefined
       ? undefined
       : docKey(aclDocId(this.#space) as URI, "space");
-    const own = new Set<string>(accessList === undefined ? [] : [accessList]);
+    const kept = new Set<string>();
     for (const address of this.#keptWhileOpen()) {
-      own.add(this.#docKeyOf(address));
+      kept.add(this.#docKeyOf(address));
     }
-    const onlyOwn = (keys: Iterable<string>): boolean => {
-      for (const key of keys) if (!own.has(key)) return false;
+    const own = new Set(kept);
+    if (accessList !== undefined) own.add(accessList);
+    const only = (among: Set<string>, keys: Iterable<string>): boolean => {
+      for (const key of keys) if (!among.has(key)) return false;
       return true;
     };
+    const onlyOwn = (keys: Iterable<string>) => only(own, keys);
     // A document kept while the space is open is always held, so one the
     // server retracted stays recorded as held for as long as the space is
     // open, and does not keep it open.
-    const onlyKept = (keys: Iterable<string>): boolean => {
-      for (const key of keys) if (!this.#isKeptWhileOpen(key)) return false;
-      return true;
-    };
+    const onlyKept = (keys: Iterable<string>) => only(kept, keys);
     const ownSinks = accessList === undefined
       ? 0
       : this.#sinks.get(accessList)?.size ?? 0;
@@ -9454,6 +9466,42 @@ export class SpaceReplica
       return { released: [], deferred };
     }
     return { released: roots, deferred };
+  }
+
+  /**
+   * Removes from the session every watch this replica still has, ahead of
+   * the close that releases its space. A replica nothing uses has only the
+   * watches it keeps for itself, the access list's and those of
+   * `SpaceReplicaOptions.keptWhileOpen`, which no release pass removes. The
+   * server remembers what it delivered to a session for as long as the
+   * session can be resumed, and the replica that resumes this one starts
+   * with nothing, so a watch left in place would bring that replica only
+   * the document's later changes. Where the session cannot be asked, or its
+   * server cannot remove a watch by id (`watchRemoveV1`), the watches stay,
+   * and the resuming replica receives each such document when it next
+   * changes.
+   */
+  async removeWatchesForRelease(): Promise<void> {
+    const session = this.#sessionSession;
+    const watchIds = [...this.#rootWatches.values()].flatMap((root) => [
+      ...root.watches.keys(),
+    ]);
+    if (
+      session === undefined || watchIds.length === 0 ||
+      this.#sessionClient?.serverFlags?.watchRemoveV1 !== true
+    ) {
+      return;
+    }
+    try {
+      // The answer is not applied: the replica closes next, and its
+      // documents go with it.
+      await session.watchRemoveSync(watchIds);
+    } catch (error) {
+      logger.warn("release-space-watches-failed", () => [
+        `failed to remove the watches of the released space ${this.#space}:`,
+        error,
+      ]);
+    }
   }
 
   /**

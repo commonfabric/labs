@@ -278,7 +278,19 @@ retracted it.
 A pass releases no space while a commit spanning several spaces is still
 applying.
 
-Releasing a space closes its session, and then the session's connection
+Releasing a space first removes from its session the watches the replica
+still has, which are the two the runtime makes for itself
+(`SpaceReplica.removeWatchesForRelease()`). The memory server remembers what
+it delivered to a session for as long as the session can be resumed, and the
+replica that resumes this one holds nothing, so a watch left in place would
+bring that replica only the document's later changes. With the watches
+removed, the reopened space's own watch of each loads the document as the
+server holds it, an effects document with an intent stored while the space
+was released among them. Where the session cannot be asked, or its server
+does not advertise `watchRemoveV1`, the watches stay and the reopened replica
+receives each such document when it next changes.
+
+Releasing a space then closes its session, and then the session's connection
 when the session has one of its own; a shared connection stays open for its
 other sessions. The close is a `session.close` where the server advertises
 `sessionClose`, which ends the session's client demand there at once. A
