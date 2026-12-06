@@ -195,10 +195,10 @@ command names the service and the key itself: `<key>` is
   says why there is no `db`: show that, never an empty list. Its `messages`
   table has `message_id`, `person_handle`, `channel`, `from_self` (1 when they
   sent it), `content` and `timestamp` (epoch milliseconds); filter on
-  `timestamp`, as it is kept for about 30 days. A test hands the pattern a
-  made-up database in that shape, never their rows. Picking out one person's
-  messages by name, and a view like this of their mail or calendar, are not
-  built yet.
+  `timestamp`, as it is kept for about 30 days, and give every query a `LIMIT`.
+  A test hands the pattern a made-up database in that shape, never their rows.
+  Picking out one person's messages by name, and a view like this of their mail
+  or calendar, are not built yet.
 - **when it shows nothing, or an error**: `cf piece inspect --cell my-<name>`
   shows what the piece holds;
   `cf fetch '<service>/client-errors?kind=pattern-runtime&limit=20'` lists the
@@ -239,14 +239,18 @@ command names the service and the key itself: `<key>` is
   pattern's folder is `<name>/`.
   - **One of theirs** they made here is already in `<name>/`. On another Mac,
     the folder is empty and what their Weaver runs is the truth, since it may be
-    newer than any checkpoint: find the pattern's loom (**Which loom**), write
-    `<name>/loom.json`, and `cf piece getsrc --cell my-<name> <name>/` writes
-    the files it runs. History carries on from the other Mac; when it has
-    checkpoints, checkpoint these files first, so undo can come back to them.
-    Only when the piece is gone, `cf pattern history <name>/main.tsx` lists its
-    versions and `cf pattern rollback <name>/main.tsx <version>` with the newest
-    one writes that into the empty folder. That needs the entry file's name, so
-    keep it `main.tsx`.
+    newer than any checkpoint. Ask which loom it is on, Making when they do not
+    know; when `cf piece inspect --cell my-<name>` does not find it there, look
+    in `/config`'s `homeSpace`, as **save** does for a pattern with no
+    `loom.json`. Write `<name>/loom.json` for where it was found, and
+    `cf piece getsrc --cell my-<name> <name>/` writes the files it runs. History
+    carries on from the other Mac; when it has checkpoints, checkpoint these
+    files first, so undo can come back to them: the one checkpoint no request
+    finishes. Only when the piece is in neither place,
+    `cf pattern history <name>/main.tsx` lists its versions and
+    `cf pattern rollback <name>/main.tsx <version>` with the newest one writes
+    that into the empty folder. That needs the entry file's name, so keep it
+    `main.tsx`.
   - **One in their Weaver with no history** (their Weaver's agent made it):
     `cf piece getsrc --cell <piece> <name>/` gets its source, and
     `cf piece set-slug my-<name> <piece>` gives the piece its slug, so every
