@@ -80,7 +80,7 @@ export type SuccessionClosureLoader = (
  * module of its previous one that module succeeds, as this runtime matches
  * them, stamped with the transition's position. `load` supplies the two
  * closures; a transition either of whose closures it does not return, or does
- * not return with the entry module, adds nothing.
+ * not return with the entry module, leaves the replay incomplete.
  *
  * A transition that is no source update moves the piece's source and grants
  * nothing (`applyPieceSourceTransition()`), and its history revision reads
@@ -101,9 +101,12 @@ export type SuccessionClosureLoader = (
  * that list may have grown since, so none of it is.
  *
  * `complete` says whether every transition the record does not rule out had
- * both closures at hand. A replay that is not complete re-derived only part of
- * the history, so the member records no succession rules for it, and the next
- * source update replays again (`applyPieceSourceTransition()`).
+ * both closures at hand. A replay that is not complete adds nothing, returning
+ * `recorded`'s edges as they are, and the member records no succession rules
+ * for it, so the next source update replays again
+ * (`applyPieceSourceTransition()`). Keeping part of it would move the earliest
+ * stamp the edges hold, and with it which transitions the next replay takes
+ * the record's own evidence for.
  */
 export async function replaySuccession(
   recorded: StampedEdges,
@@ -112,7 +115,6 @@ export async function replaySuccession(
 ): Promise<{ edges: MutableStampedEdges; complete: boolean }> {
   const edges = copyStampedEdges(recorded);
   const recordedFrom = earliestStamp(recorded);
-  let complete = true;
   for (const { previous, next, position } of transitions) {
     const inRecord = recordedFrom !== undefined && position >= recordedFrom;
     if (
@@ -125,8 +127,7 @@ export async function replaySuccession(
     const after = await load(next);
     const nextEntry = after?.get(next);
     if (!before?.has(previous) || nextEntry === undefined) {
-      complete = false;
-      continue;
+      return { edges: copyStampedEdges(recorded), complete: false };
     }
     if (
       !inRecord &&
@@ -146,7 +147,7 @@ export async function replaySuccession(
       recordEdge(edges, successor, predecessor, position);
     }
   }
-  return { edges, complete };
+  return { edges, complete: true };
 }
 
 /** The smallest stamp of either kind `edges` holds, if any. */

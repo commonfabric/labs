@@ -690,7 +690,8 @@ matching rules (`MODULE_SUCCESSION_RULES` in `cell-cache.ts`), and
 (`MODULE_SUCCESSION_MOVES`), under which `edges` hold the piece's earlier source
 updates re-derived: a source update writes its runtime's two, any other
 transition carries the member's, and so does a source update when a closure its
-re-derivation needed did not load. When the update is prepared by a runtime
+re-derivation needed did not load, which then re-derives nothing, so that the
+earliest position the edges hold stays one the piece's own updates recorded. When the update is prepared by a runtime
 whose revision is later than the member's, whose table records more moves, or
 whose member names neither, it first re-derives each earlier transition that
 the record shows was a source update, adding each successor's edge to the

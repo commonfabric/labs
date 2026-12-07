@@ -1164,8 +1164,9 @@ earlier transition of the piece that the record shows was a source update, and
 adds each successor's edge to the module it succeeds, as this runtime matches
 them, at the position that transition recorded at (`replaySuccession` in
 `succession-replay.ts`); the update then writes its runtime's revision and move
-count, unless a closure the re-derivation needed did not load, when it carries
-the member's, so the next source update re-derives again. The
+count, unless a closure the re-derivation needed did not load, when it
+re-derives nothing and carries the member's, so the next source update
+re-derives again, from the same earliest position. The
 evidence that a transition was a source update is the edge between its two
 entry modules at its position, which every source update records, or, before
 the earliest position the edges hold, the next entry's source document listing

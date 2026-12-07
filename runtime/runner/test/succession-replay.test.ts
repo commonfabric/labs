@@ -178,6 +178,52 @@ describe("succession-replay", () => {
       expect(replayed.complete).toBe(false);
     });
 
+    it("adds nothing for any transition when one of them does not load, so that a later complete replay adds what one complete pass would", async () => {
+      // Two transitions before any stamp the record holds, the later one's
+      // closure missing at first. Keeping the earlier one's edges would put
+      // a stamp at 2, and the next pass would then want the record's own
+      // edge at 3, which no transition before the record left.
+      const all = {
+        ...closures(["e0"]),
+        e2: {
+          e2: doc("/app/main.tsx", ["e1"]),
+          w2: doc("/app/writer.ts"),
+        },
+      };
+      const transitions = [transition, {
+        previous: "e1",
+        next: "e2",
+        position: 3,
+      }];
+      const onePass = await replaySuccession(
+        new Map(),
+        transitions,
+        loader(all),
+      );
+
+      const partial = await replaySuccession(
+        new Map(),
+        transitions,
+        loader(closures(["e0"])),
+      );
+      const retried = await replaySuccession(
+        partial.edges,
+        transitions,
+        loader(all),
+      );
+
+      expect(partial.complete).toBe(false);
+      expect(listed(partial.edges)).toEqual([]);
+      expect(retried.complete).toBe(true);
+      expect(listed(retried.edges)).toEqual(listed(onePass.edges));
+      expect(listed(onePass.edges)).toEqual([
+        "e1<-e0@2",
+        "e2<-e1@3",
+        "w1<-w0@2",
+        "w2<-w1@3",
+      ]);
+    });
+
     it("reports the replay complete where every transition the record does not rule out loaded, though one it rules out would not", async () => {
       // `e2`'s closure is missing, and the transition into it recorded no
       // entry edge within the record's span, so it is never loaded.
