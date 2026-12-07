@@ -1,9 +1,10 @@
 /**
  * What a memory client and its `WebSocketTransport` do about a socket that
  * raises no event: one that never opens, and one that opens and whose `hello`
- * is never answered. Each case holds the socket in that state for an hour of
- * logical time, which stands for any length of time, since nothing in either
- * state is waiting on a timer.
+ * is never answered. The transport dials a second socket beside a silent
+ * one and keeps whichever makes progress first, so a socket that is only
+ * slow is not lost, and it abandons the dial when neither does for far
+ * longer.
  */
 
 import { expect } from "@std/expect";
@@ -20,16 +21,21 @@ import { describe, it } from "@commonfabric/test-support/test";
 import {
   MEMORY_DIALS_PER_HOST,
   MEMORY_FIRST_HANDSHAKE_ATTEMPTS,
+  MEMORY_SOCKET_ABANDON_MS,
   MEMORY_SOCKET_SILENCE_MS,
   MemoryDialLimiter,
   WebSocketTransport,
 } from "../../src/storage/v2-remote-session.ts";
 import { TEST_HELLO_SESSION_OPEN } from "../memory-v2-test-utils.ts";
+import { expectSilentBackstop } from "../support/silent-backstop-guard.ts";
 import {
   type DrivableSockets,
   drivableSockets,
   DrivableWebSocket,
 } from "./drivable-web-socket.ts";
+
+// Every case here moves the clock past the silence bound on purpose.
+expectSilentBackstop("storage.v2.remote", "socket-silent");
 
 const HOUR_MS = 60 * 60 * 1000;
 const ADDRESS = new URL("ws://memory.test/api/storage/memory?space=one");
@@ -103,7 +109,7 @@ describe("memory connection liveness", () => {
     // it is sent, as `restoreConnection()` does, so the call stands for a
     // load issued while the connection is down.
 
-    it("dials again, and connects a waiting request, when the socket that replaces the dropped one never opens", async () => {
+    it("connects a waiting request on a second socket when the one that replaces the dropped one never opens", async () => {
       const sockets = drivableSockets();
       const { client } = await connectedClient(sockets);
       try {
@@ -112,8 +118,9 @@ describe("memory connection liveness", () => {
         await sockets.dialed(2);
         const served = serveDial(sockets, 3);
 
-        await clock.tick(HOUR_MS);
+        await clock.tick(MEMORY_SOCKET_SILENCE_MS);
         await served.settled();
+        await clock.settle();
 
         expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
         expect(waiting.state).toBe("resolved");
@@ -123,7 +130,7 @@ describe("memory connection liveness", () => {
       }
     });
 
-    it("dials again, and connects a waiting request, when the socket that replaces the dropped one opens and its `hello` is never answered", async () => {
+    it("connects a waiting request on a second socket when the one that replaces the dropped one opens and its `hello` is never answered", async () => {
       const sockets = drivableSockets();
       const { client } = await connectedClient(sockets);
       try {
@@ -134,10 +141,56 @@ describe("memory connection liveness", () => {
         await sockets.dials[1].whenSent(1);
         const served = serveDial(sockets, 3);
 
+        await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+        await served.settled();
+        await clock.settle();
+
+        expect(sockets.dials[2].sent).toEqual(sockets.dials[1].sent);
+        expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
+        expect(waiting.state).toBe("resolved");
+        expect(client.connectionState).toBe("connected");
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("connects a waiting request on the socket that replaces the dropped one when that socket answers only after a second is dialed", async () => {
+      const sockets = drivableSockets();
+      const { client } = await connectedClient(sockets);
+      try {
+        sockets.dials[0].close();
+        const waiting = watch(client.restoreConnection());
+        await sockets.dialed(2);
+
+        await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+        await sockets.dialed(3);
+        await serve(sockets.dials[1]);
+        await clock.settle();
+
+        expect(sockets.dials[2].readyState).toBe(DrivableWebSocket.CLOSED);
+        expect(sockets.dials.length).toBe(3);
+        expect(waiting.state).toBe("resolved");
+        expect(client.connectionState).toBe("connected");
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("dials again, and connects a waiting request, when neither socket that replaces the dropped one opens", async () => {
+      const sockets = drivableSockets();
+      const { client } = await connectedClient(sockets);
+      try {
+        sockets.dials[0].close();
+        const waiting = watch(client.restoreConnection());
+        await sockets.dialed(2);
+        const served = serveDial(sockets, 4);
+
         await clock.tick(HOUR_MS);
         await served.settled();
+        await clock.settle();
 
-        expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
+        expect(sockets.dials.slice(1, 3).map((dial) => dial.readyState))
+          .toEqual([DrivableWebSocket.CLOSED, DrivableWebSocket.CLOSED]);
         expect(waiting.state).toBe("resolved");
         expect(client.connectionState).toBe("connected");
       } finally {
@@ -147,6 +200,10 @@ describe("memory connection liveness", () => {
   });
 
   describe("connect()", () => {
+    // Each handshake dials two sockets: the second beside the first, once
+    // the first has stayed silent.
+    const DIALS = 2 * MEMORY_FIRST_HANDSHAKE_ATTEMPTS;
+
     /** Starts a connect that makes the handshakes a session factory allows. */
     const connectTo = (sockets: DrivableSockets): {
       connecting: Outcome;
@@ -185,7 +242,7 @@ describe("memory connection liveness", () => {
         expect(MemoryClient.isFirstHandshakeFailure(connecting.error)).toBe(
           true,
         );
-        expect(sockets.dials.length).toBe(MEMORY_FIRST_HANDSHAKE_ATTEMPTS);
+        expect(sockets.dials.length).toBe(DIALS);
       } finally {
         await abandon();
       }
@@ -197,7 +254,7 @@ describe("memory connection liveness", () => {
       try {
         // Each socket opens as it is dialed, so no attempt ends for want of
         // an open socket.
-        for (let dial = 1; dial <= MEMORY_FIRST_HANDSHAKE_ATTEMPTS; dial++) {
+        for (let dial = 1; dial <= DIALS; dial++) {
           void sockets.dialed(dial).then(() =>
             sockets.dials[dial - 1].openConnection()
           );
@@ -210,7 +267,7 @@ describe("memory connection liveness", () => {
           true,
         );
         expect(sockets.dials.map((dial) => dial.sent.length)).toEqual(
-          Array.from({ length: MEMORY_FIRST_HANDSHAKE_ATTEMPTS }, () => 1),
+          Array.from({ length: DIALS }, () => 1),
         );
       } finally {
         await abandon();
@@ -233,65 +290,267 @@ describe("memory connection liveness", () => {
         limiter,
       );
 
-    it("rejects a send, and reports the loss, once its socket has not opened for `MEMORY_SOCKET_SILENCE_MS`", async () => {
-      const sockets = drivableSockets();
-      const transport = transportFor(sockets, "one");
-      const losses: (Error | undefined)[] = [];
-      transport.setCloseReceiver((error) => losses.push(error));
-      const send = watch(transport.send("hello"));
-      try {
-        await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
-        expect(send.state).toBe("pending");
-        expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.CONNECTING);
-
-        await clock.tick(1);
-
-        expect(send.error).toMatchObject({
-          name: "ConnectionError",
-          message:
-            `Memory websocket did not open within ${MEMORY_SOCKET_SILENCE_MS} ms`,
-        });
-        expect(losses.map((loss) => loss?.name)).toEqual(["ConnectionError"]);
-        expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.CLOSED);
-      } finally {
-        await transport.close();
-      }
-    });
-
-    it("reports the loss of an open socket that has delivered no frame for `MEMORY_SOCKET_SILENCE_MS` after its first write", async () => {
-      const sockets = drivableSockets();
-      const transport = transportFor(sockets, "one");
-      const losses: (Error | undefined)[] = [];
-      transport.setCloseReceiver((error) => losses.push(error));
-      const send = transport.send("hello");
-      try {
-        sockets.dials[0].openConnection();
-        await send;
-        // The wait runs from the first write, so a second one does not
-        // extend it.
-        await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
-        await transport.send("again");
-        expect(losses).toEqual([]);
-
-        await clock.tick(1);
-
-        expect(losses.map((loss) => loss?.message)).toEqual([
-          "Memory websocket did not answer its first frame within " +
-          `${MEMORY_SOCKET_SILENCE_MS} ms`,
-        ]);
-        expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.CLOSED);
-      } finally {
-        await transport.close();
-      }
-    });
-
-    it("keeps a socket that delivered a frame after its first write, however long it is silent afterwards", async () => {
-      const sockets = drivableSockets();
+    /** A transport, the losses it reports, and the payloads it receives. */
+    const observed = (sockets: DrivableSockets): {
+      transport: WebSocketTransport;
+      losses: (Error | undefined)[];
+      received: string[];
+    } => {
       const transport = transportFor(sockets, "one");
       const losses: (Error | undefined)[] = [];
       const received: string[] = [];
       transport.setCloseReceiver((error) => losses.push(error));
       transport.setReceiver((payload) => received.push(payload));
+      return { transport, losses, received };
+    };
+
+    describe("whose socket has not opened", () => {
+      it("dials a second socket, and keeps the first, at `MEMORY_SOCKET_SILENCE_MS`", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = observed(sockets);
+        const send = watch(transport.send("hello"));
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+          expect(sockets.dials.length).toBe(1);
+
+          await clock.tick(1);
+
+          expect(sockets.dials.map((dial) => dial.readyState)).toEqual([
+            DrivableWebSocket.CONNECTING,
+            DrivableWebSocket.CONNECTING,
+          ]);
+          expect(transport.socketsConnecting).toBe(2);
+          expect(send.state).toBe("pending");
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("sends on the first socket, and closes the second, when the first opens after the second is dialed", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = observed(sockets);
+        const send = transport.send("hello");
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[0].openConnection();
+          await send;
+
+          expect(sockets.dials[0].sent).toEqual(["hello"]);
+          expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("sends on the second socket, and closes the first, when the second opens first", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = observed(sockets);
+        const send = transport.send("hello");
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].openConnection();
+          await send;
+
+          expect(sockets.dials[1].sent).toEqual(["hello"]);
+          expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.CLOSED);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("sends on the second socket when the first fails after the second is dialed", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = observed(sockets);
+        const send = transport.send("hello");
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[0].fail(new Error("connect timed out"));
+          sockets.dials[0].close();
+          sockets.dials[1].openConnection();
+          await send;
+
+          expect(sockets.dials[1].sent).toEqual(["hello"]);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("dials another second socket `MEMORY_SOCKET_SILENCE_MS` after the second fails", async () => {
+        const sockets = drivableSockets();
+        const { transport } = observed(sockets);
+        const send = watch(transport.send("hello"));
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].fail(new Error("network is down"));
+          sockets.dials[1].close();
+
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+          expect(sockets.dials.length).toBe(2);
+          await clock.tick(1);
+
+          expect(sockets.dials.length).toBe(3);
+          expect(send.state).toBe("pending");
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("rejects a send, reports the loss, and closes both sockets at `MEMORY_SOCKET_ABANDON_MS`", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = observed(sockets);
+        const send = watch(transport.send("hello"));
+        try {
+          await clock.tick(MEMORY_SOCKET_ABANDON_MS - 1);
+          expect(send.state).toBe("pending");
+
+          await clock.tick(1);
+
+          expect(send.error).toMatchObject({
+            name: "ConnectionError",
+            message:
+              `Memory websocket did not open within ${MEMORY_SOCKET_ABANDON_MS} ms`,
+          });
+          expect(losses.map((loss) => loss?.name)).toEqual(["ConnectionError"]);
+          expect(sockets.dials.map((dial) => dial.readyState)).toEqual([
+            DrivableWebSocket.CLOSED,
+            DrivableWebSocket.CLOSED,
+          ]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("counts the wait from when the dial starts, not from when it began waiting its turn", async () => {
+        const sockets = drivableSockets();
+        const limiter = new MemoryDialLimiter(1);
+        const first = transportFor(sockets, "first", limiter);
+        const second = transportFor(sockets, "second", limiter);
+        const sends = [first, second].map((transport) =>
+          transport.send("hello").then(() => {}, () => {})
+        );
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+          sockets.dials[0].openConnection();
+          await sockets.dials[0].whenSent(1);
+          sockets.dials[0].receive("hello.ok");
+          await sockets.dialed(2);
+
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+          expect(sockets.dials.length).toBe(2);
+
+          await clock.tick(1);
+          expect(sockets.dials.length).toBe(3);
+          expect(new URL(sockets.dials[2].url).searchParams.get("space"))
+            .toBe("second");
+        } finally {
+          await Promise.all([first.close(), second.close()]);
+          await Promise.all(sends);
+        }
+      });
+    });
+
+    describe("whose open socket has not answered its first frame", () => {
+      /** A transport whose first socket is open and was sent `hello`. */
+      const unanswered = async (sockets: DrivableSockets) => {
+        const made = observed(sockets);
+        const send = made.transport.send("hello");
+        sockets.dials[0].openConnection();
+        await send;
+        return made;
+      };
+
+      it("dials a second socket at `MEMORY_SOCKET_SILENCE_MS` from the first write, and sends it what the first was sent", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = await unanswered(sockets);
+        try {
+          // The wait runs from the first write, so a second one does not
+          // extend it.
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+          await transport.send("again");
+          expect(sockets.dials.length).toBe(1);
+
+          await clock.tick(1);
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(2);
+
+          expect(sockets.dials[1].sent).toEqual(["hello", "again"]);
+          expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.OPEN);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("receives from the first socket, and closes the second, when the first answers first", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses, received } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+          sockets.dials[0].receive("hello.ok");
+          await clock.settle();
+
+          expect(received).toEqual(["hello.ok"]);
+          expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
+          expect(losses).toEqual([]);
+          await transport.send("next");
+          expect(sockets.dials[0].sent).toEqual(["hello", "next"]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("receives from the second socket, sends on it, and closes the first, when the second answers first", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses, received } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+          sockets.dials[1].receive("hello.ok");
+          await clock.settle();
+
+          expect(received).toEqual(["hello.ok"]);
+          expect(sockets.dials[0].readyState).toBe(DrivableWebSocket.CLOSED);
+          expect(losses).toEqual([]);
+          await transport.send("next");
+          expect(sockets.dials[1].sent).toEqual(["hello", "next"]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("reports the loss, and closes both sockets, at `MEMORY_SOCKET_ABANDON_MS` from the first write", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_ABANDON_MS - 1);
+          expect(losses).toEqual([]);
+
+          await clock.tick(1);
+
+          expect(losses.map((loss) => loss?.message)).toEqual([
+            "Memory websocket did not answer its first frame within " +
+            `${MEMORY_SOCKET_ABANDON_MS} ms`,
+          ]);
+          expect(sockets.dials.map((dial) => dial.readyState)).toEqual([
+            DrivableWebSocket.CLOSED,
+            DrivableWebSocket.CLOSED,
+          ]);
+        } finally {
+          await transport.close();
+        }
+      });
+    });
+
+    it("keeps a socket that delivered a frame after its first write, and dials no other, however long it is silent afterwards", async () => {
+      const sockets = drivableSockets();
+      const { transport, losses, received } = observed(sockets);
       const send = transport.send("hello");
       try {
         sockets.dials[0].openConnection();
@@ -303,39 +562,16 @@ describe("memory connection liveness", () => {
 
         expect(received).toEqual(["hello.ok"]);
         expect(losses).toEqual([]);
+        expect(sockets.dials.length).toBe(1);
         expect(transport.socketOpen).toBe(true);
       } finally {
         await transport.close();
       }
     });
-
-    it("counts a dial's wait to open from when the dial starts, not from when it began waiting its turn", async () => {
-      const sockets = drivableSockets();
-      const limiter = new MemoryDialLimiter(1);
-      const first = transportFor(sockets, "first", limiter);
-      const second = transportFor(sockets, "second", limiter);
-      const sends = [first, second].map((transport) =>
-        watch(transport.send("hello"))
-      );
-      try {
-        await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
-        sockets.dials[0].openConnection();
-        await sockets.dialed(2);
-
-        await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
-        expect(sends[1].state).toBe("pending");
-        expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CONNECTING);
-
-        await clock.tick(1);
-        expect(sends[1].state).toBe("rejected");
-      } finally {
-        await Promise.all([first.close(), second.close()]);
-      }
-    });
   });
 
   describe("MemoryDialLimiter", () => {
-    it("starts a host's next dial while as many sockets as the host may have opening never open", async () => {
+    it("starts a host's next dial once as many sockets as the host may have opening have not opened for `MEMORY_SOCKET_SILENCE_MS`", async () => {
       const sockets = drivableSockets();
       const limiter = new MemoryDialLimiter();
       const transports = Array.from(
@@ -352,17 +588,18 @@ describe("memory connection liveness", () => {
       const sends = transports.map((transport) =>
         transport.send("hello").then(() => {}, () => {})
       );
+      const dialedLast = () =>
+        sockets.dials.some((dial) =>
+          new URL(dial.url).searchParams.get("space") ===
+            String(MEMORY_DIALS_PER_HOST)
+        );
       try {
-        expect(sockets.dials.length).toBe(MEMORY_DIALS_PER_HOST);
+        await clock.tick(MEMORY_SOCKET_SILENCE_MS - 1);
+        expect(dialedLast()).toBe(false);
 
-        await clock.tick(HOUR_MS);
+        await clock.tick(1);
 
-        expect(
-          sockets.dials.some((dial) =>
-            new URL(dial.url).searchParams.get("space") ===
-              String(MEMORY_DIALS_PER_HOST)
-          ),
-        ).toBe(true);
+        expect(dialedLast()).toBe(true);
       } finally {
         await Promise.all(transports.map((transport) => transport.close()));
         await Promise.all(sends);

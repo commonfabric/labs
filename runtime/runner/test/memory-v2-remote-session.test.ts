@@ -595,8 +595,11 @@ describe("WebSocketTransport failure signaling", () => {
   }
 
   // Install the drivable socket, hand the body a transport and its socket, then
-  // always restore the real global. `send()` reaches `open()`, which constructs
-  // the socket synchronously, so `socket()` is available before any event.
+  // always close the transport and restore the real global. `send()` reaches
+  // `open()`, which constructs the socket synchronously, so `socket()` is
+  // available before any event. The close ends the transport's wait on a
+  // socket the body left unopened or unanswered, which would otherwise dial a
+  // second socket once the clock moved on.
   function withTransport(
     body: (
       transport: WebSocketTransport,
@@ -624,8 +627,12 @@ describe("WebSocketTransport failure signaling", () => {
       },
     );
     return body(transport, () => DrivableWebSocket.instances.at(-1)!)
-      .finally(() => {
-        (globalThis as { WebSocket: unknown }).WebSocket = realWebSocket;
+      .finally(async () => {
+        try {
+          await transport.close();
+        } finally {
+          (globalThis as { WebSocket: unknown }).WebSocket = realWebSocket;
+        }
       });
   }
 
