@@ -777,6 +777,7 @@
         "type": "string"
       },
       "bodyDraft": {
+        "description": "Session-local body editor state. These controls belong to a direct Topic\ninstance, not the shared TopicPiece projection a reference resolves to.",
         "type": "string"
       },
       "bodyUpdatedAt": {
@@ -819,7 +820,7 @@
         ]
       },
       "commentDraft": {
-        "description": "Session-local composer/edit state. These controls belong to a direct Topic\ninstance, not the shared TopicPiece projection a reference resolves to.",
+        "description": "Session-local text that `submitComment` sends when its event carries\nnone, as a headless send's does. The browser composer carries its text on\nthe Send click and does not write it. Like the drafts below, it belongs to\na direct Topic instance, not the shared TopicPiece projection a reference\nresolves to.",
         "type": "string"
       },
       "comments": {

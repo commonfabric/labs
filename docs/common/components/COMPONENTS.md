@@ -239,10 +239,10 @@ cell means none confirmed — check the component source before assuming.
 
 ## cf-submit-input
 
-Clicking the submit button or pressing Enter sends a trusted click to the host's
-`onClick` handler. Its `target.value` is the exact displayed text. Without a
-binding, the field clears after dispatching that click; `initialValue` can seed
-it once.
+Clicking the submit button, or pressing Enter in a single-line field, sends a
+trusted click to the host's `onClick` handler. Its `target.value` is the exact
+displayed text. Without a binding, the field clears after dispatching that
+click, whatever the handler does with it; `initialValue` can seed it once.
 
 With `multiline`, the field is a `<textarea>` showing `rows` lines (3 unless
 given). Enter then starts a new line, and only the button submits.

@@ -169,6 +169,19 @@ export default pattern(() => {
   // two assertions are a pair on purpose: the first says the marker is absent
   // when nothing was revised, so the second cannot pass on a marker that is
   // simply always there.
+  // The thread composer is bound to a session draft, so it leaves clearing
+  // to the submit's handler: a refused submit keeps the text. Unbound, the
+  // field clears itself on every click, whatever the handler does.
+  const assert_composer_bound_to_a_draft = assert(() => {
+    const composers = findAllByTag(detail[UI], "cf-submit-input");
+    if (composers.length !== 1) return false;
+    const draft = propValue(composers[0].props["$draft"]) as
+      | { value?: unknown; revision?: unknown }
+      | undefined;
+    return typeof draft?.value === "string" &&
+      typeof draft?.revision === "string";
+  });
+
   const assert_no_edited_marker_before = assert(() => {
     const text = renderedText(detail[UI]).join(" ");
     return text.includes("as first written") && !text.includes("edited");
@@ -188,6 +201,7 @@ export default pattern(() => {
       { render: detail[UI] },
       { assertion: assert_editor_receives_mentionables },
       { assertion: assert_editor_entries_carry_the_number },
+      { assertion: assert_composer_bound_to_a_draft },
       { action: action_comment_on_detail },
       { render: detail[UI] },
       { assertion: assert_no_edited_marker_before },
