@@ -1021,6 +1021,27 @@ the lease:
   such a thread keeps whatever core it was spinning on until the process restarts.
   A thread that does wake has lost its port to the memory server, so no commit of
   its own reaches the store.
+- The pool closes the SQLite connections a worker leaves open once the worker's
+  thread has been torn down, whatever ended it: the watchdog, the heap limit,
+  or an error. `@db/sqlite` holds a connection as raw memory rather than as a
+  resource of the thread's runtime, so ending the thread closes none of them,
+  and each would keep its page cache (up to the `cache_size` of
+  memory-v2/02-storage.md §2), its file descriptors, and any read transaction
+  it was in, which stops every WAL checkpoint of the store from completing.
+  The worker's engines record each connection in a shared ledger the pool
+  hands the worker (`sqlite/connection-ledger.ts`), and clear the record just
+  before closing the connection themselves. The worker holds a loopback
+  connection to the pool's teardown watch (`thread-teardown.ts`), whose end
+  is the thread's teardown: `terminate()` and the `exit` event of a
+  `node:worker_threads` thread come while the thread may still run, and so
+  does the release of its Web Locks. On that end the pool finalizes and
+  closes what the ledger still names. A thread that stalls for good is never
+  torn down, and its connections stay open with it; so are those of a thread
+  torn down only after the pool has closed, since closing stops the watch.
+  Nor does the pool close the connections of a worker that could not connect
+  to the watch, a connection the ledger had no free slot for, or any
+  connection at all where the libsqlite3 file `@db/sqlite` loaded cannot be
+  bound again; each of these logs a warning.
 - Each lease a kill releases counts in `lease.lost` (§7), summed across every
   worker killed. A commit the killed worker left in flight reaches
   admission naming a holder the map no longer holds, and is refused.

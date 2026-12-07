@@ -21,6 +21,7 @@ import {
   isObjectNotArray,
   isObjectOrArray,
 } from "@commonfabric/js-values/types";
+import { getLogger } from "@commonfabric/logger";
 import {
   anchorsEnvelopeWith,
   AnchorsLabelError,
@@ -52,6 +53,7 @@ import {
   RowLabelCommitError,
 } from "./sqlite/commit-eval.ts";
 export { RowLabelCommitError } from "./sqlite/commit-eval.ts";
+import type { ConnectionLedger } from "./sqlite/connection-ledger.ts";
 import {
   applyPatchToDocument,
   emptyEntityDocument,
@@ -170,6 +172,8 @@ export {
   ProtocolError,
   resolveScopeKey,
 } from "../v2.ts";
+
+const logger = getLogger("memory.v2.engine");
 
 const DEFAULT_SCOPE: CellScope = "space";
 // The space scope's one shared instance, per the shared vocabulary (the
@@ -1465,6 +1469,13 @@ export type DocumentCacheDiagnostics = DocumentCacheStats & {
 export type Engine = {
   url: URL;
   database: Database;
+
+  /**
+   * Clears the engine's connection from the record
+   * {@link OpenOptions.connectionLedger} names; absent when it names none.
+   */
+  unrecordConnection?: () => void;
+
   snapshotInterval: number;
   snapshotRetention: number;
   operationCheckpointInterval: number;
@@ -1763,6 +1774,15 @@ export type OpenOptions = {
    * all its spaces share. An engine opened without one starts a map of its own.
    */
   executionLeases?: ExecutionLeases;
+
+  /**
+   * The record the engine writes its connection into as it opens, and clears
+   * just before it closes, so that the thread that started this one can close
+   * the connection if this thread ends without closing it
+   * (`sqlite/connection-ledger.ts`). Absent, the connection is recorded
+   * nowhere.
+   */
+  connectionLedger?: ConnectionLedger;
 };
 
 export type InvocationRecord = {
@@ -2833,6 +2853,7 @@ export const open = async (
     documentCacheCoordinator,
     commitObserver,
     executionLeases = new ExecutionLeases(),
+    connectionLedger,
   }: OpenOptions,
 ): Promise<Engine> => {
   if (
@@ -2851,18 +2872,26 @@ export const open = async (
   const database = await new Database(inFile ? url : ":memory:", {
     create: true,
   });
-  database.exec(NEW_DB_PRAGMAS);
-  database.exec(PRAGMAS);
-  if (inFile) {
-    prepareSchema(database);
-  } else {
-    memorySchemaTemplate().backup(database);
-    database.exec(SEED_DEFAULT_BRANCH);
+  const unrecord = recordConnection(connectionLedger, database, url);
+  try {
+    database.exec(NEW_DB_PRAGMAS);
+    database.exec(PRAGMAS);
+    if (inFile) {
+      prepareSchema(database);
+    } else {
+      memorySchemaTemplate().backup(database);
+      database.exec(SEED_DEFAULT_BRANCH);
+    }
+  } catch (error) {
+    unrecord?.();
+    database.close();
+    throw error;
   }
   const prepared = preparedOnFirstUse(database);
   return {
     url,
     database,
+    ...(unrecord === undefined ? {} : { unrecordConnection: unrecord }),
     snapshotInterval,
     snapshotRetention,
     operationCheckpointInterval,
@@ -2963,7 +2992,32 @@ export const close = (engine: Engine): void => {
   engine.documentCacheRevisions.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
+  // Cleared first: a thread ended between the two then leaks the connection,
+  // where the other order would leave a record of one it had closed.
+  engine.unrecordConnection?.();
   engine.database.close();
+};
+
+/**
+ * Helper for `open()`, which writes `database` into `ledger` and returns the
+ * function that clears it, or logs that the record is full and returns
+ * `undefined`.
+ */
+const recordConnection = (
+  ledger: ConnectionLedger | undefined,
+  database: Database,
+  url: URL,
+): (() => void) | undefined => {
+  if (ledger === undefined) return undefined;
+  const unrecord = ledger.record(database);
+  if (unrecord === undefined) {
+    logger.warn("connection-ledger-full", () => [
+      `the connection ledger has no free slot for ${url.href}, so the ` +
+      "connection is not closed for this thread if it ends without " +
+      "closing it",
+    ]);
+  }
+  return unrecord;
 };
 
 /** The longest name a branch may carry. */

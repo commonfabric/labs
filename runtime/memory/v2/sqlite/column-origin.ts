@@ -118,11 +118,13 @@ export function librarySource(
 type Resolution = { lib: OriginLib } | { problem: string };
 
 /**
- * Open one source, or report why it could not be opened. Only the source
- * `@db/sqlite` itself uses is ever opened: any other file would give the process
- * a second libsqlite3 image, so there is nothing to fall back to.
+ * The file `source` names, with a label that names it in a message, or why it
+ * cannot be found. Every binding of symbols `@db/sqlite` does not expose opens
+ * the file this returns, so the process holds one libsqlite3 image.
  */
-export async function openSource(source: LibrarySource): Promise<Resolution> {
+export async function libraryPath(
+  source: LibrarySource,
+): Promise<{ path: string; label: string } | { problem: string }> {
   if (source.kind === "local") {
     return {
       problem:
@@ -130,21 +132,28 @@ export async function openSource(source: LibrarySource): Promise<Resolution> {
         "own checkout, and that path is not derived here",
     };
   }
-  let path: string;
-  let label: string;
   if (source.kind === "path") {
-    path = source.path;
-    label = "$DENO_SQLITE_PATH";
-  } else {
-    label = `the pinned libsqlite3 release ${SQLITE3_RELEASE_VERSION}`;
-    try {
-      path = await download(SQLITE3_RELEASE);
-    } catch (e) {
-      return {
-        problem: `${label} could not be resolved (${describeFailure(e)})`,
-      };
-    }
+    return { path: source.path, label: "$DENO_SQLITE_PATH" };
   }
+  const label = `the pinned libsqlite3 release ${SQLITE3_RELEASE_VERSION}`;
+  try {
+    return { path: await download(SQLITE3_RELEASE), label };
+  } catch (e) {
+    return {
+      problem: `${label} could not be resolved (${describeFailure(e)})`,
+    };
+  }
+}
+
+/**
+ * Open one source, or report why it could not be opened. Only the source
+ * `@db/sqlite` itself uses is ever opened: any other file would give the process
+ * a second libsqlite3 image, so there is nothing to fall back to.
+ */
+export async function openSource(source: LibrarySource): Promise<Resolution> {
+  const found = await libraryPath(source);
+  if ("problem" in found) return found;
+  const { path, label } = found;
   try {
     return { lib: { origin: Deno.dlopen(path, SYMBOLS) } };
   } catch (e) {

@@ -203,7 +203,7 @@ export class ServingPortBridge {
    */
   async init(
     init: ServingWorkerInit,
-  ): Promise<{ lifetimeLock: string | undefined; heapSizeLimit: number }> {
+  ): Promise<BridgeRequests["worker.init"]["result"]> {
     await this.#workerReady.promise;
     return await this.#endpoint.request("worker.init", init);
   }
