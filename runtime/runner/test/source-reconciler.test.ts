@@ -1118,7 +1118,11 @@ describe("piece source reconciliation", () => {
       const BETWEEN = "2026-10-16T14:33:00Z";
       const LATER = "2026-10-16T15:03:00Z";
 
-      type Offer = { marker: "v1" | "v2" | "v3"; releasedAt?: string };
+      type Offer = {
+        marker: "v1" | "v2" | "v3";
+        releasedAt?: string;
+        moves?: string;
+      };
 
       /**
        * A piece following the tracked pattern's system origin, running v1 with
@@ -1145,6 +1149,7 @@ describe("piece source reconciliation", () => {
               }
             },
             () => served.releasedAt,
+            () => served.moves,
           ),
         );
         await stampSource(piece, PARENT_SOURCE);
@@ -1686,6 +1691,28 @@ describe("piece source reconciliation", () => {
             running: "v3",
           });
           expect(originUpdates(piece)).toHaveLength(2);
+        });
+
+        it("leaves the rescue unapplied when the host's table records more moves than this runtime's", async () => {
+          // A rescue records succession as any adoption does, so it waits for
+          // a runtime that knows the host's moves, as any release does.
+
+          const { piece, identities, offer } = await followingPiece();
+          await offer({ marker: "v2", releasedAt: LATER });
+          using _unloadable = cannotLoad(identities.v2);
+
+          expect(
+            await offer({
+              marker: "v3",
+              releasedAt: EARLIER,
+              moves: String(PATTERN_KEY_MOVE_COUNT + 1),
+            }),
+          ).toEqual({ outcome: "behind", running: "v2" });
+          expect(originUpdates(piece)).toHaveLength(1);
+          expect(getPieceReconciliation(piece)).toMatchObject({
+            outcome: "unapplied",
+            offered: { identity: identities.v3, symbol: SYMBOL },
+          });
         });
 
         it("keeps a later release whose move from the earlier one the history records", async () => {

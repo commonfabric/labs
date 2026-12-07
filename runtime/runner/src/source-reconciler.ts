@@ -1047,7 +1047,9 @@ export class SourceReconciler {
     }
     // Compiling the running source again, where its artifact is gone, adopts
     // nothing and records no succession, so only a release of another
-    // identity waits for a runtime that knows the host's moves.
+    // identity waits for a runtime that knows the host's moves. A rescue of a
+    // piece whose artifact will not load waits as well: it records succession
+    // as any adoption does, and what it fails to record is lost for good.
     if (
       advertised !== state.running.identity &&
       answer.moves !== undefined && answer.moves > PATTERN_KEY_MOVE_COUNT

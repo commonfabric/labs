@@ -630,7 +630,10 @@ then start it:
    source as it is, like a failed identity request.
    If `currentId` differs and the answer's move count exceeds this runtime's,
    the piece keeps its source, and the attempt records the release unapplied:
-   a runtime whose table knows the moves adopts it. An answer with no move
+   a runtime whose table knows the moves adopts it. That holds for a rescue
+   too: a piece whose running artifact will not load stays unstarted on this
+   runtime until one that knows the moves opens it, since adopting would record
+   no succession across a move this runtime lacks, and that loss is for good. An answer with no move
    count orders nothing, and one that is not a count leaves the piece's source
    as it is, like a release time that is not one.
 5. Revalidate `{host}{url}` and every module in its complete authored import
