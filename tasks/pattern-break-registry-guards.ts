@@ -179,6 +179,7 @@ export function collectBreakRegistryEntries(): BreakRegistryEntry[] {
       registry: "pattern-vintage-accepted-drops",
       pattern: entry.pattern,
       record: entry.record,
+      requiredPatternOverride: entry.requiredPatternOverride,
     })),
   ];
 }

@@ -66,6 +66,30 @@ it. `llmDialog` reads each entry's value to show it to the model, as it read
 the value before. The suggestion tests, and the tests of `daily-journal` and
 `do-list`, which embed the pattern, pass with the change.
 
+## The summary index's stored search tool
+
+The summary index stores its `search` tool with the pattern definition inline,
+and that definition carries the pattern's schemas. In a vintage captured before
+this change, those schemas declare `mentionable` with both alternatives, as an
+`anyOf`. After an update, the stored definition is written again from the
+current source: the `anyOf` becomes the array alone, the module has a new
+identity, and the node schemas are stored as content-addressed references
+rather than inline.
+
+The vintage gate (`deno task pattern-vintage`) counts the missing `anyOf` as
+lost state. It is a schema, not data. The index's entries, and the data the
+tool carries in `search.extraParams`, are unchanged. Two entries in
+`tasks/pattern-vintage-accepted-drops.ts` accept the drop for vintages captured
+through 2026-07-30:
+
+- `system/summary-index/summary-index.tsx`, at the four `anyOf` paths of the
+  tool's argument and result schemas.
+- `system/default-app/default-app.tsx`, at `summaryIndex.search.pattern` as a
+  whole, since the default app's vintage also differs in the rest of the
+  rewritten definition. The default app is a required pattern, so the entry
+  carries a `requiredPatternOverride` with Bernhard's ruling of 2026-12-07.
+
 ## Decision
 
-Declared on Bernhard's decision (2026-11-19).
+Declared on Bernhard's decision (2026-11-19). The vintage drops for the stored
+search tool were accepted on his ruling of 2026-12-07.
