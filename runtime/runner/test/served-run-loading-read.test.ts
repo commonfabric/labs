@@ -410,6 +410,34 @@ describe("served-run-loading-read", () => {
       expect(live.get()).toEqual([]);
     });
 
+    it("commits a run that writes the document it read while the document was loading", async () => {
+      const runtime = open(true);
+      inputSpaceHeld = Promise.withResolvers<void>();
+      const target = runtime.getCell<{ name: string }>(inputSpace, "made");
+      const link = target.getAsNormalizedFullLink();
+      const maker = (tx: IExtendedStorageTransaction) => {
+        runtime.ensureLinkedDocLoaded(
+          { ...link, path: [], schema: { type: "unknown" } },
+          space,
+          tx.tx.scopeKeyIdentity,
+        );
+        if (target.withTx(tx).get() === undefined) {
+          target.withTx(tx).set({ name: "made" });
+        }
+      };
+      Object.assign(maker, { module: { type: "javascript" } });
+      runtime.scheduler.subscribe(maker, {
+        reads: [],
+        shallowReads: [],
+        writes: [toMemorySpaceAddress(link)],
+      }, { isEffect: true });
+      await runtime.idle();
+
+      // The replica holds the write of a run that committed; a withdrawn
+      // run's transaction is aborted, and leaves none.
+      expect(target.get()).toEqual({ name: "made" });
+    });
+
     it("writes an empty list once the load fails, and is withdrawn for the document once", async () => {
       const { runtime, live, runs } = await subscribeReader("input", ["abc"]);
       expect(live.get()).toEqual(["abc"]);

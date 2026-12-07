@@ -306,7 +306,9 @@ currency. The existing overlay and retirement rules below still apply.
   consumed the data of a space-scoped document whose load is in flight
   and of which the replica holds nothing, neither a revision nor a
   confirmed absence. A user- or session-scoped instance withdraws
-  nothing: its absence is knowledge, as clause 1 above rules.
+  nothing: its absence is knowledge, as clause 1 above rules. Nor does a
+  document the run also writes: reading a document as absent and then
+  writing it is creating it.
   The withdrawn run commits nothing, so its output keeps the value it
   holds, and a first run leaves its output absent; a throw from it is not
   reported; and the currency index is told the run is not clean, so no

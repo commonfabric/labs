@@ -10754,8 +10754,9 @@ supply; OW29/OW32/OW34 closed):
   a missing user- or session-scoped instance withdraws nothing is pinned
   in `runtime/runner/test/scheduler-derivation-unproduced-instance.test.ts`
   ("commits the output of a served derivation that read a missing scoped
-  instance"). A run that is not a JavaScript derivation's commits what
-  it derived, pinned in the same file as the ruling.
+  instance"). A run that is not a JavaScript derivation's, and one that
+  writes the document it read, each commit what they derived, pinned in
+  the same file as the ruling.
 
 ## 4. Standing rule
 

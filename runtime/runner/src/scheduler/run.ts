@@ -557,8 +557,9 @@ function unproducedReadOf(
  * run, so withdrawing the run leaves its output as it was, where a builtin
  * acts on what becomes of its transaction. A user- or session-scoped
  * instance is left out: one exists only once its principal writes it, so a
- * run reads its absence as its state. None on a runtime that serves no
- * space.
+ * run reads its absence as its state. A document the run also writes is
+ * left out: reading one as absent and then writing it is creating it. None
+ * on a runtime that serves no space.
  */
 function servedLoadingReadsOf(
   runtime: Runtime,
@@ -573,9 +574,16 @@ function servedLoadingReadsOf(
     (action as Partial<TelemetryAnnotations>).module?.type !== "javascript"
   ) return new Map();
   const reads = loadingReadsIn(runtime, tx, () => false);
+  if (reads.size === 0) return reads;
   const settled = record?.loadsSettledWithoutBasis;
+  const written = new Set(
+    txToReactivityLog(tx).writes.map((write) => `${write.space}/${write.id}`),
+  );
   for (const [key, read] of [...reads]) {
-    if (normalizeCellScope(read.scope) !== "space" || settled?.has(key)) {
+    if (
+      normalizeCellScope(read.scope) !== "space" || settled?.has(key) ||
+      written.has(`${read.space}/${read.id}`)
+    ) {
       reads.delete(key);
     }
   }
