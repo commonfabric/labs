@@ -65,14 +65,18 @@ cells and can pass send options, which is why `runtimeInjectedEventKeys` is
 minted rather than accepted as data (`cell.ts`). A token the map does not know
 is treated as no token.
 
-The token enters at the two places the worker sends an event on a client's
+The token enters at the places the worker sends an event on a client's
 behalf:
 
 - `WorkerReconciler`, built per mount, is given its client's token at
   construction, and each of its stream send sites passes it in the send
   options;
-- `handleCellSend`, which today is not given the client, is given it, and
-  passes its token the same way.
+- `handleCellSend` and `handleCellSendReviewed`, which today are not given
+  the client, are given it. Both send through `#sendCellEvent` and
+  `#enqueueCellEvent`, which make the one `cell.send` or `sendEvent` call
+  for the request. That call passes the token. A reviewed action reaches
+  the same call through the `send` that `#enqueueCellEvent` hands to
+  `bindNativeUiControl`, so `bindNativeUiControl` itself does not change.
 
 `StreamSendOptions` gains `raisedBy?: RaisingToken`, an opaque branded type
 exported for hosts of the runtime and not for patterns.
@@ -203,8 +207,8 @@ change.
    goes through a served intent.
 4. With server execution on, an authoritative intent that arrives before the
    speculative run seals still reaches the clicked client.
-5. A `CellSend` from the attached document whose handler navigates reaches
-   that document.
+5. A `CellSend`, and a `CellSendReviewed`, from the attached document whose
+   handler navigates reaches that document.
 6. A mount replaced under the same id between the click and the flush still
    reaches its client.
 7. A client that detaches between the click and the flush gets nothing, and
@@ -231,7 +235,8 @@ In `runner`:
 - [ ] 4. Inheriting the root event id along the served cascade, the intent
       field, and passing it through the effects channel.
 - [ ] 5. The processor's token map and root-event table, given to the
-      reconciler and to `handleCellSend`, and the routing, with the
+      reconciler, `handleCellSend` and `handleCellSendReviewed`, and the
+      routing, with the
       two-client tests.
 - [ ] 6. Replace the known-gap paragraph in
       `multi-document-runtime-attachment.md` with the rule as built, and say
