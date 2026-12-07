@@ -576,8 +576,13 @@ function servedLoadingReadsOf(
   const reads = loadingReadsIn(runtime, tx, () => false);
   if (reads.size === 0) return reads;
   const settled = record?.loadsSettledWithoutBasis;
+  // Space-scoped writes alone: every read kept below is space-scoped, and a
+  // write to a user's or a session's instance of a document creates no
+  // space-scoped one.
   const written = new Set(
-    txToReactivityLog(tx).writes.map((write) => `${write.space}/${write.id}`),
+    txToReactivityLog(tx).writes
+      .filter((write) => normalizeCellScope(write.scope) === "space")
+      .map((write) => `${write.space}/${write.id}`),
   );
   for (const [key, read] of [...reads]) {
     if (
