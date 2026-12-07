@@ -56,9 +56,15 @@ A single-document host sees no change: every raising client is the owner.
 ### 1. In process: a client token on the send
 
 The worker's processor mints one frozen object per attached client when the
-client attaches, and keeps a `WeakMap` from that object to the `WorkerClient`.
-This object is the client's **raising token**. The runner never looks inside
-it, and it never enters a cell, an event value, the wire or storage.
+client attaches, and keeps a `WeakMap` from that object to the client's
+entry. The entry is either live, holding the `WorkerClient`, or departed.
+When the client detaches, the processor marks its entry departed and lets
+go of the `WorkerClient`, but keeps the entry while the token is still
+referenced. A departed client therefore stays distinguishable from an unknown
+token, which the rule needs: one is dropped, the other goes to the owner, and
+no dead channel stays reachable. This object is the client's **raising
+token**. The runner never looks inside it, and it never enters a cell, an
+event value, the wire or storage.
 
 It has to be an object that patterns cannot make. Patterns hold real stream
 cells and can pass send options, which is why `runtimeInjectedEventKeys` is
@@ -121,12 +127,13 @@ carries no token and goes to the owner.
 
 A served intent is written to shared storage, where an in-process token
 cannot go, so the intent carries plain data instead: the **root event id**.
+This is the `eventId` of the client-fired event at the root of the cascade
+that produced the navigation.
+
 Being accepted into a serving wave does not make an intent final: settlement
 can still withdraw it. The worker's record for the root event therefore has
 to last until the intent is either enacted or withdrawn, not only until it
-is accepted (open question 1). This is the
-`eventId` of the client-fired event at the root of the cascade that produced
-the navigation.
+is accepted (open question 1).
 
 - **Minting it.** Under server execution every client-fired root event
   already has a durable `eventId`, minted by the client's runtime when it
@@ -142,7 +149,9 @@ the navigation.
   know it ignores it.
 - **Enacting it.** The effects channel passes `{ rootEventId }` in the
   callback's origin. The worker's callback looks it up and routes by the
-  rule above. An id it has no record of goes to the owner.
+  rule above. The table maps the id to the client's token, so an id whose
+  client has departed resolves to a departed entry and is dropped. Only an
+  id it has no record of goes to the owner.
 
 The intent is only enacted by a client of the same session, and every
 document attached to one worker is that session, so the id reveals nothing
@@ -156,8 +165,11 @@ before code.
 ### 4. The worker routes
 
 The worker's `navigateCallback` in `runtime-processor.ts` resolves the origin
-to a client, from the token through the `WeakMap` or from the root event id
-through the table, and posts `NavigateRequest` to that client by the rule.
+to a client's entry, from the token through the `WeakMap` or from the root
+event id through the table to a token. It checks for a departed entry before
+it falls back to the owner: a departed entry is dropped and logged once, a
+live one gets the `NavigateRequest`, and only an origin with no entry at all
+goes to the owner.
 
 The attached document's `RuntimeClient` already listens for
 `navigaterequest` on its own connection. lib-shell already turns it into
