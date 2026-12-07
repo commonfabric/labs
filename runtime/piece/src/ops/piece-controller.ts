@@ -4908,6 +4908,8 @@ export class PieceController<T = unknown> {
         : {},
     );
     let program: RuntimeProgram;
+    // The move counts the origin stated beside the program's files.
+    let sourceMoves: { moves?: number; unreadableMoves?: string } = {};
     let origin: string | null;
     let operation: PieceSourceTransition["operation"];
     let selectedRevisionId: string | undefined;
@@ -4970,6 +4972,10 @@ export class PieceController<T = unknown> {
           { self: { space: this.#pieces.getSpace(), pieceId: this.id } },
         );
         program = resolved.program;
+        sourceMoves = {
+          moves: resolved.moves,
+          unreadableMoves: resolved.unreadableMoves,
+        };
       } catch (error) {
         // Only for `adopt`: the other two are being pointed at an origin the
         // piece does not follow yet, and an outcome recorded against one
@@ -5007,16 +5013,18 @@ export class PieceController<T = unknown> {
       origin,
       candidateRef.identity,
     );
-    // An offer whose move count does not read is the origin's failure, as an
-    // origin that cannot be reached is.
-    if (offer?.unreadable !== undefined) {
+    // A move count that does not read, beside the program's files or beside
+    // the identity, is the origin's failure, as an origin that cannot be
+    // reached is.
+    const unreadableMoves = sourceMoves.unreadableMoves ?? offer?.unreadable;
+    if (unreadableMoves !== undefined) {
       if (action.kind === "adopt") {
         await this.#recordReconciliation(expected, origin!, {
           outcome: "unreachable",
-          detail: offer.unreadable,
+          detail: unreadableMoves,
         });
       }
-      throw new PieceOriginError(offer.unreadable);
+      throw new PieceOriginError(unreadableMoves);
     }
     const releasedAt = offer?.releasedAt;
     if (
@@ -5043,13 +5051,21 @@ export class PieceController<T = unknown> {
     // A runtime whose table of moved pattern keys holds fewer moves than the
     // origin's cannot match a module of the release to the one it succeeds
     // across a move it lacks, and a module it leaves unmatched loses its
-    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`). Only a
-    // change of identity records succession.
+    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`). The
+    // origin's count is the most it stated, beside the program's files or
+    // beside the identity: a later answer about the program, from a host
+    // that failed or was rolled back, cannot lower the count of the
+    // deployment that served it. Only a change of identity records
+    // succession.
+    const statedMoves = Math.max(
+      sourceMoves.moves ?? 0,
+      offer?.moves ?? 0,
+    );
     if (
       candidateRef.identity !== previousRef.identity &&
-      offer?.moves !== undefined && offer.moves > PATTERN_KEY_MOVE_COUNT
+      statedMoves > PATTERN_KEY_MOVE_COUNT
     ) {
-      const detail = `the origin knows ${offer.moves} pattern moves and ` +
+      const detail = `the origin knows ${statedMoves} pattern moves and ` +
         `this runtime ${PATTERN_KEY_MOVE_COUNT}; a runtime that knows them ` +
         "has to adopt its release";
       if (action.kind === "adopt") {

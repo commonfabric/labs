@@ -179,6 +179,20 @@ function pinnedPatternIdentity(ref: FabricRef): string | undefined {
 export interface ResolvedPieceOriginSource {
   program: RuntimeProgram;
   pattern: { identity?: string; symbol: string };
+
+  /**
+   * The most moves of its table of moved pattern keys a `system:` origin
+   * stated beside any of the program's files (`PATTERN_KEY_MOVES_HEADER`),
+   * where it stated a count that reads; the count of the deployment that
+   * served the program, which no later answer about it can lower.
+   */
+  moves?: number;
+
+  /**
+   * What a `system:` origin sent as its move count beside one of the
+   * program's files, in its own words, where that was not a count.
+   */
+  unreadableMoves?: string;
 }
 
 type StableFabricRef = FabricRef & {
@@ -293,19 +307,35 @@ export async function resolvePieceOriginSource(
 ): Promise<ResolvedPieceOriginSource> {
   const origin = classifyOrigin(runtime, destinationSpace, recorded);
   if (origin.kind === "system") {
+    let moves: number | undefined;
+    let unreadableMoves: string | undefined;
     const program = await runtime.harness.resolve(
       new HttpProgramResolver(
         origin.url,
-        (input, init) =>
-          runtime.fetch(input, {
+        async (input, init) => {
+          const response = await runtime.fetch(input, {
             ...init,
             cache: "no-cache",
-          }),
+          });
+          const stated = response.headers.get(PATTERN_KEY_MOVES_HEADER);
+          if (stated !== null) {
+            const count = parsePatternKeyMoveCount(stated.trim());
+            if (count === undefined) {
+              unreadableMoves ??=
+                debugStr`the origin's pattern move count is not a count: $quote${stated}`;
+            } else if (moves === undefined || count > moves) {
+              moves = count;
+            }
+          }
+          return response;
+        },
       ),
     );
     return {
       program: { ...program, mainExport: historicalSymbol },
       pattern: { symbol: historicalSymbol },
+      ...(moves === undefined ? {} : { moves }),
+      ...(unreadableMoves === undefined ? {} : { unreadableMoves }),
     };
   }
 

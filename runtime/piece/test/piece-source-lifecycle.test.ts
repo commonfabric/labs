@@ -225,6 +225,7 @@ function installFetchStub(
   releases: Record<string, string> = {},
   identities: Record<string, string> = {},
   moves: Record<string, string> = {},
+  sourceMoves: Record<string, string> = {},
 ): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request) => {
@@ -238,7 +239,9 @@ function installFetchStub(
     onFetch();
     // As the patterns route answers: `?identity` with the identity the
     // program compiles to, and the release time and the pattern move count
-    // beside it, and the source itself with none of them.
+    // beside it, and the source itself with the move count `sourceMoves`
+    // gives, apart from the other, as a host that serves the two from
+    // different releases would.
     if (url.searchParams.has("identity")) {
       const identity = identities[url.pathname];
       const releasedAt = releases[url.pathname];
@@ -265,10 +268,16 @@ function installFetchStub(
       return Promise.resolve(new Response("not found", { status: 404 }));
     }
     const entry = program.files.find((file) => file.name === program.main);
+    const sourceCount = sourceMoves[url.pathname];
     return Promise.resolve(
       new Response(entry?.contents ?? "not found", {
         status: entry === undefined ? 404 : 200,
-        headers: { "content-type": "text/typescript-jsx" },
+        headers: {
+          "content-type": "text/typescript-jsx",
+          ...(sourceCount === undefined
+            ? {}
+            : { "CF-Pattern-Key-Moves": sourceCount }),
+        },
       }),
     );
   }) as typeof globalThis.fetch;
@@ -285,6 +294,7 @@ describe("piece source lifecycle", () => {
   let webReleases: Record<string, string>;
   let webIdentities: Record<string, string>;
   let webMoves: Record<string, string>;
+  let webSourceMoves: Record<string, string>;
   let webFetches: number;
   let restoreFetch: () => void;
 
@@ -293,6 +303,7 @@ describe("piece source lifecycle", () => {
     webReleases = {};
     webIdentities = {};
     webMoves = {};
+    webSourceMoves = {};
     webFetches = 0;
     restoreFetch = installFetchStub(
       webSources,
@@ -300,6 +311,7 @@ describe("piece source lifecycle", () => {
       webReleases,
       webIdentities,
       webMoves,
+      webSourceMoves,
     );
     storageManager = StorageManager.emulate({ as: signer });
     runtime = new Runtime({
@@ -2474,6 +2486,94 @@ describe("piece source lifecycle", () => {
       expect(await piece.result.get(["version"])).toBe("origin-v1");
       expect(getPieceReconciliation(piece.getCell())).toMatchObject({
         outcome: "unapplied",
+        origin,
+        detail,
+      });
+    });
+
+    describe("whose source the origin served beside more moves than this runtime's table records", () => {
+      // The count beside the program's files is the count of the release
+      // that served it, which no later answer about it can lower.
+
+      const origin = "system:moves-served.tsx";
+      const route = "/api/patterns/moves-served.tsx";
+      const detail =
+        `the origin knows ${
+          PATTERN_KEY_MOVE_COUNT + 1
+        } pattern moves and this runtime ${PATTERN_KEY_MOVE_COUNT}; a ` +
+        "runtime that knows them has to adopt its release";
+
+      // A piece following `origin` at origin-v1, whose origin now serves
+      // origin-v2 beside one more move than this runtime's table records.
+      const servedAhead = async (): Promise<PieceController> => {
+        const piece = await pieces.create(versionProgram("v1"), { input: {} });
+        await repointTo(
+          piece,
+          origin,
+          route,
+          versionProgram("origin-v1"),
+          earlier,
+        );
+        await offer(route, versionProgram("origin-v2"), later);
+        webSourceMoves[route] = String(PATTERN_KEY_MOVE_COUNT + 1);
+        return piece;
+      };
+
+      it("is refused, and recorded unapplied, when the origin then fails to say what it offers", async () => {
+        const piece = await servedAhead();
+        delete webIdentities[route];
+
+        await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+          detail,
+        );
+
+        expect(await piece.result.get(["version"])).toBe("origin-v1");
+        expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+          outcome: "unapplied",
+          origin,
+          detail,
+        });
+      });
+
+      it("is refused, and recorded unapplied, when the origin then states this runtime's move count beside the identity", async () => {
+        const piece = await servedAhead();
+        webMoves[route] = String(PATTERN_KEY_MOVE_COUNT);
+
+        await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+          detail,
+        );
+
+        expect(await piece.result.get(["version"])).toBe("origin-v1");
+        expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+          outcome: "unapplied",
+          origin,
+          detail,
+        });
+      });
+    });
+
+    it("is refused, and recorded unreachable, when the origin's move count beside the source is not a count", async () => {
+      const origin = "system:moves-source-unreadable.tsx";
+      const route = "/api/patterns/moves-source-unreadable.tsx";
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await repointTo(
+        piece,
+        origin,
+        route,
+        versionProgram("origin-v1"),
+        earlier,
+      );
+      await offer(route, versionProgram("origin-v2"), later);
+      webSourceMoves[route] = "-1";
+      const detail = 'the origin\'s pattern move count is not a count: `"-1"`';
+
+      await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+        detail,
+      );
+
+      expect(await piece.result.get(["version"])).toBe("origin-v1");
+      expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+        outcome: "unreachable",
         origin,
         detail,
       });
