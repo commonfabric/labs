@@ -27,7 +27,7 @@ import { TEST_HELLO_SESSION_OPEN } from "../memory-v2-test-utils.ts";
 import {
   type DrivableSockets,
   drivableSockets,
-  type DrivableWebSocket,
+  DrivableWebSocket,
 } from "./drivable-web-socket.ts";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -64,6 +64,22 @@ async function serve(socket: DrivableWebSocket): Promise<void> {
   }));
 }
 
+/**
+ * Serves the socket `sockets` dials `count`th, once it is dialed. `settled()`
+ * resolves at once while that dial has not happened, and otherwise once the
+ * socket has been served.
+ */
+function serveDial(
+  sockets: DrivableSockets,
+  count: number,
+): { settled(): Promise<void> } {
+  let serving: Promise<void> | undefined;
+  void sockets.dialed(count).then(() => {
+    serving = serve(sockets.dials[count - 1]);
+  });
+  return { settled: () => serving ?? Promise.resolve() };
+}
+
 /** A transport to `ADDRESS` over `sockets`, and a client connected on it. */
 async function connectedClient(sockets: DrivableSockets): Promise<{
   client: MemoryClient.Client;
@@ -93,12 +109,12 @@ describe("memory connection liveness", () => {
         sockets.dials[0].close();
         const waiting = watch(client.restoreConnection());
         await sockets.dialed(2);
+        const served = serveDial(sockets, 3);
 
         await clock.tick(HOUR_MS);
+        await served.settled();
 
-        expect(sockets.dials.length).toBeGreaterThan(2);
-        await serve(sockets.dials.at(-1)!);
-        await clock.settle();
+        expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
         expect(waiting.state).toBe("resolved");
         expect(client.connectionState).toBe("connected");
       } finally {
@@ -115,12 +131,12 @@ describe("memory connection liveness", () => {
         await sockets.dialed(2);
         sockets.dials[1].openConnection();
         await sockets.dials[1].whenSent(1);
+        const served = serveDial(sockets, 3);
 
         await clock.tick(HOUR_MS);
+        await served.settled();
 
-        expect(sockets.dials.length).toBeGreaterThan(2);
-        await serve(sockets.dials.at(-1)!);
-        await clock.settle();
+        expect(sockets.dials[1].readyState).toBe(DrivableWebSocket.CLOSED);
         expect(waiting.state).toBe("resolved");
         expect(client.connectionState).toBe("connected");
       } finally {
@@ -168,6 +184,7 @@ describe("memory connection liveness", () => {
         expect(MemoryClient.isFirstHandshakeFailure(connecting.error)).toBe(
           true,
         );
+        expect(sockets.dials.length).toBe(MEMORY_FIRST_HANDSHAKE_ATTEMPTS);
       } finally {
         await abandon();
       }
@@ -176,22 +193,23 @@ describe("memory connection liveness", () => {
     it("rejects as a failed first handshake when every socket it dials opens and no `hello` is answered", async () => {
       const sockets = drivableSockets();
       const { connecting, abandon } = connectTo(sockets);
-      const opened = new Set<DrivableWebSocket>();
       try {
-        // One round per handshake the connect may make: open what it has
-        // dialed, then let an hour pass with its `hello` unanswered.
-        for (let i = 0; i < MEMORY_FIRST_HANDSHAKE_ATTEMPTS; i++) {
-          for (const socket of sockets.dials) {
-            if (opened.has(socket)) continue;
-            opened.add(socket);
-            socket.openConnection();
-          }
-          await clock.tick(HOUR_MS);
+        // Each socket opens as it is dialed, so no attempt ends for want of
+        // an open socket.
+        for (let dial = 1; dial <= MEMORY_FIRST_HANDSHAKE_ATTEMPTS; dial++) {
+          void sockets.dialed(dial).then(() =>
+            sockets.dials[dial - 1].openConnection()
+          );
         }
+
+        await clock.tick(HOUR_MS);
 
         expect(connecting.state).toBe("rejected");
         expect(MemoryClient.isFirstHandshakeFailure(connecting.error)).toBe(
           true,
+        );
+        expect(sockets.dials.map((dial) => dial.sent.length)).toEqual(
+          Array.from({ length: MEMORY_FIRST_HANDSHAKE_ATTEMPTS }, () => 1),
         );
       } finally {
         await abandon();
