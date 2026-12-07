@@ -62,7 +62,10 @@ frame it delivers. Time a dial spends waiting its turn does not count.
   keeps the first to open. Once one has opened, the second is sent the
   `hello` the first was sent, and the transport keeps the first to answer.
   It closes the other. The memory client sees one connection throughout. A
-  second socket that fails is replaced after 20 seconds more.
+  second socket that fails is replaced after 20 seconds more. A first socket that
+  closes or fails before it opened leaves the second to carry the dial. One
+  that closes or fails after it opened ends the dial, second socket
+  included, as any lost connection does.
 - After five minutes of either wait (`MEMORY_SOCKET_ABANDON_MS`), the
   transport abandons both sockets as it does one that failed, and the memory
   client dials again after its reconnect backoff. This ends a dial whose
