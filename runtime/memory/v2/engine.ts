@@ -352,6 +352,8 @@ CREATE TABLE IF NOT EXISTS revision (
 );
 CREATE INDEX IF NOT EXISTS idx_revision_commit
   ON revision (commit_seq);
+CREATE INDEX IF NOT EXISTS idx_revision_branch
+  ON revision (branch, seq);
 
 CREATE TABLE IF NOT EXISTS head (
   branch    TEXT    NOT NULL,
@@ -2727,10 +2729,11 @@ ADD COLUMN ${column} BLOB;
  * serves a lookup the primary key already serves. The schema above declares
  * none of them; a store that holds one loses it at every open, after the
  * migrations above, which re-create some of them when they rebuild a table.
+ * `idx_revision_branch` is not one: it is what bounds a read of a branch's
+ * revisions above a seq, whatever their ids, by that seq.
  */
 const REDUNDANT_INDEXES = [
   "idx_revision_branch_id_seq",
-  "idx_revision_branch",
   "idx_head_branch",
   "idx_commit_branch",
   "idx_snapshot_lookup",

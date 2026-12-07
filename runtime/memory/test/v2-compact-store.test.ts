@@ -22,8 +22,9 @@ import {
   type Engine,
   open,
   read,
-  selectPendingStreamEventDocs,
+  selectRetirableEffectsInstances,
 } from "../v2/engine.ts";
+import { advanceCurrencyCursor } from "../v2/currency-index.ts";
 import { encodeMemoryBoundary, ProtocolError } from "../v2.ts";
 import { readStoredValueText } from "../v2/value-store.ts";
 import { readCommitOriginalText, resolutionText } from "../v2/commit-record.ts";
@@ -36,6 +37,7 @@ import {
 } from "../v2/sqlite/guard.ts";
 
 const SESSION = "session:compact-store";
+const SPACE = "did:key:z6Mk-compact-store-test-space";
 
 /** A synthetic document whose stored text is well over the inline limit. */
 const largeDocument = (n: number) => ({
@@ -269,7 +271,8 @@ describe("the compact store", () => {
     const first = await openStore();
     first.database.exec(`
       CREATE INDEX idx_head_branch ON head (branch);
-      CREATE INDEX idx_revision_branch ON revision (branch, seq);
+      CREATE INDEX idx_revision_branch_id_seq
+        ON revision (branch, id, scope_key, seq, op_index);
       CREATE INDEX idx_commit_invocation_ref ON "commit" (invocation_ref);
     `);
     closeStore(first);
@@ -278,7 +281,6 @@ describe("the compact store", () => {
     for (
       const dropped of [
         "idx_revision_branch_id_seq",
-        "idx_revision_branch",
         "idx_head_branch",
         "idx_commit_branch",
         "idx_snapshot_lookup",
@@ -289,31 +291,69 @@ describe("the compact store", () => {
       expect(names).not.toContain(dropped);
     }
     expect(names).toContain("idx_commit_invocation_ref_present");
+    expect(names).toContain("idx_revision_branch");
   });
 
-  it("serves the effects and stream-event head scans from the primary key", async () => {
+  it("gives a store that lacks it the index of a branch's revisions by seq", async () => {
+    const first = await openStore();
+    first.database.exec(`DROP INDEX idx_revision_branch`);
+    closeStore(first);
+
     const engine = await openStore();
-    const plan = (sql: string, ...params: string[]) =>
-      engine.database.prepare(`EXPLAIN QUERY PLAN ${sql}`).all<
-        { detail: string }
-      >(...params).map((row) => row.detail).join("; ");
-    expect(
-      plan(
-        `SELECT id, scope_key, op FROM head WHERE branch = ? AND id = ?`,
-        "",
-        "of:effects",
-      ),
-    ).toContain("SEARCH head USING INDEX sqlite_autoindex_head_1");
-    expect(
-      plan(
-        `SELECT id, scope_key, op FROM head
-         WHERE branch = ? AND id >= ? AND id < ?`,
-        "",
-        "of:stream-events:",
-        "of:stream-events;",
-      ),
-    ).toContain("SEARCH head USING INDEX sqlite_autoindex_head_1");
-    expect(selectPendingStreamEventDocs(engine)).toEqual([]);
+
+    expect(indexNames(engine.database)).toContain("idx_revision_branch");
+  });
+
+  /** The plan lines of each statement `body` prepares that `matches`. */
+  const plansOf = (
+    engine: Engine,
+    matches: RegExp,
+    body: () => void,
+  ): string[][] => {
+    const prepared: string[] = [];
+    const prepare = engine.prepare;
+    engine.prepare = (sql) => {
+      prepared.push(sql);
+      return prepare(sql);
+    };
+    try {
+      body();
+    } finally {
+      engine.prepare = prepare;
+    }
+    return prepared.filter((sql) => matches.test(sql)).map((sql) =>
+      engine.database.prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all<{ detail: string }>().map(({ detail }) => detail)
+    );
+  };
+
+  it("bounds the search for effects heads in its plan by the document id", async () => {
+    // A plan line names the columns its search is bounded by. A search
+    // bounded by the branch alone visits every head on the branch.
+    const engine = await openStore();
+
+    const plans = plansOf(
+      engine,
+      /\bFROM head\b/,
+      () => expect(selectRetirableEffectsInstances(engine)).toEqual([]),
+    );
+
+    expect(plans).toEqual([[expect.stringMatching(/^SEARCH .*\bid=\?/)]]);
+  });
+
+  it("bounds the currency index's read of the revisions above its cursor in its plan by the seq", async () => {
+    // A search bounded by the branch alone visits every revision on the
+    // branch, at each commit the index is brought up to.
+    const engine = await openStore();
+
+    const plans = plansOf(
+      engine,
+      /\bFROM revision\b[^]*\bGROUP BY id, scope_key\b/,
+      () => advanceCurrencyCursor(engine, { space: SPACE }),
+    );
+
+    expect(plans.map((plan) => plan.filter((line) => /^SEARCH /.test(line))))
+      .toEqual([[expect.stringMatching(/^SEARCH .*\bseq>\?/)]]);
   });
 });
 
