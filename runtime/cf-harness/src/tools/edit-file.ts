@@ -14,6 +14,8 @@ import type { HarnessToolDefinition } from "./types.ts";
 import {
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
+  type SandboxedOutcome,
+  sandboxedOutcome,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
 } from "./file-errors.ts";
@@ -43,7 +45,7 @@ export interface EditFileToolInput {
   cfcInputLabels?: CfcLabelView;
 }
 
-export interface EditFileToolSuccessOutput {
+export interface EditFileToolSuccessOutput extends SandboxedOutcome {
   outputId: string;
   path: string;
   editsApplied: number;
@@ -53,12 +55,6 @@ export interface EditFileToolSuccessOutput {
   oldSizeBytes: number;
   newSizeBytes: number;
   diff: string;
-
-  /**
-   * The confidentiality of the edit's success, which the run's model context
-   * takes on with it.
-   */
-  outcomeLabel?: IFCLabel;
 }
 
 export type EditFileToolOutput =
@@ -578,6 +574,7 @@ export const editFileToolDescriptor: HarnessToolDescriptor = {
         newSizeBytes: { type: "integer", minimum: 0 },
         diff: { type: "string" },
         outcomeLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
       },
       required: [
         "outputId",
@@ -625,13 +622,16 @@ export const editFileTool: HarnessToolDefinition<
     // status, and the content the reads printed, which the edit, its
     // conflicts and its digests derive from.
     const revealed: Array<IFCLabel | undefined> = [];
-    const revealedLabel = () => mergeConfidentialityOnlyLabels(revealed);
+    let raw = false;
+    const outcome = () =>
+      sandboxedOutcome(mergeConfidentialityOnlyLabels(revealed), raw);
     const released = (
       result: SandboxCommandResult,
       options: { stdout?: boolean } = {},
     ) => {
       const status = releasedExitStatus(context, result, options);
       revealed.push(status?.label);
+      raw ||= status?.raw === true;
       return status;
     };
     const stepError = (
@@ -644,7 +644,7 @@ export const editFileTool: HarnessToolDefinition<
         path: resolvedPath,
         result,
         status,
-        outcomeLabel: revealedLabel(),
+        outcome: outcome(),
         withheldDetail,
       });
     const truncated = (detail: string) =>
@@ -653,7 +653,7 @@ export const editFileTool: HarnessToolDefinition<
         path: resolvedPath,
         code: "unknown",
         detail,
-        outcomeLabel: revealedLabel(),
+        outcome: outcome(),
       });
     const conflict = (detail: string) =>
       createStructuredFileToolErrorOutput(context, "edit_file", {
@@ -661,7 +661,7 @@ export const editFileTool: HarnessToolDefinition<
         path: resolvedPath,
         code: "edit_conflict",
         detail,
-        outcomeLabel: revealedLabel(),
+        outcome: outcome(),
       });
     const pathInputLabels = filterCfcInputLabels(input.cfcInputLabels, [
       "args",
@@ -781,7 +781,6 @@ export const editFileTool: HarnessToolDefinition<
       );
     }
 
-    const outcomeLabel = revealedLabel();
     return {
       outputId,
       path: resolvedPath,
@@ -792,7 +791,7 @@ export const editFileTool: HarnessToolDefinition<
       oldSizeBytes: oldSummary.bytes,
       newSizeBytes: newSummary.bytes,
       diff: createUnifiedDiff(resolvedPath, oldContent, edited.content),
-      ...(outcomeLabel !== undefined ? { outcomeLabel } : {}),
+      ...outcome(),
     };
   },
 };

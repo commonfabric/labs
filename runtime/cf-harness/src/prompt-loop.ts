@@ -286,6 +286,7 @@ import { isBrowserScreenshotOutput } from "./tools/browser.ts";
 import { isEditFileToolSuccessOutput } from "./tools/edit-file.ts";
 import {
   isStructuredFileToolErrorOutput,
+  type SandboxedOutcome,
   type StructuredFileToolErrorOutput,
 } from "./tools/file-errors.ts";
 import {
@@ -2435,6 +2436,7 @@ const stripInternalToolFields = (output: object): ReadonlyRecord => {
   const {
     cfcResult: _cfcResult,
     outcomeLabel: _outcomeLabel,
+    rawOutcome: _rawOutcome,
     researchRecord: _researchRecord,
     ...publicOutput
   } = output as
@@ -2454,6 +2456,21 @@ const SANDBOXED_STEP_TOOL_IDS: ReadonlySet<string> = new Set([
   "write_file",
 ]);
 
+/** What `output` says about the sandboxed outcome it reveals, if anything. */
+const sandboxedOutcomeOf = (
+  toolId: string,
+  output: unknown,
+): SandboxedOutcome | undefined =>
+  SANDBOXED_STEP_TOOL_IDS.has(toolId) &&
+    (isStructuredFileToolErrorOutput(output) ||
+      isWriteFileToolSuccessOutput(output) ||
+      isEditFileToolSuccessOutput(output) ||
+      isViewImageToolSuccessOutput(output) ||
+      isWebFetchToolFileOutput(output) ||
+      isWebFetchToolErrorOutput(output))
+    ? output
+    : undefined;
+
 /**
  * The observation a sandboxed step's outcome makes, where `output`'s tool
  * released that outcome under a label. Whatever the model is then shown of
@@ -2464,14 +2481,7 @@ const outcomeObservations = (
   resultRef: ToolResultRef,
   toolCallId: string,
 ): HarnessCfcModelContextObservationInput[] => {
-  if (!SANDBOXED_STEP_TOOL_IDS.has(resultRef.toolId)) return [];
-  const label = isStructuredFileToolErrorOutput(output) ||
-      isWriteFileToolSuccessOutput(output) ||
-      isEditFileToolSuccessOutput(output) ||
-      isWebFetchToolFileOutput(output) ||
-      isWebFetchToolErrorOutput(output)
-    ? output.outcomeLabel
-    : undefined;
+  const label = sandboxedOutcomeOf(resultRef.toolId, output)?.outcomeLabel;
   return label === undefined ? [] : [{
     toolCallId,
     toolId: resultRef.toolId,
@@ -2544,11 +2554,13 @@ type UnclearedObservationDisposition =
  * What the model-facing path does with an observation the boundary did not
  * clear, under `mode`.
  *
- * Two cases reach here and they share one answer: an output whose trusted
- * mediation metadata is absent, and a `read_file` status error, whose text is
+ * Three cases reach here and they share one answer: an output whose trusted
+ * mediation metadata is absent, a sandboxed step's outcome its tool released
+ * with no CFC result behind it, and a `read_file` status error, whose text is
  * a covert channel the boundary will not release. Each asks the same
  * question — this observation has not been cleared, may the model see it? —
- * so each takes the same answer rather than two ladders kept in step by hand.
+ * so each takes the same answer rather than three ladders kept in step by
+ * hand.
  *
  * Derived from the published descriptor rather than from the mode, so the
  * behavior a run takes is the behavior its artifacts say it takes. Deriving it
@@ -5927,6 +5939,19 @@ export class CfHarnessPromptLoop {
       ((event) => this.engine.recordPolicyEvent(event));
     const mode = this.engine.getRunState().cfcEnforcementMode;
     const cfcResult = cfcResultFromOutput(output);
+    if (
+      sandboxedOutcomeOf(toolId, output)?.rawOutcome === true &&
+      unclearedObservationDisposition(mode) === "expose-with-warning"
+    ) {
+      await writePolicyEvent({
+        severity: "warning",
+        mode,
+        toolId,
+        toolCallId,
+        detail:
+          `${toolId} output did not include trusted CFC mediation metadata; raw output was exposed because CFC is in observe mode`,
+      });
+    }
     const withheldDetail = withheldOutcomeDetail(toolId, output);
     if (withheldDetail !== undefined) {
       // A tool that could not learn whether its sandboxed step succeeded

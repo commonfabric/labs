@@ -13,6 +13,8 @@ import {
   classifyFileToolShellFailure,
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
+  type SandboxedOutcome,
+  sandboxedOutcome,
   type StructuredFileToolErrorCode,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
@@ -27,7 +29,7 @@ export interface ViewImageToolInput {
   path: string;
 }
 
-export interface ViewImageToolSuccessOutput {
+export interface ViewImageToolSuccessOutput extends SandboxedOutcome {
   outputId: string;
   path: string;
   mediaType: HarnessImageAttachment["mediaType"];
@@ -78,6 +80,7 @@ export const viewImageToolDescriptor: HarnessToolDescriptor = {
         bytes: { type: "integer", minimum: 1 },
         digest: { type: "string" },
         sourceLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
         imageAttachment: {
           type: "object",
           properties: {
@@ -186,7 +189,7 @@ export const viewImageTool: HarnessToolDefinition<
         path: resolvedPath,
         code,
         detail,
-        outcomeLabel: status.label,
+        outcome: sandboxedOutcome(status.label, status.raw),
       });
     if (status.exitCode !== 0) {
       return failure(
@@ -225,6 +228,7 @@ export const viewImageTool: HarnessToolDefinition<
         digest: imageAttachment.digest,
         imageAttachment,
         ...(sourceLabel === undefined ? {} : { sourceLabel }),
+        ...sandboxedOutcome(undefined, status.raw),
       };
     } catch (error) {
       const detail = describeFailure(error);

@@ -22,6 +22,7 @@ import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { ToolOutputId } from "../contracts/tool-result.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 import { releasedExitStatus } from "./sandbox-exit-status.ts";
+import { type SandboxedOutcome, sandboxedOutcome } from "./file-errors.ts";
 import {
   interfaceNetworks,
   isOpenInternetAddress,
@@ -78,7 +79,7 @@ export interface WebFetchToolSuccessOutput {
  * A picture web_fetch saved in the workspace. Its bytes are in the file at
  * `path` and nowhere in the result.
  */
-export interface WebFetchToolFileOutput {
+export interface WebFetchToolFileOutput extends SandboxedOutcome {
   type: "cf-harness.web-fetch-file";
   outputId: string;
   url: string;
@@ -96,12 +97,6 @@ export interface WebFetchToolFileOutput {
   path: string;
   redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
-
-  /**
-   * The confidentiality of the write's success, which the run's model
-   * context takes on with it.
-   */
-  outcomeLabel?: IFCLabel;
 }
 
 /**
@@ -138,7 +133,7 @@ export type WebFetchErrorCode =
   | "fetch_failed"
   | "timeout";
 
-export interface WebFetchToolErrorOutput {
+export interface WebFetchToolErrorOutput extends SandboxedOutcome {
   type: "cf-harness.web-fetch-error";
   outputId: string;
   url: string;
@@ -149,12 +144,6 @@ export interface WebFetchToolErrorOutput {
   contentType?: string;
   redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
-
-  /**
-   * The confidentiality of a write's failed or withheld outcome, which the
-   * run's model context takes on with it.
-   */
-  outcomeLabel?: IFCLabel;
 
   /** The raw exit status behind a withheld write, for a reader of the run. */
   exitCode?: number;
@@ -399,6 +388,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
         redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
         outcomeLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
       },
       required: [
         "type",
@@ -441,6 +431,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
         redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
         outcomeLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
         exitCode: { type: "integer" },
         cfcResult: { type: "object" },
       },
@@ -1731,20 +1722,17 @@ const savePicture = async (
         : {}),
     };
   }
-  const outcomeLabel = status.label;
+  const outcome = sandboxedOutcome(status.label, status.raw);
   if (status.exitCode !== 0) {
     return {
       ...error({
         code: "write_failed",
         message: "web_fetch could not save the picture",
       }),
-      ...(outcomeLabel !== undefined ? { outcomeLabel } : {}),
+      ...outcome,
     };
   }
-  return {
-    ...picture,
-    ...(outcomeLabel !== undefined ? { outcomeLabel } : {}),
-  };
+  return { ...picture, ...outcome };
 };
 
 export const webFetchTool = createWebFetchTool();

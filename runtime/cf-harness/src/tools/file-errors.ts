@@ -26,17 +26,38 @@ export interface StructuredFileToolError {
   exitCode?: number;
 }
 
-export interface StructuredFileToolErrorOutput {
+/**
+ * What a tool result says about a sandboxed outcome it reveals, for the
+ * prompt loop and never for the model.
+ */
+export interface SandboxedOutcome {
+  /**
+   * The confidentiality of the outcome, which the run's model context takes
+   * on with it.
+   */
+  outcomeLabel?: IFCLabel;
+
+  /**
+   * Present where the outcome was released with no CFC result behind it,
+   * which only a run that does not require mediation allows.
+   */
+  rawOutcome?: true;
+}
+
+/** `label` and `raw` as the fields of a {@link SandboxedOutcome}. */
+export const sandboxedOutcome = (
+  label: IFCLabel | undefined,
+  raw: boolean,
+): SandboxedOutcome => ({
+  ...(label !== undefined ? { outcomeLabel: label } : {}),
+  ...(raw ? { rawOutcome: true } : {}),
+});
+
+export interface StructuredFileToolErrorOutput extends SandboxedOutcome {
   outputId: string;
   path: string;
   ok: false;
   error: StructuredFileToolError;
-
-  /**
-   * The confidentiality of the sandboxed outcome this error reports, which
-   * the run's model context takes on with it.
-   */
-  outcomeLabel?: IFCLabel;
 
   /** The sandbox's own result behind a withheld outcome, for a reader of the run. */
   cfcResult?: CfcSandboxResult;
@@ -70,6 +91,7 @@ export const structuredFileToolErrorOutputSchema = {
     ok: { type: "boolean", const: false },
     error: structuredFileToolErrorSchema,
     outcomeLabel: { type: "object" },
+    rawOutcome: { type: "boolean", const: true },
     cfcResult: { type: "object" },
   },
   required: ["outputId", "path", "ok", "error"],
@@ -123,7 +145,7 @@ export const createStructuredFileToolErrorOutput = (
     code: StructuredFileToolErrorCode;
     detail?: string;
     exitCode?: number;
-    outcomeLabel?: IFCLabel;
+    outcome?: SandboxedOutcome;
     cfcResult?: CfcSandboxResult;
   },
 ): StructuredFileToolErrorOutput => ({
@@ -144,9 +166,7 @@ export const createStructuredFileToolErrorOutput = (
       : {}),
     ...(options.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
   },
-  ...(options.outcomeLabel !== undefined
-    ? { outcomeLabel: options.outcomeLabel }
-    : {}),
+  ...options.outcome,
   ...(options.cfcResult !== undefined ? { cfcResult: options.cfcResult } : {}),
 });
 

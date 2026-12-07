@@ -7,6 +7,7 @@ import {
   classifyFileToolShellFailure,
   createStructuredFileToolErrorOutput,
   detailFromShellFailure,
+  type SandboxedOutcome,
   type StructuredFileToolErrorOutput,
 } from "./file-errors.ts";
 
@@ -29,6 +30,9 @@ export interface ReleasedExitStatus {
    * confidential.
    */
   label?: IFCLabel;
+
+  /** Whether the sandbox gave no CFC result, so all of this is raw. */
+  raw: boolean;
 }
 
 /** The detail of a tool result that withholds a step's outcome. */
@@ -90,6 +94,7 @@ export const releasedExitStatus = (
       stdout: options.stdout === true ? result.stdout : "",
       stdoutTruncated: false,
       stderr: result.stderr,
+      raw: true,
     };
   }
   const { exitCode, stderr } = cfcResult;
@@ -127,13 +132,14 @@ export const releasedExitStatus = (
     stdoutTruncated: stdout?.truncated === true,
     stderr: released.stderr,
     ...(released.label !== undefined ? { label: released.label } : {}),
+    raw: false,
   };
 };
 
 /**
  * The error output for the sandboxed step that produced `result` and failed
  * as `status` says, or that withholds the step's outcome where `status` is
- * `undefined`. `outcomeLabel` covers every outcome the error reveals, earlier
+ * `undefined`. `outcome` covers every outcome the error reveals, earlier
  * steps' included. A withheld error keeps the raw exit status and the
  * sandbox's CFC result for a reader of the run; the model never sees them.
  */
@@ -145,7 +151,7 @@ export const createSandboxStepErrorOutput = (
     path: string;
     result: SandboxCommandResult;
     status: ReleasedExitStatus | undefined;
-    outcomeLabel: IFCLabel | undefined;
+    outcome: SandboxedOutcome;
 
     /** What the model is told where the step's outcome is withheld. */
     withheldDetail?: string;

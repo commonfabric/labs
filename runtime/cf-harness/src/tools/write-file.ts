@@ -1,12 +1,14 @@
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import type { CfcLabelView, IFCLabel } from "@commonfabric/runner/cfc";
+import type { CfcLabelView } from "@commonfabric/runner/cfc";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 import {
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
+  type SandboxedOutcome,
+  sandboxedOutcome,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
 } from "./file-errors.ts";
@@ -31,16 +33,10 @@ export interface WriteFileToolInput {
   cfcInputLabels?: CfcLabelView;
 }
 
-export interface WriteFileToolSuccessOutput {
+export interface WriteFileToolSuccessOutput extends SandboxedOutcome {
   outputId: string;
   path: string;
   mode: WriteFileMode;
-
-  /**
-   * The confidentiality of the write's success, which the run's model
-   * context takes on with it.
-   */
-  outcomeLabel?: IFCLabel;
 }
 
 export type WriteFileToolOutput =
@@ -90,6 +86,7 @@ export const writeFileToolDescriptor: HarnessToolDescriptor = {
         path: { type: "string" },
         mode: { type: "string", enum: [...WRITE_FILE_MODES] },
         outcomeLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
       },
       required: ["outputId", "path", "mode"],
       additionalProperties: false,
@@ -181,14 +178,14 @@ export const writeFileTool: HarnessToolDefinition<
         path: resolvedPath,
         result,
         status,
-        outcomeLabel: status?.label,
+        outcome: sandboxedOutcome(status?.label, status?.raw === true),
       });
     }
     return {
       outputId,
       path: resolvedPath,
       mode,
-      ...(status.label !== undefined ? { outcomeLabel: status.label } : {}),
+      ...sandboxedOutcome(status.label, status.raw),
     };
   },
 };
