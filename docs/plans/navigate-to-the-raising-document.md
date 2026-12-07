@@ -112,14 +112,19 @@ changes its input. That navigation is not a consequence of A's click, so it
 carries no token and goes to the owner.
 
 `NavigateCallback` becomes
-`(target: Cell, origin: { raisedBy?: RaisingToken }) => void`. `legacyNavigate`
-and `optimisticNavigate` pass the action's token. Callbacks that ignore the
-second argument keep working.
+`(target: Cell, origin: { raisedBy?: RaisingToken; rootEventId?: string }) => void`.
+`legacyNavigate` and `optimisticNavigate` pass the action's token as
+`raisedBy`. The effects channel passes `rootEventId` for a served intent
+(§3). Callbacks that ignore the second argument keep working.
 
 ### 3. Served intents: the root event id
 
-A served intent is durable and shared, and an in-process token is neither, so
-the intent carries plain data instead: the **root event id**. This is the
+A served intent is written to shared storage, where an in-process token
+cannot go, so the intent carries plain data instead: the **root event id**.
+Being accepted into a serving wave does not make an intent final: settlement
+can still withdraw it. The worker's record for the root event therefore has
+to last until the intent is either enacted or withdrawn, not only until it
+is accepted (open question 1). This is the
 `eventId` of the client-fired event at the root of the cascade that produced
 the navigation.
 
@@ -245,7 +250,8 @@ In `runner`:
 ## Open questions
 
 1. **How long the worker keeps a root event's entry.** It has to last until
-   any intent that event produces has been enacted. An event may produce no
+   every intent that event produces has been settled, that is enacted or
+   withdrawn. Acceptance into a serving wave is not enough. An event may produce no
    intent, and the intent is sealed in its own commit, separate from the
    handling, so "until the handling lands" is not obviously long enough. No
    timer and no unbounded growth. The candidate is to keep it as long as the
