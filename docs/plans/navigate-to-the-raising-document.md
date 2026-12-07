@@ -17,162 +17,242 @@ error anywhere they can see.
 The attachment document names this as a known gap, not a policy:
 `NavigateCallback` is `(target: Cell) => void`, it is called from a
 post-commit effect flush, and by then nothing in hand says which document's
-event caused it. It names the fix too: the runner carries the raising context
-through to the callback. This plan is that fix.
+event caused it. It names the fix too: carry the raising context through to
+the callback. This plan is that fix, for both ways a navigation is enacted:
 
-## What changes for a caller
+- **In process.** With server execution off, and in its optimistic client
+  half, the worker enacts a navigation through `navigateCallback` in a
+  post-commit flush (`legacyNavigate`, `optimisticNavigate`).
+- **From a served intent.** Server execution is on by default
+  (`SERVER_EXECUTION_DEFAULT_ENABLED`). The served run writes a navigate
+  intent to the session's effects instance, and the client's effects channel
+  enacts it (`effects-channel.ts`). An intent enacts there instead of in
+  process whenever the click cascades through a second handler (the
+  optimistic half refuses an attempt-minted capture), whenever the
+  authoritative intent arrives before the speculative run seals, and for an
+  `echo: false` send. A fix that covers only the in-process path fixes the
+  bug some of the time.
 
-- A `navigateTo` that is a consequence of a DOM event goes to the document
-  whose mount the event came from.
-- A navigation with no raising document (a pattern that navigates on its own,
-  not because of an event) goes to the owner, as today.
-- A single-document host sees no change: the raising document is the owner.
-- If the raising document has detached by the time the navigation flushes,
-  the navigation is dropped and logged. It does not fall back to the owner,
-  because moving another document's view is the bug this plan removes.
+## The rule
+
+A navigation goes to the **client** (the attached document's end of the
+worker's IPC) whose event caused it:
+
+- raised by an event from a client that is still attached: that client;
+- raised by an event from a client that has departed: dropped and logged
+  once, never handed to the owner, because moving another document's view is
+  the bug this plan removes;
+- no raising client known: the owner, as today.
+
+It routes to the client, not to a mount. A button that removes its own panel,
+or a host that remounts on a click, still gets its navigation, because the
+document is still there. A document with several mounts decides for itself
+what a navigation means, as a single-document shell does now.
+
+A single-document host sees no change: every raising client is the owner.
 
 ## Design
 
-The runtime already carries one piece of event context across exactly this
-gap. Under server execution, `navigate-context.ts` copies the firing event's
-id and acting session from the handler's run to the `navigateTo` action, at
-two capture points in `runner.ts`. This plan carries one more field through
-those same points instead of building a second path.
+### 1. In process: a client token on the send
 
-### 1. The raising mount is a token, not data
+The worker's processor mints one frozen object per attached client when the
+client attaches, and keeps a `WeakMap` from that object to the `WorkerClient`.
+This object is the client's **raising token**. The runner never looks inside
+it, and it never enters a cell, an event value, the wire or storage.
 
-The worker's processor mints one opaque token per VDOM mount when it handles
-`VDomMount`, and keeps a map from token to `(WorkerClient, mountId)`. The
-token is an object reference. The runner never looks inside it, and it never
-enters a cell, an event value, the wire or storage. A pattern cannot forge
-one or read one. It is in-process provenance, the same kind of thing as
-`runtimeInjectedEventKeys` on `StreamSendOptions`.
+It has to be an object that patterns cannot make. Patterns hold real stream
+cells and can pass send options, which is why `runtimeInjectedEventKeys` is
+minted rather than accepted as data (`cell.ts`). A token the map does not know
+is treated as no token.
 
-The processor forgets a mount's token on unmount and a client's tokens when
-the client departs.
+The token enters at the two places the worker sends an event on a client's
+behalf:
 
-### 2. The reconciler sends with it
+- `WorkerReconciler`, built per mount, is given its client's token at
+  construction, and each of its stream send sites passes it in the send
+  options;
+- `handleCellSend`, which today is not given the client, is given it, and
+  passes its token the same way.
 
-`WorkerReconciler` is built per mount, so it is given that mount's token at
-construction. Its handlers call `stream.withTx(undefined).send(event)` today,
-at three sites. Each passes the token in the send options:
-`send(event, { raisedBy })`.
+`StreamSendOptions` gains `raisedBy?: RaisingToken`, an opaque branded type
+exported for hosts of the runtime and not for patterns.
 
-`StreamSendOptions` gains `raisedBy?: RaisingMount`, where `RaisingMount` is
-an opaque branded type exported for hosts of the runtime and not for patterns.
-
-### 3. The event carries it to its handler
+### 2. In process: the event carries it to the navigation
 
 `cell.send` passes `raisedBy` to `scheduler.queueEvent`, and the queued event
-keeps it. That includes the re-queues that already keep an event's original
-time: a shaper release and a piece-load re-queue.
+keeps it. Every place that rebuilds a queued event field by field keeps it
+too: the shaper release, the piece-load re-queue, `requeueToRunAgain`,
+`requeueForBackoff` and the last-wins collapse in `events.ts`. In the
+collapse the token stays with the payload it came with, so the event that
+survives keeps its own document.
 
-When the handler runs, its transaction is tagged with the event's `raisedBy`.
-An event sent from inside a running handler inherits that handler's
-`raisedBy`, the way it already inherits the handler's time. So a
-`navigateTo` several handler hops after the click still reaches the document
-that was clicked.
+The running handler's transaction carries the token the way it carries the
+event's time: on the transaction to the handler's frame (`dispatchedEventTime`
+to `eventTime`). An event sent from inside a running handler reads it from the
+frame, so a navigation several handler hops after the click still reaches the
+clicked document.
 
-### 4. The navigation action carries it to the callback
+`navigate-context.ts` already carries server-execution event context from the
+handler to the `navigateTo` action, through the deferred-start sites in
+`runner.ts` (three of them) and the builtin instantiation site. The token
+rides the same carrier, which becomes
+`{ event?: NavigateEventContext; raisedBy?: RaisingToken }`. The served arm
+still requires `event` and refuses without it, as now.
 
-The two capture points in `navigate-context.ts` copy the context onto the
-start transaction and then onto the builtin's action. They copy `raisedBy`
-from the instantiating transaction as well.
+The token is captured **only onto builtins of the handler-result pattern
+itself**, the pattern the handler returned (`#handlerResultPatterns`). It is
+not captured onto the builtins of pieces that pattern starts. Otherwise a click
+in document A that creates a piece with a reactive `navigateTo` deep inside it
+would hand that navigation to A minutes later, when document B or a sync
+changes its input. That navigation is not a consequence of A's click, so it
+carries no token and goes to the owner.
 
-Today the context is derived only from server-execution run stamps, so with
-the flag off nothing is captured. With this change `raisedBy` is captured in
-both arms. The carrier becomes `{ event?: NavigateEventContext; raisedBy?:
-RaisingMount }`, one carrier with two independent fields. The served arm still
-requires `event` and refuses without it, exactly as now.
+`NavigateCallback` becomes
+`(target: Cell, origin: { raisedBy?: RaisingToken }) => void`. `legacyNavigate`
+and `optimisticNavigate` pass the action's token. Callbacks that ignore the
+second argument keep working.
 
-`NavigateCallback` becomes `(target: Cell, origin: { raisedBy?: RaisingMount })
-=> void`. `legacyNavigate` and `optimisticNavigate` pass the action's
-`raisedBy`. Callbacks that ignore the second argument keep working.
+### 3. Served intents: the root event id
 
-### 5. The worker routes by it
+A served intent is durable and shared, and an in-process token is neither, so
+the intent carries plain data instead: the **root event id**. This is the
+`eventId` of the client-fired event at the root of the cascade that produced
+the navigation.
 
-The worker's `navigateCallback` in `runtime-processor.ts` looks up the token:
+- **Minting it.** Under server execution every client-fired root event
+  already has a durable `eventId`, minted by the client's runtime when it
+  appends the event (`cell.ts`). The worker records `root event id → client`
+  for each one it appends on a client's behalf, from the token on that send.
+- **Inheriting it.** A cascade already inherits its root actor
+  (`firedAt.user`, `firedAt.session`) hop by hop (`events.md` §2). The root
+  event id is inherited with it: a served hop's run context carries the root
+  event id of the event it is handling, and an event it emits carries the
+  same one.
+- **Writing it.** `servedNavigate` writes it into the intent entry as
+  `rootEventId`. This is an added optional field, and a client that does not
+  know it ignores it.
+- **Enacting it.** The effects channel passes `{ rootEventId }` in the
+  callback's origin. The worker's callback looks it up and routes by the
+  rule above. An id it has no record of goes to the owner.
 
-- no token: post `NavigateRequest` to the owner, as today;
-- a token for a client still attached: post `NavigateRequest` to that client,
-  adding the `mountId`, so a document with several mounts knows which one
-  asked;
-- a token whose client has departed: drop it and log once.
+The intent is only enacted by a client of the same session, and every
+document attached to one worker is that session, so the id reveals nothing
+that session did not mint itself.
+
+This changes the server-execution specification: the intent shape in
+`protocol.md` §5, the inheritance rule in `events.md` §2, and `builtins.md`
+§4. The change is additive, but it goes through that specification's owner
+before code.
+
+### 4. The worker routes
+
+The worker's `navigateCallback` in `runtime-processor.ts` resolves the origin
+to a client, from the token through the `WeakMap` or from the root event id
+through the table, and posts `NavigateRequest` to that client by the rule.
 
 The attached document's `RuntimeClient` already listens for
-`navigaterequest` on its own connection, so it needs no change. Whatever
-navigation handler that document installed then runs.
+`navigaterequest` on its own connection. lib-shell already turns it into
+`cf-navigate` on that document's global (`lib-shell/src/runtime.ts`). Nothing
+changes in either one.
 
-`mountId` is an optional field on `NavigateRequestNotification`, and a
-receiver that does not know it ignores it.
+A host that today listens only in the owning document has to listen in each
+attached document. That is the host's own change. `host-embedding.md` says it.
 
-## What this does not do
+## Cases that still go to the owner
 
-- **Served intents.** Under server execution the served half writes a
-  navigate intent to the session's effects instance, and the session's client
-  enacts it. That record is durable and shared, and a mount token is neither,
-  so the intent cannot carry one. The optimistic client half enacts through
-  `navigateCallback` and gets `raisedBy` like the legacy arm. A served intent
-  that no optimistic run enacted first (a cascade hop's attempt-minted
-  capture) still goes to the owner. See the open questions.
-- **What a host does with the navigation.** Whether a host opens the target
-  beside the raising view, replaces it, or asks first stays the host's
-  decision, as it is for a single document.
-- **Session-scoped results.** Every attached document still shares one memory
-  session, so `navigateTo`'s session-scoped result cell is still shared. That
-  is what the shell already does with several pieces in one document.
+These have no raising client. Each one is listed here so that nobody reads it
+as a bug in this plan.
+
+- A navigation from a reactive `navigateTo` that no handler-result pattern
+  holds, such as one driven by a `$value` write or one inside a piece that a
+  click created.
+- A navigation from an LLM tool call, which runs outside any handler frame
+  (`llm-dialog.ts`).
+- A navigation from a timer or any other sessionless chain. Under server
+  execution these are refused already.
 
 ## Approaches ruled out
 
 - **Send it to the focused document.** That guesses, and a navigation that
-  flushes after focus moves goes to the wrong place.
+  flushes after the focus moves goes to the wrong place.
 - **One runtime per document.** That fixes routing by giving up the shared
   heap, memory session and compile cache that attachment exists for.
-- **Have the host work out which pane was clicked.** The host sees DOM events
-  but not which handler run caused which navigation. Correlating them by time
+- **Have the host work out which pane was clicked.** The host sees DOM events,
+  but not which handler run caused which navigation. Matching them up by time
   is the same guess.
+- **Route by mount.** A mount can be gone while its document is still there.
+  Routing by mount drops navigations the document would have taken, and adds
+  a field no receiver uses yet.
+- **The root event id alone, for both paths.** With server execution off, a
+  send mints no durable event id. The in-process token is needed there, and
+  the token is also what fills the worker's root-event table.
 
 ## Tests
 
-In `runtime-client`, with two clients attached to one worker:
+In `runtime-client`, with two clients attached to one worker. Each test is
+run with server execution off and with it on. Tests 1, 3, 4, 5, 6 and 7 must
+fail when routing is reverted to "always the owner", which shows they test
+the routing. Tests 2 and 8 are controls that pass before and after the
+change.
 
 1. A click in the attached client's mount whose handler calls `navigateTo`
-   posts `NavigateRequest` to that client, with its `mountId`, and nothing to
-   the owner.
-2. The same in the owner's mount posts to the owner only.
-3. A handler that sends to a second stream whose handler navigates (a
-   cascade) still reaches the clicked client.
-4. A navigation with no event behind it reaches the owner.
-5. A client that detaches between the click and the flush gets nothing, and
+   posts `NavigateRequest` to that client and nothing to the owner.
+2. Control: the same click in the owner's mount posts to the owner only.
+3. A cascade, where the handler sends to a second stream whose handler
+   navigates, reaches the clicked client. With server execution on, this
+   goes through a served intent.
+4. With server execution on, an authoritative intent that arrives before the
+   speculative run seals still reaches the clicked client.
+5. A `CellSend` from the attached document whose handler navigates reaches
+   that document.
+6. A mount replaced under the same id between the click and the flush still
+   reaches its client.
+7. A client that detaches between the click and the flush gets nothing, and
    neither does the owner.
-6. A handler written as an `action()` and one written as an inline arrow both
-   route the same way.
+8. Control: a click in A creates a piece whose inner reactive `navigateTo`
+   later fires because of B. That navigation goes to the owner, not to A.
 
-Each is checked by reverting the routing to "always the owner" and seeing it
-fail.
+In `runner`:
 
-In `runner`, a unit test that `raisedBy` reaches the `navigateTo` action
-through both capture points with the server-execution flag off and on.
+- `raisedBy` reaches the `navigateTo` action of a handler-result pattern
+  through every capture site, with server execution off and on.
+- `raisedBy` does not reach the builtins of a piece that pattern starts.
+- It survives each re-queue and the collapse.
 
 ## Stages
 
-- [ ] 1. `RaisingMount`, `StreamSendOptions.raisedBy`, queued-event carriage
-      and handler inheritance, with the runner unit test.
-- [ ] 2. Capture into the navigate carrier, and the callback's second
-      argument.
-- [ ] 3. The processor's token map, reconciler construction, routing and the
-      `mountId` field, with the two-client tests.
-- [ ] 4. Replace the known-gap paragraph in
-      `multi-document-runtime-attachment.md` with the rule as built, and
-      describe the `mountId` field in `host-embedding.md`.
+- [ ] 1. Specification change for the root event id, with the
+      specification's owner.
+- [ ] 2. `RaisingToken`, `StreamSendOptions.raisedBy`, carrying it on the
+      queued event at every rebuild site, and inheriting it through the
+      frame, with the runner tests.
+- [ ] 3. Capturing it onto handler-result builtins only, and the callback's
+      second argument.
+- [ ] 4. Inheriting the root event id along the served cascade, the intent
+      field, and passing it through the effects channel.
+- [ ] 5. The processor's token map and root-event table, given to the
+      reconciler and to `handleCellSend`, and the routing, with the
+      two-client tests.
+- [ ] 6. Replace the known-gap paragraph in
+      `multi-document-runtime-attachment.md` with the rule as built, and say
+      in `host-embedding.md` that a host listens in each attached document.
 
 ## Open questions
 
-1. Should a served intent that no optimistic run enacted go to the raising
-   document? The worker could remember `nonce → raisedBy` for the
-   optimistic captures it saw. An attempt-minted capture has a different
-   nonce from its authoritative twin, though, so the map would miss exactly
-   the case that needs it.
-2. Should a navigation whose raising document has gone be dropped, as
-   proposed, or handed to the owner flagged as orphaned, so a host can choose
-   what to do with it?
+1. **How long the worker keeps a root event's entry.** It has to last until
+   any intent that event produces has been enacted. An event may produce no
+   intent, and the intent is sealed in its own commit, separate from the
+   handling, so "until the handling lands" is not obviously long enough. No
+   timer and no unbounded growth. The candidate is to keep it as long as the
+   client's speculative record of that event, if the authoritative handling
+   is known to arrive no earlier than its intents. That needs checking
+   against the effects protocol.
+2. **When the raising document has gone.** Should a navigation whose raising
+   document has gone be dropped, as proposed, or handed to the owner marked
+   as orphaned so the host chooses?
+
+## Not covered here
+
+`navigateTo` inside an `action()` bound to `onClick` does not navigate, while
+the same call in an inline arrow does. That happens with one document, and
+this plan does not explain or fix it. It is tracked separately.
