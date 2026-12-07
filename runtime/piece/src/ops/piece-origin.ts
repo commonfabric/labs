@@ -198,16 +198,20 @@ export function qualifyFabricOrigin(
 
 /**
  * What the deployment serving the `system:` origin `recorded` says beside the
- * identity it advertises, when that is `identity`: when it released the
- * program (`?identity`, `pattern-release-time.ts`), and how many moves its
- * table of moved pattern keys records (`PATTERN_KEY_MOVES_HEADER`), each
- * where it states one that reads.
+ * identity it advertises: when it released the program, where that is
+ * `identity` (`?identity`, `pattern-release-time.ts`), and how many moves its
+ * table of moved pattern keys records (`PATTERN_KEY_MOVES_HEADER`), each where
+ * it states one that reads.
  *
- * `undefined` when the origin is not a `system:` one, when the route
- * advertises another identity, and when it cannot be asked at all. What it
- * says is about the program the route advertises, so it says nothing about
- * any other, and a candidate it does not cover is one whose release is
- * unknown.
+ * `undefined` when the origin is not a `system:` one, and when it cannot be
+ * asked at all. A release time is about the program the route advertises, so
+ * it says nothing about any other, and a candidate it does not cover is one
+ * whose release is unknown. A move count is about the deployment, whatever it
+ * advertises: its table only grows from one release to the next, so a count
+ * stated after `identity` was fetched is at least the count of the release
+ * that served it, even where a deploy between the two requests leaves the
+ * route advertising another identity. A rollback between them is the one case
+ * it does not bound.
  *
  * `unreadable`, in place of `moves`, when the route sends a move count that
  * is not one. A host that sends no count is taken as one from before the
@@ -239,8 +243,7 @@ export async function advertisedSystemOffer(
   } catch {
     return undefined;
   }
-  if (advertised !== identity) return undefined;
-  const releasedAt = released === null
+  const releasedAt = advertised !== identity || released === null
     ? undefined
     : parseReleaseTime(released.trim());
   const count = moves === null

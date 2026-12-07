@@ -5043,8 +5043,12 @@ export class PieceController<T = unknown> {
     // A runtime whose table of moved pattern keys holds fewer moves than the
     // origin's cannot match a module of the release to the one it succeeds
     // across a move it lacks, and a module it leaves unmatched loses its
-    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`).
-    if (offer?.moves !== undefined && offer.moves > PATTERN_KEY_MOVE_COUNT) {
+    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`). Only a
+    // change of identity records succession.
+    if (
+      candidateRef.identity !== previousRef.identity &&
+      offer?.moves !== undefined && offer.moves > PATTERN_KEY_MOVE_COUNT
+    ) {
       const detail = `the origin knows ${offer.moves} pattern moves and ` +
         `this runtime ${PATTERN_KEY_MOVE_COUNT}; a runtime that knows them ` +
         "has to adopt its release";

@@ -2444,6 +2444,41 @@ describe("piece source lifecycle", () => {
       });
     });
 
+    it("is refused, and recorded unapplied, when the origin states more moves than this runtime's beside another identity, as a deploy after the candidate was fetched leaves it", async () => {
+      // The table only grows from one release to the next, so the count a
+      // later release states bounds the one that served the candidate.
+
+      const origin = "system:moves-redeployed.tsx";
+      const route = "/api/patterns/moves-redeployed.tsx";
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await repointTo(
+        piece,
+        origin,
+        route,
+        versionProgram("origin-v1"),
+        earlier,
+      );
+      await offer(route, versionProgram("origin-v2"), later);
+      webIdentities[route] = "an-identity-the-candidate-does-not-have";
+      webMoves[route] = String(PATTERN_KEY_MOVE_COUNT + 1);
+      const detail =
+        `the origin knows ${
+          PATTERN_KEY_MOVE_COUNT + 1
+        } pattern moves and this runtime ${PATTERN_KEY_MOVE_COUNT}; a ` +
+        "runtime that knows them has to adopt its release";
+
+      await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+        detail,
+      );
+
+      expect(await piece.result.get(["version"])).toBe("origin-v1");
+      expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+        outcome: "unapplied",
+        origin,
+        detail,
+      });
+    });
+
     it("is applied when the origin's table of moved pattern keys records as many moves as this runtime's", async () => {
       const origin = "system:moves-even.tsx";
       const route = "/api/patterns/moves-even.tsx";

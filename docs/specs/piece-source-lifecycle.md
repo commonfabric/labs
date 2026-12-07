@@ -967,7 +967,12 @@ does, and the commit checks again that the candidate is still the later
 release. A step to a release whose deployment states more pattern moves than
 this runtime's table records is refused, and taking the active origin's offer
 records it unapplied, as the automatic update does
-([pattern-updates.md](pattern-imports/pattern-updates.md)). One whose
+([pattern-updates.md](pattern-imports/pattern-updates.md)). The count is the
+deployment's, whatever identity it advertises beside it: its table only grows
+from one release to the next, so a count stated after the candidate was fetched
+bounds the release that served it, even where a deploy in between leaves the
+route advertising another identity. A step that keeps the identity records no
+succession and is not refused on the count. One whose
 deployment states a move count that is not a count is refused as an origin
 that cannot be reached is, and taking the active origin's offer records it
 unreachable.
