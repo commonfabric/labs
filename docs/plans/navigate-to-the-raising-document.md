@@ -135,10 +135,14 @@ the navigation. An `eventId` is unique only among one stream's entries
 (space and document) and the `eventId`, a `RootEventRef`, and the worker's
 table is keyed by that pair. Two streams that hold equal ids cannot
 overwrite each other's entry. The table records only ids the worker mints
-itself for a client's send (`mintEventId`, a fresh random UUID per send),
-never a caller-supplied one, so a pair can recur only as a retry of that same
-send from that same client. Compaction below the stream's dedupe horizon
-therefore cannot hand an entry to another client.
+itself for a client's send (`mintEventId`, a fresh random UUID per send).
+A client's send cannot carry a caller-supplied id: neither `CellSend` nor
+`CellSendReviewed` has the field, and the reconciler never sets it. Caller
+ids come from ingress callers such as the CLI and an agent's invocation, which
+have no attached document and go to the owner by the rule. So a pair can
+recur only as a retry of that same send from that same client, and
+compaction below the stream's dedupe horizon cannot hand an entry to another
+client.
 
 Being accepted into a serving wave does not make an intent final: settlement
 can still withdraw it. The worker's record for the root event therefore has
@@ -205,6 +209,8 @@ that.
 - A navigation from an LLM tool call, which runs outside any handler frame
   (`llm-dialog.ts`).
 - A navigation from a timer or any other sessionless chain.
+- A navigation from an event an ingress caller sent with its own delivery id,
+  such as the CLI or an agent invocation. No document raised it.
 
 ## Approaches ruled out
 
