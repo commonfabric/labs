@@ -13,6 +13,7 @@ import { stub } from "@std/testing/mock";
 import { Identity } from "@commonfabric/identity";
 import type { MemorySpace } from "@commonfabric/memory/interface";
 import { StandaloneMemoryServer } from "@commonfabric/memory/v2/standalone";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import {
   afterEach,
@@ -32,6 +33,13 @@ import {
 } from "../src/storage/v2-remote-session.ts";
 import { type SessionFactory, StorageManager } from "../src/storage/v2.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
+
+// This file runs on the real clock because its factory cases use real
+// WebSockets. Auto-advance treats a handshake in flight as idle time and jumps
+// past the transport's bounds on a silent socket, so the transport dials a
+// second socket beside one that was about to open, and then abandons both.
+// The cases wait on the factory's reports.
+useRealClock();
 
 const user = await Identity.fromPassphrase("connection-restored user");
 const SPACES = [

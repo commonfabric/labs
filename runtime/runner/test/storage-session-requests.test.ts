@@ -18,6 +18,7 @@ import {
 import * as Engine from "@commonfabric/memory/v2/engine";
 import type { PatternLifecycleCall } from "@commonfabric/memory/v2/server";
 import { StandaloneMemoryServer } from "@commonfabric/memory/v2/standalone";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 import {
   afterEach,
   beforeEach,
@@ -27,6 +28,13 @@ import {
 
 import { StorageManager } from "../src/storage/v2.ts";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
+
+// This file runs on the real clock because it uses real WebSockets.
+// Auto-advance treats a handshake in flight as idle time and jumps past the
+// transport's bounds on a silent socket, so the transport dials a second
+// socket beside one that was about to open, and then abandons both. The
+// tests wait on round trips.
+useRealClock();
 
 const INVITE_HOST = "https://invites.example";
 

@@ -45,6 +45,20 @@ const countKey = (backstop: SilentBackstop): string =>
 // package task starts no parallel run. So exactly one suite's before/after
 // window is ever open, and a firing during it is that suite's.
 const firedTotals = new Map<string, number>();
+
+// The backstops a test file has said it fires on purpose, keyed as
+// `firedTotals` is. Deno runs each test file in a realm of its own, so a
+// file's entries reach no other file.
+const expected = new Set<string>();
+
+/**
+ * Exempts this test file from the guard for one backstop, named by its logger
+ * and key. For a file whose subject is the backstop itself, which fires it by
+ * moving the clock; call it as the file loads.
+ */
+export function expectSilentBackstop(logger: string, key: string): void {
+  expected.add(`${logger}\0${key}`);
+}
 const wrappedLoggers = new WeakSet<object>();
 
 /** A logger as the guard uses it: something whose `warn(key, …)` it can wrap. */
@@ -113,7 +127,10 @@ export function readBackstopFirings(
   return firings;
 }
 
-/** The backstops whose firing total rose between two readings. */
+/**
+ * The backstops whose firing total rose between two readings, leaving out
+ * any the file exempted with `expectSilentBackstop()`.
+ */
 export function firedBackstops(
   backstops: readonly SilentBackstop[],
   before: ReadonlyMap<string, number>,
@@ -122,6 +139,7 @@ export function firedBackstops(
   const fired: FiredBackstop[] = [];
   for (const backstop of backstops) {
     const key = countKey(backstop);
+    if (expected.has(key)) continue;
     const delta = (after.get(key) ?? 0) - (before.get(key) ?? 0);
     if (delta > 0) fired.push({ backstop, fired: delta });
   }

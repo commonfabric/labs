@@ -42,13 +42,44 @@ A](routed-mode-a.md) step 4):
   the genesis ACL, and the durable session as the user — runs over that one
   connection, as three sessions of two principals.
 
-Either way, the factory has no more than six of its sockets to a host opening
-at a time (`MEMORY_DIALS_PER_HOST`): a dial, the first or a reconnect, waits
-until one of those has opened, closed or failed. With a connection per space
-the factory would otherwise hand the platform's WebSocket a dial for every
-space at once. A handshake that never answers keeps its place until its
-transport closes, since nothing times one out, so six such handshakes in
-flight hold up every later dial to their host.
+Either way, the factory starts no more than six dials to a host at a time
+(`MEMORY_DIALS_PER_HOST`): a dial, the first or a reconnect, waits until one
+of those has opened, closed or failed, or has been opening for 20 seconds.
+With a connection per space the factory would otherwise hand the platform's
+WebSocket a dial for every space at once. Six sockets that never open
+therefore hold up later dials to their host for 20 seconds, not for good, and
+the sockets opening to a host can then number more than six.
+
+A socket that goes silent raises no event, so the transport times the two
+waits of a fresh socket that nothing else ends: from its dial to its opening,
+and from the first frame written to it, the client's `hello`, to the first
+frame it delivers. Time a dial spends waiting its turn does not count.
+
+- After 20 seconds of either wait (`MEMORY_SOCKET_SILENCE_MS`), the transport
+  dials a second socket beside the first and keeps the first. A network that
+  delays a packet for longer than that is slow, and its handshake completes
+  if left alone, so the two race. Before either has opened, the transport
+  keeps the first to open. Once one has opened, the second is sent the
+  `hello` the first was sent, and the transport keeps the first to answer.
+  It closes the other. The memory client sees one connection throughout. A
+  second socket that fails is replaced after 20 seconds more. A first socket that
+  closes or fails before it has answered leaves the second to carry the dial,
+  and the second is sent the `hello` if the first had opened.
+- After five minutes of either wait (`MEMORY_SOCKET_ABANDON_MS`), the
+  transport abandons both sockets as it does one that failed, and the memory
+  client dials again after its reconnect backoff. This ends a dial whose
+  sockets the platform never finishes, and it is what lets a first connection
+  to a silent host fail. A network whose handshake takes longer than that
+  never connects.
+
+A server therefore can receive the same `hello` on two sockets from one
+client, and answers both; the client closes the one it does not keep.
+
+Two silences stay untimed. A session's restore after `hello.ok` waits for
+its answer however long that takes. And a socket that completed its handshake
+and whose peer then goes away without closing it reads as open until a write
+on it fails; only the Deno socket backend detects that sooner, through TCP
+keepalive.
 
 Per space, a connection of its own costs a TCP and TLS handshake, a `hello`
 exchange, a compression channel, and a toolshed socket, and a client with
@@ -60,10 +91,14 @@ dialed again after the memory client's reconnect backoff, up to five handshakes
 in all (`MEMORY_FIRST_HANDSHAKE_ATTEMPTS`), so a refused dial or a brief loss
 of the network still gets its session mounted. Each of those dials takes its
 turn among the host's dials like any other, and a failed one gives up its place
-as its socket closes or fails. When all five fail, the factory's
+as its socket closes or fails, or once it has been opening for 20 seconds.
+When all five fail, the factory's
 create fails with an error naming the address, the attempts and the last
 failure, and the space's session error reports it from then on: loads of the
-space fail with it rather than wait for a session nothing is opening.
+space fail with it rather than wait for a session nothing is opening. Against
+a host that refuses, the five take under half a second; against one that
+neither refuses nor answers, and whose dials the platform does not fail
+either, five times `MEMORY_SOCKET_ABANDON_MS`.
 
 ## 2. Goals and non-goals
 
