@@ -1,19 +1,28 @@
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import {
   FrameReader,
   MAX_FRAME_BYTES,
   readDelivery,
   relayAddress,
 } from "@commonfabric/github-webhooks/relay";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const ENCODER = new TextEncoder();
 
-/** The request a webhook delivery of `event` carrying `body` arrives as. */
-function request(event: string, body: string, type = "application/json") {
+/**
+ * The request a webhook delivery of `event` carrying `body` arrives as, with
+ * `id` as its delivery ID when given.
+ */
+function request(
+  event: string,
+  body: string,
+  type = "application/json",
+  id?: string,
+) {
+  const delivery = id === undefined ? "" : `X-GitHub-Delivery: ${id}\r\n`;
   return ENCODER.encode(
     "POST /webhook HTTP/1.1\r\n" +
-      `x-GitHub-Event: ${event}\r\nContent-Type: ${type}\r\n\r\n${body}`,
+      `x-GitHub-Event: ${event}\r\n${delivery}Content-Type: ${type}\r\n\r\n${body}`,
   );
 }
 
@@ -77,6 +86,29 @@ describe("relay", () => {
           request("issues", body, "application/x-www-form-urlencoded"),
         ))),
       ).toEqual({ delivery: { event: "issues", payload: { ref: "y" } } });
+    });
+
+    it("returns when GitHub made a delivery whose ID is a time-based UUID, and no time for another ID", async () => {
+      const read = async (id?: string) =>
+        (await readDelivery(
+          readerOf(frameOf(request("ping", "{}", undefined, id))),
+        ))?.delivery;
+
+      expect(await read("C8238122-ee4c-11f1-8a3f-0242ac120002")).toEqual({
+        event: "ping",
+        payload: {},
+        made: Date.parse("2026-12-02T12:34:56.789Z"),
+      });
+      for (
+        const id of [
+          undefined,
+          "c8238122-ee4c-41f1-8a3f-0242ac120002",
+          "c8238122-ee4c-11f1-ca3f-0242ac120002",
+          "not a uuid",
+        ]
+      ) {
+        expect(await read(id)).toEqual({ event: "ping", payload: {} });
+      }
     });
 
     it("says why a frame carries no delivery", async () => {

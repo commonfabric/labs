@@ -31,6 +31,7 @@ import {
   type SandboxRuntimeSelection,
   type UnnamedSandboxRuntime,
 } from "./sandbox/runtime-selection.ts";
+import { requireHiddenMountNames } from "./sandbox/hidden-names.ts";
 import type { SandboxAdditionalMountConfig } from "./sandbox/types.ts";
 
 export type CfHarnessHostMountMode = "readonly" | "writable";
@@ -40,6 +41,12 @@ export interface CfHarnessHostMountConfig {
   hostPath: string;
   sandboxPath: string;
   mode: CfHarnessHostMountMode;
+  /**
+   * Names in the mount's root the sandbox does not see, such as `.git`; one
+   * `hide=<name>` field each. Absent when there are none. The sandbox's own
+   * description says what hiding does (`SandboxHostBindAdditionalMountConfig`).
+   */
+  hidden?: readonly string[];
 }
 
 const HOST_MOUNT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -50,24 +57,29 @@ const HOST_MOUNT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
  * the comma-separated, whitespace-trimmed grammar.
  */
 export const formatHostMountSpec = (
-  mount: Record<keyof CfHarnessHostMountConfig, string>,
+  mount: {
+    name: string;
+    hostPath: string;
+    sandboxPath: string;
+    mode: string;
+    hidden?: readonly string[];
+  },
 ): string => {
-  const fields = {
-    name: mount.name,
-    source: mount.hostPath,
-    target: mount.sandboxPath,
-    mode: mount.mode,
-  };
-  for (const value of Object.values(fields)) {
+  const fields: Array<[string, string]> = [
+    ["name", mount.name],
+    ["source", mount.hostPath],
+    ["target", mount.sandboxPath],
+    ["mode", mount.mode],
+    ...(mount.hidden ?? []).map((name): [string, string] => ["hide", name]),
+  ];
+  for (const [, value] of fields) {
     if (value.includes(",") || value.trim() !== value) {
       throw new Error(
         "--host-mount fields must not contain commas or surrounding whitespace",
       );
     }
   }
-  return Object.entries(fields).map(([key, value]) => `${key}=${value}`).join(
-    ",",
-  );
+  return fields.map(([key, value]) => `${key}=${value}`).join(",");
 };
 
 const normalizeSandboxMountPath = (path: string, label: string): string => {
@@ -80,10 +92,16 @@ const normalizeSandboxMountPath = (path: string, label: string): string => {
     : normalized;
 };
 
-const HOST_MOUNT_FIELDS = new Set(["name", "source", "target", "mode"]);
+const HOST_MOUNT_FIELDS = new Set(["name", "source", "target", "mode", "hide"]);
 
-const parseHostMountSpecParts = (spec: string): Record<string, string> => {
+/** The one field a spec may repeat: each names a path the mount hides. */
+const HOST_MOUNT_HIDE_FIELD = "hide";
+
+const parseHostMountSpecParts = (
+  spec: string,
+): { parts: Record<string, string>; hidden: string[] } => {
   const parts: Record<string, string> = {};
+  const hidden: string[] = [];
   for (const segment of spec.split(",")) {
     const trimmed = segment.trim();
     if (trimmed.length === 0) {
@@ -100,21 +118,25 @@ const parseHostMountSpecParts = (spec: string): Record<string, string> => {
     if (key.length === 0 || value.length === 0) {
       throw new Error("--host-mount fields require non-empty keys and values");
     }
-    if (parts[key] !== undefined) {
-      throw new Error(`--host-mount field repeated: ${key}`);
-    }
     // Reject unknown keys rather than ignoring them. A typo like `mdoe=writable`
     // would otherwise fall through to the readonly default and provision a
     // mount the caller believes is writable — a silent capability difference,
     // which is the failure mode this whole module exists to stop.
     if (!HOST_MOUNT_FIELDS.has(key)) {
       throw new Error(
-        `--host-mount field unknown: ${key} (expected name, source, target, or mode)`,
+        `--host-mount field unknown: ${key} (expected name, source, target, mode, or hide)`,
       );
+    }
+    if (key === HOST_MOUNT_HIDE_FIELD) {
+      hidden.push(value);
+      continue;
+    }
+    if (parts[key] !== undefined) {
+      throw new Error(`--host-mount field repeated: ${key}`);
     }
     parts[key] = value;
   }
-  return parts;
+  return { parts, hidden };
 };
 
 const realPathIfDirectory = async (
@@ -147,7 +169,7 @@ const parseHostMountSpec = async (
   if (spec.trim().length === 0) {
     throw new Error("--host-mount requires a non-empty spec");
   }
-  const parts = parseHostMountSpecParts(spec);
+  const { parts, hidden } = parseHostMountSpecParts(spec);
   const name = parts.name;
   const source = parts.source;
   const target = parts.target;
@@ -163,6 +185,7 @@ const parseHostMountSpec = async (
   if (mode !== "readonly" && mode !== "writable") {
     throw new Error("--host-mount mode must be readonly or writable");
   }
+  requireHiddenMountNames(`--host-mount ${name}`, hidden);
   return {
     name,
     hostPath: await realPathIfDirectory(
@@ -171,6 +194,7 @@ const parseHostMountSpec = async (
     ),
     sandboxPath: normalizeSandboxMountPath(target, "--host-mount target"),
     mode,
+    ...(hidden.length > 0 ? { hidden } : {}),
   };
 };
 
@@ -273,4 +297,5 @@ export const hostMountsToAdditionalMounts = (
     hostPath: mount.hostPath,
     sandboxPath: mount.sandboxPath,
     readOnly: mount.mode === "readonly",
+    ...(mount.hidden !== undefined ? { hidden: mount.hidden } : {}),
   }));

@@ -9,13 +9,18 @@
 
 import { CFC_ATOM_TYPE, type CfcAtom } from "@commonfabric/api/cfc";
 import { uniqueCfcAtoms } from "@commonfabric/memory/v2/cfc-clause-identity";
+import { clauseAlternatives } from "@commonfabric/memory/v2/cfc-release-authority";
 import type {
   CfcConfClause,
   CfcLabelView,
   IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { defaultDisplayCeiling } from "@commonfabric/runner/cfc/default-display-ceiling";
-import { CFC_LABEL_READ_FAILED_ATOM } from "@commonfabric/runner/cfc/observation";
+import {
+  atomsOutsideCeiling,
+  CFC_LABEL_READ_FAILED_ATOM,
+  clauseBearsReadFailedMarker,
+} from "@commonfabric/runner/cfc/observation";
 import { readConsumesEntry } from "@commonfabric/runner/cfc/observation-classes";
 import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -114,19 +119,103 @@ export function integrityLabels(labelView: CfcLabelView): readonly CfcAtom[] {
   );
 }
 
+/**
+ * Whether `policy` admits `confidentiality`, fitted by clause subsumption
+ * (spec §8.10.3, `atomsOutsideCeiling`): a clause of alternatives fits when
+ * one of its alternatives sits under the ceiling, so `anyOf(User(p), X)` fits
+ * a ceiling naming `p`. Each clause still outside the ceiling gets a
+ * last-chance check, as every clause does under no ceiling at all: the
+ * read-failure marker, in either its plain or its committed form, is
+ * ungrantable, and author
+ * declassification and the caveat-kind allowance admit only bare atoms, which
+ * a clause of alternatives never matches, except that declassifying one
+ * alternative releases the clause. A render fits a label by this once the
+ * exchange rules have resolved it, and a display no authored policy covers
+ * fits a label by it as stored.
+ */
+export function confidentialityFitsPolicy(
+  confidentiality: readonly CfcConfClause[],
+  policy: RenderPolicy,
+): boolean {
+  // With no ceiling every clause gets the last-chance check, so that the
+  // read-failure marker is refused there too.
+  const offending = policy.maxConfidentiality === undefined
+    ? confidentiality
+    : atomsOutsideCeiling(confidentiality, policy.maxConfidentiality);
+  for (const clause of offending) {
+    if (clauseBearsReadFailedMarker(clause)) {
+      return false;
+    }
+    if (
+      policy.declassifyConfidentiality.some((declassified) =>
+        deepEqual(declassified, clause) ||
+        clauseAlternatives(clause).some((alternative) =>
+          deepEqual(declassified, alternative)
+        )
+      )
+    ) {
+      continue;
+    }
+    if (canRenderConfidentialityAtom(clause, policy)) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/**
+ * The audience of a Shelf that shows each viewer their own: the atoms of
+ * `ceiling` that name one person, `User(<principal>)`. The ceiling's other
+ * entries for the acting user are left out, since a personal space can have
+ * readers besides its owner and a bare DID is not a principal atom. A ceiling
+ * naming no one gives the empty audience, under which only markup renders.
+ */
+export function viewerAudienceOf(
+  ceiling: readonly CfcConfClause[] | undefined,
+): readonly CfcConfClause[] {
+  return (ceiling ?? []).filter((atom) =>
+    isObjectOrArray(atom) && "type" in atom &&
+    atom.type === CFC_ATOM_TYPE.User && "subject" in atom &&
+    typeof atom.subject === "string"
+  );
+}
+
+/**
+ * Whether `confidentiality` admits no reader outside `audience`: one of its
+ * clauses has every alternative in the audience. A label's readers have to
+ * satisfy every clause, so one such clause bounds them. The test is
+ * sufficient and not necessary, and it is made on the clauses as given, so a
+ * caller that wants who can read a stored value passes its label as stored
+ * and not as an exchange rule rewrote it for one viewer. No clause at all
+ * admits everyone.
+ */
+export function confidentialityWithinAudience(
+  confidentiality: readonly CfcConfClause[],
+  audience: readonly CfcConfClause[],
+): boolean {
+  return confidentiality.some((clause) => {
+    const alternatives = clauseAlternatives(clause);
+    return alternatives.length > 0 &&
+      alternatives.every((alternative) =>
+        audience.some((member) => deepEqual(member, alternative))
+      );
+  });
+}
+
 /** Whether a value with a label may be shown on a display. */
 export type LabelDisplayFit = (label: IFCLabel) => boolean;
 
 /**
  * The fit of a display that no authored policy covers, whose audience is
  * `owner` (§8.10.6): a label fits the default display ceiling built for
- * that audience, atom by atom, without the exchange rules that would admit
- * a space the owner reads, so it is never wider than a render's. A clause
- * of alternatives fits only as a whole, as an atom of the ceiling, not as
- * one of its alternatives would, so such a clause naming the owner among
- * others is withheld where a render with a resolver could show it. With no
- * owner, only a label naming no one fits, which any display may show. A
- * label too malformed to fit at all does not fit.
+ * that audience by clause subsumption ({@link confidentialityFitsPolicy}), so
+ * a clause of alternatives fits when one of them names the owner. It runs no
+ * exchange rule, so a space the owner reads is not admitted, and the fit is
+ * never wider than a render's, which runs those rules first. A clause with an
+ * alternative that is the read-failure marker never fits. With no owner,
+ * only a label naming no one fits, which any display may show. A label too
+ * malformed to fit at all does not fit.
  */
 export function defaultDisplayFit(owner?: string): LabelDisplayFit {
   const policy = rootRenderPolicyFor(
@@ -137,9 +226,7 @@ export function defaultDisplayFit(owner?: string): LabelDisplayFit {
   return (label) => {
     try {
       return policy !== undefined &&
-        (label.confidentiality ?? []).every((atom) =>
-          atomRenderableUnderPolicy(atom, policy)
-        );
+        confidentialityFitsPolicy(label.confidentiality ?? [], policy);
     } catch {
       return false;
     }

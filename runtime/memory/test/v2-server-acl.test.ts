@@ -11,7 +11,6 @@
 
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
-import { describe, it } from "@std/testing/bdd";
 
 import { Database } from "@db/sqlite";
 
@@ -20,7 +19,13 @@ import { readGenesisRoot, readSpaceKind } from "../v2/genesis-root.ts";
 import { getSlowQueries, Server, SessionRegistry } from "../v2/server.ts";
 import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import { sameAcl } from "../acl.ts";
-import { SpaceInviteError } from "../space-invites.ts";
+import {
+  createInviteCredentials,
+  inviteCodeVerifier,
+  SPACE_INVITES_REVISION_DOC_ID,
+  SpaceInviteError,
+} from "../space-invites.ts";
+import { executeInvite } from "../v2/invites.ts";
 import {
   encodeMemoryBoundary,
   getMemoryProtocolFlags,
@@ -36,6 +41,7 @@ import {
   type SessionOpenResult,
   type SessionSync,
 } from "../v2.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 const HELLO_FLAGS = getMemoryProtocolFlags();
 const HELLO = {
@@ -281,7 +287,76 @@ const deleteElsewhere = async (
   }
 };
 
+/**
+ * Makes an invitation to `space` as `issuer`, an owner of it, in `engine`'s
+ * store. It is never redeemed, so its verifier need only be one: these tests'
+ * spaces are not DIDs a verifier can be made for.
+ */
+const inviteAs = (
+  engine: Engine.Engine,
+  space: string,
+  issuer: string,
+): void => {
+  const host = "https://acl-invites.test";
+  const credentials = createInviteCredentials();
+  executeInvite(engine, {
+    host,
+    space,
+    principal: issuer,
+    now: Date.now(),
+    operation: "create",
+    body: {
+      inviteId: credentials.inviteId,
+      codeVerifier: inviteCodeVerifier({
+        host,
+        space: "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
+        ...credentials,
+      }),
+      access: "READ",
+      ttlSeconds: 60,
+    },
+  });
+};
+
 describe("v2-server-acl", () => {
+  describe("the `accessListsEnforced` session-open field", () => {
+    for (
+      const [mode, enforced] of [
+        ["enforce", true],
+        ["observe", undefined],
+        ["off", undefined],
+        [undefined, undefined],
+      ] as const
+    ) {
+      it(
+        `is ${
+          enforced ?? "absent"
+        } in a \`session.open\` result from a server ${
+          mode === undefined ? "given no access-list policy" : `in ${mode} mode`
+        }`,
+        async () => {
+          const server = createAclServer(
+            `memory://acl-reported-${mode ?? "none"}`,
+            mode === undefined ? undefined : { mode },
+          );
+          try {
+            const harness = await connect(server);
+            const opened = await openSession(
+              harness,
+              "did:key:z6Mk-acl-reported",
+              ALICE,
+            );
+            expectExists(opened.ok);
+
+            expect(opened.ok.accessListsEnforced).toBe(enforced);
+          } finally {
+            await server.close();
+          }
+        },
+      );
+    }
+  });
+
   describe("`enforce` mode", () => {
     it("leaves a new space unclaimed by an ordinary opener and returns `AuthorizationError` for their write", async () => {
       const server = createAclServer("memory://acl-enforce-stranger", {
@@ -2433,7 +2508,6 @@ describe("v2-server-acl", () => {
         );
         const readStarted = Promise.withResolvers<void>();
         const resumeRead = Promise.withResolvers<void>();
-        let opens = 0;
         // The held read also counts as slow: the clock moves 250 ms while it
         // waits, so its slow-query entry says what the caller was told.
         const realNow = performance.now.bind(performance);
@@ -2442,11 +2516,10 @@ describe("v2-server-acl", () => {
         server.accessForTestingOnly.engineOpener = async (
           requestedSpace,
           open,
+          purpose,
         ) => {
-          // The first open authorizes the request; the second opens the cell
-          // database for I/O. Hold that read so revocation occurs after initial
-          // admission and before the final authorization check.
-          if (++opens === 2) {
+          // Hold the cell read between admission and the final access check.
+          if (purpose === "sqlite-read") {
             nowOffsetMs += 250;
             readStarted.resolve();
             await resumeRead.promise;
@@ -2462,6 +2535,13 @@ describe("v2-server-acl", () => {
           sql: "SELECT 1",
           reader: { principal: BOB },
         });
+        // A publication turn opens the engine while it holds the space's
+        // publication lock. The hook lets that open through, so the
+        // revocation below, which waits for the same lock, can proceed.
+        const publishing = server.accessForTestingOnly.withSpacePublicationLock(
+          space,
+          () => server.engineForSpace(space),
+        );
         await readStarted.promise;
         let revoked;
         try {
@@ -2482,6 +2562,7 @@ describe("v2-server-acl", () => {
         } finally {
           performance.now = realNow;
         }
+        await publishing;
         const slowRead = getSlowQueries().find((slow) =>
           slow.space === space && slow.operation === "sqlite.query"
         );
@@ -3879,6 +3960,70 @@ describe("v2-server-acl", () => {
       }
     });
 
+    it("retires, in the transaction of the change, the invitations of an issuer the change leaves without `OWNER`", async () => {
+      const server = await servedAclServer("retire", "enforce", {
+        e1: ALICE,
+        e2: ALICE,
+        e3: ALICE,
+      });
+      try {
+        await server.commitServedAclChange({
+          ...served(ALICE, "e1", { [BOB]: "OWNER" }),
+          ...envelope(1),
+        });
+        const engine = await server.engineForSpace(space);
+        inviteAs(engine, space, BOB);
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const demotion = {
+          ...served(ALICE, "e2", { [BOB]: "WRITE" }),
+          ...envelope(2),
+        };
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // Where the retirement cannot be written, the list does not change.
+        engine.database.exec(
+          "CREATE TRIGGER retirement_fails BEFORE DELETE ON space_invites " +
+            "BEGIN SELECT RAISE(ABORT, 'the retirement cannot be written'); END;",
+        );
+        await expect(server.commitServedAclChange(demotion)).rejects.toThrow(
+          "the retirement cannot be written",
+        );
+        expect((await server.readDocument(space, `of:${space}`))?.value)
+          .toEqual({ [ALICE]: "OWNER", [BOB]: "OWNER" });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+        engine.database.exec("DROP TRIGGER retirement_fails");
+
+        // A change that takes `OWNER` from no one retires nothing.
+        await server.commitServedAclChange({
+          ...served(ALICE, "e3", { [CAROL]: "READ" }),
+          ...envelope(2),
+        });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // The retirement is told of, as the change itself is.
+        const told: string[] = [];
+        const unwatch = server.watchAdmittedCommits((notice) => {
+          if (notice.space !== space) return;
+          for (const { id } of notice.writes) told.push(id);
+        });
+        expect(
+          await server.commitServedAclChange({ ...demotion, ...envelope(3) }),
+        ).toMatchObject({ admitted: true });
+        unwatch();
+        expect(told.sort()).toEqual(
+          [SPACE_INVITES_REVISION_DOC_ID, `of:${space}`].sort(),
+        );
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
+      } finally {
+        await server.close();
+      }
+    });
+
     it("refuses a `WRITE` member's change, as a transact of the same list from that member is refused", async () => {
       const server = await servedAclServer("write-member", "enforce", {
         e1: BOB,
@@ -4330,6 +4475,68 @@ describe("v2-server-acl", () => {
             message.type === "session/admissible"
           ),
         ).toEqual([{ type: "session/admissible", space, principal: BOB }]);
+      } finally {
+        await server.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("retires the invitations of an issuer another connection demoted, when this server follows the change", async () => {
+      const directory = await Deno.makeTempDir({
+        prefix: "memory-acl-foreign-demotion-",
+      });
+      const store = toFileUrl(`${directory}/`);
+      const space = "did:key:z6Mk-acl-space-foreign-demotion";
+      const server = createAclServer(store, { mode: "enforce" });
+      try {
+        await initializeSpaceAcl(server, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "OWNER",
+        });
+        const engine = await server.engineForSpace(space);
+        inviteAs(engine, space, BOB);
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const bob = await connect(server);
+        const bobSession = await openSession(bob, space, BOB);
+        expectExists(bobSession.ok);
+        // Admitted, and the grant is now the cached decision for Bob.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 1 },
+            1,
+          )).ok,
+        );
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // A process that does not retire demotes Bob, who may still write.
+        await writeAclElsewhere(store, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "WRITE",
+        });
+        // Bob's next write finds the list changed; the space's next refresh
+        // follows the change, and retires what Bob can no longer honor.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 2 },
+            2,
+          )).ok,
+        );
+        await server.flushSessions();
+
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
       } finally {
         await server.close();
         await Deno.remove(directory, { recursive: true });
@@ -4815,6 +5022,111 @@ describe("v2-server-acl", () => {
           }
         },
       );
+    });
+
+    it("refuses its sole OWNER's deletion whose write transaction finds a member another connection added after the server checked the deletion", async () => {
+      const directory = await Deno.makeTempDir({
+        prefix: "memory-acl-deleted-member-added-",
+      });
+      const store = toFileUrl(`${directory}/`);
+      const space = "did:key:z6Mk-acl-deleted-member-added";
+      const server = new Server({
+        store,
+        subscriptionRefreshDelayMs: 0,
+        authorizeSessionOpen: (message) => {
+          const iss = message.invocation?.iss;
+          return typeof iss === "string" ? iss : undefined;
+        },
+        sessionOpenAuth: { audience: TEST_AUDIENCE },
+        acl: { mode: "enforce", serviceDids: [SERVICE] },
+        ownsSpace: (target) => target === space,
+      });
+      const members = { [ALICE]: "OWNER", [BOB]: "READ" };
+      // A routed session's authority is asked again once the transact has
+      // opened the engine and checked the deletion, ahead of its write
+      // transaction: the member lands through the other connection then.
+      let engineOpened = false;
+      let landed = false;
+      let other: Engine.Engine | undefined;
+      const messages: ServerMessage[] = [];
+      const connection = server.connectRouted(
+        (message) => messages.push(message),
+        (target) => {
+          if (engineOpened && !landed && other !== undefined) {
+            landed = true;
+            Engine.applyCommit(other, {
+              sessionId: "invite-service",
+              space,
+              commitClass: "system",
+              commit: {
+                localSeq: Engine.serverSeq(other) + 1,
+                reads: { confirmed: [], pending: [] },
+                operations: [{
+                  op: "set",
+                  id: `of:${space}`,
+                  value: { value: members },
+                }],
+              },
+            });
+          }
+          return target === space;
+        },
+      );
+      try {
+        await initializeSpaceAcl(server, space, { [ALICE]: "OWNER" });
+        await connection.receive(encodeMemoryBoundary(HELLO));
+        shiftMessage(messages);
+        connection.admitRoutedPrincipal(ALICE, server.nowSeconds() + 600);
+        await connection.receive(encodeMemoryBoundary({
+          type: "session.open",
+          requestId: nextRequestId("routed-open"),
+          space,
+          principal: ALICE,
+          session: {},
+        }));
+        const opened = nextResponse<SessionOpenResult>(messages);
+        expectExists(opened.ok);
+        other = await Engine.open({
+          url: resolveSpaceStoreUrl(store, space as `did:${string}:${string}`),
+        });
+        server.accessForTestingOnly.engineOpener = (requested, open) => {
+          if (requested === space) engineOpened = true;
+          return open(requested);
+        };
+
+        await connection.receive(encodeMemoryBoundary({
+          type: "transact",
+          requestId: nextRequestId("delete"),
+          space,
+          sessionId: opened.ok.sessionId,
+          commit: {
+            localSeq: 1,
+            reads: { confirmed: [], pending: [] },
+            operations: [{
+              op: "set",
+              id: `of:${space}`,
+              value: { value: { deleted: { by: ALICE } } },
+            }],
+          },
+        }));
+
+        expect(landed).toBe(true);
+        expect(nextResponse<unknown>(messages).error).toEqual({
+          name: "AuthorizationError",
+          message: `Only the sole member of ${space} may delete it`,
+        });
+        expect(
+          Engine.read(await server.engineForSpace(space), {
+            id: `of:${space}`,
+          })?.value,
+        ).toEqual(members);
+      } finally {
+        server.accessForTestingOnly.engineOpener = undefined;
+        if (other !== undefined) Engine.close(other);
+        connection.close();
+        await server.close();
+        await Deno.remove(directory, { recursive: true });
+      }
     });
 
     /** A transact by `harness`'s session writing `value` as the ACL. */

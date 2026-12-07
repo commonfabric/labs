@@ -1,10 +1,10 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import {
   type EffectIntentEntry,
   SERVER_EXECUTION_EFFECTS_DOC_ID,
   type SessionEffectsDocValue,
 } from "@commonfabric/memory/v2";
+import { describe, it } from "@commonfabric/test-support/test";
 import { EffectsChannel } from "../../src/speculation/effects-channel.ts";
 import type {
   IStorageNotification,
@@ -56,7 +56,7 @@ const channelHarness = (
       open: (space: MemorySpace) => {
         if (openError !== undefined) throw openError;
         return {
-          sync: (id: string, _selector: unknown, scope: string) => {
+          syncWhileOpen: (id: string, _selector: unknown, scope: string) => {
             syncs.push(`${space} ${id} ${scope}`);
             return sync();
           },

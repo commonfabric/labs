@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { assert } from "@std/assert";
 import { expect } from "@std/expect";
 import { createSession, Identity } from "@commonfabric/identity";
@@ -15,6 +14,12 @@ import {
 import { ExecutorHost } from "@commonfabric/runner/executor/host";
 import { LoopbackStorageManager } from "@commonfabric/runner/executor/loopback-storage";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   createAclServer,
   genesisAcl,
@@ -588,6 +593,25 @@ export default pattern(() => {
       expect(repeated.pieceId).toBe(result.pieceId);
     });
   }
+
+  it("returns `internal`, not `forbidden`, when the space's ACL cannot be read", async () => {
+    const result = refused(
+      await processInstantiate(
+        {
+          ...deps,
+          authority: {
+            ...deps.authority,
+            readAcl: () => Promise.reject(new Error("disk unavailable")),
+          },
+        },
+        alice.did(),
+        { space, program: PROGRAM },
+      ),
+    );
+
+    expect(result.code).toBe("internal");
+    expect(host!.stats().lifecycleVerbs.runs).toBe(0);
+  });
 
   it("refuses a caller the ACL names as a reader only, and one it does not name", async () => {
     const mallorySees = refused(

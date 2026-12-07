@@ -60,6 +60,7 @@ import {
 } from "./sync.ts";
 import { redact } from "./labels.ts";
 import type { Opening, WriteOutcome, WriteRequest } from "./browser.ts";
+import type { Programs } from "./browse.ts";
 import { similarTopics } from "./similar.ts";
 import {
   type Clock,
@@ -152,11 +153,11 @@ export interface TopicsDeps {
 
   env: (name: string) => string | undefined;
 
-  /** Opens `url` in a web browser, for `browse`. */
-  openUrl: (url: string) => Promise<void>;
-
-  /** Puts `text` on the clipboard, for `browse`. */
-  copyText: (text: string) => Promise<void>;
+  /**
+   * The programs `browse` opens an address in a web browser and puts text on
+   * the clipboard with.
+   */
+  programs: Programs;
 
   /** The DID of the identity the keyfile at `path` holds, for `browse`. */
   identityDid: (path: string) => Promise<string>;
@@ -182,16 +183,21 @@ const defaultDeps: TopicsDeps = {
   write: console.log,
   warn: console.error,
   env: Deno.env.get,
-  openUrl: async (url) => {
-    const { runQuietly, systemPrograms } = await loadBrowser();
-    await runQuietly([...systemPrograms(Deno.build.os).open, url]);
-  },
-  copyText: async (text) => {
-    const { runQuietly, systemPrograms } = await loadBrowser();
-    await runQuietly(systemPrograms(Deno.build.os).copy, text);
-  },
+  programs: systemPrograms(Deno.build.os),
   identityDid,
 };
+
+/**
+ * The program that opens an address in a web browser, and the one that
+ * puts text on the clipboard, on the operating system `os`.
+ */
+export function systemPrograms(os: typeof Deno.build.os): Programs {
+  return os === "darwin"
+    ? { open: ["open"], copy: ["pbcopy"] }
+    : os === "windows"
+    ? { open: ["explorer"], copy: ["clip"] }
+    : { open: ["xdg-open"], copy: ["xclip", "-selection", "clipboard"] };
+}
 
 /**
  * Whether the deployment `board` is on publishes server execution. One that
@@ -834,17 +840,17 @@ async function step(
 }
 
 /**
- * Refreshes the copy after a write and prints the Topic it wrote to, failing
- * when `wrote` does not hold of what reads back.
+ * Refreshes the copy after a write and prints the Topic it wrote to, which
+ * `find` finds in what reads back, failing when `wrote` does not hold of it.
  */
 async function confirm(
   deps: TopicsDeps,
   board: Board,
-  reference: string,
+  find: (read: Read) => Topic | Promise<Topic>,
   wrote: (topic: Topic) => boolean | Promise<boolean>,
   done: (topic: Topic) => string,
 ): Promise<void> {
-  const topic = findTopic(await readTopics(deps, board), reference);
+  const topic = await find(await readTopics(deps, board));
   if (!await wrote(topic)) {
     throw new UnconfirmedWrite(
       `The write settled but does not read back on top/${topic.number}.`,
@@ -881,7 +887,7 @@ async function writeTopic(
       await confirm(
         deps,
         board,
-        target.number,
+        (read) => findTopic(read, target.number),
         (after) => wrote(target, after, repeated),
         () => `${done} top/${target.number}${repeated ? REPEATED : ""}.`,
       );
@@ -1102,7 +1108,7 @@ export async function newAction(
       await confirm(
         deps,
         board,
-        topic,
+        (read) => createdTopic(deps, board, read, topic),
         (created) => created.title === title.trim(),
         (created) =>
           `Created top/${created.number} (${topic})${
@@ -1111,6 +1117,36 @@ export async function newAction(
       );
     },
   );
+}
+
+/**
+ * The Topic among those `read` holds that `addTopic` answered `address` for.
+ * A board that keeps a list answers with the address it names the Topic by.
+ * One that keeps a collection names a Topic by its piece and may answer with
+ * a document that leads to it, so an address that is no Topic's is followed
+ * to its piece.
+ *
+ * @throws Error when the board has no such Topic.
+ */
+async function createdTopic(
+  deps: TopicsDeps,
+  board: Board,
+  read: Read,
+  address: string,
+): Promise<Topic> {
+  const named = lookUp(read, address);
+  if (named !== undefined) return named;
+  const { id } = referenceParts(read.apiUrl, address);
+  const answered = `of:${hashStringForEntityAddress(id)}`;
+  const source = await deps.openDocSource(board);
+  try {
+    const { resolved } = await resolvePieces(source, [answered]);
+    const piece = resolved.get(answered)?.piece;
+    return read.topics.find((topic) => topic.piece === piece) ??
+      findTopic(read, address);
+  } finally {
+    await source.close();
+  }
 }
 
 /** Runs the `comment` command. */
@@ -1260,7 +1296,7 @@ export async function mentionAction(
       await confirm(
         deps,
         board,
-        from.number,
+        (read) => findTopic(read, from.number),
         async (after) => await mentions(after) === (verb === "mention"),
         () =>
           `top/${from.number} ${verb === "mention" ? "now" : "no longer"} ` +
@@ -1539,7 +1575,7 @@ export async function main(
       const agentName = (options.agentName ?? deps.env("CF_AGENT_NAME"))
         ?.trim();
       const viewer = await deps.identityDid(board.identity);
-      const { browseBoard } = await loadBrowser();
+      const { browseBoard, programHost } = await loadBrowser();
       return await browseBoard(
         {
           ...board,
@@ -1558,8 +1594,7 @@ export async function main(
           connect: () => deps.openSession(board),
           write: (request, signer, invocation) =>
             browseWrite(deps, options, request, signer, invocation),
-          open: deps.openUrl,
-          copy: deps.copyText,
+          ...programHost(deps.programs),
         },
         { open: opened, ...(agentName ? { agentName } : {}) },
       );

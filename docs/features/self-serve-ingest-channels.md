@@ -197,9 +197,9 @@ it — and drop the real owner in the same commit — after which they pass the
 narrow predicate as a legitimate, explicit owner. Such a grant outlives the
 narrowing that stopped new ones.
 
-Minting creates a **durable capability that outlives the ACL state that
-authorized it**, so this deserves a stated precondition rather than a testing
-footnote:
+Minting creates a **durable capability that works for as long as the
+minter's `OWNER` grant stands**, however that grant was obtained, so this
+deserves a stated precondition rather than a testing footnote:
 
 > Self-serve minting is safe only on deployments where space keys are not
 > derivable from public inputs. Where they are, the mint endpoint inherits a
@@ -208,10 +208,11 @@ footnote:
 Space keys are random now, and the control plane is mounted on every
 deployment. What the footnote warns of is a planted OWNER grant on a legacy
 named space, and such a grant already carries every power over the space
-that mint confers; what mint adds is a channel that outlives the grant's
-removal, which the channel's hard expiry bounds, the space's current owner
-can end by listing and revoking foreign channels, and an operator can end
-for every channel at once with `deno task retire-ingest-channels`. A
+that mint confers; what mint adds is a channel that works whenever the
+grant stands. Removing the grant suspends the channel, and restoring the
+grant resumes it, so retiring a channel takes revoking it, which the space's
+current owner can do, and an operator can do for every channel at once with
+`deno task retire-ingest-channels`. A
 deployment that anyone outside its operators could reach while keys were
 derivable reviews its space ACLs and retires existing channels the same way.
 
@@ -241,7 +242,7 @@ concrete:
 1. The data plane carries `cors({ origin: "*" })` (`ingest.index.ts`).
    Mounting a credentialed control plane under a wildcard-CORS prefix violates a
    written invariant: "The protected routes do not expose wildcard CORS"
-   (`docs/specs/toolshed-access-control.md:31-33`).
+   (`docs/specs/toolshed-access-control.md`).
 2. `POST /api/ingest/channels` collides with `POST /api/ingest/:id` at the
    router.
 3. Data plane and control plane should not share middleware. Keep `ingest` and
@@ -249,10 +250,10 @@ concrete:
    `ingest*` pattern would silently merge them.
 
 **All verbs are POST**, including list and revoke. This is not aesthetics: the
-in-runtime signer is a hardcoded, POST-only path allowlist
-(`PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES`, `toolshed-http-auth.ts:37-41`,
-enforced at `:64-70`), so a `GET` or `DELETE` is unsignable by any in-pattern
-caller, ever. POST-only keeps the door open for a shell/pattern client later.
+in-runtime signer is a hardcoded allowlist of methods and paths
+(`PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES` in `toolshed-http-auth.ts`) that admits
+no `DELETE`, and a `GET` only where a route lists it. POST-only keeps the door
+open for a shell/pattern client later.
 
 | Verb | Purpose |
 |---|---|
@@ -274,16 +275,10 @@ answers the 401 of an unknown channel, whatever token comes with it.
 `POST /api/ingest/:id` reaches the same channel for a device whose URL names
 no space.
 
-*Correction found while testing:* not mounting `cors()` here does **not** yield
-an absent `access-control-allow-origin`. `routes/static` and `routes/shell`
-register `cors({ origin: "*" })` on `"*"` / `"/*"`, and since every router is
-mounted at `app.route("/", …)` those apply app-wide — every toolshed route,
-including the three already-protected ones, answers with
-`access-control-allow-origin: *`. What actually blocks a cross-origin POST is
-that the preflight replies `access-control-allow-methods: GET,OPTIONS`. Worth
-knowing before anyone relies on the spec's "protected routes do not expose
-wildcard CORS" as a response-header property; it is true of what those routers
-*mount*, not of what they *answer*.
+`routes/shell` registers `cors({ origin: "*" })` on `"/*"`. The app mounts it
+last, so a request that the auth middleware refuses never reaches it. A
+preflight carries no proof, so its response is a 401 with no CORS headers, which
+blocks the cross-origin request.
 
 `bodyLimit` (a few KB) mounts **before** the auth middleware: signature
 verification buffers the whole body (`toolshed-http-auth.ts:118-124`) *before*
@@ -469,8 +464,8 @@ two case-variant DIDs open the same engine while deriving different channel ids.
 `installId` stays constrained by `isValidSegment` (`ingest.utils.ts:38-41`).
 Under self-serve it becomes caller-supplied and lands in the mark's `audience`,
 where the charset is the *only* thing preventing impersonation of the token-less
-integration audiences `did:web:commonfabric.org#oauth2`
-(`oauth2-common.utils.ts:165`) and `#plaid`. The regex is unchanged — it already
+integration audience `did:web:commonfabric.org#oauth2`
+(`oauth2-common.utils.ts:165`). The regex is unchanged — it already
 excludes `:` and `#` — but its comment is upgraded from "NOT a security
 boundary" to name this as a deliberate one. The value format is **not** changed:
 `installId` is loom's cross-repo join key.
@@ -605,7 +600,9 @@ registration or it does not.
 (`#` comments and blank lines ignored), visits each derived id alongside the
 index, and — with `--repair-indexes` — reindexes any that resolve. After it
 runs once, the channel is in the index and every later audit finds it without
-the record.
+the record. A record that cannot be read, or a line that does not name both a
+space and an install id, stops the command with exit status 2 before it
+connects to memory.
 
 Nothing minted from this change onward can join that population: indexing is
 now mandatory and lands in the same transaction as the registration, so there
@@ -745,20 +742,16 @@ straight around the bound built to stop it.
   rather than 502. Safe, and the wrong sentence: someone debugging an outage
   will be told they lack a grant they in fact hold. Every other verb reaches
   storage outside that guard and does return 502.
-- **TOCTOU: the ACL is checked at mint, and the token outlives a later grant
-  removal.** Two things bound the window rather than close it. Every credential
+- **The ACL is checked at mint and again on every write.** A POST through a
+  channel whose owner no longer holds an explicit `OWNER` grant on its space
+  is refused with 403, and a Gmail notification skips such a channel
+  (`checkChannelOwner()` in `ingest.utils.ts`); the check reads the space's
+  ACL from the memory server on each write. A deployment that cannot read or
+  write the space answers 502, which a device retries, rather than 403. A user
+  narrowing their own ACL also stops their own beacon. Every credential also
   carries an expiry — `ttlDays` is optional on the wire but never absent at
-  rest, so there is no path to an unbounded token. And revocation is reachable
-  by the party entitled to it: `cf ingest ls --space <space>` lists every
-  channel targeting a space the caller currently owns, whoever minted it, so an
-  owner can find and revoke a channel minted by someone whose grant has since
-  been removed.
-
-  Binding data-plane acceptance to the current ACL on every POST would close
-  the window instead of bounding it. A lazy re-check on the per-POST last-seen
-  bump would do it at no hot-path cost; it is not taken here because it also
-  means a user narrowing their own ACL stops their own beacon, which deserves a
-  deliberate decision rather than arriving as a side effect.
+  rest — which bounds a channel that names no owner, as one the operator
+  provisions does. Re-provisioning a minted channel keeps its owner.
 - **Marks cannot name the channel that produced them.** `custodyIngest` is
   passed `{ channel: registration.space, audience: registration.installId }`
   (`ingest.utils.ts:286-289`), while `VouchedChannel.channel` is documented as
@@ -767,8 +760,7 @@ straight around the bound built to stop it.
   by `audience`, so this is not fatal — but "which records arrived under the
   token I just revoked?" is unanswerable for a revoked-then-recreated channel
   reusing an `installId`. Recording the channel id on the mark is the fix; it
-  changes a cross-repo provenance field and so is **not** taken unilaterally
-  here.
+  changes a cross-repo provenance field.
 - **Vouching authority is downgraded.** "Vouched" today means an operator ran a
   script on the deployed host. After this it means some DID that held OWNER on
   some space asked for one. The mark does not change; what it attests does.

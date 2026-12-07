@@ -7,7 +7,6 @@ import {
 } from "@std/assert";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
-import { describe, it } from "@std/testing/bdd";
 
 import {
   assertRunscCfcPolicyForMode,
@@ -15,6 +14,7 @@ import {
   darwinCfcVmRootfs,
   defaultDarwinCfcVmStore,
   executableOnPath,
+  hiddenPathMasksForTestingOnly,
   PASTA_ARGS,
   PASTA_FORWARDING_HOSTS_FILE,
   PASTA_HOSTS_FILE,
@@ -28,6 +28,10 @@ import {
   verifyPrivateScratchParent,
 } from "../src/sandbox/runsc.ts";
 import { SandboxPathEscapeError } from "../src/sandbox/errors.ts";
+import {
+  sandboxPathsUnderMounts,
+  sealedSkillScriptRunscConfig,
+} from "../src/skills/sealed-script-sandbox.ts";
 import { ProcessTimeoutError } from "../src/sandbox/process-runner.ts";
 import { writesDespiteMode } from "./support/runsc-privilege.ts";
 import { SandboxSessionUnavailableError } from "../src/sandbox/types.ts";
@@ -40,6 +44,7 @@ import type {
   ProcessRunResult,
   ProcessSpawnRequest,
 } from "../src/sandbox/process-runner.ts";
+import { describe, it, test } from "@commonfabric/test-support/test";
 
 /**
  * A runner that answers `runsc` the way runsc answers, without a sandbox:
@@ -212,7 +217,7 @@ const context = (
     command: "echo hi",
   });
 
-Deno.test("resolveRunscSandboxConfig defaults to the cfc-vm image on macOS", async () => {
+test("resolveRunscSandboxConfig defaults to the cfc-vm image on macOS", async () => {
   // The default binary is a name to find on `PATH`, so the case gives `PATH`
   // one directory holding it.
   const bin = await Deno.realPath(
@@ -248,7 +253,7 @@ Deno.test("resolveRunscSandboxConfig defaults to the cfc-vm image on macOS", asy
   assertEquals(c.cfcPolicyPath, undefined);
 });
 
-Deno.test("resolveRunscSandboxConfig keeps the macOS store out of every writable mount", async () => {
+test("resolveRunscSandboxConfig keeps the macOS store out of every writable mount", async () => {
   // The macOS `runsc` runs from the store whatever binary, rootfs and policy
   // are named: its config, VM image and daemon socket are there. So the store
   // is refused inside a writable mount, and a writable mount inside the
@@ -317,7 +322,7 @@ Deno.test("resolveRunscSandboxConfig keeps the macOS store out of every writable
   }
 });
 
-Deno.test("resolveRunscSandboxConfig refuses a macOS store that is not an absolute path", () => {
+test("resolveRunscSandboxConfig refuses a macOS store that is not an absolute path", () => {
   // The macOS `runsc` resolves `CFC_VM_HOME` against its own working
   // directory, so a relative store names one place here and another there.
   for (const cfcVmHome of ["cfc-vm", "~/cfc-vm", "./cfc-vm"]) {
@@ -340,7 +345,7 @@ Deno.test("resolveRunscSandboxConfig refuses a macOS store that is not an absolu
   }
 });
 
-Deno.test("resolveRunscSandboxConfig on Linux given a home keeps the runsc-cfc store under it out of every writable mount, and every writable mount out of it", async () => {
+test("resolveRunscSandboxConfig on Linux given a home keeps the runsc-cfc store under it out of every writable mount, and every writable mount out of it", async () => {
   const home = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "runsc-linux-home-" }),
   );
@@ -386,7 +391,7 @@ Deno.test("resolveRunscSandboxConfig on Linux given a home keeps the runsc-cfc s
   }
 });
 
-Deno.test("resolveRunscSandboxConfig refuses a writable mount inside the rootfs, and takes a read-only one", async () => {
+test("resolveRunscSandboxConfig refuses a writable mount inside the rootfs, and takes a read-only one", async () => {
   const rootfs = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "runsc-rootfs-" }),
   );
@@ -417,7 +422,7 @@ Deno.test("resolveRunscSandboxConfig refuses a writable mount inside the rootfs,
   }
 });
 
-Deno.test("resolveRunscSandboxConfig refuses an empty runsc binary, which names none", () => {
+test("resolveRunscSandboxConfig refuses an empty runsc binary, which names none", () => {
   assertThrows(
     () => config({ runscBinary: "" }),
     Error,
@@ -425,7 +430,7 @@ Deno.test("resolveRunscSandboxConfig refuses an empty runsc binary, which names 
   );
 });
 
-Deno.test("resolveRunscSandboxConfig refuses a Linux config with no rootfs", () => {
+test("resolveRunscSandboxConfig refuses a Linux config with no rootfs", () => {
   assertThrows(
     () =>
       resolveRunscSandboxConfig({
@@ -438,7 +443,7 @@ Deno.test("resolveRunscSandboxConfig refuses a Linux config with no rootfs", () 
   );
 });
 
-Deno.test("RunscSandboxRuntime runs a call as one container with the CFC transport on fds 3 and 4", async () => {
+test("RunscSandboxRuntime runs a call as one container with the CFC transport on fds 3 and 4", async () => {
   const runner = new FakeRunscRunner();
   const c = config();
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -481,7 +486,7 @@ Deno.test("RunscSandboxRuntime runs a call as one container with the CFC transpo
   await assertRejects(() => Deno.stat(join(c.scratchDir, "bundles", cid)));
 });
 
-Deno.test("RunscSandboxRuntime writes a bundle whose spec names the rootfs and every mount", async () => {
+test("RunscSandboxRuntime writes a bundle whose spec names the rootfs and every mount", async () => {
   const runner = new FakeRunscRunner();
   let captured: Record<string, unknown> | undefined;
   runner.run = async function (this: FakeRunscRunner, request) {
@@ -533,7 +538,96 @@ Deno.test("RunscSandboxRuntime writes a bundle whose spec names the rootfs and e
   assertEquals(binds["/fabric"].source, "/mnt/fabric");
 });
 
-Deno.test("RunscSandboxRuntime omits the CFC flags and reports no result without a policy", async () => {
+test("RunscSandboxRuntime runs a sealed skill-script config with no network and nothing writable", async () => {
+  const runner = new FakeRunscRunner();
+  let captured: Record<string, unknown> | undefined;
+  runner.run = async function (this: FakeRunscRunner, request) {
+    if (request.command === "/bin/sh" && captured === undefined) {
+      const bundle = request.args[request.args.indexOf("--bundle") + 1];
+      captured = JSON.parse(
+        await Deno.readTextFile(join(bundle, "config.json")),
+      );
+    }
+    return FakeRunscRunner.prototype.run.call(this, request);
+  };
+  const run = config({
+    additionalMounts: [
+      {
+        kind: "host-bind",
+        name: "notes",
+        hostPath: "/home/u/notes",
+        sandboxPath: "/notes",
+        readOnly: false,
+      },
+      { kind: "fabric-fuse", hostPath: "/mnt/fabric" },
+    ],
+  });
+  const sealed = sealedSkillScriptRunscConfig(run, "call-1", [
+    "/workspace/.cf-harness-artifacts",
+  ]);
+  assertEquals(sealed.scratchDir, `${run.scratchDir}-sealed-call-1`);
+  const runtime = new RunscSandboxRuntime(sealed, runner);
+  assertEquals(runtime.describe().cfc?.networkMode, "none");
+  assertEquals(
+    runtime.describe().cfc?.mounts?.map((m) => [m.sandboxPath, m.readOnly]),
+    [["/workspace", true], ["/notes", true]],
+  );
+
+  await runtime.run({
+    argv: ["/bin/true"],
+    cwd: runtime.defaultWorkingDirectory(),
+  });
+  await runtime.close();
+  const argv = runner.requests[0].args.slice(6);
+  const globals = argv.slice(0, argv.indexOf("run"));
+  assert(globals.includes("--network=none"));
+  assert(captured !== undefined);
+  const spec = captured as {
+    process: { cwd: string };
+    mounts: Array<{ destination: string; source: string; options: string[] }>;
+  };
+  assertEquals(spec.process.cwd, "/workspace");
+  const binds = Object.fromEntries(
+    spec.mounts.filter((m) => m.source.startsWith("/")).map((
+      m,
+    ) => [m.destination, m]),
+  );
+  assert(binds["/workspace"].options.includes("ro"));
+  assert(binds["/notes"].options.includes("ro"));
+  assertEquals(binds["/fabric"], undefined);
+  const masks = spec.mounts.filter((m) =>
+    m.destination.startsWith("/workspace/")
+  );
+  assertEquals(masks.map((m) => [m.destination, m.source]), [[
+    "/workspace/.cf-harness-artifacts",
+    "tmpfs",
+  ]]);
+  assert(masks[0].options.includes("ro"));
+  // Listed after the workspace bind, so it covers what the bind shows there.
+  assert(
+    spec.mounts.indexOf(masks[0]) >
+      spec.mounts.findIndex((m) => m.destination === "/workspace"),
+  );
+});
+
+test("sandboxPathsUnderMounts maps a path under each mount that shows it, and none outside", () => {
+  assertEquals(
+    sandboxPathsUnderMounts(
+      [
+        { hostPath: "/host/ws", sandboxPath: "/workspace" },
+        { hostPath: "/host", sandboxPath: "/everything" },
+      ],
+      ["/host/ws/..artifacts", "/elsewhere/artifacts", "/host/ws-other"],
+    ),
+    [
+      "/workspace/..artifacts",
+      "/everything/ws/..artifacts",
+      "/everything/ws-other",
+    ],
+  );
+});
+
+test("RunscSandboxRuntime omits the CFC flags and reports no result without a policy", async () => {
   const runner = new FakeRunscRunner();
   const runtime = new RunscSandboxRuntime(
     config({ cfcPolicyPath: undefined }),
@@ -555,7 +649,7 @@ Deno.test("RunscSandboxRuntime omits the CFC flags and reports no result without
   assertEquals(result.cfcResult, undefined);
 });
 
-Deno.test("RunscSandboxRuntime denies the call's CFC result when runsc delivered none on fd 4", async () => {
+test("RunscSandboxRuntime denies the call's CFC result when runsc delivered none on fd 4", async () => {
   const runner = new FakeRunscRunner();
   runner.run = function (this: FakeRunscRunner, request) {
     this.requests.push(request);
@@ -571,7 +665,7 @@ Deno.test("RunscSandboxRuntime denies the call's CFC result when runsc delivered
   );
 });
 
-Deno.test("RunscSandboxRuntime keeps one container per session and execs into it", async () => {
+test("RunscSandboxRuntime keeps one container per session and execs into it", async () => {
   const runner = new FakeRunscRunner();
   const runtime = new RunscSandboxRuntime(config(), runner);
   const first = await runtime.runShell({
@@ -645,7 +739,7 @@ Deno.test("RunscSandboxRuntime keeps one container per session and execs into it
   }
 });
 
-Deno.test("RunscSandboxRuntime gives different sessions and different runs different containers", async () => {
+test("RunscSandboxRuntime gives different sessions and different runs different containers", async () => {
   const runner = new FakeRunscRunner();
   const a = new RunscSandboxRuntime(config({ runId: "run-a" }), runner);
   const b = new RunscSandboxRuntime(config({ runId: "run-b" }), runner);
@@ -661,7 +755,7 @@ Deno.test("RunscSandboxRuntime gives different sessions and different runs diffe
   await b.close();
 });
 
-Deno.test("RunscSandboxRuntime rejects a session name that is not an identifier", async () => {
+test("RunscSandboxRuntime rejects a session name that is not an identifier", async () => {
   const runner = new FakeRunscRunner();
   const runtime = new RunscSandboxRuntime(config(), runner);
   // Each fixture breaks the pattern in one way only: first character, body,
@@ -692,7 +786,7 @@ Deno.test("RunscSandboxRuntime rejects a session name that is not an identifier"
   await runtime.close();
 });
 
-Deno.test("a session is refused in an enforcing mode, before anything runs", async () => {
+test("a session is refused in an enforcing mode, before anything runs", async () => {
   // A session's CFC result is a snapshot at the exec's exit, while output
   // keeps draining and the session's other processes keep running, and
   // calls in one container can read each other's data through metadata:
@@ -723,7 +817,7 @@ Deno.test("a session is refused in an enforcing mode, before anything runs", asy
   }
 });
 
-Deno.test("an observing session call carries its own CFC context in and result out", async () => {
+test("an observing session call carries its own CFC context in and result out", async () => {
   const runner = new FakeRunscRunner();
   runner.resultTaint = {
     string: "{conf: User(did:key:alice), integ: ∅}",
@@ -771,7 +865,7 @@ Deno.test("an observing session call carries its own CFC context in and result o
   assertEquals(calls, []);
 });
 
-Deno.test("resolveRunscSandboxConfig refuses relative paths, empty bind names and overlapping roots", () => {
+test("resolveRunscSandboxConfig refuses relative paths, empty bind names and overlapping roots", () => {
   assertThrows(
     () =>
       resolveRunscSandboxConfig({
@@ -841,7 +935,7 @@ Deno.test("resolveRunscSandboxConfig refuses relative paths, empty bind names an
   assertEquals(c.sessionStartTimeoutMs, 5);
 });
 
-Deno.test("RunscSandboxRuntime describes itself with its mounts and session support", () => {
+test("RunscSandboxRuntime describes itself with its mounts and session support", () => {
   const runtime = new RunscSandboxRuntime(
     config({
       additionalMounts: [
@@ -876,7 +970,471 @@ Deno.test("RunscSandboxRuntime describes itself with its mounts and session supp
   assertEquals(mounts[2].kind, "fabric-fuse");
 });
 
-Deno.test("RunscSandboxRuntime resolves paths inside its roots and refuses escapes", () => {
+/**
+ * A runner that records the spec of the first container it is asked to run,
+ * answering as {@link FakeRunscRunner} does.
+ */
+const specCapturingRunner = () => {
+  const runner = new FakeRunscRunner();
+  const captured: {
+    spec?: {
+      mounts: Array<
+        { destination: string; type: string; source: string; options: string[] }
+      >;
+    };
+  } = {};
+  runner.run = async function (this: FakeRunscRunner, request) {
+    if (request.command === "/bin/sh" && captured.spec === undefined) {
+      const bundle = request.args[request.args.indexOf("--bundle") + 1];
+      captured.spec = JSON.parse(
+        await Deno.readTextFile(join(bundle, "config.json")),
+      );
+    }
+    return FakeRunscRunner.prototype.run.call(this, request);
+  };
+  return { runner, captured };
+};
+
+/** A writable host bind of `hostPath` at `sandboxPath` that hides `.git`. */
+const hidingGit = (name: string, hostPath: string, sandboxPath: string) => ({
+  kind: "host-bind" as const,
+  name,
+  hostPath,
+  sandboxPath,
+  readOnly: false,
+  hidden: [".git"],
+});
+
+/**
+ * The mask destinations a hidden `.git` under `root` needs on this host's
+ * volume: its eight ASCII spellings where the volume ignores case, as macOS
+ * volumes do by default, and `.git` alone where it does not. Read off the
+ * volume by naming `.GIT`, apart from the code under test.
+ */
+const gitSpellingsOn = async (
+  root: string,
+  sandboxRoot: string,
+): Promise<string[]> => {
+  const git = await Deno.lstat(join(root, ".git"));
+  const upper = await Deno.lstat(join(root, ".GIT")).catch(() => undefined);
+  const ignoresCase = upper !== undefined && upper.ino === git.ino;
+  const spellings = ignoresCase
+    ? [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"]
+    : [".git"];
+  return spellings.map((spelling) => `${sandboxRoot}/${spelling}`);
+};
+
+describe("a host bind's hidden names", () => {
+  it("covers one that is a directory on the host with an empty read-only tmpfs after the bind, and adds nothing for one that is absent", async () => {
+    const cabinet = await Deno.makeTempDir();
+    const bare = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(cabinet, ".git"));
+      await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+      const { runner, captured } = specCapturingRunner();
+      const runtime = new RunscSandboxRuntime(
+        config({
+          additionalMounts: [
+            hidingGit("cabinet", cabinet, "/file-cabinet"),
+            hidingGit("bare", bare, "/bare"),
+          ],
+        }),
+        runner,
+      );
+      await runtime.run({ argv: ["/bin/true"] });
+      await runtime.close();
+      const mounts = captured.spec!.mounts;
+      const masked = mounts.filter((m) =>
+        m.destination === "/file-cabinet/.git"
+      );
+      assertEquals(masked.map((m) => [m.type, m.source]), [["tmpfs", "tmpfs"]]);
+      assertEquals(
+        mounts.filter((m) => m.destination.startsWith("/file-cabinet/")).map((
+          m,
+        ) => m.destination),
+        await gitSpellingsOn(cabinet, "/file-cabinet"),
+      );
+      assert(masked[0].options.includes("ro"));
+      assert(
+        mounts.indexOf(masked[0]) >
+          mounts.findIndex((m) => m.destination === "/file-cabinet"),
+      );
+      // runsc makes a mount point only where a mount names one, and there
+      // it would make it inside the writable bind, on the host.
+      assertEquals(
+        mounts.filter((m) => m.destination.startsWith("/bare/")),
+        [],
+      );
+      await assertRejects(
+        () => Deno.lstat(join(bare, ".git")),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      await Deno.remove(cabinet, { recursive: true });
+      await Deno.remove(bare, { recursive: true });
+    }
+  });
+
+  it("keeps them in a sealed call's configuration, which binds every mount read-only", async () => {
+    const cabinet = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(cabinet, ".git"));
+      const { runner, captured } = specCapturingRunner();
+      const runtime = new RunscSandboxRuntime(
+        sealedSkillScriptRunscConfig(
+          config({
+            additionalMounts: [hidingGit("cabinet", cabinet, "/file-cabinet")],
+          }),
+          "call-1",
+        ),
+        runner,
+      );
+      await runtime.run({ argv: ["/bin/true"] });
+      await runtime.close();
+      assertEquals(
+        captured.spec!.mounts.filter((m) => m.type === "tmpfs").map((m) =>
+          m.destination
+        ).filter((d) => d.startsWith("/file-cabinet")),
+        await gitSpellingsOn(cabinet, "/file-cabinet"),
+      );
+    } finally {
+      await Deno.remove(cabinet, { recursive: true });
+    }
+  });
+
+  for (
+    const [what, make, message] of [
+      [
+        "a file",
+        (path: string) => Deno.writeTextFile(path, "gitdir: elsewhere\n"),
+        "the host has something other than a directory",
+      ],
+      [
+        "a link to a directory",
+        async (path: string) => {
+          await Deno.mkdir(`${path}-target`);
+          await Deno.symlink(`${path}-target`, path);
+        },
+        "the host has a symbolic link",
+      ],
+    ] as const
+  ) {
+    it(`refuses to start a container where one is ${what} on the host`, async () => {
+      const cabinet = await Deno.makeTempDir();
+      try {
+        await make(join(cabinet, ".git"));
+        const runner = new FakeRunscRunner();
+        const runtime = new RunscSandboxRuntime(
+          config({
+            additionalMounts: [hidingGit("cabinet", cabinet, "/file-cabinet")],
+          }),
+          runner,
+        );
+        await assertRejects(
+          () => runtime.run({ argv: ["/bin/true"] }),
+          Error,
+          message,
+        );
+        await assertRejects(
+          () => runtime.run({ argv: ["/bin/true"], session: "s" }),
+          Error,
+          message,
+        );
+        await runtime.close();
+        assertEquals(runner.requests.filter((r) => r.args.includes("run")), []);
+        assertEquals(runner.spawns, []);
+      } finally {
+        await Deno.remove(cabinet, { recursive: true });
+      }
+    });
+  }
+
+  it("refuses a path inside one, and nothing beside it", () => {
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+      }),
+      new FakeRunscRunner(),
+    );
+    for (
+      const [path, cwd] of [
+        ["/file-cabinet/.git", undefined],
+        ["/file-cabinet/.git/config", undefined],
+        [".git/hooks/pre-commit", "/file-cabinet"],
+        ["config", "/file-cabinet/.git"],
+        ["/file-cabinet/notes/../.git/config", undefined],
+        // Each spelling some volume reads as `.git`.
+        ["/file-cabinet/.GIT/config", undefined],
+        ["/file-cabinet/.Git/hooks/pre-commit", undefined],
+        ["/file-cabinet/.g\u0131t/config", undefined],
+        ["/file-cabinet/.gI\u0307t/config", undefined],
+        ["/file-cabinet/.g\u200cit/config", undefined],
+      ] as const
+    ) {
+      assertThrows(
+        () => runtime.resolvePath(path, cwd),
+        SandboxPathEscapeError,
+        "path is hidden from the sandbox",
+      );
+    }
+    assert(!runtime.isPathWithinAllowedRoots("/file-cabinet/.git/config"));
+    for (
+      const path of [
+        "/file-cabinet",
+        "/file-cabinet/.gitignore",
+        "/file-cabinet/.git-old/config",
+        "/file-cabinet/.GITIGNORE",
+        "/file-cabinet/notes/.git/config",
+      ]
+    ) {
+      assertEquals(runtime.resolvePath(path), path);
+    }
+  });
+
+  it("refuses a call whose working directory is inside one", async () => {
+    const runner = new FakeRunscRunner();
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+      }),
+      runner,
+    );
+    await assertRejects(
+      () => runtime.run({ argv: ["/bin/true"], cwd: "/file-cabinet/.git" }),
+      SandboxPathEscapeError,
+    );
+    await runtime.close();
+    assertEquals(runner.requests.filter((r) => r.args.includes("run")), []);
+  });
+
+  describe("on a volume that reads names in more than one spelling", () => {
+    /** A host whose one directory, `.git` under `/h`, `reads` takes `name` to. */
+    const volume = (reads: (name: string) => boolean) => {
+      const looked: string[] = [];
+      const lstat = (path: string) => {
+        looked.push(path);
+        const name = path.slice("/h/".length);
+        if (path.startsWith("/h/") && reads(name)) {
+          return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+        }
+        throw new Deno.errors.NotFound(path);
+      };
+      return { lstat, looked };
+    };
+    const masksOn = (reads: (name: string) => boolean) =>
+      hiddenPathMasksForTestingOnly(volume(reads).lstat, [
+        hidingGit("cabinet", "/h", "/file-cabinet"),
+      ]).map((m) => m.destination);
+
+    it("masks every spelling a volume that ignores case reads as the name, and only those", () => {
+      assertEquals(
+        masksOn((name) => name.toLowerCase() === ".git"),
+        [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"].map((
+          spelling,
+        ) => `/file-cabinet/${spelling}`),
+      );
+    });
+
+    it("masks the dotless and dotted i where a volume upper-cases names", () => {
+      const masks = masksOn((name) => name.toUpperCase() === ".GIT");
+      assert(masks.includes("/file-cabinet/.g\u0131t"));
+      assert(masks.includes("/file-cabinet/.G\u0131T"));
+      assertEquals(masks.length, 12);
+    });
+
+    it("masks only the name where another spelling is another directory", () => {
+      const { lstat } = volume((name) => name === ".git");
+      const other = (path: string) =>
+        path === "/h/.GIT"
+          ? { isSymlink: false, isDirectory: true, dev: 1, ino: 8 }
+          : lstat(path);
+      assertEquals(
+        hiddenPathMasksForTestingOnly(other, [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+        ]).map((m) => m.destination),
+        ["/file-cabinet/.git"],
+      );
+    });
+
+    it("refuses a volume that ignores characters in names: HFS+, exFAT and FAT", () => {
+      for (
+        const ignored of [
+          /\u200c/g, // HFS+, anywhere in a name
+          /^\uFEFF/, // exFAT on macOS, before a name
+          /\.+$/, // FAT on Linux, after a name
+          / +$/, // Windows over SMB, after a name
+        ]
+      ) {
+        assertThrows(
+          () =>
+            masksOn((name) =>
+              name.replace(ignored, "").toLowerCase() === ".git"
+            ),
+          Error,
+          "ignores some characters in names",
+          String(ignored),
+        );
+      }
+    });
+
+    it("refuses where a spelling cannot be read, or the host gives no inode", () => {
+      assertThrows(
+        () =>
+          hiddenPathMasksForTestingOnly((path) => {
+            if (path === "/h/.git") {
+              return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+            }
+            throw new Deno.errors.PermissionDenied(path);
+          }, [hidingGit("cabinet", "/h", "/file-cabinet")]),
+        Error,
+        "cannot tell whether /file-cabinet/.git, which a mount hides, exists at /h/",
+      );
+      assertThrows(
+        () =>
+          hiddenPathMasksForTestingOnly(
+            () => ({ isSymlink: false, isDirectory: true, dev: 1, ino: null }),
+            [hidingGit("cabinet", "/h", "/file-cabinet")],
+          ),
+        Error,
+        "the host reports no inode for /h/.git",
+      );
+    });
+
+    it("looks up nothing but the name where it is absent", () => {
+      const { lstat, looked } = volume(() => false);
+      assertEquals(
+        hiddenPathMasksForTestingOnly(lstat, [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+        ]),
+        [],
+      );
+      assertEquals(looked, ["/h/.git"]);
+    });
+  });
+
+  it("are refused where another mount would show them or let the sandbox write them", async () => {
+    const parent = await Deno.realPath(await Deno.makeTempDir());
+    try {
+      const cabinet = join(parent, "cabinet");
+      await Deno.mkdir(join(cabinet, ".git", "hooks"), { recursive: true });
+      // Another spelling of `.git`, a directory of its own where the volume
+      // does not fold the dotless i, as APFS and ext4 do not.
+      await Deno.mkdir(join(cabinet, ".g\u0131t", "sub"), { recursive: true });
+      const hiding = hidingGit("cabinet", cabinet, "/file-cabinet");
+      const bind = (
+        name: string,
+        hostPath: string,
+        readOnly: boolean,
+        hidden?: string[],
+      ) => ({
+        kind: "host-bind" as const,
+        name,
+        hostPath,
+        sandboxPath: `/${name}`,
+        readOnly,
+        ...(hidden !== undefined ? { hidden } : {}),
+      });
+      for (
+        const [other, message] of [
+          [
+            bind("hooks", join(cabinet, ".git", "hooks"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("git", join(cabinet, ".git"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("spelt", join(cabinet, ".g\u0131t", "sub"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("parent", parent, false),
+            "lies inside the writable mount",
+          ],
+          [
+            bind("again", cabinet, false),
+            "lies inside the writable mount",
+          ],
+        ] as const
+      ) {
+        assertThrows(
+          () => config({ additionalMounts: [hiding, other] }),
+          Error,
+          message,
+        );
+      }
+      // A read-only mount of the folder that holds it shows it read-only;
+      // a second writable mount that hides it too shows nothing.
+      config({ additionalMounts: [hiding, bind("parent", parent, true)] });
+      config({
+        additionalMounts: [hiding, bind("again", cabinet, false, [".git"])],
+      });
+    } finally {
+      await Deno.remove(parent, { recursive: true });
+    }
+  });
+
+  it("cannot be changed once the configuration has checked them", () => {
+    const [mount] = config({
+      additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+    }).additionalMounts;
+    assert(mount.kind === "host-bind" && Object.isFrozen(mount.hidden));
+  });
+
+  it("are described on their mount, and a mount with none describes none", () => {
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+          {
+            kind: "host-bind",
+            name: "notes",
+            hostPath: "/n",
+            sandboxPath: "/notes",
+            hidden: [],
+          },
+        ],
+      }),
+      new FakeRunscRunner(),
+    );
+    const mounts = runtime.describe().cfc?.mounts ?? [];
+    assertEquals(
+      mounts.map((m) => [m.sandboxPath, m.hidden]),
+      [["/workspace", undefined], ["/file-cabinet", [".git"]], [
+        "/notes",
+        undefined,
+      ]],
+    );
+  });
+
+  it("are refused unless each is one name in the mount's root, given once", () => {
+    for (
+      const [hidden, message] of [
+        [["a/b"], "may hide only a name in its root, not `a/b`"],
+        [["/.git"], "may hide only a name in its root"],
+        [[".."], "may hide only a name in its root, not `..`"],
+        [["."], "may hide only a name in its root, not `.`"],
+        [[""], "may hide only a name in its root"],
+        [[".git", ".git"], "host bind cabinet hides `.git` twice"],
+      ] as const
+    ) {
+      assertThrows(
+        () =>
+          config({
+            additionalMounts: [{
+              ...hidingGit("cabinet", "/h", "/file-cabinet"),
+              hidden,
+            }],
+          }),
+        Error,
+        message,
+      );
+    }
+  });
+});
+
+test("RunscSandboxRuntime resolves paths inside its roots and refuses escapes", () => {
   const runtime = new RunscSandboxRuntime(
     config({
       additionalMounts: [{
@@ -906,7 +1464,7 @@ Deno.test("RunscSandboxRuntime resolves paths inside its roots and refuses escap
   );
 });
 
-Deno.test("RunscSandboxRuntime passes env and user to a session exec and to the spec", async () => {
+test("RunscSandboxRuntime passes env and user to a session exec and to the spec", async () => {
   const runner = new FakeRunscRunner();
   let spec: { process: { user: { uid: number; gid: number } } } | undefined;
   runner.spawn = function (this: FakeRunscRunner, request) {
@@ -931,7 +1489,7 @@ Deno.test("RunscSandboxRuntime passes env and user to a session exec and to the 
   await runtime.close();
 });
 
-Deno.test("RunscSandboxRuntime gives up on a session whose container never reports running", async () => {
+test("RunscSandboxRuntime gives up on a session whose container never reports running", async () => {
   const runner = new FakeRunscRunner();
   const base = FakeRunscRunner.prototype.run;
   runner.run = function (this: FakeRunscRunner, request) {
@@ -977,7 +1535,7 @@ Deno.test("RunscSandboxRuntime gives up on a session whose container never repor
   await runtime.close();
 });
 
-Deno.test("RunscSandboxRuntime needs a runner that can spawn for sessions, and refuses new sessions once closed", async () => {
+test("RunscSandboxRuntime needs a runner that can spawn for sessions, and refuses new sessions once closed", async () => {
   const noSpawn: ProcessRunner = { run: (r) => new FakeRunscRunner().run(r) };
   const runtime = new RunscSandboxRuntime(config(), noSpawn);
   await assertRejects(
@@ -1021,7 +1579,7 @@ class ThrowingRunscRunner extends FakeRunscRunner {
   }
 }
 
-Deno.test("RunscSandboxRuntime removes the bundle when the run itself throws", async () => {
+test("RunscSandboxRuntime removes the bundle when the run itself throws", async () => {
   const cfg = config();
   const runtime = new RunscSandboxRuntime(cfg, new ThrowingRunscRunner());
   await assertRejects(
@@ -1043,7 +1601,7 @@ Deno.test("RunscSandboxRuntime removes the bundle when the run itself throws", a
   assertEquals(left, []);
 });
 
-Deno.test("an enforcing mode requires the runsc runtime to run with a CFC policy", () => {
+test("an enforcing mode requires the runsc runtime to run with a CFC policy", () => {
   assertThrows(
     () =>
       assertRunscCfcPolicyForMode("enforce-explicit", {
@@ -1058,7 +1616,7 @@ Deno.test("an enforcing mode requires the runsc runtime to run with a CFC policy
   });
 });
 
-Deno.test("a resolved runsc configuration is frozen, mounts included", () => {
+test("a resolved runsc configuration is frozen, mounts included", () => {
   const cfg = config();
   assertThrows(() => {
     (cfg.additionalMounts as unknown as unknown[]).push({});
@@ -1068,7 +1626,7 @@ Deno.test("a resolved runsc configuration is frozen, mounts included", () => {
   }, TypeError);
 });
 
-Deno.test("the scratch directory defaults outside every sandbox mount and refuses to sit inside one", () => {
+test("the scratch directory defaults outside every sandbox mount and refuses to sit inside one", () => {
   // The result and context files live in scratch; a sandbox that can reach
   // them can forge its own CFC result (review, verified live).
   const cfg = resolveRunscSandboxConfig({
@@ -1113,7 +1671,7 @@ Deno.test("the scratch directory defaults outside every sandbox mount and refuse
   );
 });
 
-Deno.test("two runs with a shared id prefix never share a session container", async () => {
+test("two runs with a shared id prefix never share a session container", async () => {
   const a = new FakeRunscRunner();
   const b = new FakeRunscRunner();
   const first = new RunscSandboxRuntime(
@@ -1138,7 +1696,7 @@ Deno.test("two runs with a shared id prefix never share a session container", as
   await second.close();
 });
 
-Deno.test("a closed runtime refuses fresh calls as well as sessions", async () => {
+test("a closed runtime refuses fresh calls as well as sessions", async () => {
   const runtime = new RunscSandboxRuntime(config(), new FakeRunscRunner());
   await runtime.close();
   await assertRejects(
@@ -1148,7 +1706,7 @@ Deno.test("a closed runtime refuses fresh calls as well as sessions", async () =
   );
 });
 
-Deno.test("sibling subagent runs never share a scratch directory", () => {
+test("sibling subagent runs never share a scratch directory", () => {
   // `<uuid>.subagent.1` and `<uuid>.subagent.2` agree on their first 40
   // characters, which is all the sanitizer keeps.
   const parent = "0f9b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d";
@@ -1169,7 +1727,7 @@ Deno.test("sibling subagent runs never share a scratch directory", () => {
   assert(one.scratchDir !== two.scratchDir, one.scratchDir);
 });
 
-Deno.test("the scratch containment check sees through symlinks", async () => {
+test("the scratch containment check sees through symlinks", async () => {
   const base = await Deno.makeTempDir();
   try {
     await Deno.mkdir(join(base, "workspace"));
@@ -1215,7 +1773,7 @@ Deno.test("the scratch containment check sees through symlinks", async () => {
 // Adversarial review, 2026-09-28. Each test names the defect it was found by.
 // ---------------------------------------------------------------------------
 
-Deno.test("no session container id is a prefix of another, whatever the names", async () => {
+test("no session container id is a prefix of another, whatever the names", async () => {
   // runsc resolves abbreviated ids. With the name in the id, a first call
   // to `build` ran inside `build2`'s container and read its files, and `a`
   // became ambiguous for the rest of the run once `ab` existed.
@@ -1239,7 +1797,7 @@ Deno.test("no session container id is a prefix of another, whatever the names", 
   await runtime.close();
 });
 
-Deno.test("a run holds a bounded number of sessions", async () => {
+test("a run holds a bounded number of sessions", async () => {
   // Every session is a long-lived container in memory the whole machine
   // shares. The refusal is one the model can act on.
   const runner = new FakeRunscRunner();
@@ -1258,7 +1816,7 @@ Deno.test("a run holds a bounded number of sessions", async () => {
   await runtime.close();
 });
 
-Deno.test("a session whose container died is reported lost once, then starts empty", async () => {
+test("a session whose container died is reported lost once, then starts empty", async () => {
   // `kill -9 1` inside a session used to leave the name unusable for the
   // rest of the run, each call failing as if the command had.
   const runner = new FakeRunscRunner();
@@ -1285,7 +1843,7 @@ Deno.test("a session whose container died is reported lost once, then starts emp
   await runtime.close();
 });
 
-Deno.test("a session start that fails at once does not wait out the start timeout", async () => {
+test("a session start that fails at once does not wait out the start timeout", async () => {
   // With a bad rootfs a fresh call failed in 73 ms while a session waited
   // its whole 30 s budget.
   const runner = new FakeRunscRunner();
@@ -1317,7 +1875,7 @@ Deno.test("a session start that fails at once does not wait out the start timeou
   await runtime.close();
 });
 
-Deno.test("a session call that times out takes the session down with it", async () => {
+test("a session call that times out takes the session down with it", async () => {
   // The timeout stopped the host side of the exec only: `ps` in the next
   // call showed the command still running, with the workspace and network.
   const runner = new FakeRunscRunner();
@@ -1345,7 +1903,7 @@ Deno.test("a session call that times out takes the session down with it", async 
   await runtime.close();
 });
 
-Deno.test("a session call's missing CFC result is denied, as a fresh call's is", async () => {
+test("a session call's missing CFC result is denied, as a fresh call's is", async () => {
   const runner = new FakeRunscRunner();
   runner.execWritesResult = false;
   const runtime = new RunscSandboxRuntime(config(), runner);
@@ -1358,7 +1916,7 @@ Deno.test("a session call's missing CFC result is denied, as a fresh call's is",
   await runtime.close();
 });
 
-Deno.test("a session call without a policy asks for no result and reports none", async () => {
+test("a session call without a policy asks for no result and reports none", async () => {
   const runner = new FakeRunscRunner();
   const runtime = new RunscSandboxRuntime(
     config({ cfcPolicyPath: undefined }),
@@ -1380,7 +1938,7 @@ Deno.test("a session call without a policy asks for no result and reports none",
   await runtime.close();
 });
 
-Deno.test("a fresh call hands runsc its context as a file and no context flag without one", async () => {
+test("a fresh call hands runsc its context as a file and no context flag without one", async () => {
   const runner = new FakeRunscRunner();
   const seen: string[] = [];
   const base = FakeRunscRunner.prototype.run;
@@ -1403,7 +1961,7 @@ Deno.test("a fresh call hands runsc its context as a file and no context flag wi
   assertEquals(bare.args[3], "/dev/null");
 });
 
-Deno.test("an enforcing call is refused by a runtime that has no policy, engine or no engine", async () => {
+test("an enforcing call is refused by a runtime that has no policy, engine or no engine", async () => {
   // The engine refuses such a run at its start, but a runtime constructed
   // or injected directly ran an enforce-strict call with its labels dropped
   // and no result; the docker runtime refuses per call.
@@ -1432,7 +1990,7 @@ Deno.test("an enforcing call is refused by a runtime that has no policy, engine 
   assertEquals(observed.exitCode, 0);
 });
 
-Deno.test("the floor holds for every enforcing mode", () => {
+test("the floor holds for every enforcing mode", () => {
   for (const mode of ["enforce-explicit", "enforce-strict"] as const) {
     assertThrows(
       () => assertRunscCfcPolicyForMode(mode, { cfcPolicyPath: undefined }),
@@ -1442,7 +2000,7 @@ Deno.test("the floor holds for every enforcing mode", () => {
   }
 });
 
-Deno.test("what decides the sandbox's labels and contents is refused inside a writable mount", async () => {
+test("what decides the sandbox's labels and contents is refused inside a writable mount", async () => {
   // A policy in the workspace was rewritten from inside one container, and
   // the next container read a labelled file as public.
   // By its real path, which is how an accepted path is returned.
@@ -1524,7 +2082,7 @@ Deno.test("what decides the sandbox's labels and contents is refused inside a wr
   }
 });
 
-Deno.test("the scratch check covers the mount root itself and, on macOS, its other spellings", async () => {
+test("the scratch check covers the mount root itself and, on macOS, its other spellings", async () => {
   const root = await Deno.makeTempDir({ prefix: "runsc-scratch-case-" });
   try {
     // Neither directory exists yet, so nothing on disk resolves their case.
@@ -1568,7 +2126,7 @@ Deno.test("the scratch check covers the mount root itself and, on macOS, its oth
   }
 });
 
-Deno.test("mount, root and user validation matches what the docker runtime refuses", () => {
+test("mount, root and user validation matches what the docker runtime refuses", () => {
   const bind = (sandboxPath: string, name = "b") => ({
     kind: "host-bind" as const,
     name,
@@ -1621,7 +2179,7 @@ Deno.test("mount, root and user validation matches what the docker runtime refus
   }, TypeError);
 });
 
-Deno.test("the spec isolates every namespace and bounds the tmpfs it gives the call", async () => {
+test("the spec isolates every namespace and bounds the tmpfs it gives the call", async () => {
   const runner = new FakeRunscRunner();
   let specText = "";
   const base = FakeRunscRunner.prototype.run;
@@ -1645,7 +2203,7 @@ Deno.test("the spec isolates every namespace and bounds the tmpfs it gives the c
   assert(tmp.options.some((o: string) => /^size=\d+[km]$/.test(o)));
 });
 
-Deno.test("the spec gives a container on the host's network no network namespace of its own", async () => {
+test("the spec gives a container on the host's network no network namespace of its own", async () => {
   // With one, runsc makes it empty and the container has its loopback alone,
   // whatever `--network=host` asked for.
   const specs: string[] = [];
@@ -1672,7 +2230,7 @@ Deno.test("the spec gives a container on the host's network no network namespace
   );
 });
 
-Deno.test("a rootless runtime runs every runsc command, control commands included, with `--rootless`", async () => {
+test("a rootless runtime runs every runsc command, control commands included, with `--rootless`", async () => {
   for (const rootless of [true, false]) {
     const runner = new FakeRunscRunner();
     const runtime = new RunscSandboxRuntime(config({ rootless }), runner);
@@ -1798,7 +2356,7 @@ class UnderPasta implements ProcessRunner {
 const rootOf = (args: readonly string[]): string =>
   args[args.indexOf("--root") + 1];
 
-Deno.test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the host", async () => {
+test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the host", async () => {
   const runner = new UnderPasta();
   const c = pastaConfig({ unshare: UNSHARE });
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -1842,7 +2400,7 @@ Deno.test("under pasta, a call starts its container in pasta's namespace, on tha
   assertEquals(await Deno.readTextFile(resolv.source), "nameserver 10.0.2.2\n");
 });
 
-Deno.test("under pasta, a call's stderr is given from after the line its shell writes before runsc starts", async () => {
+test("under pasta, a call's stderr is given from after the line its shell writes before runsc starts", async () => {
   const pastaSays = "Couldn't get any nameserver address\n";
   /**
    * A runner under pasta whose pasta writes a warning, then whose shell
@@ -1895,7 +2453,7 @@ Deno.test("under pasta, a call's stderr is given from after the line its shell w
   ]);
 });
 
-Deno.test("under pasta, a call that forwards host ports gives pasta those ports alone, takes the host off the gateway, and names the container's loopback as the host", async () => {
+test("under pasta, a call that forwards host ports gives pasta those ports alone, takes the host off the gateway, and names the container's loopback as the host", async () => {
   const forwarding = [
     "--config-net",
     "--quiet",
@@ -1944,14 +2502,14 @@ Deno.test("under pasta, a call that forwards host ports gives pasta those ports 
   assert(!PASTA_FORWARDING_HOSTS_FILE.includes("10.0.2.2"));
 });
 
-Deno.test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback", () => {
+test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback", () => {
   const args = pastaArgs([]);
 
   assertEquals(args[args.indexOf("-T") + 1], "none");
   assert(args.includes("--no-map-gw"));
 });
 
-Deno.test("a configuration refuses forwarded host ports where no pasta would forward them, and a port that is not a port number", () => {
+test("a configuration refuses forwarded host ports where no pasta would forward them, and a port that is not a port number", () => {
   for (
     const overrides of [
       { forwardedHostPorts: [8000] },
@@ -1979,7 +2537,7 @@ Deno.test("a configuration refuses forwarded host ports where no pasta would for
   }
 });
 
-Deno.test("under pasta, root keeps root in a network namespace alone and a mount namespace of unshare's, and a user that is not root gets pasta's user namespace", async () => {
+test("under pasta, root keeps root in a network namespace alone and a mount namespace of unshare's, and a user that is not root gets pasta's user namespace", async () => {
   for (
     const [unshare, rootless] of [
       [UNSHARE, false],
@@ -2001,7 +2559,7 @@ Deno.test("under pasta, root keeps root in a network namespace alone and a mount
   }
 });
 
-Deno.test("under pasta, a call is refused, starting nothing, where no setpriv was given", async () => {
+test("under pasta, a call is refused, starting nothing, where no setpriv was given", async () => {
   const runner = new UnderPasta();
   const runtime = new RunscSandboxRuntime(
     config({ networkHelper: PASTA, unshare: UNSHARE }),
@@ -2016,7 +2574,7 @@ Deno.test("under pasta, a call is refused, starting nothing, where no setpriv wa
   assertEquals(runner.given, []);
 });
 
-Deno.test("under pasta, each call keeps its container's state in a root of its own, which goes when the call does, however it ends", async () => {
+test("under pasta, each call keeps its container's state in a root of its own, which goes when the call does, however it ends", async () => {
   for (const ending of ["exits", "times out"] as const) {
     const runner = new UnderPasta();
     const c = pastaConfig({ rootless: true });
@@ -2060,7 +2618,7 @@ Deno.test("under pasta, each call keeps its container's state in a root of its o
   }
 });
 
-Deno.test("under pasta, closing the runtime stops a call in flight through pasta, and waits for it to end before taking its scratch directory down", async () => {
+test("under pasta, closing the runtime stops a call in flight through pasta, and waits for it to end before taking its scratch directory down", async () => {
   const runner = new UnderPasta();
   const c = pastaConfig({ rootless: true });
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -2108,7 +2666,7 @@ Deno.test("under pasta, closing the runtime stops a call in flight through pasta
   await assertRejects(() => Deno.stat(c.scratchDir), Deno.errors.NotFound);
 });
 
-Deno.test("under pasta, closing the runtime takes its scratch directory down, hosts file and pasta's log included", async () => {
+test("under pasta, closing the runtime takes its scratch directory down, hosts file and pasta's log included", async () => {
   const runner = new UnderPasta();
   const c = pastaConfig({ rootless: true });
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -2121,7 +2679,7 @@ Deno.test("under pasta, closing the runtime takes its scratch directory down, ho
   await assertRejects(() => Deno.stat(c.scratchDir), Deno.errors.NotFound);
 });
 
-Deno.test("under pasta, no session is offered, and one asked for is refused, starting nothing", async () => {
+test("under pasta, no session is offered, and one asked for is refused, starting nothing", async () => {
   const runner = new UnderPasta();
   const runtime = new RunscSandboxRuntime(
     pastaConfig({ rootless: true }),
@@ -2146,7 +2704,7 @@ Deno.test("under pasta, no session is offered, and one asked for is refused, sta
   );
 });
 
-Deno.test("a network other than runsc's own takes no pasta, whatever is configured", async () => {
+test("a network other than runsc's own takes no pasta, whatever is configured", async () => {
   for (const networkMode of ["none", "host"] as const) {
     const runner = new UnderPasta();
     await new RunscSandboxRuntime(
@@ -2160,7 +2718,7 @@ Deno.test("a network other than runsc's own takes no pasta, whatever is configur
   }
 });
 
-Deno.test("under pasta, a mount that covers the hosts file or the resolver configuration, or sits in either, is refused", () => {
+test("under pasta, a mount that covers the hosts file or the resolver configuration, or sits in either, is refused", () => {
   for (const sandboxPath of ["/etc/hosts", "/etc/resolv.conf", "/etc"]) {
     assertThrows(
       () =>
@@ -2192,7 +2750,7 @@ Deno.test("under pasta, a mount that covers the hosts file or the resolver confi
   });
 });
 
-Deno.test("executableOnPath finds an executable file in the first entry holding one, and nothing elsewhere", async () => {
+test("executableOnPath finds an executable file in the first entry holding one, and nothing elsewhere", async () => {
   const dir = await Deno.realPath(
     await Deno.makeTempDir({ prefix: "runsc-path-" }),
   );
@@ -2215,7 +2773,7 @@ Deno.test("executableOnPath finds an executable file in the first entry holding 
   }
 });
 
-Deno.test("a working directory outside the mounts is refused for fresh and session calls", async () => {
+test("a working directory outside the mounts is refused for fresh and session calls", async () => {
   const runner = new FakeRunscRunner();
   const runtime = new RunscSandboxRuntime(config(), runner);
   for (const session of [undefined, "build"]) {
@@ -2234,7 +2792,7 @@ Deno.test("a working directory outside the mounts is refused for fresh and sessi
   await runtime.close();
 });
 
-Deno.test("a run that throws still has its container deleted", async () => {
+test("a run that throws still has its container deleted", async () => {
   const cfg = config();
   const runner = new ThrowingRunscRunner();
   const runtime = new RunscSandboxRuntime(cfg, runner);
@@ -2247,7 +2805,7 @@ Deno.test("a run that throws still has its container deleted", async () => {
   );
 });
 
-Deno.test("a call that close() catches writing its bundle starts no container, with pasta's network or without", async () => {
+test("a call that close() catches writing its bundle starts no container, with pasta's network or without", async () => {
   for (const c of [config(), pastaConfig({ rootless: true })]) {
     const runner = new UnderPasta();
     const runtime = new RunscSandboxRuntime(c, runner);
@@ -2270,7 +2828,7 @@ Deno.test("a call that close() catches writing its bundle starts no container, w
   }
 });
 
-Deno.test("close takes down a fresh call that is still in flight", async () => {
+test("close takes down a fresh call that is still in flight", async () => {
   // A call racing the close, or one whose run was interrupted, kept running
   // and writing to the workspace after close() had returned.
   const runner = new FakeRunscRunner();
@@ -2300,7 +2858,7 @@ Deno.test("close takes down a fresh call that is still in flight", async () => {
   await call;
 });
 
-Deno.test("the default scratch parent must be this user's private directory", async () => {
+test("the default scratch parent must be this user's private directory", async () => {
   // With TMPDIR unset the parent is a fixed name under /tmp: whoever owns it
   // can swap a bundle or a result under the run.
   const root = await Deno.makeTempDir({ prefix: "runsc-parent-" });
@@ -2372,7 +2930,7 @@ Deno.test("the default scratch parent must be this user's private directory", as
   assert(byDefault.scratchDir.startsWith(byDefault.scratchParentToVerify!));
 });
 
-Deno.test("a call that finds its session's container gone says so, rather than failing as a command", async () => {
+test("a call that finds its session's container gone says so, rather than failing as a command", async () => {
   // Seen live: after `kill -9 1` in a session, the next call reached runsc
   // before the session's child had been reaped, and came back as exit 128
   // with runsc's own error, as if the model's command had failed.

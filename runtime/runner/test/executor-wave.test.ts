@@ -35,7 +35,6 @@
 //   the handler requeues, the derivation drops, everything else commits,
 //   and no batch is ever built for the failed space.
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
@@ -46,6 +45,7 @@ import {
   executionLeaseHolder,
 } from "@commonfabric/memory/v2/execution-lease";
 import { selectSchedulerBasisRows } from "@commonfabric/memory/v2/scheduler-basis";
+import { table } from "@commonfabric/memory/sqlite/schema";
 import {
   commitPreconditionValueHash,
   decodeMemoryBoundary,
@@ -54,6 +54,7 @@ import {
   SERVER_EXECUTION_EFFECTS_DOC_ID,
   type SessionEffectsDocValue,
   streamEntriesDocId,
+  toDirtyKey,
 } from "@commonfabric/memory/v2";
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
@@ -64,6 +65,13 @@ import {
   StorageManager,
 } from "../src/storage/v2.ts";
 import type { Signer } from "@commonfabric/memory/interface";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
 import { Runtime } from "../src/runtime.ts";
 import type { Module, Pattern } from "../src/builder/types.ts";
 import type {
@@ -78,6 +86,7 @@ import type {
 import {
   isAclDocumentWriteRefusal,
   markScopedDefaultSeed,
+  requireWaveAcceptance,
   stageSpaceAccessChanges,
   stampWaveRunContext,
   WaveAccumulator,
@@ -126,10 +135,13 @@ describe("stage D seal-into-wave", () => {
     spaceAccessAuthority?: ConstructorParameters<
       typeof WaveAccumulator
     >[0]["spaceAccessAuthority"];
+
+    /** The seq the wave opens at, the engine's head when left out. */
+    basisSeq?: number;
   } = {}): WaveAccumulator =>
     new WaveAccumulator({
       space,
-      basisSeq: Engine.serverSeq(engine),
+      basisSeq: options.basisSeq ?? Engine.serverSeq(engine),
       // OFF-arm cardinality 1: the instance keys derive from the
       // runtime's own authenticated session (plan Phase 1 stage E). The
       // accumulator constructs keys via the ONE shared constructor — a
@@ -230,10 +242,7 @@ describe("stage D seal-into-wave", () => {
     };
   };
 
-  const routePieceInstantiationWaves = (
-    firstWave: WaveAccumulator,
-    recoveryWave: WaveAccumulator,
-  ) => {
+  const routePieceInstantiationWaves = (firstWave: WaveAccumulator) => {
     let destinationWave = firstWave;
     const firstSeal = Promise.withResolvers<void>();
     const recoverySeal = Promise.withResolvers<void>();
@@ -272,28 +281,25 @@ describe("stage D seal-into-wave", () => {
       recoverySeal: recoverySeal.promise,
       recoverySeals: () => recoverySeals,
       idleSeals: () => sealChain,
-      useRecoveryWave: () => {
+      useRecoveryWave: (recoveryWave: WaveAccumulator) => {
         destinationWave = recoveryWave;
       },
     };
   };
 
+  /**
+   * A sink that reports every write past a wave's basis as a whole-document
+   * write, which nothing can rebase over. Paired with a wave opened at seq 0
+   * (`newWave({ basisSeq: 0 })`), every document the wave wrote that the
+   * store holds has moved past the basis, by commits the replica holds.
+   */
   const wholeDocumentConflictSink = (
     inner: WaveCommitSink,
-  ): WaveCommitSink => {
-    const conflictHead = Engine.serverSeq(engine) + 1;
-    return {
-      currentHeads: (_targetSpace, docs) =>
-        Promise.resolve(
-          new Map(docs.map((doc) => [
-            `${doc.id} ${doc.scopeKey}`,
-            conflictHead,
-          ])),
-        ),
-      concurrentWritePaths: () => Promise.resolve([[]]),
-      commitWave: (batch) => inner.commitWave(batch),
-    };
-  };
+  ): WaveCommitSink => ({
+    currentHeads: (targetSpace, docs) => inner.currentHeads(targetSpace, docs),
+    concurrentWritePaths: () => Promise.resolve([[]]),
+    commitWave: (batch) => inner.commitWave(batch),
+  });
 
   /** Seed a foreign engine's GENESIS ACL as its first commit (OW31 B4:
    * the sink refuses a foreign data batch into a seq-0/no-ACL engine —
@@ -348,6 +354,25 @@ describe("stage D seal-into-wave", () => {
     for (const cell of cells) await cell.sync();
   };
 
+  /**
+   * Replaces the case's server, storage, runtime, and engine with ones over a
+   * server that sends each session the commits it owes only when it is told
+   * to, so that the case decides when the replica takes a commit.
+   */
+  const connectToManualServer = async (): Promise<void> => {
+    await runtime.dispose();
+    await storageManager.close();
+    await server.close();
+    server = newSharedServer({ subscriptionRefreshDelayMs: "manual" });
+    storageManager = EmulatedStorageManager.connectTo(server, { as: signer });
+    runtime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager,
+      experimental: { serverExecution: true },
+    });
+    engine = await server.engineForSpace(space);
+  };
+
   beforeEach(async () => {
     server = newSharedServer();
     storageManager = EmulatedStorageManager.connectTo(server, {
@@ -365,6 +390,86 @@ describe("stage D seal-into-wave", () => {
     await runtime.dispose();
     await storageManager.close();
     await server.close();
+  });
+
+  it("commits one database and requeues another database's event for the next wave", async () => {
+    const lease = await liveLease();
+    const sink = new EngineWaveCommitSink({
+      engineFor: () => engine,
+      sessionId: lease.holder,
+      sqliteAttachmentsFor: (target, operations, keys) =>
+        server.attachWaveCommitSqliteDbs(engine, target, operations, keys),
+    });
+    const databases = ["first", "second"].map((name) => ({
+      id: `of:wave-sqlite-${name}-${crypto.randomUUID()}`,
+      tables: { notes: table({ body: "text" }) },
+    }));
+    const cells = ["first", "second"].map((name) =>
+      runtime.getCell<{ value: number }>(space, `wave-sqlite-${name}`)
+    );
+    await Promise.all(cells.map((cell) => cell.sync()));
+    /** Seals the event that writes one row and its companion cell. */
+    const write = async (index: number) => {
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, {
+        actionId: `sqlite/${index}`,
+        kind: "event-handler",
+        eventId: `sqlite-event-${index}`,
+      });
+      cells[index].withTx(tx).set({ value: index });
+      tx.recordSqliteWrite(space, {
+        op: "sqlite",
+        db: databases[index],
+        sql: "INSERT INTO notes (body) VALUES ('filed')",
+      });
+      expect((await tx.commit().settled).error).toBeUndefined();
+    };
+    const firstWave = newWave({ lease });
+    runtime.installSealDestination(firstWave);
+    await write(0);
+    await write(1);
+    runtime.clearSealDestination();
+
+    const first = await firstWave.commitWave(sink);
+    await firstWave.settled();
+    expect(first.aborted).toBeUndefined();
+    expect(first.committedEventIds).toEqual(["sqlite-event-0"]);
+    expect(first.requeuedEventIds).toEqual(["sqlite-event-1"]);
+    expect(
+      Engine.readState(engine, { id: cells[0].getAsNormalizedFullLink().id }),
+    )
+      .not.toBeNull();
+    expect(
+      Engine.readState(engine, { id: cells[1].getAsNormalizedFullLink().id }),
+    ).toBeNull();
+
+    await takeFromStore(...cells);
+    const secondWave = newWave({ lease });
+    runtime.installSealDestination(secondWave);
+    await write(1);
+    runtime.clearSealDestination();
+    const second = await secondWave.commitWave(sink);
+    await secondWave.settled();
+    expect(second.aborted).toBeUndefined();
+    expect(second.committedEventIds).toEqual(["sqlite-event-1"]);
+    expect(second.requeuedEventIds).toEqual([]);
+    for (const db of databases) {
+      const { attachments, detach } = server.attachWaveCommitSqliteDbs(
+        engine,
+        space,
+        [{ op: "sqlite", db, sql: "SELECT body FROM notes" }],
+        new Map([[0, "space"]]),
+      );
+      try {
+        const alias = attachments.get(db.id)!;
+        expect(
+          engine.database.prepare(`SELECT body FROM "${alias}".notes`).all(),
+        )
+          .toEqual([{ body: "filed" }]);
+      } finally {
+        detach();
+      }
+    }
   });
 
   it("refuses a seal destination off the flag", async () => {
@@ -1378,6 +1483,160 @@ describe("stage D seal-into-wave", () => {
     });
   });
 
+  it("runs a seed the wave dropped again for the one draft the viewer reached, keeping the viewer's first write and leaving the draft it has not reached absent", async () => {
+    // The arrival seed seeds only the drafts a viewer's demand reaches. Its
+    // create of one races the viewer's first keystroke and is dropped, and
+    // the retry that fills the default under the keystroke must keep to the
+    // same drafts: a dropped seed of the draft the viewer sees must not seed
+    // the one it does not.
+    // The serving runtime holds the space's lease under its own principal,
+    // which is what lets its session read a viewer's instance by name, as
+    // the serving loop's does.
+    const holder = executionLeaseHolder(signer.did());
+    const lease = new ExecutionLeaseCycle({
+      leases: engine.executionLeases,
+      space,
+      holder,
+    });
+    expect(await lease.acquire()).toBe(true);
+    const ownSink = () =>
+      new EngineWaveCommitSink({ engineFor: () => engine, sessionId: holder });
+    const servingManager = EmulatedStorageManager.connectTo(server, {
+      as: signer,
+    });
+    const servingRuntime = new Runtime({
+      apiUrl: new URL(import.meta.url),
+      storageManager: servingManager,
+      servingPosture: true,
+      experimental: { serverExecution: true },
+    });
+    const cleanups: (() => Promise<void>)[] = [];
+    try {
+      const compiled = await servingRuntime.patternManager.compilePattern({
+        main: "/main.tsx",
+        files: [{
+          name: "/main.tsx",
+          contents: `/// <cts-enable />
+            import { pattern, Writable } from "commonfabric";
+            interface Draft { title: string; members: string }
+            export default pattern<Record<string, never>>(() => ({
+              seen: Writable.perSession.of<Draft>({ title: "", members: "" }),
+              hidden: Writable.perSession.of<Draft>({ title: "", members: "" }),
+            }));`,
+        }],
+      }, { space });
+      const piece = servingRuntime.getCell(space, "seed-retry-piece");
+      await servingRuntime.runSynced(piece, compiled, {});
+      await servingRuntime.idle();
+      const seenId = piece.key("seen").resolveAsCell().getAsNormalizedFullLink()
+        .id;
+      const hiddenId = piece.key("hidden").resolveAsCell()
+        .getAsNormalizedFullLink().id;
+      // The viewer: a client of its own, whose page watches the piece and
+      // writes its own instance of a draft. Its runtime runs none of the
+      // pattern.
+      const viewerManager = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const viewerRuntime = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: viewerManager,
+        experimental: { serverExecution: true },
+      });
+      cleanups.push(async () => {
+        await viewerRuntime.dispose();
+        await viewerManager.close();
+      });
+      const viewer = viewerRuntime.scopeKeyIdentity;
+      const viewerKey = resolveScopeKey("session", viewer);
+
+      const waveAt = () =>
+        new WaveAccumulator({
+          space,
+          basisSeq: Engine.serverSeq(engine),
+          scopeKeyIdentity: {
+            principal: signer.did(),
+            sessionId: "seed-retry-wave",
+          },
+          replicaFor: (s) => servingManager.open(s).replica,
+          lease,
+        });
+      // The serving loop stamps each run with its context; the seed's names
+      // the viewer it seeds for, which keys its writes.
+      const stamped = {
+        runStamper: (
+          tx: Parameters<typeof stampWaveRunContext>[0],
+          info: {
+            actionId?: string;
+            kind?: "derivation" | "event-handler" | "bookkeeping";
+            scopeKeyIdentity?: { principal?: string; sessionId?: string };
+          },
+        ) =>
+          stampWaveRunContext(
+            tx,
+            {
+              actionId: info.actionId,
+              kind: info.kind,
+              ...(info.scopeKeyIdentity === undefined
+                ? {}
+                : { scopeKeyIdentity: info.scopeKeyIdentity }),
+            } as Parameters<typeof stampWaveRunContext>[1],
+          ),
+      };
+      // The seed seals its create of the viewer's instance, found absent,
+      // into the first wave. The viewer's first keystroke lands before that
+      // wave commits.
+      const first = waveAt();
+      servingRuntime.installSealDestination(first, stamped);
+      expect(
+        await servingRuntime.runner.seedOwedDefaultsFor(piece, viewer, {
+          reached: (link) => link.id === seenId,
+        }),
+      ).toBe(true);
+      servingRuntime.clearSealDestination();
+      const typed = viewerRuntime.edit();
+      viewerRuntime.getCellFromLink({
+        space,
+        id: seenId as never,
+        path: [],
+        scope: "session",
+      }).withTx(typed).setRawUntyped({ title: "B" });
+      expect((await typed.commit().settled).error).toBeUndefined();
+      // The keystroke reaches the serving replica, as its frame does in a
+      // running server.
+      await server.flushSessions([space]);
+      await servingManager.open(space).pullToServerHead?.();
+      const retry = waveAt();
+      servingRuntime.installSealDestination(retry, stamped);
+      const dropped = await first.commitWave(ownSink());
+      await first.settled();
+      expect(dropped.dispositions).toEqual([{ kind: "dropped" }]);
+
+      for (let i = 0; i < 50 && retry.contributionCount === 0; i++) {
+        await clock.settle();
+      }
+      expect(retry.contributionCount).toBe(1);
+      servingRuntime.clearSealDestination();
+      const landed = await retry.commitWave(ownSink());
+      await retry.settled();
+      expect(landed.dispositions).toEqual([{ kind: "committed" }]);
+
+      expect(
+        Engine.readState(engine, { id: seenId, scopeKey: viewerKey })
+          ?.document?.value,
+      ).toEqual({ title: "B", members: "" });
+      expect(
+        Engine.readState(engine, { id: hiddenId, scopeKey: viewerKey })
+          ?.document,
+      ).toBeUndefined();
+    } finally {
+      servingRuntime.clearSealDestination();
+      for (const cleanup of cleanups) await cleanup();
+      await servingRuntime.dispose();
+      await servingManager.close();
+    }
+  });
+
   it("drops a scoped-default seed when the viewer wrote the instance before the wave opened and the seed had yet to see the write", async () => {
     // The loop's own writes read the same lagging view. A seed that found a
     // viewer's instance absent, sealing into a wave opened after the
@@ -1434,6 +1693,91 @@ describe("stage D seal-into-wave", () => {
     expect(outcome.seq).toBeUndefined();
     expect(Engine.readState(engine, { id: wLink.id })?.document).toEqual({
       value: { value: 99 },
+    });
+  });
+
+  it("makes a dropped bookkeeping write's retry wait until the replica has taken every commit the write lost to", async () => {
+    // A dropped bookkeeping contribution, a piece start's among them, is
+    // retried in place, and the retry writes every document of the dropped
+    // write again over what the replica holds of it. Started before the
+    // replica takes a commit the write lost to, it writes over that commit
+    // without having seen it. This server sends a session the commits it
+    // owes only when it is told to, so the case decides when the replica
+    // takes each rival commit.
+
+    await connectToManualServer();
+
+    const cell = (name: string) =>
+      runtime.getCell<{ value: number }>(space, name, undefined);
+    const first = cell("wave-dropped-retry-first");
+    const second = cell("wave-dropped-retry-second");
+    const fresh = cell("wave-dropped-retry-fresh");
+    await first.sync();
+    await second.sync();
+    const lease = await liveLease();
+    const wave = newWave({ lease });
+    runtime.installSealDestination(wave);
+
+    const tx = runtime.edit();
+    stampWaveRunContext(tx, { actionId: "start", kind: "bookkeeping" });
+    first.withTx(tx).set({ value: 1 });
+    second.withTx(tx).set({ value: 2 });
+    fresh.withTx(tx).set({ value: 3 });
+    expect((await tx.commit().settled).error).toBeUndefined();
+    const settlement = waveSettlementOf(tx);
+    expect(settlement).toBeDefined();
+
+    // Rival sessions write the first two documents mid-wave. The replica
+    // takes the write to the first before the wave commits, and the write to
+    // the second only when the server is told to send it.
+    const rivalSet = async (target: typeof first, value: number) => {
+      const rivalStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const rival = new Runtime({
+        apiUrl: new URL(import.meta.url),
+        storageManager: rivalStorage,
+      });
+      try {
+        const rivalTx = rival.edit();
+        rival.getCellFromLink<{ value: number }>(
+          target.getAsNormalizedFullLink(),
+        ).withTx(rivalTx).set({ value });
+        expect((await rivalTx.commit().settled).error).toBeUndefined();
+      } finally {
+        await rival.dispose();
+        await rivalStorage.close();
+      }
+    };
+    await rivalSet(first, 99);
+    await server.flushSessions([space]);
+    await storageManager.open(space).pullToServerHead?.();
+    await rivalSet(second, 88);
+
+    runtime.clearSealDestination();
+    const outcome = await wave.commitWave(newSink());
+    await wave.settled();
+    expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+    const { error } = await settlement!;
+    expect(error?.waveWithdrawalCause).toBe("contribution-dropped");
+    expect(second.get()).toBeUndefined();
+
+    const seenByRetry = runtime.awaitCommitRetryReadiness(
+      error,
+      undefined,
+      error?.supersededOutputs,
+    ).then(() => ({
+      first: first.get(),
+      second: second.get(),
+      fresh: fresh.get(),
+    }));
+    // A round trip to the server, over which a wait for nothing would end.
+    await storageManager.open(space).pullToServerHead?.();
+    await server.flushSessions([space]);
+    expect(await seenByRetry).toEqual({
+      first: { value: 99 },
+      second: { value: 88 },
+      fresh: undefined,
     });
   });
 
@@ -1808,6 +2152,171 @@ describe("stage D seal-into-wave", () => {
     // drop rolled the overlay back — no stale-hash flip for later reads.
     expect(internalDoc.get()).toEqual({ inputHash: "new" });
     await lease.release();
+  });
+
+  /**
+   * Seals into a first wave a handler run that writes `y` and `w`, then into
+   * a second wave a run of `kind` that reads that pending `y` and writes `z`
+   * (or, given `writeFree`, writes nothing and still has the wave accept
+   * it), and, unless `rival` is false, has the first wave requeue its run
+   * over a rival commit to `w`. `y` is in the home space, or in another
+   * space, where the second run then writes nothing. Commits both waves and
+   * returns the second wave's outcome and what the store holds for `z`.
+   */
+  const commitBehindWithdrawnWrite = async (
+    kind: "event-handler" | "derivation",
+    ySpace: "home" | "foreign",
+    { rival = true, writeFree = false } = {},
+  ) => {
+    const foreign = ySpace === "home" ? space : (await Identity.fromPassphrase(
+      "wave read-only space, across waves",
+    )).did() as MemorySpace;
+    const engines = new Map<MemorySpace, Engine.Engine>([[space, engine]]);
+    if (ySpace === "foreign") {
+      const foreignEngine = await server.engineForSpace(foreign);
+      seedGenesisAcl(foreignEngine, foreign);
+      engines.set(foreign, foreignEngine);
+    }
+    const sink = () =>
+      new EngineWaveCommitSink({
+        engineFor: (s) => engines.get(s)!,
+        sessionId: executionLeaseHolder(`service:${space}`),
+      });
+    const lease = await liveLease();
+    const y = runtime.getCell<{ value: number }>(
+      foreign,
+      "wave-dep-y",
+      undefined,
+    );
+    const w = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-w",
+      undefined,
+    );
+    const z = runtime.getCell<{ value: number }>(
+      space,
+      "wave-dep-z",
+      undefined,
+    );
+    const run = async (
+      context: Parameters<typeof stampWaveRunContext>[1],
+      body: (tx: IExtendedStorageTransaction) => void,
+    ) => {
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, context);
+      body(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+    };
+
+    const wave1 = newWave({ lease });
+    runtime.installSealDestination(wave1);
+    await run(
+      {
+        actionId: "handle-b",
+        kind: "event-handler",
+        eventId: "b",
+        acting: { user: "did:key:alice", session: "sess-1" },
+        capabilityRef: "cap:test-grant",
+      },
+      (tx) => {
+        tx.enableMultiSpaceWrites?.([foreign, space]);
+        y.withTx(tx).set({ value: 1 });
+        w.withTx(tx).set({ value: 1 });
+      },
+    );
+    runtime.clearSealDestination();
+    const wave2 = newWave({ lease });
+    runtime.installSealDestination(wave2);
+    await run(
+      kind === "event-handler"
+        ? { actionId: "handle-a", kind, eventId: "a" }
+        : { actionId: "derive-z", kind },
+      (tx) => {
+        const value = y.withTx(tx).get()!.value + 1;
+        if (writeFree) requireWaveAcceptance(tx);
+        else z.withTx(tx).set({ value });
+      },
+    );
+    runtime.clearSealDestination();
+
+    // A rival commit to `w` has the first wave requeue its run.
+    if (rival) {
+      Engine.applyCommit(engine, {
+        sessionId: "rival-session",
+        principal: "user:rival",
+        commit: {
+          localSeq: 1,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: w.getAsNormalizedFullLink().id,
+            value: { value: { value: 1000 } },
+          }],
+        },
+      });
+    }
+    const outcome1 = await wave1.commitWave(sink());
+    await wave1.settled();
+    expect(outcome1.requeuedEventIds).toEqual(rival ? ["b"] : []);
+
+    const outcome2 = await wave2.commitWave(sink());
+    await wave2.settled();
+    await lease.release();
+    return {
+      outcome: outcome2,
+      z: Engine.read(engine, { id: z.getAsNormalizedFullLink().id })?.value,
+    };
+  };
+
+  for (const ySpace of ["home", "foreign"] as const) {
+    const where = ySpace === "home" ? "" : ", in a space it writes nothing to,";
+
+    it(`requeues a handler run that read${where} the pending write of an earlier wave's run that wave requeued, rather than committing it`, async () => {
+      const { outcome, z } = await commitBehindWithdrawnWrite(
+        "event-handler",
+        ySpace,
+      );
+      expect(outcome.committedEventIds).toEqual([]);
+      expect(outcome.requeuedEventIds).toEqual(["a"]);
+      expect(z).toBeUndefined();
+    });
+
+    it(`drops a derivation that read${where} the pending write of an earlier wave's run that wave requeued, rather than committing it`, async () => {
+      const { outcome, z } = await commitBehindWithdrawnWrite(
+        "derivation",
+        ySpace,
+      );
+      expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+      expect(z).toBeUndefined();
+    });
+  }
+
+  it("commits a handler run that read, in a space it writes nothing to, the pending write of an earlier wave's run that wave committed", async () => {
+    const { outcome, z } = await commitBehindWithdrawnWrite(
+      "event-handler",
+      "foreign",
+      { rival: false },
+    );
+    expect(outcome.committedEventIds).toEqual(["a"]);
+    expect(z).toEqual({ value: 2 });
+  });
+
+  it("drops a derivation that wrote nothing and read, in a space it writes nothing to, the pending write of an earlier wave's run that wave requeued", async () => {
+    const { outcome } = await commitBehindWithdrawnWrite(
+      "derivation",
+      "foreign",
+      { writeFree: true },
+    );
+    expect(outcome.dispositions[0]).toEqual({ kind: "dropped" });
+  });
+
+  it("commits a derivation that wrote nothing and read, in a space it writes nothing to, the pending write of an earlier wave's run that wave committed", async () => {
+    const { outcome } = await commitBehindWithdrawnWrite(
+      "derivation",
+      "foreign",
+      { rival: false, writeFree: true },
+    );
+    expect(outcome.dispositions[0]).toEqual({ kind: "committed" });
   });
 
   it("requeues a raced consequence (C8b) — never lost, never doubled across waves — and annotates + records its basis when it lands", async () => {
@@ -4846,7 +5355,7 @@ describe("stage D seal-into-wave", () => {
     await wave2.settled();
     expect(outcome2.dispositions[0]).toEqual({ kind: "dropped" });
     expect(outcome2.requeuedEventIds).toEqual([]);
-    // The forged/raced authored value stands (accepted threat model).
+    // The forged/raced authored value stands (protocol.md §1's open problem).
     const stored = Engine.readState(engine, { id: wmLink.id });
     expect(stored?.document).toEqual({ value: { seq: 999 } });
   });
@@ -6054,9 +6563,9 @@ describe("stage D seal-into-wave", () => {
     );
     const { cell } = witness;
     const lease = await liveLease();
-    const firstWave = newWave({ lease });
+    const firstWave = newWave({ lease, basisSeq: 0 });
     const recoveryWave = newWave({ lease });
-    const route = routePieceInstantiationWaves(firstWave, recoveryWave);
+    const route = routePieceInstantiationWaves(firstWave);
     const failures: Array<{ actionId: string; error: unknown }> = [];
     runtime.pieceStartCommitFailureObserver = (failure) => {
       failures.push(failure);
@@ -6066,7 +6575,7 @@ describe("stage D seal-into-wave", () => {
     await route.firstSeal;
     await runtime.idle();
     await route.idleSeals();
-    route.useRecoveryWave();
+    route.useRecoveryWave(recoveryWave);
 
     // Every document the first wave wrote appears to have advanced, and a
     // whole-document rival write overlaps it. Bookkeeping cannot commute with
@@ -6107,21 +6616,88 @@ describe("stage D seal-into-wave", () => {
     await lease.release();
   });
 
+  it("retries a dropped piece start only once the replica has taken the commit it was dropped over", async () => {
+    // A rival writes the piece's result document while the start's wave is
+    // open, so the wave drops the start. Its retry writes the result document
+    // again, so it waits until the replica takes the rival's commit, which
+    // this server sends only when it is told to.
+
+    await connectToManualServer();
+
+    const witness = await stoppedWitnessPiece("wave-piece-retry-waits");
+    const lease = await liveLease();
+    const firstWave = newWave({ lease });
+    const route = routePieceInstantiationWaves(firstWave);
+    const failures: Array<{ actionId: string; error: unknown }> = [];
+    runtime.pieceStartCommitFailureObserver = (failure) => {
+      failures.push(failure);
+    };
+
+    expect(await runtime.start(witness.cell)).toBe(true);
+    await route.firstSeal;
+    await runtime.idle();
+    await route.idleSeals();
+
+    // The server holds the rival's commit and sends it to the sessions
+    // watching the document when it is told to.
+    const resultId = witness.cell.getAsNormalizedFullLink().id;
+    const stored = Engine.readState(engine, { id: resultId, scopeKey: "space" })
+      ?.document;
+    expect(stored).toBeDefined();
+    Engine.applyCommit(engine, {
+      sessionId: "rival-session",
+      principal: "user:rival",
+      commit: {
+        localSeq: 1,
+        reads: { confirmed: [], pending: [] },
+        operations: [{
+          op: "set",
+          id: resultId,
+          value: { ...stored, value: { witness: 100 } },
+        }],
+      },
+    });
+    const recoveryWave = newWave({ lease });
+    route.useRecoveryWave(recoveryWave);
+
+    const firstOutcome = await firstWave.commitWave(newSink());
+    await firstWave.settled();
+    expect(firstOutcome.dispositions).toContainEqual({ kind: "dropped" });
+    await storageManager.open(space).pullToServerHead?.();
+    expect(route.recoverySeals()).toBe(0);
+    expect(witness.instantiations()).toBe(2);
+
+    server.markSpaceDirty(space, [toDirtyKey(resultId)]);
+    await server.flushSessions([space]);
+    await route.recoverySeal;
+    await runtime.idle();
+    runtime.clearSealDestination();
+    const recoveryOutcome = await recoveryWave.commitWave(newSink());
+    await recoveryWave.settled();
+    await runtime.runner.idlePieceInstantiationSettlements();
+    expect(recoveryOutcome.aborted).toBeUndefined();
+    expect(route.recoverySeals()).toBe(1);
+    expect(failures).toEqual([]);
+    expect(witness.instantiations()).toBe(3);
+    expect(witness.lastRunInstantiation()).toBe(3);
+    await lease.release();
+  });
+
   it("tears down after a second dropped piece-instantiation contribution instead of retrying again", async () => {
     const witness = await stoppedWitnessPiece(
       "wave-piece-instantiate-second-drop",
     );
     const lease = await liveLease();
-    const firstWave = newWave({ lease });
-    const recoveryWave = newWave({ lease });
-    const route = routePieceInstantiationWaves(firstWave, recoveryWave);
+    const firstWave = newWave({ lease, basisSeq: 0 });
+    const recoveryWave = newWave({ lease, basisSeq: 0 });
+    const route = routePieceInstantiationWaves(firstWave);
     const conflictSink = wholeDocumentConflictSink(newSink());
 
     expect(await runtime.start(witness.cell)).toBe(true);
     await route.firstSeal;
     await runtime.idle();
     await route.idleSeals();
-    route.useRecoveryWave();
+    route.useRecoveryWave(recoveryWave);
     await firstWave.commitWave(conflictSink);
     await firstWave.settled();
     await route.recoverySeal;
@@ -6148,9 +6724,9 @@ describe("stage D seal-into-wave", () => {
       { throwOnInstantiation: 3 },
     );
     const lease = await liveLease();
-    const firstWave = newWave({ lease });
+    const firstWave = newWave({ lease, basisSeq: 0 });
     const recoveryWave = newWave({ lease });
-    const route = routePieceInstantiationWaves(firstWave, recoveryWave);
+    const route = routePieceInstantiationWaves(firstWave);
     const failures: unknown[] = [];
     runtime.pieceStartCommitFailureObserver = ({ error }) => {
       failures.push(error);
@@ -6160,7 +6736,7 @@ describe("stage D seal-into-wave", () => {
     await route.firstSeal;
     await runtime.idle();
     await route.idleSeals();
-    route.useRecoveryWave();
+    route.useRecoveryWave(recoveryWave);
     await firstWave.commitWave(wholeDocumentConflictSink(newSink()));
     await firstWave.settled();
     await runtime.runner.idlePieceInstantiationSettlements();
@@ -6232,9 +6808,9 @@ describe("stage D seal-into-wave", () => {
       "wave-piece-instantiate-stop",
     );
     const lease = await liveLease();
-    const firstWave = newWave({ lease });
+    const firstWave = newWave({ lease, basisSeq: 0 });
     const recoveryWave = newWave({ lease });
-    const route = routePieceInstantiationWaves(firstWave, recoveryWave);
+    const route = routePieceInstantiationWaves(firstWave);
     const readinessEntered = Promise.withResolvers<void>();
     const heldReadiness = Promise.withResolvers<void>();
     // Park the recovery inside the readiness gate. The withdrawal error the
@@ -6257,7 +6833,7 @@ describe("stage D seal-into-wave", () => {
     await route.firstSeal;
     await runtime.idle();
     await route.idleSeals();
-    route.useRecoveryWave();
+    route.useRecoveryWave(recoveryWave);
     await firstWave.commitWave(wholeDocumentConflictSink(newSink()));
     await firstWave.settled();
     await readinessEntered.promise;
@@ -6282,7 +6858,7 @@ describe("stage D seal-into-wave", () => {
     const lease = await liveLease();
     const firstWave = newWave({ lease });
     const recoveryWave = newWave({ lease });
-    const route = routePieceInstantiationWaves(firstWave, recoveryWave);
+    const route = routePieceInstantiationWaves(firstWave);
     const failures: unknown[] = [];
     runtime.pieceStartCommitFailureObserver = ({ error }) => {
       failures.push(error);
@@ -6292,7 +6868,7 @@ describe("stage D seal-into-wave", () => {
     await route.firstSeal;
     await runtime.idle();
     await route.idleSeals();
-    route.useRecoveryWave();
+    route.useRecoveryWave(recoveryWave);
     firstWave.abandon("whole-wave lifecycle recovery owns this case");
     await firstWave.settled();
     await runtime.runner.idlePieceInstantiationSettlements();

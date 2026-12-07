@@ -6,7 +6,7 @@
 //   entries' `null` sentinels stamped with the issuing commit's seq —
 //   append patches and whole-value sets both; an AUTHORED write
 //   carrying the sentinel (a client authoring into its own instance —
-//   protocol.md §1's accepted intrusion class) is stored as-is.
+//   protocol.md §1's intrusion class) is stored as-is.
 // - APPEND NONCE DEDUPE: a derived append whose nonce already exists in
 //   the STORED instance is dropped from the append — the deterministic
 //   nonce (one per event × navigateTo instance) makes producer re-runs
@@ -45,6 +45,7 @@ import {
   type SessionEffectsDocValue,
   setServerExecutionConfig,
 } from "../v2.ts";
+import { test } from "@commonfabric/test-support/test";
 
 const SPACE = "did:key:z6Mk-effects-doc-test-space";
 const SERVICE = `service:${SPACE}`;
@@ -179,7 +180,7 @@ const ackCommit = (
     } as ClientCommit,
   });
 
-Deno.test("effects doc: issuedIn stamping, nonce dedupe, per-instance addressing", async (t) => {
+test("effects doc: issuedIn stamping, nonce dedupe, per-instance addressing", async (t) => {
   const { engine, path } = await createEngine();
   setServerExecutionConfig(true);
   try {
@@ -278,7 +279,7 @@ Deno.test("effects doc: issuedIn stamping, nonce dedupe, per-instance addressing
   }
 });
 
-Deno.test("effects doc: the retirement scan (protocol §5's next-wave retirement)", async (t) => {
+test("effects doc: the retirement scan (protocol §5's next-wave retirement)", async (t) => {
   const { engine, path } = await createEngine();
   setServerExecutionConfig(true);
   try {

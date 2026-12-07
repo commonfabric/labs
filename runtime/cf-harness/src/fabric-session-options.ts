@@ -22,6 +22,7 @@ export const HARNESS_FABRIC_SESSION_OPTION_NAMES = [
   "fabric-cfc-flow-labels",
   "fabric-cfc-posture",
   "max-confidentiality",
+  "admit-caveat-kinds",
 ] as const;
 
 /**
@@ -125,6 +126,36 @@ export const resolveHarnessFabricSessionConfig = (
       { ceiling: "--max-confidentiality", onExceed: "--max-confidentiality" },
     ).maxConfidentiality;
   }
+  const rawCaveatKinds = typeof args["admit-caveat-kinds"] === "string"
+    ? args["admit-caveat-kinds"].trim()
+    : undefined;
+  let caveatKinds: string[] | undefined;
+  if (rawCaveatKinds !== undefined) {
+    let parsedKinds: unknown;
+    try {
+      parsedKinds = JSON.parse(rawCaveatKinds);
+    } catch (error) {
+      throw new Error(
+        `--admit-caveat-kinds must be JSON: ${describeFailure(error)}`,
+      );
+    }
+    if (
+      !Array.isArray(parsedKinds) ||
+      !parsedKinds.every((kind) => typeof kind === "string" && kind !== "")
+    ) {
+      throw new Error(
+        "--admit-caveat-kinds must be a JSON array of caveat kinds",
+      );
+    }
+    // The policy admits beside a ceiling; with none, every clause is
+    // observed already, and a list accepted here would read as a bound.
+    if (maxConfidentiality === undefined) {
+      throw new Error(
+        "--admit-caveat-kinds needs --max-confidentiality: the kinds are admitted beside a read ceiling",
+      );
+    }
+    if (parsedKinds.length > 0) caveatKinds = [...new Set(parsedKinds)];
+  }
   let fabricSession: HarnessFabricSessionConfig | undefined;
   if (
     fabricApiUrl !== undefined || fabricIdentity !== undefined ||
@@ -164,6 +195,7 @@ export const resolveHarnessFabricSessionConfig = (
       ...(maxConfidentiality !== undefined
         ? { cfcReadMaxConfidentiality: maxConfidentiality }
         : {}),
+      ...(caveatKinds !== undefined ? { cfcReadCaveatKinds: caveatKinds } : {}),
     };
   } else if (
     fabricCfcEnforcementMode !== undefined ||

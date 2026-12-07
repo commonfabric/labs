@@ -725,7 +725,20 @@ The current package provides:
   parser leaves of a value starting with `-` written as a separate word;
 - persistent provider configuration and structured config/auth control, with
   durable bounded Codex refresh health;
-- workspace, Fabric, and explicit host mounts with path containment;
+- workspace, Fabric, and explicit host mounts with path containment; a host
+  mount may hide names in its root (`hide=.git`): `runsc` covers each spelling
+  the host's volume reads as one that is a directory (`.GIT` too where the
+  volume ignores case) with an empty read-only `tmpfs`, refuses a container
+  where one is a file or a link or the volume ignores characters in names (HFS+,
+  FAT, exFAT), and leaves an absent one alone rather than create it on the host;
+  no tool resolves a path inside one in any spelling, and no other mount may be
+  inside one or hold one writable without hiding it too. What it leaves open: a
+  job with a writable mount can create an absent hidden name, or a `.git` in any
+  folder below the root; a name the host creates while a session's container
+  runs is not masked in it, and gVisor drops a mask when the host replaces the
+  directory under it; a read-only mount of a folder that holds a hidden name
+  shows it. An embedder that runs git over a writable mount should not trust
+  what the folder's own configuration names;
 - sandboxed shell, file, image, web-fetch, skills, edit/write, and delegation
   tools, over the direct `runsc` driver as a run names it or its platform
   defaults, with named `bash` sessions; see
@@ -824,6 +837,13 @@ The current package provides:
   registry digest fields, and the invocation is labeled with confidentiality
   alone, because a non-empty `integrity` array in `cfcInputLabels` makes the
   sandbox fail to start (CT-2302);
+- sealed skill-script runs: in a run whose engine built its own runsc runtime, a
+  sandbox-target call the run would not admit as a side effect, naming no `cwd`,
+  runs on a runtime built for the one call with network mode `none`, no fabric
+  mount, every mount read-only and the artifact root hidden, and is classed
+  `read`, so a `quote`-bound child runs it under `enforce-explicit`. A call the
+  run admits runs unsealed, as before. The record says `sealed` and names the
+  root filesystem path, not a measured image digest;
 - recoverable rejection of a malformed tool call: a name no tool answers to,
   arguments that are not a JSON object, or a `delegate_task` argument of the
   wrong shape comes back as a `cf-harness.invalid-tool-call` tool result naming
@@ -930,8 +950,14 @@ The current package provides:
   injected as a `<skill_context source="handle:<token>">` block beside the
   profile preload; it bypasses the registry — no resource index, name-based
   selection retired for the delegated path — and the child's activation records
-  `source: "skill-handle"` with the token and the digest of the injected text.
-  Where the handle came from an acquisition, the context header carries its
+  `source: "skill-handle"` with the token, the digest of the injected text, and
+  `cfcPromptRole: "quote"`. The child runs with its prompt-slot binding lowered
+  to `quote`, so a parent's `direct-command` does not reach it: under
+  `enforce-explicit` it may only read, and under `enforce-strict` it may call
+  only its return channels. A child whose acquired skill an accepted review
+  covers (`--reviewed-skills`) keeps the parent's binding instead, and its
+  manifest records the review as `reviewedSkill`. Where the handle came from an
+  acquisition, the context header carries its
   `pin="owner/repo/slug@<commit sha>"` for `run_skill_script`, and the child
   mounts that one skill's acquired scripts read-only at `/acquired-skill` and no
   other skill's, in a sandbox of its own built from the parent's configuration
@@ -1106,7 +1132,14 @@ The current package provides:
   space server, whose runtime reads under it); it is refused without a fabric
   session, recorded with its source as `readMaxConfidentiality` in
   `fabricSessionCfc`, printed in the operator summary, and inherited unchanged
-  by a delegated child;
+  by a delegated child; beside it, `--admit-caveat-kinds` names the caveat kinds
+  the run's observation policy admits from any source (CFC §18.3) when the
+  harness measures a host's answer, a Loom retrieval row or a command's answer,
+  a browser host's page, a `view_image` frame, an image review's parent context
+  and reply, or a child's return referent (the session runtime's cell and query
+  reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
+  dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
+  neither of which admits a kind;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity

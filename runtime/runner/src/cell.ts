@@ -113,6 +113,7 @@ import {
   nextMaintenanceRevision,
   projectMember,
 } from "./builtins/indexed-collection/maintenance.ts";
+import { listIndexedCollection } from "./builtins/indexed-collection/registry.ts";
 import { encodeCellToSigilString } from "./builtins/sqlite/cf-link-codec.ts";
 import { sqliteQueryNodeFactory } from "./builtins/sqlite/query-node.ts";
 import { checkSqliteRowLabelWrite } from "./builtins/sqlite/row-label-write.ts";
@@ -420,7 +421,10 @@ const storedSchemaForWritePolicyInput = (
     type: "application/json",
     path: [],
   }, {
-    meta: { ...ignoreReadForScheduling, ...internalVerifierRead },
+    meta: Object.freeze({
+      ...ignoreReadForScheduling,
+      ...internalVerifierRead,
+    }),
   });
   if (!isObjectOrArray(stored) || stored.value === undefined) {
     return undefined;
@@ -609,11 +613,11 @@ const arrayItemPolicyInput = (
   // too.
   const held = tx.readValueOrThrow(parent, {
     nonRecursive: true,
-    meta: {
+    meta: Object.freeze({
       ...ignoreReadForScheduling,
       ...internalVerifierRead,
       ...excludeReadFromConflict,
-    },
+    }),
   });
   if (
     !Array.isArray(held) &&
@@ -1451,6 +1455,15 @@ export function markCellDocumentSynced(cell: Cell<any>): void {
   markSynced(requireCellImpl(cell));
 }
 
+/**
+ * Starts loading the document of `cell` through the schema the cell carries,
+ * unless the cell holds it loaded, and does not wait for the load. A load
+ * that fails is logged.
+ */
+export function startCellDocumentLoad(cell: Cell<any>): void {
+  startLoadOf(requireCellImpl(cell));
+}
+
 /** Loads a document for a captured resolution identity without retaining a transaction. */
 export function syncCellForIdentity<T>(
   cell: Cell<T>,
@@ -1525,6 +1538,7 @@ let setOf: (
 ) => void;
 let labelViewOf: (cell: CellImpl<FabricValue>) => CfcLabelView | undefined;
 let markSynced: (cell: CellImpl<FabricValue>) => void;
+let startLoadOf: (cell: CellImpl<FabricValue>) => void;
 let isStreamCell: (cell: CellImpl<FabricValue>) => boolean;
 let pullProjectedOf: <R>(
   cell: CellImpl<FabricValue>,
@@ -2448,14 +2462,14 @@ export class CellImpl<T extends FabricValue>
    * collection's own space.
    */
   add(kind: string, member: unknown): void {
-    const collection = this.#indexedCollectionDescriptor();
+    const collection = this.#indexedCollection();
     if (collection === undefined || !this.#tx) {
       throw new TypeError(
         "`.add()` is only available on an indexed collection, within a " +
           "transaction (e.g. inside a handler)",
       );
     }
-    const { descriptor } = indexedKindOf(collection, String(kind));
+    const { descriptor } = indexedKindOf(collection.descriptor, String(kind));
     const cell = asBoundCell(member);
     if (cell === undefined) {
       throw new TypeError("an indexed collection holds cells only");
@@ -2469,6 +2483,15 @@ export class CellImpl<T extends FabricValue>
     }
     const rows = projectMember(this.#tx, kind, descriptor, cell);
     addMemberRows(this, descriptor, rows);
+    // A runtime that maintains the collections of spaces whose declaring
+    // piece it never loaded finds this one in the registry, so the commit
+    // that gives the collection a member lists it.
+    listIndexedCollection(
+      this.#runtime,
+      this.#tx,
+      this.withTx(this.#tx).resolveAsCell(),
+      collection.id,
+    );
     // A piece the calling handler has just made is set up only if something
     // the handler writes refers to it, and a row is not such a write. The
     // handle is written by every `exec()` already, so it carries the
@@ -2477,7 +2500,7 @@ export class CellImpl<T extends FabricValue>
       "latest",
     ).set(cell);
     const bound = cell.withTx(this.#tx);
-    this.#registerIndexedCollection([
+    this.#registerIndexedCollection(collection.id, [
       bound.getAsNormalizedFullLink().id,
       bound.resolveAsCell().getAsNormalizedFullLink().id,
     ], rows);
@@ -2485,29 +2508,35 @@ export class CellImpl<T extends FabricValue>
 
   /**
    * Helper for the indexed-collection methods, which returns this cell's
-   * collection descriptor, or `undefined` when its value is not the handle
-   * of one.
+   * collection descriptor and the id of the database that holds its rows, or
+   * `undefined` when its value is not the handle of a database that declares
+   * one.
    */
-  #indexedCollectionDescriptor(): IndexedCollectionDescriptor | undefined {
-    return indexedCollectionDescriptorOf(this.getRaw({ lastNode: "value" }));
+  #indexedCollection():
+    | { descriptor: IndexedCollectionDescriptor; id: string }
+    | undefined {
+    const value: unknown = this.getRaw({ lastNode: "value" });
+    const descriptor = indexedCollectionDescriptorOf(value);
+    return descriptor !== undefined && isSqliteDbRef(value)
+      ? { descriptor, id: value.id }
+      : undefined;
   }
 
   /**
    * Helper for the indexed-collection methods, which makes the collection
    * known to the runtime's maintainer once this transaction's writes are
    * durable, and has it re-read the members whose own documents are
-   * `members`. A member added in the transaction that creates it can hold
-   * fields this transaction has not written yet, and the commit carrying them
-   * can reach the maintainer before the member's rows exist to be found.
+   * `members`. `id` is the id of the collection's database. A member added
+   * in the transaction that creates it can hold fields this transaction has
+   * not written yet, and the commit carrying them can reach the maintainer
+   * before the member's rows exist to be found.
    */
   #registerIndexedCollection(
+    id: string,
     members: readonly string[] = [],
     added?: MemberRows,
   ): void {
     const handle = this.resolveAsCell().getAsNormalizedFullLink();
-    const value: unknown = this.getRaw({ lastNode: "value" });
-    if (!isSqliteDbRef(value)) return;
-    const id = value.id;
     const maintainer = this.#runtime.indexedCollections;
     const durable = () => {
       maintainer.register(handle, id);
@@ -2579,10 +2608,13 @@ export class CellImpl<T extends FabricValue>
     // each addressed from `resolvedToValueLink`, which the unmarked
     // resolution above produced.
     if (
-      this.isStream(resolvedToValueLink, {
-        ...ignoreReadForScheduling,
-        ...writeDestinationRead,
-      })
+      this.isStream(
+        resolvedToValueLink,
+        Object.freeze({
+          ...ignoreReadForScheduling,
+          ...writeDestinationRead,
+        }),
+      )
     ) {
       // Stream behavior
 
@@ -2998,11 +3030,11 @@ export class CellImpl<T extends FabricValue>
             // carries is no input of this run (CFC §18.6.2, write-destination
             // reads; `docs/specs/cfc-write-destination-reads.md`).
             const currentEntries = this.#tx.readValueOrThrow(entriesLink, {
-              meta: {
+              meta: Object.freeze({
                 ...ignoreReadForScheduling,
                 ...mergeableOpRead,
                 ...writeDestinationRead,
-              },
+              }),
             });
             const emittedEntry = {
               eventId: emittedId,
@@ -3268,6 +3300,7 @@ export class CellImpl<T extends FabricValue>
             run.tx,
             resolvedToValueLink,
             `a write into another space reached \`${resolvedToValueLink.id}\` while its document was still loading`,
+            { write: true },
           );
           if (run.tx.dispatchedHandlerNotRun !== undefined) {
             return this as unknown as Cell<T>;
@@ -3322,7 +3355,7 @@ export class CellImpl<T extends FabricValue>
         newValue,
         this.#frame?.cause,
         undefined,
-        frameAnchorIds(this.#frame),
+        frameAnchorIds(this.#frame, newValue),
       );
 
       // The value at `writeLink` is now the one supplied here, whatever the
@@ -3509,7 +3542,7 @@ export class CellImpl<T extends FabricValue>
     // exposing content or length to the caller. It joins neither observed
     // labels nor conflict preconditions; explicit handler reads retain both.
     const currentValue = this.#tx.readValueOrThrow(resolvedLink, {
-      meta: { ...mergeableOpRead, ...writeDestinationRead },
+      meta: Object.freeze({ ...mergeableOpRead, ...writeDestinationRead }),
     });
     const cause = this.#frame?.cause;
 
@@ -3524,7 +3557,7 @@ export class CellImpl<T extends FabricValue>
         currentValue,
         values,
         cause,
-        frameAnchorIds(this.#frame),
+        frameAnchorIds(this.#frame, values, currentValue),
       );
     } else {
       if (currentValue !== undefined) {
@@ -3563,7 +3596,7 @@ export class CellImpl<T extends FabricValue>
         [...created, ...values],
         cause,
         undefined,
-        frameAnchorIds(this.#frame),
+        frameAnchorIds(this.#frame, [...created, ...values]),
       );
     }
 
@@ -3605,8 +3638,14 @@ export class CellImpl<T extends FabricValue>
       resolvedLink,
       resolvedLink.schema ?? this.schema,
     );
+    // The destination snapshot decides only whether each candidate is
+    // appended, and where, as `push()`'s does: what is written is the
+    // caller's candidates, and nothing returns to the caller. So it joins
+    // neither observed labels nor conflict preconditions. Resolving an
+    // existing element's link to compare it reads that element's document
+    // as an ordinary observation, and explicit handler reads retain theirs.
     let currentValue = this.#tx.readValueOrThrow(resolvedLink, {
-      meta: mergeableOpRead,
+      meta: Object.freeze({ ...mergeableOpRead, ...writeDestinationRead }),
     });
     const cause = this.#frame?.cause;
     const stored = Array.isArray(currentValue);
@@ -3696,7 +3735,7 @@ export class CellImpl<T extends FabricValue>
         existing,
         toAdd,
         cause,
-        frameAnchorIds(this.#frame),
+        frameAnchorIds(this.#frame, toAdd, existing),
       );
     } else {
       diffAndUpdate(
@@ -3706,7 +3745,7 @@ export class CellImpl<T extends FabricValue>
         [...existing, ...toAdd],
         cause,
         undefined,
-        frameAnchorIds(this.#frame),
+        frameAnchorIds(this.#frame, [...existing, ...toAdd]),
       );
     }
     this.#tx.recordMergeableOp?.(resolvedLink, {
@@ -3950,21 +3989,33 @@ export class CellImpl<T extends FabricValue>
     type ElemT = T extends (infer U)[] ? U : never;
     const got = this.get();
     if (!Array.isArray(got)) {
+      if (memberOfKind === undefined) {
+        throw new Error("Can't remove from non-array value");
+      }
       // On an indexed collection, `remove()` takes a member out of it, named
       // as `add()` names one: `ref` is the kind, and `memberOfKind` the
       // member. The signature a pattern compiles against, which requires
       // both, is `IndexedCollections.remove()`.
-      const collection = this.#indexedCollectionDescriptor();
-      const member = asBoundCell(memberOfKind);
-      if (collection !== undefined && member !== undefined && this.#tx) {
-        const { kind, descriptor } = indexedKindOf(collection, String(ref));
-        for (const key of memberKeysOf(member.withTx(this.#tx))) {
-          deleteMemberRows(this, kind, descriptor, key);
-        }
-        this.#registerIndexedCollection();
-        return;
+      const collection = this.#indexedCollection();
+      if (collection === undefined || !this.#tx) {
+        throw new TypeError(
+          "`.remove()` of a member is only available on an indexed " +
+            "collection, within a transaction (e.g. inside a handler)",
+        );
       }
-      throw new Error("Can't remove from non-array value");
+      const { kind, descriptor } = indexedKindOf(
+        collection.descriptor,
+        String(ref),
+      );
+      const member = asBoundCell(memberOfKind);
+      if (member === undefined) {
+        throw new TypeError("an indexed collection holds cells only");
+      }
+      for (const key of memberKeysOf(member.withTx(this.#tx))) {
+        deleteMemberRows(this, kind, descriptor, key);
+      }
+      this.#registerIndexedCollection(collection.id);
+      return;
     }
     const array = got as ElemT[];
     const index = typeof ref === "object"
@@ -4618,7 +4669,10 @@ export class CellImpl<T extends FabricValue>
     // with this cell's own value).
     if (onlyIfDifferent) {
       const current = this.#tx.readValueOrThrow(this.#link, {
-        meta: { ...ignoreReadForScheduling, ...internalVerifierRead },
+        meta: Object.freeze({
+          ...ignoreReadForScheduling,
+          ...internalVerifierRead,
+        }),
       });
       if (valueEqual(current, inlined)) return;
     }
@@ -4657,7 +4711,10 @@ export class CellImpl<T extends FabricValue>
       "writeRedirect",
     );
     const value = this.#tx.readValueOrThrow(writeLink, {
-      meta: { ...markReadAsAttemptedWrite, ...allowMutableTransactionRead },
+      meta: Object.freeze({
+        ...markReadAsAttemptedWrite,
+        ...allowMutableTransactionRead,
+      }),
     });
     if (value === undefined) {
       throw new Error("Cannot apply a CFC schema to an absent value");
@@ -4671,7 +4728,10 @@ export class CellImpl<T extends FabricValue>
 
   getArgumentCell<U>(schema?: JSONSchema): Cell<U> | undefined {
     const metaReadOptions = {
-      meta: { ...ignoreReadForScheduling, ...internalVerifierRead },
+      meta: Object.freeze({
+        ...ignoreReadForScheduling,
+        ...internalVerifierRead,
+      }),
     };
     const linkObj = this.getMetaRaw("argument", metaReadOptions);
     if (linkObj === undefined) return undefined;
@@ -5401,6 +5461,9 @@ export class CellImpl<T extends FabricValue>
     markSynced = (cell) => {
       cell.#synced = true;
     };
+    startLoadOf = (cell) => {
+      if (!cell.#synced) cell.#startLoad(); // No await, just kicking this off
+    };
     isStreamCell = (cell) => cell.isStream();
     pullProjectedOf = (cell, project, options) =>
       cell.#pullProjected(project, options, false);
@@ -6112,13 +6175,49 @@ function validateStaticData(value: unknown): void {
  * frame that nothing pops until that runtime is disposed, so a cell made while
  * a runtime is alive always carries one and this always hands back a source.
  * Making the cell inside a handler or a lift puts that frame's counter behind
- * the ids instead. Where the cell was made is what decides, not where the write
- * happens.
+ * the ids instead, and making it inside a builtin's run puts `written` behind
+ * them (`Frame.builtinRun`). Where the cell was made is what decides, not where
+ * the write happens.
  */
 export function frameAnchorIds(
   frame: Frame | undefined,
-): (() => number) | undefined {
-  return frame === undefined ? undefined : () => frame.generatedIdCounter++;
+  written: unknown,
+  extending?: readonly unknown[],
+): (() => string | number) | undefined {
+  if (frame === undefined) return undefined;
+  if (frame.builtinRun !== true) return () => frame.generatedIdCounter++;
+  // Under a builtin's run the seeds come from the write: what it writes (with,
+  // for an append, the stored array it extends) and a count from zero within it. A builtin's run restarts its frame's counter, and its stores
+  // are read back and written again by its later runs, so seeding from the
+  // counter would hand a new element the id an earlier run gave another.
+  // Seeded from the write, every runtime running the node mints the same
+  // documents for the same write (speculation.md §2), and a write of
+  // anything else mints documents of its own. What is hashed is the write in
+  // the form it is stored in: builder artifacts flattened as the write path
+  // flattens them (`diffAndUpdate()`), cells as links and a `Date` as its
+  // instant, since `createRef` reads a raw `Date` as `{}`. It is hashed once,
+  // on the first element anchored.
+  let writeId: string | undefined;
+  let count = 0;
+  return () => {
+    writeId ??= toURI(
+      createRef(
+        {
+          // The flattened write is a `CellLinkInput` that the type of
+          // `flattenBuilderArtifacts()` cannot state; `convertCellsToLinks()`
+          // vets what it walks, and refuses what is not.
+          write: convertCellsToLinks(
+            flattenBuilderArtifacts(written, {
+              isLeaf: isCellResultForDereferencing,
+            }) as CellLinkInput,
+          ),
+          ...(extending === undefined ? {} : { extending }),
+        },
+        frame.cause,
+      ),
+    );
+    return `${writeId}/${count++}`;
+  };
 }
 
 /**

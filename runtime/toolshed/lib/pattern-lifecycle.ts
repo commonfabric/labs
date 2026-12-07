@@ -315,7 +315,11 @@ async function runServedVerb<Verb extends ServedLifecycleVerbDescriptor>(
       { space, caller: callerDid, detail: authority.logDetail },
       "pattern-lifecycle verb refused",
     );
-    return refuse("forbidden", authority.message);
+    // A read of the ACL that failed decides nothing about the caller.
+    return refuse(
+      authority.kind === "acl-unreadable" ? "internal" : "forbidden",
+      authority.message,
+    );
   }
   try {
     const run = await host.runLifecycleVerb(space as MemorySpace, verb);

@@ -1,9 +1,14 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 
 import { Identity } from "@commonfabric/identity";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { RuntimeProcessor } from "@/backends/runtime-processor.ts";
 import { ownerClient } from "@/backends/worker-client.ts";
@@ -171,6 +176,19 @@ describe("runtime-processor", () => {
       } finally {
         await processor.dispose();
       }
+    });
+
+    it("refuses a space host that is no URL before the check runs, so a report names only hosts the check parsed", async () => {
+      let asked = 0;
+      await expect(initialize(() => {
+        asked++;
+        return Promise.resolve(false);
+      }, {
+        awaitHealth: true,
+        spaceHostMap: { [federatedSpace]: "not a host" },
+      })).rejects.toThrow(`Invalid spaceHostMap entry for ${federatedSpace}`);
+      expect(asked).toBe(0);
+      expect(notices).toEqual([]);
     });
 
     it("posts no notice for a check that fails after the processor was disposed", async () => {

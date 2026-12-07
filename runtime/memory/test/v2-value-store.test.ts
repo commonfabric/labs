@@ -7,10 +7,10 @@
  */
 
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { Database } from "@db/sqlite";
 import { encodeULEB128 } from "@commonfabric/bytes/leb128";
 import type { FabricValue } from "@commonfabric/data-model";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import { encodeMemoryBoundary } from "../v2.ts";
 import {

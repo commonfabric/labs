@@ -51,6 +51,7 @@ import {
   schemaTrackerKey,
   type TrackedAttribution,
   type TraversalContext,
+  type TraversalPause,
 } from "./traverse.ts";
 
 /**
@@ -69,6 +70,7 @@ export type {
   IAttestation,
   ObjectStorageManager,
   SchemaPathSelector,
+  TraversalPause,
 };
 export {
   coveringSelector,
@@ -91,9 +93,19 @@ export type GraphQueryWalkStats = {
   schemaMemoHits: number;
 
   /** Positions the traversal ran from its own stack rather than on the
-   * JavaScript stack, which it does once the data is deep enough
-   * (`SchemaObjectTraverser.nativeDepthHandoffs`). */
+   * JavaScript stack (`SchemaObjectTraverser.nativeDepthHandoffs`). A
+   * `visit()` runs a position from there once the data is deep enough; a
+   * `visitInSlices()` runs every position from there, so its count says how
+   * large the walk was and nothing of how deep. */
   nativeDepthHandoffs: number;
+
+  /**
+   * Session-scoped links left unfollowed because the walk acts as a
+   * principal with no session. A walk that counts none reached nothing that
+   * depends on who walked it beyond the scope instances its tracker keys
+   * name.
+   */
+  unresolvedLinkScopes: number;
 };
 
 export const createGraphQueryWalkStats = (): GraphQueryWalkStats => ({
@@ -106,6 +118,7 @@ export const createGraphQueryWalkStats = (): GraphQueryWalkStats => ({
   getDocAtPathCalls: 0,
   schemaMemoHits: 0,
   nativeDepthHandoffs: 0,
+  unresolvedLinkScopes: 0,
 });
 
 /**
@@ -148,8 +161,8 @@ export type GraphQueryWalkOptions = {
    * The acting identity the walk's tracker keys resolve scoped addresses
    * against (key-vocabulary.md §1 sites 5–6): coverage proven for one scope
    * INSTANCE is not coverage of another. The identity arrives with the work
-   * — the memory server's query path supplies the querying session's —
-   * never from ambient state (key-vocabulary.md §3).
+   * — the memory server's query path supplies the one it walks a graph's
+   * roots under — never from ambient state (key-vocabulary.md §3).
    */
   identity: ScopeKeyIdentity;
 
@@ -314,9 +327,8 @@ export class GraphQueryWalk {
       return sourceKey;
     };
     const referrerKeyOf = (
-      source: { id: string; scope?: CellScope } | undefined,
-    ): string | undefined => {
-      if (source === undefined) return undefined;
+      source: { id: string; scope?: CellScope },
+    ): string => {
       const sourceKey = trackerKeyOf(source);
       return this.#keyOverrides.get(sourceKey) ?? sourceKey;
     };
@@ -361,16 +373,14 @@ export class GraphQueryWalk {
         attributions.outside = entry.depth;
       }
     };
-    // Whether `made` is an attribution to `referrer` this visit has not made
-    // yet, which it then holds.
-    const attributesAnew = (
+    // Notes that this visit has made `made` to `referrer`, so that a
+    // memoized position replayed for it later does not make it again
+    // (`standsFor`).
+    const hold = (
       made: RecordAttribution,
       referrer: string | undefined,
-    ): boolean => {
-      const { held } = attributionsTo(referrer);
-      if (held.has(made)) return false;
-      held.add(made);
-      return true;
+    ): void => {
+      attributionsTo(referrer).held.add(made);
     };
     // The attributions `memoized` stands for that `held` does not, with
     // those of the memoized positions it stands for in turn, each once, and
@@ -410,7 +420,7 @@ export class GraphQueryWalk {
       made: MissingAttribution,
       referrerKey: string | undefined,
     ): void => {
-      if (!attributesAnew(made, referrerKey)) return;
+      hold(made, referrerKey);
       const { link } = made;
       const selector = internPathSelector({
         path: ["value", ...link.path],
@@ -437,7 +447,7 @@ export class GraphQueryWalk {
       made: TrackedAttribution,
       referrer: string | undefined,
     ): void => {
-      if (!attributesAnew(made, referrer)) return;
+      hold(made, referrer);
       onTrackedDoc?.(made.key, made.selector, referrer, made.kind);
     };
     const reportTracked = (
@@ -551,6 +561,9 @@ export class GraphQueryWalk {
         },
       };
     }
+    this.#context.onUnresolvedLinkScope = () => {
+      this.stats.unresolvedLinkScopes++;
+    };
     // The manager serves stored documents and nothing is handed back to be
     // written elsewhere, so an inline array element is walked where it is
     // stored.
@@ -625,6 +638,64 @@ export class GraphQueryWalk {
     docKey?: `${string}/${ScopeKey}/${string}`,
     referrer?: string,
   ): void {
+    const entered = this.#enterVisit(document, selector, docKey, referrer);
+    if (entered === undefined) return;
+    if (entered.traverser !== undefined) {
+      entered.traverser.traverse(entered.doc);
+      this.#addTraverserStats(entered.traverser);
+    }
+    this.#loadLabelSchemaDoc(entered.tx, document);
+  }
+
+  /**
+   * Like `visit()`, except that it runs the walk in slices: it yields
+   * wherever `pause()` returns `true` as the traversal hands a position
+   * over (`SchemaObjectTraverser.traverseInSlices()`), and continues from
+   * there when resumed. What it records is what `visit()` records, but for
+   * `stats.nativeDepthHandoffs`, which counts every position.
+   *
+   * Between slices the walk holds its place in this instance, so nothing
+   * else may use the instance, its schema tracker or its memo until the walk
+   * has run to its end. A walk given up part way leaves the tracker holding
+   * records whose reach it did not walk, so its caller discards the
+   * instance, the tracker and the memo with it.
+   */
+  *visitInSlices(
+    document: IAttestation,
+    selector: SchemaPathSelector,
+    pause: TraversalPause,
+    docKey?: `${string}/${ScopeKey}/${string}`,
+    referrer?: string,
+  ): Generator<void, void, void> {
+    const entered = this.#enterVisit(document, selector, docKey, referrer);
+    if (entered === undefined) return;
+    if (entered.traverser !== undefined) {
+      yield* entered.traverser.traverseInSlices(entered.doc, pause);
+      this.#addTraverserStats(entered.traverser);
+    }
+    this.#loadLabelSchemaDoc(entered.tx, document);
+  }
+
+  /**
+   * Helper for `visit()` and `visitInSlices()`, which records `document`
+   * under `selector` and returns the transaction the visit reads through
+   * with, where the document's value is to be traversed, the traverser and
+   * the document the traversal starts at. It returns `undefined` for a
+   * document that holds nothing to walk.
+   */
+  #enterVisit(
+    document: IAttestation,
+    selector: SchemaPathSelector,
+    docKey: `${string}/${ScopeKey}/${string}` | undefined,
+    referrer: string | undefined,
+  ):
+    | { tx: ExtendedStorageTransaction; traverser?: undefined }
+    | {
+      tx: ExtendedStorageTransaction;
+      traverser: SchemaObjectTraverser<FabricValue>;
+      doc: IMemorySpaceValueAttestation;
+    }
+    | undefined {
     const effectiveSelector = selector.schema === undefined
       ? { ...selector, schema: false }
       : selector;
@@ -671,7 +742,7 @@ export class GraphQueryWalk {
     };
 
     if (!isObjectNotArray(document.value)) {
-      return;
+      return undefined;
     }
 
     const tx = new ExtendedStorageTransaction(
@@ -704,15 +775,23 @@ export class GraphQueryWalk {
           undefined,
           this.#memo,
         );
-        traverser.traverse(nextDoc);
-        this.#addTraverserStats(traverser);
+        return { tx, traverser, doc: nextDoc };
       }
     }
+    return { tx };
+  }
 
-    // The schema document the labels are stated against, loaded even when
-    // selector coverage skipped the traversal above: coverage proves reach,
-    // and a reader of a labeled document is owed that schema wherever it
-    // reached the document from.
+  /**
+   * Helper for `visit()` and `visitInSlices()`, which loads the schema
+   * document the labels of `document` are stated against. A visit loads it
+   * even when selector coverage skipped the traversal: coverage proves
+   * reach, and a reader of a labeled document is owed that schema wherever
+   * it reached the document from.
+   */
+  #loadLabelSchemaDoc(
+    tx: ExtendedStorageTransaction,
+    document: IAttestation,
+  ): void {
     const loaded = {
       address: { ...document.address, space: this.#space },
       value: document.value,

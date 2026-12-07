@@ -5,7 +5,6 @@
  */
 
 import { expect } from "@std/expect";
-import { afterEach, describe, it } from "@std/testing/bdd";
 
 import {
   getModernCellRepConfig,
@@ -21,6 +20,7 @@ import {
 import { ExecutorHost } from "../src/executor/host.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
 import { Runtime } from "../src/runtime.ts";
 import {
@@ -54,6 +54,9 @@ describe("ExperimentalOptions", () => {
           computedCellIds: false,
           lazyMaterialization: false,
           readerSchemaPrecedence: false,
+          cfcCommittedSubjectCandidates: false,
+          pieceCreatorRecord: false,
+          cfcPatternReclassification: false,
         },
       });
       expect(runtime.experimental).toEqual({
@@ -61,6 +64,8 @@ describe("ExperimentalOptions", () => {
         agentBuiltin: false,
         localFold: false,
         pieceCreatorRecord: false,
+        cfcCommittedSubjectCandidates: false,
+        cfcPatternReclassification: false,
         instanceNames: false,
         contentAddressedSchemas: true,
         commitPreconditions: false,
@@ -89,7 +94,9 @@ describe("ExperimentalOptions", () => {
         modernCellRep: true,
         agentBuiltin: true,
         localFold: false,
-        pieceCreatorRecord: false,
+        pieceCreatorRecord: true,
+        cfcCommittedSubjectCandidates: true,
+        cfcPatternReclassification: true,
         instanceNames: false,
         contentAddressedSchemas: true,
         commitPreconditions: true,
@@ -116,7 +123,9 @@ describe("ExperimentalOptions", () => {
         modernCellRep: false,
         agentBuiltin: true,
         localFold: false,
-        pieceCreatorRecord: false,
+        pieceCreatorRecord: true,
+        cfcCommittedSubjectCandidates: true,
+        cfcPatternReclassification: true,
         instanceNames: false,
         contentAddressedSchemas: true,
         commitPreconditions: true,

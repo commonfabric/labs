@@ -1,7 +1,7 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { cfcLabelDocumentHash } from "@commonfabric/runner/cfc";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   assembleTopic,
@@ -9,7 +9,9 @@ import {
   type Field,
   formatTopic,
   formatTopicLine,
+  keepsCollection,
   linkOf,
+  memberPieces,
   type MirrorData,
   type Plain,
   searchTopics,
@@ -200,6 +202,81 @@ describe("mirror", () => {
       expect(reader.number(root, "n")).toBe(5);
       expect(reader.number(root, "list")).toBeUndefined();
       expect(reader.items(reader.child(root, "n"))).toEqual([]);
+    });
+  });
+
+  describe("keepsCollection()", () => {
+    /** Whether a board whose input document holds `input` keeps one. */
+    const keeps = (input: Plain) =>
+      keepsCollection(
+        new DocReader(copyOf({ "of:input": input }), SPACE),
+        "of:input",
+      );
+
+    it("returns `false` for a board whose input holds a `names` map and no `lastNumber`", () => {
+      expect(keeps({ names: { "1": mark("of:alias-1") } })).toBe(false);
+      expect(keeps({ names: {} })).toBe(false);
+    });
+
+    it("returns `true` for a board whose input holds `lastNumber`, or no `names` map", () => {
+      expect(keeps({ lastNumber: 0 })).toBe(true);
+      expect(keeps({ lastNumber: 2, names: { "1": mark("of:alias-1") } }))
+        .toBe(true);
+      expect(keeps({})).toBe(true);
+      expect(keeps({ names: "not a map" })).toBe(true);
+    });
+  });
+
+  describe("memberPieces()", () => {
+    const PIECES = {
+      "of:piece-1": { piece: "of:piece-1", input: "of:input-1", via: [] },
+      "of:piece-2": { piece: "of:piece-2", input: "of:input-2", via: [] },
+      "of:piece-3": { piece: "of:piece-3", input: "of:input-3", via: [] },
+      "of:piece-4": { piece: "of:piece-4", input: "of:input-4", via: [] },
+    };
+
+    it("returns each member under the number its row holds, or else the one its Topic stores", () => {
+      const reader = new DocReader(
+        copyOf({
+          "of:input-1": { shortName: "7" },
+          "of:input-2": { shortName: "2" },
+          "of:input-3": { shortName: "1" },
+          "of:input-4": { shortName: "04" },
+        }),
+        SPACE,
+      );
+
+      expect([
+        ...memberPieces(reader, {
+          db: "fid1:db",
+          seq: 1,
+          members: {
+            "of:piece-3": null,
+            "of:piece-1": "1",
+            "of:piece-2": null,
+            "of:piece-4": null,
+            "of:piece-5": null,
+          },
+        }, PIECES),
+      ]).toEqual([["1", "of:piece-1"], ["2", "of:piece-2"]]);
+    });
+
+    it("needs the input document of a member whose row holds no number", () => {
+      const reader = new DocReader(copyOf({}), SPACE);
+      const named = memberPieces(reader, {
+        db: "fid1:db",
+        seq: 1,
+        members: { "of:piece-1": null },
+      }, PIECES);
+
+      expect(named.size).toBe(0);
+      expect([...reader.missing]).toEqual(["of:input-1"]);
+    });
+
+    it("returns nothing for a copy holding no rows", () => {
+      const reader = new DocReader(copyOf({}), SPACE);
+
+      expect(memberPieces(reader, undefined, PIECES).size).toBe(0);
     });
   });
 

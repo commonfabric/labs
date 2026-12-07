@@ -11,11 +11,22 @@
  */
 
 import type {
+  CiJob,
+  Disagreement,
   FlakeEvidence,
   ScoreInputs,
+  SeenRun,
+  TestFailure,
   TestIdentity,
 } from "@commonfabric/test-support/records";
-import { testIdentityKey } from "@commonfabric/test-support/records";
+import {
+  isDay,
+  parseCiJob,
+  parseDisagreement,
+  parseSeenRun,
+  parseTestFailure,
+  testIdentityKey,
+} from "@commonfabric/test-support/records";
 import { minOf } from "@commonfabric/collections/math";
 import {
   isObjectNotArray,
@@ -47,7 +58,7 @@ import {
 } from "./policy.ts";
 
 /** Where a failure happened, which changes what it means. */
-export type NewRealTestFailurePlace = "local" | "pr" | "main";
+export type NewRealTestFailurePlace = SeenRun["place"];
 
 /** One execution of one test, as the publisher reads it from a report. */
 export interface Observation {
@@ -92,6 +103,18 @@ export interface Observation {
 
   /** Where it ran, which is what a new real test failure there is worth. */
   place: NewRealTestFailurePlace;
+
+  /**
+   * Whether the run's tree held uncommitted changes, so that the code it
+   * tested is not the code at `commit`.
+   */
+  dirty: boolean;
+
+  /**
+   * The job that recorded it, for a continuous-integration run. One object
+   * is shared by every observation its job recorded.
+   */
+  ci?: CiJob;
 
   /**
    * What a passing execution on a lane's runner took, in milliseconds,
@@ -147,6 +170,15 @@ export interface IdentityState {
   flakesByDay: Record<string, number>;
 
   /**
+   * Failures on `main` per day, whatever caused them. The default branch
+   * runs every test, the held-back ones included, and a failure there is
+   * the test failing where every test runs rather than a change still
+   * being worked on breaking it. This and `flakesByDay` say when a test
+   * held back as flaky last failed.
+   */
+  mainFailuresByDay: Record<string, number>;
+
+  /**
    * The day's passing durations, counted by bucket. Counted rather than
    * kept, because keeping every duration would make the state object
    * grow with the number of runs rather than with the number of tests.
@@ -177,6 +209,135 @@ export interface IdentityState {
    * continuing, and waits.
    */
   pendingMain: Array<PendingMainFailure>;
+
+  /**
+   * The newest `FAILURES_KEPT` of the disagreements `flakesByDay`
+   * counts, oldest first, aged over the same window. Absent where there
+   * are none.
+   */
+  disagreements?: Disagreement[];
+
+  /**
+   * The newest `FAILURES_KEPT` of the failures `mainFailuresByDay` counts
+   * outside the runs that failed a crowd of tests, oldest first, aged over
+   * the same window. Absent where there are none.
+   */
+  mainFailures?: TestFailure[];
+}
+
+/**
+ * How many of an identity's disagreements, and how many of its failures on
+ * `main`, a state keeps, which is enough for someone fixing the test to open
+ * several of the runs without the state growing with every flake.
+ */
+const FAILURES_KEPT = 10;
+
+/**
+ * The newest `FAILURES_KEPT` distinct ones of `list`, by the day of the
+ * failing run. A job that runs a test several times and sees it fail more
+ * than once names the same runs each time, and those are kept once.
+ */
+function newestFailures<F extends Disagreement>(list: readonly F[]): F[] {
+  const runKey = (
+    run: SeenRun | undefined,
+  ) => [run?.place, run?.ci?.runId, run?.ci?.runAttempt, run?.ci?.job];
+  const distinct = new Map(list.map((held) => [
+    JSON.stringify([
+      held.day,
+      held.commit,
+      held.seed,
+      ...runKey(held.failed),
+      ...runKey(held.passed),
+    ]),
+    held,
+  ]));
+  return [...distinct.values()]
+    .sort((a, b) => a.day < b.day ? -1 : a.day > b.day ? 1 : 0)
+    .slice(-FAILURES_KEPT);
+}
+
+/** Sets a state's disagreements to the newest of `list`. */
+function keepDisagreements(
+  state: IdentityState,
+  list: readonly Disagreement[],
+): void {
+  const kept = newestFailures(list);
+  if (kept.length > 0) state.disagreements = kept;
+  else delete state.disagreements;
+}
+
+/** Sets a state's failures on `main` to the newest of `list`. */
+function keepMainFailures(
+  state: IdentityState,
+  list: readonly TestFailure[],
+): void {
+  const kept = newestFailures(list);
+  if (kept.length > 0) state.mainFailures = kept;
+  else delete state.mainFailures;
+}
+
+/**
+ * Counts a disagreement: a run at `point` that failed beside one that
+ * passed there, dated by the failing run's day.
+ */
+function disagreedAt(
+  state: IdentityState,
+  day: string,
+  point: Pick<Observation, "commit" | "seed">,
+  failed: SeenRun,
+  passed: SeenRun | undefined,
+): void {
+  bump(state.flakesByDay, day);
+  keepDisagreements(state, [...(state.disagreements ?? []), {
+    day,
+    commit: point.commit,
+    ...(point.seed === undefined ? {} : { seed: point.seed }),
+    failed,
+    ...(passed === undefined ? {} : { passed }),
+  }]);
+}
+
+/**
+ * What names a run: its place and, for a continuous-integration run, its
+ * job. Two copies of one run, as a batch replayed from disk or a stored
+ * context gives them, name it alike.
+ */
+function runKey({ place, ci }: SeenRun): string {
+  return JSON.stringify([place, ci?.runId, ci?.runAttempt, ci?.job]);
+}
+
+/** The run an observation was made in. */
+function runOfObservation(observation: Observation): SeenRun {
+  return observation.ci === undefined
+    ? { place: observation.place }
+    : { place: observation.place, ci: observation.ci };
+}
+
+/**
+ * Reads a state's disagreements and its failures on `main` forward, dropping
+ * any that do not read as such, and the jobs its pending failures on `main`
+ * name likewise, since each becomes the failing run of a disagreement.
+ */
+export function readFailuresForward(state: IdentityState): void {
+  for (const pending of state.pendingMain) {
+    if (pending.ci !== undefined && parseCiJob(pending.ci) === undefined) {
+      delete pending.ci;
+    }
+  }
+  const held: unknown = state.disagreements;
+  keepDisagreements(
+    state,
+    Array.isArray(held)
+      ? held.map(parseDisagreement).filter((read) => read !== undefined)
+      : [],
+  );
+  const failures: unknown = state.mainFailures;
+  keepMainFailures(
+    state,
+    Array.isArray(failures)
+      ? failures.map(parseTestFailure).filter((read) => read !== undefined)
+      : [],
+  );
 }
 
 /** What `main` last said about one identity, in each order it ran it in. */
@@ -251,6 +412,9 @@ export interface PendingMainFailure {
   seed?: number;
   source: string;
 
+  /** The job that recorded the failure. */
+  ci?: CiJob;
+
   /**
    * Whether the breakage arrived in a crowd: a run that newly broke at
    * least `MASS_FAILURE_MIN_IDENTITIES` identities. Whichever of them a
@@ -272,7 +436,7 @@ export interface PendingMainFailure {
  * of them; an aggregate carrying none was written before the stamps
  * began. It is stored under the name `catchRule`.
  */
-export const NEW_REAL_TEST_FAILURE_RULE = 5;
+export const NEW_REAL_TEST_FAILURE_RULE = 6;
 
 /** One day's new real test failures of one identity. */
 export interface NewRealTestFailureDay {
@@ -295,6 +459,7 @@ export function emptyState(): IdentityState {
     failuresByDay: {},
     runsByDay: {},
     flakesByDay: {},
+    mainFailuresByDay: {},
     costByDay: {},
     pendingMain: [],
   };
@@ -418,10 +583,13 @@ export function daysHeld(state: IdentityState): Set<string> {
     ...Object.keys(state.failuresByDay),
     ...Object.keys(state.runsByDay),
     ...Object.keys(state.flakesByDay),
+    ...Object.keys(state.mainFailuresByDay),
     ...Object.keys(state.costByDay),
   ]);
   for (const pending of state.pendingMain) days.add(pending.day);
   for (const day of state.ordersOnMain ?? []) days.add(day);
+  for (const held of state.disagreements ?? []) days.add(held.day);
+  for (const held of state.mainFailures ?? []) days.add(held.day);
   return days;
 }
 
@@ -454,7 +622,12 @@ export function moveHistory(
     delete from.newRealTestFailureDays[day];
   }
   for (
-    const field of ["failuresByDay", "runsByDay", "flakesByDay"] as const
+    const field of [
+      "failuresByDay",
+      "runsByDay",
+      "flakesByDay",
+      "mainFailuresByDay",
+    ] as const
   ) {
     for (const [day, count] of Object.entries(from[field])) {
       if (!moves(day)) continue;
@@ -478,6 +651,18 @@ export function moveHistory(
     if (moves(pending.day)) into.pendingMain.push(pending);
   }
   from.pendingMain = from.pendingMain.filter((pending) => !moves(pending.day));
+  const disagreements = from.disagreements ?? [];
+  keepDisagreements(into, [
+    ...(into.disagreements ?? []),
+    ...disagreements.filter((held) => moves(held.day)),
+  ]);
+  keepDisagreements(from, disagreements.filter((held) => !moves(held.day)));
+  const mainFailures = from.mainFailures ?? [];
+  keepMainFailures(into, [
+    ...(into.mainFailures ?? []),
+    ...mainFailures.filter((held) => moves(held.day)),
+  ]);
+  keepMainFailures(from, mainFailures.filter((held) => !moves(held.day)));
   const recorded = from.ordersOnMain ?? [];
   const moved = recorded.filter((day) => moves(day));
   if (moved.length > 0) {
@@ -518,8 +703,10 @@ export function renameInContext(
       const to = rename(key, seen.day);
       if (to === key) continue;
       seen.identities.delete(key);
-      const held = seen.identities.get(to) ?? new Set<string>();
-      for (const outcome of outcomes) held.add(outcome);
+      const held: OutcomeRuns = seen.identities.get(to) ?? new Map();
+      for (const [outcome, run] of outcomes) {
+        if (!held.has(outcome)) held.set(outcome, run);
+      }
       seen.identities.set(to, held);
     }
   }
@@ -628,7 +815,15 @@ function resolvePendingMain(
     // same-commit check that catches this within one batch does not see
     // it, and dropping the pending failure silently would lose the flake
     // as well as the new real test failure.
-    bump(state.flakesByDay, here.day);
+    disagreedAt(
+      state,
+      here.day,
+      here,
+      here.ci === undefined
+        ? { place: "main" }
+        : { place: "main", ci: here.ci },
+      runOfObservation(observation),
+    );
     return;
   }
   // A pass at a point where the test also failed, with no failure there
@@ -664,8 +859,8 @@ function pointOf(observation: Pick<Observation, "commit" | "seed">): string {
 /**
  * The run an observation belongs to, as the rule about crowds counts
  * one: what one source saw at one point (see `pointOf`), and for a
- * workstation, at one start. A workstation runs its uncommitted changes
- * on top of the commit it names, so two of its runs at one commit ran
+ * workstation, at one start. A workstation can run uncommitted changes on
+ * top of the commit it names, so two of its runs at one commit can run
  * two different trees. A continuous-integration run is held together by
  * its point and source alone, so its lanes, and a rerun of some of them,
  * count as one run.
@@ -687,14 +882,16 @@ function runOf(observation: Observation): string {
 export interface FoldContext {
   /**
    * The outcomes seen at one commit in one order, by identity, with the
-   * commit's day. Keyed by that point (see `pointOf`) rather than by the
-   * pair of point and identity so that the window below can drop a whole
-   * point at once, and so that a point's name is stored once instead of
-   * against every identity that ran at it.
+   * commit's day. Runs with uncommitted changes are left out. Keyed by
+   * that point (see `pointOf`) rather than by the pair of point and
+   * identity so that the window below can drop a whole point at once, and
+   * so that a point's name is stored once instead of against every
+   * identity that ran at it. Each outcome maps to the first run that gave
+   * it, which is unknown for one a context stored before runs were kept.
    */
   outcomesAtCommit: Map<
     string,
-    { day: string; identities: Map<string, Set<string>> }
+    { day: string; identities: Map<string, OutcomeRuns> }
   >;
 
   /**
@@ -734,6 +931,9 @@ export interface FoldContext {
   crowds: Map<string, { day: string; identities: Set<string> }>;
 }
 
+/** The first run each outcome was seen in, by outcome. */
+export type OutcomeRuns = Map<string, SeenRun | undefined>;
+
 /** One failure of an identity, as the environmental rule counts it. */
 export interface SeenFailure {
   day: string;
@@ -763,10 +963,18 @@ export function emptyContext(): FoldContext {
   };
 }
 
-/** A fold context as it travels between runs. */
+/**
+ * A fold context as it travels between runs. A point's runs are listed once
+ * under `runs`, and the third element of an identity's entry gives, for each
+ * of its outcomes, the index of the run it was first seen in, or -1.
+ */
 export interface StoredFoldContext {
   outcomesAtCommit: Array<
-    [string, { day: string; identities: Array<[string, string[]]> }]
+    [string, {
+      day: string;
+      identities: Array<[string, string[], number[]?]>;
+      runs?: SeenRun[];
+    }]
   >;
   recentCommits: string[];
   mainAtCommit: Array<[string, { day: string; outcome: "pass" | "fail" }]>;
@@ -778,33 +986,31 @@ export interface StoredFoldContext {
 /** The outcomes a record may carry, for validating a stored context. */
 const OUTCOMES = new Set(["pass", "fail", "skip"]);
 
-/**
- * Whether a value is a "yyyy-mm-dd" day this reader can measure from.
- * The parse alone is not enough: a date the calendar does not have rolls
- * into the next month, so "2026-02-31" parses as March 3rd and would be
- * aged from three days later than it claims. What round-trips is a day.
- */
-export function isDay(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    return false;
-  }
-  const at = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(at.getTime()) &&
-    at.toISOString().slice(0, 10) === value;
-}
-
 /** The context, flattened for the aggregate that carries it. */
 export function serializeContext(context: FoldContext): StoredFoldContext {
   return {
-    outcomesAtCommit: [...context.outcomesAtCommit].map(([commit, seen]) => [
-      commit,
-      {
-        day: seen.day,
-        identities: [...seen.identities].map((
-          [key, outcomes],
-        ) => [key, [...outcomes]] as [string, string[]]),
-      },
-    ]),
+    outcomesAtCommit: [...context.outcomesAtCommit].map(([commit, seen]) => {
+      const runs: SeenRun[] = [];
+      const indices = new Map<string, number>();
+      const indexOf = (run: SeenRun | undefined): number => {
+        if (run === undefined) return -1;
+        const key = runKey(run);
+        let index = indices.get(key);
+        if (index === undefined) {
+          index = runs.push(run) - 1;
+          indices.set(key, index);
+        }
+        return index;
+      };
+      const identities = [...seen.identities].map((
+        [key, outcomes],
+      ): [string, string[], number[]] => [
+        key,
+        [...outcomes.keys()],
+        [...outcomes.values()].map(indexOf),
+      ]);
+      return [commit, { day: seen.day, identities, runs }];
+    }),
     recentCommits: [...context.recentCommits],
     mainAtCommit: [...context.mainAtCommit],
     credited: [...context.credited],
@@ -825,28 +1031,41 @@ export function parseContext(value: unknown): FoldContext {
   const context = emptyContext();
   if (!isObjectOrArray(value)) return context;
   const stored = value as Partial<StoredFoldContext>;
-  const pairs = (raw: unknown): Array<[string, unknown]> =>
+  const pairs = (raw: unknown): Array<[string, unknown, ...unknown[]]> =>
     Array.isArray(raw)
-      ? raw.filter((entry): entry is [string, unknown] =>
+      ? raw.filter((entry): entry is [string, unknown, ...unknown[]] =>
         Array.isArray(entry) && typeof entry[0] === "string"
       )
       : [];
 
   for (const [commit, seen] of pairs(stored.outcomesAtCommit)) {
     if (!isObjectOrArray(seen)) continue;
-    const held = seen as { day?: unknown; identities?: unknown };
+    const held = seen as {
+      day?: unknown;
+      identities?: unknown;
+      runs?: unknown;
+    };
     if (!isDay(held.day)) continue;
-    const identities = new Map<string, Set<string>>();
-    for (const [key, raw] of pairs(held.identities)) {
+    const runs = Array.isArray(held.runs) ? held.runs.map(parseSeenRun) : [];
+    const identities = new Map<string, OutcomeRuns>();
+    for (const entry of pairs(held.identities)) {
+      const [key, raw] = entry;
       if (!Array.isArray(raw)) continue;
-      // An outcome this reader does not know would read as one more
-      // thing the identity did at that commit, and two of them is the
-      // test disagreeing with itself — which suppresses a new real test
-      // failure.
-      const outcomes = raw.filter((outcome): outcome is string =>
-        typeof outcome === "string" && OUTCOMES.has(outcome)
-      );
-      if (outcomes.length > 0) identities.set(key, new Set(outcomes));
+      const indices: unknown = entry[2];
+      const outcomes: OutcomeRuns = new Map();
+      raw.forEach((outcome: unknown, at: number) => {
+        // An outcome this reader does not know would read as one more
+        // thing the identity did at that commit, and two of them is the
+        // test disagreeing with itself — which suppresses a new real
+        // test failure.
+        if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return;
+        const index: unknown = Array.isArray(indices) ? indices[at] : -1;
+        outcomes.set(
+          outcome,
+          typeof index === "number" ? runs[index] : undefined,
+        );
+      });
+      if (outcomes.size > 0) identities.set(key, outcomes);
     }
     if (identities.size === 0) continue;
     context.outcomesAtCommit.set(commit, { day: held.day, identities });
@@ -960,7 +1179,8 @@ export interface FoldOptions {
  * at what `main` last said and forwards at what it says next.
  * Observations at one commit in one order are considered together: an
  * identity that both passed and failed there disagreed with itself, which
- * is a flake observation and never a new real test failure.
+ * is a flake observation and never a new real test failure. A run with
+ * uncommitted changes takes no part in that.
  *
  * Both of those need the whole batch in view before any one observation is
  * judged, so this walks the batch more than once and the iterable has to
@@ -1080,6 +1300,19 @@ export function foldObservations(
   // crowd.
   const crowds = context.crowds;
   const lastMainOf = new Map<string, MainOutcomes>();
+  // One run object for each job, rather than one for each observation the
+  // context remembers. A job is found by what it names, since a batch
+  // replayed from disk gives each observation its own copy of its job.
+  const runs = new Map<string, SeenRun>();
+  const sharedRun = (observation: Observation): SeenRun => {
+    const job = runKey(observation);
+    let run = runs.get(job);
+    if (run === undefined) {
+      run = runOfObservation(observation);
+      runs.set(job, run);
+    }
+    return run;
+  };
   const hasFailed = (key: string) => failures.has(key) || failedHere.has(key);
   const evidencing = counting();
   for (const observation of observations) {
@@ -1121,7 +1354,9 @@ export function foldObservations(
         crowd.identities.add(key);
       }
     }
-    if (!counted) continue;
+    // A run with uncommitted changes did not run the code at its commit, so
+    // what it saw is no outcome there.
+    if (!counted || observation.dirty) continue;
     const point = pointOf(observation);
     let seen = outcomesAtCommit.get(point);
     if (seen === undefined) {
@@ -1139,16 +1374,20 @@ export function foldObservations(
       }
     }
     if (!recent.includes(point) && !hasFailed(key)) continue;
-    const outcomes = seen.identities.get(key) ?? new Set<string>();
-    outcomes.add(observation.outcome);
+    const outcomes: OutcomeRuns = seen.identities.get(key) ?? new Map();
+    if (!outcomes.has(observation.outcome)) {
+      outcomes.set(observation.outcome, sharedRun(observation));
+    }
     seen.identities.set(key, outcomes);
   }
 
   // It passed and failed at one commit in one order, with nothing between
-  // the two runs but chance.
+  // the two runs but chance. A run with uncommitted changes ran other code,
+  // so it is no part of a disagreement at its commit.
   const disagreed = (key: string, observation: Observation): boolean =>
+    !observation.dirty &&
     (outcomesAtCommit.get(pointOf(observation))?.identities.get(key)?.size ??
-      0) > 1;
+        0) > 1;
 
   // A failure the default branch was already failing is that branch's
   // breakage, counted once through the branch's own source rather than
@@ -1196,6 +1435,28 @@ export function foldObservations(
   // counts once.
   const credited = context.credited;
 
+  // Whether `main` failed a crowd of tests at a point, in this batch and the
+  // ones before it together. What an earlier batch kept of a crowd that was
+  // not one yet goes.
+  const massFailures = new Map<string, boolean>();
+  const massFailedOnMain = (point: string): boolean => {
+    const known = massFailures.get(point);
+    if (known !== undefined) return known;
+    const failed = [...outcomesAtCommit.get(point)?.identities ?? []]
+      .filter(([, outcomes]) => outcomes.get("fail")?.place === "main");
+    const mass = failed.length >= MASS_FAILURE_MIN_IDENTITIES;
+    massFailures.set(point, mass);
+    for (const [key] of mass ? failed : []) {
+      const state = states.get(key);
+      if (state?.mainFailures === undefined) continue;
+      keepMainFailures(
+        state,
+        state.mainFailures.filter((held) => pointOf(held) !== point),
+      );
+    }
+    return mass;
+  };
+
   const keeping = counting();
   for (const observation of observations) {
     const key = testIdentityKey(observation.test);
@@ -1242,9 +1503,27 @@ export function foldObservations(
     if (observation.outcome === "pass") continue;
 
     bump(state.failuresByDay, day);
+    if (observation.place === "main") {
+      bump(state.mainFailuresByDay, day);
+      if (!massFailedOnMain(pointOf(observation))) {
+        keepMainFailures(state, [...(state.mainFailures ?? []), {
+          day,
+          commit: observation.commit,
+          ...(observation.seed === undefined ? {} : { seed: observation.seed }),
+          failed: sharedRun(observation),
+        }]);
+      }
+    }
 
     if (disagreed(key, observation)) {
-      bump(state.flakesByDay, day);
+      disagreedAt(
+        state,
+        day,
+        observation,
+        sharedRun(observation),
+        outcomesAtCommit.get(pointOf(observation))?.identities.get(key)
+          ?.get("pass"),
+      );
       continue;
     }
     if (environmental(key, day, observation.source)) continue;
@@ -1269,6 +1548,7 @@ export function foldObservations(
         commit: observation.commit,
         ...(observation.seed === undefined ? {} : { seed: observation.seed }),
         source: observation.source,
+        ...(observation.ci === undefined ? {} : { ci: observation.ci }),
         ...(inCrowd ? { crowded: true as const } : {}),
       });
       continue;
@@ -1535,7 +1815,20 @@ export function trimWindows(state: IdentityState, today: string): void {
   drop(state.runsByDay, LONGEST_WINDOW_DAYS);
   drop(state.failuresByDay, CHURN_WINDOW_DAYS);
   drop(state.flakesByDay, FLAKE_WINDOW_DAYS);
+  drop(state.mainFailuresByDay, FLAKE_WINDOW_DAYS);
   drop(state.costByDay, COST_WINDOW_DAYS);
+  keepDisagreements(
+    state,
+    (state.disagreements ?? []).filter((held) =>
+      daysBetween(held.day, today) <= FLAKE_WINDOW_DAYS
+    ),
+  );
+  keepMainFailures(
+    state,
+    (state.mainFailures ?? []).filter((held) =>
+      daysBetween(held.day, today) <= FLAKE_WINDOW_DAYS
+    ),
+  );
   // A failure on the default branch waits here for a later run to judge
   // it, and a test the branch does not go red for is one no run has to
   // arrive for. So this is aged like everything else, over the longest

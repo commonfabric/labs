@@ -15,21 +15,30 @@ import type {
 import { parseCfLinkToSigil } from "../sqlite/cf-link-codec.ts";
 import {
   COLLECTION_META_TABLE,
+  indexedCollectionDeclaration,
   type IndexedCollectionDescriptor,
   indexedCollectionDescriptorOf,
   MEMBER_COLUMN,
   MEMBER_DEPS_TABLE,
+  recordedIndexedCollectionDeclaration,
   SOURCE_COLUMN,
   TARGET_COLUMN,
 } from "./definition.ts";
 import {
+  type ColumnAffinity,
+  columnAffinitySql,
   type IndexedColumnValue,
   type MemberRows,
   moveMemberRows,
   projectMember,
   refreshMemberRows,
   sameMemberRows,
+  storedColumnValues,
 } from "./maintenance.ts";
+import {
+  indexedCollectionRegistry,
+  indexedCollectionRegistryId,
+} from "./registry.ts";
 
 const logger = getLogger("indexed-collection");
 
@@ -42,8 +51,13 @@ const MEMBERS_PER_EVENT = 50;
  */
 const WITHDRAWALS_OWED_AGAIN = 3;
 
-/** Cause of the per-space cell listing the space's indexed collections. */
-const REGISTRY_CAUSE = "indexed-collection-registry";
+/**
+ * Which indexed collections a runtime keeps current: every collection the
+ * registries of the spaces it hears of list, as well as those it declares or
+ * writes (`"listed"`); only those it declares or writes (`"own"`); or none
+ * (`"none"`).
+ */
+export type IndexedCollectionMaintenance = "listed" | "own" | "none";
 
 /** What the maintainer holds for one indexed collection. */
 interface CollectionState {
@@ -55,6 +69,12 @@ interface CollectionState {
 
   /** Ids of documents written since the last drain started. */
   readonly pending: Set<string>;
+
+  /**
+   * Ids of documents owed for maintenance withdrawn too many times in a row,
+   * held for the drain the next write to the space starts.
+   */
+  readonly held: Set<string>;
 
   /**
    * Rows of members a handler added since the last drain started, as `add()`
@@ -74,6 +94,12 @@ interface CollectionState {
    * declaration, which every drain waits for.
    */
   reconciled: Promise<void>;
+
+  /**
+   * The declaration the tables were last found at or brought up to, as the
+   * JSON the database records; `undefined` until then.
+   */
+  declaration: string | undefined;
 
   /** Removes the maintenance event handler. */
   readonly cancel: () => void;
@@ -95,13 +121,12 @@ interface SpaceState {
 }
 
 /**
- * One maintenance event: members to re-read, with the rows they have now;
- * the id of a collection to list in its space's registry; or a declaration
- * to record in the collection's own database, under the key given.
+ * One maintenance event: members to re-read, with the rows they have now; or
+ * a declaration to record in the collection's own database, under the key
+ * given.
  */
 type MaintenanceEvent =
   | { members: MemberRows[] }
-  | { list: string }
   | { record: "migrating" | "declaration"; declaration: string };
 
 /**
@@ -119,24 +144,45 @@ type MaintenanceEvent =
  *
  * The mirror follows stored state: a member field computed by a derivation
  * is re-read when that derivation's result is written, not when its inputs
- * are. A runtime that executes nothing it stores, a client under server
- * execution, maintains nothing.
+ * are. One runtime maintains the collections of a space: its serving runtime
+ * under server execution, and otherwise the toolshed's
+ * `IndexedCollectionHost`, or the one runtime of a process that has no
+ * server. Every other runtime maintains nothing.
  */
 export class IndexedCollectionMaintainer {
   readonly #runtime: Runtime;
+  readonly #mode: IndexedCollectionMaintenance;
   readonly #enabled: boolean;
+  readonly #registryId = indexedCollectionRegistryId();
   readonly #spaces = new Map<MemorySpace, SpaceState>();
 
   /** Per space, what settles once its last queued event's wave has. */
   readonly #turns = new Map<MemorySpace, Promise<void>>();
+
+  /** See `subscribeDrained()`. */
+  readonly #drainedObservers = new Set<() => void>();
+
+  /**
+   * The cells a drain or a reconciliation has synced and goes on to read in
+   * maintenance transactions: a collection's handle, and the members it
+   * re-reads. A release pass keeps the document of a cell still reachable
+   * (`IStorageManager.holdDocument()`), so holding them here keeps each one
+   * loaded until the transactions that read it have ended (`#hold()`). A
+   * member whose document a pass dropped in between would read there as
+   * absent, and project to empty rows.
+   */
+  readonly #reading = new Set<readonly Cell<unknown>[]>();
   readonly #subscription: IStorageSubscription;
   #disposed = false;
 
-  /** Constructs an instance which maintains the collections of `runtime`. */
-  constructor(runtime: Runtime) {
+  /**
+   * Constructs an instance which maintains the collections of `runtime` that
+   * `mode` names.
+   */
+  constructor(runtime: Runtime, mode: IndexedCollectionMaintenance) {
     this.#runtime = runtime;
-    this.#enabled = runtime.experimental.serverExecution !== true ||
-      runtime.servingPosture;
+    this.#mode = mode;
+    this.#enabled = mode !== "none";
     this.#subscription = {
       next: (notification: StorageNotification) => {
         if (this.#disposed) return { done: true };
@@ -147,9 +193,24 @@ export class IndexedCollectionMaintainer {
           notification.type === "integrate" ||
           notification.type === "revert"
         ) {
+          // A release pass or a retraction has the session let go of a
+          // document, which arrives here as a change to a document the
+          // replica no longer covers. Nothing wrote it, and re-reading the
+          // members read from it would only load it again.
           const ids = new Set<string>();
           for (const change of notification.changes) {
-            ids.add(change.address.id);
+            const { id, scope } = change.address;
+            if (
+              notification.type === "integrate" &&
+              runtime.storageManager.documentCovered?.(
+                  notification.space,
+                  id,
+                  scope,
+                ) === false
+            ) {
+              continue;
+            }
+            ids.add(id);
           }
           this.noteWrites(notification.space, ids);
         }
@@ -160,18 +221,47 @@ export class IndexedCollectionMaintainer {
   }
 
   /**
+   * The per-space turns each maintenance event waits for before it is
+   * queued, which a test fills to hold a drain between reading its members
+   * and the transaction that projects them; and the state of each space,
+   * whose latest registry read (`loaded`) a test waits for, since the
+   * runtime does not track it as async work.
+   */
+  get accessForTestingOnly(): {
+    readonly turns: Map<MemorySpace, Promise<void>>;
+    readonly spaces: Map<MemorySpace, SpaceState>;
+  } {
+    return { turns: this.#turns, spaces: this.#spaces };
+  }
+
+  /**
+   * Calls `observer` each time the maintenance of a collection has re-read
+   * every member it was asked to and has nothing left to re-read: after a
+   * drain, or after the tables were brought up to a declaration, when no
+   * drain is under way or owed. Returns a cancel that removes it.
+   *
+   * The maintainer asks for no release pass itself
+   * (`Runtime.releaseUnreadDocuments()`). A runtime that runs its members'
+   * pieces reads their documents on their own account, and is asked for
+   * passes by what stops those pieces; a pass costs work in proportion to
+   * every document the runtime holds, so one after each drain would cost such
+   * a runtime that much on every write. In a runtime that runs nothing else,
+   * only a pass asked for here releases what a re-read loaded.
+   */
+  subscribeDrained(observer: () => void): () => void {
+    this.#drainedObservers.add(observer);
+    return () => this.#drainedObservers.delete(observer);
+  }
+
+  /**
    * Records that `handle` is the database handle cell of an indexed
-   * collection, so that writes to its members' documents reach it, and lists
-   * it in its space's registry for the runtimes that serve the space later.
+   * collection, so that writes to its members' documents reach it.
    */
   register(handle: NormalizedFullLink, id: string): void {
     if (!this.#enabled || this.#disposed) return;
     const space = this.#spaceState(handle.space);
     if (space.collections.has(id)) return;
-    const collection = this.#adopt(space, handle, id);
-    // Listing the collection is a write, which a serving runtime commits
-    // only from a scheduler run.
-    void this.#dispatch(collection, { list: id });
+    this.#adopt(space, handle, id);
   }
 
   /**
@@ -196,40 +286,104 @@ export class IndexedCollectionMaintainer {
   noteWrites(space: MemorySpace, ids: Iterable<string>): void {
     if (!this.#enabled || this.#disposed) return;
     const state = this.#spaceState(space);
-    // A space with no collection has nothing to follow. In a serving runtime
-    // that is known once the registry has been read; in any other, at once.
+    const written = [...ids];
+    // A write to the registry can list a collection this runtime has not
+    // adopted, so a runtime that maintains listed collections reads the
+    // registry again, after any read in flight, which may predate the write.
+    if (this.#mode === "listed" && written.includes(this.#registryId)) {
+      state.read = false;
+      this.#readRegistry(space, state, state.loaded);
+    }
+    // A space with no collection has nothing to follow. A runtime that
+    // maintains listed collections knows that once the registry has been
+    // read; any other, at once.
     if (state.collections.size === 0 && state.read) return;
-    for (const id of ids) state.early.add(id);
+    for (const id of written) state.early.add(id);
     if (state.read) return this.#flush(state);
     // The registry read is not tracked as async work of the runtime: only a
     // drain is, and a space that lists nothing starts none.
-    state.loaded ??= this.#loadRegistry(space, state).then((read) => {
-      state.read = read;
-      if (!read) state.loaded = undefined;
-    });
+    const loaded = state.loaded ?? this.#readRegistry(space, state);
     // Writes stay held while the registry could not be read, for the read
     // the next write starts.
-    void state.loaded.then(() => {
+    void loaded.then(() => {
       if (state.read) this.#flush(state);
     });
   }
 
-  /** Hands the writes held for a space to each of its collections. */
+  /**
+   * Helper for `noteWrites()`, which reads the registry of `space` once
+   * `after` has settled, and records whether it could. A read started later
+   * supersedes this one, which then records nothing.
+   */
+  #readRegistry(
+    space: MemorySpace,
+    state: SpaceState,
+    after?: Promise<void>,
+  ): Promise<void> {
+    const loaded: Promise<void> = (after ?? Promise.resolve())
+      .then(() => this.#loadRegistry(space, state))
+      .then((read) => {
+        if (state.loaded !== loaded) return;
+        state.read = read;
+        if (!read) state.loaded = undefined;
+      });
+    state.loaded = loaded;
+    return loaded;
+  }
+
+  /**
+   * Hands the writes held for a space to each of its collections. A write to
+   * a collection's handle, which carries its declaration, has the collection
+   * check its declaration again.
+   */
   #flush(state: SpaceState): void {
     if (state.early.size === 0 || this.#disposed) return;
     const written = [...state.early];
     state.early.clear();
     for (const collection of state.collections.values()) {
+      for (const id of collection.held) collection.pending.add(id);
+      collection.held.clear();
       for (const id of written) {
-        if (id !== collection.handle.id) collection.pending.add(id);
+        if (id === collection.handle.id) {
+          this.#redeclare(collection);
+        } else {
+          collection.pending.add(id);
+        }
       }
       this.#schedule(collection);
     }
   }
 
+  /**
+   * Brings the tables of `collection` up to its declaration again, when the
+   * handle now carries another declaration than the one they were last
+   * brought up to. Drains wait for this as they wait for the first.
+   */
+  #redeclare(collection: CollectionState): void {
+    collection.reconciled = collection.reconciled.then(async () => {
+      if (this.#disposed) return;
+      const opened = await this.#open(collection);
+      if (
+        opened === undefined ||
+        indexedCollectionDeclaration(opened.descriptor) ===
+          collection.declaration
+      ) {
+        return;
+      }
+      await this.#reconcile(collection);
+    }).catch((error) => {
+      if (!this.#disposed) {
+        logger.warn("reconcile-failed", () => [collection.handle.id, error]);
+      }
+    }).then(() => this.#noteDrained(collection));
+    this.#runtime.trackAsyncWork(collection.reconciled);
+  }
+
   /** Stops maintaining. Writes reported afterward are dropped. */
   dispose(): void {
     this.#disposed = true;
+    this.#drainedObservers.clear();
+    this.#reading.clear();
     if (this.#enabled) {
       this.#runtime.storageManager.unsubscribe?.(this.#subscription);
     }
@@ -246,20 +400,14 @@ export class IndexedCollectionMaintainer {
         collections: new Map(),
         early: new Set(),
         loaded: undefined,
-        // Only a serving runtime maintains a collection whose declaring
-        // piece it never loaded, so only it has a registry to read.
-        read: !this.#runtime.servingPosture,
+        // Only a runtime that maintains listed collections maintains one
+        // whose declaring piece it never loaded, so only it reads the
+        // registry.
+        read: this.#mode !== "listed",
       };
       this.#spaces.set(space, state);
     }
     return state;
-  }
-
-  #registryCell(space: MemorySpace): Cell<Record<string, unknown>> {
-    return this.#runtime.getCell<Record<string, unknown>>(
-      space,
-      REGISTRY_CAUSE,
-    );
   }
 
   /**
@@ -268,7 +416,7 @@ export class IndexedCollectionMaintainer {
    */
   async #loadRegistry(space: MemorySpace, state: SpaceState): Promise<boolean> {
     try {
-      const registry = this.#registryCell(space);
+      const registry = indexedCollectionRegistry(this.#runtime, space);
       // Asked without loading the document: a space that holds no collection
       // has no registry, and takes on no watch of one.
       const listed = await this.#runtime.storageManager.open(space)
@@ -308,10 +456,12 @@ export class IndexedCollectionMaintainer {
       handle,
       stream,
       pending: new Set(),
+      held: new Set(),
       added: new Map(),
       draining: undefined,
       withdrawn: 0,
       reconciled: Promise.resolve(),
+      declaration: undefined,
       cancel: this.#runtime.scheduler.addEventHandler(
         (tx: IExtendedStorageTransaction, event: MaintenanceEvent) =>
           this.#maintain(tx, handle, event),
@@ -323,14 +473,21 @@ export class IndexedCollectionMaintainer {
       if (!this.#disposed) {
         logger.warn("reconcile-failed", () => [handle.id, error]);
       }
-    });
+    }).then(() => this.#noteDrained(collection));
     this.#runtime.trackAsyncWork(collection.reconciled);
     return collection;
   }
 
-  /** Reads the handle of `collection`, as a database and as a declaration. */
+  /**
+   * Reads the handle of `collection`, as a database and as a declaration,
+   * and returns them with the cell it read the handle through.
+   */
   async #open(collection: CollectionState): Promise<
-    | { db: SqliteDbRef; descriptor: IndexedCollectionDescriptor }
+    | {
+      handle: Cell<unknown>;
+      db: SqliteDbRef;
+      descriptor: IndexedCollectionDescriptor;
+    }
     | undefined
   > {
     const handle = this.#runtime.getCellFromLink(collection.handle);
@@ -338,17 +495,25 @@ export class IndexedCollectionMaintainer {
     const value: unknown = handle.getRaw({ lastNode: "value" });
     const descriptor = indexedCollectionDescriptorOf(value);
     if (descriptor === undefined || !isSqliteDbRef(value)) return undefined;
-    return { db: toDbRef(value), descriptor };
+    return { handle, db: toDbRef(value), descriptor };
+  }
+
+  /** Holds `cells` until the returned function is called (`#reading`). */
+  #hold(cells: readonly Cell<unknown>[]): () => void {
+    this.#reading.add(cells);
+    return () => this.#reading.delete(cells);
   }
 
   /**
    * Queues `event` for `collection` and waits for its transaction to end.
    *
    * A serving runtime commits in waves. A wave carries the transactions that
-   * ended together, a commit may write one database only, and a wave that is
-   * refused takes every transaction in it along. So the events of a space go
+   * ended together, and a commit may write one database only, so a wave
+   * defers the transactions that write any other. The events of a space go
    * one at a time, each after the wave of the one before has settled, and an
-   * event whose transaction a wave withdrew is owed again.
+   * event whose transaction a wave withdrew is owed again. Once the
+   * maintainer is disposed, its handlers are cancelled, so an event whose
+   * turn comes afterward is not queued.
    */
   async #dispatch(
     collection: CollectionState,
@@ -359,6 +524,7 @@ export class IndexedCollectionMaintainer {
     const { promise: settled, resolve: settle } = Promise.withResolvers<void>();
     this.#turns.set(space, settled);
     await before;
+    if (this.#disposed) return settle();
     const { promise: ended, resolve: end } = Promise.withResolvers<void>();
     this.#runtime.scheduler.queueEvent(
       collection.stream,
@@ -371,7 +537,7 @@ export class IndexedCollectionMaintainer {
         void settlement.then((verdict) => {
           settle();
           if (verdict.error) {
-            this.#owe(collection, event);
+            this.#owe(collection, event, verdict.error.rerunOwed);
           } else {
             collection.withdrawn = 0;
           }
@@ -388,20 +554,27 @@ export class IndexedCollectionMaintainer {
    * the event carried. Past `WITHDRAWALS_OWED_AGAIN` withdrawals with no
    * transaction landing between them, what is owed waits for the drain the
    * next write to the space starts: a refusal that repeats is not one to
-   * answer by asking again.
+   * answer by asking again. A transaction `deferred` behind another
+   * database's write was not refused, and does not count as withdrawn.
    */
-  #owe(collection: CollectionState, event: MaintenanceEvent): void {
+  #owe(
+    collection: CollectionState,
+    event: MaintenanceEvent,
+    deferred = false,
+  ): void {
     if (this.#disposed) return;
-    const again = ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
+    const again = deferred ||
+      ++collection.withdrawn <= WITHDRAWALS_OWED_AGAIN;
     if (!again) {
       logger.warn("maintenance-withdrawn", () => [collection.handle.id]);
     }
-    if (!("members" in event)) {
+    if ("record" in event) {
       if (again) void this.#dispatch(collection, event);
       return;
     }
+    const owed = again ? collection.pending : collection.held;
     for (const rows of event.members) {
-      for (const doc of rows.deps) collection.pending.add(doc);
+      for (const doc of rows.deps) owed.add(doc);
     }
     if (again) this.#schedule(collection);
   }
@@ -411,12 +584,17 @@ export class IndexedCollectionMaintainer {
     collection: CollectionState,
     members: readonly MemberRows[],
   ): Promise<void> {
-    await Promise.all(members.map((rows) => this.#memberCell(rows).sync()));
-    for (let start = 0; start < members.length; start += MEMBERS_PER_EVENT) {
-      if (this.#disposed) return;
-      await this.#dispatch(collection, {
-        members: members.slice(start, start + MEMBERS_PER_EVENT),
-      });
+    const cells = members.map((rows) => this.#memberCell(rows));
+    const release = this.#hold(cells);
+    try {
+      await Promise.all(cells.map((cell) => cell.sync()));
+      for (let start = 0; start < members.length; start += MEMBERS_PER_EVENT) {
+        await this.#dispatch(collection, {
+          members: members.slice(start, start + MEMBERS_PER_EVENT),
+        });
+      }
+    } finally {
+      release();
     }
   }
 
@@ -433,21 +611,30 @@ export class IndexedCollectionMaintainer {
       collection.handle.space,
     );
     if (opened === undefined || provider.sqliteQuery === undefined) return;
-    const declaration = JSON.stringify(opened.descriptor);
-    const recorded = await provider.sqliteQuery(
-      opened.db,
-      `SELECT value FROM ${COLLECTION_META_TABLE} WHERE key = 'declaration'`,
-    );
-    const [row] = recorded.rows as { value?: unknown }[];
-    if (this.#disposed || row?.value === declaration) return;
-    await this.#dispatch(collection, { record: "migrating", declaration });
-    const { rows } = await provider.sqliteQuery(
-      opened.db,
-      memberRowsSql(opened.descriptor, allMembersSql(opened.descriptor)),
-    );
-    await this.#reread(collection, groupMemberRows(opened.descriptor, rows));
-    if (this.#disposed) return;
-    await this.#dispatch(collection, { record: "declaration", declaration });
+    // A declaration's record is written through the handle as well.
+    const release = this.#hold([opened.handle]);
+    try {
+      const declaration = indexedCollectionDeclaration(opened.descriptor);
+      const { rows: [row] } = await provider.sqliteQuery(
+        opened.db,
+        `SELECT value FROM ${COLLECTION_META_TABLE} WHERE key = 'declaration'`,
+      );
+      const recorded = recordedIndexedCollectionDeclaration(
+        (row as { value?: unknown } | undefined)?.value,
+      );
+      if (recorded === declaration) collection.declaration = declaration;
+      if (this.#disposed || recorded === declaration) return;
+      await this.#dispatch(collection, { record: "migrating", declaration });
+      const { rows } = await provider.sqliteQuery(
+        opened.db,
+        memberRowsSql(opened.descriptor, allMembersSql(opened.descriptor)),
+      );
+      await this.#reread(collection, groupMemberRows(opened.descriptor, rows));
+      await this.#dispatch(collection, { record: "declaration", declaration });
+      collection.declaration = declaration;
+    } finally {
+      release();
+    }
   }
 
   /** Returns the member cell `rows` is stored under. */
@@ -455,11 +642,11 @@ export class IndexedCollectionMaintainer {
     rows: MemberRows,
     tx?: IExtendedStorageTransaction,
   ): Cell<unknown> {
-    const sigil = parseCfLinkToSigil(rows.member);
-    if (sigil === null) {
-      throw new TypeError("an indexed collection row names no member");
-    }
-    return this.#runtime.getCellFromLink(sigil, undefined, tx);
+    return this.#runtime.getCellFromLink(
+      parseCfLinkToSigil(rows.member),
+      undefined,
+      tx,
+    );
   }
 
   #schedule(collection: CollectionState): void {
@@ -478,12 +665,28 @@ export class IndexedCollectionMaintainer {
       return false;
     }).then((drained) => {
       collection.draining = undefined;
-      if (drained !== false && !this.#disposed) this.#schedule(collection);
+      if (drained === false || this.#disposed) return;
+      this.#schedule(collection);
+      this.#noteDrained(collection);
     });
     collection.draining = draining;
     // `runtime.settled()` waits for tracked work, which neither `idle()` nor
     // `synced()` covers.
     this.#runtime.trackAsyncWork(draining);
+  }
+
+  /**
+   * Tells the observers of `subscribeDrained()` that `collection` has
+   * nothing left to re-read, unless a drain of it is under way or owed.
+   */
+  #noteDrained(collection: CollectionState): void {
+    if (
+      this.#disposed || collection.draining !== undefined ||
+      collection.pending.size > 0 || collection.added.size > 0
+    ) {
+      return;
+    }
+    for (const observer of [...this.#drainedObservers]) observer();
   }
 
   /**
@@ -512,17 +715,23 @@ export class IndexedCollectionMaintainer {
         collection.handle.space,
       );
       if (opened === undefined || provider.sqliteQuery === undefined) return;
-      const { rows } = await provider.sqliteQuery(
-        opened.db,
-        memberRowsSql(opened.descriptor, AFFECTED_MEMBERS_SQL),
-        { docs: JSON.stringify(docs) },
-      );
-      const members = groupMemberRows(opened.descriptor, rows);
-      const found = new Set(members.map(memberId));
-      for (const rows of added) {
-        if (!found.has(memberId(rows))) members.push(rows);
+      // Each transaction reads the declaration off the handle.
+      const release = this.#hold([opened.handle]);
+      try {
+        const { rows } = await provider.sqliteQuery(
+          opened.db,
+          memberRowsSql(opened.descriptor, AFFECTED_MEMBERS_SQL),
+          { docs: JSON.stringify(docs) },
+        );
+        const members = groupMemberRows(opened.descriptor, rows);
+        const found = new Set(members.map(memberId));
+        for (const rows of added) {
+          if (!found.has(memberId(rows))) members.push(rows);
+        }
+        await this.#reread(collection, members);
+      } finally {
+        release();
       }
-      await this.#reread(collection, members);
     } catch (error) {
       owe();
       throw error;
@@ -530,26 +739,15 @@ export class IndexedCollectionMaintainer {
   }
 
   /**
-   * Runs one maintenance event: lists the collection in its space's
-   * registry, records a declaration in the collection's database, or
-   * re-reads the members the event names and writes the rows that changed.
+   * Runs one maintenance event: records a declaration in the collection's
+   * database, or re-reads the members the event names and writes the rows
+   * that changed.
    */
   #maintain(
     tx: IExtendedStorageTransaction,
     handle: NormalizedFullLink,
     event: MaintenanceEvent,
   ): void {
-    if ("list" in event) {
-      const entry = this.#registryCell(handle.space).withTx(tx).key(
-        event.list,
-      );
-      if (entry.getRaw() === undefined) {
-        entry.setRaw(
-          JSON.stringify(this.#runtime.getCellFromLink(handle).getAsLink()),
-        );
-      }
-      return;
-    }
     const writer = createSqliteWriter(this.#runtime, handle, tx);
     if ("record" in event) {
       writer.exec(
@@ -576,6 +774,13 @@ export class IndexedCollectionMaintainer {
           previous.kind,
           kind,
           this.#memberCell(previous, tx),
+        );
+        // `previous` holds what the database stores, and the affinity each
+        // column showed on it, so the member is compared, and written, in
+        // that form.
+        rows.values = storedColumnValues(
+          rows.values,
+          previous.affinities ?? [],
         );
         if (rows.member !== previous.member) {
           // A member added by the transaction that created it was stored
@@ -639,7 +844,8 @@ function allMembersSql(descriptor: IndexedCollectionDescriptor): string {
 /**
  * Returns the query that selects every row the collection holds for the
  * members `selection` returns: part `0` carries a member's column values as a
- * JSON list, part `n` a reference of the relation at position `n - 1`, and
+ * JSON list, and as `affinity` the affinity each column shows on them as
+ * another, part `n` a reference of the relation at position `n - 1`, and
  * part `-1` a document the member was read from.
  */
 function memberRowsSql(
@@ -651,17 +857,21 @@ function memberRowsSql(
     return [
       `SELECT '${kind}' AS kind, 0 AS part, ${
         q(MEMBER_COLUMN)
-      } AS member, json_array(${own.columns.map(q).join(", ")}) AS value FROM ${
-        q(own.table)
-      } WHERE ${q(MEMBER_COLUMN)} IN (${selected})`,
+      } AS member, json_array(${
+        own.columns.map(q).join(", ")
+      }) AS value, json_array(${
+        own.columns.map(columnAffinitySql).join(", ")
+      }) AS affinity FROM ${q(own.table)} WHERE ${
+        q(MEMBER_COLUMN)
+      } IN (${selected})`,
       ...own.relations.map((name, at) =>
         `SELECT '${kind}', ${at + 1}, ${q(SOURCE_COLUMN)}, ${
           q(TARGET_COLUMN)
-        } FROM ${q(own.relationTables[name])} WHERE ${
+        }, NULL FROM ${q(own.relationTables[name])} WHERE ${
           q(SOURCE_COLUMN)
         } IN (${selected})`
       ),
-      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc FROM ${
+      `SELECT kind, -1, ${q(MEMBER_COLUMN)}, doc, NULL FROM ${
         q(MEMBER_DEPS_TABLE)
       } WHERE kind = '${kind}' AND ${q(MEMBER_COLUMN)} IN (${selected})`,
     ];
@@ -676,11 +886,12 @@ function groupMemberRows(
 ): MemberRows[] {
   const members = new Map<string, MemberRows>();
   for (const row of rows) {
-    const { kind, part, member, value } = row as {
+    const { kind, part, member, value, affinity } = row as {
       kind: string;
       part: number;
       member: string;
       value: string;
+      affinity: string;
     };
     const key = `${kind}\n${member}`;
     let entry = members.get(key);
@@ -696,6 +907,7 @@ function groupMemberRows(
     }
     if (part === 0) {
       entry.values = JSON.parse(value) as IndexedColumnValue[];
+      entry.affinities = JSON.parse(affinity) as (ColumnAffinity | null)[];
     } else if (part === -1) {
       entry.deps.push(value);
     } else {

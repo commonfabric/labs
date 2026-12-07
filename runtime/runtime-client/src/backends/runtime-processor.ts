@@ -50,13 +50,21 @@ import {
   type UnresolvedEventAttention,
 } from "@commonfabric/memory/v2";
 import {
+  accessRefused,
+  CHAT_ROOM_SPACE_KIND,
+  joinSocialSpaceOf,
+  LOOM_SPACE_KIND,
+  offerSocialSpaceToProfile,
   PieceController,
   PiecesController,
   type PreparedPieceSourceChange,
+  profileAddressee,
   readPieceSourceMetadata,
   readPieceSourceRevision,
   readPieceSourceState,
+  removeFromSocialSpace,
   type ShareIntake,
+  socialSpaceOf,
 } from "@commonfabric/piece/ops";
 import type { RuntimeOptions } from "@commonfabric/runner";
 import {
@@ -83,8 +91,8 @@ import {
   isWithheldDelivery,
   loadDocument,
   markDurableReadTx,
+  NAME,
   type NormalizedFullLink,
-  normalizeSpaceHost,
   parseLink,
   PatternCoverageCollector,
   popFrame,
@@ -99,9 +107,7 @@ import {
   RuntimeTelemetryEvent,
   sendEvent,
   setPatternEnvironment,
-  type SigilLink,
   SlugResolutionError,
-  SpaceHostValidationError,
   SpaceNotFoundError,
   transactionFailureMessage,
 } from "@commonfabric/runner";
@@ -133,19 +139,35 @@ import {
   readCustodyAnswer,
 } from "@commonfabric/runner/cfc/custody-seal";
 import {
+  isProtectedToolshedFirstPartyRoute,
+  isToolshedApiOrigin,
+  signFirstPartyHttpRequest,
+} from "@commonfabric/runner/toolshed-http-auth";
+import {
   blobSuffix,
-  encodedBlobRecordBytes,
-  isBlobFileName,
-  MAX_BLOB_RECORD_BYTES,
+  storeBlob,
   storedBlobPath,
 } from "@commonfabric/runner/blob-record";
 import { cfcSchemaGivesNoShape } from "@commonfabric/runner/cfc/schema-primitives";
 import { defaultDisplayCeiling } from "@commonfabric/runner/cfc/default-display-ceiling";
 import { hashStringForEntityAddress } from "@commonfabric/runner/entity-kind";
+import { readHttpOrigin } from "@commonfabric/runner/space-host";
+import {
+  buildInviteLink,
+  type InviteAddressee,
+  type InvitePreview,
+  isInvitePreviewName,
+  normalizeInviteHost,
+  parseInviteLink,
+  SPACE_INVITE_CAPABILITY,
+  SpaceInviteClient,
+  SpaceInviteError,
+} from "@commonfabric/runner/space-invites";
 import { offerProfileSuggestion } from "@commonfabric/runner/profile-suggestion";
 import { bindNativeUiControl } from "@commonfabric/runner/native-ui";
 import {
   NameSchema,
+  nameSchema,
   rendererVDOMSchema,
   viewPieceSchema,
 } from "@commonfabric/runner/schemas";
@@ -229,6 +251,8 @@ import {
   type EventAttentionResolveResponse,
   type EventIntentOutcomeNotification,
   type EventNeedsAttentionNotification,
+  type FetchToolshedRequest,
+  type FetchToolshedResponse,
   type GetActionRunTraceRequest,
   type GetCellRequest,
   GetGraphSnapshotRequest,
@@ -317,6 +341,14 @@ import {
   type SnapshotShareCommitRequest,
   type SnapshotSharePrepareRequest,
   type SnapshotSharePreview,
+  type SocialSpaceDescribeRequest,
+  type SocialSpaceDescribeResponse,
+  type SocialSpaceInviteRequest,
+  type SocialSpaceInviteResponse,
+  type SocialSpaceOfferRequest,
+  type SocialSpaceOfferResponse,
+  type SocialSpaceRemoveRequest,
+  type SocialSpaceRemoveResponse,
   type SpaceAclResponse,
   type SpaceBranchCreateRequest,
   type SpaceBranchDeleteRequest,
@@ -325,6 +357,10 @@ import {
   type SpaceHistoryListResponse,
   type SpaceHistoryWatchRequest,
   type SpaceHostRegistrationResponse,
+  type SpaceInviteJoinRequest,
+  type SpaceInviteJoinResponse,
+  type SpaceInvitePreviewRequest,
+  type SpaceInvitePreviewResponse,
   type SpaceRemoveAclEntryRequest,
   type SpaceResponse,
   type SpaceRestoreRequest,
@@ -409,19 +445,63 @@ const MAX_CONSOLE_DEBUG_DEPTH = 7;
 /** How many commits of a space's history one page of its steps reads. */
 const HISTORY_PAGE_COMMITS = 500;
 
-/** Each registered logger's enabled state and level. */
-function loggerMetadata(): LoggerMetadata {
+/**
+ * How long an invitation to a social space the worker makes admits people,
+ * in seconds: a week.
+ */
+const SOCIAL_SPACE_INVITE_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+/**
+ * Returns the refusal `error`, a refusal of an invitation, names, as a request
+ * answers with one.
+ *
+ * @throws `error`, when it is no `SpaceInviteError`.
+ */
+function refusalOf(error: unknown): { refused: string } {
+  if (error instanceof SpaceInviteError) return { refused: error.code };
+  throw error;
+}
+
+/**
+ * Returns the credentials `invite`, an invitation a link carries, presents to
+ * the invitation service, and nothing else of it, since the service refuses a
+ * request carrying a field it does not take.
+ */
+function credentialsOf(
+  invite: { inviteId: string; code: string },
+): { inviteId: string; code: string } {
+  return { inviteId: invite.inviteId, code: invite.code };
+}
+
+/**
+ * Returns `value`, a DID a request names as its `field`.
+ *
+ * @throws When it is not a DID.
+ */
+function requireDid(value: unknown, field: string): DID {
+  if (!isDID(value)) throw new Error(`\`${field}\` must be a DID`);
+  return value;
+}
+
+/**
+ * The loggers registered in this realm, by name. The registry lives on
+ * `globalThis`, where `getLogger()` keeps it.
+ */
+function registeredLoggers(): Record<string, Logger> {
   const global = globalThis as unknown as {
     commonfabric?: { logger?: Record<string, Logger> };
   };
+  return global.commonfabric?.logger ?? {};
+}
+
+/** Each registered logger's enabled state and level. */
+function loggerMetadata(): LoggerMetadata {
   const result: LoggerMetadata = {};
-  if (global.commonfabric?.logger) {
-    for (const [name, logger] of Object.entries(global.commonfabric.logger)) {
-      result[name] = {
-        enabled: !logger.disabled,
-        level: (logger.level ?? "info") as LogLevel,
-      };
-    }
+  for (const [name, logger] of Object.entries(registeredLoggers())) {
+    result[name] = {
+      enabled: !logger.disabled,
+      level: (logger.level ?? "info") as LogLevel,
+    };
   }
   return result;
 }
@@ -688,6 +768,10 @@ export function renderConfidentialityResolverFor(
     // the reconciler's, so the manifests it watches and the ones this
     // resolves are one cache.
     modulePolicyResolver: modulePolicySource?.resolve,
+    // A committed policy subject nominates the derivation space it digests,
+    // pending commonfabric/specs#110.
+    committedSubjectCandidates:
+      runtime.experimental.cfcCommittedSubjectCandidates === true,
   });
 }
 
@@ -736,14 +820,9 @@ export function renderModulePolicySourceFor(
  * Returns a string like "[Cell: of:fid1:abc.../path/to/prop]"
  */
 function formatCellLink(cell: Cell<unknown>): string {
-  try {
-    const link: SigilLink = cell.getAsLink();
-    const inner = linkRefPayload(link);
-    const pathStr = inner.path?.length ? `/${inner.path.join("/")}` : "";
-    return `[Cell: ${inner.id ?? "?"}${pathStr}]`;
-  } catch {
-    return "[Cell]";
-  }
+  const inner = linkRefPayload(cell.getAsLink());
+  const pathStr = inner.path?.length ? `/${inner.path.join("/")}` : "";
+  return `[Cell: ${inner.id ?? "?"}${pathStr}]`;
 }
 
 /**
@@ -934,17 +1013,11 @@ export function securityContextFrom(
  * The message reporting a host that did not answer the boot-time health
  * check. The check gives one verdict over the backend and every space host,
  * so the message names them all where there is more than one. Hosts are
- * compared as the check compares them, as parsed URLs; one that does not
- * parse is named as written, since that is what failed the check.
+ * compared as the check compares them, as parsed URLs. Every one of them
+ * parses, since the runtime the check ran in refuses a host that does not.
  */
 function unreachableHostMessage(data: InitializationData): string {
-  const asChecked = (host: string) => {
-    try {
-      return new URL(host).toString();
-    } catch {
-      return host;
-    }
-  };
+  const asChecked = (host: string) => new URL(host).toString();
   const backend = asChecked(data.apiUrl);
   const spaceHosts = new Set<string>();
   for (const host of Object.values(data.spaceHostMap ?? {})) {
@@ -1523,17 +1596,15 @@ export class RuntimeProcessor {
               ) {
                 continue;
               }
-              let host: URL;
-              try {
-                host = normalizeSpaceHost(entry.host);
-              } catch (error) {
-                if (!(error instanceof SpaceHostValidationError)) throw error;
+              const read = readHttpOrigin(entry.host, "space host");
+              if ("refused" in read) {
                 console.warn(
                   `[RuntimeProcessor] Ignoring invalid site-table entry for ${entry.did}:`,
-                  error.message,
+                  read.refused,
                 );
                 continue;
               }
+              const host = read.origin;
               // A loopback entry names the toolshed from the machine that
               // wrote it, so a page served from anywhere else cannot reach it
               // — and a browser on an https page refuses the ws:// socket it
@@ -1816,7 +1887,7 @@ export class RuntimeProcessor {
 
     for (const [subscriptionId, membership] of [...this.#presenceMemberships]) {
       if (membership.client.id !== client.id) continue;
-      void this.#endPresenceMembership(subscriptionId);
+      void this.#endPresenceMembership(subscriptionId, membership);
     }
 
     this.#releaseIdleSpaceContexts();
@@ -2288,13 +2359,15 @@ export class RuntimeProcessor {
     if (state === undefined || state.client.id !== client.id) {
       return { value: false };
     }
-    await this.#endPresenceMembership(request.subscriptionId);
+    await this.#endPresenceMembership(request.subscriptionId, state);
     return { value: true };
   }
 
-  async #endPresenceMembership(subscriptionId: string): Promise<void> {
-    const state = this.#presenceMemberships.get(subscriptionId);
-    if (state === undefined) return;
+  /** Forgets the membership `state` held at `subscriptionId`, and leaves it. */
+  async #endPresenceMembership(
+    subscriptionId: string,
+    state: RuntimePresenceMembership,
+  ): Promise<void> {
     this.#presenceMemberships.delete(subscriptionId);
     state.ended = true;
     await state.membership?.leave();
@@ -4226,6 +4299,313 @@ export class RuntimeProcessor {
   }
 
   /**
+   * Returns the kind of social space the requested space is, as
+   * `socialSpaceOf()` reads it for this runtime's principal, or why it is not
+   * one. A principal that vetting refuses for want of `WRITE`, such as a
+   * member with `READ`, is answered with the social kind the space declares,
+   * when it declares one, since it is shown the space's people too.
+   *
+   * @throws When the space is not a DID, or what `socialSpaceOf()` throws.
+   */
+  async handleSocialSpaceDescribe(
+    request: SocialSpaceDescribeRequest,
+  ): Promise<SocialSpaceDescribeResponse> {
+    const space = requireDid(request.space, "space");
+    const vetted = await socialSpaceOf(
+      this.#runtime,
+      space,
+      this.#identity.did(),
+    );
+    if (!("refusal" in vetted)) return { kind: vetted.kind };
+    if (vetted.refusal === "recipient-access-refused") {
+      const declared = await this.#runtime.spaceKind(space).catch(() =>
+        undefined
+      );
+      if (declared === CHAT_ROOM_SPACE_KIND || declared === LOOM_SPACE_KIND) {
+        return { kind: declared };
+      }
+    }
+    return { refusal: vetted.refusal };
+  }
+
+  /**
+   * Offers the requested social space to the person the requested profile
+   * represents, as `offerSocialSpaceToProfile()` does, under an offer id of
+   * its own and the title the space's root shows, and returns what came of
+   * it.
+   *
+   * @throws When the space or the profile is not a DID, or the access is not
+   *   an access level; when reading the space's root fails other than by a
+   *   refusal of access; or what `offerSocialSpaceToProfile()` throws.
+   */
+  async handleSocialSpaceOffer(
+    request: SocialSpaceOfferRequest,
+  ): Promise<SocialSpaceOfferResponse> {
+    const space = requireDid(request.space, "space");
+    const profile = requireDid(request.profile, "profile");
+    if (!isCapability(request.access)) {
+      throw new Error("access must be `READ`, `WRITE`, or `OWNER`");
+    }
+    const outcome = await offerSocialSpaceToProfile(this.#runtime, space, {
+      access: request.access,
+      id: crypto.randomUUID(),
+      title: await this.#socialSpaceTitle(space),
+    }, profile);
+    if ("refused" in outcome) {
+      return {
+        granted: false,
+        listed: false,
+        delivered: false,
+        error: outcome.refused,
+      };
+    }
+    return {
+      granted: outcome.granted,
+      listed: outcome.listed,
+      delivered: outcome.delivered,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+      ...(outcome.detail === undefined ? {} : { detail: outcome.detail }),
+    };
+  }
+
+  /**
+   * Removes the requested principal from the requested social space, as
+   * `removeFromSocialSpace()` does, and returns what came of it.
+   *
+   * @throws When the space or the principal is not a DID, or what
+   *   `removeFromSocialSpace()` throws.
+   */
+  async handleSocialSpaceRemove(
+    request: SocialSpaceRemoveRequest,
+  ): Promise<SocialSpaceRemoveResponse> {
+    return {
+      removal: await removeFromSocialSpace(
+        this.#runtime,
+        requireDid(request.space, "space"),
+        requireDid(request.principal, "principal"),
+      ),
+    };
+  }
+
+  /**
+   * Makes an invitation to the requested social space, admitting the
+   * requested access for {@link SOCIAL_SPACE_INVITE_TTL_SECONDS}, through
+   * the space's invitation service on this runtime's memory session there,
+   * and returns its link on the requested shell's origin. The invitation
+   * names the space's kind and title for its preview. One addressed to a
+   * profile admits that profile's principal alone, once; an open one admits
+   * up to the service's limit of people.
+   *
+   * @throws When the space or the profile is not a DID, the access is not
+   *   `READ` or `WRITE`, or the shell is no origin an invitation link may
+   *   open on; when reading the space's root fails other than by a refusal of
+   *   access; or when the invitation service fails other than by refusing.
+   */
+  async handleSocialSpaceInvite(
+    request: SocialSpaceInviteRequest,
+  ): Promise<SocialSpaceInviteResponse> {
+    const space = requireDid(request.space, "space");
+    const profile = request.profile === undefined
+      ? undefined
+      : requireDid(request.profile, "profile");
+    if (request.access !== "READ" && request.access !== "WRITE") {
+      throw new Error("access must be `READ` or `WRITE`");
+    }
+    const shell = normalizeInviteHost(request.shell);
+    const vetted = await socialSpaceOf(
+      this.#runtime,
+      space,
+      this.#identity.did(),
+    );
+    if ("refusal" in vetted) return { refused: vetted.refusal };
+    let addressee: InviteAddressee | undefined;
+    if (profile !== undefined) {
+      const found = await profileAddressee(this.#runtime, profile);
+      if ("refused" in found) return { refused: found.refused };
+      addressee = found.addressee;
+    }
+    const host = normalizeInviteHost(this.#runtime.apiUrl.toString());
+    const title = await this.#socialSpaceTitle(space);
+    let created;
+    try {
+      created = await this.#inviteClient(space, host).create({
+        access: request.access,
+        ttlSeconds: SOCIAL_SPACE_INVITE_TTL_SECONDS,
+        maxUses: addressee === undefined ? SPACE_INVITE_CAPABILITY.maxUses : 1,
+        spaceKind: vetted.kind,
+        ...(isInvitePreviewName(title) ? { spaceName: title } : {}),
+        ...(addressee === undefined ? {} : { addressee }),
+      });
+    } catch (error) {
+      return refusalOf(error);
+    }
+    return {
+      link: buildInviteLink(shell, {
+        host,
+        space,
+        inviteId: created.inviteId,
+        code: created.code,
+      }).toString(),
+    };
+  }
+
+  /**
+   * Returns what the invitation the requested link carries shows before it is
+   * redeemed, read as this runtime's principal, which an invitation addressed
+   * to a profile admits only that profile's principal to, and whether the
+   * principal holds access to its space already. Redeems nothing.
+   *
+   * @throws When the invitation service fails other than by refusing.
+   */
+  async handleSpaceInvitePreview(
+    request: SpaceInvitePreviewRequest,
+  ): Promise<SpaceInvitePreviewResponse> {
+    const opened = this.#invitationIn(request.link);
+    if ("refused" in opened) return opened;
+    const { invite, client } = opened;
+    try {
+      return {
+        space: invite.space,
+        preview: await client.preview(credentialsOf(invite)),
+        member: await this.#holdsAccess(invite.space),
+      };
+    } catch (error) {
+      return refusalOf(error);
+    }
+  }
+
+  /**
+   * Redeems the invitation the requested link carries as this runtime's
+   * principal, on the open of a memory session on its space, unless the
+   * principal holds access there already, and then joins the principal's
+   * Home to the space by the kind the invitation's preview names, or as a
+   * Loom's where it names none, as `joinSocialSpaceOf()` does, with the
+   * profile the invitation is addressed to, if it is addressed to one. A
+   * user with no Home is joined to nothing beyond the redemption.
+   *
+   * @throws When the invitation service fails other than by refusing, or
+   *   what `joinSocialSpaceOf()` throws.
+   */
+  async handleSpaceInviteJoin(
+    request: SpaceInviteJoinRequest,
+  ): Promise<SpaceInviteJoinResponse> {
+    const opened = this.#invitationIn(request.link);
+    if ("refused" in opened) return opened;
+    const { invite, client } = opened;
+    const space = invite.space;
+    let preview: InvitePreview;
+    try {
+      preview = await client.preview(credentialsOf(invite));
+      if (!await this.#holdsAccess(space)) {
+        await client.redeem(credentialsOf(invite));
+        await this.#runtime.retrySpaceAccess(space);
+      }
+    } catch (error) {
+      return refusalOf(error);
+    }
+    if (!(await this.#homeExists())) return { space };
+    const home = await this.#ensureHomePattern();
+    return {
+      space,
+      joined: await joinSocialSpaceOf(
+        this.#runtime,
+        home,
+        this.#identity.did(),
+        space,
+        preview.spaceKind ?? LOOM_SPACE_KIND,
+        preview.addressee?.profile as DID | undefined,
+      ),
+    };
+  }
+
+  /**
+   * Helper for the invitation requests, which returns the invitation `link`
+   * carries and a client for it, or why there is none: `invalid-link` for a
+   * link that carries no invitation or a malformed one, and
+   * `invite-foreign-host` for an invitation of a service other than this
+   * runtime's.
+   */
+  #invitationIn(
+    link: unknown,
+  ):
+    | {
+      invite: { space: DID; inviteId: string; code: string };
+      client: SpaceInviteClient;
+    }
+    | { refused: string } {
+    let invite;
+    try {
+      invite = typeof link === "string" ? parseInviteLink(link) : undefined;
+    } catch (error) {
+      return refusalOf(error);
+    }
+    if (invite === undefined) return { refused: "invalid-link" };
+    const host = normalizeInviteHost(this.#runtime.apiUrl.toString());
+    if (invite.host !== host) return { refused: "invite-foreign-host" };
+    return { invite, client: this.#inviteClient(invite.space, host) };
+  }
+
+  /**
+   * Helper for the invitation requests, which returns whether the access list
+   * of `space` grants this runtime's principal access, through an entry of its
+   * own or the grant to every principal (`"*"`). A space that refuses it
+   * grants it none.
+   *
+   * @throws When reading the access list fails other than by a refusal of
+   *   access.
+   */
+  async #holdsAccess(space: DID): Promise<boolean> {
+    let acl;
+    try {
+      acl = await new ACLManager(this.#runtime, space).get();
+    } catch (error) {
+      if (accessRefused(this.#runtime, space)) return false;
+      throw error;
+    }
+    if (accessRefused(this.#runtime, space)) return false;
+    return (acl?.[this.#identity.did()] ?? acl?.["*"]) !== undefined;
+  }
+
+  /**
+   * Helper for the social-space requests, which returns the title the root of
+   * `space` shows, or `""` where it shows none, as for a space this runtime is
+   * refused.
+   *
+   * @throws When reading the root fails other than by a refusal of access.
+   */
+  async #socialSpaceTitle(space: DID): Promise<string> {
+    const root = this.#runtime.getSpaceCell(space).key("defaultPattern")
+      .asSchema(nameSchema);
+    await root.sync();
+    const name = root.get()?.[NAME];
+    return typeof name === "string" ? name : "";
+  }
+
+  /**
+   * Helper for the invitation requests, which returns a client for the
+   * invitations of `space` at the invitation service `host`, signing as this
+   * runtime's identity, which administers and redeems on this runtime's
+   * memory sessions where the service takes it there.
+   */
+  #inviteClient(space: DID, host: string): SpaceInviteClient {
+    const storage = this.#runtime.storageManager;
+    const administer = storage.administerInvites?.bind(storage);
+    const redeem = storage.redeemInvite?.bind(storage);
+    return new SpaceInviteClient({
+      host,
+      space,
+      signer: this.#identity,
+      fetch: (input, init) => this.#runtime.fetch(input, init),
+      ...(administer === undefined
+        ? {}
+        : { session: (invite) => administer(space, invite) }),
+      ...(redeem === undefined
+        ? {}
+        : { redeemer: (invite) => redeem(space, invite) }),
+    });
+  }
+
+  /**
    * Registers a host hint through `Runtime.resolveSpaceHost`, so that under
    * a memory URL a hint naming another deployment is decided once that
    * deployment's memory host has been read, and the caller learns the
@@ -4368,17 +4748,12 @@ export class RuntimeProcessor {
   }
 
   #getLoggers(loggerName?: string): Logger[] {
-    const global = globalThis as unknown as {
-      commonfabric?: { logger?: Record<string, Logger> };
-    };
-    if (!global.commonfabric?.logger) {
-      return [];
-    }
+    const loggers = registeredLoggers();
     if (loggerName) {
-      const logger = global.commonfabric.logger[loggerName];
+      const logger = loggers[loggerName];
       return logger ? [logger] : [];
     }
-    return Object.values(global.commonfabric.logger);
+    return Object.values(loggers);
   }
 
   #onTelemetry = (event: Event) => {
@@ -4431,18 +4806,12 @@ export class RuntimeProcessor {
   }
 
   /**
-   * Stores the request's blob in the request's space, and returns its id and
-   * the URL that space's host serves it at. The blob's record is staged as
-   * the document `cid:<id>` in a transaction committed on this runtime's
-   * session there, so the memory server admits it only for a principal
-   * holding `WRITE` on the space, and the upload settles once the commit
-   * does. While the session's connection is down, it waits for the
-   * connection, and the commit is sent once it is back.
+   * Stores the request's blob in the request's space with `storeBlob()`, on
+   * this runtime's session there, and returns its id and the URL that space's
+   * host serves it at.
    *
-   * @throws Error when the request is malformed, when its record would take
-   *   more than {@link MAX_BLOB_RECORD_BYTES} encoded, or when the commit is
-   *   refused, which it is, unsent, when it is past what the space's
-   *   connection takes in one request.
+   * @throws Error when the request is malformed, or when `storeBlob()` refuses
+   *   or fails to store its record.
    */
   async handleUploadBlob(
     request: UploadBlobRequest,
@@ -4464,11 +4833,6 @@ export class RuntimeProcessor {
     if (!(bytes instanceof FabricBytes)) {
       throw new Error("uploadBlob requires bytes as its body");
     }
-    if (request.name !== undefined && !isBlobFileName(request.name)) {
-      throw new Error(
-        "uploadBlob requires any name it is given to be one a blob may hold",
-      );
-    }
     // A blob with no name has no `name` key at all, since its id is the hash
     // of exactly the record stored.
     const record = {
@@ -4477,22 +4841,7 @@ export class RuntimeProcessor {
       ...(request.name === undefined ? {} : { name: request.name }),
     };
     const space = request.space;
-    const size = encodedBlobRecordBytes(record);
-    if (size > MAX_BLOB_RECORD_BYTES) {
-      throw new Error(
-        `Blob upload failed: a blob takes at most ${MAX_BLOB_RECORD_BYTES} ` +
-          `bytes encoded, and this one takes ${size}`,
-      );
-    }
-
-    const tx = this.#runtime.edit();
-    const id = tx.stageContentAddressedDocument(space, record)
-      .slice("cid:".length);
-    this.#runtime.prepareTxForCommit(tx);
-    const result = await tx.commit().settled;
-    if (result.error) {
-      throw new Error(`Blob upload failed: ${result.error.message}`);
-    }
+    const id = await storeBlob(this.#runtime, space, record);
 
     // A requested suffix is the extension of a name made of it alone, and
     // without one the extension comes from the blob's own name.
@@ -4534,6 +4883,47 @@ export class RuntimeProcessor {
         host,
         request.space,
       ),
+    };
+  }
+
+  /**
+   * Sends the request, with a proof made by this runtime's user, to the
+   * runtime's toolshed and returns the response.
+   *
+   * @throws Error when the request is malformed, or names anything but a
+   *   route `isProtectedToolshedFirstPartyRoute()` admits for a component on the
+   *   toolshed.
+   */
+  async handleFetchToolshed(
+    request: FetchToolshedRequest,
+  ): Promise<FetchToolshedResponse> {
+    const { path, method, content } = request;
+    if (typeof path !== "string" || typeof method !== "string") {
+      throw new Error("fetchToolshed requires a path and a method");
+    }
+    if (content !== undefined && !(content.body instanceof FabricBytes)) {
+      throw new Error("fetchToolshed requires bytes as its body");
+    }
+    const { apiUrl } = this.#runtime;
+    const url = new URL(path, apiUrl);
+    if (
+      !isToolshedApiOrigin(url, apiUrl) ||
+      !isProtectedToolshedFirstPartyRoute(url, method, { forComponent: true })
+    ) {
+      throw new Error("fetchToolshed admits no such route");
+    }
+    const body = content?.body.slice();
+    const headers = await signFirstPartyHttpRequest({
+      url,
+      method,
+      headers: content === undefined ? {} : { "Content-Type": content.type },
+      body,
+      signer: this.#identity,
+    });
+    const response = await this.#runtime.fetch(url, { method, headers, body });
+    return {
+      status: response.status,
+      body: new FabricBytes(await response.arrayBuffer()),
     };
   }
 
@@ -4858,6 +5248,18 @@ export class RuntimeProcessor {
         return await this.handleSpaceGetAcl(request);
       case RequestType.SpaceSetAclEntry:
         return await this.handleSpaceSetAclEntry(request);
+      case RequestType.SocialSpaceDescribe:
+        return await this.handleSocialSpaceDescribe(request);
+      case RequestType.SocialSpaceOffer:
+        return await this.handleSocialSpaceOffer(request);
+      case RequestType.SocialSpaceRemove:
+        return await this.handleSocialSpaceRemove(request);
+      case RequestType.SocialSpaceInvite:
+        return await this.handleSocialSpaceInvite(request);
+      case RequestType.SpaceInvitePreview:
+        return await this.handleSpaceInvitePreview(request);
+      case RequestType.SpaceInviteJoin:
+        return await this.handleSpaceInviteJoin(request);
       case RequestType.SpaceRemoveAclEntry:
         return await this.handleSpaceRemoveAclEntry(request);
       case RequestType.PieceSynced:
@@ -4926,6 +5328,8 @@ export class RuntimeProcessor {
         return await this.handleUploadBlob(request);
       case RequestType.BlobUrl:
         return this.handleBlobUrl(request);
+      case RequestType.FetchToolshed:
+        return await this.handleFetchToolshed(request);
       case RequestType.SpaceHistoryList:
         return await this.handleSpaceHistoryList(request);
       case RequestType.SpaceHistoryWatch:

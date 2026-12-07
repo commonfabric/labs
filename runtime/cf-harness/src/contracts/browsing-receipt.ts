@@ -1,0 +1,130 @@
+/**
+ * The receipts a run records about its agent browsing, so that the person can
+ * inspect what each agent was asked and answered, and what each action on a
+ * signed-in site was checked by. A receipt holds what the harness decided and
+ * the typed values that crossed between agents, and never a checker's
+ * reasoning, which was written after reading a page.
+ */
+
+import type {
+  BrowserHostHandoffReason,
+  BrowserHostSignInSource,
+} from "./browser-host.ts";
+
+/** The roles of the agents a browsing run starts. */
+export type BrowsingAgentRole =
+  | "research"
+  | "logged-in"
+  | "reader"
+  | "checker"
+  | "consent-checker";
+
+/**
+ * The steps of an action on a locked-down session, in the order they run;
+ * the step that refused an action is reported by its name.
+ */
+export type BrowsingActionStep =
+  | "code-checks"
+  | "consent"
+  | "describe"
+  | "checkers";
+
+/** Who judged a proposed action. */
+export type BrowsingVerdictSource = "consent" | "goal" | "scam" | "side-effect";
+
+/** What the receipts have in common. */
+interface BrowsingReceiptBase {
+  /** When the harness recorded the receipt, as an ISO 8601 time. */
+  at: string;
+
+  /** The run that recorded it. */
+  run: string;
+}
+
+/** A subagent a browsing run started. */
+export interface BrowsingSubagentReceipt extends BrowsingReceiptBase {
+  type: "subagent";
+
+  /** The subagent's run. */
+  id: string;
+  role: BrowsingAgentRole;
+
+  /** The session it was given, when it was given one. */
+  session?: string;
+  question: string;
+
+  /** The schema of the answer it was asked for. */
+  schema: unknown;
+}
+
+/** How a subagent finished. */
+export interface BrowsingAnswerReceipt extends BrowsingReceiptBase {
+  type: "answer";
+
+  /** The subagent's run. */
+  subagent: string;
+
+  /**
+   * `answered` when it returned a value that matched its schema, and
+   * `no-answer` when it ended without one.
+   */
+  status: "answered" | "no-answer";
+
+  /** The typed value, with references as the tokens the asker received. */
+  value?: unknown;
+}
+
+/**
+ * A proposed action on a locked-down session, a sign-in or a hand-off to the
+ * person included.
+ */
+export interface BrowsingActionReceipt extends BrowsingReceiptBase {
+  type: "action";
+
+  /** Unique among the run's receipts. */
+  id: string;
+  session: string;
+
+  /** The session's bound site. */
+  site: string | null;
+
+  /** The action, `sign-in`, or `hand-off`. */
+  action: string;
+
+  /** For a sign-in, where the sign-in was copied from. */
+  from?: BrowserHostSignInSource;
+
+  /** For a hand-off, why the person is asked. */
+  reason?: BrowserHostHandoffReason;
+  goal: string;
+  tier?: "ordinary" | "elevated";
+
+  /**
+   * SHA-256, as hex, of the proposal the consent checker judged: its `id`,
+   * which no other action shares, with its goal, operation, session, site,
+   * address, element, and value.
+   */
+  proposalDigest?: string;
+
+  /**
+   * SHA-256, as hex, of the action the checkers judged: `proposalDigest`, with
+   * the facts the browser host reported about the element.
+   */
+  actionDigest?: string;
+
+  /** Each verdict given, or `null` for a judge that gave no answer. */
+  verdicts: { by: BrowsingVerdictSource; verdict: boolean | null }[];
+  outcome: "performed" | "refused" | "failed";
+
+  /** How the person ended a hand-off, or a sign-in from `owner`. */
+  handoff?: "done" | "declined";
+
+  /** The step that refused the action. */
+  refusedAt?: BrowsingActionStep;
+}
+
+/** One receipt. */
+export type BrowsingReceipt =
+  | BrowsingSubagentReceipt
+  | BrowsingAnswerReceipt
+  | BrowsingActionReceipt;

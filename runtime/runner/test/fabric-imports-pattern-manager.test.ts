@@ -1,6 +1,11 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { StorageManager } from "../src/storage/cache.deno.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { Engine } from "../src/harness/engine.ts";
@@ -264,6 +269,45 @@ describe("PatternManager fabric imports", () => {
 
       expect(copiedDependency?.has(dependency.entryIdentity)).toBe(true);
       expect(copiedImporter?.has(importerIdentity)).toBe(true);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it("returns only the importer's own files as its source program, not those of the pattern it imports", async () => {
+    // Both programs name their entry `/main.tsx`. The imported pattern's
+    // source is its own space's to govern, and the importer's program reaches
+    // it through its `cf:` specifier, so it is no file of the importer's.
+
+    const runtime = newRuntime();
+    try {
+      const engine = runtime.harness as Engine;
+      const dependency = await engine.compileToRecordGraph(
+        dependencyProgram(40),
+      );
+      const depTx = runtime.edit();
+      writeSourceDocs(
+        runtime,
+        space,
+        dependency.modules,
+        dependency.entryIdentity,
+        depTx,
+      );
+      await depTx.commit().settled;
+      const program = importerProgram(`cf:pattern:${dependency.entryIdentity}`);
+      const importer = await runtime.patternManager.compilePattern(program, {
+        space,
+      });
+      const importerIdentity = runtime.patternManager.getArtifactEntryRef(
+        importer,
+      )!.identity;
+      await runtime.patternManager.flushCompileCacheWrites();
+
+      const source = await runtime.patternManager
+        .getPatternSourceProgramByIdentity(importerIdentity, space);
+
+      expect(source?.main).toBe("/main.tsx");
+      expect(source?.files).toEqual(program.files);
     } finally {
       await runtime.dispose();
     }

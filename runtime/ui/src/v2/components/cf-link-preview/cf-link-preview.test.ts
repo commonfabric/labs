@@ -1,30 +1,36 @@
 // First, so that the document it installs is there when Lit loads.
-import { mount } from "../../test-utils/dom.ts";
+import { mount, settle } from "../../test-utils/dom.ts";
 
+import type { RuntimeClient } from "@commonfabric/runtime-client";
+import { ContextProvider } from "@lit/context";
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
+import { runtimeContext } from "../../runtime-context.ts";
 import { CFLinkPreview } from "./index.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 /** A request the component made, which the test answers. */
 type Request = {
-  url: string;
-  signal: AbortSignal;
-  /** What the component's `fetch()` returned. */
-  response: Promise<Response>;
+  path: string;
   respond(response: Response): void;
 };
-
-/** A preview for `url`, mounted. */
-function preview(url: string): Promise<CFLinkPreview> {
-  return mount(Object.assign(new CFLinkPreview(), { url }));
-}
 
 /** A JSON response carrying `body`. */
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
     headers: { "Content-Type": "application/json" },
   });
+}
+
+/** Resolves once `element` has shown whatever its requests have returned. */
+async function settled(element: CFLinkPreview): Promise<void> {
+  await settle();
+  await element.updateComplete;
 }
 
 /**
@@ -47,32 +53,27 @@ function rendered(element: CFLinkPreview, selector: string): Promise<Element> {
 }
 
 describe("CFLinkPreview", () => {
-  const originalFetch = globalThis.fetch;
   let requests: Request[];
 
-  // Each request waits for the test to answer it, and rejects once aborted,
-  // as the browser's `fetch()` does.
+  /** A runtime whose every request waits for the test to answer it. */
+  const runtime = {
+    fetchToolshed(path: string) {
+      const { promise, resolve } = Promise.withResolvers<Response>();
+      requests.push({ path, respond: resolve });
+      return promise;
+    },
+  } as unknown as RuntimeClient;
+
+  /** A preview for `url`, mounted. */
+  function preview(url: string): Promise<CFLinkPreview> {
+    return mount(Object.assign(new CFLinkPreview(), { url, runtime }));
+  }
+
   beforeEach(() => {
     requests = [];
-    globalThis.fetch = (input, init) => {
-      const { promise, resolve, reject } = Promise.withResolvers<Response>();
-      const signal = init!.signal!;
-      signal.addEventListener(
-        "abort",
-        () => reject(new DOMException("aborted", "AbortError")),
-      );
-      requests.push({
-        url: String(input),
-        signal,
-        response: promise,
-        respond: resolve,
-      });
-      return promise;
-    };
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
     document.body.replaceChildren();
   });
 
@@ -86,7 +87,7 @@ describe("CFLinkPreview", () => {
   it("fetches the preview of its URL from the link-preview endpoint, and shows a placeholder meanwhile", async () => {
     const element = await preview("https://example.com/a?b=c");
 
-    expect(requests.map((request) => request.url)).toEqual([
+    expect(requests.map((request) => request.path)).toEqual([
       "/api/link-preview/https%3A%2F%2Fexample.com%2Fa%3Fb%3Dc",
     ]);
     expect(element.shadowRoot!.querySelector(".preview-card.loading"))
@@ -177,32 +178,67 @@ describe("CFLinkPreview", () => {
     }
   });
 
-  it("aborts the fetch for a URL it is no longer showing, and shows the new URL's preview", async () => {
+  it("shows the preview of the URL it has now, whichever response arrives last", async () => {
     const element = await preview("https://first.example/");
 
     element.url = "https://second.example/";
     await element.updateComplete;
-    expect(requests.map((request) => request.signal.aborted)).toEqual([
-      true,
-      false,
-    ]);
-    // The component awaits the aborted fetch before the test does, so it has
-    // handled the abort by now, and is still waiting on the second fetch.
-    await requests[0].response.catch(() => {});
-    await element.updateComplete;
-    expect(element.shadowRoot!.querySelector(".preview-card.loading"))
-      .not.toBeNull();
     requests[1].respond(json({ title: "Second" }));
-    const card = await rendered(element, "a.preview-card:not(.fallback)");
+    await rendered(element, "a.preview-card:not(.fallback)");
+    requests[0].respond(json({ title: "First" }));
+    await settled(element);
 
-    expect(card.querySelector(".preview-title")!.textContent).toBe("Second");
+    expect(element.shadowRoot!.querySelector(".preview-title")!.textContent)
+      .toBe("Second");
   });
 
-  it("aborts its fetch once removed from the document", async () => {
+  it("still shows the placeholder when the request for an earlier URL fails", async () => {
+    const element = await preview("https://first.example/");
+
+    element.url = "https://second.example/";
+    await element.updateComplete;
+    requests[0].respond(new Response("Bad gateway", { status: 502 }));
+    await settled(element);
+
+    expect(element.shadowRoot!.querySelector(".preview-card.loading"))
+      .not.toBeNull();
+  });
+
+  it("shows the preview that arrives after it is removed and added again", async () => {
     const element = await preview("https://example.com/page");
 
     element.remove();
+    document.body.append(element);
+    await element.updateComplete;
+    expect(requests.length).toBe(1);
+    requests[0].respond(json({ title: "Example" }));
+    const card = await rendered(element, "a.preview-card:not(.fallback)");
 
-    expect(requests[0].signal.aborted).toBe(true);
+    expect(card.querySelector(".preview-title")!.textContent).toBe("Example");
+  });
+
+  it("renders a link showing the domain without a runtime, and the preview once a host provides one", async () => {
+    const element = await mount(
+      Object.assign(new CFLinkPreview(), { url: "https://example.com/page" }),
+    );
+    expect(
+      element.shadowRoot!.querySelector("a.preview-card.fallback")!
+        .textContent!.trim(),
+    ).toBe("example.com");
+    expect(requests).toEqual([]);
+
+    const host = document.createElement("div");
+    new ContextProvider(host, {
+      context: runtimeContext,
+      initialValue: runtime,
+    });
+    document.body.append(host);
+    host.append(element);
+    await element.updateComplete;
+    expect(requests.length).toBe(1);
+    requests[0].respond(json({ title: "Example" }));
+    const card = await rendered(element, "a.preview-card:not(.fallback)");
+
+    expect(card.querySelector(".preview-title")!.textContent).toBe("Example");
   });
 });

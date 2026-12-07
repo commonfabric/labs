@@ -39,7 +39,10 @@ import {
   runtimeModuleRecords,
   type VirtualModuleRecord,
 } from "../sandbox/esm-module-loader.ts";
-import { isFabricImportSpecifier } from "../sandbox/fabric-import-specifier.ts";
+import {
+  isFabricImportSpecifier,
+  parseFabricRef,
+} from "../sandbox/fabric-import-specifier.ts";
 import {
   ensureSESLockdown,
   getRuntimeModuleExports,
@@ -56,6 +59,7 @@ import {
   computeFabricModuleIdentities,
   dataFileSpecifier,
   FABRIC_MOUNT_ROOT,
+  requiredModuleIdentity,
   type SourcePackageIdentity,
   sourceRootSpecifier,
 } from "../sandbox/module-record-compiler.ts";
@@ -342,15 +346,13 @@ function sourcePackageImports(
   for (const rootPath of owner.rootPaths) {
     imports.push({
       specifier: sourceRootSpecifier(storedNameFor(rootPath)),
-      targetIdentity: requiredIdentity(identityByPath, rootPath),
+      targetIdentity: requiredModuleIdentity(identityByPath, rootPath),
     });
   }
   for (const dataPath of owner.dataPaths ?? []) {
-    // Every data path is in the pristine set the identities were computed
-    // over, the same guarantee the root lookup above relies on.
     imports.push({
       specifier: dataFileSpecifier(storedNameFor(dataPath)),
-      targetIdentity: identityByPath.get(dataPath)!,
+      targetIdentity: requiredModuleIdentity(identityByPath, dataPath),
     });
   }
   return imports;
@@ -484,6 +486,9 @@ export class Engine extends EventTarget {
    * web address, the fabric — so it is where a declaration in the source is
    * acted on. Re-resolving a program the engine already holds goes through
    * `#resolveModules()`, which follows imports and nothing else.
+   *
+   * A fabric (`cf:`) import is left as written, unresolved: its source is
+   * mounted at compile, from the space the program compiles into.
    */
   async resolve(
     program: ProgramResolver,
@@ -516,6 +521,10 @@ export class Engine extends EventTarget {
         unresolvedModules: {
           type: "allow",
           identifiers: Engine.runtimeModuleNames(),
+          // A fabric import names source the compile mounts from the space it
+          // compiles into, so assembling the program leaves it as written. A
+          // malformed one is refused here, by its parse error.
+          accepts: (identifier) => parseFabricRef(identifier) !== undefined,
         },
         resolveUnresolvedModuleTypes: true,
         target: TARGET,
@@ -2195,12 +2204,9 @@ async function precompiledModulesOf(
     | undefined,
 ): Promise<Map<string, CompiledTypeScriptModule> | undefined> {
   if (precompiledModulesFor === undefined) return undefined;
-  const identities: string[] = [];
-  for (const file of moduleFiles) {
-    const identity = identityByPath.get(file.name);
-    if (identity === undefined) return undefined;
-    identities.push(identity);
-  }
+  // Every module file is in the pristine set the identities were computed
+  // over.
+  const identities = moduleFiles.map((file) => identityByPath.get(file.name)!);
   const held = await precompiledModulesFor({
     entryIdentity,
     identities: [...new Set(identities)],
@@ -2244,7 +2250,7 @@ function cacheableImportsFor(
   const edges = importEdges.get(fileName);
   const internal = (edges?.internalDeps ?? []).map((dep) => ({
     specifier: dep.specifier,
-    targetIdentity: requiredIdentity(identityByPath, dep.target),
+    targetIdentity: requiredModuleIdentity(identityByPath, dep.target),
   }));
   const fabric = (edges?.externalDeps ?? [])
     .filter(isFabricImportSpecifier)
@@ -2252,21 +2258,10 @@ function cacheableImportsFor(
       specifier,
       // Resolution refuses an import it cannot resolve, and
       // `FabricAwareResolver` aliases every fabric specifier it resolves.
-      targetIdentity: requiredIdentity(
+      targetIdentity: requiredModuleIdentity(
         identityByPath,
         specifierAliases.get(specifier)!,
       ),
     }));
   return [...internal, ...fabric];
-}
-
-function requiredIdentity(
-  identityByPath: ReadonlyMap<string, string>,
-  path: string,
-): string {
-  const identity = identityByPath.get(path);
-  if (identity === undefined) {
-    throw new Error(`No module identity computed for '${path}'`);
-  }
-  return identity;
 }

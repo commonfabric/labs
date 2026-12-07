@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { assert } from "@std/assert";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { aclDocId } from "@commonfabric/memory/acl";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { Runtime } from "@commonfabric/runner";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   createAclServer,
   genesisAcl,
@@ -257,6 +262,28 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
     expect((await authorizeSpaceWriter(deps(), space, mallory.did())).ok).toBe(
       false,
     );
+  });
+
+  it("returns `acl-unreadable` for a hosted ACL read that fails, and refuses a malformed one as `not-owner`", async () => {
+    const failing = {
+      ...deps(),
+      readAcl: () => Promise.reject(new Error("disk unavailable")),
+    };
+    const malformed = {
+      ...deps(),
+      readAcl: () => Promise.resolve({ [alice.did()]: "SOVEREIGN" }),
+    };
+
+    for (const check of [authorizeSpaceWriter, authorizeSpaceOwner]) {
+      expect(await check(failing, space, alice.did())).toMatchObject({
+        ok: false,
+        kind: "acl-unreadable",
+      });
+      expect(await check(malformed, space, alice.did())).toMatchObject({
+        ok: false,
+        kind: "not-owner",
+      });
+    }
   });
 
   it("authorizes private-space writers from the hosted ACL without granting the process access", async () => {

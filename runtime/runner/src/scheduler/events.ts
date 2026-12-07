@@ -42,7 +42,6 @@ import {
 import type {
   CommitError,
   IExtendedStorageTransaction,
-  IMemorySpaceAddress,
   IPreconditionFailedError,
   IReadActivity,
   IStorageManager,
@@ -195,17 +194,8 @@ function servedNotRunWait(
   runtime: Runtime,
   tx: IExtendedStorageTransaction,
 ): { space: MemorySpace; id: string; scopeKey: ScopeKey } | undefined {
-  const unproduced = tx.tx.unproducedScopedInstance;
-  if (unproduced === undefined) return undefined;
-  // Recorded as `<space>/<scope>/<id>`; neither a space DID nor a scope holds
-  // a slash.
-  const [space, scope, ...rest] = unproduced.split("/");
-  if (scope !== "user" && scope !== "session") return undefined;
-  const address = {
-    space: space as MemorySpace,
-    id: rest.join("/") as IMemorySpaceAddress["id"],
-    scope: scope as "user" | "session",
-  };
+  const address = tx.tx.unproducedScopedInstance;
+  if (address === undefined) return undefined;
   const scopeKey = runtime.scheduler.comingOwedScopedInstance(address, tx);
   return scopeKey === undefined
     ? undefined
@@ -3769,14 +3759,31 @@ export async function dispatchQueuedEvent(state: {
         "handlerAction",
       );
       try {
+        const body = () => {
+          if (tx.dispatchedHandlerNotRun !== undefined) return undefined;
+          state.runtime.scheduler.prepareViewAction(tx, implementation);
+          return isGuardedDispatcher(handler)
+            ? implementation(tx, eventValue)
+            : action(tx);
+        };
+        // A serving worker's runtime marks the body on its worker's run
+        // beacon, naming the stream entry a served run handles, whose event
+        // the pool fails if the run holds the worker's thread until the
+        // watchdog ends the worker (serving-loop.md §2, "The watchdog").
+        const beacon = state.runtime.runBeacon;
         const runningPromise = Promise.resolve(
-          state.runtime.harness.invoke(() => {
-            if (tx.dispatchedHandlerNotRun !== undefined) return undefined;
-            state.runtime.scheduler.prepareViewAction(tx, implementation);
-            return isGuardedDispatcher(handler)
-              ? implementation(tx, eventValue)
-              : action(tx);
-          }),
+          beacon === undefined
+            ? state.runtime.harness.invoke(body)
+            : beacon.hold(
+              diagnosticHandler,
+              handlerId,
+              () => state.runtime.harness.invoke(body),
+              served?.streamEntry === undefined ? undefined : {
+                sidecarId: served.streamEntry.sidecarId,
+                eventId: queuedEvent.id,
+                seq: served.streamEntry.seq,
+              },
+            ),
         ).then(() => {
           const trustedEventCandidates =
             trustedEventWriteCandidatesFromTransaction(tx, implementation, [

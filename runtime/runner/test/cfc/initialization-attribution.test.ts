@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import type { MemorySpace, Signer } from "@commonfabric/memory/interface";
@@ -7,6 +6,12 @@ import { toDocumentPath } from "@commonfabric/memory/v2";
 import * as MemoryV2Client from "@commonfabric/memory/v2/client";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { namesInstancesByDefault } from "../../src/builder/instance-name.ts";
 import type { JSONSchema } from "../../src/builder/types.ts";
@@ -375,6 +380,11 @@ describe("initialization attribution", () => {
       }
     }
 
+    // Whether the runtimes record the creator of a piece they create. A piece
+    // created without the record is one from before the runtime recorded
+    // creators.
+    let recordCreator = true;
+
     let author: Identity;
     let runner: Identity;
     let reader: Identity;
@@ -385,6 +395,7 @@ describe("initialization attribution", () => {
     const runtimes: Runtime[] = [];
 
     beforeEach(async () => {
+      recordCreator = true;
       author = await Identity.fromPassphrase("initialization-attribution-a");
       runner = await Identity.fromPassphrase("initialization-attribution-b");
       reader = await Identity.fromPassphrase("initialization-attribution-c");
@@ -442,7 +453,10 @@ describe("initialization attribution", () => {
           { as: identity },
           factory,
         ),
-        experimental: { serverExecution: false },
+        experimental: {
+          serverExecution: false,
+          pieceCreatorRecord: recordCreator,
+        },
         trustSnapshotProvider: () => ({
           id: identity.did(),
           actingPrincipal: identity.did(),
@@ -491,10 +505,22 @@ describe("initialization attribution", () => {
       await runtime.idle();
     }
 
-    it("attributes a seed to the principal whose act made it, and to no runtime that merely built it", async () => {
+    /**
+     * Creates the piece as the author, has another principal build a seed,
+     * and checks whom each claim represents. A seed built on nobody's behalf
+     * represents the creator its piece records (specs#87): `builtByCreator`
+     * for the item the creator's runtime builds, and `builtByOther` for the
+     * one another principal's runtime builds, whose per-entry piece records
+     * no creator from that client. A seed never represents the principal
+     * whose runtime merely built it.
+     */
+    async function checkAttribution(
+      builtByCreator: () => string[],
+      builtByOther: () => string[],
+    ): Promise<void> {
       // The author creates the piece: `owned`, set up in the creating
       // transaction, is their act and claims them. Item 0 is built by the
-      // list builtin's action, nobody's act, and claims nobody.
+      // list builtin's action, nobody's act.
       const a = open(author);
       const pattern = await a.patternManager.compilePattern(PROGRAM, { space });
       const seeds = a.getCell(space, "seeds", SEEDS);
@@ -516,12 +542,12 @@ describe("initialization attribution", () => {
       });
       expect(await claimAsReader("items", 0, "claim")).toEqual({
         value: TEXT,
-        representedBy: [],
+        representedBy: builtByCreator(),
       });
 
       // The author appends a seed with a plain write. Nothing runs the piece
       // until another principal starts it and the list builds item 1, which
-      // is nobody's act; `owned` keeps its claim.
+      // is nobody's act and never the builder's; `owned` keeps its claim.
       const a2 = open(author);
       const seeds2 = a2.getCell(space, "seeds", SEEDS);
       await seeds2.sync();
@@ -542,7 +568,7 @@ describe("initialization attribution", () => {
       await b.storageManager.synced();
       expect(await claimAsReader("items", 1, "claim")).toEqual({
         value: TEXT,
-        representedBy: [],
+        representedBy: builtByOther(),
       });
       expect(await claimAsReader("owned")).toEqual({
         value: TEXT,
@@ -571,6 +597,15 @@ describe("initialization attribution", () => {
         value: TEXT,
         representedBy: [runner.did()],
       });
+    }
+
+    it("attributes a seed to the creator its piece records, and to no runtime that merely built it", async () => {
+      await checkAttribution(() => [author.did()], () => []);
+    });
+
+    it("attributes a seed on a piece that records no creator to no one", async () => {
+      recordCreator = false;
+      await checkAttribution(() => [], () => []);
     });
   });
 });

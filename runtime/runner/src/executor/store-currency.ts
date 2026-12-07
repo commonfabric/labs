@@ -8,12 +8,18 @@
 import { getLogger } from "@commonfabric/logger";
 import type {
   CurrencyMarked,
+  CurrencyPathCounts,
   CurrencyRecord,
   CurrencyUpstreamRead,
 } from "@commonfabric/memory/v2/currency-index";
-import { ANY_INSTANCE } from "@commonfabric/memory/v2/currency-keys";
+import {
+  ANY_INSTANCE,
+  cutCurrencyPaths,
+  cutCurrencyReadPaths,
+} from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
+import type { PieceCurrencySnapshot } from "../scheduler/piece-currency.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { ServingLoopStats } from "./stats.ts";
@@ -21,11 +27,53 @@ import type { ServingLoopStats } from "./stats.ts";
 const logger = getLogger("store-currency", { enabled: true, level: "warn" });
 
 /**
- * What a serving loop does with the currency index: `record` stores records
- * and judges each root it loads, and still loads every root; `skip` leaves
- * unloaded each root the judgment says the store can serve.
+ * The modes a serving loop keeps the currency index in, as
+ * `SERVER_EXECUTION_CURRENCY_INDEX` and `SpaceServerPolicy.currencyIndex`
+ * name them.
  */
-export type CurrencyIndexMode = "record" | "skip";
+export const CURRENCY_INDEX_MODES = [
+  "record",
+  "skip",
+  "start-upstream",
+] as const;
+
+/**
+ * What a serving loop does with the currency index
+ * (docs/specs/server-side-execution/serving-loop.md §1):
+ *
+ * - `record` stores records and judges each root it loads, and still loads
+ *   every root. A piece that runs and is stale only through what is upstream
+ *   of it has the pieces upstream started.
+ * - `skip` leaves unloaded each root the judgment says the store can serve,
+ *   parks without a load each root the judgment says a load starts no piece
+ *   from, and does nothing else on the judgment: a root that is stale only
+ *   through what is upstream of it is loaded as a refused one is, so its piece
+ *   derives from what the store holds of the pieces upstream, and nothing
+ *   upstream is started for it or for a piece that runs. It carries no
+ *   demand, into another space or its own, as a loop that keeps no index
+ *   carries none.
+ * - `start-upstream` does what `skip` does, and where a root or a running
+ *   piece is stale only through what is upstream of it, starts the pieces
+ *   upstream and holds the root unloaded meanwhile.
+ */
+export type CurrencyIndexMode = (typeof CURRENCY_INDEX_MODES)[number];
+
+/**
+ * The mode `raw` names, or `undefined` where it names none: the comparison
+ * is exact, so a value in another case or with a space around it names none.
+ */
+export const currencyIndexModeOf = (
+  raw: string | undefined,
+): CurrencyIndexMode | undefined =>
+  CURRENCY_INDEX_MODES.find((mode) => mode === raw);
+
+/**
+ * The reason a `skip` loop counts a root under in `currency.refused` where
+ * the judgment found it stale only through what is upstream of it. The
+ * memory server counts no such root as refused, so the count is of the
+ * roots a `start-upstream` loop would have held.
+ */
+export const STALE_UPSTREAM_REFUSAL = "stale-upstream";
 
 /** The records of one quiescent point, before they are stored. */
 export type CurrencySnapshot = {
@@ -63,6 +111,34 @@ const RECORDS_PER_REQUEST = 64;
 
 /** Whether `id` has the `scheme:rest` form of a document id. */
 const isDocumentId = (id: string): id is URI => id.includes(":");
+
+/**
+ * What there is to record of `piece` where the scheduler holds no node of
+ * it: a snapshot with no slice and no write, for a piece `facts` says runs
+ * under a program that registers no computation under it, and `undefined`
+ * for any other. The store holds all of such a piece that a start of it
+ * would write, since that is what setup writes; a piece it instantiates is
+ * recorded as a piece of its own, beneath it. Its record names no slice, so
+ * the index holds a `space` slice of it that read the piece's result
+ * document and nothing else, which a change to its pattern pointer marks.
+ * With the record, the index reads the piece's cells as ones setup wrote,
+ * and not as ones a computation may be yet to produce.
+ */
+const computationlessSnapshot = (
+  piece: string,
+  facts: ReturnType<Runtime["runner"]["pieceCurrencyFacts"]>,
+): PieceCurrencySnapshot | undefined =>
+  facts?.computesNothing === true
+    ? {
+      piece,
+      rootScope: "space",
+      under: facts.enclosing,
+      unvouched: [],
+      writes: [],
+      slices: [],
+      readsUnstarted: false,
+    }
+    : undefined;
 
 /** One tenure's records and judgments. */
 export class StoreCurrency {
@@ -116,8 +192,14 @@ export class StoreCurrency {
    */
   readonly #retakenForBlock = new Set<string>();
 
-  /** The demand keys left unloaded, each with the piece it is the root of. */
-  readonly #served = new Map<string, string>();
+  /**
+   * The demand keys left unloaded, each with the piece it is the root of and
+   * the pieces it rests on that record a source origin.
+   */
+  readonly #served = new Map<
+    string,
+    { piece: string; origins: readonly string[] }
+  >();
 
   /**
    * The demand keys left unloaded because what the store holds of them is
@@ -235,7 +317,16 @@ export class StoreCurrency {
 
   /** Whether a root the store can serve is left unloaded. */
   get skips(): boolean {
-    return this.#mode === "skip";
+    return this.#mode !== "record";
+  }
+
+  /**
+   * Whether the loop carries demand (serving-loop.md §3b): into the spaces
+   * its runs read, and into its own space for what keeps something stale
+   * upstream or what a withdrawn run waits on. Every mode but `skip`.
+   */
+  get carriesDemand(): boolean {
+    return this.#mode !== "skip";
   }
 
   /** Whether any root is left unloaded on a judgment. */
@@ -246,10 +337,12 @@ export class StoreCurrency {
   /**
    * Whether the index's marks are to be brought up to the store's head as
    * inputs arrive: a root is left unloaded, or a piece that runs here reads
-   * the output of one that does not.
+   * the output of one that does not and the loop starts what is upstream of
+   * a stale piece.
    */
   get followsMarks(): boolean {
-    return this.servesFromStore || this.#readsUnstarted.size > 0;
+    return this.servesFromStore ||
+      (this.#startsUpstream && this.#readsUnstarted.size > 0);
   }
 
   /**
@@ -326,7 +419,6 @@ export class StoreCurrency {
     const released: string[] = [];
     for (const [key, held] of this.#held) {
       const readers = held.readers.filter((piece) => piece !== reader);
-      if (readers.length === held.readers.length) continue;
       if (readers.length > 0) {
         this.#held.set(key, { piece: held.piece, readers });
       } else {
@@ -405,11 +497,13 @@ export class StoreCurrency {
   }
 
   /**
-   * Snapshots each piece of `runtime` a computation of which changed since
-   * the last snapshot, and each piece a snapshot is owed. The caller has
-   * established that the scheduler is idle and that no effect is
-   * outstanding. `asOf` is the input seq the settle covered and `ownSeqs` the
-   * loop's own derived commits. Returns `undefined` when no piece is due.
+   * Snapshots each piece of `runtime` a computation of which changed, or
+   * whose program was installed, since the last snapshot, and each piece a
+   * snapshot is owed. A piece the scheduler holds no node of is recorded
+   * where its program registers no computation (`computationlessSnapshot()`).
+   * The caller has established that the scheduler is idle and that no effect
+   * is outstanding. `asOf` is the input seq the settle covered and `ownSeqs`
+   * the loop's own derived commits. Returns `undefined` when no piece is due.
    */
   snapshot(
     runtime: Runtime,
@@ -436,7 +530,20 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(this.#space, piece);
+      const computing = runtime.scheduler.pieceCurrencySnapshot(
+        this.#space,
+        piece,
+        "store",
+      );
+      const facts = runtime.runner.pieceCurrencyFacts(
+        runtime.getCellFromLink({
+          space: this.#space,
+          id: piece,
+          path: [],
+          scope: computing?.rootScope ?? "space",
+        }),
+      );
+      const taken = computing ?? computationlessSnapshot(piece, facts);
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
@@ -453,20 +560,15 @@ export class StoreCurrency {
         this.#foreignReads.set(piece, foreign);
         this.#foreignReadsChanged = true;
       }
-      const facts = runtime.runner.pieceCurrencyFacts(
-        runtime.getCellFromLink({
-          space: this.#space,
-          id: piece,
-          path: [],
-          scope: "space",
-        }),
-      );
       // What keeps the whole piece from being vouched for.
       const reasons: string[] = [...taken.unvouched];
-      // A start is where a piece's source origin is followed, so a piece
-      // that records one is never left unstarted.
       if (facts === undefined) reasons.push("no-pattern");
-      else if (facts.followsOrigin) reasons.push("source-origin");
+      // An origin is followed through the piece's one result document, so
+      // a piece that holds an instance of it for each viewer, one of which
+      // records an origin, is started rather than followed.
+      else if (taken.rootScope !== "space" && facts.followsOrigin) {
+        reasons.push("scoped-origin");
+      }
       // A reason is counted once for a piece, whether it holds for the
       // piece or for some of its slices.
       const counted = new Set([
@@ -483,12 +585,32 @@ export class StoreCurrency {
         vouched: reasons.length === 0,
         writes: taken.writes,
         owned: facts?.owned ?? [],
+        ...(facts !== undefined && facts.absentAsDefault.length > 0 &&
+          { absentAsDefault: facts.absentAsDefault }),
+        // The loop follows a recorded origin before it leaves a root that
+        // rests on the piece unstarted (serving-loop.md §3e).
+        ...(facts?.followsOrigin === true && taken.rootScope === "space" &&
+          { followsOrigin: true }),
+        // The index holds paths of `CURRENCY_PATH_DEPTH` components, so
+        // nothing deeper is sent to it.
         slices: taken.slices.map((slice) => ({
           key: slice.key,
           vouched: slice.unvouched.length === 0,
-          reads: slice.reads,
+          reads: slice.reads.map((read) => ({
+            ...read,
+            paths: cutCurrencyReadPaths(read.paths),
+          })),
           vouches: slice.vouches,
+          ...(Object.keys(slice.vouchPaths).length > 0 && {
+            vouchPaths: Object.fromEntries(
+              Object.entries(slice.vouchPaths).map((
+                [id, paths],
+              ) => [id, cutCurrencyPaths(paths)]),
+            ),
+          }),
           ...(slice.decides.length > 0 && { decides: slice.decides }),
+          ...(slice.superseded.length > 0 &&
+            { superseded: slice.superseded }),
           ...(slice.expiresAt !== undefined && { expiresAt: slice.expiresAt }),
         })),
       });
@@ -534,11 +656,14 @@ export class StoreCurrency {
         });
         this.#stats.currency.recordsStored += records.length;
         this.#stats.currency.falseClean += stored.falseClean.length;
+        this.#stats.currency.falseCleanUndecided +=
+          stored.falseCleanUndecided.length;
+        this.#countPaths(stored.paths);
         if (stored.falseClean.length > 0) {
           logger.warn("currency-false-clean", () => [
             `space ${this.#space}: ${stored.falseClean.length} piece(s) the ` +
-            "currency index held clean wrote a different value to a " +
-            "vouched output with no input changed: " +
+            "currency index held clean wrote a different value to an " +
+            "output it answered for with no input changed: " +
             stored.falseClean.join(", "),
           ]);
         }
@@ -623,19 +748,30 @@ export class StoreCurrency {
    * upstream are asked about with them, and alone where no root is.
    *
    * @returns The keys the store can serve, which the caller leaves unloaded
-   * under `skip` and loads anyway under `record`; the keys held because what
-   * the store holds of them is stale only upstream, which the caller leaves
-   * unloaded while the pieces upstream are started (`upstreamReads`); and
-   * the keys a judgment had left unloaded that an input has since marked,
-   * which the caller re-arms at that input's seq and leaves to the re-arm's
-   * retry.
+   * where the loop skips (`skips`) and loads anyway under `record`, with the
+   * pieces each rests on that record a source origin (`origins`), which the
+   * caller follows first; the keys a structure load starts no piece from,
+   * which the caller parks without a load where the loop skips; the keys held because what the store holds of them is
+   * stale only upstream, which the caller leaves unloaded while the
+   * pieces upstream are started (`upstreamReads`), and which only a
+   * `start-upstream` loop returns any of; and the keys a judgment had left
+   * unloaded that an input has since marked, which the caller re-arms at
+   * that input's seq and leaves to the re-arm's retry.
    */
   async judge(
     runtime: Runtime,
     rootKeys: ReadonlyMap<string, { id: string; scope: string }>,
     eligible: (key: string, root: { id: string; scope: string }) => boolean,
     demandChanged: boolean,
-  ): Promise<{ servable: string[]; held: string[]; rearm: CurrencyRearm[] }> {
+  ): Promise<
+    {
+      servable: string[];
+      origins: ReadonlyMap<string, readonly string[]>;
+      plain: string[];
+      held: string[];
+      rearm: CurrencyRearm[];
+    }
+  > {
     const eligibleRoots = new Map<string, string>();
     for (const [key, root] of rootKeys) {
       // A root narrower than the space is judged only where it is a
@@ -655,7 +791,8 @@ export class StoreCurrency {
     // way, as an event's auto-start does, and is loaded like any other.
     const candidates = new Map<string, string>();
     for (const [key, root] of eligibleRoots) {
-      const piece = this.#served.get(key) ?? this.#held.get(key)?.piece;
+      const piece = this.#served.get(key)?.piece ??
+        this.#held.get(key)?.piece;
       if (
         piece !== undefined && runtime.scheduler.hasNodesUnderDemandRoot(piece)
       ) {
@@ -665,11 +802,18 @@ export class StoreCurrency {
         candidates.set(key, root);
       }
     }
-    const unloaded = () => ({
-      servable: [...candidates.keys()].filter((key) => this.#served.has(key)),
-      held: [...candidates.keys()].filter((key) => this.#held.has(key)),
-      rearm: [],
-    });
+    const unloaded = () => {
+      const servable = [...candidates.keys()].filter((key) =>
+        this.#served.has(key)
+      );
+      return {
+        servable,
+        origins: this.#originsOf(servable),
+        plain: [],
+        held: [...candidates.keys()].filter((key) => this.#held.has(key)),
+        rearm: [],
+      };
+    };
     // The pieces that run here whose slices the judgment is asked about:
     // those the index holds stale for an input upstream of them.
     const asked = new Set(this.#staleRunning);
@@ -694,14 +838,19 @@ export class StoreCurrency {
       this.#judging -= 1;
     });
     this.#nextExpiry = judged.nextExpiry;
+    this.#countPaths(judged.paths);
     for (const [reason, count] of Object.entries(judged.refused)) {
       const counts = this.#stats.currency.refused;
       counts[reason] = (counts[reason] ?? 0) + count;
     }
-    const upstream = this.#takeUpstream(
-      judged.upstream,
-      new Set([...asked, ...judged.servable.map(({ piece }) => piece)]),
-    );
+    // A loop that starts nothing upstream takes no read to demand, so no
+    // root is held and no running piece is kept as stale upstream.
+    const upstream = this.#startsUpstream
+      ? this.#takeUpstream(
+        judged.upstream,
+        new Set([...asked, ...judged.servable.map(({ piece }) => piece)]),
+      )
+      : new Set<string>();
     for (const piece of asked) {
       if (!upstream.has(piece)) this.#noUpstream.add(piece);
     }
@@ -713,13 +862,28 @@ export class StoreCurrency {
     const pieces = new Map(
       judged.servable.map(({ root, piece }) => [root, piece]),
     );
+    const origins = new Map(
+      judged.servable.map(({ root, origins }) => [root, origins]),
+    );
     const holding = new Map(
       judged.held.map(({ root, piece, readers }) => [root, { piece, readers }]),
     );
+    const plainRoots = new Set(judged.plain);
     const servable: string[] = [];
+    const plain: string[] = [];
     const held: string[] = [];
     const rearm: CurrencyRearm[] = [];
     for (const [key, root] of candidates) {
+      // A document a load starts no piece from rests on no piece, so no mark
+      // reaches it. The caller parks it as that load would, and a commit to
+      // it brings the load.
+      if (plainRoots.has(root)) {
+        this.#served.delete(key);
+        this.#held.delete(key);
+        plain.push(key);
+        this.#stats.currency.plainRoots += 1;
+        continue;
+      }
       const piece = pieces.get(root);
       // A piece with nodes here is running, and its root is loaded as one a
       // start already covers.
@@ -730,24 +894,32 @@ export class StoreCurrency {
         this.#held.delete(key);
         servable.push(key);
         this.#stats.currency.servable += 1;
-        if (this.#mode === "skip" && !this.#served.has(key)) {
-          this.#served.set(key, piece);
-          this.#stats.currency.servedFromStore += 1;
+        if (this.skips) {
+          if (!this.#served.has(key)) {
+            this.#stats.currency.servedFromStore += 1;
+          }
+          this.#served.set(key, { piece, origins: origins.get(root) ?? [] });
         }
         continue;
       }
       const stale = holding.get(root);
+      if (stale !== undefined && !this.#startsUpstream) {
+        const counts = this.#stats.currency.refused;
+        counts[STALE_UPSTREAM_REFUSAL] = (counts[STALE_UPSTREAM_REFUSAL] ?? 0) +
+          1;
+      }
       // The pieces whose reads hold the root, its own or ones beneath it,
       // less those whose upstream the loop gave up on.
       const readers = stale?.readers.filter((reader) => upstream.has(reader));
-      // A root stale only upstream is held under `skip` while the pieces
-      // upstream are started. Under `record` it is loaded, and the pieces
-      // whose reads hold it are then ones that run here and are stale
-      // upstream.
+      // A root stale only upstream is held under `start-upstream` while the
+      // pieces upstream are started. Under `record` it is loaded, and the
+      // pieces whose reads hold it are then ones that run here and are stale
+      // upstream. Under `skip` no reader is taken, and the root is loaded as
+      // a refused one is.
       if (stale !== undefined && readers !== undefined && readers.length > 0) {
         this.#served.delete(key);
         if (
-          this.#mode === "skip" &&
+          this.skips &&
           !runtime.scheduler.hasNodesUnderDemandRoot(stale.piece)
         ) {
           held.push(key);
@@ -764,10 +936,59 @@ export class StoreCurrency {
       if (left === undefined) continue;
       this.#served.delete(key);
       this.#stats.currency.rearmed += 1;
-      const seq = markingSeq(judged.marked, left);
+      const seq = markingSeq(judged.marked, left.piece);
       if (seq !== undefined) rearm.push({ key, seq });
     }
-    return { servable, held, rearm };
+    return {
+      servable,
+      origins: this.#originsOf(servable),
+      plain,
+      held,
+      rearm,
+    };
+  }
+
+  /**
+   * Helper for `store()`, `judge()` and `advance()`, which adds `paths`, what
+   * the space's index did with paths since the memory server last returned
+   * it, to the loop's counts.
+   */
+  #countPaths(paths: CurrencyPathCounts | undefined): void {
+    if (paths === undefined) return;
+    const counts = this.#stats.currency;
+    counts.pathSpared += paths.spared;
+    for (const [reason, count] of Object.entries(paths.whole)) {
+      counts.pathWhole[reason] = (counts.pathWhole[reason] ?? 0) + count;
+    }
+    for (const [reason, count] of Object.entries(paths.rowsWhole)) {
+      counts.pathRowsWhole[reason] = (counts.pathRowsWhole[reason] ?? 0) +
+        count;
+    }
+    counts.pathRowsShortened += paths.rowsShortened;
+    counts.pathBytes += paths.bytes;
+    counts.advancePathMicros += paths.advanceMicros;
+  }
+
+  /**
+   * Helper for `judge()`, which returns, for each of `keys` left unloaded
+   * that rests on a piece recording a source origin, those pieces.
+   */
+  #originsOf(keys: readonly string[]): Map<string, readonly string[]> {
+    const origins = new Map<string, readonly string[]>();
+    for (const key of keys) {
+      const pieces = this.#served.get(key)?.origins ?? [];
+      if (pieces.length > 0) origins.set(key, pieces);
+    }
+    return origins;
+  }
+
+  /**
+   * Takes the demand key `key` out of the keys left unloaded, for a caller
+   * that loads it after all: the origin of a piece it rests on moved, and a
+   * start is what runs the piece on the source it adopted.
+   */
+  load(key: string): void {
+    this.#served.delete(key);
   }
 
   /**
@@ -841,9 +1062,10 @@ export class StoreCurrency {
    * Notes that the index holds a slice of each of `pieces` stale for an
    * input upstream of it, with none of its own rows behind. One that runs
    * here may be stale only through a piece that does not, which the next
-   * judgment is asked.
+   * judgment is asked. A loop that starts nothing upstream notes none.
    */
   #noteStale(pieces: readonly string[]): void {
+    if (!this.#startsUpstream) return;
     for (const piece of pieces) {
       this.#noUpstream.delete(piece);
       if (this.#staleRunning.has(piece) || !this.#runs(piece)) continue;
@@ -853,20 +1075,18 @@ export class StoreCurrency {
   }
 
   /**
-   * Brings the index's marks up to the store's head, `head`, when any root
-   * is left unloaded, or a piece that runs here reads the output of one
-   * that does not, and the head has moved since the last call.
+   * Brings the index's marks up to the store's head, `head`, when the marks
+   * are followed (`followsMarks`) and the head has moved since the last
+   * call.
    *
    * @returns The keys left unloaded that an input has marked, each with a
    * seq at or below that input, which the caller re-arms.
    */
   async advance(head: number): Promise<CurrencyRearm[]> {
-    if (
-      (!this.servesFromStore && this.#readsUnstarted.size === 0) ||
-      head <= this.#advancedThrough
-    ) return [];
+    if (!this.followsMarks || head <= this.#advancedThrough) return [];
     this.#advancedThrough = head;
-    const marked = await this.#server.advanceCurrency(this.#space);
+    const { marked, paths } = await this.#server.advanceCurrency(this.#space);
+    this.#countPaths(paths);
     if (marked.length === 0) return [];
     this.#judgmentOwed = true;
     this.#noteStale(upstreamMarked(marked));
@@ -885,6 +1105,15 @@ export class StoreCurrency {
   noteIndexChanged(): boolean {
     this.#judgmentOwed = true;
     return this.#restsOnRecords || this.#judging > 0;
+  }
+
+  /**
+   * Whether the loop acts on what is stale only upstream, by starting the
+   * pieces upstream of a held root or of a piece that runs: every mode but
+   * `skip`.
+   */
+  get #startsUpstream(): boolean {
+    return this.#mode !== "skip";
   }
 
   /**
@@ -908,7 +1137,7 @@ export class StoreCurrency {
    */
   #rearmsFor(marked: readonly CurrencyMarked[]): CurrencyRearm[] {
     const rearm: CurrencyRearm[] = [];
-    for (const [key, piece] of this.#served) {
+    for (const [key, { piece }] of this.#served) {
       const seq = markingSeq(marked, piece);
       if (seq === undefined) continue;
       this.#served.delete(key);

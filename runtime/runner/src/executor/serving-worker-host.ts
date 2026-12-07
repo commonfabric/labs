@@ -31,6 +31,14 @@ import {
   SpaceNotServedError,
   writesSpaceAcl,
 } from "./host.ts";
+import {
+  newRunBeaconBuffer,
+  readRunBeacon,
+  type RunBeaconReading,
+  type RunEvent,
+  runEventKey,
+  type RunIdentity,
+} from "./run-beacon.ts";
 import { ServingPortBridge } from "./serving-port-bridge.ts";
 import {
   assertServingThreadHeapLimit,
@@ -317,6 +325,26 @@ type PoolWorker = {
   /** The timer that watches this worker for silence. */
   watchdog: ReturnType<typeof setInterval> | undefined;
 
+  /** The worker's run beacon, which the watchdog reads (`run-beacon.ts`). */
+  beacon: SharedArrayBuffer;
+
+  /**
+   * What the numbers on the worker's beacon stand for, as the worker has
+   * posted them: each action it has run and its realm has not collected, and
+   * the last served handler's run for an event, which is the only such run
+   * the beacon can still show.
+   */
+  runs: Map<number, RunIdentity>;
+
+  /** The number of the last served handler's run for an event in `runs`. */
+  lastEventRun: number | undefined;
+
+  /**
+   * The run the watchdog's last check found holding the worker's thread, and
+   * how many checks in a row have found it.
+   */
+  live: { reading: RunBeaconReading; checks: number } | undefined;
+
   /** The spaces placed on this worker; none for a spare. */
   spaces: Set<string>;
 
@@ -419,7 +447,11 @@ type WaitingSpace = {
  *
  * A worker counts as failed when it reports an error it did not handle, when
  * its host cannot start, and when it stops sending messages (`#watch()`).
- * Only its own spaces are affected. Once it is gone and the leases it held
+ * Only its own spaces are affected. Each worker marks the run that holds its
+ * thread on a run beacon the pool reads without asking it (`run-beacon.ts`),
+ * and a worker the watchdog ends in a served handler's run has that run's
+ * event failed by the space's next worker rather than run again
+ * (`#onWorkerFailed()`). Once it is gone and the leases it held
  * are released, each of them is placed again if it still has something to
  * serve, after the backoff the host applies to a space whose tenures keep
  * failing, widening until a worker commits a wave for the space. Every
@@ -437,7 +469,10 @@ type WaitingSpace = {
  *   can change what its program does: a commit admitted afterwards that would
  *   start a tenure, or a lifecycle verb. Each such placement waits out a
  *   backoff that widens with every worker the space has had ended, which
- *   waves committed in between do not reset.
+ *   waves committed in between do not reset. Until a placement is owed, the
+ *   memory server tells every view on the space that no serving loop serves
+ *   it (`Server.setSpaceUnserved()`), so that a read of it ends with what the
+ *   store holds instead of waiting for a settle no loop will make.
  * - Spaces that shared the worker are each placed on a worker of their own,
  *   beyond `maxWorkers` if need be, and no other space joins those workers.
  *   The space that grew then ends a worker with nothing else on it, and the
@@ -479,9 +514,24 @@ export class ServingWorkerPool {
   /**
    * The spaces left unplaced since a worker they were alone on reached its
    * heap limit. Only a commit admitted since, or a lifecycle verb, places
-   * one; its next placement clears it.
+   * one; its next placement clears it. Until a placement is owed, the
+   * memory server records that no serving loop serves it
+   * (`Server.setSpaceUnserved()`) and tells the views on the space so, and a
+   * read of it ends instead of waiting for a loop that will not start.
    */
   readonly #heapStopped = new Set<string>();
+
+  /**
+   * The events, by space and then by stream entry (`runEventKey()`), whose
+   * handler's run held the
+   * thread of a worker the pool ended, each with the reason its consequence
+   * states. Each is handed to the worker the space is placed on next
+   * (`#introduce()`), which writes the reason as the event's consequence.
+   */
+  readonly #failedEvents = new Map<
+    string,
+    Map<string, { event: RunEvent; reason: string }>
+  >();
 
   /** Teardowns of workers that failed or were closed, while they run. */
   readonly #teardowns = new Set<Promise<void>>();
@@ -666,6 +716,25 @@ export class ServingWorkerPool {
       parked,
       heapUsed,
       heapStopped: this.#heapStopped.size,
+      running: [...this.#workers].flatMap((worker) => {
+        if (worker.live === undefined) return [];
+        const { reading, checks } = worker.live;
+        const identity = worker.runs.get(reading.run);
+        return [{
+          spaces: [...worker.spaces],
+          ...(identity === undefined ? {} : {
+            space: identity.space,
+            action: identity.action,
+            ...(identity.name === undefined ? {} : { name: identity.name }),
+            ...(identity.piece === undefined ? {} : { piece: identity.piece }),
+            ...(identity.event === undefined
+              ? {}
+              : { eventId: identity.event.eventId }),
+          }),
+          checks,
+          reads: reading.reads,
+        }];
+      }),
       ...this.#counts,
     };
     return stats;
@@ -824,8 +893,12 @@ export class ServingWorkerPool {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    // Nothing the server reports from here on reaches the pool.
+    // Nothing the server reports from here on reaches the pool, and nothing
+    // the pool decided about a space stands for the server any more.
     this.#options.server.setServerExecutionObserver(undefined);
+    for (const space of this.#heapStopped) {
+      this.#options.server.setSpaceUnserved(space, undefined);
+    }
     // A pending backoff ends now, so that the teardown waiting behind it
     // settles.
     for (const [timer, wake] of [...this.#backoffs]) {
@@ -957,8 +1030,14 @@ export class ServingWorkerPool {
     }
     if (!activates()) return;
     const waiting = this.#waiting.get(notice.space);
-    if (waiting !== undefined) waiting.notices.push(notice);
-    else if (!this.#leasedElsewhere(notice.space)) {
+    if (waiting !== undefined) {
+      waiting.notices.push(notice);
+      // The wait now ends in a placement, which a space left unplaced at a
+      // heap limit was waiting for.
+      if (this.#heapStopped.has(notice.space)) {
+        this.#options.server.setSpaceUnserved(notice.space, undefined);
+      }
+    } else if (!this.#leasedElsewhere(notice.space)) {
       this.#place(notice.space, [notice]);
     }
   }
@@ -992,7 +1071,9 @@ export class ServingWorkerPool {
    */
   #place(space: string, notices: readonly AdmittedCommitNotice[]): PoolWorker {
     const worker = this.#workerToPlaceOn(space);
-    this.#heapStopped.delete(space);
+    if (this.#heapStopped.delete(space)) {
+      this.#options.server.setSpaceUnserved(space, undefined);
+    }
     worker.spaces.add(space);
     this.#placements.set(space, worker);
     if (worker.serving) this.#introduce(worker, [space], notices);
@@ -1066,6 +1147,14 @@ export class ServingWorkerPool {
   ): void {
     const { observer } = worker.bridge;
     for (const space of spaces) {
+      const failed = this.#failedEvents.get(space);
+      if (failed === undefined) continue;
+      this.#failedEvents.delete(space);
+      for (const { event, reason } of failed.values()) {
+        worker.bridge.failEvent(space as MemorySpace, event, reason);
+      }
+    }
+    for (const space of spaces) {
       for (const event of this.#options.server.sessionSnapshot(space)) {
         observer.sessionChanged(event);
       }
@@ -1124,6 +1213,10 @@ export class ServingWorkerPool {
         },
         onOccupancy: (occupancy) => this.#onOccupancy(started, occupancy),
         onHeartbeat: (heartbeat) => this.#onHeartbeat(started, heartbeat),
+        onRunNamed: (identity) => this.#onRunNamed(started, identity),
+        onRunsForgotten: (runs) => {
+          for (const run of runs) started.runs.delete(run);
+        },
         ...(this.#options.moduleCompiler === undefined
           ? {}
           : { moduleCompiler: this.#options.moduleCompiler }),
@@ -1140,6 +1233,10 @@ export class ServingWorkerPool {
       gone: false,
       lifetimeLock: undefined,
       watchdog: undefined,
+      beacon: newRunBeaconBuffer(),
+      runs: new Map(),
+      lastEventRun: undefined,
+      live: undefined,
       spaces: new Set(),
       alone: false,
       backlog: [],
@@ -1167,6 +1264,7 @@ export class ServingWorkerPool {
       route: this.#options.route?.href,
       compileOnHost: this.#options.moduleCompiler !== undefined,
       compileCacheDir: this.#options.compileCacheDir,
+      runBeacon: started.beacon,
     };
     started.ready = started.bridge.init(init).then((
       { lifetimeLock, heapSizeLimit },
@@ -1228,6 +1326,8 @@ export class ServingWorkerPool {
    * timer once on waking, with the worker's messages already queued behind it.
    * The count starts at the worker's first message, since until its modules
    * have loaded a worker has no timer to post from and no lease to release.
+   * Each firing also reads the worker's run beacon, counting the checks in a
+   * row that find the same run holding its thread (`PoolWorker.live`).
    */
   #watch(
     watched: PoolWorker,
@@ -1236,6 +1336,13 @@ export class ServingWorkerPool {
     let lastSeen = 0;
     let silentIntervals = 0;
     return setInterval(() => {
+      const reading = readRunBeacon(watched.beacon);
+      watched.live = reading === undefined ? undefined : {
+        reading,
+        checks: watched.live?.reading.epoch === reading.epoch
+          ? watched.live.checks + 1
+          : 1,
+      };
       const seen = watched.bridge.messagesReceived;
       if (seen === 0) return;
       if (seen !== lastSeen) {
@@ -1254,6 +1361,22 @@ export class ServingWorkerPool {
         { killed: true },
       );
     }, intervalMs);
+  }
+
+  /**
+   * What a number on a worker's run beacon stands for, as the worker posts
+   * it. A served handler's run for an event replaces the one before it, since
+   * the beacon shows one run at a time and a later run has started once a
+   * later number is posted.
+   */
+  #onRunNamed(worker: PoolWorker, identity: RunIdentity): void {
+    if (identity.event !== undefined) {
+      if (worker.lastEventRun !== undefined) {
+        worker.runs.delete(worker.lastEventRun);
+      }
+      worker.lastEventRun = identity.run;
+    }
+    worker.runs.set(identity.run, identity);
   }
 
   /**
@@ -1599,6 +1722,15 @@ export class ServingWorkerPool {
    *
    * A worker that failed `atHeapLimit` has its spaces dealt with as the
    * class's doc comment describes.
+   *
+   * The run the worker's beacon shows holding its thread as it is ended is
+   * named in the log line, for a kill by the watchdog and for a thread that
+   * ended itself at its heap limit, whose beacon shows the run it ended in. A
+   * served handler's run for an event has its event failed: the space's next
+   * worker writes the error as the event's consequence, and does not run the
+   * handler for it again (`#introduce()`). A worker ended for the heap a
+   * heartbeat reported names no run, since the heartbeat's timer runs only
+   * between runs, and whatever run the beacon shows started after it.
    */
   #onWorkerFailed(
     worker: PoolWorker,
@@ -1609,6 +1741,38 @@ export class ServingWorkerPool {
     } = {},
   ): void {
     if (worker.gone) return;
+    // The watchdog's kill, or a thread that ended itself at its heap limit.
+    const named = (killed && !atHeapLimit) || (!killed && atHeapLimit);
+    const reading = named ? readRunBeacon(worker.beacon) : undefined;
+    const run = reading === undefined
+      ? undefined
+      : worker.runs.get(reading.run);
+    let failedEvent: RunEvent | undefined;
+    if (run?.event !== undefined && worker.spaces.has(run.space)) {
+      failedEvent = run.event;
+      const reason = (killed
+        ? "the handler held its serving worker's thread until the watchdog " +
+          `ended the worker (${message})`
+        : "the handler was running when its serving worker's heap reached " +
+          `its limit (${message})`) +
+        ", and is not run for this event again";
+      const failed = this.#failedEvents.get(run.space) ?? new Map();
+      failed.set(runEventKey(failedEvent), { event: failedEvent, reason });
+      this.#failedEvents.set(run.space, failed);
+    }
+    if (reading !== undefined) {
+      const checks = worker.live?.reading.epoch === reading.epoch
+        ? worker.live.checks
+        : undefined;
+      message += run === undefined
+        ? `, in run ${reading.run}, which the worker had not named`
+        : `, in a run of \`${run.name ?? run.action}\` (action ` +
+          `\`${run.action}\`${
+            run.piece === undefined ? "" : `, piece ${run.piece}`
+          }) in space ${run.space}` +
+          (run.event === undefined ? "" : ` for event ${run.event.eventId}`) +
+          (checks === undefined ? "" : ` that ${checks} checks in a row found`);
+    }
     if (killed) worker.lifetimeLock = undefined;
     if (atHeapLimit) this.#counts.heapLimited += 1;
     const spare = worker.spaces.size === 0;
@@ -1644,6 +1808,9 @@ export class ServingWorkerPool {
       streak = (this.#heapKills.get(stopped) ?? 0) + 1;
       this.#heapKills.set(stopped, streak);
       this.#heapStopped.add(stopped);
+      if (!this.#closed) {
+        this.#options.server.setSpaceUnserved(stopped, "heap-limit");
+      }
     } else if (atHeapLimit) {
       // Which of them grew the heap is not known yet, so none is charged
       // with a failure; each is watched on a worker of its own.
@@ -1677,7 +1844,11 @@ export class ServingWorkerPool {
           ? `placing its ${worker.spaces.size} spaces ` +
             `(${[...worker.spaces].join(", ")}) again in ${delayMs}ms, ` +
             "each on a worker of its own"
-          : `placing its ${worker.spaces.size} space(s) again in ${delayMs}ms`),
+          : `placing its ${worker.spaces.size} space(s) again in ${delayMs}ms`) +
+        (failedEvent === undefined
+          ? ""
+          : `; event ${failedEvent.eventId} takes the error as its ` +
+            "consequence, and its handler is not run for it again"),
     );
     this.#reportWorkerClosed(worker, "failed");
     const { promise: waited, resolve: wake } = Promise.withResolvers<void>();

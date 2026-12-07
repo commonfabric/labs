@@ -1,19 +1,25 @@
 /**
  * Design spec: docs/specs/webhook-ingress/README.md
  *
- * Auth note: The list and create endpoints are intentionally unauthed,
- * consistent with all other toolshed admin endpoints (google-oauth, plaid,
- * patterns, etc.). When the platform adds HTTP-level auth
- * infrastructure, these endpoints should adopt it.
+ * Creating, listing, and deleting webhooks takes a first-party request proof
+ * and a write grant on the space each named cell is in. Delivery takes the
+ * webhook's bearer secret.
  */
 
+import type { Context } from "@hono/hono";
 import { bodyLimit } from "@hono/hono/body-limit";
 import { cors } from "@hono/hono/cors";
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { Runtime } from "@commonfabric/runner";
 import env from "@/env.ts";
 import { createRouter } from "@/lib/create-app.ts";
-import type { AppRouteHandler } from "@/lib/types.ts";
-import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import {
+  authorizeSpaceWriter,
+  NOT_WRITER_MESSAGE,
+  type SpaceAuthorityDeps,
+} from "@/lib/space-authority.ts";
+import type { AppBindings, AppRouteHandler } from "@/lib/types.ts";
+import { requireFirstPartyHttpAuth } from "@/middlewares/first-party-http-auth.ts";
 import * as routes from "./webhooks.routes.ts";
 import {
   addToServiceIndex,
@@ -40,12 +46,65 @@ export interface WebhookHandlerDeps {
    * loads.
    */
   runtime: () => Runtime;
+
+  /** What a check of a caller against a space's ACL reads, for the same reason a function. */
+  authority: () => SpaceAuthorityDeps;
 }
 
 /** The webhook route handlers, over `deps`. */
 export function createWebhookHandlers(deps: WebhookHandlerDeps) {
+  /**
+   * Helper for the handlers, which returns whether `did` may write each of
+   * `spaces`, logging why not. The server's own principals, which the memory
+   * server lets write every space, are refused: a webhook is made for a
+   * person.
+   *
+   * @throws Error where a space's ACL could not be read, which decides
+   *   nothing about `did`.
+   */
+  const mayWrite = async (
+    logger: AppBindings["Variables"]["logger"],
+    did: string,
+    ...spaces: string[]
+  ): Promise<boolean> => {
+    const authority = deps.authority();
+    const deny = (space: string, detail: string) => {
+      logger.warn({ space, did, detail }, "Webhook refused");
+      return false;
+    };
+    for (const space of new Set(spaces)) {
+      if (
+        did === authority.operatorDid || authority.serviceDids.includes(did)
+      ) {
+        return deny(space, "a server principal");
+      }
+      const decision = await authorizeSpaceWriter(authority, space, did);
+      if (decision.ok) continue;
+      if (decision.kind === "acl-unreadable") {
+        throw new Error(decision.logDetail);
+      }
+      return deny(space, decision.logDetail);
+    }
+    return true;
+  };
+
+  /**
+   * Helper for the admin handlers, which returns the DID the request's proof
+   * names.
+   *
+   * @throws Error for a request no proof check admitted.
+   */
+  const callerOf = (c: Context<AppBindings>): string => {
+    const callerDid = c.get("verifiedUserDid");
+    if (callerDid === undefined) {
+      throw new Error("A webhook route was reached without a proof check.");
+    }
+    return callerDid;
+  };
+
   const create: AppRouteHandler<routes.CreateRoute> = async (c) => {
     const logger = c.get("logger");
+    const creator = callerOf(c);
 
     try {
       const {
@@ -63,10 +122,15 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
       }
 
       // Validate confidentialCellLink format
+      let configSpace: string;
       try {
-        extractSpaceFromCellLink(confidentialCellLink);
+        configSpace = extractSpaceFromCellLink(confidentialCellLink);
       } catch {
         return c.json({ error: "Invalid confidentialCellLink format" }, 400);
+      }
+
+      if (!await mayWrite(logger, creator, space, configSpace)) {
+        return c.json({ error: NOT_WRITER_MESSAGE }, 403);
       }
 
       const id = generateWebhookId();
@@ -76,12 +140,21 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
       // Write URL+secret to the pattern's config cell FIRST.
       // If this fails, no registration is persisted (no orphaned webhook).
       const url = `${env.API_URL}/api/webhooks/${id}`;
-      await writeConfidentialConfig(
+      const written = await writeConfidentialConfig(
         deps.runtime(),
         confidentialCellLink,
         url,
         secret,
       );
+      if (!written) {
+        logger.warn(
+          { space: configSpace, creator },
+          "Webhook config cell links out of its space",
+        );
+        return c.json({
+          error: "The confidential config cell links out of its space.",
+        }, 403);
+      }
 
       const registration = {
         id,
@@ -89,6 +162,7 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
         cellLink,
         secretHash,
         createdBy: space,
+        creator,
         createdAt: new Date().toISOString(),
         enabled: true,
       };
@@ -155,6 +229,31 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
       return c.json({ error: "Invalid request" }, 401);
     }
 
+    // The sender holds the secret, so a distinct answer tells it nothing it
+    // could not learn by asking the webhook's owner.
+    if (registration.creator === undefined) {
+      logger.warn({ id }, "Webhook refused: it names no creator");
+      return c.json({
+        error: "The webhook does not name its creator. Create it again.",
+      }, 403);
+    }
+    let admitted: boolean;
+    try {
+      admitted = await mayWrite(
+        logger,
+        registration.creator,
+        registration.createdBy,
+      );
+    } catch (error) {
+      logger.error({ error, id }, "Could not check a webhook's creator");
+      return c.json({ error: "Failed to process webhook" }, 502);
+    }
+    if (!admitted) {
+      return c.json({
+        error: "The webhook's creator may no longer write its space.",
+      }, 403);
+    }
+
     let payload: unknown;
     try {
       payload = await c.req.json();
@@ -181,6 +280,10 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
     }
 
     try {
+      if (!await mayWrite(logger, callerOf(c), space)) {
+        return c.json({ error: NOT_WRITER_MESSAGE }, 403);
+      }
+
       // Read per-space index to get webhook IDs
       const webhookIds = await getServiceIndex(deps.runtime(), space);
 
@@ -204,23 +307,16 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
   const remove: AppRouteHandler<routes.RemoveRoute> = async (c) => {
     const logger = c.get("logger");
     const { id } = c.req.param();
-    const space = c.req.query("space");
-
-    if (!space) {
-      return c.json({ error: "Missing required query parameter: space" }, 400);
-    }
 
     try {
       const registration = await getRegistration(deps.runtime(), id);
 
-      if (!registration) {
-        return c.json({ error: "Webhook not found" }, 404);
-      }
-
-      // Soft ownership check: `space` is caller-provided, not cryptographically
-      // verified. Sufficient for now since all admin endpoints are unauthed;
-      // will be replaced by DID-based auth when platform adds it.
-      if (registration.createdBy !== space) {
+      // One answer for a webhook that does not exist and one the caller may
+      // not delete, so that the answer does not say which ids exist.
+      if (
+        !registration ||
+        !await mayWrite(logger, callerOf(c), registration.createdBy)
+      ) {
         return c.json({ error: "Webhook not found" }, 404);
       }
 
@@ -257,16 +353,27 @@ export function createWebhookHandlers(deps: WebhookHandlerDeps) {
 export function createWebhooksRouter(deps: WebhookHandlerDeps) {
   const handlers = createWebhookHandlers(deps);
   const router = createRouter();
-  // `/api/webhooks/*` also matches `/api/webhooks` itself.
+  // `/api/webhooks/*` also matches `/api/webhooks` itself. The body limit
+  // comes first, since the proof check reads the whole body to hash it.
   router.use(
     "/api/webhooks/*",
     bodyLimit({
       maxSize: 1_000_000,
       onError: (c) => c.json({ error: "Payload too large (max 1MB)" }, 413),
     }),
+  );
+  // Create and list, and delete, which shares its path with delivery. A
+  // proof from any key is valid, so these answer no cross-origin request:
+  // the proof check refuses a preflight to `/api/webhooks`, and the
+  // delivery CORS below allows a preflight to a webhook's path POST alone.
+  router.use("/api/webhooks", requireFirstPartyHttpAuth());
+  router.on("DELETE", "/api/webhooks/:id", requireFirstPartyHttpAuth());
+  // Delivery, from any origin.
+  router.use(
+    "/api/webhooks/:id",
     cors({
       origin: "*",
-      allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+      allowMethods: ["POST"],
       allowHeaders: ["Content-Type", "Authorization"],
       exposeHeaders: ["Content-Length"],
       maxAge: 3600,

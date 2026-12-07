@@ -141,8 +141,8 @@ The vocabulary:
    `FORMALIZATION.md`, `THEOREM-MAP.md`, `COVERAGE.md`, `MODULE-INDEX.md`
    when the module map changes, `PROOF-ROADMAP.md` when the frontier does, and
    the chapter's own formal-correspondence note, which is where a reader of
-   the prose meets the proof. A residual the ruling accepts is a theorem under
-   an explicit hypothesis; a cryptographic assumption is prose beside an
+   the prose meets the proof. A residual the ruling leaves open is a theorem
+   under an explicit hypothesis; a cryptographic assumption is prose beside an
    abstracted definition, never a theorem; a variant the ruling rejects is a
    `decide`-checked counterexample in the examples module. Deferring a
    proof is the exception, taken when the model the rule needs does not exist
@@ -248,8 +248,8 @@ a labs document as a blocking finding. A reviewer of a specs ruling pull
 request checks that the body says whether the entry was already answered at
 specs `main`, states the runtime's conformance under the current and the
 applied text, carries its proof, and, where it defers one, says why and names
-the `FUTURE-SPEC-WORK.md` entry. Ian Hickson reviews the pull requests that
-change this procedure or the machinery behind it; the CFC owner rules.
+the `FUTURE-SPEC-WORK.md` entry. Pull requests that change this procedure or the
+machinery behind it need human review; the CFC owner rules.
 
 ## Without access to the specification
 
@@ -348,6 +348,76 @@ that authorization does not establish specification conformance or amend this
 procedure. The conformance statement records the gap until a ruling and a
 reconciled pin address it.
 
+The display's committed-subject membership candidate is a nonconforming
+semantic gap pending
+[specs#110](https://github.com/commonfabric/specs/pull/110), stacked on
+[specs#49](https://github.com/commonfabric/specs/pull/49). A module-policy
+subject held in commitment form nominates each space the render read from
+whose digest it is, which #49's §4.9.3 refuses. It admits more at the strict
+default: its `cfcCommittedSubjectCandidates` dial defaults to on, and off
+restores #49's text. Its deciding site carries a `SPEC-PENDING` marker naming
+#110. This does not satisfy step 4 above. Berni directed building the simpler
+rule ahead of the ruling and revising it after; that direction does not
+supply a ruling. The conformance statement records the gap until #110 merges
+and a reconciled pin addresses it.
+
+Pattern reclassification is a semantic gap pending
+[specs#111](https://github.com/commonfabric/specs/pull/111) (SC-58), which
+cites the creator record of
+[specs#87](https://github.com/commonfabric/specs/pull/87). With its dial on,
+a value written under an `ifc.reclassify` declaration is stored with each
+clause that is its piece's recorded creator's alone to release, and names
+them only as a `User`, widened to that clause or the declared policy. That
+holds only when one declaration covers every path the transaction writes on
+the document and every writer there is the module the piece's
+`patternIdentity` names; otherwise the join is stored as derived. §3.1.8 and
+§8.12.7 do not permit the widening today. It sits behind the
+`cfcPatternReclassification` dial, which defaults to on and has effect only
+with `pieceCreatorRecord`, also on by default, so the default runtime departs
+from the pinned text here until #111 rules. Its deciding
+site in `runtime/runner/src/cfc/prepare.ts` carries a `SPEC-PENDING` marker
+naming #111. The same site honors a reclassification only where the creator
+alone may write the piece's space and the written document's space, as
+their access lists say, only where the store serving each reports, when
+the session opens, that it enforces those lists (`accessListsEnforced`), and only in a
+run acting for no one or for the creator, conditions #111 does not state. They
+refuse more than #111 and persist nothing, so they sit under the same marker.
+
+The store's admission of the creator record is a semantic gap pending a
+ruling, [specs#112](https://github.com/commonfabric/specs/pull/112), stacked on
+[specs#87](https://github.com/commonfabric/specs/pull/87). The memory store
+admits a session's `creator` record only when it names a principal the session
+authenticated as, and refuses a session's change or removal of a stored one;
+every session is judged alike, and only the commits the server makes itself
+are not: `derived` ones, which carry a serving runtime's writes, `system`
+ones, and delegated ones. That refuses more than #87
+and stores nothing new, so it runs at the strict default, and its site in
+`runtime/memory/v2/cfc-creator-record.ts` carries a `SPEC-PENDING` marker
+naming #112, with #87 as the ruling it stacks on. Behind the `pieceCreatorRecord` dial, on by default, a runtime on a
+client then records no creator where #87 records another principal, which
+leaves that piece's update-added owner fields to their first writer.
+
+Behind the same dial, a piece created before the creator record gains none:
+the runtime admits a record only in the transaction that brings the piece into
+being, where #87 as filed also records one at a legacy piece's first source
+transition, from evidence a co-writer of the space can arrange. That records
+less than #87 and persists nothing new, so it sits under #87's marker at
+`pieceCreatorRecordReasons` in `runtime/runner/src/cfc/prepare.ts`; the
+narrowing is offered to #87 as a revision of its "Pieces from before the
+record" paragraph. Creation, there, is the transaction that writes the
+piece's pattern pointer where none was stored, so a pointer cleared and
+installed again counts as creation. Only a writer of the piece's result
+document can clear it, and under `cfcPatternReclassification` the record it
+writes releases only that writer's own data.
+
+Both dials default on ahead of #87, #111 and #112, so reclassification admits
+more at the default posture, which does not satisfy step 4 above. Berni
+directed doing the least complex thing that works, and since a piece records
+its creator only when it is created, a piece made while the record is off
+releases nothing unless its pattern pointer is cleared and installed again. That direction does not supply a ruling: the deciding sites keep
+their `SPEC-PENDING` markers, and the conformance statement records the gap
+until the rulings merge and a reconciled pin addresses them.
+
 An owner release (§8.12.7 route 2c) whose path holds a `*` segment is a
 nonconforming semantic gap pending
 [specs#86](https://github.com/commonfabric/specs/pull/86). The pinned route
@@ -416,6 +486,26 @@ adds, so the kernel manifest's row for that function records today's decision
 until the next regeneration after the ruling. @danfuzz authorized landing this
 ahead of the ruling, without a flag, on 2026-11-14. The conformance statement's
 §9 records the gap.
+
+The Shelf's audience fit at a display (§8.10.6) runs ahead of a ruling. Inside
+a `cf-shelf`, or an element carrying `shelfMark`, the render worker shows a
+value only when each payload read behind it is covered by a stored clause that
+admits no reader but the viewer, fitted before the exchange rules. One kind of
+read is admitted without such a clause: view-shaped content in a document no
+label touches, which is how a pattern's own markup is stored, and which also
+covers an unlabeled value a pattern copies into a view node and a view node
+written into an unlabeled document. The pinned text has no display region that
+declares an audience. Against that text the rule only adds refusals: the
+ceiling fit runs afterwards unchanged, a display with no Shelf decides as
+before, and nothing is persisted, so it runs at the strict default under one
+`SPEC-PENDING` marker, at `audienceRefusal()` in
+`runtime/html/src/worker/display-fit.ts`. Against the rule's own stricter
+reading, under which an unlabeled value fails wherever it is stored, the
+markup admission is not fail-closed and has no dial, so in that respect the
+rule does not satisfy step 4 above, and is recorded here as an exception. The
+marker also stands for the reads `payloadReads()` in `cfc/prepare.ts` leaves
+out of the fit and for the markup admission. The conformance statement's §13
+records the gap.
 
 The owner release by intent (§8.12.7 route 2d) implements
 [specs#90](https://github.com/commonfabric/specs/pull/90) ahead of its ruling.
@@ -546,6 +636,49 @@ computation of what to write and the transaction method that writes it, carry
 the `SPEC-PENDING` marker. @danfuzz authorized landing it ahead of the ruling,
 without a flag, on 2026-11-14 and 2026-11-15. The conformance statement's §11
 records it.
+
+A module-policy manifest consultation that adds no commit precondition
+implements [specs#109](https://github.com/commonfabric/specs/pull/109) ahead of
+its ruling. The pinned §4.4.1 makes a consultation a commit dependency, and the
+pin it replaced made a read of another space's manifest a write to that space,
+which a serving derivation holds no grant for. It admits commits the pinned text
+refuses, at strict, with no default-off dial, so it does not satisfy step 4
+above. Its two deciding sites, `Runtime.#readCfcPolicyManifest` and the
+sink-request gate's origin lookup in `cfc/prepare.ts`, carry the
+`SPEC-PENDING` marker. The same change makes the write gate, the sink gate and
+the flow join fail closed on a manifest that does not resolve, which refuses
+more and needs no marker. @danfuzz's authorization of regular labs pull
+requests ahead of unresolved specs dependencies covers landing it; that
+authorization does not establish specification conformance or amend this
+procedure. The conformance statement's §2 records the gap.
+
+The labels and release rules of agent browsing in separate sessions
+(`runtime/cf-harness/src/cfc-browsing.ts` and
+`runtime/cf-harness/src/browsing/`) implement
+[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
+its ruling, as its head `2e61a4da` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. One part admits more than that head: an input that enters
+a value into a field of a form with a card field is judged by checkers where the
+head has code refuse it. The conformance statement's §12 records it as an open
+problem. What labels a result, a session, a browsing scope or the person's words
+adds clauses, and what a site may receive is refused unless a rule names it, so
+each is fail-closed at the strict default. The agents' observing the person's
+account data and released values, and the main agent's acting, admit more at the
+strict default, with no default-off dial, so they do not satisfy step 4 above.
+They run only for a job whose browser host declares that it keeps sessions,
+whose command host names the person, and which the runner added reading that
+consent, and only when the person consented to its words, by an intent the
+runner minted over them or a standing grant with exactly those words, and those
+words plainly ask for the web and for nothing of the person's own. That
+condition keeps a browser host or command host that predates sessions working as
+before, and is not a dial. Ian Hickson directed landing it this way, recorded
+here as a nonconforming semantic gap pending specs#113, on 2026-12-01, in these
+words as given to the agent session coordinating the work: "you may assume
+specs#113 is going to be approved eventually; work under that assumption. do not
+put anything behind experimental flags." That direction does not supply a
+ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
+conformance statement's §12 records the gap until specs#113 merges and a
+reconciled pin addresses it.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by

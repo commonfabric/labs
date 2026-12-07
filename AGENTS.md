@@ -69,6 +69,11 @@ to `docs/history/`. The rules that bite most often:
 
 ## Engineering principles and coding style
 
+Every security problem is in scope, whether you are writing or reviewing. Fix
+it, or file it as an open problem if the change at hand cannot fix it. A
+document, comment, or historical record that says a weakness is accepted,
+deliberate, or out of scope is not a reason to leave it.
+
 ### Writing Code
 
 Before writing or changing code anywhere in this tree, read
@@ -236,6 +241,15 @@ they are inline review comments, which `gh pr view` does not return.
 `docs/development/pr-review-comments.md` covers the rest. When facing
 difficulties getting coverage checks to pass, consider the information in
 `docs/development/COVERAGE.md`.
+
+### Fixing a flaky test
+
+The dashboard serves the tests that are flaky, with the runs in which each one
+failed, at `/test-selection/flaky.json` on `https://dashboard.<tailnet>.ts.net`.
+Skip a test whose `fix.status` is `tentative`, since its fix has already merged.
+After your own fix merges, mark the test as fixed by a `PUT` to
+`/test-selection/flaky/fixes`, or the dashboard goes on asking for a fix.
+`docs/development/TESTING.md`, "Fixing a flaky test", has the detail.
 
 ### Automated gates
 

@@ -1,13 +1,17 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { parseLink, Runtime } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import {
   custodyIngest,
   durableSet,
-  durableUpdate,
   type VouchedChannel,
 } from "./custody-ingest.ts";
 import {
@@ -16,6 +20,8 @@ import {
   LoopbackSessionFactory,
   TestStorageManager,
 } from "@/test/support/memory-acl.ts";
+import { storedLabelEntries } from "../../runner/test/cfc-stored-labels.ts";
+import { WriteOutsideSpaceError } from "./space-authority.ts";
 
 const channel: VouchedChannel = {
   channel: "did:key:test-channel",
@@ -56,11 +62,12 @@ describe("custodyIngest", () => {
 
   const ingestMarks = (id: string): unknown[] => {
     const replica = storageManager.open(space).replica as unknown as {
-      getDocument(id: string): {
-        cfc?: { labelMap?: { entries: StoredEntry[] } };
-      } | undefined;
+      getDocument(id: string): { value?: unknown; cfc?: unknown } | undefined;
     };
-    return (replica.getDocument(id)?.cfc?.labelMap?.entries ?? [])
+    return storedLabelEntries<StoredEntry>(
+      replica.getDocument(id)?.cfc,
+      (labelId) => replica.getDocument(labelId),
+    )
       .filter((e) => e.origin === "external-ingest")
       .flatMap((e) => e.label.integrity ?? []);
   };
@@ -94,26 +101,6 @@ describe("custodyIngest", () => {
     await custodyIngest.set(cell, { token: "abc" }, channel);
     expect(cell.get()).toEqual({ token: "abc" });
 
-    const marks = ingestMarks(id);
-    expect(marks.length).toBe(1);
-    expect(markType(marks[0])).toBe(CFC_ATOM_TYPE.ExternalIngest);
-  });
-
-  it("update read-modify-writes off the CURRENT value and mints the mark", async () => {
-    const cell = runtime.getCell<{ items: number[] }>(space, "upsert-cell");
-    const id = cell.getAsNormalizedFullLink().id;
-    await custodyIngest.set(cell, { items: [1] }, channel);
-
-    // The merge is driven by the value read inside the transaction, not a
-    // stale snapshot passed in — this is the atomic read-modify-write.
-    await custodyIngest.update(
-      cell,
-      (current) => ({ items: [...(current?.items ?? []), 2] }),
-      channel,
-    );
-    expect(cell.get()).toEqual({ items: [1, 2] });
-
-    // Re-mint replaced: still exactly one mark on the doc.
     const marks = ingestMarks(id);
     expect(marks.length).toBe(1);
     expect(markType(marks[0])).toBe(CFC_ATOM_TYPE.ExternalIngest);
@@ -184,21 +171,6 @@ describe("custodyIngest", () => {
     });
   });
 
-  it("durableUpdate read-modify-writes atomically WITHOUT a mark", async () => {
-    const cell = runtime.getCell<{ items: number[] }>(space, "remove-cell");
-    const id = cell.getAsNormalizedFullLink().id;
-
-    await durableUpdate(cell, (current) => ({
-      items: [...(current?.items ?? []), 7],
-    }));
-    await durableUpdate(cell, (current) => ({
-      items: (current?.items ?? []).filter((n) => n !== 7),
-    }));
-    expect(cell.get()).toEqual({ items: [] });
-    // Operator read-modify-writes are not ingest — no mark.
-    expect(ingestMarks(id).length).toBe(0);
-  });
-
   it("durableSet writes durably WITHOUT a provenance mark (non-ingest path)", async () => {
     const cell = runtime.getCell<{ tokens: null }>(space, "cleared-auth");
     const id = cell.getAsNormalizedFullLink().id;
@@ -236,6 +208,50 @@ describe("custodyIngest", () => {
       await refusing.close();
       await server.close();
     }
+  });
+
+  describe("a cell holding a write redirect", () => {
+    // Returns a cell in `space` whose stored value redirects writes to a cell
+    // in `targetSpace`, and that target cell.
+    async function redirecting(
+      targetSpace: ReturnType<Identity["did"]>,
+      name: string,
+    ) {
+      const target = runtime.getCell<{ token: string }>(targetSpace, name);
+      const cell = runtime.getCell<unknown>(space, `${name}-alias`);
+      const { error } = await runtime.editWithRetry((tx) => {
+        cell.withTx(tx).setRaw(target.getAsWriteRedirectLink());
+      });
+      if (error) throw error;
+      return { cell, target };
+    }
+
+    it("writes the cell the redirect names in the same space", async () => {
+      const { cell, target } = await redirecting(space, "same-space");
+
+      await durableSet(cell, { token: "abc" });
+
+      expect(target.get()).toEqual({ token: "abc" });
+    });
+
+    it("throws for a redirect into another space, writing nothing there", async () => {
+      const elsewhere = (await Identity.fromPassphrase("custody-elsewhere"))
+        .did();
+      const { cell, target } = await redirecting(elsewhere, "other-space");
+
+      const written = durableSet(cell, { token: "abc" });
+      await expect(written).rejects.toMatchObject({
+        reason: expect.any(WriteOutsideSpaceError),
+      });
+      await expect(written).rejects.toMatchObject({
+        reason: {
+          message:
+            `A write to a cell in \`${space}\` lands in \`${elsewhere}\`.`,
+        },
+      });
+      await runtime.storageManager.synced();
+      expect(target.get()).toBeUndefined();
+    });
   });
 
   it("binds the mark digest to the appended element, and re-mint replaces", async () => {

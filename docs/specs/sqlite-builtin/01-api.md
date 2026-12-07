@@ -304,6 +304,15 @@ Keep it stable for unchanged search and source inputs; unrelated rendering state
 in the key causes another database request. A source registration generation
 belongs in the key only when a new registration requires a fresh request.
 
+A parameter is read where the query runs, and a value that reads as
+`undefined` reaches the result as its error, with `pending: false`; the query
+runs again when the value arrives. A parameter bound to a cell that holds
+nothing binds the default that cell declares, as a lift reading the same cell
+does. A session's own instance of a per-session cell holds nothing until the
+session writes it or the serving loop seeds it, so a page size declared
+`new Writable.perSession(50)` binds `50` in every session that has not yet
+changed it.
+
 SQLite permits result aliases that Fabric records reserve against prototype
 pollution. A reactive query carries a row containing `constructor` or
 `__proto__` as an ordered array of `[column, value]` entries so the result
@@ -335,6 +344,18 @@ holding JSON, which the pattern parses itself. The read connection does not
 parse it, because whether SQLite marks such a column as JSON depends on the
 query plan (a sort or a materialized subquery unmarks it), and a column's type
 under `Row` has to hold under every plan. Declare the column `string` in `Row`.
+
+An INTEGER column reaches the row as the integer SQLite holds. A value within
+±(2^53 − 1) arrives as a `number`, so an epoch-millisecond timestamp, a rowid,
+and a count are ordinary numbers. A value beyond that range arrives as a
+`bigint`, because no `number` names it. The JS type therefore follows each
+row's value, not the column: `number` and `bigint` both lower to a schema the
+runtime reads a stored `bigint` under
+([schema mapping](../schema-generator/ts_to_json_schema_mapping.md)), so a
+field declared `number` holds a `bigint` in a row whose value is past 2^53.
+Declare a column that can hold such values (a 64-bit id, a nanosecond
+timestamp) `number | bigint`, or select it as text, `CAST(n AS TEXT)`, and
+declare it `string`, which reads every value as its digits.
 
 This handles projections the table schema can't: because `Cell<T>` lowers to
 `asCell`, declaring a result field as `Cell<User>` tells the runtime that column

@@ -6,10 +6,11 @@
  */
 
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
+import { describe, it } from "@commonfabric/test-support/test";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 
 import type { Cell } from "../src/cell.ts";
 import { ExecutorHost } from "../src/executor/host.ts";
@@ -17,6 +18,12 @@ import { Runtime } from "../src/runtime.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
+
+// This file runs on the real clock because it drives a live ExecutorHost whose
+// consequence-flush deadline and idle park are real-time policies; auto-advance
+// would fire those timers as fast as they arm, which changes what the test
+// observes rather than speeding it up.
+useRealClock();
 
 const service = await Identity.fromPassphrase("indexed collection service");
 const alice = await Identity.fromPassphrase("indexed collection alice");
@@ -109,11 +116,12 @@ export default pattern<Record<string, never>, {
 
 /**
  * What a case hears of the serving runtime's queries: `before` is awaited
- * ahead of each one, and `after` is called once it has returned.
+ * ahead of each one, and `after` is called once it has returned, with the
+ * database it asked.
  */
 type QueryHooks = {
   before?: (sql: string) => Promise<void> | void;
-  after?: (sql: string) => void;
+  after?: (sql: string, databaseId: string) => void;
 };
 
 async function fixture(hooks: QueryHooks = {}) {
@@ -131,7 +139,7 @@ async function fixture(hooks: QueryHooks = {}) {
     storageManager: manager,
     experimental: { serverExecution: true },
   });
-  let cancel: (() => void) | undefined;
+  const cancels: (() => void)[] = [];
   const host = new ExecutorHost({
     server,
     serviceIdentity: service.did(),
@@ -144,7 +152,7 @@ async function fixture(hooks: QueryHooks = {}) {
       provider.sqliteQuery = async (handle, sql, ...rest) => {
         await hooks.before?.(sql);
         const reply = await query(handle, sql, ...rest);
-        hooks.after?.(sql);
+        hooks.after?.(sql, handle.id);
         return reply;
       };
       const servingRuntime = new Runtime({
@@ -169,7 +177,7 @@ async function fixture(hooks: QueryHooks = {}) {
     policy: { flushDeadlineMs: 5_000, idleParkMs: 600_000 },
   });
   async function close() {
-    cancel?.();
+    for (const cancel of cancels) cancel();
     await host.close();
     try {
       await runtime.dispose({ closeStorage: false });
@@ -183,35 +191,40 @@ async function fixture(hooks: QueryHooks = {}) {
       main: "/main.tsx",
       files: [{ name: "/main.tsx", contents: SOURCE }],
     }, { space });
-    const argument = runtime.getCell(
-      space,
-      "indexed-collection-input",
-      pattern.argumentSchema,
-    );
-    const result = runtime.getCell<Board>(
-      space,
-      "indexed-collection-result",
-      pattern.resultSchema,
-    );
-    await argument.sync();
-    await result.sync();
-    const start = runtime.edit();
-    runtime.run(start, pattern, argument, result);
-    expect((await start.commit().settled).error).toBeUndefined();
-    cancel = result.sink(() => {});
-    const titles = (
-      key: "titles" | "mentioningFirst",
-      expected: string[],
-    ) =>
-      waitForCellValue<Rows<{ title: string }>>(
-        runtime,
-        (result as Cell<Board>).key(key),
-        (state) =>
-          state?.pending === false &&
-          JSON.stringify(state.result?.map((row) => row.title)) ===
-            JSON.stringify(expected),
+    /** Runs the pattern as a piece of the space. */
+    const startBoard = async (cause: string) => {
+      const argument = runtime.getCell(
+        space,
+        `${cause}-input`,
+        pattern.argumentSchema,
       );
-    return { result, errors, titles, close };
+      const result = runtime.getCell<Board>(
+        space,
+        `${cause}-result`,
+        pattern.resultSchema,
+      );
+      await argument.sync();
+      await result.sync();
+      const start = runtime.edit();
+      runtime.run(start, pattern, argument, result);
+      expect((await start.commit().settled).error).toBeUndefined();
+      cancels.push(result.sink(() => {}));
+      const titles = (
+        key: "titles" | "mentioningFirst",
+        expected: string[],
+      ) =>
+        waitForCellValue<Rows<{ title: string }>>(
+          runtime,
+          (result as Cell<Board>).key(key),
+          (state) =>
+            state?.pending === false &&
+            JSON.stringify(state.result?.map((row) => row.title)) ===
+              JSON.stringify(expected),
+        );
+      return { result, titles };
+    };
+    const { result, titles } = await startBoard("indexed-collection");
+    return { result, errors, titles, startBoard, close };
   } catch (error) {
     await close();
     throw error;
@@ -226,6 +239,34 @@ describe("executor-indexed-collection", () => {
       f.result.key("add").send({ title: "second" });
 
       await f.titles("titles", ["first", "second"]);
+      expect(f.errors).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("serves queries over the members added to two collections at once", async () => {
+    // A handler that runs ahead of its board's first derivation finds no
+    // collection to add to, so the events wait for both databases to have
+    // been queried.
+    const queried = new Set<string>();
+    const ready = Promise.withResolvers<void>();
+    const f = await fixture({
+      after: (_sql, databaseId) => {
+        if (queried.add(databaseId).size === 2) ready.resolve();
+      },
+    });
+    try {
+      const other = await f.startBoard("other");
+      await ready.promise;
+      const added = ["1", "2", "3", "4", "5"];
+      for (const title of added) {
+        f.result.key("add").send({ title });
+        other.result.key("add").send({ title });
+      }
+
+      await f.titles("titles", added);
+      await other.titles("titles", added);
       expect(f.errors).toEqual([]);
     } finally {
       await f.close();

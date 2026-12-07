@@ -41,13 +41,15 @@ follows it. Both compare runs at **one point** only: the same commit, with the
 same seed or both without one. A test that depends on the order its siblings
 run in passes in one order and fails in another, which is a bug in the test
 rather than chance, so outcomes at one commit in different orders are not
-compared. The rules that read the default branch's most recent outcome read
-it in the order of the run being judged, and fall back to the branch's most
-recent outcome in any order only where the branch has not run the identity in
-that one. The default branch runs in two orders at once, the day's and, in
-its daily run, the next day's, so an order-dependent test can be failing
-there in one and passing in the other. The rules that count failures across
-sources take runs in any order.
+compared. A run whose context sets `dirty` ran uncommitted changes on top of
+the commit it names, so its outcome is never compared with another to read a
+flake, and its failure is judged by the other rules. The rules that read the
+default branch's most recent outcome read it in the order of the run being
+judged, and fall back to the branch's most recent outcome in any order only
+where the branch has not run the identity in that one. The default branch
+runs in two orders at once, the day's and, in its daily run, the next day's,
+so an order-dependent test can be failing there in one and passing in the
+other. The rules that count failures across sources take runs in any order.
 
 ### What a new real test failure is
 
@@ -94,9 +96,9 @@ of every test that does find something alone. A failure in a crowd is
 still a failure, and churn counts it.
 
 A run, for this rule, is what one source saw at one point, and on a
-workstation, what one invocation saw. A workstation runs its uncommitted
+workstation, what one invocation saw. A workstation can run uncommitted
 changes on top of the commit it names, so two of its runs at one commit
-ran two different trees. A failure counts toward its run's crowd when
+can run two different trees. A failure counts toward its run's crowd when
 none of the other rules above sets it aside and it is new: on the default
 branch, an identity whose previous run there did not fail; anywhere else,
 one the default branch was not already failing. So a pull request run
@@ -777,13 +779,13 @@ spends more than its batches' average.
 - What a batch's tests took counts only the records its suite places in
   a unit. A record placed in no unit, such as one a wrapper writes for a
   whole invocation, is part of what the batch spent beyond its tests.
-- What a unit's hooks took is read from the unit's JUnit report: the time
-  each outermost test took that no record holds, which is what the hooks
-  of its `describe`s took, and for a `Deno.test` whose leaves are steps,
-  what its own body took around them, less what a recorded container
-  among them holds. A unit whose report holds no such test, such as one a
-  runner other than `deno test` reports, has no hooks, and what it spends
-  beyond its tests is in the per-unit charge.
+- What a unit's hooks took is read from the results its tests wrote: the
+  time each outermost test took that no record holds, which is what the
+  hooks of its `describe`s took, and for a `test` whose leaves are steps,
+  what its own body took around them, less what a recorded group among
+  them holds. A unit whose results hold no such test, such as one whose
+  tests do not register through `@commonfabric/test-support/test`, has no
+  hooks, and what it spends beyond its tests is in the per-unit charge.
 - The correction is fitted only over at least `MIN_CORRECTION_SAMPLES`
   batches whose tests' times span at least `MIN_CORRECTION_SPAN_SECONDS`,
   and only where it comes out above zero. Otherwise the correction is
@@ -1083,7 +1085,12 @@ under the dataset area
 schema version, the generation time, the exploration seed, the commit
 whose tree was enumerated, how many runs the aggregate saw, every dial it
 was built with, the fitted calibration numbers, every identity with its
-score and its flake share and the inputs and counts behind both, the
+score and its flake share and the inputs and counts behind both and the
+last day anything ran it, for an identity it withholds the last day it
+failed on the default branch or disagreed with itself and the newest of
+the disagreements behind that share with the runs on either side of each, and
+its newest failures on the default branch outside the runs that failed a crowd
+of tests, the
 withheld set with its reason, the
 tests a configuration deliberately does not run, a reference packing into
 lanes, the unschedulable list, a count and digest of known identities, and
@@ -1095,9 +1102,10 @@ over what they were charged; how many lanes ran past their bound; and
 what the publisher found broken in those figures.
 
 A manifest is **untrusted input**. It is validated whole, and one bad field
-rejects the object rather than leaving a consumer obeying half of it. The health
-is the one exception, because nothing obeys it: a health a reader cannot read is
-dropped and the rest of the manifest is read. A manifest declaring a shape from
+rejects the object rather than leaving a consumer obeying half of it. The
+health, the failures, and the disagreements are the exceptions, because
+nothing obeys them: one a reader cannot read is dropped, and the rest of the
+manifest is read. A manifest declaring a shape from
 further ahead than the reader is treated as absent, because a reader that does
 not know a field cannot know what obeying the rest would mean. A reader whose
 answer decides what runs takes the newest one behind it instead, since a figure

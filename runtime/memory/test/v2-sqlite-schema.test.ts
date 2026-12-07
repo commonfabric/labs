@@ -1,7 +1,6 @@
 // Tests for table()/cfLink() schema helpers and DDL generation
 // (spec docs/specs/sqlite-builtin/01 + Phase 2 additive DDL).
 
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import {
@@ -11,6 +10,7 @@ import {
   linkColumnsOf,
   table,
 } from "../v2/sqlite/schema.ts";
+import { describe, it } from "@commonfabric/test-support/test";
 
 describe("cfLink", () => {
   it("emits a string column marked as a cf link", () => {
@@ -182,5 +182,16 @@ describe("createIndexSQL", () => {
   it("throws on a wire-supplied index that names no column", () => {
     const schema = { ...table({ a: "text" }), indexes: [[]] };
     expect(() => createIndexSQL("t", schema)).toThrow("names no column");
+  });
+
+  it("accepts up to 32 indexes and rejects a 33rd (DoS cap)", () => {
+    const withIndexes = (count: number) => ({
+      ...table({ a: "text" }),
+      indexes: Array.from({ length: count }, () => ["a"]),
+    });
+    expect(createIndexSQL("t", withIndexes(32))).toHaveLength(32);
+    expect(() => createIndexSQL("t", withIndexes(33))).toThrow(
+      'table "t" declares too many indexes (limit 32)',
+    );
   });
 });

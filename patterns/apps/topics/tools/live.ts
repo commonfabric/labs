@@ -3,7 +3,9 @@
  * stays open. The session watches every document the copy holds, and the
  * server pushes each change to it as it commits; each change is applied to
  * the copy and the board's Topics are assembled again, fetching and watching
- * whatever new comment, link, or Topic a changed document now links.
+ * whatever new comment, link, or Topic a changed document now links. A board
+ * that keeps a collection has its handle document among those watched, and a
+ * change to it has the collection's rows read again.
  */
 
 import type { SpaceSession } from "@commonfabric/memory/v2/client";
@@ -22,7 +24,9 @@ import {
   heldContent,
   holding,
   locateBoard,
+  locateCollection,
   queryDocs,
+  queryMembers,
   type Refreshed,
   ridingHoldings,
   watchOf,
@@ -161,6 +165,7 @@ async function follow(
       for (const id of ends) waiting.add(id);
       return [...found, ...await watch(ends)];
     },
+    members: (db) => queryMembers(session, db),
   };
   const { boardInput } = await locateBoard(data, board, source);
   const first = await rewatch();
@@ -182,6 +187,7 @@ async function follow(
     if (assemble || shown) {
       assemble = false;
       waiting.clear();
+      await locateCollection(data, board, source);
       await changed(await assembleBoard(data, boardInput, source, absent));
     }
     if (stop.aborted) return;

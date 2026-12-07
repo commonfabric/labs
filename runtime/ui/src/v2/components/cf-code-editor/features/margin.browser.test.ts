@@ -9,6 +9,7 @@
 import { expect } from "@std/expect";
 import type { EditorView } from "@codemirror/view";
 import type { FieldAnchors } from "@commonfabric/runtime-client";
+import { test } from "@commonfabric/test-support/test";
 
 import { CFCodeEditor } from "../index.ts";
 import { setHighlightAnchorsEffect } from "./highlights.ts";
@@ -33,18 +34,19 @@ function block(height: number, anchor?: string): HTMLElement {
 
 /**
  * Mounts an editor `width` wide holding {@link TEXT}, with `children` and
- * the field's `anchors`.
+ * the field's `anchors`, in `parent`.
  */
 async function mount(
   width: string,
   children: HTMLElement[],
   anchors: FieldAnchors,
+  parent: HTMLElement = document.body,
 ): Promise<{ editor: CFCodeEditor; view: EditorView }> {
   const editor = new CFCodeEditor();
   editor.value = TEXT;
   editor.style.width = width;
   editor.append(...children);
-  document.body.append(editor);
+  parent.append(editor);
   await editor.updateComplete;
   const view = editor.editorView;
   if (view === undefined) throw new Error("The editor view is missing.");
@@ -96,7 +98,7 @@ const levelWith = (
     Math.abs(element.getBoundingClientRect().top - text.top) < 1;
 };
 
-Deno.test("the margin moves a child naming an anchor beside the text there, and the child after it with it", async () => {
+test("the margin moves a child naming an anchor beside the text there, and the child after it with it", async () => {
   // The child naming `late` comes first in the document and its anchor
   // comes later in the text, so the two anchored children change places.
 
@@ -127,7 +129,7 @@ Deno.test("the margin moves a child naming an anchor beside the text there, and 
   }
 });
 
-Deno.test("the margin returns a child to the column once it no longer names an anchor", async () => {
+test("the margin returns a child to the column once it no longer names an anchor", async () => {
   const note = block(30, "late");
   const { editor, view } = await mount("900px", [block(20), note], {
     late: lineStart(12),
@@ -147,7 +149,7 @@ Deno.test("the margin returns a child to the column once it no longer names an a
   }
 });
 
-Deno.test("the margin returns a child to the column once the child it moved with is removed", async () => {
+test("the margin returns a child to the column once the child it moved with is removed", async () => {
   const anchored = block(30, "late");
   const follower = block(10);
   const { editor, view } = await mount("900px", [anchored, follower], {
@@ -166,7 +168,36 @@ Deno.test("the margin returns a child to the column once the child it moved with
   }
 });
 
-Deno.test("the margin leaves its children unmoved, in their order, once it wraps below the text", async () => {
+test("the margin keeps the children before the first naming an anchor at the top of the view while the editor scrolls past it", async () => {
+  const scroller = document.createElement("div");
+  scroller.style.height = "150px";
+  scroller.style.overflowY = "auto";
+  document.body.append(scroller);
+  const header = block(20);
+  const note = block(30, "late");
+  const { editor, view } = await mount(
+    "900px",
+    [header, note],
+    { late: lineStart(12) },
+    scroller,
+  );
+  try {
+    await until(editor, () => levelWith(view, note, lineStart(12)));
+    expect(header.style.translate).toBe("");
+
+    scroller.scrollTop = 100;
+    const top = () =>
+      header.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top;
+    await until(editor, () => Math.abs(top()) < 1);
+
+    expect(levelWith(view, note, lineStart(12))).toBe(true);
+  } finally {
+    scroller.remove();
+  }
+});
+
+test("the margin leaves its children unmoved, in their order, once it wraps below the text", async () => {
   const late = block(30, "late");
   const early = block(30, "early");
   const { editor, view } = await mount("900px", [late, early], {

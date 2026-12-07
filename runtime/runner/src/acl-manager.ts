@@ -8,7 +8,7 @@
  */
 
 import { cloneIfNecessary, type FabricValue } from "@commonfabric/data-model";
-import { isDID } from "@commonfabric/identity/did";
+import { isDID, isWellFormedDID } from "@commonfabric/identity/did";
 import {
   type ACL,
   aclDocId,
@@ -104,6 +104,43 @@ export class ACLManager {
       if (current === null) throw new Error("No ACL initialized for space.");
       const { [user]: _removed, ...rest } = current;
       return rest;
+    });
+  }
+
+  /**
+   * Makes, as `actor`, the changes `changesFor` returns given the list as
+   * stored, each setting a principal's entry to a level, or removing it when
+   * the level is `undefined`, and returns the list written. The changes are
+   * applied as a handler's `grantSpaceAccess()` and `revokeSpaceAccess()`
+   * calls are, by `applyAccessListChanges()`, so they are held to the same
+   * rules. A conflict has `changesFor` called again with the list as it then
+   * stands. When it returns no change for the list as this runtime holds it,
+   * nothing is written, and that list is returned, as long as `actor` holds
+   * `OWNER` there: a call that changes nothing is refused as one that changes
+   * something would be.
+   *
+   * @throws AccessChangeRefusedError when `applyAccessListChanges()` refuses
+   *   a change; Error when there is no list, or a malformed one.
+   */
+  async change(
+    actor: DID,
+    changesFor: (current: ACL) => readonly Omit<SpaceAccessChange, "actor">[],
+  ): Promise<ACL> {
+    const known = await this.get();
+    if (known === null) throw new Error("No ACL initialized for space.");
+    if (changesFor(known).length === 0) {
+      requireOwner(this.#spaceDid, known, actor);
+      return known;
+    }
+    return await this.#write((current) => {
+      if (current === null) throw new Error("No ACL initialized for space.");
+      const changes = changesFor(current);
+      if (changes.length === 0) return current;
+      return applyAccessListChanges(
+        this.#spaceDid,
+        current,
+        changes.map((change) => ({ ...change, actor })),
+      );
     });
   }
 
@@ -302,13 +339,100 @@ export function validateStoredAcl(aclData: unknown): ACL | null {
 }
 
 /**
+ * Why a change to an access list is refused, whatever the list holds:
+ *
+ * - `home-space`: the space is the Home space of the actor, whose DID is the
+ *   actor's own, which holds everything the actor keeps;
+ * - `principal-invalid`: the principal is not a DID, as `"*"` is not;
+ * - `space-entry`: the principal is the space's own DID;
+ * - `actor-entry`: the principal is the actor.
+ *
+ * And why one is refused given the list it changes:
+ *
+ * - `not-owner`: the actor holds no `OWNER` there;
+ * - `no-concrete-owner`: the change would leave no concrete `OWNER`.
+ */
+export type AccessChangeRefusal =
+  | "home-space"
+  | "principal-invalid"
+  | "space-entry"
+  | "actor-entry"
+  | "not-owner"
+  | "no-concrete-owner";
+
+/** The refusal of a change to an access list, for the reason `code` names. */
+export class AccessChangeRefusedError extends Error {
+  override readonly name = "AccessChangeRefusedError";
+
+  #code: AccessChangeRefusal;
+
+  /** Constructs an instance for `code`, with `message` describing it. */
+  constructor(code: AccessChangeRefusal, message: string) {
+    super(message);
+    this.#code = code;
+  }
+
+  /** Why the change is refused. */
+  get code(): AccessChangeRefusal {
+    return this.#code;
+  }
+}
+
+/**
+ * Why `actor` may not change `principal`'s entry in the access list of
+ * `space`, whatever the list holds, or `undefined` when nothing but the list
+ * can refuse it. The refusals are the first four {@link AccessChangeRefusal}
+ * names.
+ */
+export function accessChangeRefusal(
+  space: string,
+  principal: unknown,
+  actor: string,
+):
+  | Extract<
+    AccessChangeRefusal,
+    "home-space" | "principal-invalid" | "space-entry" | "actor-entry"
+  >
+  | undefined {
+  if (space === actor) return "home-space";
+  if (!isWellFormedDID(principal)) return "principal-invalid";
+  if (principal === space) return "space-entry";
+  if (principal === actor) return "actor-entry";
+  return undefined;
+}
+
+/**
+ * Helper for {@link applyAccessListChanges} and `ACLManager.change()`, which
+ * requires `actor` to hold `OWNER` in `acl`, the access list of `space`.
+ *
+ * @throws AccessChangeRefusedError (`not-owner`) when it does not, or when
+ *   there is no list.
+ */
+function requireOwner(
+  space: string,
+  acl: ACL | null,
+  actor: string,
+): asserts acl is ACL {
+  if (acl === null || spaceReaderRole(acl, actor) !== "owner") {
+    throw new AccessChangeRefusedError(
+      "not-owner",
+      `Changing the access list of ${space} requires \`OWNER\` there, ` +
+        `which ${actor} does not hold.`,
+    );
+  }
+}
+
+/**
  * Returns `current`, the access list of `space`, with `changes` applied in
  * order. `current` is `null` when the space has no list. A handler's staged
  * `grantSpaceAccess()` and `revokeSpaceAccess()` calls are applied through
- * this on a client and on a serving runtime alike.
+ * this on a client and on a serving runtime alike, and so are the changes
+ * `ACLManager.change()` makes.
  *
- * @throws Error when a change's actor holds no `OWNER` in the list it
- *   changes, or when a change would leave no concrete `OWNER`.
+ * @throws AccessChangeRefusedError when a change's actor holds no `OWNER` in
+ *   the list it changes, which is checked first, when
+ *   {@link accessChangeRefusal} refuses the change, or when a change would
+ *   leave no concrete `OWNER`.
  */
 export function applyAccessListChanges(
   space: MemorySpace,
@@ -317,10 +441,15 @@ export function applyAccessListChanges(
 ): ACL {
   let acl: ACL | null = current;
   for (const { principal, level, actor } of changes) {
-    if (acl === null || spaceReaderRole(acl, actor) !== "owner") {
-      throw new Error(
-        `Changing the access list of ${space} requires \`OWNER\` there, ` +
-          `which ${actor} does not hold.`,
+    // Ownership comes first, so that an actor without `OWNER` is told that
+    // and nothing about the list's other rules.
+    requireOwner(space, acl, actor);
+    const refusal = accessChangeRefusal(space, principal, actor);
+    if (refusal !== undefined) {
+      throw new AccessChangeRefusedError(
+        refusal,
+        `${actor} may not change the entry of ${principal} in the access ` +
+          `list of ${space} (\`${refusal}\`).`,
       );
     }
     const { [principal]: _removed, ...rest } = acl;
@@ -328,7 +457,8 @@ export function applyAccessListChanges(
       ? rest
       : { ...rest, [principal]: level };
     if (!hasConcreteOwner(next)) {
-      throw new Error(
+      throw new AccessChangeRefusedError(
+        "no-concrete-owner",
         `Changing the entry of ${principal} would leave the access list of ` +
           `${space} with no concrete \`OWNER\`.`,
       );

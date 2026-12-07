@@ -63,8 +63,24 @@ view's do. The planner walks nothing for it and selects nothing, and sends one
 plan marked `settled` once the serving loop owes nothing it knows of
 ([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)).
 A `read` view needs a server that accepts that mode, and no matching component
-contract, and it holds no handler observations. `pullFromServer()` returns `false`
-from a server that refuses the mode or has no view protocol.
+contract, and it holds no handler observations. `pullFromServer()` returns
+`settled` once that plan arrives, and `unasked` from a server that refuses the
+mode or has no view protocol.
+
+A space can be left with no serving loop that will start for the view, as one
+whose serving worker reached its heap limit is. The server then marks every
+plan of a view on the space `unserved`, with the reason
+([protocol.md §3](../specs/server-side-execution/protocol.md#3-subscription-and-push)),
+in the plan the registration returns or in a later plan-only frame, and
+`pullFromServer()` returns `unserved` with it rather than wait for a plan that
+will never be marked `settled`. What the client reads then is what the store
+holds, which may be stale. `registerServedRead()` returns the registered view
+itself, for a reader that waits on something else while holding it: its
+`unserved` signal aborts when the mark arrives, which ends the CLI's wait for
+the space's watermark, and its `outcome()` reports `unserved` once any plan has
+said so, even after a `settled` one. Once a commit or a pattern-lifecycle verb
+places the space again, the mark is cleared, and a read made then settles as
+usual.
 
 Any runtime can make such a read. It does not depend on the web client class or
 on view-scoped replication being requested for the runtime.
@@ -131,16 +147,30 @@ read matching, including shallow reads and missing values. Within the walk,
 what was found at each visible cell is kept the same way: a change forgets
 only the cells whose recorded reads it touches, a walk reads those again and
 takes the rest from the last walk, and a cell the walk no longer reaches is
-forgotten with it. Visible stream links
-are retained independently of handler observations, so new handler read sets can
-change eligibility without walking the UI again. Replica resets and replacement
-view lifetimes discard the cached walk.
+forgotten with it.
+
+An attached view with the same space, mode, and roots can supply a complete
+identity-free walk across publications. For a mixed walk, the viewer follows
+the tree from its own roots. It can replay a reached cell when all its reads
+(including resolution probes), child links, bindings, and streams belong to
+that space at space scope. The viewer reads the other cells under its own
+identity and indexes replayed cells for invalidation under its own view
+lifetime. Those per-cell dependencies also invalidate the complete render result.
+A viewer that borrows a complete result indexes its aggregate reads because it
+holds no cells from that walk.
+
+Visible stream links are retained independently of handler observations, so new
+handler read sets can change eligibility without walking the UI again. Replica
+resets and replacement view lifetimes discard the cached walk. The cached walk
+keeps the addresses each cell read and none of the transactions it read them
+through.
 
 Selection and producer certificates have separate dependencies on registration
 metadata and the values they fingerprint. A changed execution snapshot also
 refreshes selection, including producer currency and errors. Quiet cycles reuse
-both results. Invalidation remains active while a view is disconnected and while
-its plan publication is awaiting completion.
+both results. Invalidation remains active while a view's plan publication is
+awaiting completion. A disconnected view holds nothing to invalidate: what
+changed while its session was away is found by the walk made when it returns.
 
 Each plan builds an entity index over its identity-specific execution snapshot.
 Producer traversal checks exact path and shallow-read overlap within matching
@@ -157,8 +187,19 @@ cost follows node count rather than the total number of logged paths.
 
 Disconnected sessions retain their view subscriptions and handler observations
 for reconnection, but plan construction is deferred while no connection owns the
-session. Reopening a session wakes the serving loop and resumes planning from
-the current execution snapshot.
+session. The publisher lets go of a session's cached walk and of the read
+dependencies of its selection as the session disconnects, since they are what a
+view costs the serving runtime to hold, and keeps the selection it published.
+The release is immediate, except that while a plan is under way it comes as
+the plan ends, and not at all for a session that has come back by then: the
+plan may be sharing the session's walk with another session's view, and a walk
+that has been let go hears of no change that would have the plan walk again. A
+plan uses another view's walk only while that view is still held.
+Reopening a session wakes the serving loop and resumes planning from the
+current execution snapshot: the publisher walks the view again, and publishes
+only a selection that differs from the one it kept. An attached peer can supply
+its still-valid identity-free observations on this walk. With no peer, the
+viewer reads the rendered tree in full.
 
 Memory retains demand and supporting delivery as separate tracked graphs. Dirty
 documents refresh those graphs incrementally; support updates do not become
@@ -166,7 +207,20 @@ execution demand. Ordinary watch additions extend the demand graph and deliver
 differences against the session's current delivery state. A selection that adds
 delivery roots to a view and takes none away extends the view's support graph by
 the added roots within the next incremental refresh, over the demand graph that
-refresh keeps current. A selection that drops a delivered root rebuilds the
+refresh keeps current. A view's first selection is such a selection, added to a
+view that holds none: the server walks its delivery once, to resolve it before
+accepting it, and keeps the graphs of that walk as the view's support graphs
+while nothing is committed to the space, so the refresh, or a watch replacement
+or removal that arrives ahead of it, delivers what the session lacks of them
+without walking the delivery or the demand again. After a commit in between,
+the refresh walks the delivery once more. An ordinary watch addition that
+arrives ahead of the refresh makes the growth itself, after bringing the
+session's graphs to the documents awaiting that refresh, so the plans its
+answer carries come with the documents they select as those now stand. Where
+the pending batch names no documents, the addition grows the graphs as they
+are, and the refresh, which then evaluates the session whole, delivers what
+changed. A selection that drops a
+delivered root rebuilds the
 view's support graphs from the current selections over the demand graphs, which
 the same pass first refreshes by its dirty documents, and diffs the session's
 delivery against the result, so the departed documents are removed without the

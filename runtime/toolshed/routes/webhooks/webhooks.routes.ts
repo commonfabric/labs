@@ -4,6 +4,26 @@ import { z } from "zod";
 
 const tags = ["Webhooks"];
 
+const errorBody = {
+  content: {
+    "application/json": {
+      schema: z.object({ error: z.string() }),
+    },
+  },
+};
+
+/** The refusals of a route that takes a first-party request proof. */
+const callerRefusals = {
+  [HttpStatusCodes.UNAUTHORIZED]: {
+    ...errorBody,
+    description: "No valid first-party request proof",
+  },
+  [HttpStatusCodes.FORBIDDEN]: {
+    ...errorBody,
+    description: "The caller may not write a space the request names",
+  },
+};
+
 export const create = createRoute({
   path: "/api/webhooks",
   method: "post",
@@ -52,20 +72,13 @@ export const create = createRoute({
       description:
         "Webhook created. URL and secret written to confidential config cell.",
     },
+    ...callerRefusals,
     [HttpStatusCodes.BAD_REQUEST]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Invalid request parameters",
     },
     [HttpStatusCodes.INTERNAL_SERVER_ERROR]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Internal server error",
     },
   },
@@ -90,28 +103,22 @@ export const ingest = createRoute({
       description: "Payload received and written to cell",
     },
     [HttpStatusCodes.UNAUTHORIZED]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Invalid request",
     },
+    [HttpStatusCodes.FORBIDDEN]: {
+      ...errorBody,
+      description:
+        "The webhook names no creator, or its creator may no longer write its space",
+    },
     [HttpStatusCodes.BAD_REQUEST]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Invalid payload",
     },
     [HttpStatusCodes.BAD_GATEWAY]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
-      description: "Downstream write failed",
+      ...errorBody,
+      description:
+        "The registration could not be read, the creator's grant could not be checked, or the payload could not be written",
     },
   },
 });
@@ -143,22 +150,15 @@ export const list = createRoute({
           }),
         },
       },
-      description: "List of webhooks for the space (trusted admin endpoint)",
+      description: "List of webhooks for the space",
     },
+    ...callerRefusals,
     [HttpStatusCodes.BAD_REQUEST]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Missing space parameter",
     },
     [HttpStatusCodes.INTERNAL_SERVER_ERROR]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Internal server error",
     },
   },
@@ -172,11 +172,6 @@ export const remove = createRoute({
     params: z.object({
       id: z.string().describe("Webhook ID to delete"),
     }),
-    query: z.object({
-      space: z
-        .string()
-        .describe("Space DID of the webhook owner (ownership check)"),
-    }),
   },
   responses: {
     [HttpStatusCodes.OK]: {
@@ -187,28 +182,15 @@ export const remove = createRoute({
       },
       description: "Webhook deleted successfully",
     },
+    [HttpStatusCodes.UNAUTHORIZED]:
+      callerRefusals[HttpStatusCodes.UNAUTHORIZED],
     [HttpStatusCodes.NOT_FOUND]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
-      description: "Webhook not found",
-    },
-    [HttpStatusCodes.BAD_REQUEST]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
-      description: "Missing required parameters",
+      ...errorBody,
+      description:
+        "No such webhook, or one in a space the caller may not write",
     },
     [HttpStatusCodes.INTERNAL_SERVER_ERROR]: {
-      content: {
-        "application/json": {
-          schema: z.object({ error: z.string() }),
-        },
-      },
+      ...errorBody,
       description: "Internal server error",
     },
   },

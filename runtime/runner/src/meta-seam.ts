@@ -3,6 +3,7 @@ import {
   isObjectNotArray,
   isObjectOrArray,
 } from "@commonfabric/js-values/types";
+import type { CurrencyRecordOnlyField } from "@commonfabric/memory/v2/currency-keys";
 
 /** The meta fields whose value is a link to another cell. */
 export const META_LINK_FIELDS = Object.freeze(
@@ -68,9 +69,9 @@ export const META_FIELDS = Object.freeze(
     // reference recorded when system-pattern auto-update replaces an unloadable
     // sourceless root — the recovery pointer for a displaced custom program
     "creator", // the DID of the principal the piece was created for, written
-    // once, by the setup that brings the piece into being or by the first
-    // source transition of a piece from before the record, and admitted by no
-    // other write (`cfc/prepare.ts`); a child names its parent's creator
+    // once, by the setup that brings the piece into being, and admitted by no
+    // other write (`cfc/prepare.ts`, and the memory store's
+    // `cfc-creator-record.ts`); a child names its parent's creator
     "internal",
     "instanceChildren", // [{name, child: {space, id, scope}}] a named instance runs
     "instanceName", // the named instance whose child this result cell is
@@ -87,6 +88,48 @@ const META_FIELD_SET: ReadonlySet<string> = new Set(META_FIELDS);
 export function isMetaField(field: string): field is MetaField {
   return META_FIELD_SET.has(field);
 }
+
+/**
+ * Whether a write inside each meta field alone leaves what a start of the
+ * piece derives, and what a reader of the document reads, as it was: the
+ * field holds a record about the piece that no start and no computation
+ * reads to decide what the piece computes or writes. The follow reads
+ * `pieceReconciliation` to order releases, and a follow that changes what
+ * the piece runs writes the pattern pointer.
+ *
+ * The currency index decides a write inside a record-only field by the paths
+ * each of its rows names, and takes a write to any other meta field as one
+ * that touches every path (serving-loop.md §3b). Its list of record-only
+ * fields is `CURRENCY_RECORD_ONLY_FIELDS`, and the type of this table holds
+ * the two together: a field added to `META_FIELDS` does not compile until it
+ * is classified here, and a meta field marked record-only in one list and
+ * not in the other does not compile either. A field joins the list when a
+ * measurement shows writes to it starting pieces, with the argument that no
+ * start and no computation reads it.
+ */
+export const META_FIELD_IS_RECORD_ONLY: {
+  readonly [Field in MetaField]: Field extends CurrencyRecordOnlyField ? true
+    : false;
+} = {
+  argument: false,
+  result: false,
+  pattern: false,
+  patternIdentity: false,
+  patternSetupIdentity: false,
+  patternSetupBuild: false,
+  patternSource: false,
+  pieceSourceHistory: false,
+  pieceSourceDelegations: false,
+  pieceReconciliation: true,
+  patternRepository: false,
+  displacedPattern: false,
+  creator: false,
+  internal: false,
+  instanceChildren: false,
+  instanceName: false,
+  schema: false,
+  slug: false,
+};
 
 /**
  * Narrow a raw meta value to a `{ identity, symbol }` pattern ref, or

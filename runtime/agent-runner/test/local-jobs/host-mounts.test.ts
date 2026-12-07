@@ -1,6 +1,5 @@
 import { expect } from "@std/expect";
 import { join } from "@std/path";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { runHarnessJob } from "../../src/harness-job.ts";
 import { createLocalJobApi } from "../../src/local-jobs/api.ts";
@@ -11,6 +10,12 @@ import {
 } from "../../src/local-jobs/profiles.ts";
 import { LocalJobStore } from "../../src/local-jobs/store.ts";
 import { answerReply, scriptedJob } from "../fixtures/scripted-job.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 describe("local-job host mounts", () => {
   let root: string;
@@ -105,6 +110,38 @@ describe("local-job host mounts", () => {
     expect(profile.hostMounts).toEqual([mount(), other]);
   });
 
+  it("keeps a mount's hidden names through reading and narrowing, readonly included", async () => {
+    const hiding = { ...mount(), hidden: [".git"] };
+    const other = { ...mount(), name: "reference", sandboxPath: "/reference" };
+    const profile = (await read([hiding, other])).get("chat")!;
+    expect(profile.hostMounts).toEqual([hiding, other]);
+    for (const mode of [undefined, "writable", "readonly"] as const) {
+      const narrowed = narrowLocalJobProfile(profile, {
+        hostMounts: [{ name: "documents", ...(mode ? { mode } : {}) }],
+      });
+      expect(narrowed).toEqual({
+        profile: {
+          ...profile,
+          hostMounts: [{ ...hiding, mode: mode ?? "writable" }],
+        },
+      });
+    }
+    // Narrowing to nothing named keeps every grant, hidden names and all.
+    expect(narrowLocalJobProfile(profile, {})).toMatchObject({
+      profile: { hostMounts: [hiding, other] },
+    });
+  });
+
+  for (
+    const hidden of [".git", [42], ["a/b"], [".."], [".git", ".git"], [""]]
+  ) {
+    it(`refuses a profile mount's hidden names at startup: ${JSON.stringify(hidden)}`, async () => {
+      await expect(read([{ ...mount(), hidden }])).rejects.toThrow(
+        "Local job profile `chat`:",
+      );
+    });
+  }
+
   it("refuses a host path whose resolved name cannot be passed to the CLI", async () => {
     const source = join(root, "with,comma");
     await Deno.mkdir(source);
@@ -192,6 +229,49 @@ describe("local-job host mounts", () => {
         code: "idempotency_conflict",
       });
     }
+  });
+
+  it("hands a mount's hidden names through the harness CLI to the sandbox and the prompt", async () => {
+    await Deno.mkdir(join(hostPath, ".git"));
+    const hiding = { ...mount(), hidden: [".git"] };
+    const { profiles, post } = await api([hiding]);
+    const response = await post({});
+    expect(response.status).toBe(201);
+    const { job } = await response.json();
+    const narrowed = narrowLocalJobProfile(profiles.get("chat")!, job.request);
+    if ("refusal" in narrowed) throw new Error(narrowed.refusal);
+    const spec = await localJobSpecOf(store.get(job.id)!, narrowed.profile, {});
+    const script = scriptedJob(() => answerReply("done"));
+    const createLoop = script.deps.createPromptLoop!;
+    script.deps.createPromptLoop = (options) => {
+      const sandbox = options.engine!.sandbox;
+      expect(
+        sandbox.describe().cfc?.mounts?.filter((m) => m.kind === "host-bind"),
+      ).toEqual([{
+        kind: "host-bind",
+        name: "documents",
+        hostPath,
+        sandboxPath: "/documents",
+        readOnly: false,
+        mode: "writable",
+        hidden: [".git"],
+      }]);
+      expect(() => sandbox.resolvePath("/documents/.git/config")).toThrow(
+        "path is hidden from the sandbox",
+      );
+      return createLoop(options);
+    };
+    const run = await runHarnessJob(spec, {
+      runRoot: join(root, "run"),
+      signal: new AbortController().signal,
+      harnessDeps: script.deps,
+    });
+    expect(run).toMatchObject({ outcome: "completed" });
+    const system =
+      script.requests[0].transcript.find((m) => m.role === "system")!.content;
+    expect(system).toContain(
+      "/documents: writable (documents); hidden from you: .git (an empty directory you cannot open, or nothing, in any spelling; do not make one)",
+    );
   });
 
   for (

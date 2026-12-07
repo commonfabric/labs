@@ -190,11 +190,14 @@ session that has none is refused.
   manager's own records alone: each saved `roomMembership`, read against the
   user's shared-space catalog, Home's, which governs a standalone room's
   membership. Listing the rooms reads nothing in any room's space, so it costs
-  the same whatever the rooms hold, and a reader of `rooms` loads no room. An
+  the same whatever the rooms hold, and a reader of `rooms` loads no room. A
+  runtime serving the home space still holds each listed room's root document,
+  which the manager's rendered list loads there
+  ([`FabriChatManager`](FabriChatManager.md#state)). An
   entry holds the room's link, as a handle that declares nothing of the room,
   and what the manager's handlers recorded of the room when they read it: its
-  kind, its counterpart, its title and where its conversation stands, each as
-  a hint, and its admission time.
+  kind, its counterpart and that person's profile, its title and where its
+  conversation stands, each as a hint, and its admission time.
   [`ChatIndexEntry`](ChatIndexEntry.md) says how a reader reads the room itself.
   A room's facts are checked by the handler that records its membership, and
   are not checked again as the list is read. A room the catalog lists with no
@@ -229,8 +232,8 @@ session that has none is refused.
   written or forgotten, so a client shows each one as deleted and offers no
   control for it. Nothing through the entry's link can be read, so what is left
   to show is what the manager holds itself: the record's own `kind`,
-  `counterpart`, `title` and `since`, and, for a standalone room whose record
-  holds no title, the catalog's `title` hint.
+  `counterpart`, `counterpartProfile`, `title` and `since`, and, for a
+  standalone room whose record holds no title, the catalog's `title` hint.
   A room from before the manager recorded memberships at creation and
   acceptance has no record, so once its catalog entry is deleted nothing holds
   its link, and it is the catalog's `deleted` list's to show. Recording the
@@ -241,8 +244,8 @@ session that has none is refused.
 - **`roomMembership`** keeps explicit choices about individual conversations:
   resolved room links, `saved` or `archived` state, `since`, opaque
   `revision`, and what the handler recording the choice read of the room: its
-  `kind`, a direct room's `counterpart`, and its `title` and `activity`
-  hints. It is what
+  `kind`, a direct room's `counterpart` and `counterpartProfile`, and its
+  `title` and `activity` hints. It is what
   `rooms` lists, and a reader MAY read it, with `sharedSpaceCatalog`, in place
   of `rooms`, applying the catalog's state as `rooms` does. The manager records one for every room it creates, accepts or
   joins, beside the catalog entry a standalone room has, and one for every
@@ -319,14 +322,17 @@ A reader lists the user's rooms, from `rooms` or from `roomMembership` and
 `sharedSpaceCatalog`, without reading any room's space, as long as it declares
 each `room` it reads as the handle it is: `{ type: "unknown", asCell: ["cell"]
 }`. That delivers the room's link, which the reader opens later by its address.
-A declaration with any shape of its own at `room`, even
-`{ type: "object", properties: {}, asCell: ["cell"] }`, makes each read load
-the room's root, and the schema documents its labels name.
+A direct room's `counterpartProfile` is a handle in the same way, and a reader
+declaring it the same way gets the profile's link and reads nothing in the
+profile's space.
+A declaration at `room` without `asCell`, such as
+`{ type: "object", properties: { about: {} } }`, reads the room in place
+instead, and makes each read load the room's documents.
 
 - **What a row holds** is what the manager recorded: the room, its `kind`, a
-  direct room's `counterpart`, its `since`, its `title` and `activity` hints,
-  and its `revision`. A member's retitle reaches this user's row once this
-  user next visits the room.
+  direct room's `counterpart` and `counterpartProfile`, its `since`, its
+  `title` and `activity` hints, and its `revision`. A member's retitle reaches
+  this user's row once this user next visits the room.
 - **Where a conversation stands**, the count of its messages and when the
   newest was sent, is the row's `activity`: as of this user's last visit to
   the room, or their own last message in it
@@ -436,9 +442,11 @@ outward act when it creates a room, or offers one it finds.
   access, offers the room through `profile`'s inbox when there is one and adds
   `profile` to the room's participants, or else, with no `profile`, produces a
   notice for them, and
-  records the new entry in `rooms`, `roomMembership` and `direct`; adding this
+  records the new entry in `rooms`, `roomMembership` and `direct`, with
+  `profile`, when there is one, as its `counterpartProfile`; adding this
   user to the new
-  room's participants follows.
+  room's participants follows. A found entry is the outcome as it stands,
+  with no `counterpartProfile` added.
 - **Outcome:** `done` with the entry, or `refused` if `counterpart` is this
   user, or `profile`'s label doesn't name `counterpart`.
 
@@ -580,7 +588,12 @@ Records a room this user has been admitted to.
   and the rest of the effect is the same. For a direct room, the counterpart it
   records is the creator `about.record`'s label names, which it reads itself;
   once the room's space has a member set, it also checks that the counterpart is
-  a member. For a direct room, it also records the entry in `direct`, unless
+  a member. The `counterpartProfile` it records is the first profile the
+  room's roster lists that is the counterpart's own (`profileOwnerOf()`),
+  which the room's creator added as they created it, and none when the roster
+  lists none; it reads the roster and the label of each profile ahead of that
+  one, once, as it records the room, and an offer names no profile of its
+  sender's. For a direct room, it also records the entry in `direct`, unless
   `direct` already has an entry for `counterpart`, in which case that entry
   stays, as under [crossing creations](#crossing-creations). Adding this
   user's profile to the room's participants follows, when the profile has

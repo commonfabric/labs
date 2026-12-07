@@ -387,7 +387,12 @@ async function prepareDispatch(
         `the event for "${verb}" was refused before it was sent: ${judged.refusal}`,
     };
   }
-  if (!await startWithInputSources(runtime, cell, () => runtime.start(cell))) {
+  // A web client the server replicates this space's views to starts nothing
+  // of its own here: its start reports only whether a view of the piece is
+  // installed, and the served run handles the event either way.
+  const served = runtime.viewScopedReplicationRequested &&
+    runtime.viewReplication.active(cell.space);
+  if (!await startWithInputSources(runtime, cell) && !served) {
     return {
       status: "refused",
       message:
@@ -430,8 +435,10 @@ const refusedBeforeSending = (verb: string, error: unknown): string =>
  *
  * The piece is started in `runtime` if it is not running, after the pieces
  * that enclose it (`startWithInputSources()`), and the handling runs
- * there. With an `invocation`, a retry naming the same pair settles on
- * the original outcome rather than committing twice.
+ * there. A web client the server replicates the piece's space's views to
+ * starts nothing of its own, and the served run handles the event. With an
+ * `invocation`, a retry naming the same pair settles on the original outcome
+ * rather than committing twice.
  */
 export async function callVerb(
   runtime: Runtime,

@@ -919,10 +919,9 @@ unchanged.
   and the compile-cache write-back that copies fetched source docs into the
   importing space is a labeled **flow** that must respect the source's
   provenance (fail closed when a label forbids it). Wiring CFC labels through
-  fetch and write-back is deliberate **follow-up work** — flagged here so the
-  initial implementation doesn't silently launder source across spaces; until
-  it lands, cross-space imports should be treated as moving data with the
-  same care as any cross-space link.
+  fetch and write-back is an open problem; until it is solved, cross-space
+  imports should be treated as moving data with the same care as any
+  cross-space link.
 
 ## Failure modes (all compile-time errors with actionable messages)
 

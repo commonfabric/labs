@@ -1,21 +1,31 @@
 /**
  * Host-approved profiles for local jobs: the authority a job runs with,
  * chosen by name. A profile says which tools a job may use, which host
- * configurations back them, how many model turns it gets, and the
- * prompt-slot role its task binds as, whether a job may bring a browser
- * host, and the fabric session, pattern index and subagent profiles its
- * tools run against. The host writes the file; a caller names a profile and
- * may only narrow it — fewer tools, fewer turns, fewer or readonly mounts,
- * no browser — never widen it, and never set its role or its fabric.
+ * configurations back them, how many model turns it gets, the model and
+ * model provider it runs on, and the prompt-slot role its task binds as,
+ * whether a job may bring a browser host, and the fabric session, pattern
+ * index and subagent profiles its tools run against. The host writes the
+ * file; a caller names a profile and may only narrow it — fewer tools, fewer
+ * turns, fewer or readonly mounts, no browser — never widen it, and never
+ * set its role, its model provider or its fabric.
  *
  * A profile is refused when it is read if it grants a tool nothing in it
- * backs, the same contradiction `cf-harness` refuses a run for, so a bad
- * grant stops the runner's start rather than failing every job.
+ * backs, or bounds model calls on a provider that cannot verify the bounds:
+ * the same contradictions `cf-harness` refuses a run for, so a bad profile
+ * stops the runner's start rather than failing every job. A request is
+ * refused for the same bound contradiction when it is enqueued.
  */
 
 import { dirname, isAbsolute } from "@std/path";
 
-import { parseCfHarnessCliToolId } from "@commonfabric/cf-harness/cli";
+import {
+  createCfHarnessCliCapabilities,
+  parseCfHarnessCliToolId,
+} from "@commonfabric/cf-harness/cli";
+import {
+  type HarnessModelProviderId,
+  isHarnessModelProviderId,
+} from "@commonfabric/cf-harness/config";
 import type { HarnessModelLimits } from "@commonfabric/cf-harness/model/client";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import {
@@ -47,6 +57,16 @@ import type { MemorySpace } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
+/**
+ * The provider that cannot verify `maxInputBytes` or `maxOutputTokens`: the
+ * harness refuses a run under it with either, as its model client is built.
+ */
+const GATEWAY_PROVIDER: HarnessModelProviderId = "openai-compatible-gateway";
+
+/** Why a gateway-pinned profile may set no bound. */
+const GATEWAY_BOUNDS_REFUSAL =
+  "`maxInputBytes` and `maxOutputTokens` need a provider that verifies them, which `openai-compatible-gateway` does not";
+
 /** One profile, as the host file states it. */
 export interface LocalJobProfile extends HarnessModelLimits {
   /** The tools a job may use; a result schema adds `submit_result`. */
@@ -57,6 +77,9 @@ export interface LocalJobProfile extends HarnessModelLimits {
 
   /** The prompt-slot role a job's task binds as. */
   taskRole: PromptSlotRole;
+
+  /** Delivers the opening task to the workspace for jobs that process it as a file. */
+  taskDelivery?: "file";
 
   /**
    * What happens to a job a stop or a crash cut off. `never`: it ends
@@ -75,6 +98,18 @@ export interface LocalJobProfile extends HarnessModelLimits {
 
   /** Model name passed to `cf-harness`. */
   model?: string;
+
+  /**
+   * The `cf-harness` model provider every job under this profile runs on.
+   * Absent, the harness resolves one as it does for any run, from its
+   * environment and then its persisted preference, when the job starts; a
+   * profile that sets `maxInputBytes` or `maxOutputTokens` with no provider
+   * then fails each job that resolves to `openai-compatible-gateway`. A
+   * request cannot set or change it. A follow-up continues its
+   * predecessor's recorded run, which the harness refuses to continue on a
+   * provider other than the one it recorded.
+   */
+  modelProvider?: HarnessModelProviderId;
 
   /**
    * The reasoning effort a job runs at, and the most a request may ask for;
@@ -97,7 +132,8 @@ export interface LocalJobProfile extends HarnessModelLimits {
   /**
    * Whether a job may declare a browser host. A job that does browses
    * through it: the lane adds `delegate_task` and the `browser` subagent
-   * profile to that job alone, so a job without a host never gains them.
+   * profile to that job alone, so a job without a host never gains them. One
+   * that browses in its host's sessions gains the session tools instead.
    * The console's operator flag, `--allow-browser-host`, is the same grant.
    */
   browserHost?: boolean;
@@ -165,6 +201,14 @@ export interface LocalJobFabric {
 
   /** The absolute path of the PKCS#8 key the job reads and writes as. */
   identityKeyPath: string;
+
+  /**
+   * `true` when a job may observe the owner's data that carries the
+   * unscreened prompt-injection caveat: the job's observation policy admits
+   * that caveat kind beside its read ceiling, whatever the caveat's source.
+   * Its acts stay gated as any job's are. Absent otherwise.
+   */
+  admitsUnscreened?: true;
 }
 
 /** The profiles a host file names, by name. */
@@ -245,6 +289,7 @@ const toolsBackedBy = (
     loomRetrievalAvailable: true,
     loomCommandsAvailable: true,
     structuredResultAvailable: true,
+    previewAvailable: true,
     clientActionsAvailable: true,
   };
   return withheldToolIds({ ...all, [missing]: false });
@@ -284,6 +329,7 @@ const profileOf = async (
     loomRetrievalConfig,
     commands,
     model,
+    modelProvider,
     reasoningEffort,
     cacheAffinityKey,
     browserHost,
@@ -294,6 +340,10 @@ const profileOf = async (
     patternIndexOrigin,
     subagentProfiles,
   } = record;
+  const delivery = record.taskDelivery;
+  if (delivery !== undefined && delivery !== "file") {
+    fail("`taskDelivery` must be file when specified");
+  }
   if (
     !Array.isArray(tools) || !tools.every((tool) => typeof tool === "string")
   ) {
@@ -352,6 +402,22 @@ const profileOf = async (
   if (model !== undefined && typeof model !== "string") {
     fail("`model` must be a string");
   }
+  const provider = isHarnessModelProviderId(modelProvider)
+    ? modelProvider
+    : undefined;
+  if (modelProvider !== undefined && provider === undefined) {
+    fail(
+      `\`modelProvider\` must be one of ${
+        createCfHarnessCliCapabilities().modelProviders.join(", ")
+      }`,
+    );
+  }
+  if (
+    provider === GATEWAY_PROVIDER &&
+    (maxInputBytes !== undefined || maxOutputTokens !== undefined)
+  ) {
+    fail(GATEWAY_BOUNDS_REFUSAL);
+  }
   const effort = reasoningEffortOf(reasoningEffort);
   if (reasoningEffort !== undefined && effort === undefined) {
     fail(`\`reasoningEffort\` must be one of ${REASONING_EFFORTS.join(", ")}`);
@@ -375,7 +441,7 @@ const profileOf = async (
         if (!isObjectNotArray(mount)) {
           return fail("each `hostMounts` entry must be an object");
         }
-        const { name, hostPath, sandboxPath, mode } = mount;
+        const { name, hostPath, sandboxPath, mode, hidden } = mount;
         if (
           typeof name !== "string" || typeof hostPath !== "string" ||
           typeof sandboxPath !== "string" || typeof mode !== "string"
@@ -384,7 +450,22 @@ const profileOf = async (
             "`hostMounts` entries require string name, hostPath, sandboxPath, and mode fields",
           );
         }
-        return formatHostMountSpec({ name, hostPath, sandboxPath, mode });
+        if (
+          hidden !== undefined &&
+          !(Array.isArray(hidden) &&
+            hidden.every((entry) => typeof entry === "string"))
+        ) {
+          return fail(
+            "a `hostMounts` entry's `hidden` must be a list of names",
+          );
+        }
+        return formatHostMountSpec({
+          name,
+          hostPath,
+          sandboxPath,
+          mode,
+          ...(hidden !== undefined ? { hidden } : {}),
+        });
       });
       mounts = await parseHostMountSpecs(specs, cwd);
       // Resolving a symlink can introduce characters the CLI grammar cannot
@@ -468,6 +549,7 @@ const profileOf = async (
     ...(typeof maxInputBytes === "number" ? { maxInputBytes } : {}),
     ...(typeof maxOutputTokens === "number" ? { maxOutputTokens } : {}),
     taskRole: taskRole as PromptSlotRole,
+    ...(delivery === "file" ? { taskDelivery: delivery } : {}),
     retry: "never",
     ...(loomRetrievalConfig !== undefined
       ? { loomRetrievalConfig: loomRetrievalConfig as string }
@@ -484,6 +566,7 @@ const profileOf = async (
       }
       : {}),
     ...(model !== undefined ? { model: model as string } : {}),
+    ...(provider !== undefined ? { modelProvider: provider } : {}),
     ...(effort !== undefined ? { reasoningEffort: effort } : {}),
     ...(cacheAffinityKey !== undefined
       ? { cacheAffinityKey: cacheAffinityKey as string }
@@ -510,7 +593,10 @@ const fabricOf = (
   fail: (what: string) => never,
 ): LocalJobFabric => {
   if (!isObjectNotArray(value)) fail("`fabric` must be an object");
-  const { host, space, identityKeyPath } = value as Record<string, unknown>;
+  const { host, space, identityKeyPath, admitsUnscreened } = value as Record<
+    string,
+    unknown
+  >;
   if (!isUrl(host)) fail("`fabric.host` must be a URL");
   if (typeof space !== "string" || space === "") {
     fail("`fabric.space` must name a space");
@@ -518,10 +604,14 @@ const fabricOf = (
   if (typeof identityKeyPath !== "string" || !isAbsolute(identityKeyPath)) {
     fail("`fabric.identityKeyPath` must be an absolute path");
   }
+  if (admitsUnscreened !== undefined && typeof admitsUnscreened !== "boolean") {
+    fail("`fabric.admitsUnscreened` must be true or false");
+  }
   return {
     host: host as string,
     space: space as string,
     identityKeyPath: identityKeyPath as string,
+    ...(admitsUnscreened === true ? { admitsUnscreened } : {}),
   };
 };
 
@@ -720,6 +810,16 @@ export const narrowLocalJobProfile = (
       };
     }
     mounts.push({ ...granted, mode: selected.mode ?? granted.mode });
+  }
+  if (
+    profile.modelProvider === GATEWAY_PROVIDER &&
+    (narrowing.maxInputBytes !== undefined ||
+      narrowing.maxOutputTokens !== undefined)
+  ) {
+    return {
+      refusal:
+        "The profile runs on `openai-compatible-gateway`, which cannot verify `maxInputBytes` or `maxOutputTokens`, so a request may name neither.",
+    };
   }
   for (const name of ["maxInputBytes", "maxOutputTokens"] as const) {
     const value = narrowing[name];

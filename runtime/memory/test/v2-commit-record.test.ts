@@ -3,13 +3,18 @@
  * `commit` table and a Map-backed fragment store, over synthetic commits.
  */
 
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 import { decodeULEB128 } from "@commonfabric/bytes/leb128";
 import { fromBase64url } from "@commonfabric/bytes/base64url";
 import { type FabricValue, hashStringOf } from "@commonfabric/data-model";
 import { utf8ByteLength } from "@commonfabric/text/utf8";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   type ClientCommit,

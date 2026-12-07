@@ -1,8 +1,13 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { Runtime } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { createTestApp } from "@/lib/create-app.ts";
 import { createIngestRouter } from "./ingest.handlers.ts";
 import {
@@ -57,7 +62,14 @@ describe("ingest.handlers", () => {
 
   const app = () =>
     createTestApp(
-      createIngestRouter({ runtime: () => runtime, serviceSpace: space }),
+      createIngestRouter({
+        authority: () => ({
+          runtime,
+          operatorDid: signer.did(),
+          serviceDids: [],
+        }),
+        serviceSpace: space,
+      }),
     );
 
   const post = (path: string, token: string | undefined) =>

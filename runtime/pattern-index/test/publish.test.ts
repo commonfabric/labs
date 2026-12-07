@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { createSession, Identity } from "@commonfabric/identity";
 import { PiecesController } from "@commonfabric/piece/ops";
 import { Runtime } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   compileLocalPattern,
   patternDocMetadata,
@@ -127,6 +132,16 @@ describe("publish", () => {
       });
     });
 
+    it("returns `standalone` only when the caller states it", () => {
+      expect(Object.hasOwn(publishRequestFor(fields), "standalone")).toBe(
+        false,
+      );
+      expect(publishRequestFor({ ...fields, standalone: true }).standalone)
+        .toBe(true);
+      expect(publishRequestFor({ ...fields, standalone: false }).standalone)
+        .toBe(false);
+    });
+
     it("returns no dependency a data file's text names", () => {
       expect(publishRequestFor(fields).dependencies).toEqual([]);
     });
@@ -216,7 +231,7 @@ describe("publish", () => {
       });
     });
 
-    it("throws for a source that imports a published pattern, naming the import", async () => {
+    it("throws for a source whose published-pattern import is malformed, naming the import and its importer", async () => {
       await Deno.writeTextFile(
         join(dir, "main.tsx"),
         'import doubler from "cf:pattern:some-id";\nexport default doubler;\n',
@@ -226,7 +241,9 @@ describe("publish", () => {
         compileLocalPattern(runtime, pieces.getSpace(), {
           main: join(dir, "main.tsx"),
         }),
-      ).rejects.toThrow('Could not resolve "cf:pattern:some-id"');
+      ).rejects.toThrow(
+        'Cannot import "cf:pattern:some-id", imported by "/main.tsx"',
+      );
     });
   });
 });

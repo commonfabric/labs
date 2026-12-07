@@ -1,7 +1,9 @@
 import { assertEquals, assertThrows } from "@std/assert";
+import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 import { Database } from "@db/sqlite";
 import { applyCommit, close, open, ProtocolError, read } from "../v2/engine.ts";
+import { test } from "@commonfabric/test-support/test";
 
 const createEngine = async () => {
   const path = await Deno.makeTempFile({ suffix: ".sqlite" });
@@ -9,7 +11,7 @@ const createEngine = async () => {
   return { engine, path };
 };
 
-Deno.test("memory v2 engine drops the records of a currency index laid out before a slice answered for slots at another key", async () => {
+test("memory v2 engine drops the records of a currency index laid out before a slice answered for slots at another key", async () => {
   const path = await Deno.makeTempFile({ suffix: ".sqlite" });
   const raw = await new Database(path);
   raw.exec(`
@@ -49,7 +51,59 @@ Deno.test("memory v2 engine drops the records of a currency index laid out befor
   }
 });
 
-Deno.test("memory v2 engine drops a currency index laid out one row per piece", async () => {
+test("memory v2 engine keeps the read and vouch rows of a currency index laid out before a row held paths, each covering its whole document", async () => {
+  const path = await Deno.makeTempFile({ suffix: ".sqlite" });
+  const raw = await new Database(path);
+  raw.exec(`
+    CREATE TABLE currency_slice (
+      branch TEXT NOT NULL, slice TEXT NOT NULL, piece TEXT NOT NULL,
+      mark INTEGER NOT NULL, was_clean INTEGER NOT NULL, epoch TEXT NOT NULL,
+      unvouched INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (branch, slice, piece)
+    );
+    CREATE TABLE currency_read (
+      branch TEXT NOT NULL, slice TEXT NOT NULL, piece TEXT NOT NULL,
+      entity_space TEXT NOT NULL, entity TEXT NOT NULL,
+      entity_scope_key TEXT NOT NULL, derived INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      PRIMARY KEY (branch, slice, piece, entity_space, entity, entity_scope_key)
+    );
+    CREATE TABLE currency_vouch (
+      branch TEXT NOT NULL, slice TEXT NOT NULL, piece TEXT NOT NULL,
+      id TEXT NOT NULL, seq INTEGER NOT NULL, held INTEGER NOT NULL,
+      PRIMARY KEY (branch, slice, piece, id)
+    );
+    CREATE TABLE currency_decide (
+      branch TEXT NOT NULL, slice TEXT NOT NULL, piece TEXT NOT NULL,
+      id TEXT NOT NULL, instance_key TEXT NOT NULL, seq INTEGER NOT NULL,
+      PRIMARY KEY (branch, slice, piece, id, instance_key)
+    );
+    INSERT INTO currency_slice VALUES ('', 'space', 'of:piece', 0, 1, 'epoch', 0);
+    INSERT INTO currency_read
+      VALUES ('', 'space', 'of:piece', 'did:key:s', 'of:a', 'space', 0, 3);
+    INSERT INTO currency_vouch VALUES ('', 'space', 'of:piece', 'of:out', 3, 1);
+  `);
+  raw.close();
+
+  const engine = await open({ url: toFileUrl(path) });
+
+  try {
+    expect(
+      engine.database.prepare("SELECT entity, paths FROM currency_read").all(),
+    ).toEqual([{ entity: "of:a", paths: null }]);
+    expect(
+      engine.database.prepare("SELECT id, paths FROM currency_vouch").all(),
+    ).toEqual([{ id: "of:out", paths: null }]);
+    expect(
+      engine.database.prepare("SELECT COUNT(*) AS n FROM currency_slice").get(),
+    ).toEqual({ n: 1 });
+  } finally {
+    close(engine);
+    await Deno.remove(path);
+  }
+});
+
+test("memory v2 engine drops a currency index laid out one row per piece", async () => {
   const path = await Deno.makeTempFile({ suffix: ".sqlite" });
   const raw = await new Database(path);
   raw.exec(`
@@ -82,6 +136,7 @@ Deno.test("memory v2 engine drops a currency index laid out one row per piece", 
       "currency_expiry",
       "currency_export",
       "currency_import",
+      "currency_origin",
       "currency_read",
       "currency_reader",
       "currency_slice",
@@ -108,7 +163,7 @@ Deno.test("memory v2 engine drops a currency index laid out one row per piece", 
   }
 });
 
-Deno.test("memory v2 engine bootstraps the revision schema", async () => {
+test("memory v2 engine bootstraps the revision schema", async () => {
   const { engine, path } = await createEngine();
 
   try {
@@ -132,6 +187,7 @@ Deno.test("memory v2 engine bootstraps the revision schema", async () => {
         "currency_expiry",
         "currency_export",
         "currency_import",
+        "currency_origin",
         "currency_read",
         "currency_reader",
         "currency_slice",
@@ -167,7 +223,7 @@ Deno.test("memory v2 engine bootstraps the revision schema", async () => {
   }
 });
 
-Deno.test("memory v2 engine drops the observation tables and never backfills scheduler_basis", async () => {
+test("memory v2 engine drops the observation tables and never backfills scheduler_basis", async () => {
   // Server-execution v2 Phase 1 stage C.2 (serving-loop.md §3b): a store that
   // carries any of the SEVEN observation-era tables — scheduler_context_floor
   // included, the one main's old CORE_SCHEDULER_TABLES constant omitted (D6) —
@@ -216,7 +272,7 @@ Deno.test("memory v2 engine drops the observation tables and never backfills sch
   }
 });
 
-Deno.test("memory v2 engine replays identical (sessionId, localSeq) commits and rejects mismatched originals", async () => {
+test("memory v2 engine replays identical (sessionId, localSeq) commits and rejects mismatched originals", async () => {
   const { engine, path } = await createEngine();
 
   try {

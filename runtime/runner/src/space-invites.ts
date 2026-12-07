@@ -28,12 +28,14 @@ export {
   INVITE_LINK_SCHEME,
   inviteCodeVerifier,
   isInviteAccess,
+  isInviteAddressee,
   isInviteName,
   isInvitePreviewName,
   isInviteProfileSuggestion,
   normalizeInviteHost,
   parseInviteLink,
   SPACE_INVITE_CAPABILITY,
+  SPACE_INVITES_REVISION_DOC_ID,
   SpaceInviteError,
 } from "@commonfabric/memory/space-invites";
 export {
@@ -45,6 +47,8 @@ export type { SpaceLink } from "@commonfabric/memory/space-links";
 export type {
   CreateInvite,
   InviteAccess,
+  InviteAddressee,
+  InviteLedgerRevision,
   InviteLink,
   InviteMetadata,
   InvitePreview,
@@ -79,6 +83,8 @@ export type CreateSpaceInviteOptions =
     | "suggestedProfile"
     | "spaceName"
     | "issuerName"
+    | "spaceKind"
+    | "addressee"
   >
   & { inviteId?: string; code?: string };
 
@@ -188,6 +194,12 @@ export class SpaceInviteClient {
       ...(options.issuerName === undefined
         ? {}
         : { issuerName: options.issuerName }),
+      ...(options.spaceKind === undefined
+        ? {}
+        : { spaceKind: options.spaceKind }),
+      ...(options.addressee === undefined
+        ? {}
+        : { addressee: options.addressee }),
     };
     try {
       const metadata = await this.issue(request);
@@ -212,6 +224,12 @@ export class SpaceInviteClient {
           ...(request.issuerName === undefined
             ? {}
             : { issuerName: request.issuerName }),
+          ...(request.spaceKind === undefined
+            ? {}
+            : { spaceKind: request.spaceKind }),
+          ...(request.addressee === undefined
+            ? {}
+            : { addressee: request.addressee }),
           ...credentials,
         },
       );
@@ -237,6 +255,12 @@ export class SpaceInviteClient {
         ...(request.issuerName === undefined
           ? {}
           : { issuerName: request.issuerName }),
+        ...(request.spaceKind === undefined
+          ? {}
+          : { spaceKind: request.spaceKind }),
+        ...(request.addressee === undefined
+          ? {}
+          : { addressee: request.addressee }),
       },
     });
   }
@@ -268,15 +292,17 @@ export class SpaceInviteClient {
 
   /**
    * Reads, as the signer, what the invitation shows before it is redeemed:
-   * its access, the names its issuer gave the space and themself, and the
-   * profile its issuer suggests. Consumes no use. Always a signed HTTP
-   * request, even when this client holds a session or has redeemed, so it
-   * works for one still deciding whether to redeem, who has no session. A
-   * service whose capability lacks `preview` answers
+   * its access, the names its issuer gave the space and themself, the profile
+   * its issuer suggests, and the profile it is addressed to. Consumes no use.
+   * Always a signed HTTP request, even when this client holds a session or
+   * has redeemed, so it works for one still deciding whether to redeem, who
+   * has no session. A service whose capability lacks `preview` answers
    * `invite-service-unsupported`.
    *
    * @throws SpaceInviteError with the service's code when the service refuses
-   *   it, `invite-unavailable` for every reason the invitation cannot be read.
+   *   it: `invite-unavailable` for every reason the invitation cannot be read,
+   *   and `not-addressee` for a signer other than the principal of the
+   *   profile it is addressed to.
    */
   preview(
     request: { inviteId: string; code: string },

@@ -177,7 +177,8 @@ export class NodeRegistry {
    * active membership, and a reactivated node re-enters under the roots its
    * action names then. An identity set on a node that is already active moves
    * it only through `noteObservationIdentity()`, which the scheduler calls
-   * wherever it sets one.
+   * wherever it sets one, and demand roots added to an identity in place move
+   * it only through `noteDemandRootsExtended()`.
    */
   #nodesByDemandRoot = new Map<string, Set<SchedulerNode>>();
 
@@ -193,10 +194,15 @@ export class NodeRegistry {
 
   /**
    * The roots each node is filed under in `#nodesByDemandRoot`, as they were
-   * read off its action when it was filed. Unfiling goes by these, so it does
-   * not depend on what the action names by then.
+   * read off its action when it was filed, each with the set it was added to.
+   * Unfiling goes by these, so it does not depend on what the action names by
+   * then. A set holding the node is not empty, so it is still the one
+   * `#nodesByDemandRoot` maps its root to.
    */
-  #filedDemandRoots = new Map<SchedulerNode, readonly string[]>();
+  #filedDemandRoots = new Map<
+    SchedulerNode,
+    ReadonlyMap<string, Set<SchedulerNode>>
+  >();
 
   /**
    * When each active node joined the active set, as a count. `nodes()` yields
@@ -215,11 +221,14 @@ export class NodeRegistry {
   #membership = 0;
 
   /**
-   * The pieces a node of which joined or left the active set, or had its
-   * status written, since `takeChangedPieces()` last ran: each one named by
-   * the `pieceRootId` of the node's action, or, for a node that names none,
-   * each piece that answers for it. `undefined` until `trackChangedPieces()`
-   * asks for the record, so a runtime nothing reads it from keeps none.
+   * The pieces a node of which joined or left the active set, had its
+   * status written, or gained a demand root, since `takeChangedPieces()` last
+   * ran: each one named by the `pieceRootId` of the node's action, or, for a
+   * node that names none, each piece that answers for it. A piece whose
+   * program was installed since then is among them too
+   * (`notePieceInstalled()`), whether or not it has a node. `undefined` until
+   * `trackChangedPieces()` asks for the record, so a runtime nothing reads it
+   * from keeps none.
    */
   #changedPieces: Set<string> | undefined;
 
@@ -402,12 +411,23 @@ export class NodeRegistry {
   }
 
   /**
+   * Records that the program of the piece whose result document is `piece`
+   * was installed: the piece started, or took on another pattern. A piece
+   * whose program registers no computation has no node to change, so this is
+   * what puts it among the pieces `takeChangedPieces()` returns.
+   */
+  notePieceInstalled(piece: string): void {
+    this.#changedPieces?.add(piece);
+  }
+
+  /**
    * The pieces a node of which joined or left the active set, or had its
    * status written, since this was last called, each named by the
-   * `pieceRootId` of the node's action. A node that names no piece counts
-   * for each piece `setAnsweredFor()` said answers for it. A run writes its
-   * node's status as it starts, so every piece a run touched is among them.
-   * Empty unless `trackChangedPieces()` was called.
+   * `pieceRootId` of the node's action, and the pieces whose program was
+   * installed since then (`notePieceInstalled()`). A node that names no piece
+   * counts for each piece `setAnsweredFor()` said answers for it. A run writes
+   * its node's status as it starts, so every piece a run touched is among
+   * them. Empty unless `trackChangedPieces()` was called.
    */
   takeChangedPieces(): string[] {
     const changed = this.#changedPieces;
@@ -649,6 +669,18 @@ export class NodeRegistry {
     }
   }
 
+  /**
+   * Like `noteObservationIdentity()`, for an action whose demand roots grew
+   * in place. It also records the action's piece as changed, since what is
+   * recorded of a piece names the roots it is beneath.
+   */
+  noteDemandRootsExtended(action: Action): void {
+    const record = this.#records.get(action);
+    if (record === undefined || !this.#all.has(record)) return;
+    this.#fileUnderDemandRoots(record, { joining: false });
+    this.#noteChangedPiece(record);
+  }
+
   #fileUnderDemandRoots(
     record: SchedulerNode,
     { joining }: { joining: boolean },
@@ -659,16 +691,19 @@ export class NodeRegistry {
     const named = identity?.demandRootIds ??
       (identity?.pieceRootId !== undefined ? [identity.pieceRootId] : []);
     if (named.length === 0) return;
-    const roots = [...new Set(named)];
-    for (const id of roots) {
-      const filed = this.#nodesByDemandRoot.get(id);
+    const roots = new Map<string, Set<SchedulerNode>>();
+    for (const id of named) {
+      if (roots.has(id)) continue;
+      let filed = this.#nodesByDemandRoot.get(id);
       if (filed === undefined) {
-        this.#nodesByDemandRoot.set(id, new Set([record]));
-        continue;
+        filed = new Set();
+        this.#nodesByDemandRoot.set(id, filed);
+      } else if (!joining) {
+        // A node that joined earlier now sits after ones that joined later.
+        this.#unorderedDemandRoots.add(id);
       }
       filed.add(record);
-      // A node that joined earlier now sits after ones that joined later.
-      if (!joining) this.#unorderedDemandRoots.add(id);
+      roots.set(id, filed);
     }
     this.#filedDemandRoots.set(record, roots);
   }
@@ -676,9 +711,7 @@ export class NodeRegistry {
   #unfileFromDemandRoots(record: SchedulerNode): void {
     const roots = this.#filedDemandRoots.get(record);
     if (roots === undefined) return;
-    for (const id of roots) {
-      const filed = this.#nodesByDemandRoot.get(id);
-      if (filed === undefined) continue;
+    for (const [id, filed] of roots) {
       filed.delete(record);
       if (filed.size === 0) {
         this.#nodesByDemandRoot.delete(id);

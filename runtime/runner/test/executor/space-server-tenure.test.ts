@@ -1,13 +1,19 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { getLogger } from "@commonfabric/logger";
+import type { ScopeKeyIdentity } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import { executionLeaseHolder } from "@commonfabric/memory/v2/execution-lease";
 import { insertExecutionOutboxRows } from "@commonfabric/memory/v2/execution-outbox";
 import { replaceSchedulerBasisRows } from "@commonfabric/memory/v2/scheduler-basis";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { EngineWaveCommitSink } from "../../src/executor/engine-wave-sink.ts";
 import {
@@ -151,6 +157,57 @@ describe("space-server", () => {
           [alice, carol, carol],
         ),
       ).toEqual([alice, aliceSession, carol]);
+    });
+
+    it("returns each pair of several roots once, in the place of the first root to record it", () => {
+      const withChild = new Map([
+        ...byRootId,
+        ["of:child", new Set(["space\0of:child"])],
+      ]);
+      const childDemanders = new Map([
+        ...demandersByKey,
+        [
+          "space\0of:child",
+          new Map([["did:key:bob\0", bob], ["did:key:alice\0", alice]]),
+        ],
+      ]);
+      const indexes = [withChild, byResolvedRoot];
+
+      expect(
+        demandersOfRoots(["of:child", "of:piece"], indexes, childDemanders, []),
+      ).toEqual([bob, alice, aliceSession]);
+      expect(
+        demandersOfRoots(["of:piece", "of:child"], indexes, childDemanders, []),
+      ).toEqual([alice, aliceSession, bob]);
+    });
+
+    it("records the pairs of each root `recordedByRoot` lacks, and returns those it holds in place of the registry's", () => {
+      const recordedByRoot = new Map<
+        string,
+        ReadonlyMap<string, ScopeKeyIdentity>
+      >();
+
+      expect(
+        demandersOfRoots(
+          ["of:piece"],
+          [byRootId, byResolvedRoot],
+          demandersByKey,
+          [],
+          recordedByRoot,
+        ),
+      ).toEqual([alice, aliceSession, bob]);
+      expect([...recordedByRoot.keys()]).toEqual(["of:piece"]);
+
+      expect(
+        demandersOfRoots(
+          ["of:piece", "of:other"],
+          [],
+          new Map(),
+          [],
+          recordedByRoot,
+        ),
+      ).toEqual([alice, aliceSession, bob]);
+      expect([...recordedByRoot.keys()]).toEqual(["of:piece", "of:other"]);
     });
   });
 

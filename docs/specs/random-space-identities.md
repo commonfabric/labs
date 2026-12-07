@@ -436,8 +436,7 @@ that point on, and rewriting a legacy space's access-control document ends the
 world-writable grant it was born with. Together those make a legacy space
 private going forward. Neither undoes what was already possible. Anyone who
 learned a name could already read that space's whole history, write to it, and
-grant themselves a concrete owner capability. Three facts follow, and they are
-to be recorded rather than repaired:
+grant themselves a concrete owner capability. Three facts follow:
 
 - The contents of every legacy space are to be treated as already disclosed.
 - Its access-control document is to be treated as untrusted until swept, because

@@ -1,6 +1,15 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import type { ScopeKeyIdentity } from "@commonfabric/memory/v2";
+import {
+  resolveScopeKey,
+  type ScopeKeyIdentity,
+} from "@commonfabric/memory/v2";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { clock } from "@commonfabric/test-support/fake-clock";
 import type { Cell } from "../../src/cell.ts";
 import { newFanOutNodeState } from "../../src/scheduler/fan-out.ts";
 import type {
@@ -530,6 +539,70 @@ describe("facade", () => {
             env.runtime.scheduler.rearmNotCurrentForDemander(
               addressFor(output),
               aliceWithoutSession,
+            ),
+          ).toBe(0);
+        });
+      });
+
+      describe("invalidateActionsForDemandRoots()", () => {
+        // The writer is filed under the demand root `rearm-root`, as a node
+        // of the piece rooted there is.
+
+        async function subscribeUnderRoot() {
+          const { writer } = await subscribeWriter(true);
+          Object.assign(writer, {
+            schedulerObservationIdentity: {
+              pieceId: "rearm-piece",
+              pieceRootId: "rearm-root",
+            },
+          });
+          const record = env.runtime.scheduler.accessForTestingOnly.nodes
+            .get(writer)!;
+          env.runtime.scheduler.accessForTestingOnly.nodes
+            .noteObservationIdentity(writer);
+          return { writer, record };
+        }
+
+        it("returns one for a narrowed node, given no arriving pairs", async () => {
+          await subscribeUnderRoot();
+
+          expect(
+            env.runtime.scheduler.invalidateActionsForDemandRoots([
+              "rearm-root",
+            ]),
+          ).toBe(1);
+        });
+
+        it("returns one where an arriving pair that counts at session depth has an instance that is not current", async () => {
+          await subscribeUnderRoot();
+
+          expect(
+            env.runtime.scheduler.invalidateActionsForDemandRoots(
+              ["rearm-root"],
+              [{ identity: aliceInSession, session: true }],
+            ),
+          ).toBe(1);
+        });
+
+        it("returns zero where the only arriving pair does not count at session depth", async () => {
+          await subscribeUnderRoot();
+
+          expect(
+            env.runtime.scheduler.invalidateActionsForDemandRoots(
+              ["rearm-root"],
+              [{ identity: aliceInSession, session: false }],
+            ),
+          ).toBe(0);
+        });
+
+        it("returns zero where the arriving pair's instance is current", async () => {
+          const { record } = await subscribeUnderRoot();
+          record.fanOut!.clean.add(resolveScopeKey("session", aliceInSession));
+
+          expect(
+            env.runtime.scheduler.invalidateActionsForDemandRoots(
+              ["rearm-root"],
+              [{ identity: aliceInSession, session: true }],
             ),
           ).toBe(0);
         });

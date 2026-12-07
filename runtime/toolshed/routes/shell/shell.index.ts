@@ -41,6 +41,17 @@ export function shellDeploymentPage(
   };
 }
 
+/** The shell bundle a compiled toolshed serves, and what its page carries. */
+export interface CompiledShell {
+  /** The directory holding the bundle. */
+  staticRoot: string;
+  environment: Pick<typeof env, "ENV" | "MEMORY_PUBLIC_URL">;
+  commitSha: string | null | undefined;
+  deps?: ShellStaticDeps;
+  /** The posture `/api/meta` publishes; a seam for tests. */
+  posture?: () => Record<string, boolean> | null;
+}
+
 /**
  * The router a compiled toolshed serves its shell with: the immutable build
  * namespace, and the page built once, carrying what the shell takes from the
@@ -52,12 +63,13 @@ export function shellDeploymentPage(
  * refuses startup.
  */
 export async function compiledShellRouter(
-  staticRoot: string,
-  environment: Pick<typeof env, "ENV" | "MEMORY_PUBLIC_URL">,
-  commitSha: string | null | undefined,
-  deps?: ShellStaticDeps,
-  /** The posture `/api/meta` publishes; a seam for tests. */
-  posture: () => Record<string, boolean> | null = experimentalPosture,
+  {
+    staticRoot,
+    environment,
+    commitSha,
+    deps,
+    posture = experimentalPosture,
+  }: CompiledShell,
 ) {
   return createShellStaticRouter(staticRoot, {
     immutableBuildId: shellBuildId(commitSha, environment.ENV),
@@ -86,21 +98,21 @@ export function compiledShellRoot(environment: Pick<typeof env, "ENV">) {
 }
 
 /**
- * The router serving the shell's pages: the bundle `compiledRouter` builds in
- * a compiled toolshed; otherwise the shell's dev server at `shellUrl`, reached
- * through `fetch`, when one is named; and otherwise a 404 saying how to bring
- * the shell up.
+ * The router serving the shell's pages: in a compiled toolshed, the bundle at
+ * `bundle.staticRoot`, served by {@link compiledShellRouter}; otherwise the
+ * shell's dev server at `shellUrl`, reached through `fetch`, when one is
+ * named; and otherwise a 404 saying how to bring the shell up.
  */
 export async function shellFrontendRouter(
-  { compiled, shellUrl, compiledRouter, fetch = globalThis.fetch }: {
+  { compiled, shellUrl, bundle, fetch = globalThis.fetch }: {
     compiled: boolean;
     shellUrl: string | undefined;
-    compiledRouter: () => ReturnType<typeof compiledShellRouter>;
+    bundle: CompiledShell;
     fetch?: typeof globalThis.fetch;
   },
 ) {
   if (compiled) {
-    return await compiledRouter();
+    return await compiledShellRouter(bundle);
   }
   const router = createRouter();
   if (!shellUrl) {
@@ -157,9 +169,9 @@ router.use(
 // We deliberately serve neither isolating combination so `crossOriginIsolated`
 // stays false. This is defense-in-depth on top of the SES taming: even if that
 // taming ever regressed, a non-isolated page still hands patterns no parallel
-// counter and no fine clock. We accept forgoing browser-process isolation
-// against cross-origin Spectre because our threat is untrusted code inside our
-// own origin, not other origins attacking us.
+// counter and no fine clock. Site Isolation still gives documents from other
+// sites their own processes, but this page goes without the process keying by
+// full origin that cross-origin isolation adds.
 //
 // COOP is set to the non-isolating `same-origin-allow-popups`, and COEP is
 // pinned to `unsafe-none`. These run after the handler so they override any
@@ -176,8 +188,11 @@ router.route(
   await shellFrontendRouter({
     compiled,
     shellUrl: Deno.env.get("SHELL_URL"),
-    compiledRouter: () =>
-      compiledShellRouter(compiledShellRoot(env), env, buildInfo.commitSha),
+    bundle: {
+      staticRoot: compiledShellRoot(env),
+      environment: env,
+      commitSha: buildInfo.commitSha,
+    },
   }),
 );
 

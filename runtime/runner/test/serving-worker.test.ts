@@ -7,7 +7,6 @@
  */
 
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { toFileUrl } from "@std/path";
 
 import { defer } from "@commonfabric/async/defer";
@@ -17,9 +16,16 @@ import { SERVER_EXECUTION_EFFECTS_DOC_ID } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 
 import type { JSONSchema } from "../src/builder/types.ts";
-import { type Cell, sendEvent } from "../src/cell.ts";
+import { type Cell, EventDeliveryError, sendEvent } from "../src/cell.ts";
 import { exposeGarbageCollector } from "../src/collected-memory.ts";
 import {
   ServingWorkerPool,
@@ -30,10 +36,17 @@ import { ModuleCompilerPool } from "../src/harness/module-compiler-pool.ts";
 import { setCompileCacheRuntimeVersionForTesting } from "../src/compilation-cache/cell-cache.ts";
 import { readWatermarkSeq } from "../src/executor/watermark-engine.ts";
 import { Runtime, type RuntimeOptions } from "../src/runtime.ts";
+import { pullFromServer } from "../src/served-read.ts";
 import type { MemorySpace } from "../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
 import { ArrivalLog, awaitAdmitted } from "./support/serving-waits.ts";
+
+// This file runs on the real clock because it runs the serving loop in a real
+// Worker, whose heartbeat timer ticks on the real clock. Auto-advance would run
+// the watchdog's timer at once, and it would kill a healthy worker for the
+// silence.
+useRealClock();
 
 const spaceSigner = await Identity.fromPassphrase("serving worker space");
 const space = spaceSigner.did() as MemorySpace;
@@ -88,6 +101,24 @@ export default pattern<
   { value: Writable<number> },
   { value: number; go: Stream<unknown> }
 >(({ value }) => ({ value, go: go({ value }) }));
+`;
+
+const SPIN_PATTERN = `
+import { handler, pattern, Stream, Writable } from "commonfabric";
+const spin = handler<unknown, { value: Writable<number> }>(
+  (_event, _state) => {
+    for (;;) {
+      // Holds the serving worker's thread for good.
+    }
+  },
+);
+const bump = handler<unknown, { value: Writable<number> }>(
+  (_event, { value }) => { value.set((value.get() ?? 0) + 1); },
+);
+export default pattern<
+  { value: Writable<number> },
+  { value: number; spin: Stream<unknown>; bump: Stream<unknown> }
+>(({ value }) => ({ value, spin: spin({ value }), bump: bump({ value }) }));
 `;
 
 describe("serving-worker", () => {
@@ -500,6 +531,142 @@ describe("serving-worker", () => {
       failed: 1,
       heapStopped: 0,
     });
+  });
+
+  it("answers a read of the space a worker ended at its heap limit left unplaced with what the store holds and the `unserved` mark, and a read once a commit places it again with the fresh worker's settle", async () => {
+    const workerModule = new URL(
+      "./fixtures/serving-worker-that-grows.ts",
+      import.meta.url,
+    );
+    workerModule.searchParams.set("marker", `${directory}/grew`);
+    await start({ workerModule, heapLimitMb: 160, watchdogIntervalMs: 200 });
+    await startParent(space, 1);
+    await closures.matching((entry) =>
+      entry.cause === "failed" && entry.spaces.includes(space)
+    );
+
+    // The space is left unplaced, so no loop will ever settle a read of it:
+    // the read returns at the mark rather than waiting.
+    const reader = newClient();
+    const argument = reader.getCell<{ n: number }>(space, "worker-arg");
+    await argument.sync();
+    expect(
+      await withStuckNet(
+        pullFromServer(reader, argument),
+        "the read of the unplaced space",
+      ),
+    ).toEqual({ outcome: "unserved", reason: "heap-limit" });
+    expect(argument.get()).toEqual({ n: 1 });
+    expect(worker.stats().workers).toMatchObject({
+      serving: 0,
+      heapStopped: 1,
+    });
+
+    // A commit places it again, and the same reader's read then settles on
+    // the fresh worker's derivation, reaching it through its subscription.
+    const writer = newClient();
+    const written = writer.getCell<{ n: number }>(space, "worker-arg");
+    await written.sync();
+    const tx = writer.edit();
+    written.withTx(tx).set({ n: 2 });
+    expect((await tx.commit().settled).error).toBeUndefined();
+    const result = reader.getCell<{ total: number }>(
+      space,
+      "worker-result",
+      TOTAL_SCHEMA,
+    );
+    await result.sync();
+    expect(
+      await withStuckNet(
+        pullFromServer(reader, result),
+        "the read of the space placed again",
+      ),
+    ).toEqual({ outcome: "settled" });
+    await waitForCellValue(
+      reader,
+      result,
+      (value: { total: number } | undefined) => value?.total === 3,
+      { stuckLabel: "the reader's total to reach 3 once the space is served" },
+    );
+  });
+
+  it("writes the error as the consequence of the event whose handler ran past the watchdog, runs that handler on no later worker, and runs the space's next event", async () => {
+    // The handler never returns, so its worker sends nothing more until the
+    // watchdog ends it, six one-second intervals after its last message. The
+    // space's next worker is placed for the events still pending in its
+    // store: that one, and one for another handler sent after it. The sender
+    // sends without an echo, as `cf piece call` does, so the handlers run in a
+    // worker and nowhere else, and the sender's commit callbacks report what
+    // each served handling came to.
+    await start({
+      watchdogIntervalMs: 1_000,
+      policy: {
+        flushDeadlineMs: 5_000,
+        idleParkMs: 600_000,
+        failureParkBackoffBaseMs: 0,
+      },
+    });
+    const writer = newClient();
+    const compiled = await writer.patternManager.compilePattern({
+      main: "/main.tsx",
+      files: [{ name: "/main.tsx", contents: SPIN_PATTERN }],
+    }, { space });
+    await writer.patternManager.flushCompileCacheWrites();
+    const setup = writer.edit();
+    const argument = writer.getCell<{ value: number }>(space, "spin-arg");
+    argument.withTx(setup).set({ value: 0 });
+    writer.run(
+      setup,
+      compiled,
+      argument,
+      writer.getCell<Record<string, unknown>>(space, "spin-result"),
+    );
+    expect((await setup.commit().settled).error).toBeUndefined();
+    await closeClient(writer, space);
+
+    const sender = newClient();
+    const result = sender.getCell<Record<string, unknown>>(
+      space,
+      "spin-result",
+      compiled.resultSchema,
+    );
+    await result.sync();
+    const failures = () =>
+      closures.count((entry) =>
+        entry.cause === "failed" && entry.spaces.includes(space)
+      );
+    const endedAgain = new Promise<"ended again">((resolve) => {
+      const stop = closures.edge(() => {
+        if (failures() < 2) return;
+        stop();
+        resolve("ended again");
+      });
+    });
+    /** Sends to `stream`, and resolves with what its handling came to. */
+    const send = (stream: string): Promise<unknown> => {
+      const handled = defer<unknown>();
+      sendEvent(result.key(stream), {}, (tx) => {
+        const status = tx.status();
+        handled.resolve(
+          status.status === "error" ? status.error : status.status,
+        );
+      }, { echo: false });
+      return handled.promise;
+    };
+    const spun = send("spin");
+    const bumped = send("bump");
+
+    const outcome = await withStuckNet(
+      Promise.race([Promise.all([spun, bumped]), endedAgain]),
+      "the events' handling, or a second worker ended",
+    );
+    expect(outcome).not.toBe("ended again");
+    const [spin, bump] = outcome as unknown[];
+    expect(spin).toBeInstanceOf(EventDeliveryError);
+    expect((spin as EventDeliveryError).kind).toBe("errored");
+    expect((spin as EventDeliveryError).reason).toContain("watchdog");
+    expect(bump).toBe("done");
+    expect(failures()).toBe(1);
   });
 
   it("compiles a program two spaces' workers recompile after a runtime version change once, in the process's compile workers", async () => {

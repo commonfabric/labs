@@ -48,13 +48,13 @@ interface LoosePinEvent {
 const STATELESS_PIN: LoosePinEvent = {
   workstreamId: "board-load",
   kind: "pr",
-  url: "https://github.com/commontoolsinc/labs/pull/2",
+  url: "https://github.com/commonfabric/labs/pull/2",
   title: "Stateless",
 };
 
 const first: WorkSnapshot = {
   schema: WORK_SNAPSHOT_SCHEMA,
-  repository: "commontoolsinc/labs",
+  repository: "commonfabric/labs",
   window: { since: "2026-08-28", until: "2026-09-11" },
   generatedAt: "2026-09-11T20:00:00.000Z",
   people: [{ name: "Berni", login: "seefeldb" }],
@@ -68,11 +68,11 @@ const first: WorkSnapshot = {
       url: "https://estuary.example/of:fid1:topic",
     }],
     prs: [{
-      repo: "commontoolsinc/labs",
+      repo: "commonfabric/labs",
       number: 6785,
       title: "keep a corpus's decoded documents resident",
       state: "merged",
-      url: "https://github.com/commontoolsinc/labs/pull/6785",
+      url: "https://github.com/commonfabric/labs/pull/6785",
       updatedAt: "2026-09-03T00:00:00.000Z",
       mergedAt: "2026-09-03T00:00:00.000Z",
     }],
@@ -159,7 +159,7 @@ export default pattern(() => {
     piece.publish.send({ snapshot: first });
   });
   const assert_published = assert(() =>
-    piece[NAME] === "Workstreams: commontoolsinc/labs" &&
+    piece[NAME] === "Workstreams: commonfabric/labs" &&
     piece.workstreams.length === 1 &&
     piece.workstreams[0]?.name === "Board-load performance" &&
     piece.workstreams[0]?.prs.length === 1 &&
@@ -170,7 +170,7 @@ export default pattern(() => {
     piece.pin.send({
       workstreamId: "board-load",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/6844",
+      url: "https://github.com/commonfabric/labs/pull/6844",
       title: "Flip the server-execution default back to ON",
       state: "open",
     });
@@ -178,14 +178,14 @@ export default pattern(() => {
     piece.pin.send({
       workstreamId: "board-load",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/6844",
+      url: "https://github.com/commonfabric/labs/pull/6844",
       state: "open",
     });
     // A pinned merged pull request stays merged rather than counting open.
     piece.pin.send({
       workstreamId: "board-load",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/7380",
+      url: "https://github.com/commonfabric/labs/pull/7380",
       title: "a start command",
       state: "merged",
     });
@@ -198,7 +198,7 @@ export default pattern(() => {
     renames.get().length === 2 &&
     piece.workstreams[0]?.prs.length === 3 &&
     piece.workstreams[0]?.prs[1]?.number === 6844 &&
-    piece.workstreams[0]?.prs[1]?.repo === "commontoolsinc/labs" &&
+    piece.workstreams[0]?.prs[1]?.repo === "commonfabric/labs" &&
     piece.workstreams[0]?.prs[1]?.state === "open" &&
     piece.workstreams[0]?.prs[2]?.number === 7380 &&
     piece.workstreams[0]?.prs[2]?.state === "merged" &&
@@ -220,7 +220,7 @@ export default pattern(() => {
   const action_unpin = action(() => {
     piece.unpin.send({
       workstreamId: "board-load",
-      url: "https://github.com/commontoolsinc/labs/pull/6844",
+      url: "https://github.com/commonfabric/labs/pull/6844",
     });
   });
   const assert_unpinned = assert(() =>
@@ -232,7 +232,7 @@ export default pattern(() => {
     piece.pin.send({
       workstreamId: "board-load",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/6844",
+      url: "https://github.com/commonfabric/labs/pull/6844",
       title: "Flipped, and merged since",
       state: "merged",
     });
@@ -288,7 +288,7 @@ export default pattern(() => {
     piece.pin.send({
       workstreamId: "typo",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/3",
+      url: "https://github.com/commonfabric/labs/pull/3",
       title: "pinned to a typo",
       state: "open",
     });
@@ -296,7 +296,7 @@ export default pattern(() => {
     piece.pin.send({
       workstreamId: "",
       kind: "pr",
-      url: "https://github.com/commontoolsinc/labs/pull/1",
+      url: "https://github.com/commonfabric/labs/pull/1",
       state: "open",
     });
     piece.pin.send({

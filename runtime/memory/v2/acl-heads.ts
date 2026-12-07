@@ -2,37 +2,38 @@
  * Reading a space's access-control document straight from its store: the
  * heads of the `of:did:…` documents on the default branch, and whether one
  * holds a deletion tombstone (INV-15). The engine, compaction, a reap and the
- * state inspector's summary read the document this way; a reap's verifier
- * reads it again on its own, as a second implementation.
+ * state inspector's summary read the document this way; the verifiers of a
+ * compaction and of a reap read it again on their own, as second
+ * implementations, and name its id by the same condition.
  */
 
 import type { Database } from "@db/sqlite";
 
 import { type DeletionTombstone, isDeletionTombstone } from "../acl.ts";
 import { decodeTrustedMemoryBoundary, type EntityDocument } from "../v2.ts";
+import { prefixRange } from "./prefix-range.ts";
 import { readStoredValueText, type ValueCell } from "./value-store.ts";
 
-/** The id of a space's ACL document: the one `of:did:…` id a store holds. */
-export const ACL_ID_PATTERN = "of:did:%";
+/**
+ * The ids a space's ACL document can have, as a range of the `head` table's
+ * key: the one `of:did:…` id a store holds.
+ */
+const ACL_ID_RANGE = prefixRange("of:did:");
+
+/** `text` as an SQL string literal. */
+const sqlText = (text: string): string => `'${text.replaceAll("'", "''")}'`;
 
 /**
- * The ids {@link ACL_ID_PATTERN} matches, as ranges the primary key serves:
- * `LIKE` ignores the case of ASCII letters, so one range per spelling of
- * `of:did:` in either case, each from that spelling up to, not including, the
- * spelling with its final `:` replaced by `;`, the character after it. Sorted,
- * so that the rows of successive ranges come in id order.
+ * An SQL condition that holds where `column`, an SQL expression for a
+ * document id, is the id of a space's ACL document: an id that begins with
+ * `of:did:` in those letters, where `LIKE 'of:did:%'` would hold for
+ * `OF:DID:…` as well. Its bounds are SQL literals, so it takes no parameter,
+ * and SQLite searches an index on `column` by them.
  */
-const ACL_ID_RANGES: ReadonlyArray<readonly [string, string]> = (() => {
-  const prefix = ACL_ID_PATTERN.slice(0, -1);
-  let spellings = [""];
-  for (const char of prefix) {
-    const cases = new Set([char.toLowerCase(), char.toUpperCase()]);
-    spellings = spellings.flatMap((head) =>
-      [...cases].map((variant) => head + variant)
-    );
-  }
-  return spellings.sort().map((low) => [low, low.slice(0, -1) + ";"] as const);
-})();
+export const aclIdCondition = (column: string): string =>
+  `(${column} >= ${sqlText(ACL_ID_RANGE.lo)} AND ${column} < ${
+    sqlText(ACL_ID_RANGE.hi)
+  })`;
 
 /** The head of an `of:did:…` document, joined to the revision it names. */
 export type AclHead = {
@@ -55,24 +56,19 @@ export type AclHead = {
  * holds it in. The op is the revision's, which every store's `revision` table
  * has: a store from before the current-op migration has a `head` without one.
  */
-export const readAclHeads = (db: Database): AclHead[] => {
-  const select = db.prepare(
+export const readAclHeads = (db: Database): AclHead[] =>
+  db.prepare(
     `SELECT h.id, h.seq, r.op, r.data FROM head h
      JOIN revision r ON r.branch = h.branch AND r.id = h.id
        AND r.scope_key = h.scope_key AND r.seq = h.seq
        AND r.op_index = h.op_index
-     WHERE h.branch = '' AND h.scope_key = 'space'
-       AND h.id >= ? AND h.id < ?
-     ORDER BY h.id`,
-  );
-  try {
-    return ACL_ID_RANGES.flatMap(([low, high]) =>
-      select.all<Omit<AclHead, "data"> & { data: ValueCell }>(low, high)
-    ).map((head) => ({ ...head, data: readStoredValueText(db, head.data) }));
-  } finally {
-    select.finalize();
-  }
-};
+     WHERE h.branch = '' AND h.scope_key = 'space' AND ${
+      aclIdCondition("h.id")
+    }`,
+  ).all<Omit<AclHead, "data"> & { data: ValueCell }>().map((head) => ({
+    ...head,
+    data: readStoredValueText(db, head.data),
+  }));
 
 /**
  * The deletion tombstone `head` holds, or `undefined` when it holds none: when

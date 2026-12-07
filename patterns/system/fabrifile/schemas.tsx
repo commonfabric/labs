@@ -9,7 +9,13 @@
  * Every recorded time is a `FabricEpochNsec`, the handler clock's reading when
  * the store made the record.
  */
-import { type Cell, FabricEpochNsec, type Stream, VIEWS } from "commonfabric";
+import {
+  type Cell,
+  FabricEpochNsec,
+  type PerSession,
+  type Stream,
+  VIEWS,
+} from "commonfabric";
 
 //
 // Records
@@ -161,6 +167,21 @@ export interface RenameFileEvent {
 //
 
 /**
+ * What the store's reader may do to one of its entries, by the rule its
+ * `remove` and `rename` enforce.
+ */
+export interface FileEntryRights {
+  /** The entry's own cell, the link `entries` holds. */
+  entry: Cell<FileEntry>;
+
+  /** Whether the reader may remove it. */
+  canRemove: boolean;
+
+  /** Whether the reader may rename it. */
+  canRename: boolean;
+}
+
+/**
  * A store's data face (`docs/specs/fabrifile/FileStoreOutput.md`): its facts
  * and the streams that change them. A client that draws natively reads this,
  * as the store's `files` view group.
@@ -174,6 +195,13 @@ export interface FileStoreFiles {
 
   /** The outcome of each request, by its `requestId`. */
   requests: Record<string, FileRequestOutcome>;
+
+  /**
+   * What this reader may do to each entry, in the order of `entries`: one
+   * entry per file. Absent until this session has derived it, and from a
+   * store that doesn't say.
+   */
+  entryRights?: PerSession<FileEntryRights[]>;
 
   /** Adds a file, for a blob already in the store's space. */
   add: Stream<AddFileEvent>;

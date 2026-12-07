@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { createSession, Identity } from "@commonfabric/identity";
 import { defer } from "@commonfabric/async/defer";
@@ -30,6 +29,12 @@ import {
 } from "../src/ops/piece-controller.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 import { rawMetaWriteAuthorization } from "@commonfabric/runner/meta-seam";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 const signer = await Identity.fromPassphrase("piece source lifecycle");
 
@@ -431,6 +436,28 @@ describe("piece source lifecycle", () => {
       sourceState.history[0].revisionId,
     );
     expect(revisionSource.dataFiles).toEqual(["/data/cities.json"]);
+  });
+
+  it("says which of a piece's source files are further entries, such as its tests", async () => {
+    const piece = await pieces.create({
+      main: "/main.tsx",
+      files: [
+        ...versionProgram("rooted").files,
+        {
+          name: "/main.test.tsx",
+          contents: "import main from './main.tsx';\nexport default main;\n",
+        },
+      ],
+      sourceRoots: ["/main.test.tsx"],
+    }, { input: {} });
+    const sourceState = await readPieceSourceState(runtime, piece.getCell());
+    expect(sourceState.sourceRoots).toEqual(["/main.test.tsx"]);
+    const revisionSource = await readPieceSourceRevision(
+      runtime,
+      piece.getCell(),
+      sourceState.history[0].revisionId,
+    );
+    expect(revisionSource.sourceRoots).toEqual(["/main.test.tsx"]);
   });
 
   it("rejects malformed actions and actions that do not apply", async () => {

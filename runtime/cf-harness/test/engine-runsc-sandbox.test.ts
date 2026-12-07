@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { decodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { join } from "@std/path";
 
 import { CfHarnessEngine } from "../src/engine.ts";
@@ -12,16 +12,19 @@ import type {
   SandboxRuntime,
   SandboxRuntimeDescription,
 } from "../src/sandbox/types.ts";
+import { test } from "@commonfabric/test-support/test";
 
+/** A runner that records each call and answers it with `stdout`. */
 class RecordingRunner implements ProcessRunner {
   readonly calls: ProcessRunRequest[] = [];
+  constructor(readonly stdout = "") {}
   run(request: ProcessRunRequest): Promise<ProcessRunResult> {
     this.calls.push(request);
-    return Promise.resolve({ stdout: "", stderr: "", exitCode: 0 });
+    return Promise.resolve({ stdout: this.stdout, stderr: "", exitCode: 0 });
   }
 }
 
-Deno.test("CfHarnessEngine builds the runsc sandbox when asked", () => {
+test("CfHarnessEngine builds the runsc sandbox when asked", () => {
   const engine = new CfHarnessEngine({
     runId: "run-1",
     workspaceHostPath: "/host/project",
@@ -39,7 +42,7 @@ Deno.test("CfHarnessEngine builds the runsc sandbox when asked", () => {
   assertEquals(engine.workspaceHostPath, "/host/project");
 });
 
-Deno.test("CfHarnessEngine refuses the runsc sandbox without a workspace", () => {
+test("CfHarnessEngine refuses the runsc sandbox without a workspace", () => {
   assertThrows(
     () =>
       new CfHarnessEngine({
@@ -78,7 +81,7 @@ const closingRuntime = (
   return runtime;
 };
 
-Deno.test("CfHarnessEngine closes the sandbox on every terminal transition", async () => {
+test("CfHarnessEngine closes the sandbox on every terminal transition", async () => {
   // The three transitions that each close the sandbox themselves. An
   // interrupted run ends through `failRun` and is covered on its own below:
   // in this list it would pass on `failRun`'s close and prove nothing of its
@@ -102,7 +105,7 @@ Deno.test("CfHarnessEngine closes the sandbox on every terminal transition", asy
   }
 });
 
-Deno.test("CfHarnessEngine closes an interrupted run's sandbox once, and before it records the interruption", async () => {
+test("CfHarnessEngine closes an interrupted run's sandbox once, and before it records the interruption", async () => {
   // `terminalizeInterruptedRun` closes the sandbox and then ends the run
   // through `failRun`, which closes it too. Two things are its own:
   //
@@ -144,7 +147,7 @@ Deno.test("CfHarnessEngine closes an interrupted run's sandbox once, and before 
   assertEquals(runtime.closes, 1);
 });
 
-Deno.test("CfHarnessEngine leaves a shared, injected sandbox open when it ends", async () => {
+test("CfHarnessEngine leaves a shared, injected sandbox open when it ends", async () => {
   // A child handed its parent's runtime must not close it under the parent
   // (review, verified live: the parent's next session call threw).
   const runtime = closingRuntime(() => Promise.resolve());
@@ -157,7 +160,7 @@ Deno.test("CfHarnessEngine leaves a shared, injected sandbox open when it ends",
   assertEquals(runtime.closes, 0);
 });
 
-Deno.test("CfHarnessEngine closes the runsc runtime it built itself", async () => {
+test("CfHarnessEngine closes the runsc runtime it built itself", async () => {
   const engine = new CfHarnessEngine({
     runId: "run-1",
     workspaceHostPath: "/host/project",
@@ -174,7 +177,7 @@ Deno.test("CfHarnessEngine closes the runsc runtime it built itself", async () =
   );
 });
 
-Deno.test("CfHarnessEngine still ends the run when the sandbox refuses to close", async () => {
+test("CfHarnessEngine still ends the run when the sandbox refuses to close", async () => {
   const runtime = closingRuntime(() => Promise.reject(new Error("vm gone")));
   const engine = new CfHarnessEngine({
     runId: "run-1",
@@ -187,7 +190,7 @@ Deno.test("CfHarnessEngine still ends the run when the sandbox refuses to close"
   assertEquals(runtime.closes, 1);
 });
 
-Deno.test("CfHarnessEngine refuses enforcing work on the runsc sandbox without a CFC policy", async () => {
+test("CfHarnessEngine refuses enforcing work on the runsc sandbox without a CFC policy", async () => {
   const engine = new CfHarnessEngine({
     runId: "run-1",
     workspaceHostPath: "/host/project",
@@ -204,7 +207,7 @@ Deno.test("CfHarnessEngine refuses enforcing work on the runsc sandbox without a
   );
 });
 
-Deno.test("CfHarnessEngine owns the runsc configuration a child can build on", () => {
+test("CfHarnessEngine owns the runsc configuration a child can build on", () => {
   const engine = new CfHarnessEngine({
     runId: "run-1",
     workspaceHostPath: "/host/project",
@@ -235,7 +238,7 @@ const runscRunCommandLines = (runner: RecordingRunner): string[][] =>
     .map((call) => call.args ?? [])
     .filter((args) => args.includes("run"));
 
-Deno.test("CfHarnessEngine builds the runsc runtime from every runsc option it is given", async () => {
+test("CfHarnessEngine builds the runsc runtime from every runsc option it is given", async () => {
   // Each value differs from the default the runtime would fall back to, so
   // an option the engine dropped shows as the default and not as itself.
   const runner = new RecordingRunner();
@@ -283,7 +286,7 @@ Deno.test("CfHarnessEngine builds the runsc runtime from every runsc option it i
   }
 });
 
-Deno.test("CfHarnessEngine gives two runsc runs two run identities", () => {
+test("CfHarnessEngine gives two runsc runs two run identities", () => {
   // The run id is what keeps one run's sessions from another's. A runtime
   // built without it draws a random one, which is unique too, so uniqueness
   // alone would not show the engine dropping it: the id has to be the run's.
@@ -304,7 +307,7 @@ const ONE_PIXEL_PNG = decodeBase64(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p94AAAAASUVORK5CYII=",
 );
 
-Deno.test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mounts", async () => {
+test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mounts", async () => {
   // A host tool reads the file behind a sandbox path, so the engine has to
   // know the mounts of the sandbox that runs. The path is under an
   // ADDITIONAL mount: the workspace alone resolves even when the runsc
@@ -327,7 +330,8 @@ Deno.test("CfHarnessEngine resolves a host-backed path through the runsc runtime
         sandboxPath: "/file-cabinet",
         readOnly: true,
       }],
-      processRunner: new RecordingRunner(),
+      // The container prints the image, as `view_image` asks it to.
+      processRunner: new RecordingRunner(encodeBase64(ONE_PIXEL_PNG)),
     });
     try {
       const viewed = await engine.invokeBuiltinTool("view_image", {
@@ -343,6 +347,83 @@ Deno.test("CfHarnessEngine resolves a host-backed path through the runsc runtime
       assertEquals(output.path, "/file-cabinet/pixel.png");
       assertEquals(output.mediaType, "image/png");
       assertEquals(output.bytes, ONE_PIXEL_PNG.length);
+    } finally {
+      await engine.completeRun("assistant_completed");
+    }
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+    await Deno.remove(cabinet, { recursive: true });
+  }
+});
+
+test("CfHarnessEngine's file tools refuse a path a host mount hides, and start no container for it", async () => {
+  // The host-backed mapping (view_image) and the tools that run a shell in
+  // the sandbox (read_file, write_file, edit_file) resolve the path first; a
+  // hidden one is refused there, before a host path or a container exists.
+  const workspace = await Deno.makeTempDir({ prefix: "cf-runsc-workspace-" });
+  const cabinet = await Deno.makeTempDir({ prefix: "cf-runsc-cabinet-" });
+  try {
+    await Deno.mkdir(join(cabinet, ".git"));
+    await Deno.writeFile(join(cabinet, ".git", "pixel.png"), ONE_PIXEL_PNG);
+    await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+    const runner = new RecordingRunner();
+    const engine = new CfHarnessEngine({
+      runId: "run-hidden-mount-paths",
+      workspaceHostPath: workspace,
+      sandboxRuntimeKind: "runsc",
+      sandboxRunscBinary: "/opt/runsc",
+      sandboxRootfs: "/images/kitchensink",
+      cfcEnforcementMode: "observe",
+      additionalMounts: [{
+        kind: "host-bind",
+        name: "cabinet",
+        hostPath: cabinet,
+        sandboxPath: "/file-cabinet",
+        readOnly: false,
+        hidden: [".git"],
+      }],
+      processRunner: runner,
+    });
+    try {
+      const config = "/file-cabinet/.git/config";
+      const calls = {
+        view_image: () =>
+          engine.invokeBuiltinTool("view_image", {
+            path: "/file-cabinet/.git/pixel.png",
+          }),
+        read_file: () =>
+          engine.invokeBuiltinTool("read_file", { path: config }),
+        write_file: () =>
+          engine.invokeBuiltinTool("write_file", {
+            path: config,
+            content: "[core]\n\tfsmonitor = touch /tmp/owned\n",
+          }),
+        edit_file: () =>
+          engine.invokeBuiltinTool("edit_file", {
+            path: config,
+            edits: [{
+              oldText: "[core]",
+              newText: "[core]\n\tfsmonitor = touch /tmp/owned",
+            }],
+          }),
+      };
+      // The run's capability probe starts a container of its own, once.
+      await engine.ensureDiagnosticsInitialized();
+      const probes = runscRunCommandLines(runner).length;
+      for (const [tool, call] of Object.entries(calls)) {
+        const { output } = await call();
+        const detail = "error" in output ? output.error?.detail : undefined;
+        assertEquals(
+          detail?.includes("path is hidden from the sandbox"),
+          true,
+          `${tool}: ${JSON.stringify(output)}`,
+        );
+      }
+      assertEquals(runscRunCommandLines(runner).length, probes);
+      assertEquals(
+        await Deno.readTextFile(join(cabinet, ".git", "config")),
+        "[core]\n",
+      );
     } finally {
       await engine.completeRun("assistant_completed");
     }

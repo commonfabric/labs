@@ -13,15 +13,19 @@ import {
   type ScopeKeyIdentity,
   scopeOfScopeKey,
 } from "@commonfabric/memory/v2";
+import type { CurrencyReadPaths } from "@commonfabric/memory/v2/currency-index";
 import {
+  addCurrencyPath,
   ANY_INSTANCE,
   sliceChain,
 } from "@commonfabric/memory/v2/currency-keys";
+import { encodePointer } from "@commonfabric/memory/v2/path";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { CellScope } from "../builder/types.ts";
 import { normalizeCellScope, scopeRank } from "../scope.ts";
 import type { IMemorySpaceAddress, MemorySpace } from "../storage/interface.ts";
 import { isLive, type SchedulerLivenessState } from "./dependency-graph.ts";
+import { fanOutHoldsSlot } from "./fan-out.ts";
 import { entityNameKey } from "./keys.ts";
 import type { NodeRegistry, SchedulerNode } from "./node-record.ts";
 import type { SchedulerWriteIndex } from "./scheduling-writes.ts";
@@ -29,8 +33,6 @@ import type { Action, ReactivityLog, TelemetryAnnotations } from "./types.ts";
 
 /** One reason a piece, or one slice of it, cannot be vouched for. */
 export type PieceUnvouchedReason =
-  /** The piece's root is narrower than the space. */
-  | "scoped-root"
   /** A computation of the piece declares a write in another space. */
   | "foreign-write"
   /** A live computation of the slice is not clean. */
@@ -78,7 +80,10 @@ export type PieceCurrencySlice = {
    * writer that names no piece read to write one of them. `scopeKey` is
    * `ANY_INSTANCE` for a read whose instance the run does not name. `seq`
    * is, for a read in another space, the seq of that space this runtime's
-   * replica of it holds the instance at.
+   * replica of it holds the instance at. `paths` are the paths of the
+   * instance those computations read, as the scheduler holds them for each
+   * (`setSchedulerDependencies()`), deep and shallow apart, each from the
+   * document's root, bounded to the index depth in a store snapshot.
    */
   reads: Array<
     {
@@ -87,6 +92,7 @@ export type PieceCurrencySlice = {
       scopeKey: string;
       derived: boolean;
       seq?: number;
+      paths: CurrencyReadPaths;
     }
   >;
 
@@ -97,14 +103,31 @@ export type PieceCurrencySlice = {
   vouches: string[];
 
   /**
-   * The instances at another key that a live, clean computation of the
-   * slice wrote: the redirect a run made for one viewer leaves at the
-   * user's and the space's key, on its way up to the scope the document is
-   * declared at, and the narrower instance a run at a broader key wrote for
-   * the identity it ran under. What such a slot holds was decided by the
-   * run, so it is answered for here and in no other slice.
+   * The paths each document of `vouches` is written at by the declared
+   * write surface of the computations that vouch for it, each from the
+   * document's root, by id.
+   */
+  vouchPaths: Record<string, string[][]>;
+
+  /**
+   * The instances at another key that hold what a live, clean computation
+   * of the slice wrote: the redirect a run made for one viewer leaves at
+   * the user's and the space's key, on its way up to the scope the document
+   * is declared at, and the narrower instance a run at a broader key wrote
+   * for the identity it ran under. What such a slot holds was decided by
+   * the run, so it is answered for here. A slot a later run wrote the same
+   * holds what both wrote, and is named by both.
    */
   decides: Array<{ id: string; scopeKey: ScopeKey }>;
+
+  /**
+   * The instances at another key that a live, clean computation of the
+   * slice wrote and that something has changed since, another viewer's run
+   * as a rule. Such a slot holds that later write, so the slice answers for
+   * it no longer, and a viewer of the slice who demands it is to have the
+   * computation run again.
+   */
+  superseded: Array<{ id: string; scopeKey: ScopeKey }>;
 };
 
 /** One piece as the scheduler holds it at an instant. */
@@ -112,12 +135,18 @@ export type PieceCurrencySnapshot = {
   /** The raw id of the piece's result document. */
   piece: string;
 
+  /**
+   * The scope the piece's result document is declared at. Each viewer
+   * holds an instance of their own of one narrower than the space.
+   */
+  rootScope: CellScope;
+
   /** The pieces that enclose this one. */
   under: string[];
 
   /**
-   * Why no slice of the piece can be vouched for, empty when one can: its
-   * root is space-scoped and everything it writes is in its own space.
+   * Why no slice of the piece can be vouched for, empty when one can:
+   * everything it writes is in its own space.
    */
   unvouched: PieceUnvouchedReason[];
 
@@ -125,8 +154,10 @@ export type PieceCurrencySnapshot = {
   writes: string[];
 
   /**
-   * The slices the piece's computations ran at. The `space` slice is always
-   * among them.
+   * The slices a live computation of the piece ran at. A slice none ran at
+   * is not among them, the `space` slice included: the snapshot has nothing
+   * to say of it, and the index keeps or replaces the one it holds by that
+   * slice's own mark (`storeCurrencyRecords()`).
    */
   slices: PieceCurrencySlice[];
 
@@ -234,12 +265,69 @@ const instanceRead = (
     : ANY_INSTANCE;
 };
 
+/**
+ * One instance a slice read, with the paths it was read at, each by its
+ * pointer: deep, and for its own value and keys alone.
+ */
+type ReadEntry = Pick<IMemorySpaceAddress, "space" | "id"> & {
+  scopeKey: string;
+  deep: Map<string, string[]>;
+  shallow: Map<string, string[]>;
+};
+
+/**
+ * Records a path once. A snapshot for the store only needs the part its
+ * currency index can distinguish; other snapshots retain the whole path.
+ */
+const notePath = (
+  paths: Map<string, string[]>,
+  path: readonly string[],
+  forStore: boolean,
+): void => {
+  if (forStore) return addCurrencyPath(paths, path);
+  const key = encodePointer(path);
+  if (!paths.has(key)) paths.set(key, [...path]);
+};
+
+/**
+ * Notes, among `reads`, the read `address` of the instance `scopeKey`,
+ * made `shallow` or deep.
+ */
+const noteRead = (
+  reads: Map<string, ReadEntry>,
+  address: IMemorySpaceAddress,
+  scopeKey: string,
+  shallow: boolean,
+  forStore: boolean,
+): void => {
+  const key = `${address.space}\0${scopeKey}\0${address.id}`;
+  let entry = reads.get(key);
+  if (entry === undefined) {
+    entry = {
+      space: address.space,
+      id: address.id,
+      scopeKey,
+      deep: new Map(),
+      shallow: new Map(),
+    };
+    reads.set(key, entry);
+  }
+  notePath(shallow ? entry.shallow : entry.deep, address.path, forStore);
+};
+
 /** One run of a node: the scope key it ran at, and what that run left. */
 type NodeRun = {
   key: ScopeKey;
   identity: ScopeKeyIdentity | undefined;
   log: ReactivityLog | undefined;
   clean: boolean;
+
+  /**
+   * Whether the instance of the document `id` at `scopeKey`, a key other
+   * than the run's, holds what the run left there. Absent for a run that
+   * writes at no key other than its own.
+   */
+  holds?: (scopeKey: ScopeKey, id: string) => boolean;
 };
 
 /**
@@ -265,6 +353,7 @@ const runsOf = (state: PieceCurrencyState, node: SchedulerNode): NodeRun[] => {
     identity: instance.identity,
     log: instance.log,
     clean: fanOut.clean.has(key),
+    holds: (scopeKey, id) => fanOutHoldsSlot(fanOut, key, scopeKey, id),
   }));
 };
 
@@ -278,6 +367,7 @@ export function snapshotPieceCurrency(
   state: PieceCurrencyState,
   space: MemorySpace,
   piece: string,
+  paths: "full" | "store" = "full",
 ): PieceCurrencySnapshot | undefined {
   const nodes = state.nodes.nodesUnderDemandRoots([piece]).filter((node) =>
     identityOf(node.action)?.pieceRootId === piece
@@ -288,21 +378,31 @@ export function snapshotPieceCurrency(
   }
   const identity = identityOf(nodes[0].action)!;
   const unvouched = new Set<PieceUnvouchedReason>();
-  if (!identity.pieceId.startsWith("space:")) unvouched.add("scoped-root");
+  // The piece's id is its result document's, after the scope key of the
+  // instance this runtime registered it under.
+  const rootScope = scopeOfScopeKey(
+    identity.pieceId.slice(
+      0,
+      identity.pieceId.length - piece.length - 1,
+    ) as ScopeKey,
+  );
   const under = (identity.demandRootIds ?? []).filter((id) => id !== piece);
   const writes = new Set<string>();
 
   /** What each slice gathers, by its scope key. */
   const slices = new Map<ScopeKey, {
     unvouched: Set<PieceUnvouchedReason>;
-    reads: Map<
-      string,
-      Pick<IMemorySpaceAddress, "space" | "id"> & { scopeKey: string }
-    >;
+    reads: Map<string, ReadEntry>;
     vouches: Set<string>;
+
+    /** The paths each vouched document is written at, by id and pointer. */
+    vouchPaths: Map<string, Map<string, string[]>>;
 
     /** The broader slots the slice's runs wrote, by scope key and id. */
     decides: Map<string, { id: string; scopeKey: ScopeKey }>;
+
+    /** Those of them that hold a later write, by scope key and id. */
+    superseded: Map<string, { id: string; scopeKey: ScopeKey }>;
     expiresAt?: number;
   }>();
   const sliceAt = (key: ScopeKey) => {
@@ -312,13 +412,14 @@ export function snapshotPieceCurrency(
         unvouched: new Set(),
         reads: new Map(),
         vouches: new Set(),
+        vouchPaths: new Map(),
         decides: new Map(),
+        superseded: new Map(),
       };
       slices.set(key, slice);
     }
     return slice;
   };
-  sliceAt("space");
 
   for (const node of nodes) {
     const surface = state.writeIndex.getSchedulingWrites(node.action) ?? [];
@@ -332,18 +433,23 @@ export function snapshotPieceCurrency(
     if (!isLive(state.liveness, node)) continue;
     for (const run of runsOf(state, node)) {
       const slice = sliceAt(run.key);
-      for (
-        const read of [
-          ...(run.log?.reads ?? []),
-          ...(run.log?.shallowReads ?? []),
-        ]
-      ) {
-        const scopeKey = instanceRead(read, run.identity);
-        slice.reads.set(`${read.space}\0${scopeKey}\0${read.id}`, {
-          space: read.space,
-          id: read.id,
-          scopeKey,
-        });
+      for (const read of run.log?.reads ?? []) {
+        noteRead(
+          slice.reads,
+          read,
+          instanceRead(read, run.identity),
+          false,
+          paths === "store",
+        );
+      }
+      for (const read of run.log?.shallowReads ?? []) {
+        noteRead(
+          slice.reads,
+          read,
+          instanceRead(read, run.identity),
+          true,
+          paths === "store",
+        );
       }
       if (!run.clean) {
         slice.unvouched.add("not-clean");
@@ -352,24 +458,26 @@ export function snapshotPieceCurrency(
       for (const write of surface) {
         if (write.space !== space) continue;
         const declared = normalizeCellScope(write.scope);
-        const keys: ScopeKey[] = node.fanOut !== undefined
-          ? writtenKeys(declared, run.key, run.identity)
-          : declared === "space"
-          ? ["space"]
-          : [];
+        const keys = writtenKeys(declared, run.key, run.identity);
         // What a run wrote is answered for in the run's own slice: the
         // instance at its key as one it vouches for, and each instance at
         // another key, a redirect at a broader one among them, as a slot it
-        // decides.
+        // decides. A slot something changed since holds that later write.
         for (const key of keys) {
           if (key === run.key) {
             slice.vouches.add(write.id);
-          } else {
-            slice.decides.set(`${key}\0${write.id}`, {
-              id: write.id,
-              scopeKey: key,
-            });
+            let written = slice.vouchPaths.get(write.id);
+            if (written === undefined) {
+              written = new Map();
+              slice.vouchPaths.set(write.id, written);
+            }
+            notePath(written, write.path, paths === "store");
+            continue;
           }
+          const slots = run.holds?.(key, write.id) !== false
+            ? slice.decides
+            : slice.superseded;
+          slots.set(`${key}\0${write.id}`, { id: write.id, scopeKey: key });
         }
       }
     }
@@ -413,7 +521,7 @@ export function snapshotPieceCurrency(
    * what it wrote is current while it ran clean, once for every viewer, and
    * nothing it read has changed since.
    */
-  const readsOf = (writer: Action): IMemorySpaceAddress[] | undefined => {
+  const readsOf = (writer: Action): ReactivityLog | undefined => {
     answeredFor.add(writer);
     const node = state.nodes.get(writer);
     const log = state.dependencies.get(writer);
@@ -421,20 +529,30 @@ export function snapshotPieceCurrency(
       node === undefined || log === undefined || node.fanOut !== undefined ||
       node.status !== "clean" || !isLive(state.liveness, node)
     ) return undefined;
-    return [...log.reads, ...log.shallowReads];
+    return log;
   };
 
   let readsUnstarted = false;
   const taken: PieceCurrencySnapshot = {
     piece,
+    rootScope,
     under,
     unvouched: [...unvouched],
     writes: [...writes],
     readsUnstarted,
     slices: [...slices].map(([key, slice]) => {
-      const reads: PieceCurrencySlice["reads"] = [];
+      /** Each instance read, with what is known of it but its paths. */
+      const reads: Array<
+        {
+          entry: ReadEntry;
+          derived: boolean;
+          seq?: number;
+        }
+      > = [];
       // A read taken over from a writer that names no piece joins the map
-      // while it is walked, and is walked in its turn.
+      // while it is walked, and is walked in its turn. Its paths join an
+      // entry the map holds already, so the paths of each are read once the
+      // walk is done.
       for (const read of slice.reads.values()) {
         if (read.space !== space) {
           // What says whether the instance moved since is its own space's
@@ -448,7 +566,7 @@ export function snapshotPieceCurrency(
             : state.sourceSeqOf(read);
           if (seq === undefined) slice.unvouched.add("foreign-read");
           reads.push({
-            ...read,
+            entry: read,
             derived: false,
             ...(seq !== undefined && { seq }),
           });
@@ -475,19 +593,27 @@ export function snapshotPieceCurrency(
           slice.unvouched.add("unattributed-writer");
         }
         for (const inherited of takenOver) {
-          for (const address of inherited ?? []) {
-            const scopeKey = instanceRead(address, undefined);
-            const entry = `${address.space}\0${scopeKey}\0${address.id}`;
-            if (slice.reads.has(entry)) continue;
-            slice.reads.set(entry, {
-              space: address.space,
-              id: address.id,
-              scopeKey,
-            });
+          for (const address of inherited?.reads ?? []) {
+            noteRead(
+              slice.reads,
+              address,
+              instanceRead(address, undefined),
+              false,
+              paths === "store",
+            );
+          }
+          for (const address of inherited?.shallowReads ?? []) {
+            noteRead(
+              slice.reads,
+              address,
+              instanceRead(address, undefined),
+              true,
+              paths === "store",
+            );
           }
         }
         reads.push({
-          ...read,
+          entry: read,
           // A document only such writers write is an input the slice
           // answers for through their reads, and no recorded piece's.
           derived: attributed || takenOver.includes(undefined) ||
@@ -498,9 +624,29 @@ export function snapshotPieceCurrency(
       return {
         key,
         unvouched: [...slice.unvouched],
-        reads,
+        reads: reads.map(({ entry, derived, seq }) => ({
+          space: entry.space,
+          id: entry.id,
+          scopeKey: entry.scopeKey,
+          derived,
+          ...(seq !== undefined && { seq }),
+          paths: {
+            deep: [...entry.deep.values()],
+            shallow: [...entry.shallow.values()],
+          },
+        })),
         vouches: [...slice.vouches],
+        vouchPaths: Object.fromEntries(
+          [...slice.vouchPaths].map((
+            [id, paths],
+          ) => [id, [...paths.values()]]),
+        ),
         decides: [...slice.decides.values()],
+        // A slot one computation of the slice still holds is the slice's,
+        // whatever another of its computations wrote there before.
+        superseded: [...slice.superseded].filter(([slot]) =>
+          !slice.decides.has(slot)
+        ).map(([, instance]) => instance),
         ...(slice.expiresAt !== undefined && { expiresAt: slice.expiresAt }),
       };
     }),

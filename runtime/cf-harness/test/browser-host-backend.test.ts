@@ -1,14 +1,20 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
-
 import { expect } from "@std/expect";
 import { encodeBase64 } from "@std/encoding/base64";
 import { normalize } from "@std/path/posix";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
-import type {
-  BrowserHostOperation,
-  BrowserHostResult,
-  HarnessBrowserHost,
+import {
+  type BrowserHostOperation,
+  type BrowserHostRequest,
+  type BrowserHostResult,
+  type HarnessBrowserHost,
+  isBrowserHostResult,
 } from "../src/contracts/browser-host.ts";
 import { CfHarnessEngine } from "../src/engine.ts";
 import {
@@ -83,12 +89,15 @@ class FakeSandboxRuntime implements SandboxRuntime {
 }
 
 /**
- * A host that records each operation it is sent and answers from a script,
- * `ok` on the page above once the script runs out. An `Error` in the script
- * stands for a host that could not be reached.
+ * A host that records each operation it is sent, and the session it
+ * addressed, and answers from a script, `ok` on the page above once the
+ * script runs out. An `Error` in the script stands for a host that could not
+ * be reached. A scripted answer that is not a result for the operation
+ * rejects, naming the operation, so a mistaken script fails the test.
  */
 class FakeBrowserHost implements HarnessBrowserHost {
   readonly operations: BrowserHostOperation[] = [];
+  readonly sessions: (string | undefined)[] = [];
 
   readonly #answers: (BrowserHostResult | Error)[];
 
@@ -96,10 +105,22 @@ class FakeBrowserHost implements HarnessBrowserHost {
     this.#answers = answers;
   }
 
-  perform(operation: BrowserHostOperation): Promise<BrowserHostResult> {
-    this.operations.push(operation);
+  perform<O extends BrowserHostOperation>(
+    request: BrowserHostRequest<O>,
+  ): Promise<BrowserHostResult<O>> {
+    this.operations.push(request.operation);
+    this.sessions.push(request.session);
     const next = this.#answers.shift() ?? { status: "ok", page: PAGE };
-    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+    if (next instanceof Error) {
+      return Promise.reject(next);
+    }
+    return isBrowserHostResult(next, request)
+      ? Promise.resolve(next)
+      : Promise.reject(
+        new Error(
+          `the script's answer is no ${request.operation.action} result`,
+        ),
+      );
   }
 }
 
@@ -161,6 +182,8 @@ describe("browser-host-backend", () => {
           value: { kind: "text", text: "blue" },
         },
       ]);
+      // The tool drives the run's unnamed session.
+      expect(host.sessions).toEqual(host.operations.map(() => undefined));
     });
 
     it("sends a wait for a pattern that names a host on the open web", async () => {
@@ -748,6 +771,49 @@ describe("browser-host-backend", () => {
       ]);
     });
 
+    it("gives a run whose observation policy admits the unscreened caveat the page, labeled with that caveat, and withholds it from a policy of another kind", async () => {
+      const snapshot = async (caveatKinds: readonly string[]) => {
+        const host = new FakeBrowserHost([
+          { status: "ok", page: PAGE, text: "Cart: one kettle." },
+        ]);
+        const engine = new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+          runId: `browser-host-test-${crypto.randomUUID()}`,
+          workspaceHostPath: "/tmp/cf-harness-workspace",
+          artifactRoot,
+          browserHost: host,
+          cfcEnforcementMode: "observe",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            cfcReadCaveatKinds: caveatKinds,
+          },
+        });
+        const output = await invoke(engine, { action: "snapshot" });
+        return { output, label: browserHostResultLabel(host, output) };
+      };
+
+      const admitted = await snapshot([
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      ]);
+      const otherKind = await snapshot([
+        CFC_CONCEPT_KIND.PromptInfluence,
+      ]);
+
+      expect(admitted.output).toMatchObject({
+        status: "ok",
+        output: "Cart: one kettle.",
+        page: PAGE,
+      });
+      expect(admitted.label).toEqual({ confidentiality: [shopCaveat] });
+      expect(otherKind.output).toMatchObject({
+        status: "error",
+        code: "command_failed",
+      });
+    });
+
     it("confines the session after a hand-off the owner declined, in every mode, and leaves a session with no hand-off free", async () => {
       const outcomes = [];
       for (const mode of ["disabled", "observe", "enforce-strict"] as const) {
@@ -791,7 +857,7 @@ describe("browser-host-backend", () => {
       const unreachableEngine = createEngine(unreachable);
       const aborting = new AbortController();
       const withdrawn: HarnessBrowserHost = {
-        perform: (_operation, signal) => {
+        perform: (_request, signal) => {
           aborting.abort(new Error("the run was canceled"));
           return Promise.reject(signal?.reason);
         },
@@ -1048,12 +1114,14 @@ describe("browser-host-backend", () => {
         { status: "stale-ref", message: "the page changed" },
         { status: "owner-only-field", message: "a password field" },
         { status: "session-ended", message: "the owner closed it" },
+        { status: "off-site", message: "not on the bound site" },
+        { status: "wrong-kind", message: "not in this kind of session" },
         { status: "failed", message: "navigation failed" },
       ]);
       const engine = createEngine(host);
 
       const codes = [];
-      for (let index = 0; index < 4; index++) {
+      for (let index = 0; index < 6; index++) {
         const output = await invoke(engine, { action: "click", ref: "@e1" });
         codes.push(output.status === "error" ? output.code : output.status);
       }
@@ -1062,6 +1130,8 @@ describe("browser-host-backend", () => {
         "stale_ref",
         "owner_only_field",
         "session_ended",
+        "destination_not_allowed",
+        "invalid_input",
         "command_failed",
       ]);
     });

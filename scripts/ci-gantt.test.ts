@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 
 import { maxOf } from "@commonfabric/collections/math";
+import { test } from "@commonfabric/test-support/test";
 
 const SCRIPT = new URL("./ci-gantt.ts", import.meta.url).href;
 const START = Date.parse("2026-07-20T10:00:00Z");
@@ -149,7 +150,7 @@ function attemptDuration(
   return { x: Number(match[1]), y: Number(match[2]) };
 }
 
-Deno.test("single-run CI Gantt draws every rerun attempt on one row", async () => {
+test("single-run CI Gantt draws every rerun attempt on one row", async () => {
   const svg = await render({
     runs: [
       inputRun(42, [
@@ -206,7 +207,7 @@ Deno.test("single-run CI Gantt draws every rerun attempt on one row", async () =
   assertStringIncludes(svg, "failed attempts end in ×");
 });
 
-Deno.test("CI Gantt light theme paints a light SVG", async () => {
+test("CI Gantt light theme paints a light SVG", async () => {
   const svg = await render({
     runs: [inputRun(42, [job("Test", 1, 60, 120)])],
   }, "default");
@@ -216,7 +217,7 @@ Deno.test("CI Gantt light theme paints a light SVG", async () => {
   assertEquals(svg.includes('fill="#0d0e11"'), false);
 });
 
-Deno.test("CI Gantt rejects a rerun whose jobs carry no attempt", async () => {
+test("CI Gantt rejects a rerun whose jobs carry no attempt", async () => {
   const collapsed: Partial<TestJob> = { ...job("Retried job", 1, 60, 120) };
   delete collapsed.attempt;
   const rerun = inputRun(42, [job("Retried job", 2, 60, 120)]);
@@ -239,7 +240,7 @@ Deno.test("CI Gantt rejects a rerun whose jobs carry no attempt", async () => {
   assertStringIncludes(drawn.svg, "Only job");
 });
 
-Deno.test("multi-run CI Gantt keeps one aggregate bar per job", async () => {
+test("multi-run CI Gantt keeps one aggregate bar per job", async () => {
   const svg = await render({
     runs: [
       inputRun(42, [
@@ -258,4 +259,32 @@ Deno.test("multi-run CI Gantt keeps one aggregate bar per job", async () => {
   assertStringIncludes(svg, "whiskers = min/max");
   assertStringIncludes(svg, ">2:30<tspan");
   assertStringIncludes(svg, ">2:00–3:00</tspan>");
+});
+
+async function runScript(
+  args: string[],
+): Promise<{ code: number; out: string; err: string }> {
+  const { code, stdout, stderr } = await new Deno.Command(Deno.execPath(), {
+    args: ["run", "--allow-env=GH_TOKEN,GITHUB_TOKEN", SCRIPT, ...args],
+    env: { GH_TOKEN: "", GITHUB_TOKEN: "" },
+  }).output();
+  return {
+    code,
+    out: new TextDecoder().decode(stdout),
+    err: new TextDecoder().decode(stderr),
+  };
+}
+
+test("the script says how it is used, and needs no token to", async () => {
+  for (const flag of ["--help", "-h"]) {
+    const { code, out, err } = await runScript([flag]);
+    assertEquals([code, err], [0, ""]);
+    assertStringIncludes(out, "Usage: scripts/ci-gantt.ts");
+  }
+});
+
+test("the script fails, naming the token to set, when it must read GitHub and has none", async () => {
+  const { code, out, err } = await runScript([]);
+  assertEquals([code, out], [1, ""]);
+  assertStringIncludes(err, "Set GH_TOKEN or GITHUB_TOKEN");
 });

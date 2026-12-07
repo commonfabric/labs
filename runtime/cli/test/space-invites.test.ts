@@ -1,9 +1,10 @@
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
+import { ValidationError } from "@cliffy/command";
 import { Identity } from "@commonfabric/identity";
 import {
   buildSpaceInviteCommand,
+  type InviteAddresseeResolver,
   type InviteStorageOpener,
   inviteStorageOpener,
 } from "../commands/space-invites.ts";
@@ -12,6 +13,7 @@ import {
   parseInviteLink,
 } from "@commonfabric/runner/space-invites";
 import { verifyFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
+import { describe, it } from "@commonfabric/test-support/test";
 
 /** Opens no memory session, so every operation goes over the stubbed HTTP. */
 const httpOnly: InviteStorageOpener = () =>
@@ -22,10 +24,14 @@ const httpOnly: InviteStorageOpener = () =>
  * checks each request's signer and route and answers every operation. Each
  * run places the connection options directly after the subcommand's name, so
  * that the words after them may end with `--` and an invitation ID, and
- * returns the JSON the command printed. Disposing it restores the stubs and
- * removes its state directory.
+ * returns the JSON the command printed. An invitation addressed to a profile
+ * reads its addressee through `resolveAddressee`. Disposing it restores the
+ * stubs and removes its state directory.
  */
-async function inviteCli(passphrase: string) {
+async function inviteCli(
+  passphrase: string,
+  resolveAddressee?: InviteAddresseeResolver,
+) {
   await using stack = new AsyncDisposableStack();
   const signer = await Identity.fromPassphrase(passphrase, {
     implementation: "noble",
@@ -80,16 +86,17 @@ async function inviteCli(passphrase: string) {
     return Response.json([]);
   }));
   const run = async (command: string, ...args: string[]) => {
-    await buildSpaceInviteCommand(httpOnly).reset().throwErrors().parse([
-      command,
-      "--api-url",
-      "https://fabric.example",
-      "--space",
-      signer.did(),
-      "--identity",
-      keyPath,
-      ...args,
-    ]);
+    await buildSpaceInviteCommand(httpOnly, resolveAddressee).reset()
+      .throwErrors().parse([
+        command,
+        "--api-url",
+        "https://fabric.example",
+        "--space",
+        signer.did(),
+        "--identity",
+        keyPath,
+        ...args,
+      ]);
     return JSON.parse(outputs.at(-1)!);
   };
   const disposables = stack.move();
@@ -126,6 +133,52 @@ describe("space invite", () => {
       inviteId: created.inviteId,
       code: created.code,
     });
+  });
+  it("addresses an invitation to the principal the profile it names represents", async () => {
+    const profile = (await Identity.generate()).did();
+    const principal = (await Identity.generate()).did();
+    const asked: Parameters<InviteAddresseeResolver>[0][] = [];
+    await using cli = await inviteCli("addressed invite CLI", (options) => {
+      asked.push(options);
+      return Promise.resolve({ principal, profile: options.profile });
+    });
+    await cli.run(
+      "create",
+      "--access",
+      "WRITE",
+      "--ttl",
+      "60",
+      "--for-profile",
+      profile,
+    );
+    expect(asked).toEqual([{
+      apiUrl: "https://fabric.example",
+      identity: cli.keyPath,
+      profile,
+    }]);
+    expect(cli.requests).toMatchObject([{
+      operation: "create",
+      body: { access: "WRITE", maxUses: 1, addressee: { principal, profile } },
+    }]);
+  });
+  it("refuses to address an invitation admitting more than one identity, or naming no space or no profile, before sending", async () => {
+    const profile = (await Identity.generate()).did();
+    await using cli = await inviteCli(
+      "refused addressed invite CLI",
+      () => Promise.reject(new ValidationError("--for-profile names none.")),
+    );
+    for (
+      const extra of [
+        ["--for-profile", profile, "--max-uses", "2"],
+        ["--for-profile", "not-a-did"],
+        ["--for-profile", profile],
+      ]
+    ) {
+      await expect(
+        cli.run("create", "--access", "READ", "--ttl", "60", ...extra),
+      ).rejects.toThrow(ValidationError);
+    }
+    expect(cli.requests).toEqual([]);
   });
   it("persists private creation credentials before HTTP and reuses them after a lost response", async () => {
     const signer = await Identity.fromPassphrase("durable invite CLI", {

@@ -1,9 +1,14 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { type MemorySpace, parseLink, Runtime } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   appendToJournal,
   channelId,
@@ -22,6 +27,15 @@ import {
   verifyIngestSecret,
   writeLatest,
 } from "./ingest.utils.ts";
+import { storedLabelEntries } from "../../../runner/test/cfc-stored-labels.ts";
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
+
+/** What a check of a channel's owner reads, over `runtime`. */
+const authorityOver = (runtime: Runtime): SpaceAuthorityDeps => ({
+  runtime,
+  operatorDid: "did:key:z6MkOperatorOfNoSpace",
+  serviceDids: [],
+});
 
 // Golden cell id for cause "location/2026-07-01" — pins the cross-repo cell
 // address so a `FabricHash`-format change fails CI loudly (loom recomputes it).
@@ -61,15 +75,14 @@ describe("ingest journal sink", () => {
   const ingestMarks = (docSpace: string, id: string): unknown[] => {
     const replica = storageManager.open(docSpace as MemorySpace)
       .replica as unknown as {
-        getDocument(id: string): {
-          cfc?: {
-            labelMap?: {
-              entries: { origin?: string; label: { integrity?: unknown[] } }[];
-            };
-          };
-        } | undefined;
+        getDocument(id: string): { cfc?: unknown } | undefined;
       };
-    return (replica.getDocument(id)?.cfc?.labelMap?.entries ?? [])
+    return storedLabelEntries<
+      { origin?: string; label: { integrity?: unknown[] } }
+    >(
+      replica.getDocument(id)?.cfc,
+      (labelId) => replica.getDocument(labelId),
+    )
       .filter((e) => e.origin === "external-ingest")
       .flatMap((e) => e.label.integrity ?? []);
   };
@@ -355,7 +368,7 @@ describe("ingest journal sink", () => {
     token: string,
     body: unknown,
     rt: Runtime = runtime,
-  ) => processIngest(rt, space, id, token, JSON.stringify(body));
+  ) => processIngest(authorityOver(rt), space, id, token, JSON.stringify(body));
 
   it("processIngest: unknown / disabled / wrong-token all -> identical 401", async () => {
     const { r } = await savedReg({ id: "ing_ok" });
@@ -423,7 +436,7 @@ describe("ingest journal sink", () => {
       const { r, secret } = await savedReg({ id: "ing_addressed" });
 
       const res = await processIngest(
-        runtime,
+        authorityOver(runtime),
         space,
         r.id,
         secret,
@@ -439,7 +452,7 @@ describe("ingest journal sink", () => {
       const { r, secret } = await savedReg({ id: "ing_elsewhere" });
 
       const res = await processIngest(
-        runtime,
+        authorityOver(runtime),
         space,
         r.id,
         secret,
@@ -553,7 +566,7 @@ describe("ingest journal sink", () => {
     await savedReg({ id: "ing_mal" });
     // Malformed JSON with a wrong token must NOT leak a 400 — auth runs first.
     const res = await processIngest(
-      runtime,
+      authorityOver(runtime),
       space,
       "ing_mal",
       "ingsec_wrong",
@@ -566,7 +579,7 @@ describe("ingest journal sink", () => {
   it("processIngest: valid token + malformed body -> 400", async () => {
     const { secret } = await savedReg({ id: "ing_mal2" });
     const res = await processIngest(
-      runtime,
+      authorityOver(runtime),
       space,
       "ing_mal2",
       secret,

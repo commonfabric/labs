@@ -19,7 +19,7 @@ import {
   SERVER_EXPERIMENTAL_PATH,
 } from "./experimental-posture.ts";
 import type { ExperimentalOptions } from "./runtime.ts";
-import { namesApiOrigin, readMemoryUrl } from "./space-host.ts";
+import { namesApiOrigin, readPublishedMemoryUrl } from "./space-host.ts";
 
 const logger = getLogger("deployment-meta", { enabled: true, level: "warn" });
 
@@ -82,6 +82,11 @@ export const SHELL_FLAG_SOURCES = {
   // Whether a new piece records its creator is the deployment's decision,
   // since its serving side is what binds an update-added field to the record.
   pieceCreatorRecord: "deployment",
+  // Which readers a display admits is the deployment's decision.
+  cfcCommittedSubjectCandidates: "deployment",
+  // Whether a reclassified value stores the creator's release is the
+  // deployment's decision, as the creator record it reads is.
+  cfcPatternReclassification: "deployment",
   // Whether a connection may carry several spaces is how the deployment
   // routes connections: a deployment whose router terminates client
   // connections turns it on, and one that routes each connection by the
@@ -441,8 +446,10 @@ export function waitUnlessAborted(ms: number, signal: AbortSignal) {
  *
  * - a document without the field, or with `null`;
  * - a value naming `apiUrl`'s own origin;
- * - a published value that is not an HTTP or HTTPS origin, which is dropped
- *   with a warning, as a malformed flag is;
+ * - a published value that is not an HTTP or HTTPS origin, or is one less
+ *   protected on its way than `apiUrl` ({@link readPublishedMemoryUrl}),
+ *   which is dropped with a warning, as a malformed flag is. The reason is
+ *   returned as `unprotected` for the second, and for no other;
  * - a server that said it has no document;
  * - a response a redirect brought from off the API URL's deployment, whatever
  *   it says: a login or canonical host would otherwise decide where Memory
@@ -459,7 +466,7 @@ export function waitUnlessAborted(ms: number, signal: AbortSignal) {
 function memoryUrlFromMeta(
   meta: DeploymentMeta,
   apiUrl: URL,
-): URL | undefined {
+): { memoryUrl?: URL; unprotected?: string } {
   const metaUrl = metaUrlOf(apiUrl);
   if (meta.redirectedOffOrigin !== undefined) {
     console.warn(
@@ -471,7 +478,7 @@ function memoryUrlFromMeta(
         }, set the API URL ` +
         `to that origin.`,
     );
-    return undefined;
+    return {};
   }
   if (!meta.conclusive) {
     console.warn(
@@ -479,18 +486,18 @@ function memoryUrlFromMeta(
         `${apiUrl.origin}, which may not serve it if the deployment routes ` +
         `Memory through a memory router.`,
     );
-    return undefined;
+    return {};
   }
   const declared = meta.document?.memoryUrl;
-  const parsed = readMemoryUrl(declared, apiUrl);
+  const parsed = readPublishedMemoryUrl(declared, apiUrl);
   if ("refused" in parsed) {
     console.warn(
       `[deployment-meta] Ignoring server-published memoryUrl=` +
         debugStr`$quote${declared} — ${parsed.refused}.`,
     );
-    return undefined;
+    return "unprotected" in parsed ? { unprotected: parsed.refused } : {};
   }
-  return parsed.memoryUrl;
+  return { memoryUrl: parsed.memoryUrl };
 }
 
 /**
@@ -574,7 +581,7 @@ export async function deploymentForShell(
     );
   }
   return {
-    memoryUrl: memoryUrlFromMeta(meta, params.apiUrl),
+    memoryUrl: memoryUrlFromMeta(meta, params.apiUrl).memoryUrl,
     experimental: !meta.conclusive || meta.document === undefined
       ? {}
       : shellFlagsFromDeclared(meta.document.experimental),
@@ -596,7 +603,9 @@ export async function deploymentForShell(
  *   URLs, so a deployment without a router keeps working.
  * - `unread`: the memory host could not be learned, and `reason` says why:
  *   the document could not be read, a redirect left the origin's deployment,
- *   or the published value is not an HTTP or HTTPS origin. Each is a case the
+ *   or the published value is not an HTTP or HTTPS origin, or is one less
+ *   protected on its way than the origin that names it
+ *   ({@link readPublishedMemoryUrl}). Each is a case the
  *   client could resolve wrongly if it guessed: the origin may route Memory
  *   through a router that the origin itself does not serve, and the client's
  *   own default is its own deployment's router, which is no place for another
@@ -630,7 +639,7 @@ export async function memoryHostForForeignOrigin(
     return { unread: true, reason: `${metaUrl} could not be read` };
   }
   const declared = meta.document?.memoryUrl;
-  const parsed = readMemoryUrl(declared, origin);
+  const parsed = readPublishedMemoryUrl(declared, origin);
   if ("refused" in parsed) {
     return {
       unread: true,
@@ -656,6 +665,18 @@ export interface DeployedClientSettings {
    * actually opens Memory.
    */
   memoryHost: URL;
+
+  /**
+   * Why the memory URL the deployment published was not followed, where
+   * that is because it is less protected on its way than `apiUrl`
+   * ({@link readPublishedMemoryUrl}); `memoryHost` is then `apiUrl`. A
+   * deployment that routes Memory through the host it published may serve
+   * none on `apiUrl`, so a caller that must not open Memory there, or
+   * report that as a failed connection, reads this. Absent otherwise: a
+   * published value that is malformed leaves Memory on `apiUrl` with its
+   * warning and nothing here, as it did before this rule.
+   */
+  memoryUrlUnprotected?: string;
 }
 
 /**
@@ -717,6 +738,7 @@ export async function settingsForDeployedClient(
         ),
     );
   }
+  const memory = memoryUrlFromMeta(meta, params.apiUrl);
   return {
     experimental: refused || !meta.conclusive || meta.document === undefined
       ? env
@@ -724,7 +746,10 @@ export async function settingsForDeployedClient(
         parseServerExperimentalOptions(meta.document.experimental),
         env,
       ),
-    memoryHost: memoryUrlFromMeta(meta, params.apiUrl) ?? params.apiUrl,
+    memoryHost: memory.memoryUrl ?? params.apiUrl,
+    ...(memory.unprotected === undefined
+      ? {}
+      : { memoryUrlUnprotected: memory.unprotected }),
   };
 }
 

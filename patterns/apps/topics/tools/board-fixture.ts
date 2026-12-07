@@ -1,9 +1,16 @@
 /**
- * An in-process memory server holding a small Topics board stored the way
- * the deployed board stores one: a board piece linking its input document,
+ * An in-process memory server holding a small Topics board in each of the two
+ * ways a board says which pieces are its Topics, over the same Topics.
+ *
+ * The standard board keeps a list: a board piece linking its input document,
  * a `names` map whose entries link either a piece or a document that only
  * links onward to one, and Topic input documents whose comments are partly
  * documents of their own and partly inline records.
+ *
+ * The other board keeps a collection: its input document holds `lastNumber`,
+ * its `board` output links a document that links the collection's handle
+ * document, and the table `topics` of the database that document names holds
+ * a row for each Topic, with its number and the reference of its piece.
  */
 
 import {
@@ -15,12 +22,14 @@ import {
   type SpaceSession,
 } from "@commonfabric/memory/v2/client";
 import type { MemorySpace, Signer } from "@commonfabric/memory/interface";
-import type { EntityDocument } from "@commonfabric/memory/v2";
+import type { EntityDocument, SqliteDbRef } from "@commonfabric/memory/v2";
 import { Server } from "@commonfabric/memory/v2/server";
+import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
 import { namesInstancesByDefault } from "@commonfabric/runner/instance-naming";
 import type { SessionFactory } from "@commonfabric/runner/storage/v2";
 
 import {
+  testAuthorizeSessionOpen,
   testSessionOpenAuthFactory,
   testSessionOpenServerOptions,
 } from "../../../../runtime/memory/test/v2-auth-test-helpers.ts";
@@ -28,6 +37,12 @@ import { type OpenedDocSource, sessionDocSource } from "./sync.ts";
 
 export const SPACE = "did:key:z6Mk-topics-tool-board";
 export const BOARD = "of:fid1:topics-board";
+
+/** The piece of the board that keeps a collection. */
+export const COLLECTION_BOARD = "of:fid1:collection-board";
+
+/** The input document of the board that keeps a collection. */
+export const COLLECTION_INPUT = "of:fid1:collection-input";
 
 /** A link as the server stores one. */
 export function link(id: string | undefined, path: string[] = []) {
@@ -90,6 +105,57 @@ export const BOARD_DOCS: Record<string, EntityDocument> = {
   },
 };
 
+/**
+ * The documents of the board that keeps a collection, less its handle
+ * document `handle`, which each server writes under an id of its own.
+ */
+function collectionDocs(handle: string): Record<string, EntityDocument> {
+  return {
+    [COLLECTION_BOARD]: {
+      value: {
+        title: "Topics",
+        board: link("of:fid1:collection-output"),
+      },
+      argument: link(COLLECTION_INPUT),
+    },
+    [COLLECTION_INPUT]: { value: { lastNumber: 2 } },
+    "of:fid1:collection-output": { value: link(handle) },
+  };
+}
+
+/**
+ * The reference of the piece `member` of `space` as a collection's
+ * `member_cf_link` column holds it: the absolute link the runtime stores a
+ * member under, which a lookup compares as a string. A test running the
+ * board pattern holds this to the reference the runtime stores.
+ */
+export function memberReference(member: string, space = SPACE): string {
+  return JSON.stringify({
+    "/": {
+      "link@1": { path: [], id: member, space, scope: "space" },
+    },
+  });
+}
+
+/** The collection of the board that keeps one, and what writes its rows. */
+export interface BoardCollection {
+  /** The collection's handle document. */
+  handle: string;
+
+  /**
+   * Adds a row for the member whose piece is `member`, holding `number`,
+   * and writes the handle document in the same commit, as the board's
+   * `addTopic` does.
+   */
+  add(member: string, number: number | null): Promise<void>;
+
+  /**
+   * Sets the number the row of `member` holds, and leaves the handle
+   * document as it is, as the collection's maintenance does.
+   */
+  fill(member: string, number: number): Promise<void>;
+}
+
 /** A memory server, a writer on it, and sources reading from it. */
 export interface BoardServer {
   /** Sets each document in one commit. */
@@ -103,6 +169,12 @@ export interface BoardServer {
 
   /** The server itself, for a runtime to run a pattern on. */
   server: Server;
+
+  /**
+   * The collection of the board whose piece is {@link COLLECTION_BOARD},
+   * which starts with a row for each of the standard board's two Topics.
+   */
+  collection: BoardCollection;
 
   /**
    * A source over a session of its own on `space`, the board's by default,
@@ -124,7 +196,8 @@ export interface BoardServer {
 }
 
 /**
- * Starts a server holding the standard board. `namesInstances` is the naming
+ * Starts a server holding the standard board, and the board that keeps a
+ * collection beside it. `namesInstances` is the naming
  * mode of the deployment the server stands in for, this build's default when
  * it is left out: the server's posture (INV-16), and the mode the sessions of
  * `write()`, `delete()`, `mount()` and `open()` declare. So the board's space
@@ -138,6 +211,13 @@ export async function boardServer(
   const server = new Server({
     store: new URL(`memory://topics-tool-${crypto.randomUUID()}`),
     ...testSessionOpenServerOptions,
+    // A runtime's signed open is admitted as the key that signed it, as a
+    // deployed server admits it, so the store admits the creator record that
+    // runtime writes on a piece it creates. The fixture's own unsigned opens
+    // keep the shared test principal.
+    authorizeSessionOpen: async (message, context) =>
+      await authorizeLoopbackSessionOpen(message, context) ??
+        testAuthorizeSessionOpen(),
     subscriptionRefreshDelayMs: 0,
     namesInstances: () => namesInstances,
   });
@@ -177,9 +257,64 @@ export async function boardServer(
     });
   };
   await write(BOARD_DOCS);
+  // The server keeps a collection's database in a file named for the space
+  // and the database, so each server names a database of its own.
+  const db: SqliteDbRef = {
+    id: `fid1:topics-collection-${crypto.randomUUID()}`,
+    tables: {
+      topics: {
+        type: "object",
+        properties: {
+          member_cf_link: { type: "string", sqlType: "text primary key" },
+          number: { type: "integer", sqlType: "integer" },
+        },
+      },
+    },
+  };
+  const handle = `of:${db.id}`;
+  let rev = 0;
+  const statement = async (
+    sql: string,
+    params: (string | number | null)[],
+    writesHandle: boolean,
+  ) => {
+    await writer.transact({
+      localSeq: ++localSeq,
+      reads: { confirmed: [], pending: [] },
+      operations: [
+        { op: "sqlite", db, sql, params },
+        ...(writesHandle
+          ? [{
+            op: "set" as const,
+            id: handle,
+            value: { value: { id: db.id, scope: "space", rev: ++rev } },
+          }]
+          : []),
+      ],
+    });
+  };
+  const collection: BoardCollection = {
+    handle,
+    add: (member, number) =>
+      statement(
+        "INSERT INTO topics (member_cf_link, number) VALUES (?, ?)",
+        [memberReference(member), number],
+        true,
+      ),
+    fill: (member, number) =>
+      statement(
+        "UPDATE topics SET number = ? WHERE member_cf_link = ?",
+        [number, memberReference(member)],
+        false,
+      ),
+  };
+  await write(collectionDocs(handle));
+  await collection.add("of:fid1:topic-piece-1", 1);
+  await collection.add("of:fid1:topic-piece-2", 2);
   return {
     mount: (space = SPACE) => mount({}, space),
     server,
+    collection,
     write,
     delete: remove,
     async open(space = SPACE) {

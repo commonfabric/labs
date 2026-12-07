@@ -1,66 +1,107 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
+import { toFileUrl } from "@std/path";
 
-import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+
 import { encodeMemoryBoundary } from "../v2.ts";
-import { ACL_ID_PATTERN, readAclHeads } from "../v2/acl-heads.ts";
+import { readAclHeads } from "../v2/acl-heads.ts";
+import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
 
-/** A synthetic document whose stored text is over the inline limit. */
-const largeDocument = (n: number) => ({
-  value: { label: `synthetic access document ${n} `.repeat(4) },
-});
+const SPACE = "did:key:z6MkAclHeadsSpace";
+const ALICE = "did:key:z6MkAclHeadsAlice";
+const BOB = "did:key:z6MkAclHeadsBob";
+const CAROL = "did:key:z6MkAclHeadsCarol";
+const ACL = `of:${SPACE}`;
 
-describe("readAclHeads", () => {
-  let engine: Engine;
+describe("acl-heads", () => {
+  describe("readAclHeads()", () => {
+    let path: string;
+    let engine: Engine;
+    let localSeq: number;
 
-  beforeEach(async () => {
-    engine = await open({ url: new URL("memory:acl-heads") });
-  });
-
-  afterEach(() => {
-    close(engine);
-  });
-
-  const write = (localSeq: number, id: string, value: unknown): void => {
-    applyCommit(engine, {
-      sessionId: "session:acl-heads",
-      commit: {
-        localSeq,
-        reads: { confirmed: [], pending: [] },
-        operations: [{ op: "set", id, value }],
-      } as never,
+    beforeEach(async () => {
+      path = await Deno.makeTempFile({ suffix: ".sqlite" });
+      engine = await open({ url: toFileUrl(path) });
+      localSeq = 1;
     });
-  };
 
-  it("reads the heads `LIKE` matches, whatever the case of the prefix, and no other", () => {
-    const ids = [
-      "of:did:key:synthetic-lower",
-      "OF:DID:key:synthetic-upper",
-      "Of:dId:key:synthetic-mixed",
-      "of:did;key:after-the-range",
-      "of:dic:key:before-the-range",
-      "of:didkey:no-separator",
-      "of:synthetic-other",
-    ];
-    ids.forEach((id, index) => write(index + 1, id, largeDocument(index)));
+    afterEach(async () => {
+      close(engine);
+      await Deno.remove(path);
+    });
 
-    const expected = engine.database.prepare(
-      `SELECT id FROM head
-       WHERE branch = '' AND scope_key = 'space' AND id LIKE ?
-       ORDER BY id`,
-    ).all<{ id: string }>(ACL_ID_PATTERN).map((row) => row.id);
-    expect(expected).toEqual([
-      "OF:DID:key:synthetic-upper",
-      "Of:dId:key:synthetic-mixed",
-      "of:did:key:synthetic-lower",
-    ]);
+    /** Sets each of `values` at its id, in one authored commit of alice's. */
+    const setAll = (values: Record<string, unknown>) =>
+      applyCommit(engine, {
+        sessionId: "session:alice",
+        space: SPACE,
+        principal: ALICE,
+        commit: {
+          localSeq: localSeq++,
+          reads: { confirmed: [], pending: [] },
+          operations: Object.entries(values).map(([id, value]) => ({
+            op: "set",
+            id,
+            value: { value },
+          })),
+        },
+      } as never);
 
-    const heads = readAclHeads(engine.database);
-    expect(heads.map((head) => head.id)).toEqual(expected);
-    for (const head of heads) {
-      const index = ids.indexOf(head.id);
-      expect(head.op).toBe("set");
-      expect(head.data).toBe(encodeMemoryBoundary(largeDocument(index)));
-    }
+    it("returns the ACL document's head, and none of a document whose id is the ACL document's in other letter case", () => {
+      setAll({
+        [ACL]: { [ALICE]: "OWNER" },
+        [ACL.toUpperCase()]: { deleted: { by: ALICE } },
+        "of:doc": { n: 1 },
+      });
+
+      expect(readAclHeads(engine.database).map((head) => head.id)).toEqual([
+        ACL,
+      ]);
+    });
+
+    it("returns as text a payload the store holds as a value object", () => {
+      const acl = { [ALICE]: "OWNER", [BOB]: "WRITE", [CAROL]: "READ" };
+      setAll({ [ACL]: acl });
+      expect(
+        engine.database.prepare(
+          `SELECT typeof(data) AS stored FROM revision WHERE id = ?`,
+        ).all<{ stored: string }>(ACL),
+      ).toEqual([{ stored: "integer" }]);
+
+      expect(readAclHeads(engine.database).map((head) => head.data)).toEqual([
+        encodeMemoryBoundary({ value: acl }),
+      ]);
+    });
+
+    it("bounds each table's search in its plan by the document id", () => {
+      // A plan line names the columns its search is bounded by. A search
+      // bounded by the branch alone visits every head the store holds.
+
+      setAll({ [ACL]: { [ALICE]: "OWNER" } });
+      const prepared: string[] = [];
+      const prepare = engine.database.prepare.bind(engine.database);
+      engine.database.prepare = (sql) => {
+        prepared.push(sql);
+        return prepare(sql);
+      };
+
+      readAclHeads(engine.database);
+
+      expect(prepared).toHaveLength(1);
+      const plan = prepare(`EXPLAIN QUERY PLAN ${prepared[0]}`).all<
+        { detail: string }
+      >();
+      expect(plan.length).toBeGreaterThan(0);
+      expect(
+        plan.map(({ detail }) => detail).filter((detail) =>
+          !/^SEARCH .*\bid[=>]\?/.test(detail)
+        ),
+      ).toEqual([]);
+    });
   });
 });

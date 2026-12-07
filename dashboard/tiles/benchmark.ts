@@ -2,11 +2,11 @@
  * Trends one scale-invariant index of benchmark performance per processor on
  * main. Each index changes by the geometric mean of the selected benchmark
  * changes between consecutive runs on that processor. The all benchmarks tile
- * selects every product benchmark. The key benchmarks tile selects
- * `topic board/journey` and `topic board scale/100`. Each selected benchmark
- * carries the same weight regardless of size. `deno bench` samples each benchmark
- * to a fixed time budget, so a performance change moves the per-operation times
- * without materially changing the run's wall-clock time.
+ * selects every product benchmark. The key benchmarks tile selects the ones
+ * `KEY_BENCHMARKS` names. Each selected benchmark carries the same weight
+ * regardless of size. `deno bench` samples each benchmark to a fixed time
+ * budget, so a performance change moves the per-operation times without
+ * materially changing the run's wall-clock time.
  *
  * Each processor has its own colored line, and the headline shows the largest
  * established trend among processors measured in the last twelve hours.
@@ -1501,14 +1501,14 @@ function startBenchmarkRefresh(
 // Whether the drill-down's last refresh already covers the runs this list names.
 // The refresh records which runs it sampled, and only a successful run in a new
 // time bucket changes that set, so an unchanged set means there is no artifact to
-// fetch and no reason to redo the work.
+// fetch and no reason to redo the work. With no refresh recorded, the runs read
+// as undefined, which matches no list.
 function benchmarkRefreshCovers(runs: Run[], now: number): boolean {
-  const refresh = benchmarkStore.refresh;
-  if (!refresh) return false;
   const chosen = sampleBenchmarkRuns(runs, now - SPARK_DAYS * 86_400_000).map((
     run,
   ) => ({ runId: run.id, runAttempt: run.run_attempt ?? 1 }));
-  return JSON.stringify(refresh.runs) === JSON.stringify(chosen);
+  return JSON.stringify(benchmarkStore.refresh?.runs) ===
+    JSON.stringify(chosen);
 }
 
 function benchmarkSnapshotIsFresh(now = Date.now()): boolean {
@@ -1699,7 +1699,7 @@ export const benchmark: Tile = {
   ] satisfies Route[],
 };
 
-/** Topic board journey and 100-topic load measurements. */
+/** The measurements `KEY_BENCHMARKS` names. */
 export const keyBenchmarks: Tile = makeBenchmarkTile(KEY_SELECTION);
 
 export async function benchmarkHistoryResponse(

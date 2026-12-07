@@ -211,6 +211,10 @@ export const REQUEST_DISPOSITIONS = {
     kind: "no-cell-value",
     why: "the URL a space's host serves a blob at",
   },
+  [RequestType.FetchToolshed]: {
+    kind: "no-cell-value",
+    why: "what a toolshed service returned for what the host sent it",
+  },
   [RequestType.SpaceHistoryList]: {
     kind: "no-cell-value",
     why: "a space's commit log: seqs, times and counts, and no document",
@@ -256,6 +260,32 @@ export const REQUEST_DISPOSITIONS = {
   [RequestType.SpaceRemoveAclEntry]: {
     kind: "ungated",
     why: "a space's access list after a change",
+  },
+  [RequestType.SocialSpaceDescribe]: {
+    kind: "no-cell-value",
+    why: "the kind a space declares, or why it is no social space",
+  },
+  [RequestType.SocialSpaceOffer]: {
+    kind: "ungated",
+    why: "what came of an offer; the step that failed can carry the reason " +
+      "a handler refused it, which can quote a value, as an error report's " +
+      "message can",
+  },
+  [RequestType.SocialSpaceRemove]: write,
+  [RequestType.SocialSpaceInvite]: {
+    kind: "no-cell-value",
+    why: "an invitation link the worker made, or why it made none",
+  },
+  [RequestType.SpaceInvitePreview]: {
+    kind: "no-cell-value",
+    why: "what an invitation's issuer says of it, which the invitation " +
+      "service holds outside every space",
+  },
+  [RequestType.SpaceInviteJoin]: {
+    kind: "ungated",
+    why: "the space an invitation admitted the user to, and what joining it " +
+      "decided; a registration that failed carries the reason a handler " +
+      "refused it, which can quote a value, as an error report's message can",
   },
   [RequestType.VDomMount]: { kind: "rendered" },
   [RequestType.VDomUnmount]: { kind: "rendered" },

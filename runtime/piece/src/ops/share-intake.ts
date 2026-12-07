@@ -99,12 +99,10 @@ const retainedSchema = {
   items: inboxPieceLinkSchema,
 } as const;
 
-// Every field of every row, as stored, so that a malformed field reaches the
-// vetting rather than being projected away.
-const offersSchema = {
-  type: "array",
-  items: { type: "object", additionalProperties: true },
-} as const;
+// Every row, as stored, so that a malformed field reaches the vetting rather
+// than being projected away, and a row that is not a record is passed over
+// rather than failing the list, which would hide every other row.
+const offersSchema = { type: "array", items: true } as const;
 
 const catalogSchema = {
   type: "object",
@@ -215,6 +213,8 @@ export function startShareIntakeOf(
  *
  * Each row of an inbox is decided by its whole content, so a row naming
  * another offer's sender and `id` decides nothing about that offer. A row
+ * that is not a record is passed over, unlogged, and decides nothing about
+ * the rows around it. A row
  * refused for something in the row itself (its envelope, its `kind` or its
  * `host`) or for the kind its space declares, which never changes, is decided
  * for the life of the instance, and so is one Home handled once sent, or
@@ -1062,16 +1062,13 @@ export class ShareIntake {
     const admitted = result.status === "registered" ||
       (result.status === "conflict" && result.registration === "registered");
     if (admitted && room !== undefined) {
-      const accept = this.#home.key("chatManager").key("accept");
-      if (accept.getRaw() !== undefined) {
-        try {
-          sendEvent(accept, { room, keepArchived: true });
-        } catch (error) {
-          logger.warn("accept-failed", () => [
-            `Sending the chat manager the offer ${receipt}:`,
-            error,
-          ]);
-        }
+      try {
+        acceptRoom(this.#home, room, { keepArchived: true });
+      } catch (error) {
+        logger.warn("accept-failed", () => [
+          `Sending the chat manager the offer ${receipt}:`,
+          error,
+        ]);
       }
     }
     if (result.status !== "conflict") return;
@@ -1103,6 +1100,28 @@ export class ShareIntake {
       (acl) => isWriter(acl?.[offer.from]) ? undefined : "sender-not-member",
     );
   }
+}
+
+/**
+ * Has the chat manager of `home`, a Home result, accept `room`, a vetted room
+ * Home has registered, so that the manager records the room as an acceptance
+ * from the room itself would. With `keepArchived`, an entry the person
+ * archived stays archived, as for a room offered to them; without it, the
+ * acceptance restores such an entry, as for a room the person chose to join.
+ * Returns whether the event was sent, which it is not for a Home whose chat
+ * manager has no `accept`.
+ *
+ * @throws When the event cannot be sent.
+ */
+export function acceptRoom(
+  home: Cell<unknown>,
+  room: Cell<unknown>,
+  { keepArchived }: { keepArchived: boolean },
+): boolean {
+  const accept = home.key("chatManager").key("accept");
+  if (accept.getRaw() === undefined) return false;
+  sendEvent(accept, { room, keepArchived });
+  return true;
 }
 
 /**

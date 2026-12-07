@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { assert } from "@std/assert";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
-import { cellRuntime, type MemorySpace, Runtime } from "@commonfabric/runner";
+import {
+  ACLManager,
+  cellRuntime,
+  type MemorySpace,
+  Runtime,
+} from "@commonfabric/runner";
 import {
   createAclServer,
   genesisAcl,
@@ -32,6 +36,12 @@ import {
   saveRegistration,
 } from "@/routes/ingest/ingest.utils.ts";
 import { linkRefPayloadToString } from "@commonfabric/runner/shared";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   getMailboxChannels,
   type MailboxLookup,
@@ -215,7 +225,7 @@ describe("ingest-channels control plane", () => {
       ok(first).id,
     );
     const ingest = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       ok(first).id,
       tokenOf(first),
@@ -223,6 +233,72 @@ describe("ingest-channels control plane", () => {
     );
     expect(ingest.status).toBe(200);
     expect(stored).not.toBeNull();
+  });
+
+  it("refuses a channel's writes once its owner no longer owns the space", async () => {
+    const minted = await mint(alice, "req-demoted");
+    const write = () =>
+      processIngest(
+        deps,
+        operator.did(),
+        ok(minted).id,
+        tokenOf(minted),
+        JSON.stringify({ partition: "2026-08-04", records: [{ x: 1 }] }),
+      );
+    expect((await write()).status).toBe(200);
+
+    // Alice hands the space to another owner and keeps a read grant.
+    const alices = TestStorageManager.overServer({ as: alice }, factory);
+    const asAlice = new Runtime({
+      apiUrl: new URL("https://ic-test.invalid"),
+      storageManager: alices,
+    });
+    const acl = new ACLManager(asAlice, space as MemorySpace);
+    await acl.set(mallory.did(), "OWNER");
+    await acl.set(alice.did(), "READ");
+    await asAlice.dispose();
+    await alices.close();
+
+    const refused = await write();
+    expect(refused.status).toBe(403);
+    expect(refused.body).toEqual({
+      error: "Channel owner no longer owns its space — re-pair this device",
+    });
+  });
+
+  it("returns 502, not a refusal to re-pair, when the deployment can no longer write a channel's space", async () => {
+    const minted = await mint(alice, "req-unwritable");
+
+    // An operator the space grants nothing.
+    const result = await processIngest(
+      { ...deps, operatorDid: mallory.did() },
+      operator.did(),
+      ok(minted).id,
+      tokenOf(minted),
+      JSON.stringify({ partition: "2026-08-04", records: [{ x: 1 }] }),
+    );
+
+    expect(result).toEqual({
+      status: 502,
+      body: { error: "Failed to process request" },
+    });
+  });
+
+  it("returns 502, not a refusal to re-pair, when the space's ACL cannot be read", async () => {
+    const minted = await mint(alice, "req-unreadable");
+
+    const result = await processIngest(
+      { ...deps, readAcl: () => Promise.reject(new Error("disk unavailable")) },
+      operator.did(),
+      ok(minted).id,
+      tokenOf(minted),
+      JSON.stringify({ partition: "2026-08-04", records: [{ x: 1 }] }),
+    );
+
+    expect(result).toEqual({
+      status: 502,
+      body: { error: "Failed to process request" },
+    });
   });
 
   it("refuses to re-mint under a different causePrefix", async () => {
@@ -599,9 +675,8 @@ describe("ingest-channels control plane", () => {
   });
 
   it("rejects an installId that could impersonate an integration audience", async () => {
-    // `did:web:commonfabric.org#oauth2` and `#plaid` are the token-less
-    // integration audiences; the segment charset is what keeps a minted
-    // audience out of that namespace.
+    // `did:web:commonfabric.org#oauth2` is the token-less integration audience;
+    // the segment charset is what keeps a minted audience out of its namespace.
 
     const res = await mint(alice, "req-c", {
       installId: "did:web:commonfabric.org#oauth2",
@@ -626,7 +701,7 @@ describe("ingest-channels control plane", () => {
       records: [{ x: 1 }],
     });
     const withNew = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(rotated),
@@ -638,7 +713,7 @@ describe("ingest-channels control plane", () => {
     // so it gets an actionable "re-pair" instead of a blank refusal. A merely
     // wrong token still gets the equalized 401 — asserted below.
     const withOld = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -670,7 +745,7 @@ describe("ingest-channels control plane", () => {
 
     // Alice's token still works — Mallory changed nothing.
     const still = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -703,7 +778,7 @@ describe("ingest-channels control plane", () => {
     expect(rev.status).toBe(403);
 
     const still = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -760,7 +835,7 @@ describe("ingest-channels control plane", () => {
     expect(revoked.status).toBe(200);
 
     const after = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -847,7 +922,7 @@ describe("ingest-channels control plane", () => {
     expect(reminted.status).toBe(200);
 
     const post = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(reminted),
@@ -877,7 +952,7 @@ describe("ingest-channels control plane", () => {
       records: [{ x: 1 }],
     });
     const stale = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -889,7 +964,7 @@ describe("ingest-channels control plane", () => {
     // A merely WRONG token still gets the equalized 401 — the 403 is
     // proof-of-possession of the superseded secret, not a channel oracle.
     const wrong = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       "ingsec_notarealtokenatall",
@@ -898,7 +973,7 @@ describe("ingest-channels control plane", () => {
     expect(wrong.status).toBe(401);
 
     // And an empty token must not match the dummy hash into a 403.
-    const empty = await processIngest(runtime, operator.did(), id, "", body);
+    const empty = await processIngest(deps, operator.did(), id, "", body);
     expect(empty.status).toBe(401);
   });
 
@@ -925,7 +1000,7 @@ describe("ingest-channels control plane", () => {
 
     // Alice's device keeps working.
     const post = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       ok(first).id,
       tokenOf(first),
@@ -975,7 +1050,7 @@ describe("ingest-channels control plane", () => {
 
     // And the new owner's token actually works.
     const post = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(taken),
@@ -1057,7 +1132,7 @@ describe("ingest-channels control plane", () => {
     expect(stored?.enabled).toBe(true);
     expect(
       (await processIngest(
-        runtime,
+        deps,
         operator.did(),
         id,
         tokenOf(second),
@@ -1099,7 +1174,7 @@ describe("ingest-channels control plane", () => {
       records: [{ x: 1 }],
     });
     const stale = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),
@@ -1111,7 +1186,7 @@ describe("ingest-channels control plane", () => {
     // The new token works, and a wrong token still gets the equalized 401.
     expect(
       (await processIngest(
-        runtime,
+        deps,
         operator.did(),
         id,
         tokenOf(reminted),
@@ -1120,7 +1195,7 @@ describe("ingest-channels control plane", () => {
     ).toBe(200);
     expect(
       (await processIngest(
-        runtime,
+        deps,
         operator.did(),
         id,
         "ingsec_nope",
@@ -1335,13 +1410,16 @@ describe("ingest-channels control plane", () => {
       expect(res.status).toBe(502);
     });
 
-    it("mint -> fails closed as a denial, not an admit", async () => {
+    it("mint -> 502, minting nothing", async () => {
       const res = await processMint(brokenDeps(), alice.did(), {
         space,
         installId: "phone-1",
         requestId: "req-b1",
       });
-      expect(res.status).toBe(403);
+      expect(res).toEqual({
+        status: 502,
+        body: { error: "Storage failure" },
+      });
     });
 
     it("list -> 502", async () => {
@@ -1483,7 +1561,7 @@ describe("ingest-channels control plane", () => {
     expect(stored?.revoked).toBeUndefined();
     expect(
       (await processIngest(
-        runtime,
+        deps,
         operator.did(),
         id,
         tokenOf(second),
@@ -2024,7 +2102,7 @@ describe("ingest-channels control plane", () => {
         200,
       );
       const after = await processIngest(
-        runtime,
+        deps,
         operator.did(),
         id,
         tokenOf(minted),
@@ -2061,7 +2139,7 @@ describe("ingest-channels control plane", () => {
 
     // Alice's device still works and she still owns it.
     const post = await processIngest(
-      runtime,
+      deps,
       operator.did(),
       id,
       tokenOf(first),

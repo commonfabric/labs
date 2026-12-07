@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 import { toFileUrl } from "@std/path";
@@ -8,6 +7,12 @@ import {
   encodeMemoryBoundary,
 } from "@commonfabric/memory/v2";
 import { applyCommit, close, open } from "@commonfabric/memory/v2/engine";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { openSpace, type SpaceDb, type StoredCommitCells } from "../db.ts";
 

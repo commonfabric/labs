@@ -7,10 +7,8 @@
  * sessions share the harness's space, where the manager lives: the starter,
  * who creates a group room, and a member, named in it, who joins it under a
  * profile in a space that admits the member alone. Each user reads the
- * members from an instance of their own, and the room's deprecated
- * `participantPrincipals` and `participantEntries` as the same members in the
- * shapes clients read before, and once every runtime has caught up, none of
- * them commits anything more.
+ * members from an instance of their own, and once every runtime has caught up,
+ * none of them commits anything more.
  *
  * Kept apart from `fabrichat-spaces-multi-runtime.test.ts`, whose test
  * selection record names that file's whole `describe()`, so that a lane
@@ -19,10 +17,15 @@
  * No toolshed or browser required (Deno workers + in-process storage server).
  */
 
-import { afterAll, beforeAll, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import type { JSONSchema } from "@commonfabric/api";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import {
   MultiRuntimeHarness,
   type MultiRuntimeSession,
@@ -39,11 +42,6 @@ const ROOT_PATH = join(import.meta.dirname!, "..");
 
 // Where a client that draws natively reads the room's members.
 const MEMBERS = ["$VIEWS", "room", "members"];
-
-// Where a client that draws natively reads the deprecated principals, and the
-// entries pairing each member's profile with their principal.
-const PRINCIPALS = ["$VIEWS", "room", "participantPrincipals"];
-const ENTRIES = ["$VIEWS", "room", "participantEntries"];
 
 // How a client that demands the members as a plain array, with no scope, asks
 // for them.
@@ -156,27 +154,11 @@ describe("fabrichat room members across runtimes", () => {
       ).toEqual(order);
     }
 
-    // The deprecated principals are the members', for every reader, and the
-    // entries the member profiles the reader reads as theirs.
-    for (const session of [starter, member]) {
-      expect(await session.read(PRINCIPALS, { piece: room })).toEqual(order);
-    }
-    expect(await member.read([...ENTRIES, "length"], { piece: room }))
-      .toBe(1);
-    expect(await member.read([...ENTRIES, 0, "principal"], { piece: room }))
-      .toBe(member.identity.did());
-    expect(await member.link([...ENTRIES, 0, "profile"], { piece: room }))
-      .toEqual(await member.link(["participants", 1], { piece: room }));
-    expect(await starter.read([...ENTRIES, "length"], { piece: room }))
-      .toBe(SERVER_EXECUTION ? 1 : 0);
-
     // Each user reads an instance of their own: one instance for every
     // reader is a document the readers' runtimes hold differently, and
     // access is the principal's, so every session of one user shares theirs.
-    for (const path of [MEMBERS, PRINCIPALS, ENTRIES]) {
-      expect(await starter.link(path, { piece: room }))
-        .toMatchObject({ scope: "user" });
-    }
+    expect(await starter.link(MEMBERS, { piece: room }))
+      .toMatchObject({ scope: "user" });
 
     // A whole settle of every runtime and the server, with nothing left to
     // happen, admits no commit. Each document written is named with the

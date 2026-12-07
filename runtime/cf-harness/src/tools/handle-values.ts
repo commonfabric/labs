@@ -26,12 +26,10 @@
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import {
-  cfcObservationFitsCeiling,
-  type IFCLabel,
-} from "@commonfabric/runner/cfc";
+import type { IFCLabel } from "@commonfabric/runner/cfc";
 import { parseLLMFriendlyLink } from "@commonfabric/runner/shared";
 
+import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
 import {
   handleRefAddressKey,
   resolveHandleRef,
@@ -57,7 +55,10 @@ export type ReturnReferentResolution =
 /** The part of the tool context a handle resolution reads. */
 export type HandleValueResolutionContext = Pick<
   HarnessToolContext,
-  "getFabricSession" | "handleTable" | "cfcReadMaxConfidentiality"
+  | "getFabricSession"
+  | "handleTable"
+  | "cfcReadMaxConfidentiality"
+  | "cfcReadCaveatKinds"
 >;
 
 /**
@@ -239,7 +240,9 @@ export const resolveHandleValue = async (
 export const resolveReturnReferent = (
   context: Pick<
     HandleValueResolutionContext,
-    "handleTable" | "cfcReadMaxConfidentiality"
+    | "handleTable"
+    | "cfcReadMaxConfidentiality"
+    | "cfcReadCaveatKinds"
   >,
   handle: string,
   label: string,
@@ -263,12 +266,14 @@ export const resolveReturnReferent = (
           .value}`,
     };
   }
-  // The child that found the value labeled it; a run whose ceiling it is
-  // above may not observe it, and so may not send it anywhere either.
+  // The child that found the value labeled it; a run whose ceiling and
+  // observation policy do not admit that label may not observe it, and so may
+  // not send it anywhere either. An admitted value goes out with its label.
   if (
-    !cfcObservationFitsCeiling(
+    !cfcObservationFitsBound(
       referent.label.confidentiality ?? [],
       context.cfcReadMaxConfidentiality,
+      context,
     )
   ) {
     return {

@@ -9,20 +9,22 @@ books; use disposable demonstration data rather than private reading history.
 Closing this gap is gated on server-side execution and reader authorization.
 
 This pair demonstrates a personal reading shelf and a recommendation invitation.
-Start with `library.tsx`. Its agent uses the reader's Loom context to suggest
-books they may have read and authors they may like. The shelf also accepts
-manual books and authors. These are suggestions to review, not verified reading
-history.
+Start with `library/main.tsx`, the shelf. Its agent uses the reader's Loom
+context to suggest books they may have read and authors they may like. The shelf
+also accepts manual books and authors. These are suggestions to review, not
+verified reading history.
 
 The shelf composes `shared-invitation.tsx`; both live in the same dedicated
-space. `main.tsx` remains an independent invitation entrypoint for pieces that
+space. `invitation.tsx` remains an independent invitation entry for pieces that
 use it. **Ask for recommendations** makes the invitation and its sharing
 controls available. The native sharing dialog previews the exact shelf snapshot
 and its destination. Confirming publishes that copy to the invitation's shared
-library slot; the personal shelf remains a separate `PerUser` value. Grant each
-visitor WRITE in the space's Access panel so their private state and agent
-requests can run. Because WRITE covers the whole space, use disposable demo
-data. Another member with WRITE can replace the published library slot directly.
+library slot; the personal shelf remains a separate `PerUser` value, and its
+books and authors are shown on a `cf-shelf`, which renders only what its viewer
+alone can read. Grant each visitor WRITE in the space's Access panel so their
+private state and agent requests can run. Because WRITE covers the whole space,
+use disposable demo data. Another member with WRITE can replace the published
+library slot directly.
 
 The invitation shows a few favorite authors and a collapsed list of the
 originator's books. The visitor's agent proposes books from that visitor's Loom
@@ -42,10 +44,10 @@ its sender and the originator.
 
 For a two-person demonstration:
 
-1. In a dedicated demo space, open `library.tsx`, add a book and favorite author
-   or run its agent, and click **Ask for recommendations**. Confirm the native
-   snapshot preview, then click **Open recommendation invitation**. The shelf
-   and invitation stay in that space.
+1. In a dedicated demo space, open `library/main.tsx`, add a book and favorite
+   author or run its agent, and click **Ask for recommendations**. Confirm the
+   native snapshot preview, then click **Open recommendation invitation**. The
+   shelf and invitation stay in that space.
 2. In the invitation's Access panel, grant the visitor WRITE and share the
    invitation link. The visitor opens that link under their own identity and
    sees the collapsed shelf and favorite authors.
@@ -144,7 +146,7 @@ selection changes without a live model:
 ```bash
 deno task cf test \
   patterns/apps/recommend-a-book/library.test.tsx \
-  patterns/apps/recommend-a-book/main.test.tsx \
+  patterns/apps/recommend-a-book/invitation.test.tsx \
   patterns/apps/recommend-a-book/shared-invitation.test.tsx \
   patterns/apps/recommend-a-book/views.test.tsx \
   --cfc-enforcement-mode enforce-strict --cfc-flow-labels persist

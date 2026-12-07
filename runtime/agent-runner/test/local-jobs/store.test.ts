@@ -1,12 +1,16 @@
+import type { BrowsingScopeRecord } from "@commonfabric/cf-harness/browsing/scope-record";
+import { normalizeClause } from "@commonfabric/runner/cfc";
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { spy } from "@std/testing/mock";
 import { Database } from "@db/sqlite";
 import { fromFileUrl, join } from "@std/path";
 
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
+  BROWSING_MAX_SCOPES,
+  BROWSING_SCOPE_MAX_LENGTH,
   type LocalJob,
   type LocalJobEvent,
   type LocalJobRequest,
@@ -20,11 +24,26 @@ const request = (task = "Name a moon of Saturn."): LocalJobRequest => ({
   resultSchema: { type: "object", properties: { answer: { type: "string" } } },
 });
 
+const PERSON = "did:key:zPerson";
+
+/** What a job whose browser host keeps sessions declares. */
+const SESSIONS = { browserHost: { sessions: true } };
+
+/** The SHA-256 of `text`, in hex, as an intent's prompt digest is. */
+const digestOf = async (text: string): Promise<string> =>
+  Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+    ),
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+
 /** Helper for tests, which narrows an enqueue to the job it added. */
 const added = (
   result: ReturnType<LocalJobStore["enqueue"]>,
 ): { job: LocalJob; created: boolean } => {
   if ("conflict" in result) throw new Error(result.conflict);
+  if ("refusal" in result) throw new Error(result.refusal.error);
   return result;
 };
 
@@ -275,6 +294,509 @@ describe("local-jobs/store", () => {
         });
         store.claimNext();
         expect(store.takeMessages("job-2", 1)).toEqual(["B"]);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("mints an intent over a job's task when its context carries a direct command, and none without one", async () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "commanded", {
+          ...request(),
+          ...SESSIONS,
+          context: { directCommand: { person: PERSON } },
+        });
+        store.enqueue("cfs:weaver", "ask", "plain", request());
+
+        const intent = store.get("job-1")?.authorizedBy ?? "";
+        expect(intent).toMatch(/^intent_[0-9a-f]{24}$/);
+        expect(store.intent(intent)).toEqual({
+          id: intent,
+          person: PERSON,
+          promptDigest: await digestOf(request().task),
+          mintedAt: expect.any(String),
+        });
+        expect(store.get("job-2")?.authorizedBy).toBeUndefined();
+        expect(() =>
+          store.enqueue("cfs:weaver", "ask", "malformed", {
+            ...request(),
+            ...SESSIONS,
+            context: { directCommand: { person: "alice" }, person: PERSON },
+          })
+        ).toThrow("names no person");
+        expect(() =>
+          store.enqueue("cfs:weaver", "ask", "mismatched", {
+            ...request(),
+            ...SESSIONS,
+            context: {
+              directCommand: { person: PERSON },
+              person: "did:key:zSomeoneElse",
+            },
+          })
+        ).toThrow("names another person");
+        expect(store.list(10)).toHaveLength(2);
+      } finally {
+        store.close();
+      }
+    });
+
+    describe("openBrowsingScope()", () => {
+      const shop = { name: "site-1", site: "https://shop.example" };
+      const bank = { name: "site-2", site: "https://bank.example" };
+
+      /** Opens a scope that no job holds already, and hands it to `use`. */
+      const holding = <T>(
+        store: LocalJobStore,
+        scope: string,
+        use: (record: BrowsingScopeRecord) => T,
+        person = PERSON,
+      ): T => {
+        using record = store.openBrowsingScope(person, scope);
+        return use(record);
+      };
+
+      it("keeps each person's scopes for their later jobs: the open sessions, and labels that only grow", () => {
+        const store = openStore();
+        try {
+          holding(store, "want-1", (record) => {
+            record.join("site-1", ["early"]);
+            record.opened(shop);
+            record.opened(bank);
+            record.join("site-1", [{ anyOf: ["b", "a"] }, "c"]);
+            record.join("site-2", ["e"]);
+            record.join("web-1", ["f"]);
+            record.join(undefined, ["d"]);
+            record.closed("site-2");
+            record.join("site-2", ["g"]);
+          });
+          holding(store, "want-1", (record) => {
+            record.join("site-1", [{ anyOf: ["a", "b"] }]);
+
+            expect(record.sessions()).toEqual([shop]);
+            expect(record.labelOf("site-1")).toEqual([
+              "early",
+              normalizeClause({ anyOf: ["a", "b"] }),
+              "c",
+            ]);
+            expect(record.labelOf(undefined)).toEqual(["d"]);
+            expect(record.labelOf("site-2")).toEqual([]);
+            expect(record.labelOf("web-1")).toEqual([]);
+          });
+          for (
+            const [scope, person] of [
+              ["want-2", PERSON],
+              ["want-1", "did:key:zSomeoneElse"],
+            ]
+          ) {
+            holding(store, scope, (record) => {
+              expect(record.sessions()).toEqual([]);
+              expect(record.labelOf(undefined)).toEqual([]);
+            }, person);
+          }
+        } finally {
+          store.close();
+        }
+      });
+
+      it("is shared by the jobs that hold it at once, with the labels of the sessions any of them closed, until the last lets go", () => {
+        const store = openStore();
+        try {
+          const second = store.openBrowsingScope(PERSON, "want-1");
+          holding(store, "want-1", (first) => {
+            first.opened(shop);
+            first.join("site-1", ["a"]);
+            first.closed("site-1");
+          });
+
+          expect(second.labelOf("site-1")).toEqual(["a"]);
+          expect(second.sessions()).toEqual([]);
+          second[Symbol.dispose]();
+          holding(store, "want-1", (third) => {
+            expect(third.labelOf("site-1")).toEqual([]);
+          });
+        } finally {
+          store.close();
+        }
+      });
+
+      it("keeps nothing of a scope that has grown too long, and leaves the jobs that hold it as they were", () => {
+        const store = openStore();
+        try {
+          const record = store.openBrowsingScope(PERSON, "want-1");
+          record.opened(shop);
+          record.join("site-1", ["a"]);
+          record.join(undefined, ["x".repeat(BROWSING_SCOPE_MAX_LENGTH)]);
+          record.closed("site-1");
+          record.opened(bank);
+
+          expect(record.sessions()).toEqual([bank]);
+          expect(record.labelOf("site-1")).toEqual(["a"]);
+          expect(record.labelOf(undefined)).toHaveLength(1);
+          record[Symbol.dispose]();
+          record.join(undefined, ["late"]);
+          holding(store, "want-1", (again) => {
+            expect(again.sessions()).toEqual([]);
+            expect(again.labelOf(undefined)).toEqual([]);
+            again.opened(shop);
+          });
+          holding(store, "want-1", (again) => {
+            expect(again.sessions()).toEqual([shop]);
+          });
+        } finally {
+          store.close();
+        }
+      });
+
+      it("keeps a scope again once what made it too long has closed", () => {
+        const store = openStore();
+        try {
+          holding(store, "want-1", (record) => {
+            record.opened(shop);
+            record.opened(bank);
+            record.join("site-2", ["x".repeat(BROWSING_SCOPE_MAX_LENGTH)]);
+            record.closed("site-2");
+          });
+          holding(store, "want-1", (record) => {
+            expect(record.sessions()).toEqual([shop]);
+            expect(record.labelOf("site-2")).toEqual([]);
+          });
+        } finally {
+          store.close();
+        }
+      });
+
+      it("keeps the scopes last written, those with an open session first", () => {
+        const store = openStore();
+        const sessionsOf = (scope: string) =>
+          holding(store, scope, (record) => record.sessions().length);
+        const labelOf = (scope: string) =>
+          holding(store, scope, (record) => record.labelOf(undefined).length);
+        try {
+          for (let index = 0; index < BROWSING_MAX_SCOPES - 1; index += 1) {
+            holding(store, `want-${index}`, (record) => record.opened(shop));
+          }
+          holding(store, "empty-0", (record) => record.join(undefined, ["a"]));
+          holding(store, "want-0", (record) => record.join("site-1", ["a"]));
+          const before = labelOf("empty-0");
+          holding(store, "empty-1", (record) => record.join(undefined, ["a"]));
+
+          expect(before).toBe(1);
+          expect(labelOf("empty-0")).toBe(0);
+          expect(labelOf("empty-1")).toBe(1);
+          expect(sessionsOf("want-1")).toBe(1);
+          holding(store, "want-new", (record) => record.opened(shop));
+          holding(store, "want-newer", (record) => record.opened(shop));
+          expect(labelOf("empty-1")).toBe(0);
+          expect(sessionsOf("want-0")).toBe(1);
+          expect(sessionsOf("want-1")).toBe(0);
+          expect(sessionsOf("want-2")).toBe(1);
+          holding(
+            store,
+            "theirs",
+            (record) => record.opened(shop),
+            "did:key:z",
+          );
+          expect(sessionsOf("want-2")).toBe(1);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("drops no scope that a job holds, and writes nothing for one that has not changed", async () => {
+        const dir = await Deno.makeTempDir({ prefix: "local-jobs-store-" });
+        const path = join(dir, "jobs.sqlite");
+        const store = LocalJobStore.open(path);
+        const database = new Database(path);
+        const rows = () =>
+          (database.prepare("SELECT scope FROM browsing_scopes").all() as {
+            scope: string;
+          }[]).map(({ scope }) => scope);
+        const written = () =>
+          database.prepare("SELECT max(used) AS used FROM browsing_scopes")
+            .get();
+        try {
+          const held = store.openBrowsingScope(PERSON, "want-held");
+          held.opened(shop);
+          const before = written();
+          held.join("web-1", ["a"]);
+          const unchanged = written();
+          for (let index = 0; index < BROWSING_MAX_SCOPES; index += 1) {
+            holding(store, `want-${index}`, (record) => record.opened(shop));
+          }
+          const holdingIt = rows();
+          held[Symbol.dispose]();
+          holding(store, "want-new", (record) => record.opened(shop));
+
+          expect(unchanged).toEqual(before);
+          expect(holdingIt).toContain("want-held");
+          expect(rows()).not.toContain("want-held");
+          expect(rows()).toHaveLength(BROWSING_MAX_SCOPES);
+        } finally {
+          database.close();
+          store.close();
+          await Deno.remove(dir, { recursive: true });
+        }
+      });
+
+      it("writes what a write that failed left out with the next", async () => {
+        const dir = await Deno.makeTempDir({ prefix: "local-jobs-store-" });
+        const path = join(dir, "jobs.sqlite");
+        const store = LocalJobStore.open(path);
+        const database = new Database(path);
+        try {
+          holding(store, "want-1", (record) => {
+            record.opened(shop);
+            database.exec(
+              "CREATE TRIGGER failing BEFORE INSERT ON browsing_scopes BEGIN SELECT RAISE(ABORT, 'full'); END",
+            );
+            expect(() => record.join("site-1", ["a"])).toThrow("full");
+            database.exec("DROP TRIGGER failing");
+            record.join("site-1", ["a"]);
+          });
+          holding(store, "want-1", (record) => {
+            expect(record.labelOf("site-1")).toEqual(["a"]);
+          });
+        } finally {
+          database.close();
+          store.close();
+          await Deno.remove(dir, { recursive: true });
+        }
+      });
+    });
+
+    it("keeps that a job browses, and says nothing of one that does not", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "browses", request());
+        store.enqueue("cfs:weaver", "ask", "ordinary", request());
+
+        store.recordBrowses("job-1");
+
+        expect(store.get("job-1")?.browses).toBe(true);
+        expect(store.get("job-2")).not.toHaveProperty("browses");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("gives a follow-up job the intent minted over the message that opened it, and neither the earlier task's command nor its grant", async () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "initial", {
+          ...request(),
+          ...SESSIONS,
+          context: {
+            directCommand: { person: PERSON },
+            standingGrants: [{ want: "want-1", text: "reorder socks" }],
+            person: PERSON,
+          },
+        });
+        store.claimNext();
+        const accepted = store.acceptMessage("job-1", {
+          ...body("A"),
+          directCommand: { person: PERSON },
+        });
+        store.finish("job-1", { state: "completed", recordedRun: true });
+
+        const followUp = store.get("job-2");
+        const intent = followUp?.authorizedBy ?? "";
+        expect(intent).not.toBe(store.get("job-1")?.authorizedBy);
+        expect(accepted).toMatchObject({ message: { authorizedBy: intent } });
+        expect(store.intent(intent)?.promptDigest).toBe(await digestOf("A"));
+        expect(followUp?.request.context).toEqual({ person: PERSON });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("opens a follow-up job for the same person with no intent from a message without a direct command", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "initial", {
+          ...request(),
+          ...SESSIONS,
+          context: { directCommand: { person: PERSON } },
+        });
+        store.claimNext();
+        accept(store, "job-1", "A");
+        store.finish("job-1", { state: "completed", recordedRun: true });
+
+        expect(store.get("job-1")?.authorizedBy).toBeDefined();
+        expect(store.get("job-2")?.authorizedBy).toBeUndefined();
+        expect(store.get("job-2")?.request.context).toEqual({ person: PERSON });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("refuses a message whose direct command names someone other than the job's person, recording nothing under its key, and takes one for a job that names nobody", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "theirs", {
+          ...request(),
+          ...SESSIONS,
+          context: { person: PERSON },
+        });
+        store.enqueue("cfs:weaver", "ask", "nobodys", request());
+        store.claimNext();
+        const command = { directCommand: { person: "did:key:zSomeoneElse" } };
+
+        expect(store.acceptMessage("job-1", { ...body("A"), ...command }))
+          .toMatchObject({ code: "another_person" });
+        expect(store.acceptMessage("job-2", { ...body("B"), ...command }))
+          .toMatchObject({ created: true });
+        expect(
+          store.acceptMessage("job-1", {
+            ...body("A"),
+            directCommand: { person: PERSON },
+          }),
+        ).toMatchObject({ created: true });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("reads no consent of a job or a message whose host keeps no sessions, as before sessions", () => {
+      for (const browserHost of [undefined, {}, { sessions: false }]) {
+        const store = openStore();
+        const context = {
+          directCommand: { person: PERSON, extra: 1 },
+          standingGrants: [{ want: "want-1", text: "reorder socks" }],
+          person: "did:key:zSomeoneElse",
+        };
+        try {
+          const { job } = added(
+            store.enqueue("cfs:weaver", "ask", "initial", {
+              ...request(),
+              ...(browserHost !== undefined ? { browserHost } : {}),
+              context,
+            }),
+          );
+          store.claimNext();
+          const body = (person: string) => ({
+            caller: "cfs:weaver",
+            idempotencyKey: "A",
+            message: "A",
+            directCommand: { person },
+          });
+          const first = store.acceptMessage(job.id, body(PERSON));
+          const again = store.acceptMessage(job.id, body("did:key:zAnother"));
+          store.finish(job.id, {
+            state: "completed",
+            recordedRun: true,
+            report: { runRef: "/runs/first" },
+          });
+          const followUp = store.get(store.get(job.id)!.continuedBy!)!;
+
+          expect(first).toMatchObject({ created: true });
+          expect(again).toMatchObject({ created: false });
+          for (const each of [store.get(job.id)!, followUp]) {
+            expect(each.authorizedBy).toBeUndefined();
+            expect(each.messages[0]?.authorizedBy).toBeUndefined();
+            expect(each.request.context).toEqual(context);
+            expect(each).not.toHaveProperty("receipts");
+            expect(each).not.toHaveProperty("readsConsent");
+          }
+        } finally {
+          store.close();
+        }
+      }
+      // The same context, where the host keeps sessions, is refused.
+      const store = openStore();
+      try {
+        expect(() =>
+          store.enqueue("cfs:weaver", "ask", "initial", {
+            ...request(),
+            ...SESSIONS,
+            context: {
+              directCommand: { person: PERSON, extra: 1 },
+              person: "did:key:zSomeoneElse",
+            },
+          })
+        ).toThrow("names no person");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("refuses a retry that vouches for a message the first did not, and takes one that vouches as the first did or for a message a runner that predates sessions accepted", () => {
+      const path = Deno.makeTempFileSync({ suffix: ".sqlite" });
+      try {
+        const store = LocalJobStore.open(path);
+        const { job } = added(
+          store.enqueue("cfs:weaver", "ask", "initial", {
+            ...request(),
+            ...SESSIONS,
+            context: { person: PERSON },
+          }),
+        );
+        store.claimNext();
+        const vouched = { ...body("A"), directCommand: { person: PERSON } };
+        store.acceptMessage(job.id, body("A"));
+        store.acceptMessage(job.id, body("B"));
+
+        expect(store.acceptMessage(job.id, vouched)).toMatchObject({
+          code: "idempotency_conflict",
+        });
+        expect(store.acceptMessage(job.id, body("A"))).toMatchObject({
+          created: false,
+        });
+        store.close();
+        const database = new Database(path);
+        database.exec(
+          "UPDATE messages SET reads_consent = 0 WHERE idempotency_key = 'B'",
+        );
+        database.close();
+        const after = LocalJobStore.open(path);
+        expect(
+          after.acceptMessage(job.id, {
+            ...body("B"),
+            directCommand: { person: PERSON },
+          }),
+        ).toMatchObject({ created: false });
+        after.close();
+      } finally {
+        Deno.removeSync(path);
+      }
+    });
+
+    it("hands a running job each message with the intent minted over it, takes the key again with the same command, and refuses it with another", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "initial", {
+          ...request(),
+          ...SESSIONS,
+          context: { person: PERSON },
+        });
+        store.claimNext();
+        const first = store.acceptMessage("job-1", {
+          ...body("A"),
+          directCommand: { person: PERSON },
+        });
+        accept(store, "job-1", "B");
+        const same = store.acceptMessage("job-1", {
+          ...body("A"),
+          directCommand: { person: PERSON },
+        });
+        const others = [
+          store.acceptMessage("job-1", {
+            ...body("A"),
+            directCommand: { person: "did:key:zSomeoneElse" },
+          }),
+          store.acceptMessage("job-1", body("A")),
+        ];
+
+        const intent = "message" in first ? first.message.authorizedBy : "";
+        expect(intent).toMatch(/^intent_[0-9a-f]{24}$/);
+        expect(store.takeMessages("job-1", 2, () => true)).toEqual([
+          { content: "A", authorizedBy: intent },
+          "B",
+        ]);
+        expect(same).toMatchObject({ created: false });
+        for (const other of others) {
+          expect(other).toMatchObject({ code: "idempotency_conflict" });
+        }
       } finally {
         store.close();
       }

@@ -8,10 +8,10 @@
 
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
-import { describe, it } from "@std/testing/bdd";
 import { Database } from "@db/sqlite";
 import type { FabricValue } from "@commonfabric/data-model";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   decodeStoredDocumentPayload,

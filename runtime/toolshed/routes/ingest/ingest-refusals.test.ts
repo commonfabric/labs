@@ -1,4 +1,3 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import {
@@ -8,6 +7,13 @@ import {
 } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import { linkRefPayloadToString } from "@commonfabric/runner/shared";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
 import {
   cellTargetOf,
   ClaimStoreFullError,
@@ -26,6 +32,13 @@ import {
 
 const signer = await Identity.fromPassphrase("ingest refusals test");
 const space = signer.did();
+
+/** What a check of a channel's owner reads, over `runtime`. */
+const authorityOver = (runtime: Runtime): SpaceAuthorityDeps => ({
+  runtime,
+  operatorDid: "did:key:z6MkOperatorOfNoSpace",
+  serviceDids: [],
+});
 
 describe("ingest.utils", () => {
   // The refusals and failures of the ingest registry and data plane, each
@@ -204,7 +217,7 @@ describe("ingest.utils", () => {
         device({ causePrefix: undefined, secretHash }),
       );
       const result = await processIngest(
-        runtime,
+        authorityOver(runtime),
         space,
         "ing_refusals",
         secret,

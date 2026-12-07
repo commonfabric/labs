@@ -8,7 +8,8 @@
  * that fronts the cloud pattern index; later the index as a pattern. A caller
  * that uses this module and nothing else does not change when that moves.
  *
- * The catalog exposes data cells (`status`, `entries`), a `page` stream whose
+ * The catalog exposes data cells (`status`, `entries`, `titles`), a `page`
+ * stream whose
  * requests carry a cell the caller owns for the answer, and the requests to
  * get a pattern. Only `GetItButton` can add one of those: each request's type
  * declares its one trusted writer, and labels it with who tapped.
@@ -93,6 +94,14 @@ export interface CatalogEntry {
   title: string;
   /** What the pattern does: the index's description. */
   blurb?: string;
+  /**
+   * Whether its author offers it to a person choosing what to place, on its
+   * own at the top of a loom. Every pattern is also a part other patterns
+   * may build from; one that is not standalone is only that. A host copies
+   * the index's answer onto every entry and never fills in its own; a caller
+   * reads an entry without it as not offered on its own.
+   */
+  standalone?: boolean;
   tags?: string[];
   quality?: CatalogQuality;
   /** When the version was published (ISO 8601). */
@@ -146,13 +155,22 @@ export interface CatalogPage {
 }
 
 /**
- * Ask for entries matching `text`. Blank text with no `after` asks for the
- * default listing, which is what `entries` holds.
+ * Ask for entries matching `text`: standalone ones, as a person choosing what
+ * to place wants, unless `parts` asks for every entry. Blank text with no
+ * `after` and no `parts` asks for the default listing, which is what
+ * `entries` holds.
  */
 export interface CatalogPageRequest {
   text: string;
   /** A `next` from an earlier answer to the same text. */
   after?: string;
+  /**
+   * `true` asks for every entry, parts included (a person's "Show parts
+   * too"); blank text then asks for the whole listing, answered to this
+   * caller only: `entries` stays the standalone one. Without it a host
+   * answers with standalone entries only.
+   */
+  parts?: boolean;
   result: Writable<CatalogPage | null>;
 }
 
@@ -261,8 +279,20 @@ export type GetItRequests = GetItEntry[];
 /** What `#patternCatalog` resolves to. */
 export interface PatternCatalog {
   status: CatalogStatus;
-  /** A bounded window of the catalog's top entries: the default listing. */
+  /**
+   * A bounded window of the catalog's top standalone entries: the default
+   * listing, what a person choosing what to place sees first. Parts come
+   * only by asking `page` with `parts`.
+   */
   entries: CatalogEntry[];
+  /**
+   * The title of each pattern the catalog has answered a `page` with, by
+   * `patternId`, so a pattern found by a search or with parts is named as
+   * one in `entries` is. Written by the host alone, never from a caller's
+   * text. A cache of the index, not a record: bounded, so an old title may
+   * be gone, and absent from a host that keeps none.
+   */
+  titles?: Record<string, string>;
   page: Stream<CatalogPageRequest>;
   getItRequests: GetItRequests;
   /** The host's answer to each request, by `requestId`. */
@@ -315,8 +345,8 @@ export interface GetItButtonOutput {
  * The one way to get a pattern: a person's tap on this button. The button is a
  * `cf-pattern-install`, which says in its own words what a tap does: "Install
  * “title” onto destination", with the title taken from the catalog's own
- * `entries` for `patternId` (the id when the window does not hold it), never
- * from text the caller passes. It shows the answer to the latest request for
+ * `entries`, else its `titles`, for `patternId` (the id when neither holds
+ * it), never from text the caller passes. It shows the answer to the latest request for
  * its pattern and destination, and stays
  * disabled while that request is open, once it is placed, and while the
  * catalog cannot answer, no host acts on its requests, or there is nowhere to
@@ -334,7 +364,7 @@ export const GetItButton = pattern<GetItButtonInput, GetItButtonOutput>(
     });
     const patternTitle = computed(() =>
       (catalog.entries ?? []).find((entry) => entry?.patternId === patternId)
-        ?.title ?? ""
+        ?.title ?? catalog.titles?.[patternId] ?? ""
     );
     const latest = computed(() =>
       latestRequest(catalog.getItRequests, patternId, destination)
@@ -374,7 +404,7 @@ export const GetItButton = pattern<GetItButtonInput, GetItButtonOutput>(
       return blocked;
     });
     return {
-      [NAME]: computed(() => "Get it"),
+      [NAME]: "Get it",
       [UI]: (
         <cf-hstack
           gap="2"

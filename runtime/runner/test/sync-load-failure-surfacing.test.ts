@@ -1,8 +1,13 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import { Identity } from "@commonfabric/identity";
 import { getLoggerCountsBreakdown } from "@commonfabric/logger";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { entityIdFrom } from "../src/create-ref.ts";
 import { dataUriFromValueWithResolvedLinks } from "../src/data-uri.ts";
@@ -280,7 +285,10 @@ describe("sync load failure surfacing", () => {
     // A write kicks a load of its document that nothing awaits, and neither
     // the commit nor the runtime going idle waits for it to land, so a close
     // right after both meets it in flight. Its failure is the close's own
-    // doing, not a read that went wrong.
+    // doing, not a read that went wrong. The close ends the session on the
+    // server before it closes the connection, and the server answers the
+    // load ahead of that, so the load's answer reaches a replica that has
+    // closed already.
 
     const storageManager = EmulatedStorageManager.emulate({ as: signer });
     const runtime = new Runtime({
@@ -312,7 +320,7 @@ describe("sync load failure surfacing", () => {
       "connection",
     );
     expect((failure as ReplicaLoadFailureError).message).toBe(
-      "memory client closed",
+      "memory replica closed",
     );
   });
 

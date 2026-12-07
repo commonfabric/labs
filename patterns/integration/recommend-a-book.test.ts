@@ -1,11 +1,13 @@
 /** The authored book pair publishes a shelf within one dedicated space. */
 
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { fromFileUrl, join } from "@std/path";
 
 import { cfcAtom } from "@commonfabric/api/cfc";
+import { defer } from "@commonfabric/async/defer";
 import { entityRefToString } from "@commonfabric/data-model/cell-rep";
+import type { VDomOp } from "@commonfabric/html/vdom-ops";
+import { WorkerReconciler } from "@commonfabric/html/worker";
 import { Identity } from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import {
@@ -20,9 +22,11 @@ import {
   UI,
   writePatternCoverageLcov,
 } from "@commonfabric/runner";
+import { defaultDisplayCeiling } from "@commonfabric/runner/cfc/default-display-ceiling";
 import { resolveLocalProgram } from "@commonfabric/runner/local-program.deno";
 import { rendererVDOMSchema } from "@commonfabric/runner/schemas";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import { hostGestureProvenance } from "../../runtime/runner/src/cfc/host-review.ts";
 import {
@@ -89,6 +93,57 @@ function binding(props: Cell<unknown>, name: string): Cell<unknown> {
     : prop.resolveAsCell();
 }
 
+/**
+ * Renders `view` for `viewer` under the shell's display ceiling and returns
+ * the text on the page once every one of `awaited` is among it, each with the
+ * tag of the element holding it.
+ */
+async function renderedText(
+  view: Cell<unknown>,
+  viewer: string,
+  awaited: string[],
+): Promise<[string, string][]> {
+  const tags = new Map<number, string>();
+  const parents = new Map<number, number>();
+  const texts = new Map<number, string>();
+  const removed = new Set<number>();
+  const shown = defer<void>();
+  const cancel = new WorkerReconciler({
+    onOps: (ops: VDomOp[]) => {
+      for (const op of ops) {
+        if (op.op === "create-element") tags.set(op.nodeId, op.tagName);
+        if (op.op === "create-text") texts.set(op.nodeId, op.text);
+        if (op.op === "update-text") texts.set(op.nodeId, op.text);
+        if (op.op === "remove-node") removed.add(op.nodeId);
+        if (op.op === "insert-child") parents.set(op.childId, op.parentId);
+      }
+      const present = new Set(texts.values());
+      if (awaited.every((text) => present.has(text))) shown.resolve();
+    },
+    renderConfidentialityCeiling: defaultDisplayCeiling(viewer),
+  }).mount(view as Cell<never>);
+  await shown.promise;
+  cancel();
+  const live = (nodeId: number): boolean => {
+    for (
+      let id: number | undefined = nodeId;
+      id !== undefined;
+      id = parents.get(id)
+    ) {
+      if (removed.has(id)) return false;
+    }
+    return true;
+  };
+  const held: [string, string][] = [];
+  for (const [nodeId, text] of texts) {
+    const parent = parents.get(nodeId);
+    if (parent !== undefined && live(nodeId)) {
+      held.push([tags.get(parent) ?? "", text]);
+    }
+  }
+  return held;
+}
+
 /** Marks the trusted host action that the native confirmation sends. */
 function shareClick() {
   const event = {
@@ -122,7 +177,7 @@ describe("personalized book invitation", () => {
     try {
       const program = await resolveLocalProgram(
         (request) => runtime.harness.resolve(request),
-        { main: `${ROOT}apps/recommend-a-book/library.tsx`, root: ROOT },
+        { main: `${ROOT}apps/recommend-a-book/library/main.tsx`, root: ROOT },
       );
       const profileSpace = await Identity.fromPassphrase(
         "book originator profile",
@@ -221,6 +276,19 @@ describe("personalized book invitation", () => {
           stuckLabel: "the reader adds a book to the seeded list",
         },
       );
+      // The reader's shelf is on a Shelf, which shows a value only when
+      // nobody but its viewer can read it, so each book and author appearing
+      // there says the stored value is the reader's alone.
+      const shelved = await renderedText(
+        library.key(UI).asSchema(rendererVDOMSchema),
+        identity.did(),
+        ["Kindred", "Solaris", "Ursula K. Le Guin"],
+      );
+      const shelvedText = shelved.map(([, text]) => text);
+      expect(shelvedText).toContain("Kindred");
+      expect(shelvedText).toContain("Solaris");
+      expect(shelvedText).toContain("Ursula K. Le Guin");
+      expect(shelved.filter(([tag]) => tag === "cf-cfc-blocked")).toEqual([]);
       await runtime.editWithRetry((tx) =>
         library.withTx(tx).key("createInvitation").send()
       );
@@ -299,6 +367,62 @@ describe("personalized book invitation", () => {
           { root: ROOT, testName: PATTERN_COVERAGE_INTEGRATION_TEST_NAME },
         );
       }
+      await runtime.dispose();
+    }
+  });
+
+  it("shows a first book on the reader's Shelf before any suggestion arrives", async () => {
+    const identity = await Identity.fromPassphrase("book shelf first reader");
+    const storage = StorageManager.emulate({ as: identity });
+    const runtime = new Runtime({
+      apiUrl: new URL("https://fabric.example/"),
+      storageManager: storage,
+      experimental: { agentBuiltin: true, serverExecution: false },
+      cfcEnforcementMode: "enforce-strict",
+      cfcFlowLabels: "persist",
+    });
+    try {
+      const program = await resolveLocalProgram(
+        (request) => runtime.harness.resolve(request),
+        { main: `${ROOT}apps/recommend-a-book/library/main.tsx`, root: ROOT },
+      );
+      const tx = runtime.edit();
+      const factory = await runtime.patternManager.compilePattern(program, {
+        space: identity.did(),
+        tx,
+      });
+      seedHomeAgentQueue(runtime, identity.did(), tx);
+      const library = runtime.run(
+        tx,
+        factory,
+        {},
+        runtime.getCell(
+          identity.did(),
+          "first-book-library",
+          factory.resultSchema,
+          tx,
+        ),
+      );
+      runtime.prepareTxForCommit(tx);
+      expect((await tx.commit().settled).error).toBeUndefined();
+      await runtime.editWithRetry((tx) =>
+        library.withTx(tx).key("addBook").send({
+          title: "Solaris",
+          author: "Stanisław Lem",
+        })
+      );
+      await runtime.editWithRetry((tx) =>
+        library.withTx(tx).key("addAuthor").send({ name: "Octavia E. Butler" })
+      );
+      const shelved = await renderedText(
+        library.key(UI).asSchema(rendererVDOMSchema),
+        identity.did(),
+        ["Solaris", "Octavia E. Butler"],
+      );
+      expect(shelved).toContainEqual(["strong", "Solaris"]);
+      expect(shelved).toContainEqual(["cf-chip", "Octavia E. Butler"]);
+      expect(shelved.filter(([tag]) => tag === "cf-cfc-blocked")).toEqual([]);
+    } finally {
       await runtime.dispose();
     }
   });

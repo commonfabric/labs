@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 
 import type { FabricValue } from "@commonfabric/api";
 import { Identity } from "@commonfabric/identity";
@@ -12,6 +11,12 @@ import {
 } from "@commonfabric/memory/v2";
 import * as MemoryV2Client from "@commonfabric/memory/v2/client";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import type {
   ForeignScopedReadGrant,
@@ -445,6 +450,139 @@ describe("SpaceReplica", () => {
         expect(logs.textsOf("sink-error")).toEqual([
           expect.stringContaining("storage sink failed: Error: sink failed"),
         ]);
+      });
+    });
+
+    describe("sealReads()", () => {
+      const other = "of:v2-space-replica-other" as URI;
+
+      /** Seals whole writes of `{ n: 2 }` to each of `ids`, in that order. */
+      const sealSets = (replica: SpaceReplica, ids: readonly URI[]) => {
+        const verdict = Promise.withResolvers<SealedCommitVerdict>();
+        const sealed = replica.sealNative(
+          {
+            operations: ids.map((id) => ({
+              op: "set" as const,
+              id,
+              type: "application/json" as const,
+              value: { value: { n: 2 } },
+            })),
+          },
+          undefined,
+          verdict.promise,
+        );
+        cleanups.push(() =>
+          verdict.resolve({ withdrawn: { message: "test cleanup" } })
+        );
+        return { verdict, settled: sealed.settled };
+      };
+
+      it("returns `undefined` for reads that saw no pending write", () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1 }, 1);
+
+        expect(replica.sealReads([{ id: doc }, { id: other }])).toBe(
+          undefined,
+        );
+      });
+
+      it("reports the reads of a write the wave withdrew rejected, and not those of a write it committed", async () => {
+        const replica = replicaOver();
+        const withdrawn = sealSets(replica, [doc]);
+        const committed = sealSets(replica, [other]);
+        const ofWithdrawn = replica.sealReads([{ id: doc }]);
+        const ofCommitted = replica.sealReads([{ id: other }]);
+
+        withdrawn.verdict.resolve({ withdrawn: { message: "requeued" } });
+        committed.verdict.resolve({ committed: { seq: 2 } });
+        await withdrawn.settled;
+        await committed.settled;
+
+        expect(ofWithdrawn?.rejectedLocally()).toBe(true);
+        expect(ofCommitted?.rejectedLocally()).toBe(false);
+      });
+
+      it("reports rejected only the reads of a document whose write a commit the wave committed in part lost", async () => {
+        const replica = replicaOver();
+        const { verdict, settled } = sealSets(replica, [doc, other]);
+        const ofDropped = replica.sealReads([{ id: doc }]);
+        const ofKept = replica.sealReads([{ id: other }]);
+
+        verdict.resolve({
+          committed: { seq: 2, dropped: new Map([[0, "operation"]]) },
+        });
+        expect(await settled).toEqual({ ok: {} });
+
+        expect(ofDropped?.rejectedLocally()).toBe(true);
+        expect(ofKept?.rejectedLocally()).toBe(false);
+      });
+
+      it("reports the reads rejected once the replica resets", () => {
+        const replica = replicaOver();
+        sealSets(replica, [doc]);
+        const reads = replica.sealReads([{ id: doc }]);
+        expect(reads?.rejectedLocally()).toBe(false);
+
+        replica.reset();
+
+        expect(reads?.rejectedLocally()).toBe(true);
+      });
+    });
+
+    describe("holdsStoredValue()", () => {
+      it("returns `false` for a document the replica holds no record of", () => {
+        const replica = replicaOver();
+
+        expect(replica.holdsStoredValue(doc)).toBe(false);
+      });
+
+      it("returns `true` for a delivered document, and `false` while a sealed write lies over it", () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1 }, 1);
+        expect(replica.holdsStoredValue(doc)).toBe(true);
+
+        sealSet(replica, { n: 2 });
+
+        expect(replica.holdsStoredValue(doc)).toBe(false);
+      });
+
+      it("returns `true` for a whole write of a wave the store committed, which no frame followed", async () => {
+        // This is the state a serving runtime's own write leaves under the
+        // store read-through, where its replica takes no frame for its home
+        // space, and one `isConfirmedDocument()` reports unconfirmed until a
+        // frame arrives.
+
+        const replica = replicaOver();
+        const { verdict, settled } = sealSet(replica, { n: 2 });
+        verdict.resolve({ committed: { seq: 2 } });
+        expect(await settled).toEqual({ ok: {} });
+
+        expect(replica.holdsStoredValue(doc)).toBe(true);
+        expect(replica.isConfirmedDocument(doc)).toBe(false);
+      });
+
+      it("returns `false` for a document a committed patch moved past its delivered version", async () => {
+        const replica = replicaOver();
+        confirm(replica, { n: 1, m: 1 }, 1);
+        const verdict = Promise.withResolvers<SealedCommitVerdict>();
+        const sealed = replica.sealNative(
+          {
+            operations: [{
+              op: "patch",
+              id: doc,
+              type: "application/json",
+              patches: [{ op: "replace", path: "/value/n", value: 2 }],
+              value: { value: { n: 2, m: 1 } },
+            }],
+          },
+          undefined,
+          verdict.promise,
+        );
+        verdict.resolve({ committed: { seq: 3 } });
+        expect(await sealed.settled).toEqual({ ok: {} });
+
+        expect(replica.getDocument(doc)?.value).toEqual({ n: 2, m: 1 });
+        expect(replica.holdsStoredValue(doc)).toBe(false);
       });
     });
 
@@ -1281,6 +1419,62 @@ describe("SpaceReplica", () => {
 
       it("returns `false` before a session exists", () => {
         expect(replicaOver().markedSplices()).toBe(false);
+      });
+    });
+
+    describe("invitesRevisionWatchable()", () => {
+      /**
+       * A replica whose session sits on a connection to a server that
+       * advertises `spaceInvitesRevision` as `advertised` says, on the branch
+       * `branch` forks (the default branch when it is absent).
+       */
+      const replicaAdvertising = async (
+        advertised: boolean,
+        branch?: string,
+      ) => {
+        const replica = replicaOver({
+          createSession: async () => {
+            const { client, session } = branch === undefined
+              ? await mount()
+              : await mountOver(
+                MemoryV2Client.loopback(server),
+                space,
+                service,
+                { branch, forkBranch: true },
+              );
+            if (branch !== undefined) cleanups.push(() => client.close());
+            const connection: SessionConnection = {
+              serverFlags: {
+                ...client.serverFlags!,
+                spaceInvitesRevision: advertised,
+              },
+              delivered: () => client.delivered(),
+              close: () => client.close(),
+            };
+            return { session, client: connection };
+          },
+        });
+        await replica.ensureSession();
+        return replica;
+      };
+
+      it("returns `true` for a session on the default branch of a server that advertises the revision document", async () => {
+        const replica = await replicaAdvertising(true);
+        expect(replica.invitesRevisionWatchable()).toBe(true);
+      });
+
+      it("returns `false` for a session on a server that does not advertise it", async () => {
+        const replica = await replicaAdvertising(false);
+        expect(replica.invitesRevisionWatchable()).toBe(false);
+      });
+
+      it("returns `false` for a session on a branch, whose document stays as the fork found it, though its server advertises it", async () => {
+        const replica = await replicaAdvertising(true, "invites-fork");
+        expect(replica.invitesRevisionWatchable()).toBe(false);
+      });
+
+      it("returns `false` before a session exists", () => {
+        expect(replicaOver().invitesRevisionWatchable()).toBe(false);
       });
     });
   });

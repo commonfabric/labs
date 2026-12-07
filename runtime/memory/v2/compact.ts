@@ -37,12 +37,13 @@ import {
 import type { StoredCommitCells } from "./commit-record.ts";
 import { referencedVids } from "./value-store.ts";
 import { isACL, isDeletionTombstone } from "../acl.ts";
-import { type AclHead, readAclHeads } from "./acl-heads.ts";
+import { type AclHead, aclIdCondition, readAclHeads } from "./acl-heads.ts";
 import {
   checkRewrittenStore,
   fileSize,
   preflightOfflineStore,
 } from "./offline-store.ts";
+import { prefixRange } from "./prefix-range.ts";
 
 /**
  * Which instances a compaction selects. Prefixes match `id` (the namespaces
@@ -236,13 +237,6 @@ export const normalizePrefixes = (prefixes: readonly string[]): string[] => {
     !unique.some((other) => other !== prefix && prefix.startsWith(other))
   );
 };
-
-/** The id range a prefix selects, as the index serves it. */
-const prefixRange = (prefix: string): { lo: string; hi: string } => ({
-  lo: prefix,
-  hi: prefix.slice(0, -1) +
-    String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1),
-});
 
 const scopeKeyPredicate = (scope: CellScope | undefined): string => {
   switch (scope) {
@@ -517,7 +511,8 @@ export const planCompaction = (
       } AS bytes
        FROM revision r
        JOIN head h ON h.branch = r.branch AND h.id = r.id AND h.scope_key = r.scope_key
-       WHERE r.branch = '' AND r.id >= ? AND r.id < ? AND r.id NOT LIKE 'of:did:%'
+       WHERE r.branch = '' AND r.id >= ? AND r.id < ?
+         AND NOT ${aclIdCondition("r.id")}
          AND ${scopePredicate}
        ORDER BY r.id, r.scope_key, r.seq DESC, r.op_index DESC`,
     );

@@ -38,7 +38,7 @@ redesign.
 
 Build on [labs #8328](https://github.com/commonfabric/labs/pull/8328)'s callback
 work and Weaver main, which includes
-[Weaver #830](https://github.com/commonfabric/commonfabric-weaver/pull/830)'s
+[Weaver #830](https://github.com/commonfabric/weaver/pull/830)'s
 `HarnessRunner` and `shared/Harness*.swift` organization. Include the
 browser-host contracts from
 [labs #8348](https://github.com/commonfabric/labs/pull/8348) in the integration
@@ -399,9 +399,9 @@ Use these candidate implementations to begin hands-on verification:
 | Read contents               | Add a structured query resolving a selected component through the page/source reader or a Fabric handle. Manifest inspection is insufficient; `search.run` creates a panel and is not a read query.                        |
 | Add pages/panels; rearrange | `page.write` supplies page contents, `loom.add` attaches a component, and `loom.move` rearranges it. Verify the complete create-and-place flow; use `create.note` where its behavior fits. Preserve version preconditions. |
 
-Verify these candidates hands-on in a disposable Loom with Ben once the first
-query/action/card flow works, before declaring the unified UX complete. Check
-what is read or changed, where it appears, focus, approval/decline, and
+Verify these candidates hands-on in a disposable Loom with a human once the
+first query/action/card flow works, before declaring the unified UX complete.
+Check what is read or changed, where it appears, focus, approval/decline, and
 follow-up references. Test store refresh and visible state as well as JSON:
 creating page data alone does not satisfy “add a page to this Loom.” Evolve
 commands and presentation from those observations.

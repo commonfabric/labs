@@ -645,13 +645,21 @@ process:
   selection checked before it is accepted), and the `cause`. A request is filed
   under its own operation with cause `request`. A refresh pass that evaluates a
   session whole is filed under `session.watch.refresh`, with the reason the
-  session owed that evaluation as the cause: `first-selection` (a view's first
-  planner selection, or the first for a new revision of one), `resume`,
+  session owed that evaluation as the cause: `resume`,
   `lost-frame`, `failed-pass`, `routed-restore`, `support-replaced` (a
   selection that dropped a delivered root rebuilds the support part alone), or
   `unscoped-flush` (a pass that names no dirty documents). A request sent while
   the session owes a full evaluation is filed under that reason instead of
-  `request`. A planner selection's check is filed under `view.selection`. A
+  `request`. A planner selection's check is filed under `view.selection`, and
+  for a view's first selection it is the one walk the selection costs while
+  nothing is committed to the space before the selection is delivered: the
+  pass or watch request that delivers it then installs the graphs of that
+  check. After a commit in between, the delivery is walked once more as the
+  support graph grows. Neither the installation nor that walk has a
+  support-part entry of its own: its time is within the entry of the pass or
+  request that made the growth, a `session.watch.refresh` by dirty document
+  where the pass delivered something, and a pass that delivered nothing
+  records none. A
   `transact` entry also
   carries the commit's operation and read counts, its outcome (`ok`, the error
   name, or `threw` — a slow rejected commit records like a slow applied one),
@@ -700,25 +708,34 @@ process:
   the server's `totalBudgetBytes` (beside it the total `bytes`, and
   `totalBudgetEvictions`: entries given up to hold that total rather than a
   space's own bounds): per space, `entries` and `bytes` against `budgetBytes`
-  and `maxEntries`, `held`, and the lifetime `hits`, `misses`, `evictions`,
-  `patchReplays` and `resumes`. `held` counts the decoded revisions the engine
-  knows a reader may still hold, cached or not (`Engine.heldDocuments`): a
-  revision decoded again while one is held is answered with the held copy, so
-  sessions watching the same documents hold one copy of each between them.
+  and `maxEntries`, `held`, and the lifetime `hits`, `heldHits`, `misses`,
+  `evictions`, `patchReplays` and `resumes`. `held` counts the decoded
+  revisions the engine knows a reader may still hold, cached or not
+  (`Engine.heldDocuments`): a read the cache does not serve takes the held
+  copy in place of decoding the revision, so sessions watching the same
+  documents hold one copy of each between them, and a walk over documents a
+  session holds decodes none of them.
   A collected copy leaves `held` shortly after the collection. The occupancy
   figures (`entries`, `bytes`, `held`, and
   which spaces appear at all) are a snapshot of the moment — an exception to
-  the paragraph below, as `commitRates` is; the five counters accumulate. `hits` and `misses`
+  the paragraph below, as `commitRates` is; the six counters accumulate. `hits`,
+  `heldHits` and `misses`
   count reads of a document and nothing else, and each read that resolved to a
-  stored revision lands in one of the two; a read of an entity that has no
-  revision at all moves neither, so the two do not sum to the reads a space
+  stored revision lands in one of the three: `hits` for one the cache served,
+  `heldHits` for one a held copy served, and `misses` for one that decoded or
+  rebuilt the revision. A read of an entity that has no
+  revision at all moves none of them, so they do not sum to the reads a space
   served. A corpus is read again by every load and every refresh, so a space in
-  good shape shows `hits` climbing across loads and `misses` rising only with
+  good shape shows `hits` and `heldHits` climbing across loads and `misses`
+  rising only with
   commits. A commit misses, on the revision it has just written. The lookup of
   the revision before it, where rebuilding that document resumes, is not a read
   of the document and moves `resumes` rather than `hits`. `evictions` climbing
-  while a corpus is being walked means its working set does not fit the budget,
-  and every walk is paying decode and deep-freeze for it again — on the Topics
+  while a corpus is being walked means its working set does not fit the budget.
+  Where sessions hold that working set, the walk still decodes nothing and
+  `heldHits` climbs with the evictions. Where nothing holds it, as on the
+  first walk after a start, `misses` climbs instead and
+  every walk is paying decode and deep-freeze for it again — on the Topics
   board that was most of a second of server time per walk. `patchReplays` counts
   the stored patch rows replayed to rebuild a patched document. A rebuild starts
   at the newest of that document's base, its newest snapshot, and the newest
@@ -817,11 +834,29 @@ process:
   ([`serving-loop.md` §7](../../specs/server-side-execution/serving-loop.md)),
   present only when this process serves. `settle.series` is a ready-made
   per-authored-input latency series: admission to watermark coverage, with the
-  wave and cycle counts behind each entry.
+  wave and cycle counts behind each entry. `actions.entries` lists up to 50
+  of the actions the serving runtimes spent the most wall time on, most first,
+  each with its `space`, its scheduler id (`action`), and where they are known
+  the result cell of its `piece`, its `pattern` and `module` names, and where
+  it is authored (`src`); then its `runs`, how many of them a change to its
+  inputs caused (`inputRuns`, a retry of such a run included), and its
+  `totalMs`, `longestMs` and `lastMs`. `inputRuns` says what causes the runs
+  and `longestMs` how slow one of them was; `totalMs` over `runs` is the mean.
+  The ranking is bounded rather than exact: each host tracks at most 512
+  actions, an action that loses its row to a costlier one and runs again
+  starts a new row, and so its counts, from that run, which is the exception to
+  the lifetime accumulation described below. `dropped` counts the rows given
+  up that way and the rows past the list's bound, and `droppedMs` their time
+  and that of every run that never took a row, so an action whose runs never
+  took one is in `droppedMs` and in no count. A run is counted when it ends, so
+  an action still running, however long, has no entry yet, and an event
+  handler has none at all. The first run of an action that takes a second or
+  more is also logged, as `slow-action`, with the same identity.
 
 Everything here but `processMemory`, which is a reading of the moment,
-`commitRates`, which is a window rather than a lifetime, and
-`sessionReports.recent`, which keeps only the newest reports, accumulates
+`commitRates`, which is a window rather than a lifetime,
+`sessionReports.recent`, which keeps only the newest reports, and
+`servingLoop.actions`, whose rows can restart as above, accumulates
 for the process's whole life, across every space it has served, so
 a phase is a difference between two captures rather than any single one — and
 **only `count` and `totalTime` subtract**. `min`, `max`, `p50`,

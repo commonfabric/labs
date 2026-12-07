@@ -1,3 +1,5 @@
+import { isPrefixPath, pathsOverlap } from "@commonfabric/memory/v2/path";
+import { PreviewService, publicServiceObservation } from "./preview-service.ts";
 import {
   isAbsolute as isAbsoluteHostPath,
   join as joinHostPath,
@@ -32,6 +34,12 @@ import {
   deniedCfcResult,
   type RunscCfcResultSidecar,
 } from "./runsc-cfc-result.ts";
+import {
+  hiddenNameIgnoringProbes,
+  hiddenNameSpellings,
+  requireHiddenMountNames,
+  spellsHiddenName,
+} from "./hidden-names.ts";
 import {
   type RunscNetworkMode,
   SANDBOX_SESSION_NAME_PATTERN,
@@ -344,6 +352,16 @@ export interface RunscSandboxConfig {
 
   workspaceHostPath: string;
   workspaceMountPath: string;
+
+  /** Whether the workspace is bound read-only; writable unless set. */
+  workspaceReadOnly?: boolean;
+
+  /**
+   * Sandbox paths each covered by an empty read-only tmpfs, mounted over the
+   * binds so that what a bind would show there is hidden.
+   */
+  maskedPaths?: readonly string[];
+
   shellPath: string;
   networkMode: RunscNetworkMode;
   additionalMounts: readonly SandboxAdditionalMount[];
@@ -511,6 +529,10 @@ const resolveAdditionalMounts = (
     if (mount.name.trim() === "") {
       throw new Error("host bind mount name must be non-empty");
     }
+    const hidden = requireHiddenMountNames(
+      `host bind ${mount.name}`,
+      mount.hidden ?? [],
+    );
     return {
       kind: "host-bind",
       name: mount.name,
@@ -523,6 +545,9 @@ const resolveAdditionalMounts = (
         mount.sandboxPath,
       ),
       readOnly: mount.readOnly ?? true,
+      // Frozen with the rest of the configuration: a name added once the
+      // names are checked would be masked unchecked, `..` included.
+      ...(hidden.length > 0 ? { hidden: Object.freeze([...hidden]) } : {}),
     };
   });
 
@@ -547,6 +572,25 @@ const pathParts = (path: string, fromLink: boolean): PathPart[] =>
     fromLink,
   }));
 
+/** The calls through which `canonicalHostPath()` reads the host's filesystem. */
+export interface HostPathReader {
+  /** What `path` itself is, as `Deno.lstatSync()` reports it. */
+  lstat(path: string): Pick<Deno.FileInfo, "isSymlink" | "isDirectory">;
+
+  /** The target of the symbolic link `path`, as `Deno.readLinkSync()` reads it. */
+  readLink(path: string): string;
+
+  /** The canonical path of `path`, as `Deno.realPathSync()` returns it. */
+  realPath(path: string): string;
+}
+
+/** The {@link HostPathReader} that reads this host's filesystem. */
+const hostPathReader: HostPathReader = {
+  lstat: (path) => Deno.lstatSync(path),
+  readLink: (path) => Deno.readLinkSync(path),
+  realPath: (path) => Deno.realPathSync(path),
+};
+
 /**
  * Returns the path the filesystem takes the absolute host path `path` to: a
  * path with no symbolic link, no `.` and no `..` in it. `label` names the
@@ -570,11 +614,28 @@ const pathParts = (path: string, fromLink: boolean): PathPart[] =>
  * {@link MAX_SYMBOLIC_LINKS} links, or a `.` or `..` follows a name that does
  * not exist.
  */
-export const canonicalHostPath = (label: string, path: string): string => {
+export const canonicalHostPath = (label: string, path: string): string =>
+  canonicalHostPathThrough(hostPathReader, label, path);
+
+/**
+ * {@link canonicalHostPath}, reading the filesystem through `reader` instead
+ * of from this host. Kept out of the exported form so that no caller can hand
+ * the resolution a filesystem other than the one the sandbox will see.
+ */
+const canonicalHostPathThrough = (
+  reader: HostPathReader,
+  label: string,
+  path: string,
+): string => {
   requireAbsoluteHostPath(label, path);
   const refuse = (why: string): never => {
     throw new Error(`${label} ${path} ${why}`);
   };
+  /** Refuses the path for passing through `link`, which leads nowhere. */
+  const leadsNowhere = (link: string): never =>
+    refuse(
+      `leads through a symbolic link whose target does not exist (${link})`,
+    );
   // `reached` holds no link and no dot name, so handing it to Deno, which
   // folds `..` out of a spelling before the kernel sees it, changes nothing.
   let reached = "/";
@@ -592,9 +653,9 @@ export const canonicalHostPath = (label: string, path: string): string => {
       continue;
     }
     const next = joinHostPath(reached, part.name);
-    let info: Deno.FileInfo;
+    let info: Pick<Deno.FileInfo, "isSymlink" | "isDirectory">;
     try {
-      info = Deno.lstatSync(next);
+      info = reader.lstat(next);
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) {
         refuse(
@@ -603,11 +664,7 @@ export const canonicalHostPath = (label: string, path: string): string => {
           })`,
         );
       }
-      if (part.fromLink) {
-        refuse(
-          `leads through a symbolic link whose target does not exist (${next})`,
-        );
-      }
+      if (part.fromLink) leadsNowhere(next);
       rest = [part, ...pending].map((p) => p.name);
       if (rest.some((name) => name === "." || name === "..")) {
         refuse(
@@ -629,7 +686,7 @@ export const canonicalHostPath = (label: string, path: string): string => {
     }
     let target: string;
     try {
-      target = Deno.readLinkSync(next);
+      target = reader.readLink(next);
     } catch (error) {
       target = refuse(
         `cannot be resolved: the symbolic link ${next} could not be read (${
@@ -637,11 +694,8 @@ export const canonicalHostPath = (label: string, path: string): string => {
         })`,
       );
     }
-    if (target === "") {
-      refuse(
-        `leads through a symbolic link whose target does not exist (${next})`,
-      );
-    }
+    // Only some systems make a link whose target is empty.
+    if (target === "") leadsNowhere(next);
     if (target.startsWith("/")) reached = "/";
     pending = [...pathParts(target, true), ...pending];
   }
@@ -649,7 +703,7 @@ export const canonicalHostPath = (label: string, path: string): string => {
   try {
     // For what the walk cannot see: the case a case-insensitive volume
     // stores a name in.
-    real = Deno.realPathSync(reached);
+    real = reader.realPath(reached);
   } catch (error) {
     real = refuse(
       `cannot be resolved: ${reached} could not be examined (${
@@ -659,6 +713,19 @@ export const canonicalHostPath = (label: string, path: string): string => {
   }
   return rest.length === 0 ? real : joinHostPath(real, ...rest);
 };
+
+/**
+ * {@link canonicalHostPath} over the filesystem `reader` describes. A test
+ * reaches through it the states a real filesystem cannot be put in on demand:
+ * a link that vanishes or turns unreadable between two reads, a link whose
+ * target is empty, a volume that stores names in another case. The suffix is
+ * there to keep it from gaining any other caller.
+ */
+export const canonicalHostPathForTestingOnly = (
+  label: string,
+  path: string,
+  reader: HostPathReader,
+): string => canonicalHostPathThrough(reader, label, path);
 
 /**
  * Helper for `resolveRunscBinary()`, which finds the file a bare `name` leads
@@ -926,22 +993,23 @@ export const resolveRunscSandboxConfig = (
       canonicalHostPath(label, normalizeHostPath(path)),
     ]),
   ];
+  const hidesNothing: readonly string[] = [];
   const hostMounts = [
     {
-      label: "workspace host path",
+      what: "workspace",
       hostPath: workspaceHostPath,
       readOnly: false,
+      hidden: hidesNothing,
     },
     ...additionalMounts.map((m) => ({
-      label: m.kind === "fabric-fuse"
-        ? "fabric mount host path"
-        : `host bind ${m.name} host path`,
+      what: m.kind === "fabric-fuse" ? "fabric mount" : `host bind ${m.name}`,
       hostPath: m.hostPath,
       readOnly: m.readOnly,
+      hidden: m.kind === "host-bind" ? m.hidden ?? hidesNothing : hidesNothing,
     })),
   ].map((mount) => ({
     ...mount,
-    canonical: everyReading(mount.label, mount.hostPath),
+    canonical: everyReading(`${mount.what} host path`, mount.hostPath),
   }));
   for (const scratch of everyReading("sandbox scratch directory", scratchDir)) {
     for (const mount of hostMounts) {
@@ -949,6 +1017,58 @@ export const resolveRunscSandboxConfig = (
         throw new Error(
           `sandbox scratch directory ${scratchDir} lies inside the mount ${mount.hostPath}: the CFC result and context files there would be writable from the sandbox`,
         );
+      }
+    }
+  }
+  // The name right below `root` on the way to `path`, where `path` lies
+  // below `root`.
+  const nameBelow = (root: string, path: string): string | undefined => {
+    const rootNames = root.split("/").filter(Boolean);
+    const names = path.split("/").filter(Boolean);
+    return names.length > rootNames.length &&
+        isPrefixPath(rootNames.map(comparable), names.map(comparable))
+      ? names[rootNames.length]
+      : undefined;
+  };
+  // What a host bind hides must not be in reach through another mount: not
+  // as the root of a mount or anything inside one, in any spelling of the
+  // name, which would show what it holds, and not inside a mount the sandbox
+  // may write, unless that mount hides it too. A read-only mount of a folder
+  // that holds it still shows it, read-only; hiding is there to keep a job
+  // from writing what the host runs, such as a `.git`.
+  for (const hider of hostMounts) {
+    for (const name of hider.hidden) {
+      const hiddenPaths = hider.canonical.map((root) =>
+        joinHostPath(root, name)
+      );
+      const given = joinHostPath(hider.hostPath, name);
+      const reachesIt = (path: string): boolean =>
+        hider.canonical.some((root) => {
+          const below = nameBelow(root, path);
+          return below !== undefined && spellsHiddenName(name, below);
+        });
+      for (const other of hostMounts) {
+        if (other === hider) continue;
+        if (other.canonical.some(reachesIt)) {
+          throw new Error(
+            `the mount ${other.hostPath} lies inside ${given}, which ${hider.what} hides: the sandbox would see it there`,
+          );
+        }
+        const hidesItToo = other.hidden.some((otherName) =>
+          other.canonical.some((root) =>
+            hiddenPaths.some((hidden) =>
+              comparable(joinHostPath(root, otherName)) === comparable(hidden)
+            )
+          )
+        );
+        if (
+          !other.readOnly && !hidesItToo &&
+          hiddenPaths.some((hidden) => inside(hidden, other.canonical))
+        ) {
+          throw new Error(
+            `${given}, which ${hider.what} hides, lies inside the writable mount ${other.hostPath}: the sandbox could write it there`,
+          );
+        }
       }
     }
   }
@@ -1126,6 +1246,119 @@ interface OciMount {
   options: string[];
 }
 
+/** An empty read-only tmpfs at `destination`, covering what a bind shows there. */
+const maskMount = (destination: string): OciMount => ({
+  destination,
+  type: "tmpfs",
+  source: "tmpfs",
+  options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
+});
+
+/** What a hidden name's mask reads of an entry on the host. */
+export type HiddenEntryInfo = Pick<
+  Deno.FileInfo,
+  "isSymlink" | "isDirectory" | "dev" | "ino"
+>;
+
+/**
+ * Reads what the host path `path` itself is, as `Deno.lstatSync()` does,
+ * throwing `Deno.errors.NotFound` where there is nothing.
+ */
+export type HiddenEntryLstat = (path: string) => HiddenEntryInfo;
+
+/**
+ * The masks that hide what `mounts` name hidden, from the host as `lstat`
+ * reads it: an empty read-only tmpfs over each spelling of a hidden name
+ * that the host's volume reads as the directory there, mounted over the
+ * bind as `maskedPaths` are. A job can neither write, remove nor rename a
+ * mask, since it is a mount point, nor unmount it, since the container has
+ * no capabilities. On a volume that ignores case `.GIT` is `.git`, and is
+ * masked with it; on one that does not, `.GIT` is another directory and is
+ * left alone.
+ *
+ * A hidden name that does not exist gets no mask. runsc would make the
+ * mount point first, and inside a writable bind it would make it on the
+ * host: an empty `.git` in a directory that had none. Left alone, a job
+ * that may write the mount can create it, as it can create any other name
+ * there. One that is anything but a directory, a link included, is
+ * refused: a tmpfs covers only a directory, and runsc would follow a link
+ * to mount somewhere else. So is one on a volume that ignores some
+ * characters in names, as HFS+ ignores zero-width ones and FAT a trailing
+ * dot: such a name has more spellings than masks can cover.
+ *
+ * Read when the container's spec is written, so it describes the host
+ * then. A name the host makes later, while a session's container runs, is
+ * not masked in it, and gVisor drops a mask when the host replaces the
+ * directory under it.
+ *
+ * @throws When a hidden name is not a directory, sits on such a volume, or
+ * cannot be examined.
+ */
+const hiddenPathMasksThrough = (
+  lstat: HiddenEntryLstat,
+  mounts: ReadonlyArray<
+    { hostPath: string; sandboxPath: string; hidden?: readonly string[] }
+  >,
+): OciMount[] =>
+  mounts.flatMap((mount) =>
+    (mount.hidden ?? []).flatMap((name) => {
+      const sandboxPath = joinSandboxPath(mount.sandboxPath, name);
+      const hostPath = joinHostPath(mount.hostPath, name);
+      const look = (spelling: string): HiddenEntryInfo | undefined => {
+        const spelt = joinHostPath(mount.hostPath, spelling);
+        try {
+          return lstat(spelt);
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return undefined;
+          throw new Error(
+            `cannot tell whether ${sandboxPath}, which a mount hides, exists at ${spelt}: ${
+              describeFailure(error)
+            }`,
+          );
+        }
+      };
+      const entry = look(name);
+      if (entry === undefined) return [];
+      if (entry.isSymlink || !entry.isDirectory) {
+        throw new Error(
+          `refusing to start a container: a mount hides ${sandboxPath}, and at ${hostPath} the host has ${
+            entry.isSymlink
+              ? "a symbolic link"
+              : "something other than a directory"
+          }; only a directory can be hidden`,
+        );
+      }
+      if (entry.ino === null) {
+        throw new Error(
+          `cannot tell which names reach ${sandboxPath}, which a mount hides: the host reports no inode for ${hostPath}`,
+        );
+      }
+      const isEntry = (other: HiddenEntryInfo | undefined): boolean =>
+        other !== undefined && other.dev === entry.dev &&
+        other.ino === entry.ino;
+      if (
+        hiddenNameIgnoringProbes(name).some((probe) => isEntry(look(probe)))
+      ) {
+        throw new Error(
+          `refusing to start a container: the volume under ${mount.hostPath} ignores some characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot, so ${sandboxPath} has more spellings there than masks can cover; keep the mount on an APFS or a case-sensitive volume`,
+        );
+      }
+      return hiddenNameSpellings(name)
+        .filter((spelling) => isEntry(look(spelling)))
+        .map((spelling) =>
+          maskMount(joinSandboxPath(mount.sandboxPath, spelling))
+        );
+    })
+  );
+
+/**
+ * {@link hiddenPathMasksThrough} over the host `lstat` describes. A test
+ * reaches through it volumes this host does not have: one that ignores
+ * case, one that ignores characters, one that cannot be read. The suffix
+ * is there to keep it from gaining any other caller.
+ */
+export const hiddenPathMasksForTestingOnly = hiddenPathMasksThrough;
+
 interface SessionState {
   name: string;
   containerId: string;
@@ -1269,6 +1502,126 @@ export class RunscSandboxRuntime implements SandboxRuntime {
    */
   readonly #runTag: string;
   #closed = false;
+  #preview?: Promise<PreviewService>;
+  readonly #previewStop = new AbortController();
+
+  async closePatternPreview() {
+    this.#previewStop.abort();
+    const preview = await this.#preview?.catch(() => undefined);
+    await preview?.close();
+  }
+
+  /** Spawn only the fixed preview entry point in its own offline guest. No author-writable bind is shared. */
+  startPatternPreview(): Promise<PreviewService> {
+    return this.#preview ??= this.#startPatternPreview();
+  }
+
+  async #startPatternPreview(): Promise<PreviewService> {
+    if (this.#closed || !this.config.cfcPolicyPath) {
+      throw new Error("preview needs CFC");
+    }
+    await this.#verifyScratch();
+    await Deno.mkdir(this.config.scratchDir, { recursive: true, mode: 0o700 });
+    const root = await Deno.makeTempDir({
+      dir: this.config.scratchDir,
+      prefix: "preview-",
+    });
+    try {
+      const workspace = joinHostPath(root, "workspace");
+      await Deno.mkdir(workspace, { mode: 0o700 });
+      const required = [
+        "/tools",
+        "/labs",
+        "/preview-packages",
+        "/pattern-contract",
+      ];
+      const mounts = this.config.additionalMounts.filter((m) =>
+        m.kind === "host-bind" &&
+        m.readOnly && required.includes(m.sandboxPath)
+      );
+      if (
+        !required.every((p) =>
+          mounts.filter((m) => m.sandboxPath === p).length === 1
+        )
+      ) throw new Error("preview mounts unavailable");
+      const writable = this.#mounts().filter((m) => !m.readOnly);
+      if (
+        mounts.some((m) =>
+          writable.some((w) =>
+            pathsOverlap(
+              normalizeSandboxRoot(w.hostPath).split("/").filter(Boolean),
+              normalizeSandboxRoot(m.hostPath).split("/").filter(Boolean),
+            )
+          )
+        )
+      ) throw new Error("preview requires immutable mounts");
+      // Clone the host-prepared public dependency tree before boot. Walking it over
+      // virtiofs pins tens of thousands of gofer descriptors on a Mac.
+      const seed = mounts.find((m) => m.sandboxPath === "/preview-packages")
+        ?.hostPath;
+      if (!seed) throw new Error("preview cache unavailable");
+      if (
+        !(await Deno.lstat(joinHostPath(seed, "READY"))).isFile ||
+        !(await Deno.lstat(joinHostPath(seed, "deno"))).isDirectory ||
+        await Deno.realPath(seed) !== seed
+      ) throw new Error("preview cache unavailable");
+      const copied = await new Deno.Command("/bin/cp", {
+        signal: this.#previewStop.signal,
+        args: [
+          ...(Deno.build.os === "darwin" ? ["-cRp"] : ["-a", "--reflink=auto"]),
+          joinHostPath(seed, "deno"),
+          joinHostPath(workspace, ".deno-cache"),
+        ],
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      if (!copied.success) {
+        throw new Error("could not seed private preview cache");
+      }
+      const isolated = new RunscSandboxRuntime({
+        ...this.config,
+        workspaceHostPath: workspace,
+        workspaceMountPath: "/workspace",
+        scratchDir: root,
+        networkMode: "none",
+        extraRunscArgs: [],
+        additionalMounts: mounts.filter((m) =>
+          m.sandboxPath !== "/preview-packages"
+        ),
+      }, this.#runner);
+      const id = "p-" + this.#runTag;
+      const spec = JSON.parse(
+        isolated.#spec({
+          argv: ["/bin/bash", "/tools/preview.sh", "pattern", "--service"],
+        }),
+      );
+      spec.annotations = { "dev.gvisor.cfc.service-observations": "true" };
+      const bundle = await isolated.#writeBundle(id, JSON.stringify(spec));
+      this.#previewStop.signal.throwIfAborted();
+      const child = new Deno.Command(this.config.runscBinary, {
+        args: [...isolated.#globalArgs(), "run", "--bundle", bundle, id],
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "null",
+      }).spawn();
+      return new PreviewService(child.stdin, child.stdout, async () => {
+        const result = await isolated.#control([
+          "state",
+          "--cfc-service-observation",
+          id,
+        ]);
+        return result?.exitCode === 0 &&
+          publicServiceObservation(result.stdout, id);
+      }, async () => {
+        await isolated.#destroyContainer(id);
+        await child.status;
+        await Deno.remove(root, { recursive: true });
+      });
+    } catch (error) {
+      await Deno.remove(root, { recursive: true });
+      throw error;
+    }
+  }
 
   constructor(config: RunscSandboxConfig, runner?: ProcessRunner) {
     this.config = config;
@@ -1306,16 +1659,24 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return isWithinRoot(this.config.workspaceMountPath, path);
   }
 
+  /** Inside a mount, and not inside a path a host bind hides. */
   isPathWithinAllowedRoots(path: string): boolean {
     return this.#mounts().some((mount) =>
       isWithinRoot(mount.sandboxPath, path)
-    );
+    ) && this.#hiddenPathCovering(path) === undefined;
   }
 
   resolvePath(path: string, cwd?: string): string {
     const normalized = isAbsoluteSandboxPath(path)
       ? normalize(path)
       : normalize(joinSandboxPath(cwd ?? this.defaultWorkingDirectory(), path));
+    const hidden = this.#hiddenPathCovering(normalized);
+    if (hidden !== undefined) {
+      throw new SandboxPathEscapeError(
+        path,
+        `path is hidden from the sandbox: ${path} (inside ${hidden})`,
+      );
+    }
     if (!this.isPathWithinAllowedRoots(normalized)) {
       throw new SandboxPathEscapeError(
         path,
@@ -1325,6 +1686,32 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return normalized;
   }
 
+  /**
+   * The hidden path `path` is inside, in any spelling of its name, or
+   * `undefined` when it is in none.
+   */
+  #hiddenPathCovering(path: string): string | undefined {
+    const normalized = normalizeSandboxRoot(path);
+    for (const mount of this.#mounts()) {
+      const root = normalizeSandboxRoot(mount.sandboxPath);
+      if (mount.hidden === undefined || !isWithinRoot(root, normalized)) {
+        continue;
+      }
+      const name = normalized.slice(root === "/" ? 1 : root.length + 1)
+        .split("/")[0];
+      const hidden = mount.hidden.find((hiddenName) =>
+        spellsHiddenName(hiddenName, name)
+      );
+      if (hidden !== undefined) return joinSandboxPath(root, hidden);
+    }
+    return undefined;
+  }
+
+  /** See {@link hiddenPathMasksThrough}. */
+  #hiddenPathMasks(): OciMount[] {
+    return hiddenPathMasksThrough(Deno.lstatSync, this.#mounts());
+  }
+
   #mounts(): Array<
     {
       kind: "workspace" | "fabric-fuse" | "host-bind";
@@ -1332,6 +1719,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       hostPath: string;
       sandboxPath: string;
       readOnly: boolean;
+      hidden?: readonly string[];
     }
   > {
     return [
@@ -1339,7 +1727,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         kind: "workspace",
         hostPath: this.config.workspaceHostPath,
         sandboxPath: this.config.workspaceMountPath,
-        readOnly: false,
+        readOnly: this.config.workspaceReadOnly === true,
       },
       ...this.config.additionalMounts.map((m) => ({
         kind: m.kind,
@@ -1347,6 +1735,9 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         hostPath: m.hostPath,
         sandboxPath: m.sandboxPath,
         readOnly: m.readOnly,
+        ...(m.kind === "host-bind" && m.hidden !== undefined
+          ? { hidden: m.hidden }
+          : {}),
       })),
     ];
   }
@@ -1361,6 +1752,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       ...(m.kind === "host-bind"
         ? { mode: m.readOnly ? "readonly" as const : "writable" as const }
         : {}),
+      ...(m.hidden !== undefined ? { hidden: m.hidden } : {}),
     }));
   }
 
@@ -1481,6 +1873,8 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         source: m.hostPath,
         options: ["rbind", m.readOnly ? "ro" : "rw"],
       })),
+      ...(this.config.maskedPaths ?? []).map(maskMount),
+      ...this.#hiddenPathMasks(),
       ...(this.#pasta() !== undefined
         ? [{
           destination: PASTA_HOSTS_PATH,
@@ -2159,6 +2553,14 @@ export class RunscSandboxRuntime implements SandboxRuntime {
    */
   async close(): Promise<void> {
     this.#closed = true;
+    try {
+      await this.closePatternPreview();
+    } finally {
+      await this.#closeCallsAndSessions();
+    }
+  }
+
+  async #closeCallsAndSessions(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
     this.#lostSessions.clear();

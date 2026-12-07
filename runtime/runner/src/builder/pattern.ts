@@ -573,21 +573,19 @@ function factoryFromPattern<T, R>(
   ) => {
     const cellReference = cellReferenceForCell(cell);
     if (cellReference === undefined) return undefined;
-    if (cellReference.cell !== undefined) {
-      // make up a fake path that looks like cell type followed by the path
-      // this can only match argument and result aliases, since internal
-      // aliases link directly to their target cell.
-      const cellPath = [cellReference.cell, ...cellReference.path];
-      if (
-        ignoreSelfAliases &&
-        serializationPath.length === cellPath.length &&
-        serializationPath.every((part, index) => part === cellPath[index])
-      ) {
-        // this is a reference to the cell itself, so we shouldn't alias it or
-        // we'll have an infinite loop. Instead, we'll convert the alias to
-        // undefined, effectively removing it.
-        return null;
-      }
+    if (
+      ignoreSelfAliases &&
+      cellReference.cell === "result" &&
+      serializationPath.length === cellReference.path.length &&
+      serializationPath.every((part, index) =>
+        String(part) === cellReference.path[index]
+      )
+    ) {
+      // A result position bound to that same position of the result would be
+      // a link to itself, so the position is left out of the result instead.
+      // Alias paths are strings; the walk's path holds array indices as
+      // numbers.
+      return null;
     }
 
     const sanitizedSchema = aliasSchemaFor(cellReference.schema);
@@ -667,12 +665,18 @@ function factoryFromPattern<T, R>(
     ),
     resultSchema: sanitizeAndFreezeSchemaForLinks(
       resultSchema,
-      KeepAsCell.OnlyStream,
+      KeepAsCell.Unread,
     ),
     ...(derivedInternalCells.length > 0 ? { derivedInternalCells } : {}),
     result,
     nodes: serializedNodes,
   };
+  if (isObjectOrArray(pattern.resultSchema)) {
+    declaredResultSchemas.set(
+      pattern.resultSchema,
+      sanitizeAndFreezeSchemaForLinks(resultSchema, KeepAsCell.All),
+    );
+  }
   freezePartialCauses(pattern);
 
   const makePatternFactory = (
@@ -849,6 +853,45 @@ function factoryFromPattern<T, R>(
   const patternFactory = makePatternFactory();
 
   return patternFactory;
+}
+
+/**
+ * The result schema each pattern's author declared, every handle still
+ * marked, by the pattern's `resultSchema`. A pattern's `resultSchema` is
+ * what a reader of the result gets, sanitized with `KeepAsCell.Unread`: it
+ * keeps the marker on a stream, a database handle, an opaque position, and a
+ * scoped cell handle that trusted pattern code marks to keep, and drops the
+ * others, so a load under it stops at an opaque position and does not read
+ * the document the reference names.
+ */
+const declaredResultSchemas = new WeakMap<object, JSONSchema>();
+
+/**
+ * The schema to load a result under, given the `resultSchema` of the pattern
+ * that made it: the declared schema sanitized the way `resultSchema` is
+ * (`KeepAsCell.Unread`), or `resultSchema` itself for a pattern no builder in
+ * this realm made. Both keep the marker on a stream, a database handle and an
+ * opaque position, so a load under either stops at the same positions.
+ *
+ * The strip is made on each call and not kept here. It can re-externalize a
+ * schema document it changes, which mints a reference good for one epoch of
+ * the schema registry, and the strip's own memo is dropped when the registry
+ * clears.
+ */
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema,
+): JSONSchema;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined;
+export function resultLoadSchemaFor(
+  resultSchema: JSONSchema | undefined,
+): JSONSchema | undefined {
+  if (!isObjectOrArray(resultSchema)) return resultSchema;
+  const declared = declaredResultSchemas.get(resultSchema);
+  return declared === undefined
+    ? resultSchema
+    : sanitizeAndInternSchemaForLinks(declared, KeepAsCell.Unread);
 }
 
 /**
@@ -1413,6 +1456,7 @@ export function pushFrameFromCause(
     unsafe_binding?: UnsafeBinding;
     inHandler?: boolean;
     frameKind?: "lift" | "handler";
+    builtinRun?: boolean;
     eventTime?: number;
     eventKey?: string;
     implementationIdentity?: ImplementationIdentity;
@@ -1426,6 +1470,7 @@ export function pushFrameFromCause(
     unsafe_binding,
     inHandler,
     frameKind,
+    builtinRun,
     eventTime,
     eventKey,
     runtime,
@@ -1455,6 +1500,7 @@ export function pushFrameFromCause(
     ...(parent?.moduleEvaluation && { moduleEvaluation: true as const }),
     ...(inHandler && { inHandler: true }),
     ...(frameKind && { frameKind }),
+    ...(builtinRun && { builtinRun: true }),
     ...(eventTime !== undefined && { eventTime }),
     ...(eventKey !== undefined && { eventKey }),
     ...(unsafe_binding ? { unsafe_binding } : {}),

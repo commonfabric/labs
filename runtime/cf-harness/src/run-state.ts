@@ -12,6 +12,7 @@ import {
   type HarnessCfcModelContext,
   type HarnessCfcModelContextObservationInput,
 } from "./contracts/cfc-model-context.ts";
+import type { HarnessImageAttachment } from "./contracts/image.ts";
 import type { HarnessCellLabels } from "./contracts/cell-labels.ts";
 import type { HarnessDocsCorpusRecord } from "./contracts/docs-corpus.ts";
 import type { HarnessCfcPolicySnapshot } from "./contracts/cfc-policy-snapshot.ts";
@@ -59,6 +60,7 @@ import type {
   HarnessModelProviderId,
 } from "./config.ts";
 import type { HarnessSystemPromptInputs } from "./contracts/system-prompt.ts";
+import type { BrowsingTask } from "./cfc-browsing.ts";
 import type { HarnessTaskClassification } from "./task-classification.ts";
 
 export type HarnessRunStatus =
@@ -150,6 +152,12 @@ export interface HarnessFabricSessionCfcPosture {
    * manifest, or both met. Absent with the ceiling.
    */
   readMaxConfidentialitySource?: "session" | "run-manifest" | "both";
+
+  /**
+   * The caveat kinds the session's observation policy admits beside the read
+   * ceiling, from any source (CFC §18.3). Absent when it admits none.
+   */
+  readCaveatKinds?: readonly string[];
 
   /**
    * The session runtime's whole posture, as the shared record every surface
@@ -264,6 +272,8 @@ export interface HarnessRunState {
   policyTrace?: HarnessPolicyTrace;
   policyTracePath?: string;
   cfcModelContext?: HarnessCfcModelContext;
+  /** CFC-released image references delivered to this run, keyed by tool output ID. */
+  observedImageFrames?: Readonly<Record<string, HarnessImageAttachment>>;
   cfcInvocationContexts?: HarnessCfcInvocationContext[];
 
   /**
@@ -293,6 +303,12 @@ export interface HarnessRunState {
 
   /** Current user goal carried into research and delegated work. */
   researchGoal?: string;
+
+  /**
+   * Whose browsing the run does, and in which browsing scope, for a run that
+   * has browser sessions, which only another such run continues.
+   */
+  browses?: BrowsingTask;
 
   /** Opening-research intent and recoverable model-context handoff. */
   openingResearch?: HarnessOpeningResearch;
@@ -392,6 +408,7 @@ export interface CreateHarnessRunStateOptions {
   policyDecisions?: HarnessPolicyDecisionRecord[];
   researchRuns?: HarnessResearchRunSummary[];
   researchGoal?: string;
+  browses?: BrowsingTask;
   openingResearch?: HarnessOpeningResearch;
   researchFailures?: number;
   docsQueryFailures?: number;
@@ -564,6 +581,7 @@ export const createHarnessRunState = (
     ...(options.researchRuns !== undefined
       ? { researchRuns: structuredClone(options.researchRuns) }
       : {}),
+    ...(options.browses !== undefined ? { browses: options.browses } : {}),
     ...(options.openingResearch !== undefined
       ? { openingResearch: structuredClone(options.openingResearch) }
       : {}),

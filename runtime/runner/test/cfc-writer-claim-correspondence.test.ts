@@ -1,7 +1,7 @@
-import { afterEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { afterEach, describe, it } from "@commonfabric/test-support/test";
 import { Runtime } from "../src/runtime.ts";
 import { isCfcEnforcementRejection } from "../src/storage/rejection.ts";
 import {
@@ -549,11 +549,11 @@ describe("writerClaimPatternFilesCorrespond", () => {
     // corresponds to nothing.
     expect(writerClaimPatternFilesCorrespond(
       "/dice.tsx",
-      "/patterns/showcase/dice/dice.tsx",
+      "/patterns/showcase/dice/main.tsx",
     )).toBe(false);
     expect(writerClaimPatternFilesCorrespond(
       "/api/patterns/dice.tsx",
-      "/patterns/showcase/dice/dice.tsx",
+      "/patterns/showcase/dice/main.tsx",
     )).toBe(false);
   });
 });

@@ -56,6 +56,11 @@ The shell currently supports these browser URL forms:
   segment that is nothing but the mark names no space and opens the home view.
 - `/.embed/<space-name-or-did>/<piece-id-or-slug>`: opens the same piece in
   embed mode.
+- `/join?host&space&invite#code=<code>`: an invitation link. The shell takes it
+  out of the address at once, shows the home view, and offers the invitation to
+  its signed-in user, redeeming it only when they press Join;
+  [the private inbox](../../docs/features/private-inbox.md#joining-with-an-invitation-link-in-the-shell)
+  says what joining does.
 
 [space-vocabulary]: ../../docs/specs/cell-reference-grammar.md#d8-the-space-segments-vocabulary
 
@@ -87,6 +92,15 @@ changed lists that change, and "Restore this pattern version" puts the piece
 back on that version of its pattern while keeping the space's data as it is now.
 [`space-history.md`](../../docs/features/space-history.md) describes the model
 and what a fork and a restore cover.
+
+## People
+
+"People" in the header menu opens a panel listing the people of the viewed
+space, when it is a social space: a FabriChat room's or a Loom's. To an owner of
+the space it also offers adding a person by their profile's space DID, removing
+a member, and making an invitation link, open or for one profile.
+[The private inbox](../../docs/features/private-inbox.md#the-shells-people-panel)
+describes what each act does.
 
 ## Embedding the deployed runtime
 

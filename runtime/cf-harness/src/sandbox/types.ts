@@ -27,6 +27,8 @@ export interface SandboxRuntimeMountDescription {
   sandboxPath: string;
   readOnly: boolean;
   mode?: SandboxHostMountMode;
+  /** A host bind's hidden names, as {@link SandboxHostBindAdditionalMountConfig} says. */
+  hidden?: readonly string[];
 }
 
 export interface SandboxFabricAdditionalMountConfig {
@@ -42,6 +44,16 @@ export interface SandboxHostBindAdditionalMountConfig {
   hostPath: string;
   sandboxPath: string;
   readOnly?: boolean;
+  /**
+   * Names in the root of the mount that the sandbox does not see, such as
+   * `.git`: each spelling the host's volume reads as one is covered by an
+   * empty read-only directory, and no path inside one resolves. A name that
+   * does not exist on the host is left alone, and a container is refused
+   * one that names anything but a directory, or a volume that ignores
+   * characters in names. See `requireHiddenMountNames()` in
+   * `hidden-names.ts`.
+   */
+  hidden?: readonly string[];
 }
 
 export type SandboxAdditionalMountConfig =
@@ -61,6 +73,8 @@ export interface SandboxHostBindAdditionalMount {
   hostPath: string;
   sandboxPath: string;
   readOnly: boolean;
+  /** Present when not empty. */
+  hidden?: readonly string[];
 }
 
 export type SandboxAdditionalMount =

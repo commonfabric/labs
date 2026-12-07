@@ -22,13 +22,63 @@ These routes require a first-party HTTP request proof:
 - `POST /api/agent-tools/web-search`
 - `POST /api/agent-tools/web-read`
 - `POST /api/sandbox/exec`
+- `GET /api/ai/img` and `POST /api/ai/img`
+- `POST /api/ai/voice/transcribe`
+- `GET /api/link-preview/:url`
+- `POST /api/integrations/:provider-oauth/{login,refresh,logout}`
 - `POST /api/spaces/:space/ingest-channels/{mint,list,rotate,revoke}`
 - `POST /api/ingest-channels/list`
+- `POST /api/webhooks`, `GET /api/webhooks`, and `DELETE /api/webhooks/:id`
 
-The first three were selected because first-party code calls them through the
-fetch builtins, and each route spends server-held or local runtime authority.
-`web-search` uses the AI gateway. `web-read` uses the Jina key. `sandbox/exec`
-uses the sandbox service to run commands.
+Every route here but the ingest-channel ones spends server-held or local runtime
+authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
+the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
+sandbox service to run commands. Patterns call all but the ingest-channel,
+OAuth, and webhook ones through the fetch builtins.
+`cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
+the runtime client.
+
+A browser loading an image sends no proof headers, so an `<img>` or a CSS
+background cannot use `ai/img` or `link-preview`. A pattern shows a generated
+image by passing the bytes `fetchBinary` returns to `cf-image`. Responses of
+`ai/img` are marked `private`, so a shared cache does not serve them to a caller
+without a proof.
+
+The OAuth routes spend the providers' client secrets and read and write an auth
+cell the caller names, with the server's own authority. So login, refresh, and
+logout also authorize the caller: the verified DID must be able to write the
+space the link names, by the same check pattern-lifecycle verbs make
+(`authorizeSpaceWriter()` in `runtime/toolshed/lib/space-authority.ts`). The
+routes then follow the links along the way to the auth cell, require the same
+of the space the links lead to, and work on the cell there. The server's own
+operator and service DIDs are refused, since that check admits the service DIDs
+to every space, so a pattern the server runs cannot use these routes. The fetch
+builtins do not sign them, so a pattern reaches them only through `cf-oauth`,
+when the user acts on it. Refresh takes
+the auth cell, not a token. It reads the refresh token from the stored document
+of the cell the links lead to, following no link in it, and writes the new
+tokens into the cell.
+`cf-oauth` sends its login request through `RuntimeClient.fetchToolshed()`.
+
+The login hands the callback an OAuth `state` that is encrypted and
+authenticated with a key derived from the toolshed's identity
+(`oauth2-state.ts` beside the OAuth handlers). The state names the auth cell,
+the PKCE verifier, the verified DID, a random value, and an expiry fifteen
+minutes after the login. Nobody without the key can read it or write one, and a
+state sealed for one provider does not open at another's callback. The login
+also sets the random value as an HttpOnly cookie on the callback's path. The
+callback is called by the user's browser, so it carries no proof. Instead it
+requires the cookie to match the state, so a provider URL that one user started
+and another opens writes nothing. Once it has opened the state, the callback
+deletes the cookie, whatever the outcome. It then authorizes the DID in the
+state again before exchanging the code.
+
+The write itself (`durableEdit()` in `runtime/toolshed/lib/custody-ingest.ts`)
+throws when a link stored in a field of the cell redirects part of it into a
+space other than the cell's. With the checks above, a caller authorized for one
+space cannot make the server write to, or spend a token from, another space by
+storing a link. The writes of `custodyIngest` go through `durableEdit()` too,
+and are refused the same way.
 
 The ingest-channel control plane is different in kind, and is the first route
 family to close the authorization half of the gap described below. It does not
@@ -42,9 +92,36 @@ needs the `cf-secret-viewer` treatment webhooks use. Every verb is POST so
 that remains possible later. See
 `docs/features/self-serve-ingest-channels.md`.
 
+The webhook routes authorize the same way, with a write grant rather than an
+`OWNER` grant. The verified DID must hold a write grant
+(`authorizeSpaceWriter()`) on the space a request concerns: the space of each
+cell a create names, the space a list names, or the space a deleted webhook
+delivers to. A webhook writes only what its creator may write: each delivery
+checks the creator's grant again, and refuses a webhook that names no creator,
+as every webhook made before registrations recorded one does; its owner creates
+it again. The server's own principals, which the memory server lets write every
+space, are refused, since a webhook is made for a person. Creating a webhook
+writes its URL and secret into one cell the request names, and each delivery
+sends to another, with the server's authority. A replayed create returns no
+secret, since the secret goes only to the cell. A cell in a space the caller may
+write can hold a link into a space the caller may not, and a write follows such
+links. So each write checks, inside its own transaction, that it lands in the
+space its cell link names, and writes nothing otherwise. The `cf-webhook`
+component calls create and delete through `RuntimeClient.fetchToolshed()`, whose
+worker signs them. The fetch builtins do not sign them, so a pattern creates or
+deletes a webhook only through that component, when the user presses its button.
+
 The protected routes do not expose wildcard CORS. Same-origin shell calls do not
 need CORS. Cross-origin callers must not get a credentialed wildcard surface for
-these routes.
+these routes. Since a proof from any key is valid, refusing cross-origin requests
+is what stops a web page from making a key and signing its own. It also means
+that a page whose origin is not the toolshed's, such as an embedded host, cannot
+use them. `runtime/toolshed/routes/first-party-routes.test.ts` checks the refusal
+on the whole app.
+
+A proof may name the toolshed's public origin (`API_URL`) as well as the
+authority a request was sent to. The server's own runtimes sign for the public
+origin, and `API_INTERNAL_URL` sends their requests to the server's own listener.
 
 ## Request Proof Format
 
@@ -78,11 +155,15 @@ far in the future, and proofs with an excessive lifetime.
 
 ## First-Party Caller Behavior
 
-The runtime adds request proofs only to narrow fetch-builtin requests:
+The runtime adds request proofs only to narrow requests. For a fetch builtin:
 
 - the resolved URL must target the runtime API origin
-- the route path must be one of the protected local routes
-- the method must be `POST`
+- the method and path must be those of one of the protected local routes
+
+A UI component has no key. It calls `RuntimeClient.fetchToolshed()`, and the
+worker that holds the key signs and sends the request, under the same two
+conditions, except that the route may also be one that only a component may
+call: an OAuth login, refresh, or logout, or creating or deleting a webhook.
 
 The runtime replaces caller-supplied proof headers for protected routes. It does
 not add user request proofs to arbitrary external requests, even when the path
@@ -92,25 +173,16 @@ looks like a toolshed route.
 
 These routes are privileged but are not changed in this pass:
 
-- AI routes under `/api/ai/*`. They use provider keys or gateway authority.
-  They have broader caller shapes than the three local fetch-builtin tools. They
-  should get the same kind of caller authentication once their browser and
-  service caller model is written down.
-- Webhook admin routes such as create, list, and delete. They write toolshed
-  service storage. External webhook ingest is separate because it authenticates
-  with a webhook bearer secret and has a different caller model. The ingest
-  channel control plane above is the worked example of what these should adopt:
-  request proof for authentication, space ACL for authorization.
-- Integration admin routes that create, exchange, refresh, or remove tokens.
-  OAuth callbacks are separate because the identity provider calls them. Login,
-  refresh, logout, and token exchange routes need a focused design that binds
-  the user DID to the target auth cell.
+- LLM routes under `/api/ai/llm`. They use provider keys or gateway authority.
+  They have broader caller shapes than the protected routes. They should get the
+  same kind of caller authentication once their browser and service caller model
+  is written down.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
 
 ## Remaining Gaps
 
-- There is no replay cache. The request proof is not trying to prevent replay
+- There is no replay cache, so the request proof does not prevent replay
   of captured HTTP messages. Toolshed expects TLS to keep an attacker from
   observing and replaying a request on the wire. If a complete valid request is
   obtained some other way, it can be replayed until the proof expires. Short
@@ -126,12 +198,18 @@ These routes are privileged but are not changed in this pass:
   logged-in user registry or DID allowlist for these local HTTP routes.
 - The deferred privileged routes remain unauthenticated unless they already have
   a route-specific mechanism.
+- To find the auth cell, the OAuth routes follow its links with the server's
+  authority, reading each document on the way whatever its space. Only the
+  cell the links lead to is then read or written, and only when the caller may
+  write its space. Whether a route admits a link therefore tells the caller
+  where links stored in another space lead.
 - Authentication identifies the caller. For most routes it still does not
-  authorize which user DID may operate on which sandbox, auth cell, or service
-  record. The ingest-channel control plane is the exception and the pattern to
-  copy: it resolves authorization against the space ACL document, so its
-  strength is inherited from the memory layer rather than asserted locally, and
-  it tightens automatically as the ACL model tightens.
+  authorize which user DID may operate on which sandbox or service record.
+  The ingest-channel control plane, the OAuth routes, and the webhook routes
+  are the exceptions, and the pattern to copy: they resolve authorization
+  against the space ACL document, so their strength is inherited from the
+  memory layer rather than asserted locally, and tightens automatically as the
+  ACL model tightens.
 - This does not add new URL allowlists or destination filtering. Existing SSRF
   defenses stay in their current route handlers.
 

@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { spy, stub } from "@std/testing/mock";
 
 import { ChangeSet } from "@codemirror/state";
@@ -27,6 +26,12 @@ import {
 } from "../v2/operation-codec.ts";
 import { Server } from "../v2/server.ts";
 import { parseViewQuery } from "../v2/view-interest.ts";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 const space = "did:key:z6Mk-view-space";
 const principal = "did:key:z6Mk-view-reader";
@@ -383,14 +388,14 @@ describe("view interests", () => {
   });
 
   it("evaluates render demand once when adding supporting delivery", async () => {
-    await set([], [view()]);
-    const [{ handle }] = server.viewInterestsForSpace(space);
-    await server.setViewSelection(space, handle, {
-      generation: 1,
-      delivery: [query("of:support")],
-    });
     const evaluations = spy(server, "evaluateWatchSet");
     try {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: [query("of:support")],
+      });
       await set([]);
       const renderEvaluations = evaluations.calls.filter((call) =>
         call.args[1].some((watch) =>
@@ -727,7 +732,7 @@ describe("view interests", () => {
     }
   });
 
-  it("delivers the support growth a selection owed when an ordinary watch is added before the pass that grows it", async () => {
+  it("delivers the support growth a selection owed in the answer to an ordinary watch added before the pass", async () => {
     await server.writeDocument(space, "of:extra", { label: "extra" });
     await set([], [view()]);
     const [{ handle }] = server.viewInterestsForSpace(space);
@@ -748,9 +753,11 @@ describe("view interests", () => {
       watches: [watch("of:extra")],
     });
     expect(added.error).toBeUndefined();
-    expect(added.ok?.sync.upserts.map((entry) => entry.id)).toEqual([
-      "of:extra",
-    ]);
+    // The answer carries the plans of the grown selection, and with them
+    // the document the growth adds.
+    expect(added.ok?.sync.viewPlans?.[0].generation).toBe(2);
+    expect(added.ok?.sync.upserts.map((entry) => entry.id).toSorted())
+      .toEqual(["of:extra", "of:ordinary"]);
     messages.length = 0;
     await server.flushSessions();
     expect(
@@ -759,7 +766,79 @@ describe("view interests", () => {
           ? message.effect.upserts.map((entry) => entry.id)
           : []
       ),
+    ).toEqual([]);
+    // The grown graph tracks the added document from here on.
+    await server.writeDocument(space, "of:ordinary", { label: "updated" });
+    await server.flushSessions();
+    expect(
+      messages.flatMap((message) =>
+        message.type === "session/effect"
+          ? message.effect.upserts.map((entry) => entry.id)
+          : []
+      ),
     ).toEqual(["of:ordinary"]);
+  });
+
+  it("answers an ordinary watch added before the pass with the documents a selected link was retargeted to", async () => {
+    const linked = (id: string) => ({
+      primary: { "/": { "link@1": { id, path: [], space } } },
+    });
+    const following = {
+      roots: [{
+        id: "of:support",
+        selector: {
+          path: [],
+          schema: {
+            type: "object" as const,
+            properties: {
+              primary: {
+                type: "object" as const,
+                properties: { label: { type: "string" as const } },
+              },
+            },
+          },
+        },
+      }],
+    };
+    for (const id of ["of:before", "of:after", "of:extra"]) {
+      await server.writeDocument(space, id, { label: id });
+    }
+    await server.writeDocument(space, "of:support", linked("of:before"));
+    await set([], [view()]);
+    const [{ handle }] = server.viewInterestsForSpace(space);
+    await server.setViewSelection(space, handle, {
+      generation: 1,
+      delivery: [following],
+    });
+    await server.flushSessions();
+    await server.setViewSelection(space, handle, {
+      generation: 2,
+      delivery: [following, query("of:ordinary")],
+    });
+    await server.writeDocument(space, "of:support", linked("of:after"));
+    const added = await server.watchAdd({
+      type: "session.watch.add",
+      requestId: "add-after-retarget",
+      space,
+      sessionId,
+      watches: [watch("of:extra")],
+    });
+    expect(added.error).toBeUndefined();
+    expect(added.ok?.sync.viewPlans?.[0].generation).toBe(2);
+    expect(added.ok?.sync.upserts.map((entry) => entry.id).toSorted())
+      .toEqual(["of:after", "of:extra", "of:ordinary", "of:support"]);
+    expect(added.ok?.sync.removes.map((entry) => entry.id)).toEqual([
+      "of:before",
+    ]);
+    messages.length = 0;
+    await server.flushSessions();
+    expect(
+      messages.flatMap((message) =>
+        message.type === "session/effect"
+          ? [...message.effect.upserts, ...message.effect.removes]
+          : []
+      ),
+    ).toEqual([]);
   });
 
   it("adds a watch on another branch while retaining the active view", async () => {
@@ -1522,6 +1601,33 @@ describe("view interests", () => {
     expect(ids).toEqual(["of:render"]);
   });
 
+  it("walks a graph a replacement adds on another branch while keeping the view's", async () => {
+    const engine = await server.engineForSpace(space);
+    createBranch(engine, "feature");
+    await set([], [view()]);
+    const [session] = server.accessForTestingOnly.sessionsForSpace(space);
+    const viewGraphs = new Map(session.graphs);
+    expect(viewGraphs.size).toBeGreaterThan(0);
+    using evaluations = spy(server, "evaluateWatchSet");
+
+    const replaced = await set([{
+      id: "feature-owner",
+      kind: "graph",
+      query: { ...query("of:ordinary"), branch: "feature" },
+    }], [view()]);
+
+    expect(evaluations.calls).toHaveLength(0);
+    expect(replaced.upserts.map(({ id, branch }) => ({ id, branch })))
+      .toEqual([
+        { id: "of:render", branch: "" },
+        { id: "of:ordinary", branch: "feature" },
+      ]);
+    expect(replaced.removes).toEqual([]);
+    expect([...session.graphs.keys()].toSorted()).toEqual(
+      [...viewGraphs.keys(), "view-demand:feature"].toSorted(),
+    );
+  });
+
   it("removes an ordinary watch from a view session without walking the rendered demand", async () => {
     await set([watch("of:ordinary")], [view()]);
     using evaluations = spy(server, "evaluateWatchSet");
@@ -1576,5 +1682,430 @@ describe("view interests", () => {
     expect(
       server.demandedInstancesForSpace(space).map((row) => row.id).toSorted(),
     ).toEqual(["of:ordinary", "of:render"]);
+  });
+
+  describe("a view's first selection", () => {
+    /** The document reads the space's engine has served. */
+    const reads = () => {
+      const cache = server.documentCachesDiagnostics().spaces[space];
+      return cache.hits + cache.heldHits + cache.misses;
+    };
+    const effects = () =>
+      messages.flatMap((message) =>
+        message.type === "session/effect" ? [message.effect] : []
+      );
+    const selection = (...ids: string[]) => ids.map((id) => query(id));
+
+    // The session committed the seeded documents itself, and a pass leaves
+    // its own writes out of the frame that settles them. Settling them here
+    // leaves every later frame to carry each document it adds.
+    beforeEach(async () => {
+      await server.flushSessions();
+    });
+
+    it("delivers the selected support in the next pass, reading no document again", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      expect(
+        await server.setViewSelection(space, handle, {
+          generation: 1,
+          delivery: selection("of:support"),
+        }),
+      ).toBe(true);
+      // The one evaluation resolves the selection before it is accepted.
+      expect(evaluations.calls).toHaveLength(1);
+      const before = reads();
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(reads() - before).toBe(0);
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].upserts.map((entry) => entry.id)).toEqual([
+        "of:support",
+      ]);
+      expect(effects()[0].removes).toEqual([]);
+      expect(effects()[0].viewPlans?.[0].generation).toBe(1);
+    });
+
+    it("sends the plans alone for a selection of what the view's demand delivers", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:render"),
+      });
+      const before = reads();
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(reads() - before).toBe(0);
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].upserts).toEqual([]);
+      expect(effects()[0].removes).toEqual([]);
+      expect(effects()[0].viewPlans?.[0].generation).toBe(1);
+    });
+
+    it("keeps delivering the demand a narrower selection leaves out", async () => {
+      await set([watch("of:ordinary")], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      messages.length = 0;
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: [],
+      });
+      await server.flushSessions();
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+      expect(effects().flatMap((effect) => effect.removes)).toEqual([]);
+      messages.length = 0;
+      for (const id of ["of:ordinary", "of:render"]) {
+        await server.writeDocument(space, id, { label: "updated" });
+      }
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:render"]);
+    });
+
+    it("delivers only what a wider selection adds to the demand", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:render", "of:support", "of:ordinary"),
+      });
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:support"]);
+      expect(server.demandedInstancesForSpace(space).map((row) => row.id))
+        .toEqual(["of:render"]);
+      // The support graph tracks what it added from here on.
+      messages.length = 0;
+      await server.writeDocument(space, "of:ordinary", { label: "updated" });
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id)),
+      ).toEqual(["of:ordinary"]);
+    });
+
+    it("delivers the current documents when a commit lands between the selection and its pass", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      await server.writeDocument(space, "of:support", { label: "earlier" });
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support", "of:ordinary"),
+      });
+      for (const id of ["of:render", "of:support"]) {
+        await server.writeDocument(space, id, { label: "later" });
+      }
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      const upserts = effects().flatMap((effect) => effect.upserts);
+      expect(upserts.map((entry) => entry.id).toSorted()).toEqual([
+        "of:ordinary",
+        "of:render",
+        "of:support",
+      ]);
+      for (const entry of upserts) {
+        expect(entry.doc?.value).toEqual({
+          label: entry.id === "of:ordinary" ? "of:ordinary" : "later",
+        });
+      }
+      // Each document reaches the session once.
+      messages.length = 0;
+      await server.flushSessions();
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+    });
+
+    it("answers a watch replacement that arrives before the pass with the selected support, evaluating nothing again", async () => {
+      await set([watch("of:ordinary")], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support"),
+      });
+      const before = reads();
+      const removed = await server.watchRemove({
+        type: "session.watch.remove",
+        requestId: "remove-before-pass",
+        space,
+        sessionId,
+        watchIds: ["of:ordinary"],
+      });
+      expect(removed.error).toBeUndefined();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(reads() - before).toBe(0);
+      expect(removed.ok?.sync.upserts.map((entry) => entry.id)).toEqual([
+        "of:support",
+      ]);
+      expect(removed.ok?.sync.removes.map((entry) => entry.id)).toEqual([
+        "of:ordinary",
+      ]);
+      expect(removed.ok?.sync.viewPlans?.[0].generation).toBe(1);
+      messages.length = 0;
+      await server.flushSessions();
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+    });
+
+    it("delivers the selected support with its plans in the answer to an ordinary watch added before the pass", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support"),
+      });
+      const before = reads();
+      const added = await server.watchAdd({
+        type: "session.watch.add",
+        requestId: "add-before-pass",
+        space,
+        sessionId,
+        watches: [watch("of:ordinary")],
+      });
+      expect(added.ok?.sync.viewPlans?.[0].generation).toBe(1);
+      expect(added.ok?.sync.upserts.map((entry) => entry.id).toSorted())
+        .toEqual(["of:ordinary", "of:support"]);
+      // The added watch's document is the one read.
+      expect(reads() - before).toBe(1);
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+      await server.writeDocument(space, "of:support", { label: "updated" });
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id)),
+      ).toEqual(["of:support"]);
+    });
+
+    it("delivers nothing of a selection whose view is removed before the pass", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support"),
+      });
+      const unmounted = await set([], []);
+      expect(unmounted.upserts).toEqual([]);
+      messages.length = 0;
+      await server.writeDocument(space, "of:support", { label: "updated" });
+      await server.flushSessions();
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+    });
+
+    it("retracts the selected support when the view is removed after the pass", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support"),
+      });
+      await server.flushSessions();
+      const holdings = await set([], [view()]);
+      expect(holdings.upserts.map((entry) => entry.id).toSorted()).toEqual([
+        "of:render",
+        "of:support",
+      ]);
+      const unmounted = await server.watchSet({
+        type: "session.watch.set",
+        requestId: "unmount",
+        space,
+        sessionId,
+        watches: [],
+        views: [],
+        holdings: holdings.upserts.map(({ id, seq }) => ({ id, seq })),
+      });
+      expect(unmounted.ok?.sync.removes.map((entry) => entry.id).toSorted())
+        .toEqual(["of:render", "of:support"]);
+      messages.length = 0;
+      await server.writeDocument(space, "of:support", { label: "updated" });
+      await server.flushSessions();
+      expect(effects().flatMap((effect) => effect.upserts)).toEqual([]);
+    });
+
+    it("retracts the support a later selection drops", async () => {
+      await set([], [view()]);
+      const [{ handle }] = server.viewInterestsForSpace(space);
+      await server.setViewSelection(space, handle, {
+        generation: 1,
+        delivery: selection("of:support", "of:ordinary"),
+      });
+      await server.flushSessions();
+      messages.length = 0;
+      await server.setViewSelection(space, handle, {
+        generation: 2,
+        delivery: selection("of:ordinary"),
+      });
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.removes.map((entry) => entry.id)),
+      ).toEqual(["of:support"]);
+    });
+
+    it("delivers two views' first selections in one pass, reading again only the delivery the later resolution did not walk", async () => {
+      const panel: ViewInterest = {
+        ...view(),
+        id: "panel",
+        query: query("of:render"),
+      };
+      await set([], [view(), panel]);
+      const handles = server.viewInterestsForSpace(space).map((interest) =>
+        interest.handle
+      );
+      messages.length = 0;
+      await server.setViewSelection(
+        space,
+        handles.find((handle) => handle.viewId === "screen")!,
+        { generation: 1, delivery: selection("of:support") },
+      );
+      await server.setViewSelection(
+        space,
+        handles.find((handle) => handle.viewId === "panel")!,
+        { generation: 1, delivery: selection("of:ordinary") },
+      );
+      const before = reads();
+      await server.flushSessions();
+      // The session keeps the graphs of the later resolution, so the pass
+      // walks the earlier selection's one root and no other.
+      expect(reads() - before).toBe(1);
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:support"]);
+      expect(
+        effects().at(-1)?.viewPlans?.map((plan) => [plan.id, plan.generation]),
+      ).toEqual([["screen", 1], ["panel", 1]]);
+      // Both selections' documents are tracked from here on.
+      messages.length = 0;
+      for (const id of ["of:ordinary", "of:support"]) {
+        await server.writeDocument(space, id, { label: "updated" });
+      }
+      await server.flushSessions();
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id))
+          .toSorted(),
+      ).toEqual(["of:ordinary", "of:support"]);
+    });
+
+    it("extends the support graph for a second view's first selection without evaluating the first view's again", async () => {
+      const panel: ViewInterest = {
+        ...view(),
+        id: "panel",
+        query: query("of:ordinary"),
+      };
+      await set([], [view(), panel]);
+      const handles = server.viewInterestsForSpace(space).map((interest) =>
+        interest.handle
+      );
+      const screen = handles.find((handle) => handle.viewId === "screen")!;
+      const second = handles.find((handle) => handle.viewId === "panel")!;
+      await server.setViewSelection(space, screen, {
+        generation: 1,
+        delivery: selection("of:render"),
+      });
+      await server.flushSessions();
+      messages.length = 0;
+      using evaluations = spy(server, "evaluateWatchSet");
+      await server.setViewSelection(space, second, {
+        generation: 1,
+        delivery: selection("of:support"),
+      });
+      await server.flushSessions();
+      expect(evaluations.calls).toHaveLength(1);
+      expect(
+        effects().flatMap((effect) => effect.upserts.map((entry) => entry.id)),
+      ).toEqual(["of:support"]);
+      expect(
+        effects().at(-1)?.viewPlans?.map((plan) => [plan.id, plan.generation]),
+      ).toEqual([["screen", 1], ["panel", 1]]);
+    });
+  });
+
+  describe("a space no serving loop serves", () => {
+    const effects = () =>
+      messages.flatMap((message) =>
+        message.type === "session/effect" ? [message.effect] : []
+      );
+
+    // Settles the seeded documents, so that a later frame carries only what
+    // the case changes.
+    beforeEach(async () => {
+      await server.flushSessions();
+    });
+
+    it("carries the reason in the plan the registration of a view on it returns", async () => {
+      server.setSpaceUnserved(space, "heap-limit");
+
+      const sync = await set([], [view()]);
+
+      expect(sync.viewPlans?.map((plan) => plan.unserved)).toEqual([
+        "heap-limit",
+      ]);
+    });
+
+    it("sends a view on the space its plan with the reason once marked, and without it once the mark is cleared", async () => {
+      await set([], [view()]);
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].upserts).toEqual([]);
+      expect(effects()[0].viewPlans?.map((plan) => plan.unserved)).toEqual([
+        "heap-limit",
+      ]);
+
+      messages.length = 0;
+      server.setSpaceUnserved(space, undefined);
+      await server.flushSessions();
+      expect(effects()).toHaveLength(1);
+      expect(effects()[0].viewPlans).toHaveLength(1);
+      expect(effects()[0].viewPlans?.[0]).not.toHaveProperty("unserved");
+    });
+
+    it("sends nothing for a mark that does not change", async () => {
+      await set([], [view()]);
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+
+      expect(effects()).toEqual([]);
+    });
+
+    it("sends nothing to a session that holds no view", async () => {
+      await set([watch("of:ordinary")]);
+      await server.flushSessions();
+      messages.length = 0;
+
+      server.setSpaceUnserved(space, "heap-limit");
+      await server.flushSessions();
+
+      expect(effects()).toEqual([]);
+    });
+
+    it("leaves the plans of a view on another space without the reason", async () => {
+      server.setSpaceUnserved("did:key:z6Mk-view-other-space", "heap-limit");
+
+      const sync = await set([], [view()]);
+
+      expect(sync.viewPlans).toHaveLength(1);
+      expect(sync.viewPlans?.[0]).not.toHaveProperty("unserved");
+    });
   });
 });

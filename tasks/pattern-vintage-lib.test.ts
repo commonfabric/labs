@@ -1,6 +1,5 @@
 import { expect } from "@std/expect";
 import { exists } from "@std/fs";
-import { describe, it } from "@std/testing/bdd";
 
 import type { JSONSchema, JSONSchemaObj } from "@commonfabric/api";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
@@ -8,6 +7,7 @@ import {
   decomposeSchema,
   STORED_ARGUMENT_SCHEMA_REFUSAL,
 } from "@commonfabric/runner";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   schemaRelaxedForComparison,
@@ -1797,6 +1797,47 @@ describe("promoting a generation", () => {
       expect(staged, "the source path is still in the index").not.toContain(
         path.slice(root.length + 1),
       );
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+
+  it("FAILS with git's reason, and moves nothing, when `git mv` refuses a tracked fixture", async () => {
+    // A tracked fixture must move through git or not at all: falling back to a
+    // plain rename here would produce the delete-plus-add diff the tracked
+    // path exists to avoid. A held index lock is one ordinary way `git mv`
+    // refuses while `git ls-files` still reads the index.
+    const root = await Deno.makeTempDir({ prefix: "vintage-promote-" });
+    try {
+      const git = (...args: string[]) =>
+        new Deno.Command("git", {
+          args,
+          cwd: root,
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+      await git("init", "-q");
+
+      const auto = `${root}/topics/t.test.tsx/${AUTO}`;
+      await Deno.mkdir(auto, { recursive: true });
+      const stamp = "2026-01-09T00-00-00.000Z";
+      const path = `${auto}/${vintageFileName(stamp, ID_A)}`;
+      await Deno.writeTextFile(path, "a committed generation");
+      await git("add", "-A");
+      await Deno.writeTextFile(`${root}/.git/index.lock`, "");
+
+      const ref = parseVintagePath(path, root)!;
+      await expect(promoteVintage(ref)).rejects.toThrow(
+        /^git mv .* failed: .*index\.lock/s,
+      );
+
+      expect(await Deno.readTextFile(path), "the source moved anyway").toBe(
+        "a committed generation",
+      );
+      expect(
+        await exists(promotedPath(ref)),
+        "the fixture was renamed behind git's back",
+      ).toBe(false);
     } finally {
       await Deno.remove(root, { recursive: true });
     }

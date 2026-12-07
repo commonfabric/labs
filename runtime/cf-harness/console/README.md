@@ -71,13 +71,16 @@ shared host, a tailnet with an access policy — and not behind a public address
   its identity can write to: the DID of one `cf space create` makes, or the
   legacy name of one that already exists. `assign_slug` composes the URL a
   person opens from the API URL, the space's DID, and the slug.
-- **A connected model provider.** The provider preference lives in
+- **A model provider.** The provider preference lives in
   `$CF_HARNESS_HOME/config.json` and its credentials in
   `$CF_HARNESS_HOME/auth.json`, both written by `cf-harness config set` and
   `cf-harness auth`. `CF_HARNESS_HOME` defaults to `$HOME/.cf-harness`. For
   `openai-compatible-gateway`, the key comes from `CF_HARNESS_API_KEY` or
-  `OPENAI_API_KEY` instead; for `openai-codex`, the server preflights the stored
-  credential and refuses to start when it is not connected.
+  `OPENAI_API_KEY` instead. For `openai-codex`, the server starts whether or not
+  the credential is connected. It refuses a task while none is, naming
+  `cf-harness auth`, and reads the store again for each task, so the task after
+  `cf-harness auth login openai-codex` runs without a restart. Its `model.auth`
+  health row reports the credential's status as last observed.
 - **A model credential.** For `openai-compatible-gateway`, `CF_HARNESS_API_KEY`
   or `OPENAI_API_KEY`; a turn started without one fails on its first model call
   rather than at startup, because the key is read per request.
@@ -235,7 +238,7 @@ otherwise earned from later evidence. The
 [seeding guidance](../README.md#seeding-the-pattern-index) distinguishes raw
 connector readers from pieces built and evaluated with a person.
 
-`--host-mount name=<name>,source=<host path>,target=<sandbox path>[,mode=readonly|writable]`
+`--host-mount name=<name>,source=<host path>,target=<sandbox path>[,mode=readonly|writable][,hide=<name>]...`
 takes the same spec the CLI takes, and is repeatable. It is how a reference tree
 — a corpus to work from, a checkout to read — reaches the sandbox a task runs
 in.
@@ -758,10 +761,11 @@ nothing else about it.
 
 The holder of the token attaches with `POST /api/browser-host/stream`,
 `{"turnId", "token"}`, answered with Server-Sent Events: each operation arrives
-as a `request` event whose data is `{"id", "operation"}`, and a `close` event
-says the turn is over and the stream ends. Operations sent before the host
-attaches wait for it, and the first attach is the only one: a second answers
-409. Each result goes back with `POST /api/browser-host/result`,
+as a `request` event whose data is `{"id", "session", "operation"}`, with
+`session` absent for the turn's unnamed session, and a `close` event says the
+turn is over and the stream ends. Operations sent before the host attaches wait
+for it, and the first attach is the only one: a second answers 409. Each result
+goes back with `POST /api/browser-host/result`,
 `{"turnId", "token", "id", "result"}`; a result that is not one answers 400, an
 id nobody waits on 404, and a body over 32 MiB 413 without the rest being read.
 A request whose token does not match answers 404, as one for a turn with no host
@@ -772,12 +776,18 @@ An operation waits for its result however long it takes, since a hand-off waits
 for the owner. The run can end it early by aborting it. One the host has not
 been sent is simply withdrawn; one it holds is withdrawn with a `withdraw` event
 whose data is `{"id"}`, and the host stops it if it can and answers it as it
-ended. That answer is the acknowledgment: no later operation reaches the host
-until it arrives, so nothing the host does for a withdrawn call overlaps the
-next. A result that is not one settles its operation as failed rather than
-leaving it waiting. When the host's stream ends, every outstanding and later
-operation settles as `session-ended`, and so does every operation when the turn
-ends. The operation and result shapes are `src/contracts/browser-host.ts`.
+ended. That answer is the acknowledgment: no later operation for the same
+session reaches the host until it arrives, so nothing the host does for a
+withdrawn call overlaps the next one in its session, while other sessions carry
+on. A `session-list` or `site-of` concerns no one session, and waits on none. A
+request with a malformed session name, a `session-open` or `session-close` that
+names no session, a `session-list` or `site-of` that names one, and a `site-of`
+asking about more than 1000 hosts are answered `invalid` without reaching the
+host. A result that is not one for its operation settles the operation as failed
+rather than leaving it waiting. When the host's stream ends, every outstanding
+and later operation settles as `session-ended`, and so does every operation when
+the turn ends. The operation and result shapes are
+`src/contracts/browser-host.ts`.
 
 The `/api/` routes answer only the console's own page and clients that are not
 browsers: a request a browser marks as a navigation, or as made by another
@@ -928,9 +938,14 @@ the console's fabric session signs as. It admits a label naming that owner, and
 the whole family of prompt caveats, which is what a web page's content carries.
 A prompt caveat says not to trust content as instructions to a model. A display
 shows the content to a person, so admitting the caveat does not discharge it. A
-label naming anyone else, a space, a web origin, or any other kind of caveat
-does not fit, and neither does a label that could not be read. A console that
-cannot read its owner's identity shows only values whose label names no one.
+clause of alternatives fits when one of its alternatives fits (CFC §8.10.3), so
+the owner's own prompt, the hits released from their data, and their account
+data on a site, as a browsing run labels each, `anyOf(User(owner), ...)`, are
+shown. A clause none of whose alternatives fits, such as one naming only someone
+else, a space, a web origin, or another kind of caveat, does not fit, and
+neither does a label that could not be read, even as one alternative among
+others. A console that cannot read its owner's identity shows only values whose
+label names no one.
 
 ## Sessions
 

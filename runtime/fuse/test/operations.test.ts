@@ -1,10 +1,15 @@
 import { assert } from "@std/assert";
 import { expect } from "@std/expect";
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 
 import type { PieceController } from "@commonfabric/piece/ops";
 import { linkRefFrom } from "@commonfabric/runner/shared";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { CfcProjectionAnnotator } from "../annotations.ts";
 import {
@@ -276,7 +281,7 @@ class Arguments {
 
   /** A pointer to a `fuse_file_info` holding `flags` and `fh`. */
   fileInfo(flags: number, fh = 0n): Deno.PointerValue {
-    const bytes = new Uint8Array(linuxPlatform.FUSE_FILE_INFO_SIZE);
+    const bytes = new Uint8Array(linuxPlatform.FH_OFFSET + 8);
     const pointer = this.bytes(bytes);
     new DataView(bytes.buffer).setInt32(0, flags, true);
     linuxPlatform.writeFileInfo(pointer, fh);

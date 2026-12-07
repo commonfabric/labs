@@ -93,6 +93,7 @@ import type {
   CfcLabelMetadataObservation,
   CfcLabelMetadataProtectionMode,
   CfcMetadata,
+  CfcPatternReclassification,
   CfcPolicyEvaluationMode,
   CfcPreparationWork,
   CfcRefusalDetail,
@@ -387,6 +388,19 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * was installed). Optional, like the observer.
    */
   openedSpaces?(): MemorySpace[];
+
+  /**
+   * Whether the replica of `space` covers the document `id` names under
+   * `scope` (`IStorageProvider.hasLocalDocumentCoverage()`), or `undefined`
+   * when this manager holds no provider for `space`. Unlike `open()`, it opens
+   * nothing and is no use of the space, so a release pass under way can
+   * still release the space.
+   */
+  documentCovered?(
+    space: MemorySpace,
+    id: URI,
+    scope?: CellScope,
+  ): boolean | undefined;
 
   /**
    * Declares the read ceiling every session this manager opens carries in
@@ -872,15 +886,22 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   pendingCrossSpacePromiseCount?(): number;
 
   /**
-   * Whether a link target in `space` should be background-pulled because this
-   * replica has never seen the doc (fresh-replica read asymmetry): selector
+   * Whether a link target in `space` should be background-pulled, because
+   * nothing shows that the replica's session watches the doc. One case is a
+   * doc the replica has never seen (fresh-replica read asymmetry): selector
    * driven syncs only deliver what a schema covered, so a link can point at a
    * same-space doc no selector ever walked — without a pull such reads mask
-   * as `undefined`, indistinguishable from absence. Returns true exactly once
-   * per (space, id, scope) per manager lifetime and only when the local
-   * replica holds no state for the doc; the caller kicks the actual sync (see
-   * the link-resolution hop loop). Optional: managers without lazy remote
-   * replication (e.g. test mocks) simply don't implement it.
+   * as `undefined`, indistinguishable from absence. The other is a doc the
+   * replica holds from its own commit alone
+   * (`ISpaceReplica.lacksWatchEvidence()`): the read is served, and without
+   * a pull it keeps returning the replica's own version while other sessions
+   * change the doc. Returns true only in those two cases, and at most once
+   * per (space, id, scope) until the replica drops the doc, the kicked sync
+   * rejects and its caller retracts the reservation
+   * (`retractDocPullKick()`), or the manager releases the space; the caller
+   * kicks the actual sync (see the link-resolution hop loop). Optional: managers
+   * without lazy remote replication (e.g. test mocks) simply don't implement
+   * it.
    */
   shouldPullDoc?(
     space: MemorySpace,
@@ -931,7 +952,8 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * documents those watches alone kept loaded. A document is kept while a
    * reader (`addDocumentReader()`) reads it, while its hold token
    * (`holdDocument()`) is reachable, while a sink on the replica names it,
-   * or while a local write to it is pending; a root loaded or read since
+   * while a local write to it is pending, or while its space is open if
+   * `IStorageProvider.syncWhileOpen()` loaded it; a root loaded or read since
    * the previous call began keeps its watch through this one. A later read
    * of a dropped document loads it again. A space whose server does not
    * advertise `watchRemoveV1` keeps every watch. Resolves once every space's
@@ -1245,6 +1267,22 @@ export interface IStorageProvider {
      * keys the arriving doc under that instance. Absent = the manager's
      * own instance, exactly as before. */
     instance?: ScopeKey,
+  ): Promise<Result<Unit, Error>>;
+
+  /**
+   * Like {@link sync}, for a document the runtime watches on its own account
+   * because the space is open. No release pass removes the document's watch
+   * or drops the document, and neither counts as a use of the space unless
+   * a write to the document is pending, so a space nothing else uses is
+   * still released, which ends the watch ("Releasing a space's session" in
+   * `docs/features/document-release.md`). A removal the server pushes for
+   * the document stands, as it does for any document: the document then
+   * stays loaded and unwatched.
+   */
+  syncWhileOpen(
+    uri: URI,
+    selector?: SchemaPathSelector,
+    scope?: CellScope,
   ): Promise<Result<Unit, Error>>;
 
   /**
@@ -1877,6 +1915,16 @@ export interface TransactionCommitReceipt {
 }
 
 /**
+ * A user- or session-scoped instance of a document
+ * (`IStorageTransaction.unproducedScopedInstance`).
+ */
+export type UnproducedScopedInstance = {
+  space: MemorySpace;
+  id: URI;
+  scope: "user" | "session";
+};
+
+/**
  * Representation of a storage transaction, which can be used to query state and
  * assert / retract while maintaining consistency guarantees. Storage ensures
  * that transactions retain consistent view of the whole storage through it's
@@ -1928,15 +1976,14 @@ export interface IStorageTransaction {
   derivedWrites?: boolean;
 
   /**
-   * The first user- or session-scoped instance, as `<space>/<scope>/<id>`,
-   * that this transaction read through a link while the instance was missing
-   * and another derivation registered in the same runtime writes the document
-   * and has not yet run for that instance. Set by link resolution on a serving
-   * runtime only, where such an instance is one the serving loop has not
-   * produced yet, and read by the reactive action's commit, which a run that
-   * read one does not make.
+   * The first user- or session-scoped instance that this transaction read
+   * through a link while the instance was missing and another derivation
+   * registered in the same runtime writes the document and has not yet run for
+   * that instance. Set by link resolution on a serving runtime only, where
+   * such an instance is one the serving loop has not produced yet, and read by
+   * the reactive action's commit, which a run that read one does not make.
    */
-  unproducedScopedInstance?: string;
+  unproducedScopedInstance?: UnproducedScopedInstance;
 
   /**
    * The scope INSTANCE identity this transaction's scoped reads and writes
@@ -2043,8 +2090,10 @@ export interface IStorageTransaction {
    * Make this transaction's writes AUTHORITATIVE: every value write is
    * recorded and committed even when it equals the currently-visible
    * state, instead of being elided as a no-op (deletes of absent slots
-   * stay no-ops — there is nothing to assert). Implies
-   * {@link markWholeDocumentWrites}, so the writes also commit as
+   * stay no-ops — there is nothing to assert), except an equal write to a
+   * document {@link markImmutableDocument} marks whose shown value the
+   * store held. Implies {@link markWholeDocumentWrites}, so the writes
+   * also commit as
    * whole-document set/delete and the mergeable intents they recorded are
    * abandoned. One-way; there is no un-mark.
    *
@@ -2069,6 +2118,29 @@ export interface IStorageTransaction {
    * (`normalizeAndDiff`), whose equal-leaf elision sits ABOVE the
    * transaction layer and must yield for the same reason. */
   isAuthoritativeWrites?(): boolean;
+
+  /**
+   * Mark the document at `address` as immutable: a document under its id
+   * holds the one value its writer computes for that id, so a stored version
+   * of it is the value any write of it would write. A value write to it equal
+   * to the value this transaction reads there is then elided under
+   * {@link markAuthoritativeWrites} as well, which otherwise records it, when
+   * the replica's value for the document is one the store held
+   * (`ISpaceReplica.holdsStoredValue()`): the store still holds it, so the
+   * write would assert what is there. A write to a document whose value the
+   * store never held, or that a pending write lies over, is recorded as
+   * authoritative mode records it. The mark changes nothing for a
+   * transaction that is not authoritative, whose equal writes are elided
+   * either way.
+   *
+   * A writer that derives a document's id from its content, and so writes
+   * the same document again whenever it computes the same content, marks it
+   * to keep an authoritative transaction from storing every such document
+   * again.
+   */
+  markImmutableDocument?(
+    address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
+  ): void;
 
   /**
    * Emit this transaction's document writes as WHOLE-DOCUMENT set/delete
@@ -2212,6 +2284,17 @@ export interface IStorageTransaction {
   getPotentiallyExternalReadActivities?(): Iterable<IReadActivity> | undefined;
 
   /**
+   * Optional. Freezes every record that
+   * `getPotentiallyExternalReadActivities` lists, so that each keeps the
+   * metadata object it carries; that object stays as open to change as it
+   * was. Returns a count that advances whenever that list gains a record or
+   * is emptied, so two calls that return the same count frame a list of the
+   * same records, each with the same metadata object. Returns `undefined`
+   * where the transaction froze nothing.
+   */
+  freezeReadActivityRecords?(): number | undefined;
+
+  /**
    * Optional ordered log of every applied write attempt, in transaction
    * order, stamped on the same per-transaction activity clock as read
    * activities. Unlike `getWriteDetails` (per-path, last-value upserts,
@@ -2237,6 +2320,14 @@ export interface IStorageTransaction {
    * instead of materializing novelty/history attestations.
    */
   getWriteDetails?(space: MemorySpace): Iterable<TransactionWriteDetail>;
+
+  /**
+   * Whether the store serving `space` refuses every write the space's access
+   * list does not grant, as the replica's session was told when it opened
+   * (`ISpaceReplica.accessListsEnforced()`). Optional: a transaction without
+   * it reads as `false`.
+   */
+  storeEnforcesAccessLists?(space: MemorySpace): boolean;
 
   /**
    * Optional write details narrowed to one document.
@@ -2753,6 +2844,13 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
   setCfcContentAddressedLabels(enabled: CfcContentAddressedLabels): void;
 
   /**
+   * Whether commit preparation stores a reclassified value's
+   * creator-releasable `User` clauses as that clause or the declared policy.
+   * Set by the runtime at creation; a change after prepare invalidates it.
+   */
+  setCfcPatternReclassification(enabled: CfcPatternReclassification): void;
+
+  /**
    * Set the exchange-rule policy evaluation dial (Epic B5, spec §4.4.5).
    * Anti-downgrade pinned: once `enforce`, weakening throws.
    */
@@ -3187,7 +3285,6 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
   resolveCfcPolicyManifest(
     reference: unknown,
     destinationSpace?: MemorySpace,
-    bindCommit?: boolean,
   ): unknown;
 
   /** Whether the exact manifest is installed for a destination space. */
@@ -3939,6 +4036,16 @@ export interface ISpaceReplica extends ISpace {
    */
   markedSplices?(): boolean;
 
+  /**
+   * Whether this replica's session, when it last opened, was told that the
+   * server enforces the space's access list
+   * (`SessionOpenResult.accessListsEnforced`), so that the list, as the
+   * replica holds it, names everyone but the deployment's service principals
+   * who may write the space. `false` until a session has opened. Optional: a
+   * replica without it reads as `false`.
+   */
+  accessListsEnforced?(): boolean;
+
   /** The sizes of the structures this replica holds. */
   getSizes?(): SpaceStorageSizes;
 
@@ -3990,6 +4097,21 @@ export interface ISpaceReplica extends ISpace {
   /** Whether the server this replica's session is on reports the links
    * its walks follow out of the space (`syncCrossingsV1`). */
   crossingsReported?(): boolean;
+
+  /**
+   * Whether a watch through this replica on the space's invitation ledger
+   * revision document (`SPACE_INVITES_REVISION_DOC_ID`) sees it move with
+   * every change to the ledger: the session is on the space's default branch,
+   * where the invitation service moves it, and its server advertises
+   * `spaceInvitesRevision`, as the session's latest handshake said. A session
+   * on another branch sees the document as it stood at the fork, and one that
+   * asked to fork a branch is taken to be of it, even where the server opened
+   * it on the default branch, since `session.open` does not say. A session
+   * replaced on reconnect (`IStorageManager.subscribeSpaceSessionReplaced()`)
+   * is on a server that may answer otherwise, so a reader whose watch rests on
+   * the answer asks again then.
+   */
+  invitesRevisionWatchable?(): boolean;
 
   /** Waits for session restoration before issuing fallback subscriptions. */
   whenSessionRestored?(): Promise<void>;
@@ -4090,6 +4212,26 @@ export interface ISpaceReplica extends ISpace {
   ): Promise<Error | PullError | undefined>;
 
   /**
+   * Whether the replica holds the document from its own commit alone, with
+   * nothing to show that its session watches it: no frame has delivered the
+   * document, and no watch of the replica's is rooted at it. Where no watch
+   * reaches such a document, it stays at the replica's own version while
+   * other sessions change it, until something loads it. The replica cannot
+   * rule out that a watch rooted at another document reaches it, so this
+   * returns `true` in two such cases as well: a document a load reaches
+   * whose answer has not arrived, and one the commit created within the
+   * reach of a watch that already existed, since the refresh that follows a
+   * commit leaves the committing session's own write out of its frame.
+   * `instance` names a scoped document's instance where it is not the
+   * replica's own.
+   */
+  lacksWatchEvidence?(
+    id: URI,
+    scope?: CellScope,
+    instance?: ScopeKey,
+  ): boolean;
+
+  /**
    * Whether the replica holds a known stored version of the document, with
    * no pending local write, refused local fold, or incomplete wave promotion.
    * A watched delivery establishes it, including absence; a newer own write
@@ -4102,6 +4244,25 @@ export interface ISpaceReplica extends ISpace {
    * of later changes.
    */
   isConfirmedDocument?(
+    id: URI,
+    scope?: CellScope,
+    identity?: ScopeKeyIdentity,
+  ): boolean;
+
+  /**
+   * Whether the value the replica shows for the document is one the store
+   * held: with no pending local write over it and no refused write folded
+   * into it, and established by a delivery at or past its seq, by a whole
+   * write of the replica's own that the store accepted, or by verified
+   * content under its content-addressed id in space scope. Unlike
+   * {@link isConfirmedDocument}, a whole write the store accepted as part
+   * of a wave counts once it has promoted locally with no pending write
+   * left on the document, which is the state a serving runtime's own whole
+   * write leaves where no frame follows it. Says nothing of commits since:
+   * a mutable document may have changed in the store after the replica took
+   * its value.
+   */
+  holdsStoredValue?(
     id: URI,
     scope?: CellScope,
     identity?: ScopeKeyIdentity,
@@ -4156,6 +4317,19 @@ export interface ISpaceReplica extends ISpace {
       readonly reads?: ClientCommit["reads"];
     },
   ): SealedNativeCommit;
+
+  /**
+   * Records that a sealing run read `reads` here while writing nothing here
+   * (`ITransactionSealSink.sealSpaceReads`). The pending writes those reads
+   * saw are then the run's dependencies, as a sealed commit's pending reads
+   * are its own, so the replica dropping one is known on the result.
+   * Undefined when the reads saw no pending write. `identity` is as for
+   * {@link sealNative}.
+   */
+  sealReads(
+    reads: readonly { id: URI; scope?: CellScope }[],
+    identity?: ScopeKeyIdentity,
+  ): SealedReads | undefined;
 
   /**
    * The operations, preconditions, and read set `transaction` would hand
@@ -4412,8 +4586,19 @@ export type DroppedSealedWrites = ReadonlyMap<
   "operation" | ReadonlySet<number>
 >;
 
+/** What a sealing run read in one space ({@link ISpaceReplica.sealReads}). */
+export interface SealedReads {
+  /**
+   * Whether the replica has rejected the run on its own, ahead of any
+   * verdict: a pending write it read was dropped, or the replica was reset.
+   * Known as soon as it happens, and for a sealed commit before `settled`
+   * resolves.
+   */
+  rejectedLocally(): boolean;
+}
+
 /** A replica's handle for one sealed native commit. */
-export interface SealedNativeCommit {
+export interface SealedNativeCommit extends SealedReads {
   /** The replica-local seq the sealed pending writes are keyed by. */
   localSeq: number;
 

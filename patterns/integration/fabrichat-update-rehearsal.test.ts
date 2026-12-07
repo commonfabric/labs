@@ -61,7 +61,6 @@ import { expect } from "@std/expect";
 import { walk } from "@std/fs";
 import { fromFileUrl, join, relative } from "@std/path";
 import * as posix from "@std/path/posix";
-import { afterAll, beforeAll, describe, it } from "@std/testing/bdd";
 
 import { createSession, Identity } from "@commonfabric/identity";
 import { PiecesController } from "@commonfabric/piece/ops";
@@ -84,6 +83,12 @@ import {
   EmulatedStorageManager,
   newLoopbackServer,
 } from "@commonfabric/runner/storage/cache.deno";
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { moduleByteCache } from "./pieces-controller.ts";
 
@@ -472,12 +477,6 @@ const rehearse = (
       viewedRooms: kindsOf(
         await manager.key("$VIEWS").key("chats").key("rooms").pull(),
       ),
-      principals: await room.key("participantPrincipals").pull(),
-      viewedPrincipals: await room.key("$VIEWS").key("room")
-        .key("participantPrincipals").pull(),
-      entries: ((await room.key("participantEntries").pull()) as
-        | { principal?: string }[]
-        | undefined)?.map((entry) => entry.principal ?? "none"),
       members: membersOf(await room.key("members").pull()),
       viewedMembers: membersOf(
         await room.key("$VIEWS").key("room").key("members").pull(),
@@ -900,10 +899,7 @@ const rehearse = (
         rooms: ["direct", "group"],
         viewedRooms: ["direct", "group"],
         // Everyone the group room's space admits, of whom only the owner has
-        // joined, so has a profile to pair with their principal.
-        principals: groupPrincipals,
-        viewedPrincipals: groupPrincipals,
-        entries: [owner.did()],
+        // joined, so has a profile.
         members: groupMembers,
         viewedMembers: groupMembers,
         // No room's roster attests anyone but the owner, so every notice is
@@ -917,13 +913,7 @@ const rehearse = (
       // space's access list in this tree and may be derived otherwise in the
       // deployed release, so what was read of it before the update is not
       // held to what is read after.
-      const membership = [
-        "principals",
-        "viewedPrincipals",
-        "entries",
-        "members",
-        "viewedMembers",
-      ];
+      const membership = ["members", "viewedMembers"];
       const withoutMembers = (views: object | undefined) =>
         Object.fromEntries(
           Object.entries(views ?? {}).filter(([key]) =>

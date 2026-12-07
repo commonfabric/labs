@@ -350,6 +350,7 @@ export const attachMemorySocketPipeline = (
       // a raised one is traced as well.
       const parsed = MemoryServer.parseClientMessage(payload, {
         commitLabelTableV1: true,
+        groupedCommitReadsV1: true,
         slotLimit: server.options?.untrustedMessageSlots,
       });
       if (parsed?.type !== "transact") return;

@@ -783,11 +783,6 @@ const arraySpliceHunks = (
     return undefined;
   }
 
-  // Where the length holds, a script of substitutions alone replaces the
-  // elements the per-index diff does, and nothing is gained.
-  if (sameLength && runs.every((hunk) => hunk.remove === hunk.add)) {
-    return undefined;
-  }
   // A shortest script can remove an element and add it back where it was,
   // the same value at the same index, which the per-index diff leaves out.
   // An element can be any size, so a count of elements says nothing of what
@@ -1326,6 +1321,10 @@ export class V2StorageTransaction implements IStorageTransaction {
   #branches = new Map<MemorySpace, SpaceBranch>();
   #readActivities: IReadActivity[] = [];
   #potentiallyExternalReadActivities: IReadActivity[] = [];
+  // How many times `#potentiallyExternalReadActivities` gained a record or
+  // was emptied, and how many of its leading records are frozen.
+  #potentiallyExternalReadRevision = 0;
+  #frozenReadActivityRecords = 0;
 
   /**
    * Per-transaction monotonic activity clock, shared between read activities
@@ -1415,6 +1414,13 @@ export class V2StorageTransaction implements IStorageTransaction {
    */
   #wholeDocumentWrites = false;
 
+  /**
+   * The documents marked immutable (see
+   * `IStorageTransaction.markImmutableDocument()`), by `#docKey()` within
+   * each space.
+   */
+  #immutableDocuments = new Map<MemorySpace, Set<string>>();
+
   #commitOrder?: readonly MemorySpace[];
 
   /**
@@ -1461,6 +1467,8 @@ export class V2StorageTransaction implements IStorageTransaction {
     this.#branches.clear();
     this.#readActivities.length = 0;
     this.#potentiallyExternalReadActivities.length = 0;
+    this.#potentiallyExternalReadRevision++;
+    this.#frozenReadActivityRecords = 0;
     this.#writeAttemptLog.length = 0;
     this.#reactivityLogCache = undefined;
     this.#lastDocument = undefined;
@@ -1505,6 +1513,19 @@ export class V2StorageTransaction implements IStorageTransaction {
   markWholeDocumentWrites(): void {
     this.#assertWritable("markWholeDocumentWrites()");
     this.#wholeDocumentWrites = true;
+  }
+
+  /** @inheritDoc */
+  markImmutableDocument(
+    address: Pick<IMemorySpaceAddress, "space" | "id" | "scope">,
+  ): void {
+    this.#assertWritable("markImmutableDocument()");
+    let documents = this.#immutableDocuments.get(address.space);
+    if (documents === undefined) {
+      documents = new Set();
+      this.#immutableDocuments.set(address.space, documents);
+    }
+    documents.add(this.#docKey(address));
   }
 
   /** Whether a document's write is emitted as a whole-document set/delete.
@@ -1565,6 +1586,18 @@ export class V2StorageTransaction implements IStorageTransaction {
   /** @inheritDoc */
   getPotentiallyExternalReadActivities(): readonly IReadActivity[] {
     return this.#potentiallyExternalReadActivities;
+  }
+
+  /** @inheritDoc */
+  freezeReadActivityRecords(): number {
+    const records = this.#potentiallyExternalReadActivities;
+    for (
+      let index = this.#frozenReadActivityRecords;
+      index < records.length;
+      index++
+    ) Object.freeze(records[index]);
+    this.#frozenReadActivityRecords = records.length;
+    return this.#potentiallyExternalReadRevision;
   }
 
   getWriteAttemptLog(): readonly IWriteAttempt[] {
@@ -2341,7 +2374,7 @@ export class V2StorageTransaction implements IStorageTransaction {
       const id = address.id;
       const path = toDocumentPath(address.path);
       const meta = skipCommitPrecondition
-        ? { ...readMeta, ...ignoreReadForCommit }
+        ? Object.freeze({ ...readMeta, ...ignoreReadForCommit })
         : readMeta;
       // Every read builds this record, so each arm is a whole literal: a
       // spread in an object literal copies its source member by member.
@@ -2630,7 +2663,7 @@ export class V2StorageTransaction implements IStorageTransaction {
     const readMeta = options?.meta ?? EMPTY_META;
     const skipCommitPrecondition = isUiInputBlindWriteTx(this);
     const activityMeta = skipCommitPrecondition
-      ? { ...readMeta, ...ignoreReadForCommit }
+      ? Object.freeze({ ...readMeta, ...ignoreReadForCommit })
       : readMeta;
     const scope = normalizeCellScope(address.scope);
     if (options?.nonRecursive === true) {
@@ -2845,6 +2878,31 @@ export class V2StorageTransaction implements IStorageTransaction {
   }
 
   /**
+   * Whether a value write to `address` is recorded even when it equals the
+   * currently-visible state. Authoritative mode records it, except where the
+   * document is marked immutable and the value the replica shows for it is
+   * one the store held (`ISpaceReplica.holdsStoredValue()`): an immutable
+   * document still holds that value, so the visible state is what the store
+   * holds. An unconfirmed schema document records it for its delivery
+   * guarantee (`#mustDeliverSchemaDoc()`).
+   */
+  #recordsEqualWrite(
+    branch: SpaceBranch,
+    space: MemorySpace,
+    address: IMemoryAddress,
+  ): boolean {
+    if (this.#mustDeliverSchemaDoc(space, address.id)) return true;
+    if (!this.#authoritativeWrites) return false;
+    return this.#immutableDocuments.get(space)?.has(this.#docKey(address)) !==
+        true ||
+      branch.replica.holdsStoredValue?.(
+          address.id,
+          address.scope,
+          this.#scopeKeyIdentity,
+        ) !== true;
+  }
+
+  /**
    * Unified write entry. Handles simple writes, root writes, refusals, and
    * create-missing-intermediates in one path: `planMutablePathWrite()` decides
    * whether the write is refused and reads what it finds, and the plan's
@@ -2908,29 +2966,28 @@ export class V2StorageTransaction implements IStorageTransaction {
     // equal" is not evidence the store holds the value. An unconfirmed
     // schema document (#mustDeliverSchemaDoc) disables it the same way:
     // its visible copy may sit on a speculation layer the wire never
-    // carries. Deletes of absent slots stay no-ops — there is nothing
-    // to assert.
+    // carries. For an immutable document whose shown value the store held,
+    // the visible state is what the store holds, so authoritative mode
+    // leaves the elision on (`#recordsEqualWrite()`). Deletes of absent
+    // slots stay no-ops — there is nothing to assert.
     if (
       isDelete
         ? !planned.present
         : (planned.present && valueEqualByWalk(planned.previousValue, value) &&
-          !this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id))
+          !this.#recordsEqualWrite(branch, space, address))
     ) {
       this.#retainPendingWriteElision(branch, space, address);
       return { ok: current };
     }
 
     const result = this.#writeWorkingRoot(doc, planned);
-    // Authoritative mode records the (value-unchanged) write anyway so it
-    // reaches the commit as a full-cover re-assert, and an unconfirmed
-    // schema document is recorded for the same delivery reason; delete
-    // no-ops still return (see above).
+    // Authoritative mode records the (value-unchanged) write anyway, with
+    // the immutable exception above, so it reaches the commit as a
+    // full-cover re-assert, and an unconfirmed schema document is recorded
+    // for the same delivery reason; delete no-ops still return (see above).
     if (
       !result.changed &&
-      (isDelete ||
-        (!this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id)))
+      (isDelete || !this.#recordsEqualWrite(branch, space, address))
     ) {
       this.#retainPendingWriteElision(branch, space, address);
       return { ok: current };
@@ -3095,14 +3152,14 @@ export class V2StorageTransaction implements IStorageTransaction {
       }
       const planned = plan.ok;
       // Presence-aware no-op detection. Authoritative mode records
-      // equal-VALUE writes anyway, and an unconfirmed schema document is
+      // equal-VALUE writes anyway, except to an immutable document whose
+      // shown value the store held, and an unconfirmed schema document is
       // recorded for its delivery guarantee (see `#writeWithinBranch` for
       // both); delete no-ops still skip.
       if (
         isDelete ? !planned.present : (planned.present &&
           valueEqualByWalk(planned.previousValue, value) &&
-          !this.#authoritativeWrites &&
-          !this.#mustDeliverSchemaDoc(space, address.id))
+          !this.#recordsEqualWrite(branch, space, address))
       ) {
         this.#retainPendingWriteElision(branch, space, address);
         continue;
@@ -3111,9 +3168,7 @@ export class V2StorageTransaction implements IStorageTransaction {
       nextRoot = result.root;
       if (
         !result.changed &&
-        (isDelete ||
-          (!this.#authoritativeWrites &&
-            !this.#mustDeliverSchemaDoc(space, address.id)))
+        (isDelete || !this.#recordsEqualWrite(branch, space, address))
       ) {
         this.#retainPendingWriteElision(branch, space, address);
         continue;
@@ -3967,6 +4022,7 @@ export class V2StorageTransaction implements IStorageTransaction {
       Object.freeze(read);
     } else {
       this.#potentiallyExternalReadActivities.push(read);
+      this.#potentiallyExternalReadRevision++;
     }
     this.#readActivities.push(read);
     return sealed;
@@ -4083,11 +4139,11 @@ export class V2StorageTransaction implements IStorageTransaction {
     );
     // The runner's explicit-instance read, transaction layer (stage A): a
     // per-instance run's read of a scoped instance the replica has NEVER
-    // seen kicks an instance-named load — the serving replica only ever
-    // receives the SERVICE's instances through its own watches (the
-    // memory server resolves a root's scoped links against the loopback
-    // session), so a demander's instance arrives only when a read names
-    // it. The read itself stays absent; the read is logged under that
+    // seen kicks an instance-named load — the serving replica receives a
+    // demander's instances only through a watch root that names one, and
+    // through the links the memory server follows from such a root, so an
+    // instance that neither path reaches arrives only when a read names it.
+    // The read itself stays absent; the read is logged under that
     // instance, so the reader re-runs when the doc lands. Reserved once
     // per (space, instance, id) per manager (`shouldPullDoc`), like the
     // link-target kick in `Runtime.ensureLinkedDocLoaded`. Never on the
@@ -4129,6 +4185,10 @@ export class V2StorageTransaction implements IStorageTransaction {
       },
       value,
     };
+  }
+
+  storeEnforcesAccessLists(space: MemorySpace): boolean {
+    return this.#replicaForCommit(space).accessListsEnforced?.() === true;
   }
 
   validateReplicaRoutes(): Result<Unit, IStorageTransactionInconsistent> {
@@ -4637,7 +4697,10 @@ export class V2StorageTransaction implements IStorageTransaction {
       scope,
       id,
       path: toDocumentPath([]),
-      meta: { ...writeDestinationRead, ...ignoreReadForScheduling },
+      meta: Object.freeze({
+        ...writeDestinationRead,
+        ...ignoreReadForScheduling,
+      }),
       journalIndex: this.#activityClock++,
     });
     doc.validated = true;

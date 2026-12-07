@@ -51,6 +51,7 @@ import {
   NestedRenderReferenceSchema,
 } from "@commonfabric/runner/component-read-contract";
 import { authorPrincipalCandidates } from "@commonfabric/runner/cfc/represents-principal";
+import { standingSheetOwnerOf } from "@commonfabric/runner/cfc/standing-share";
 import {
   type CfcLabelView,
   cfcLabelViewForCell,
@@ -95,6 +96,7 @@ import {
   rootRenderPolicyFor,
   schemaLabelSummary,
   UNREADABLE_LABELS,
+  viewerAudienceOf,
 } from "./display-fit.ts";
 import { generateChildKeys } from "./keying.ts";
 import type {
@@ -117,10 +119,101 @@ import {
 /** Sentinel key in propSubscriptions for the Cell<Props> subscription itself. */
 const CELL_PROPS_KEY = "__cellProps__";
 
+/** A node as `#sanitizeNode()` returns it, which always has props and children. */
+type SanitizedVNode = WorkerVNode & {
+  props: WorkerProps | Cell<WorkerProps>;
+  children: NonNullable<WorkerVNode["children"]>;
+};
+
+/** Whether `node` already has what `#sanitizeNode()` gives a node. */
+function isSanitized(node: WorkerVNode): node is SanitizedVNode {
+  const { name, props, children } = node;
+  return !!name && (isCell(props) || isObjectOrArray(props)) &&
+    (isCell(children) || Array.isArray(children));
+}
+
+/** The children a node's render policy admits it to render. */
+interface PolicyChildren {
+  children: SanitizedVNode["children"];
+  /** Whether the policy put a placeholder in place of the children. */
+  blocked: boolean;
+  /** The cell whose label the block was decided on, when one was. */
+  blockedBy?: Cell<unknown>;
+}
+
 const CFC_RENDER_BOUNDARY_TAG = "cf-cfc-render-boundary";
 const CFC_AUTHORSHIP_TAG = "cf-cfc-authorship";
 const CFC_BLOCKED_PLACEHOLDER_TAG = "cf-cfc-blocked";
+
+/**
+ * The element that says whose shared data it holds. It is told whose standing
+ * share its `$source` is ({@link SHARE_STATE_PROP},
+ * {@link SHARE_PROFILE_VERIFIED_PROP}), and never reads an owner from data.
+ */
+const CFC_SHARED_FROM_TAG = "cf-shared-from";
+
+/**
+ * The prop a `cf-shared-from` is told the verdict on its source through:
+ * `mine` when the source is the viewer's own standing share, `theirs` when
+ * it is one other person's, and `unverified` otherwise.
+ */
+const SHARE_STATE_PROP = "shareState";
+
+/**
+ * The prop a `cf-shared-from` is told through whether the profile it was
+ * handed represents the person its source's label names.
+ */
+const SHARE_PROFILE_VERIFIED_PROP = "profileVerified";
+
+/** The verdict a `cf-shared-from` is told on its source. */
+type ShareState = "mine" | "theirs" | "unverified";
+
+/** Whether `key` names a prop a `cf-shared-from` takes only as a binding. */
+function isShareBoundProp(key: string): boolean {
+  const name = key.toLowerCase();
+  return name === "profile" || name === "source";
+}
+
+/** Whether `key` names a prop only the renderer tells a `cf-shared-from`. */
+function isShareVerdictProp(key: string): boolean {
+  const name = key.replace(/^\$/, "").replaceAll("-", "").toLowerCase();
+  return name === "sharestate" || name === "profileverified";
+}
 const CFC_TEXT_INTEGRITY_PLACEHOLDER = "Content hidden by integrity policy";
+
+/**
+ * The element that says what it holds is private to its viewer. What renders
+ * inside one is held to its audience (`RenderPolicy.privateAudience`), and
+ * the element is told when something inside it was refused
+ * ({@link SHELF_BLOCKED_PROP}).
+ */
+const CFC_SHELF_TAG = "cf-shelf";
+
+/** The property a marked element draws the mark from. */
+const SHELF_MARK_PROP = "shelfMark";
+
+/** The prop a Shelf element is told through that a value in it was refused. */
+const SHELF_BLOCKED_PROP = "blockedInside";
+
+/** What stands in for a value a Shelf's audience refused. */
+const CFC_SHELF_PLACEHOLDER_TEXT = "Not shown: this part isn't private.";
+
+/** Whether `key` names {@link SHELF_BLOCKED_PROP}, as a prop or a binding. */
+function isShelfBlockedProp(key: string): boolean {
+  return key.replace(/^\$/, "").replaceAll("-", "").toLowerCase() ===
+    "blockedinside";
+}
+
+/**
+ * Whether `key` names the Shelf mark, as a prop or as a binding: the prop
+ * that makes one element a Shelf of its own, its own props and bindings
+ * included, as a single private field in a row everyone shares is.
+ */
+function isShelfMarkProp(key: string): boolean {
+  return key.replace(/^\$/, "").replaceAll("-", "").toLowerCase() ===
+    "shelfmark";
+}
+
 const TEXT_INTEGRITY_PROP_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
   new Map([
     ["cf-chat-message", new Set(["name", "content"])],
@@ -130,7 +223,8 @@ const TEXT_INTEGRITY_PROP_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
  * each reference to a worker operation and shows only what that operation
  * answers, so the operation, not the render policy, decides what the
  * component may show; a value it reads through one serves only as a signal
- * to ask again.
+ * to ask again. Inside a Shelf the binding is decided like any other, and is
+ * withheld when what it reads is outside the Shelf's audience.
  */
 const REFERENCE_BINDING_SINKS: ReadonlyMap<string, ReadonlySet<string>> =
   new Map([
@@ -196,11 +290,15 @@ export const REMOTE_LOAD_PROPS: ReadonlyMap<string, ReadonlySet<string>> =
     ["cf-cfc-authorship", new Set(["avatar"])],
     ["cf-oauth", new Set(["auth"])],
     ["cf-profile-badge", new Set(["profile"])],
+    // A blob reference names the space whose host the image is fetched from,
+    // and the id the request's path carries.
+    ["cf-avatar", new Set(["blob"])],
+    ["cf-image", new Set(["blob"])],
     ["cf-render", new Set(["cell"])],
     ["cf-picker", new Set(["items"])],
-    // The sandbox admits same-origin images, and a same-origin relay
-    // (`/api/link-preview/<url>`) fetches any URL it is given. `script` runs
-    // in the guest document as `src` does, with the same reach.
+    // The sandbox admits same-origin images, so the context can choose an
+    // address that the host is asked for. `script` runs in the guest document
+    // as `src` does, with the same reach.
     ["cf-iframe", new Set(["context", "script"])],
     // Tiles come from a fixed host, but the viewport the data chooses tells
     // that host where to look.
@@ -385,6 +483,22 @@ function stationaryPositions(
 }
 
 /**
+ * The children `value` renders: its entries when it is a list, none when it
+ * is `null` or `undefined`, and itself alone otherwise.
+ */
+function childList(
+  value:
+    | WorkerRenderNode
+    | WorkerRenderNode[]
+    | Readonly<WorkerRenderNode | WorkerRenderNode[]>
+    | null
+    | undefined,
+) {
+  if (Array.isArray(value)) return value;
+  return value === null || value === undefined ? [] : [value];
+}
+
+/**
  * Main reconciler class for worker-side VDOM rendering.
  */
 export class WorkerReconciler {
@@ -398,6 +512,24 @@ export class WorkerReconciler {
   #pendingRetiredHandlers = new Set<number>();
   #batchIdCounter = 0;
   #pendingOps: VDomOp[] = [];
+
+  /** The elements that are Shelves now, by tag or by mark. */
+  #liveShelves = new Set<number>();
+
+  /** The elements whose Shelf mark holds their own props to its audience. */
+  #shelfMarked = new Set<number>();
+
+  /**
+   * For each Shelf, the places inside it whose value its audience refused: a
+   * child's state, or a prop's element and name as one string.
+   */
+  #shelfBlocks = new Map<number, Set<ChildNodeState | string>>();
+
+  /** The props whose refusal is taken back when their binding is torn down. */
+  #shelfPropSites = new Set<string>();
+
+  /** The `cf-shared-from` elements, whose verdict props a view cannot set. */
+  #shareNodes = new Set<number>();
   #flushScheduled = false;
 
   /** The actual root child node (not the container). */
@@ -507,13 +639,9 @@ export class WorkerReconciler {
     };
   }
 
-  /** Best-effort space of a cell; undefined when it can't name one. */
+  /** The space of a cell; undefined while it names none. */
   #spaceOfCell(cell: Cell<unknown>): string | undefined {
-    try {
-      return cell.space;
-    } catch {
-      return undefined;
-    }
+    return cell.space;
   }
 
   /**
@@ -545,7 +673,8 @@ export class WorkerReconciler {
     let ctx = this.#createContext();
     if (isCell(vnode)) {
       const rootSpace = this.#spaceOfCell(vnode);
-      if (rootSpace) ctx = { ...ctx, space: rootSpace };
+      if (rootSpace) ctx = { ...ctx, space: rootSpace, rootSpace };
+      ctx = { ...ctx, viewSource: this.#viewSourceOf(vnode) };
     }
     const [cancel, addCancel] = useCancelGroup();
 
@@ -754,8 +883,352 @@ export class WorkerReconciler {
    * Queue operations to be sent to the main thread.
    */
   #queueOps(ops: VDomOp[]): void {
-    for (const op of ops) this.#pendingOps.push(op);
+    for (const op of ops) {
+      // The mark reaches the page only on an element whose props are held to
+      // the audience it claims. An element that came by the mark some other
+      // way, through a props cell that gained it or a binding, does not wear
+      // it.
+      if (
+        (op.op === "set-prop" && isShelfMarkProp(op.key) ||
+          op.op === "set-binding" && isShelfMarkProp(op.propName)) &&
+        !this.#shelfMarked.has(op.nodeId)
+      ) {
+        continue;
+      }
+      // However a view writes the mark, the element is given the one
+      // property that draws it.
+      if (
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+        isShelfMarkProp(op.key)
+      ) {
+        this.#pendingOps.push({ ...op, key: SHELF_MARK_PROP });
+        continue;
+      }
+      if (op.op === "set-binding" && isShelfMarkProp(op.propName)) {
+        this.#pendingOps.push({ ...op, propName: SHELF_MARK_PROP });
+        continue;
+      }
+      // What a Shelf is told of a refusal inside it comes from the renderer
+      // alone ({@link #noteShelfRefusal}), never from a view.
+      if (
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+          isShelfBlockedProp(op.key) ||
+        op.op === "set-binding" && isShelfBlockedProp(op.propName) ||
+        // What a `cf-shared-from` is told of its source comes from the
+        // renderer alone ({@link #observeShare}), never from a view. Nor does
+        // a view set its source or profile as a plain prop, which would stand
+        // in for the binding the verdict was decided on.
+        (op.op === "set-prop" || op.op === "remove-prop") &&
+          this.#shareNodes.has(op.nodeId) &&
+          (isShareVerdictProp(op.key) || isShareBoundProp(op.key)) ||
+        op.op === "set-binding" && this.#shareNodes.has(op.nodeId) &&
+          isShareVerdictProp(op.propName)
+      ) {
+        continue;
+      }
+      this.#pendingOps.push(op);
+    }
     this.#scheduleFlush();
+  }
+
+  /**
+   * Whether the read of `cell` that consumed `read` took in something the
+   * view node stored at `viewSource` holds itself, and no reference to it:
+   * text among its children when `part` is `text`, or the value of one of its
+   * props when `part` is `prop`, at any depth of nested view nodes and lists.
+   * `cell` is that slot, and every payload read was of the slot or, for a
+   * prop, of something under it, so no reference led the read elsewhere.
+   */
+  #isInlineViewPart(
+    part: "text" | "prop",
+    cell: Cell<unknown>,
+    read: SinkConsumedLabel | undefined,
+    viewSource: ReconcileContext["viewSource"],
+  ): boolean {
+    if (read === undefined || viewSource === undefined) return false;
+    try {
+      const { space, id, scope, path } = cell.getAsNormalizedFullLink();
+      const below = path.slice(viewSource.path.length);
+      const nested = (segments: readonly string[]) =>
+        segments.every((segment) =>
+          segment === "children" || /^\d+$/.test(segment)
+        );
+      const shaped = part === "text"
+        ? below[0] === "children" && nested(below)
+        : below.at(-2) === "props" && nested(below.slice(0, -2));
+      const payload = read.payloadReads();
+      return shaped && space === viewSource.space && id === viewSource.id &&
+        (scope ?? "space") === viewSource.scope &&
+        viewSource.path.every((segment, index) => segment === path[index]) &&
+        payload.length > 0 &&
+        payload.every((made) =>
+          made.space === space && made.id === id &&
+          made.scope === (scope ?? "space") &&
+          (part === "text"
+            ? made.path.length === path.length
+            : made.path.length >= path.length) &&
+          path.every((segment, index) => segment === made.path[index])
+        );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Where `cell` is stored, as {@link ReconcileContext.viewSource} holds it. */
+  #viewSourceOf(cell: Cell<unknown>): ReconcileContext["viewSource"] {
+    try {
+      const { space, id, scope, path } = cell.getAsNormalizedFullLink();
+      return { space, id, scope: scope ?? "space", path };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether `node` carries the Shelf mark where the element `state` does
+   * not, or the reverse. An element is not updated in place across that
+   * change: its props and bindings were decided under the other policy.
+   */
+  #shelfMarkChanged(state: NodeState, node: WorkerVNode): boolean {
+    return this.#shelfMarked.has(state.nodeId) !== this.#hasShelfMark(node);
+  }
+
+  /**
+   * Whether `node` carries the Shelf mark: a prop whose name is the mark's,
+   * in any casing, whatever its value. A mark that is `false`, or that a cell
+   * holds, makes a Shelf all the same, since the prop may still reach the
+   * page.
+   */
+  #hasShelfMark(node: WorkerVNode): boolean {
+    const props = this.#propsForRenderPolicy(node);
+    return isObjectNotArray(props) && Object.keys(props).some(isShelfMarkProp);
+  }
+
+  /**
+   * `policy` held to the audience of the Shelf that the element `nodeId` is:
+   * the viewer, as the root ceiling names them, or what an enclosing Shelf's
+   * audience and that have in common. A Shelf only narrows.
+   */
+  #withShelfAudience(policy: RenderPolicy, nodeId: number): RenderPolicy {
+    const viewer = viewerAudienceOf(this.#rootRenderPolicy.maxConfidentiality);
+    const outer = policy.privateAudience;
+    this.#liveShelves.add(nodeId);
+    return {
+      ...policy,
+      privateAudience: outer === undefined
+        ? viewer
+        : outer.filter((atom) =>
+          viewer.some((member) => deepEqual(member, atom))
+        ),
+      shelfNodeIds: new Set([...(policy.shelfNodeIds ?? []), nodeId]),
+    };
+  }
+
+  /**
+   * The policy the element `nodeId`'s own props and bindings are decided
+   * under: `policy`, held to a Shelf's audience when `node` carries the mark.
+   */
+  #ownRenderPolicyForNode(
+    node: WorkerVNode,
+    policy: RenderPolicy,
+    nodeId: number,
+  ): RenderPolicy {
+    if (!this.#hasShelfMark(node)) {
+      this.#shelfMarked.delete(nodeId);
+      return policy;
+    }
+    this.#shelfMarked.add(nodeId);
+    return this.#withShelfAudience(policy, nodeId);
+  }
+
+  /**
+   * Records whether the Shelf audience of `policy` refuses the value at
+   * `site`, and tells each Shelf above it when the first value inside it is
+   * refused and when the last one no longer is.
+   */
+  #noteShelfRefusal(
+    policy: RenderPolicy,
+    site: ChildNodeState | string,
+    refused: boolean,
+  ): void {
+    for (const nodeId of policy.shelfNodeIds ?? []) {
+      if (!this.#liveShelves.has(nodeId)) continue;
+      let sites = this.#shelfBlocks.get(nodeId);
+      const was = sites !== undefined && sites.size > 0;
+      if (refused) {
+        if (sites === undefined) {
+          sites = new Set();
+          this.#shelfBlocks.set(nodeId, sites);
+        }
+        sites.add(site);
+      } else {
+        sites?.delete(site);
+      }
+      const now = sites !== undefined && sites.size > 0;
+      if (was !== now) {
+        this.#pendingOps.push({
+          op: "set-prop",
+          nodeId,
+          key: SHELF_BLOCKED_PROP,
+          value: now,
+        });
+        this.#scheduleFlush();
+      }
+    }
+  }
+
+  /**
+   * Tells a `cf-shared-from` element whose standing share its `$source` is,
+   * now and whenever its props, the source or its `$profile` change, and
+   * returns what stops it. The source has to be a standing share sheet, as
+   * `standingSheetOwnerOf()` accepts one: the writer's lock, a single author
+   * the runtime minted, and that author's address. That person is the one
+   * the share is from, and the viewer is the one person the root ceiling
+   * names. The sheet has to be stored in `viewSpace`, the space of the piece
+   * the view was mounted from, whose readers the mark calls everyone here.
+   * The verdict is decided again when the membership or a policy the
+   * source's label names changes. It is `unverified`, and the element draws
+   * no mark, with no such sheet, with no single viewer to compare with, and
+   * while the node's render policy does not admit the source, so that the
+   * mark says nothing of a document the viewer may not read. The profile is
+   * verified when its own label says it represents the sheet's owner and no
+   * one else.
+   */
+  #observeShare(
+    node: WorkerVNode,
+    state: NodeState,
+    viewSpace: string | undefined,
+  ): Cancel {
+    const [cancel, addCancel] = useCancelGroup();
+    this.#shareNodes.add(state.nodeId);
+    addCancel(() => this.#shareNodes.delete(state.nodeId));
+    let told: { state: ShareState; profile: boolean } | undefined;
+    const tell = (next: { state: ShareState; profile: boolean }) => {
+      if (told?.state !== next.state) {
+        this.#pendingOps.push({
+          op: "set-prop",
+          nodeId: state.nodeId,
+          key: SHARE_STATE_PROP,
+          value: next.state,
+        });
+      }
+      if (told?.profile !== next.profile) {
+        this.#pendingOps.push({
+          op: "set-prop",
+          nodeId: state.nodeId,
+          key: SHARE_PROFILE_VERIFIED_PROP,
+          value: next.profile,
+        });
+      }
+      told = next;
+      this.#scheduleFlush();
+    };
+    // The cells the element is bound to now, read from its props each time,
+    // and what watches each of them.
+    let watched: { cells: Cell<unknown>[]; cancel: Cancel } = {
+      cells: [],
+      cancel: () => {},
+    };
+    addCancel(() => watched.cancel());
+    // The membership and the policies the source's label names, so that the
+    // verdict is decided again when one of them changes.
+    const watch: FitWatch = {
+      watched: new Set<string>(),
+      addCancel,
+      reeval: () => decide(),
+    };
+    const decide = () => {
+      const source = this.#nodePropForRenderPolicy(node, "$source");
+      const profile = this.#nodePropForRenderPolicy(node, "$profile");
+      const cells = [source, profile].filter((cell): cell is Cell<unknown> =>
+        isCell(cell)
+      );
+      if (
+        cells.length !== watched.cells.length ||
+        cells.some((cell, index) => !areLinksSame(cell, watched.cells[index]))
+      ) {
+        watched.cancel();
+        const [stop, addStop] = useCancelGroup();
+        watched = { cells, cancel: stop };
+        for (const cell of cells) {
+          addStop(
+            cell.sink(() => decide(), {
+              readOnly: true,
+              includeCfcLabel: true,
+            }),
+          );
+        }
+      }
+      const viewers = (this.#rootRenderPolicy.maxConfidentiality ?? [])
+        .flatMap((atom) =>
+          isObjectNotArray(atom) && "type" in atom &&
+            atom.type === CFC_ATOM_TYPE.User && "subject" in atom &&
+            typeof atom.subject === "string"
+            ? [atom.subject]
+            : []
+        );
+      const owner = isCell(source) && viewers.length === 1 &&
+          canRenderCellUnderPolicy(
+            source as Cell<unknown>,
+            state.renderPolicy,
+            this.#fitSources,
+            watch,
+          )
+        ? this.#standingShareOwner(source as Cell<unknown>, viewSpace)
+        : undefined;
+      if (owner === undefined) {
+        tell({ state: "unverified", profile: false });
+        return;
+      }
+      let represented: string[] = [];
+      if (isCell(profile)) {
+        try {
+          represented = this.#representedPrincipalsForCell(
+            profile as Cell<unknown>,
+          );
+        } catch {
+          represented = [];
+        }
+      }
+      tell({
+        state: viewers[0] === owner ? "mine" : "theirs",
+        profile: represented.length === 1 && represented[0] === owner,
+      });
+    };
+    if (isCell(node.props)) {
+      addCancel(
+        (node.props as Cell<unknown>).sink(() => decide(), { readOnly: true }),
+      );
+    }
+    decide();
+    return cancel;
+  }
+
+  /**
+   * The owner of the standing share sheet that holds `cell`'s value, as
+   * `standingSheetOwnerOf()` reads it from the document the value is stored
+   * in; undefined when that document is no such sheet, cannot be read, or is
+   * stored in a space other than `viewSpace`, the space of the piece the view
+   * was mounted from.
+   */
+  #standingShareOwner(
+    cell: Cell<unknown>,
+    viewSpace: string | undefined,
+  ): string | undefined {
+    const runtime = cellRuntime(cell);
+    const tx = runtime.edit();
+    try {
+      const link = cell.withTx(tx).resolveAsCell().getAsNormalizedFullLink();
+      // The mark says the share is with everyone here, and a sheet's readers
+      // are those of the space it is stored in.
+      return link.space === viewSpace
+        ? standingSheetOwnerOf(runtime, tx, link)
+        : undefined;
+    } catch {
+      return undefined;
+    } finally {
+      tx.abort();
+    }
   }
 
   /**
@@ -788,6 +1261,11 @@ export class WorkerReconciler {
   #cleanupNodeHandlers(state: NodeState | ChildNodeState): void {
     // Clean up element state handlers if present
     const elementState = "elementState" in state ? state.elementState : state;
+    if (elementState !== undefined) {
+      this.#liveShelves.delete(elementState.nodeId);
+      this.#shelfMarked.delete(elementState.nodeId);
+      this.#shelfBlocks.delete(elementState.nodeId);
+    }
     if (elementState && "eventHandlers" in elementState) {
       for (const handlerId of elementState.eventHandlers.values()) {
         this.#retireHandlerId(handlerId);
@@ -804,9 +1282,6 @@ export class WorkerReconciler {
   }
 
   #retireHandlerId(handlerId: number): void {
-    if (!this.#handlers.has(handlerId)) {
-      return;
-    }
     if (
       !this.#retiredHandlers.has(handlerId) &&
       !this.#pendingRetiredHandlers.has(handlerId)
@@ -873,6 +1348,11 @@ export class WorkerReconciler {
     let policy = node.name.toLowerCase() === "style"
       ? this.#remoteLoadPolicyOf(parentPolicy)
       : parentPolicy;
+    if (
+      node.name.toLowerCase() === CFC_SHELF_TAG || this.#hasShelfMark(node)
+    ) {
+      policy = this.#withShelfAudience(policy, nodeId);
+    }
 
     if (node.name === CFC_RENDER_BOUNDARY_TAG) {
       const props = this.#propsForRenderPolicy(node);
@@ -901,7 +1381,7 @@ export class WorkerReconciler {
       // allowance, the text-integrity policy, and the subtree's remote-load
       // block. A boundary narrows maxConfidentiality and never sheds a field.
       policy = {
-        ...parentPolicy,
+        ...policy,
         maxConfidentiality: this.#narrowMaxConfidentiality(
           parentPolicy.maxConfidentiality,
           localMax,
@@ -989,10 +1469,7 @@ export class WorkerReconciler {
       return undefined;
     }
     const value = props[key];
-    if (isCell(value) || typeof value === "function") {
-      return undefined;
-    }
-    if (value === undefined) {
+    if (isCell(value) || value === undefined) {
       return undefined;
     }
     if (Array.isArray(value)) {
@@ -1030,9 +1507,6 @@ export class WorkerReconciler {
   ): boolean | undefined {
     for (const key of keys) {
       const rawValue = this.#nodePropForRenderPolicy(node, key);
-      if (typeof rawValue === "function") {
-        continue;
-      }
       const value = isCell(rawValue)
         ? this.#readCellPolicyValue(rawValue as Cell<unknown>)
         : rawValue;
@@ -1057,9 +1531,6 @@ export class WorkerReconciler {
   ): readonly CfcAtom[] | undefined {
     for (const key of keys) {
       const value = this.#nodePropForRenderPolicy(node, key);
-      if (typeof value === "function") {
-        continue;
-      }
       const resolved = isCell(value)
         ? this.#readCellPolicyValue(value as Cell<unknown>)
         : value;
@@ -1138,8 +1609,11 @@ export class WorkerReconciler {
         propName,
         cellRef: this.#cellRefForBinding(cell),
       }]);
+    // Inside a Shelf a reference sink is decided like any other binding: the
+    // operation it hands the reference to is not held to the audience.
     if (
-      REFERENCE_BINDING_SINKS.get(state.tagName)?.has(propName) ||
+      (REFERENCE_BINDING_SINKS.get(state.tagName)?.has(propName) &&
+        state.renderPolicy.privateAudience === undefined) ||
       admitsEverything(state.renderPolicy)
     ) {
       bind();
@@ -1431,9 +1905,32 @@ export class WorkerReconciler {
       }
       return undefined;
     };
+    // A prop a view node holds the value of itself is markup, as the text
+    // among its children is.
     const refused = firstRefusal(({ source, reads }) =>
-      readRefusal(source, reads, policy, this.#fitSources, watch)
+      readRefusal(
+        source,
+        reads,
+        policy,
+        this.#fitSources,
+        watch,
+        policy.privateAudience !== undefined && reads.length === 1 &&
+          this.#isInlineViewPart("prop", source, reads[0], state.viewSource),
+      )
     );
+    if (policy.shelfNodeIds !== undefined) {
+      const site = `${state.nodeId}\u0000${key}`;
+      const outside = refused?.reachable === true &&
+        refused.refusal.outsideAudience === true;
+      if (outside && !this.#shelfPropSites.has(site)) {
+        this.#shelfPropSites.add(site);
+        watch.addCancel(() => {
+          this.#shelfPropSites.delete(site);
+          this.#noteShelfRefusal(policy, site, false);
+        });
+      }
+      this.#noteShelfRefusal(policy, site, outside);
+    }
     const remoteRefused =
       refused === undefined && this.#isRemoteLoadProp(state, key, value)
         ? firstRefusal(({ source, reads }) =>
@@ -1900,20 +2397,9 @@ export class WorkerReconciler {
   }
 
   #childrenForRenderPolicy(
-    node: WorkerVNode,
+    node: SanitizedVNode,
     policy: RenderPolicy,
-  ): {
-    children:
-      | WorkerRenderNode[]
-      | Cell<WorkerRenderNode | WorkerRenderNode[]>
-      | undefined;
-    blocked: boolean;
-    /** The cell whose label the block was decided on, when one was. */
-    blockedBy?: Cell<unknown>;
-  } {
-    if (node.children === undefined) {
-      return { children: undefined, blocked: false };
-    }
+  ): PolicyChildren {
     if (policy.remoteLoadsBlocked && node.name.toLowerCase() === "style") {
       return { children: [this.#blockedPlaceholderVNode()], blocked: true };
     }
@@ -2058,7 +2544,15 @@ export class WorkerReconciler {
         left.declassifyConfidentiality,
         right.declassifyConfidentiality,
       ) &&
-      this.#textIntegrityPolicyEquals(left, right);
+      this.#textIntegrityPolicyEquals(left, right) &&
+      (left.privateAudience === undefined ||
+          right.privateAudience === undefined
+        ? left.privateAudience === right.privateAudience
+        : this.#atomListsEqual(left.privateAudience, right.privateAudience)) &&
+      this.#boundaryNodeIdsEqual(
+        left.shelfNodeIds ?? new Set(),
+        right.shelfNodeIds ?? new Set(),
+      );
   }
 
   #textIntegrityPolicyEquals(
@@ -2102,8 +2596,8 @@ export class WorkerReconciler {
    * Whether a render mounted from a reference, which starts from the root
    * policy, holds what it shows to everything `policy` holds an element to:
    * the policy's ceiling holds every clause (`CfcConfClause`) of the root
-   * ceiling, and no text-integrity requirement is in force, since a nested
-   * render applies none. A boundary only narrows a ceiling and only adds
+   * ceiling, and neither a text-integrity requirement nor a Shelf's audience
+   * is in force, since a nested render applies neither. A boundary only narrows a ceiling and only adds
    * declassification, so the first condition holds exactly when no boundary
    * above the element lowered the ceiling.
    */
@@ -2111,6 +2605,7 @@ export class WorkerReconciler {
     const root = this.#rootRenderPolicy.maxConfidentiality;
     const own = policy.maxConfidentiality;
     return policy.textIntegrity === undefined &&
+      policy.privateAudience === undefined &&
       (root === undefined ? own === undefined : own !== undefined &&
         root.every((atom) => own.some((held) => deepEqual(atom, held))));
   }
@@ -2165,6 +2660,18 @@ export class WorkerReconciler {
     summary: () => RenderLabelSummary,
     policy: RenderPolicy,
   ): void {
+    if (policy.privateAudience !== undefined) {
+      const refusal = summary();
+      if (refusal.outsideAudience) {
+        reportCfcDenial(
+          "render-shelf-audience",
+          "a value inside a Shelf can be read by someone outside its " +
+            "audience, or carries no label that says who can read it",
+          () => ({ ...refusal, audience: policy.privateAudience }),
+        );
+        return;
+      }
+    }
     reportCfcDenial(
       "render-confidentiality-ceiling",
       "the render policy did not admit a cell's confidentiality label",
@@ -2315,13 +2822,9 @@ export class WorkerReconciler {
     return false;
   }
 
-  #markTextIntegrityBlocked(
-    policy: RenderPolicy,
-  ): ReadonlySet<number> | undefined {
-    const boundaryNodeIds = policy.textIntegrity?.boundaryNodeIds;
-    if (boundaryNodeIds === undefined || boundaryNodeIds.size === 0) {
-      return undefined;
-    }
+  #markTextIntegrityBlocked(policy: RenderPolicy): ReadonlySet<number> {
+    const boundaryNodeIds = policy.textIntegrity?.boundaryNodeIds ??
+      new Set<number>();
     // Attribute the block to EVERY enclosing boundary, not just the nearest, so
     // an outer boundary cannot stay "ok" over content that failed its bar.
     this.#queueOps(
@@ -2337,12 +2840,8 @@ export class WorkerReconciler {
 
   #canRenderCellTextUnderPolicy(
     cell: Cell<unknown>,
-    policy: RenderPolicy,
+    textIntegrity: NonNullable<RenderPolicy["textIntegrity"]>,
   ): boolean {
-    const textIntegrity = policy.textIntegrity;
-    if (textIntegrity === undefined) {
-      return true;
-    }
     if (!textIntegrity.admitsCellText) {
       return false;
     }
@@ -2363,23 +2862,16 @@ export class WorkerReconciler {
   }
 
   #readCellPolicyValue(cell: Cell<unknown>): unknown {
-    const readableCell = cell as Cell<unknown> & {
-      get?: (options?: { traverseCells?: boolean }) => unknown;
-      getRawUntyped?: (options?: { frozen?: false }) => unknown;
-    };
     try {
-      return readableCell.getRawUntyped?.({ frozen: false });
+      return cell.getRawUntyped({ frozen: false });
     } catch {
       // Fall back to the schema-shaped read below.
     }
     try {
-      if (typeof readableCell.get === "function") {
-        return readableCell.get({ traverseCells: true });
-      }
+      return cell.get({ traverseCells: true });
     } catch {
       return undefined;
     }
-    return undefined;
   }
 
   #shouldBlockLiteralText(
@@ -2398,14 +2890,15 @@ export class WorkerReconciler {
     cell: Cell<unknown>,
     policy: RenderPolicy,
   ): boolean {
-    if (policy.textIntegrity === undefined) {
+    const textIntegrity = policy.textIntegrity;
+    if (textIntegrity === undefined) {
       return false;
     }
     if (isWorkerVNode(value) || this.#isRenderableObject(value)) {
       return false;
     }
     if (!this.#hasVisibleTextValue(value)) return false;
-    return !this.#canRenderCellTextUnderPolicy(cell, policy);
+    return !this.#canRenderCellTextUnderPolicy(cell, textIntegrity);
   }
 
   #isRenderableObject(value: unknown): boolean {
@@ -2608,15 +3101,13 @@ export class WorkerReconciler {
       } else {
         this.#denyLiteralText(state.renderPolicy, key);
       }
-      const boundaryNodeIds = this.#markTextIntegrityBlocked(
-        state.renderPolicy,
-      );
-      if (boundaryNodeIds !== undefined) {
-        if (state.textIntegrityBlockedProps === undefined) {
-          state.textIntegrityBlockedProps = new Map();
-        }
-        state.textIntegrityBlockedProps.set(key, boundaryNodeIds);
+      if (state.textIntegrityBlockedProps === undefined) {
+        state.textIntegrityBlockedProps = new Map();
       }
+      state.textIntegrityBlockedProps.set(
+        key,
+        this.#markTextIntegrityBlocked(state.renderPolicy),
+      );
       this.#queueOps([{
         op: "set-prop",
         nodeId: state.nodeId,
@@ -2766,16 +3257,19 @@ export class WorkerReconciler {
     policy: RenderPolicy,
   ): boolean {
     const newVNode = this.#extractVNode(node);
+    const sanitized = newVNode === null ? null : this.#sanitizeNode(newVNode);
     const oldTagName = "tagName" in oldState ? oldState.tagName : null;
-    const newTagName = newVNode?.name ?? null;
+    // A `cf-shared-from` is replaced, so that what it is told follows the
+    // source and the profile the new node names.
     if (
-      !oldTagName || !newTagName || oldTagName !== newTagName ||
-      !this.#sameRemoteLoadDecision(oldState.renderPolicy, policy)
+      !oldTagName || !newVNode?.name || oldTagName !== newVNode.name ||
+      !sanitized ||
+      !this.#sameRemoteLoadDecision(oldState.renderPolicy, policy) ||
+      this.#shelfMarkChanged(oldState, sanitized) ||
+      oldTagName.toLowerCase() === CFC_SHARED_FROM_TAG
     ) {
       return false;
     }
-    const sanitized = this.#sanitizeNode(newVNode!);
-    if (!sanitized) return false;
     const childPolicy = this.#childRenderPolicyForNode(
       sanitized,
       policy,
@@ -2789,7 +3283,11 @@ export class WorkerReconciler {
       oldState.childRenderPolicy,
       childPolicy,
     ) || oldState.childrenBlockedByPolicy !== policyChildren.blocked;
-    oldState.renderPolicy = policy;
+    oldState.renderPolicy = this.#ownRenderPolicyForNode(
+      sanitized,
+      policy,
+      oldState.nodeId,
+    );
     oldState.childRenderPolicy = childPolicy;
     this.#setChildrenBlocked(oldState, policyChildren, childPolicy);
     oldState.sourceChildren = sanitized.children;
@@ -2798,22 +3296,20 @@ export class WorkerReconciler {
     this.#updatePropsInPlace(ctx, oldState, sanitized.props);
 
     // Update children in place with proper diffing
-    if (policyChildren.children !== undefined) {
-      const childrenSame = this.#areChildrenSame(
-        oldState,
-        policyChildren.children,
-      );
-      this.#updateChildrenInPlace(
-        ctx,
-        oldState,
-        policyChildren.children,
-        new Set(),
-        childPolicy,
-        policyChanged,
-      );
-      if (!childrenSame || policyChanged) {
-        this.#refreshTextIntegrityBoundaryState(oldState, childPolicy);
-      }
+    const childrenSame = this.#areChildrenSame(
+      oldState,
+      policyChildren.children,
+    );
+    this.#updateChildrenInPlace(
+      ctx,
+      oldState,
+      policyChildren.children,
+      new Set(),
+      childPolicy,
+      policyChanged,
+    );
+    if (!childrenSame || policyChanged) {
+      this.#refreshTextIntegrityBoundaryState(oldState, childPolicy);
     }
     return true;
   }
@@ -2827,7 +3323,7 @@ export class WorkerReconciler {
   #updatePropsInPlace(
     ctx: ReconcileContext,
     state: NodeState,
-    newProps: WorkerProps | Cell<WorkerProps> | null | undefined,
+    newProps: SanitizedVNode["props"],
   ): void {
     // Handle Cell<Props> - if same cell, do nothing; otherwise re-subscribe
     if (isCell(newProps)) {
@@ -2845,23 +3341,16 @@ export class WorkerReconciler {
       return;
     }
 
-    // Handle static props object
-    if (!newProps || typeof newProps !== "object") {
-      // No props - remove all existing
-      this.#removeAllProps(state);
-      return;
-    }
-
     const newPropKeys = new Set(Object.keys(newProps));
 
-    // Find props to remove (exist in old but not in new)
+    // Find props to remove (exist in old but not in new), and the Cell<Props>
+    // subscription static props replace, which sets no prop of its own
     for (const [key, propState] of state.propSubscriptions) {
-      if (key === CELL_PROPS_KEY) continue;
       if (!newPropKeys.has(key)) {
         // Prop removed - cancel subscription and remove from DOM
         propState.cancel();
         state.propSubscriptions.delete(key);
-        this.#removeSingleProp(state, key);
+        if (key !== CELL_PROPS_KEY) this.#removeSingleProp(state, key);
       }
     }
 
@@ -3152,8 +3641,11 @@ export class WorkerReconciler {
     stored: Record<string, unknown> | undefined,
     keys: readonly string[],
   ): ReadonlySet<string> {
+    // The check below is against the ceiling alone, so inside a Shelf every
+    // key is decided on its own read, which the audience is fitted on.
     if (
       stored === undefined ||
+      state.renderPolicy.privateAudience !== undefined ||
       !canRenderCellUnderPolicy(propsCell, state.renderPolicy, this.#fitSources)
     ) {
       return new Set(keys);
@@ -3461,19 +3953,60 @@ export class WorkerReconciler {
   #refreshBoundaryPolicyFromProps(
     ctx: ReconcileContext,
     state: NodeState,
-    props: WorkerVNode["props"],
+    props: SanitizedVNode["props"],
   ): void {
-    if (
-      state.tagName !== CFC_RENDER_BOUNDARY_TAG &&
-      state.tagName !== CFC_AUTHORSHIP_TAG
-    ) {
-      return;
+    const applied = this.#applyBoundaryPolicyFromProps(state, props);
+    if (applied === undefined) return;
+    const { childPolicy, policyChildren, policyChanged } = applied;
+    const childrenSame = this.#areChildrenSame(state, policyChildren.children);
+    if (!childrenSame || policyChanged) {
+      this.#updateChildrenInPlace(
+        ctx,
+        state,
+        policyChildren.children,
+        new Set(),
+        childPolicy,
+        policyChanged,
+      );
+      this.#refreshTextIntegrityBoundaryState(state, childPolicy);
     }
-    if (state.sourceChildren === undefined) {
-      return;
+  }
+
+  #refreshInitialBoundaryPolicyFromProps(
+    state: NodeState,
+    props: SanitizedVNode["props"],
+  ): void {
+    const applied = this.#applyBoundaryPolicyFromProps(state, props);
+    if (applied === undefined) return;
+    this.#initializeTextIntegrityBoundary(applied.childPolicy, state.nodeId);
+  }
+
+  /**
+   * Recomputes from `props` the policy a boundary element's children render
+   * under and records it, with `props`, on `state`. Returns that policy, the
+   * children it admits, and whether it changed what the children render
+   * under; undefined, recording nothing, for an element that is not a
+   * boundary.
+   */
+  #applyBoundaryPolicyFromProps(
+    state: NodeState,
+    props: SanitizedVNode["props"],
+  ):
+    | {
+      childPolicy: RenderPolicy;
+      policyChildren: PolicyChildren;
+      policyChanged: boolean;
+    }
+    | undefined {
+    if (
+      (state.tagName !== CFC_RENDER_BOUNDARY_TAG &&
+        state.tagName !== CFC_AUTHORSHIP_TAG) ||
+      state.sourceChildren === undefined
+    ) {
+      return undefined;
     }
 
-    const node: WorkerVNode = {
+    const node: SanitizedVNode = {
       type: "vnode",
       name: state.tagName,
       props,
@@ -3493,55 +4026,7 @@ export class WorkerReconciler {
     state.sourceProps = props;
     state.childRenderPolicy = childPolicy;
     this.#setChildrenBlocked(state, policyChildren, childPolicy);
-    if (policyChildren.children === undefined) {
-      return;
-    }
-
-    const childrenSame = this.#areChildrenSame(state, policyChildren.children);
-    if (!childrenSame || policyChanged) {
-      this.#updateChildrenInPlace(
-        ctx,
-        state,
-        policyChildren.children,
-        new Set(),
-        childPolicy,
-        policyChanged,
-      );
-      this.#refreshTextIntegrityBoundaryState(state, childPolicy);
-    }
-  }
-
-  #refreshInitialBoundaryPolicyFromProps(
-    state: NodeState,
-    props: WorkerVNode["props"],
-  ): void {
-    if (
-      state.tagName !== CFC_RENDER_BOUNDARY_TAG &&
-      state.tagName !== CFC_AUTHORSHIP_TAG
-    ) {
-      return;
-    }
-    if (state.sourceChildren === undefined) {
-      return;
-    }
-
-    const node: WorkerVNode = {
-      type: "vnode",
-      name: state.tagName,
-      props,
-      children: state.sourceChildren,
-    };
-    const childPolicy = this.#childRenderPolicyForNode(
-      node,
-      state.renderPolicy,
-      state.nodeId,
-    );
-    const policyChildren = this.#childrenForRenderPolicy(node, childPolicy);
-
-    state.sourceProps = props;
-    state.childRenderPolicy = childPolicy;
-    this.#setChildrenBlocked(state, policyChildren, childPolicy);
-    this.#initializeTextIntegrityBoundary(childPolicy, state.nodeId);
+    return { childPolicy, policyChildren, policyChanged };
   }
 
   #resolveTextPropSourceCell(
@@ -3582,11 +4067,9 @@ export class WorkerReconciler {
     const link = base
       ? parseLink(rawValue, base) ?? parseLink(value, base)
       : parseLink(rawValue) ?? parseLink(value);
+    // A `value` that is a cell parses to its own full link.
     if (link?.id && link.space) {
       return cellRuntime(propsCell).getCellFromLink(link);
-    }
-    if (isCell(value)) {
-      return value as Cell<unknown>;
     }
     return propCell.resolveAsCell();
   }
@@ -3676,9 +4159,7 @@ export class WorkerReconciler {
         (resolvedChildren) => {
           logger.debug("children-update", () => ({
             nodeId: state.nodeId,
-            count: Array.isArray(resolvedChildren)
-              ? resolvedChildren.length
-              : 1,
+            count: childList(resolvedChildren).length,
           }));
           this.#updateChildren(
             ctx,
@@ -3765,18 +4246,13 @@ export class WorkerReconciler {
       );
     }
 
-    // Handle Cell<VNode> - this path should be unreachable in practice
-    // since Cell children go through renderChild → renderCellChild
+    // A Cell child goes through renderChild → renderCellChild, which tracks
+    // its position. One reached by following a [UI] chain has no position to
+    // track, and is refused.
     if (isCell(node)) {
       throw new Error(
-        "Unexpected Cell in renderNode - this code path was thought to be unreachable. " +
-          "Please report this issue.",
+        "Unexpected Cell in renderNode - a [UI] chain ending at a cell cannot be rendered.",
       );
-    }
-
-    // Now node must be an object (WorkerVNode)
-    if (typeof node !== "object") {
-      return null;
     }
 
     // Check for cycles
@@ -3823,7 +4299,7 @@ export class WorkerReconciler {
       propSubscriptions: new Map(),
       eventHandlers: new Map(),
       childOrder: [],
-      renderPolicy: policy,
+      renderPolicy: this.#ownRenderPolicyForNode(sanitized, policy, nodeId),
       childRenderPolicy: childPolicy,
       // Set from `activePolicyChildren` below, once binding props has had its
       // chance to resolve a boundary policy prop into `childRenderPolicy`.
@@ -3833,10 +4309,14 @@ export class WorkerReconciler {
       // `ctx` carries the stamp this node just emitted, if it emitted one, so
       // this is what its descendants inherit.
       childEmittedSpace: ctx.emittedSpace,
+      viewSource: ctx.viewSource,
     };
     addCancel(() => this.#cleanupNodeHandlers(state));
     addCancel(() => this.#cancelNodeSubscriptions(state));
     this.#initializeTextIntegrityBoundary(childPolicy, nodeId);
+    if (sanitized.name.toLowerCase() === CFC_SHARED_FROM_TAG) {
+      addCancel(this.#observeShare(sanitized, state, ctx.rootSpace));
+    }
 
     // Bind props. Cell<Props> can synchronously resolve boundary policy props;
     // bind children from the current state policy after props are bound.
@@ -3852,15 +4332,13 @@ export class WorkerReconciler {
       activePolicyChildren,
       state.childRenderPolicy,
     );
-    if (activePolicyChildren.children !== undefined) {
-      this.#bindChildren(
-        ctx,
-        state,
-        activePolicyChildren.children,
-        visited,
-        state.childRenderPolicy,
-      );
-    }
+    this.#bindChildren(
+      ctx,
+      state,
+      activePolicyChildren.children,
+      visited,
+      state.childRenderPolicy,
+    );
 
     return state;
   }
@@ -3915,13 +4393,15 @@ export class WorkerReconciler {
   #createBlockedPlaceholder(
     ctx: ReconcileContext,
     policy: RenderPolicy,
-    reason: "policy" | "integrity" = "policy",
+    reason: "policy" | "integrity" | "audience" = "policy",
   ): NodeState {
     const nodeId = ctx.nextNodeId();
     const textId = ctx.nextNodeId();
     const integrityBlocked = reason === "integrity";
     const text = integrityBlocked
       ? CFC_TEXT_INTEGRITY_PLACEHOLDER
+      : reason === "audience"
+      ? CFC_SHELF_PLACEHOLDER_TEXT
       : CFC_POLICY_PLACEHOLDER_TEXT;
     if (integrityBlocked) {
       this.#markTextIntegrityBlocked(policy);
@@ -3941,6 +4421,8 @@ export class WorkerReconciler {
         key: "title",
         value: integrityBlocked
           ? "CFC text integrity policy blocked this content"
+          : reason === "audience"
+          ? CFC_SHELF_PLACEHOLDER_TEXT
           : "CFC render policy blocked this content",
       },
       { op: "create-text", nodeId: textId, text },
@@ -4051,31 +4533,19 @@ export class WorkerReconciler {
   /**
    * Sanitize a VNode, ensuring it has valid structure.
    */
-  #sanitizeNode(node: WorkerVNode): WorkerVNode | null {
+  #sanitizeNode(node: WorkerVNode): SanitizedVNode | null {
     if (node.type !== "vnode" || node.name === "script") {
       return null;
     }
-
-    // Fragments appear as VNodes with no name property
-    let result = node;
-    if (!result.name) {
-      result = { ...result, name: "cf-fragment" };
-    }
-
-    // Ensure props is an object or Cell
-    if (
-      !isCell(result.props) &&
-      !isObjectOrArray(result.props)
-    ) {
-      result = { ...result, props: {} };
-    }
-
-    // Ensure children is an array or Cell
-    if (!isCell(result.children) && !Array.isArray(result.children)) {
-      result = { ...result, children: [] };
-    }
-
-    return result;
+    if (isSanitized(node)) return node;
+    const { props, children } = node;
+    return {
+      ...node,
+      // Fragments appear as VNodes with no name property
+      name: node.name || "cf-fragment",
+      props: isCell(props) || isObjectOrArray(props) ? props : {},
+      children: isCell(children) || Array.isArray(children) ? children : [],
+    };
   }
 
   /**
@@ -4134,10 +4604,8 @@ export class WorkerReconciler {
   #bindProps(
     ctx: ReconcileContext,
     state: NodeState,
-    props: WorkerProps | Cell<WorkerProps> | null | undefined,
+    props: SanitizedVNode["props"],
   ): void {
-    if (!props) return;
-
     // Handle Cell<Props>
     if (isCell(props)) {
       this.#bindCellProps(
@@ -4145,11 +4613,6 @@ export class WorkerReconciler {
         state,
         props as Cell<WorkerProps>,
       );
-      return;
-    }
-
-    // Handle static props
-    if (typeof props !== "object") {
       return;
     }
 
@@ -4365,12 +4828,7 @@ export class WorkerReconciler {
     policy: RenderPolicy,
     forceReplace = false,
   ): void {
-    // Normalize to array
-    const newChildren = Array.isArray(childrenValue)
-      ? childrenValue
-      : (childrenValue === null || childrenValue === undefined)
-      ? []
-      : [childrenValue];
+    const newChildren = childList(childrenValue);
 
     // Generate keys for new children
     const newKeys = generateChildKeys(newChildren);
@@ -4541,7 +4999,11 @@ export class WorkerReconciler {
     if (!newVNode) return false;
 
     const sanitized = this.#sanitizeNode(newVNode);
-    if (!sanitized || sanitized.name !== childState.elementState.tagName) {
+    if (
+      !sanitized || sanitized.name !== childState.elementState.tagName ||
+      this.#shelfMarkChanged(childState.elementState, sanitized) ||
+      sanitized.name.toLowerCase() === CFC_SHARED_FROM_TAG
+    ) {
       return false;
     }
 
@@ -4561,7 +5023,11 @@ export class WorkerReconciler {
         policyChildren.blocked;
 
     childState.currentValue = child;
-    childState.elementState.renderPolicy = policy;
+    childState.elementState.renderPolicy = this.#ownRenderPolicyForNode(
+      sanitized,
+      policy,
+      childState.elementState.nodeId,
+    );
     childState.elementState.childRenderPolicy = childPolicy;
     this.#setChildrenBlocked(
       childState.elementState,
@@ -4578,25 +5044,23 @@ export class WorkerReconciler {
 
     this.#updatePropsInPlace(ctx, childState.elementState, sanitized.props);
 
-    if (policyChildren.children !== undefined) {
-      const childrenSame = this.#areChildrenSame(
+    const childrenSame = this.#areChildrenSame(
+      childState.elementState,
+      policyChildren.children,
+    );
+    this.#updateChildrenInPlace(
+      ctx,
+      childState.elementState,
+      policyChildren.children,
+      new Set(visited),
+      childPolicy,
+      policyChanged,
+    );
+    if (!childrenSame || policyChanged) {
+      this.#refreshTextIntegrityBoundaryState(
         childState.elementState,
-        policyChildren.children,
-      );
-      this.#updateChildrenInPlace(
-        ctx,
-        childState.elementState,
-        policyChildren.children,
-        new Set(visited),
         childPolicy,
-        policyChanged,
       );
-      if (!childrenSame || policyChanged) {
-        this.#refreshTextIntegrityBoundaryState(
-          childState.elementState,
-          childPolicy,
-        );
-      }
     }
     return true;
   }
@@ -4654,6 +5118,10 @@ export class WorkerReconciler {
     if (cellSpace !== undefined && cellSpace !== ctx.space) {
       ctx = { ...ctx, space: cellSpace };
     }
+    // What this cell delivers is stored at the cell, so the children of a
+    // view node it delivers are slots under it.
+    const parentViewSource = ctx.viewSource;
+    ctx = { ...ctx, viewSource: this.#viewSourceOf(cell) };
     const [cancel, addCancel] = useCancelGroup();
 
     // Create child state that will track the current node
@@ -4692,6 +5160,7 @@ export class WorkerReconciler {
       addCancel,
       reeval: () => renderResolved(childState.currentValue),
     };
+    addCancel(() => this.#noteShelfRefusal(policy, childState, false));
 
     const renderResolved = (resolvedChild: unknown) => {
       const isInitialRender = childState.nodeId === -1;
@@ -4707,8 +5176,17 @@ export class WorkerReconciler {
         policy,
         this.#fitSources,
         watch,
+        // A view node, text a view node holds among its own children, and
+        // a child that delivers nothing are markup; anything else, a list
+        // among them, is a value.
+        resolvedChild === undefined || resolvedChild === null ||
+          this.#extractVNode(resolvedChild) !== null ||
+          this.#isInlineViewPart("text", cell, consumed, parentViewSource),
       );
       const refusedSpace = this.#refusedSpaceOf(cell);
+      const outsideAudience = refusedSpace === undefined &&
+        refusal?.outsideAudience === true;
+      this.#noteShelfRefusal(policy, childState, outsideAudience);
       const blockedByPolicy = refusedSpace !== undefined ||
         refusal !== undefined;
       const blockedByIntegrity = !blockedByPolicy &&
@@ -4735,6 +5213,8 @@ export class WorkerReconciler {
 
       const placeholder = refusedSpace !== undefined
         ? this.#accessPlaceholderKey(refusedSpace)
+        : outsideAudience
+        ? "audience"
         : "policy";
       if (!isInitialRender && valueUnchanged) {
         if (blockedByPolicy && currentContentState === "policy-blocked") {
@@ -4791,7 +5271,11 @@ export class WorkerReconciler {
 
         const blockedState = refusedSpace !== undefined
           ? this.#createAccessPlaceholder(ctx, policy, refusedSpace)
-          : this.#createBlockedPlaceholder(ctx, policy);
+          : this.#createBlockedPlaceholder(
+            ctx,
+            policy,
+            outsideAudience ? "audience" : "policy",
+          );
         childState.nodeId = blockedState.nodeId;
         childState.elementState = blockedState;
         childState.isText = false;
@@ -4884,7 +5368,9 @@ export class WorkerReconciler {
             const sanitized = this.#sanitizeNode(newVNode);
             if (
               sanitized &&
-              sanitized.name === childState.elementState.tagName
+              sanitized.name === childState.elementState.tagName &&
+              !this.#shelfMarkChanged(childState.elementState, sanitized) &&
+              sanitized.name.toLowerCase() !== CFC_SHARED_FROM_TAG
             ) {
               const childPolicy = this.#childRenderPolicyForNode(
                 sanitized,
@@ -4901,7 +5387,12 @@ export class WorkerReconciler {
               ) ||
                 childState.elementState.childrenBlockedByPolicy !==
                   policyChildren.blocked;
-              childState.elementState.renderPolicy = contentPolicy;
+              childState.elementState.renderPolicy = this
+                .#ownRenderPolicyForNode(
+                  sanitized,
+                  contentPolicy,
+                  childState.elementState.nodeId,
+                );
               childState.elementState.childRenderPolicy = childPolicy;
               this.#setChildrenBlocked(
                 childState.elementState,
@@ -4923,25 +5414,23 @@ export class WorkerReconciler {
                 sanitized.props,
               );
 
-              if (policyChildren.children !== undefined) {
-                const childrenSame = this.#areChildrenSame(
+              const childrenSame = this.#areChildrenSame(
+                childState.elementState,
+                policyChildren.children,
+              );
+              this.#updateChildrenInPlace(
+                ctx,
+                childState.elementState,
+                policyChildren.children,
+                new Set(),
+                childPolicy,
+                policyChanged,
+              );
+              if (!childrenSame || policyChanged) {
+                this.#refreshTextIntegrityBoundaryState(
                   childState.elementState,
-                  policyChildren.children,
-                );
-                this.#updateChildrenInPlace(
-                  ctx,
-                  childState.elementState,
-                  policyChildren.children,
-                  new Set(),
                   childPolicy,
-                  policyChanged,
                 );
-                if (!childrenSame || policyChanged) {
-                  this.#refreshTextIntegrityBoundaryState(
-                    childState.elementState,
-                    childPolicy,
-                  );
-                }
               }
               return;
             }
@@ -5099,56 +5588,29 @@ export class WorkerReconciler {
     visited: Set<object>,
     policy: RenderPolicy,
   ): ChildNodeState | null {
-    // Handle arrays - wrap in a span with display:contents
-    if (Array.isArray(child)) {
-      const wrapperVNode: WorkerVNode = {
-        type: "vnode",
-        name: "span",
-        props: { style: "display:contents" },
-        children: child,
-      };
-      const state = this.#renderNode(
-        ctx,
-        wrapperVNode,
-        new Set(visited),
-        policy,
-      );
-      if (!state) return null;
-      state.isArrayWrapper = true;
-
-      return {
-        nodeId: state.nodeId,
-        isText: false,
-        cancel: state.cancel,
-        elementState: state,
-      };
-    }
-
-    // Handle VNode
-    if (isWorkerVNode(child)) {
-      const state = this.#renderNode(ctx, child, new Set(visited), policy);
-      if (!state) return null;
-
-      return {
-        nodeId: state.nodeId,
-        isText: false,
-        cancel: state.cancel,
-        elementState: state,
-      };
-    }
-
-    // Handle objects with [UI] property (pattern outputs)
-    // deno-lint-ignore no-explicit-any
+    // An array renders wrapped in a span with display:contents; a VNode and an
+    // object with a [UI] property (a pattern output) render as themselves.
+    const isArray = Array.isArray(child);
     if (
-      child && typeof child === "object" && UI in child && (child as any)[UI]
+      isArray || isWorkerVNode(child) ||
+      // deno-lint-ignore no-explicit-any
+      (child && typeof child === "object" && UI in child && (child as any)[UI])
     ) {
       const state = this.#renderNode(
         ctx,
-        child as WorkerRenderNode,
+        isArray
+          ? {
+            type: "vnode",
+            name: "span",
+            props: { style: "display:contents" },
+            children: child,
+          }
+          : child as WorkerRenderNode,
         new Set(visited),
         policy,
       );
       if (!state) return null;
+      if (isArray) state.isArrayWrapper = true;
 
       return {
         nodeId: state.nodeId,

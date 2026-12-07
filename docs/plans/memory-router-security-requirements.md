@@ -116,8 +116,8 @@ certificate private key, compromise exposes that key too.
    closes, or its link closes, or the toolshed restarts, its statements are
    dropped, and no toolshed check then stops a router from presenting one in
    another context or on a new link epoch until it expires. That dependency on
-   the router is accepted; see the trust boundary. (Amended 2026-10-08; was:
-   these bindings held until the statement expired.) Both
+   the router is an open problem; see the trust boundary. (Amended 2026-10-08;
+   was: these bindings held until the statement expired.) Both
    peers reject expired or malformed proofs, an `iat` beyond the bounded
    positive clock skew from attested receipt, and a client-chosen `exp` beyond
    ten minutes from either the signed `iat` or the attested receipt. (Amended
@@ -160,7 +160,7 @@ certificate private key, compromise exposes that key too.
    toolshed must enforce it after admission. The client renews with a new
    challenge and signature before expiry; forwarding the old statement must not
    extend the lease. A statement may establish one live context on each toolshed
-   at a time until its expiry, so this choice also accepts a ten-minute
+   at a time until its expiry, so this choice also leaves a ten-minute
    proof-presentation window through its issuing router, closed contexts'
    statements included. (Amended 2026-10-08; was: one live context until its
    expiry, a one-hour window.) The toolshed must expire a context and

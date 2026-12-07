@@ -1,9 +1,9 @@
 /** Reader isolation for the actual invitation across independent runtime realms. */
 import { expect } from "@std/expect";
-import { describe, it } from "@std/testing/bdd";
 import { fromFileUrl } from "@std/path";
 import { cfcAtom } from "@commonfabric/api/cfc";
 import { Identity } from "@commonfabric/identity";
+import { describe, it } from "@commonfabric/test-support/test";
 import { MultiRuntimeHarness } from "./multi-runtime-harness.ts";
 
 const rootPath = fromFileUrl(new URL("../", import.meta.url));
@@ -220,6 +220,55 @@ describe("recommend-a-book privacy", () => {
         expect(await owner.read(["received", 2, "title"]))
           .not.toBe("Unreviewed private draft");
       }
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("shows each reader their own shelf when two readers add books in one space", async () => {
+    const identities = await Promise.all(
+      ["first", "second"].map((name) =>
+        Identity.fromPassphrase(`book shelf reader ${name}`)
+      ),
+    );
+    const harness = await MultiRuntimeHarness.create({
+      programPath: `${rootPath}apps/recommend-a-book/library/main.tsx`,
+      rootPath,
+      watchPaths: [["$UI"]],
+      sessions: identities.map((identity, index) => ({
+        label: ["first", "second"][index],
+        identity,
+        cfc: {
+          cfcEnforcementMode: "enforce-strict",
+          cfcFlowLabels: "persist",
+          experimental: { agentBuiltin: true, serverExecution: false },
+        },
+        readCeiling: (spaceDid) => [
+          cfcAtom.user(identity.did()),
+          cfcAtom.space(spaceDid),
+        ],
+      })),
+    });
+    try {
+      const [first, second] = harness.sessions;
+      await first.send("addBook", {
+        title: "Solaris",
+        author: "Stanisław Lem",
+      });
+      await second.send("addBook", { title: "Dune", author: "Frank Herbert" });
+      await harness.settle();
+      expect(await first.read(["reading", "books"])).toEqual([
+        { title: "Solaris", author: "Stanisław Lem" },
+      ]);
+      expect(await second.read(["reading", "books"])).toEqual([
+        { title: "Dune", author: "Frank Herbert" },
+      ]);
+      const firstView = await first.client().call("viewText");
+      expect(firstView).toContain("Solaris");
+      expect(firstView).not.toContain("Dune");
+      const secondView = await second.client().call("viewText");
+      expect(secondView).toContain("Dune");
+      expect(secondView).not.toContain("Solaris");
     } finally {
       await harness.dispose();
     }

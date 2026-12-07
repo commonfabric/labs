@@ -111,6 +111,7 @@ Useful references:
 | `cf-list-item` | `cf-resizable-handle` | `cf-resizable-panel` | `cf-resizable-panel-group` |
 | `cf-screen`    | `cf-scroll-area`      | `cf-separator`       | `cf-table`                 |
 | `cf-tile`      | `cf-vgroup`           | `cf-vscroll`         | `cf-vstack`                |
+| `cf-shelf`     |                       |                      |                            |
 
 ### Display And Text
 
@@ -122,12 +123,12 @@ Useful references:
 
 ### Feedback And Overlays
 
-| Element             | Element             | Element         | Element          |
-| ------------------- | ------------------- | --------------- | ---------------- |
-| `cf-alert`          | `cf-empty-state`    | `cf-fab`        | `cf-loader`      |
-| `cf-modal`          | `cf-progress`       | `cf-skeleton`   | `cf-toast`       |
-| `cf-share-snapshot` | `cf-custody-seal`   | `cf-hover-card` | `cf-suggestions` |
-| `cf-toast-provider` | `cf-custody-answer` |                 |                  |
+| Element             | Element             | Element          | Element          |
+| ------------------- | ------------------- | ---------------- | ---------------- |
+| `cf-alert`          | `cf-empty-state`    | `cf-fab`         | `cf-loader`      |
+| `cf-modal`          | `cf-progress`       | `cf-skeleton`    | `cf-toast`       |
+| `cf-share-snapshot` | `cf-custody-seal`   | `cf-hover-card`  | `cf-suggestions` |
+| `cf-toast-provider` | `cf-custody-answer` | `cf-shared-from` |                  |
 
 ### Charts And Maps
 
@@ -149,8 +150,7 @@ Useful references:
 | Element             | Element            | Element            | Element      |
 | ------------------- | ------------------ | ------------------ | ------------ |
 | `cf-cfc-authorship` | `cf-cfc-label`     | `cf-google-oauth`  | `cf-oauth`   |
-| `cf-owner-view`     |                    |                    |              |
-| `cf-plaid-link`     | `cf-profile-badge` | `cf-secret-viewer` | `cf-webhook` |
+| `cf-owner-view`     | `cf-profile-badge` | `cf-secret-viewer` | `cf-webhook` |
 
 ### Navigation And Routing
 

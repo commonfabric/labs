@@ -1,9 +1,14 @@
-import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 
 import type { EntityDocument } from "@commonfabric/memory/v2";
 import { applyCommit, close, open } from "@commonfabric/memory/v2/engine";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import { openSpace, type SpaceDb } from "../db.ts";
 import { candidatesMatching } from "../reconstruct.ts";
