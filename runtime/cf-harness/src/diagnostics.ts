@@ -389,6 +389,7 @@ const createCfcMountSnapshots = (
       sandboxPath: mount.sandboxPath,
       readOnly: mount.readOnly,
       mode: mount.readOnly ? "readonly" as const : "writable" as const,
+      ...(mount.hidden !== undefined ? { hidden: mount.hidden } : {}),
     })),
   };
 };

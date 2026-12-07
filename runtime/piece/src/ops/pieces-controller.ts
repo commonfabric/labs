@@ -2295,11 +2295,14 @@ export class PiecesController<T = unknown> {
    * what it holds or holds none, with a refusal logged and sent for Home to
    * record in its `privateInboxRefusal`. Home's own inbox is created first,
    * when Home may need it and has none. Sending it again creates, re-points
-   * and retains nothing. A Home pattern without that stream is left as it is.
-   * This controller must be over the identity's Home space.
+   * and retains nothing, and no event is sent when Home's handling of it
+   * would change nothing, as `ensurePrivateInboxOf()` says. A Home pattern
+   * without that stream is left as it is. This controller must be over the
+   * identity's Home space.
    *
    * Resolves once Home's handler has run on the event and its run has
-   * committed, on the server that runs it under server execution. It rejects
+   * committed, on the server that runs it under server execution, or once the
+   * reads are done when no event is sent. It rejects
    * when Home cannot be brought up, when reading Home's or its profiles'
    * pointers or loading the inbox documents they name fails, when a profile
    * ordered ahead of the deciding one cannot be read, when vetting or a send

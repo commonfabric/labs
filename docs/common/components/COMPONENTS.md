@@ -199,7 +199,9 @@ cell means none confirmed — check the component source before assuming.
 | `cf-secret-viewer` | Trusted UI for revealing secret strings | `$value` |
 | `cf-select` | Dropdown taking `{ label, value }` items — not `<option>` elements | `$value` |
 | `cf-separator` | Visual divider line between content sections | |
+| `cf-shelf` | A surface for what is private to its viewer, checked by the renderer (see [cf-shelf](#cf-shelf)) | |
 | `cf-share-snapshot` | Native confirmation of an exact JSON snapshot and runtime-verified audience (see [snapshot sharing](#cf-share-snapshot)) | `$source`, `$recipient`, `$result` |
+| `cf-shared-from` | Marks one person's data shared with everyone here, by a label the renderer verifies (see [cf-shared-from](#cf-shared-from)) | `$source`, `$profile` |
 | `cf-skeleton` | Animated loading placeholder | |
 | `cf-slider` | Range input slider | `$value` |
 | `cf-space-create` | Label field + create button that creates a new space owned by the signed-in identity, with a random DID, and adds it to that identity's Home space list; fires `cf-space-created` with `{ did, label }`; the label is the entry's name | |
@@ -483,6 +485,10 @@ the policy placeholder in the same places. The exceptions:
   nothing otherwise. A nested render does not verify text integrity, so under
   an authorship boundary the piece's own text shows whether or not it carries
   the required endorsement.
+- Inside a `cf-shelf`, or on an element carrying `shelfMark`, `cf-render`
+  shows a piece only when everything the piece reaches is the viewer's alone.
+  A piece's own view is stored without a label, so in practice a piece does
+  not show inside a Shelf. Put the Shelf inside the piece.
 
 Showing a piece bound to `cf-render` (full, its exported tile or chip, or the
 default tile) opens it the way navigating to it does, so a view computed for
@@ -1272,6 +1278,78 @@ follows again once reconnected, as after a move to another parent.
 The component does not use the selected `#profile`, which may represent a
 different persona. The predicate selects presentation; CFC labels govern reads.
 
+## cf-shelf
+
+`cf-shelf` is where a pattern puts what is private to each viewer. It draws a
+tinted surface and, on its top edge, a small chip: a lock and the words "Only
+you". Pressing the chip shows one line: "Only you can see this. Each person
+here sees their own."
+
+A Shelf makes nothing private. The renderer checks what is put on one: a value
+renders inside a Shelf only if its stored label says no one but the viewer can
+read it. State a pattern keeps for a Shelf is constructed as `Private<T>`
+([Private State](../patterns/multi-user-patterns.md#private-state)):
+
+```tsx
+// Shown inside a pattern body.
+const draft = new Writable.perUser<Private<string>>("");
+const view = (
+  <cf-shelf>
+    <cf-textarea $value={draft} />
+  </cf-shelf>
+);
+```
+
+What renders inside a Shelf:
+
+- the pattern's own markup: its elements and the text written in its JSX;
+- a `Private<T>` cell, as text, as a prop, or bound with `$value`;
+- a value a `computed()` makes from a private one, including one that also
+  reads shared state;
+- a private value reached through a reference held in shared state.
+
+What does not: a value with no label, a value a space's readers can read, and
+a value released to a space, each of which belongs outside the Shelf. In its
+place the renderer shows "Not shown: this part isn't private.", withholds the
+prop or the binding, and reports `render-shelf-audience` to the console once.
+While something inside is refused, the Shelf says that a part is not shown.
+
+Branching a Shelf's content on shared state is refused in the same way: the
+branch that `ifElse(shared, …)` picks is a value made from shared state. Put
+the branch around the Shelf.
+
+One private field in a row everyone shares takes the same look, and the same
+check on its own bindings, from the `shelfMark` prop on the field:
+
+```tsx
+// Shown inside a pattern body.
+const allergies = new Writable.perUser<Private<string>>("");
+const field = <cf-input shelfMark $value={allergies} />;
+```
+
+The field takes the Shelf's tint and edge and a lock at its trailing end, and
+shows the words "Only you" on its top edge while it holds focus.
+
+`density` sets how much room the chip takes: `panel` (the default), `row` for
+one row of a list, where the surface is the tint alone and the chip is the
+lock alone, and `inline` for one tinted line of text led by the lock and the
+words "Only you".
+
+The tint, the edge, and the color of the lock and its words are made from the
+theme's primary color. Set `--cf-shelf-accent` on a Shelf, a marked field, or
+an ancestor of either to make them from another color.
+
+The look itself proves nothing: a pattern can draw something that resembles a
+Shelf. What a real `cf-shelf`, or a field carrying `shelfMark`, adds is that
+the renderer has checked everything inside it. The mark is drawn by `cf-`
+components; on a plain element such as `div` it is checked and not drawn.
+
+The check is over what the Shelf shows. A pattern that copies an unlabeled
+value into its markup as literal content, as a `computed()` that returns JSX
+built from a value it read does, shows that copy on a Shelf.
+`docs/specs/cfc-render-boundary-composition.md`, "Shelf audience", states the
+rule in full.
+
 ## cf-share-snapshot
 
 `cf-share-snapshot` reviews a copy of a source cell before releasing that copy
@@ -1308,6 +1386,45 @@ verified audience changed after preparation. Once the released link is stored
 successfully, the component emits `cf-shared` with no payload. A consuming
 handler reads its bound result cell; the event does not carry source values or
 identity claims.
+
+## cf-shared-from
+
+`cf-shared-from` marks a standing share: one person's data that their host
+keeps shared with everyone in a space. The person who shared it sees "Shared".
+Everyone else sees "From" and that person's profile badge, or "From someone
+here" where no profile is verified for them.
+
+```tsx
+// Shown inside a pattern body.
+const share = new Writable.perSpace<{ title: string }>({ title: "" });
+const sharer = new Writable.perSpace<{ name: string }>({ name: "" });
+const view = (
+  <cf-shared-from $source={share} $profile={sharer}>
+    <span>{share.key("title")}</span>
+  </cf-shared-from>
+);
+```
+
+The cells in that example are stand-ins: a mark is drawn only when `$source`
+is, or lies inside, a standing share sheet. The pattern does not say whose
+data it is, and the element reads no owner from a field. The renderer checks
+three things that have to agree: the document carries the share writer's lock,
+its label says one person authored it, and it sits at the address derived for
+that person. It then tells the element whether that person is the viewer.
+
+`$profile` is a hint: the profile to show for that person, as a roster passes
+one. The badge is drawn only when the profile's own label says it represents
+the same person. Otherwise the mark reads "From someone here", with no name.
+
+When nothing is established, the element draws no mark and shows its content
+as any element would: with no `$source`, a source that is not a standing
+share, a share stored in another space than the piece being viewed, a share the viewer may
+not read, or a display that does not name one viewer.
+
+The mark names a share. It does not check what is inside it: the content
+renders under the display's ordinary rules, and a pattern can put anything
+there. `density` is `panel` (the default), `row` for one row of a list, or
+`inline` for one line of text.
 
 ## cf-suggestions
 

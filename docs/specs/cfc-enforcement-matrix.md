@@ -926,6 +926,11 @@ residency as part of the write ceiling, the container-naming `Space` form, with
 the write without altering the persisted label. Tracked in
 [`cfc-spec-changes.md`](./cfc-spec-changes.md) SC-18(d).
 
+The Shelf's audience fit at the display is owed to the spec too: §8.10.6 has
+no display region that declares an audience. The render worker runs the fit
+ahead of a ruling under a `SPEC-PENDING` marker, refusing more than the pinned
+text; the [conformance statement](cfc-conformance-statement.md) §13 records it.
+
 ## Provenance
 
 Grounded in the four implemented dials — `cfcEnforcementMode`

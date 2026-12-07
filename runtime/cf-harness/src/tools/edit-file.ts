@@ -204,7 +204,13 @@ const applySingleEdit = (
   };
 };
 
-const applyEdits = (
+/**
+ * Applies `edits` to `content` in order, each an exact replacement of text the
+ * content holds once (or every time, with `replaceAll`). Throws, naming the
+ * edit by its position, for one whose `oldText` matches nothing or more than
+ * once. `revise_piece` applies the edits it is given to a source file with it.
+ */
+export const applyEdits = (
   content: string,
   edits: readonly EditFileTextEdit[],
 ): ApplyEditsResult => {

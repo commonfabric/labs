@@ -238,7 +238,7 @@ otherwise earned from later evidence. The
 [seeding guidance](../README.md#seeding-the-pattern-index) distinguishes raw
 connector readers from pieces built and evaluated with a person.
 
-`--host-mount name=<name>,source=<host path>,target=<sandbox path>[,mode=readonly|writable]`
+`--host-mount name=<name>,source=<host path>,target=<sandbox path>[,mode=readonly|writable][,hide=<name>]...`
 takes the same spec the CLI takes, and is repeatable. It is how a reference tree
 — a corpus to work from, a checkout to read — reaches the sandbox a task runs
 in.

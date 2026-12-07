@@ -109,6 +109,48 @@ describe("typescript/resolver.ts", () => {
       );
     });
 
+    describe("unresolvedModules.type allow with accepts", () => {
+      const importsLater = new InMemoryProgram("/main.tsx", {
+        "/main.tsx": "import { helper } from './util/mod.ts';",
+        "/util/mod.ts": "export { helper } from 'later:helper';",
+      });
+      const accepting = (accepts: (identifier: string) => boolean) => ({
+        unresolvedModules: { type: "allow" as const, identifiers: [], accepts },
+        resolveUnresolvedModuleTypes: false,
+        target: TARGET,
+      });
+
+      it("leaves unresolved an identifier the predicate accepts", async () => {
+        const program = await resolveProgram(
+          importsLater,
+          accepting((identifier) => identifier.startsWith("later:")),
+        );
+
+        expect(program.files.map((file) => file.name)).toEqual([
+          "/main.tsx",
+          "/util/mod.ts",
+        ]);
+      });
+
+      it("refuses an identifier the predicate does not accept", async () => {
+        await expect(resolveProgram(importsLater, accepting(() => false)))
+          .rejects.toThrow(
+            'Could not resolve "later:helper", imported by "/util/mod.ts".',
+          );
+      });
+
+      it("reports the predicate's refusal, naming the module that imports it", async () => {
+        await expect(resolveProgram(
+          importsLater,
+          accepting(() => {
+            throw new Error("it is malformed");
+          }),
+        )).rejects.toThrow(
+          'Cannot import "later:helper", imported by "/util/mod.ts": it is malformed',
+        );
+      });
+    });
+
     it("names an import that escapes the program root", async () => {
       const escaping = new InMemoryProgram("/main.tsx", {
         "/main.tsx": "import { helper } from '../../cfc/admin/mod.ts';",

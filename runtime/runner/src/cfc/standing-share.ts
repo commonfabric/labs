@@ -26,6 +26,10 @@ import { setCfcImplementationIdentity } from "../storage/extended-storage-transa
 import { droppedStoredClaim } from "./claim-preservation.ts";
 import { normalizeClause } from "./clause.ts";
 import { readStoredCfcMetadata } from "./metadata.ts";
+import {
+  principalClaimSpelling,
+  principalClaimSubject,
+} from "./represents-principal.ts";
 import { loadStoredCfcEnvelope } from "./prepare.ts";
 import {
   shareCopyRetainedClauses,
@@ -152,7 +156,64 @@ export function readStandingSheet(
   return undefined;
 }
 
-/** The sheet's schema: its label and the snapshot writer's lock. */
+/**
+ * The owner of the standing sheet stored in the document `link` names, or
+ * undefined when that document is not one a reader may show an owner for.
+ * Three things have to agree: the stored root schema carries the snapshot
+ * writer's lock; the stored root label says exactly one principal authored
+ * it, in the form the runtime mints; and the document's address is one of
+ * those derived for that principal in its space. A document that carries the
+ * claim under some other writer's lock, or at some other address, has an
+ * author and is no one's standing share.
+ */
+export function standingSheetOwnerOf(
+  runtime: Runtime,
+  tx: IExtendedStorageTransaction,
+  link: NormalizedFullLink,
+): string | undefined {
+  const root = { ...link, path: [] };
+  const schema = storedRootSchema(tx, root);
+  if (schema === "unreadable" || !carriesSheetLock(schema)) return undefined;
+  // One claim, in the form the runtime mints. A principal claim spelled as a
+  // string, a second claim even for the same person, or a claim with another
+  // key may have been written by someone other than the principal it names.
+  const authors: string[] = [];
+  for (const entry of readStoredCfcMetadata(tx, root)?.labelMap.entries ?? []) {
+    if (entry.path.length !== 0) continue;
+    for (const atom of entry.label.integrity ?? []) {
+      const spelling = principalClaimSpelling(atom);
+      if (spelling === "string") return undefined;
+      if (spelling !== "object") continue;
+      const subject = principalClaimSubject(atom, "authored-by");
+      if (subject === undefined) continue;
+      if (
+        Object.keys(atom as Record<string, unknown>).length !== 2 ||
+        !isDID(subject)
+      ) {
+        return undefined;
+      }
+      authors.push(subject);
+    }
+  }
+  if (authors.length !== 1) return undefined;
+  const [owner] = authors;
+  for (let attempt = 0; attempt < STANDING_SHEET_ATTEMPTS; attempt++) {
+    const derived = runtime.getCell(
+      link.space,
+      standingSheetCause(owner!, attempt),
+    ).getAsNormalizedFullLink();
+    if (derived.id === link.id && (link.scope ?? "space") === "space") {
+      return owner;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The sheet's schema: its label, the snapshot writer's lock, and the claim
+ * that the principal each write acts for authored it, which the lock is what
+ * admits.
+ */
 const sheetSchema = (confidentiality: readonly CfcConfClause[]) =>
   ({
     type: "object",
@@ -160,6 +221,10 @@ const sheetSchema = (confidentiality: readonly CfcConfClause[]) =>
     ifc: {
       confidentiality: [...confidentiality],
       writeAuthorizedBy: [SNAPSHOT_SHARE_WRITER],
+      addIntegrity: [{
+        kind: "authored-by",
+        subject: { __ctCurrentPrincipal: true },
+      }],
     },
   }) as const satisfies JSONSchema;
 
@@ -246,7 +311,8 @@ function readSheetSlot(
  * {@link STANDING_SHEET_ATTEMPTS} addresses that holds the actor's sheet or
  * is free; its label is `anyOf(User(actor), Space(space))`, the clauses
  * `shareCopyRetainedClauses()` keeps from `sourceLabel`, and every clause the
- * stored sheet already carries. Refusals are {@link StandingShareError}s.
+ * stored sheet already carries, and its root is labeled `authored-by` the
+ * actor. Refusals are {@link StandingShareError}s.
  */
 export async function commitStandingShare(
   runtime: Runtime,
@@ -306,6 +372,15 @@ export async function commitStandingShare(
   await Promise.all(addresses.map((cell) => cell.sync()));
   const tx = runtime.edit();
   try {
+    // The address, the sheet's `owner` and its label all name `actor`, and
+    // the runtime resolves the sheet's authorship from this transaction's own
+    // principal, so the two have to be the same person.
+    if (tx.getCfcState().trustSnapshot?.actingPrincipal !== actor) {
+      throw new StandingShareError(
+        "unauthenticated",
+        "Standing share's acting principal changed before its write",
+      );
+    }
     const slots = addresses.map((cell, attempt) => {
       const link = cell.getAsNormalizedFullLink();
       return { attempt, link, slot: readSheetSlot(tx, link, actor, label) };

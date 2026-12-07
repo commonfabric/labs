@@ -12480,6 +12480,52 @@ type ConsumedReadAddress = Pick<
 >;
 
 /**
+ * A path segment no stored entry names, which only a `*` entry matches.
+ * {@link collectConsumedLabel} resolves the label of a container's contents
+ * at it.
+ */
+const UNNAMED_MEMBER = "\u0000";
+
+/**
+ * One read of a document's payload, as {@link collectConsumedLabel} reports
+ * it to a boundary that has to fit each read on its own.
+ */
+export type ConsumedPayloadRead = {
+  readonly space: MemorySpace;
+  readonly id: URI;
+  readonly scope: ReturnType<typeof normalizeCellScope>;
+
+  /** The payload path the read was made at. */
+  readonly path: ValuePath;
+
+  /**
+   * The confidentiality in force at `path`: what the stored entries at and
+   * above it resolve to, an entry replacing the one above it within its
+   * component (`labelForEntriesAtPath()`). These are the clauses that hold
+   * for what the read took in at `path` itself. Empty where nothing stored
+   * covers the read.
+   */
+  readonly covering: readonly CfcConfClause[];
+
+  /**
+   * For a read that took in what lies below `path`, the confidentiality in
+   * force over each part of it: the contents at `path`, which an entry that
+   * applies at `path` alone does not speak for, and each labeled path below
+   * with its own contents. An entry there can replace a clause of
+   * `covering`, as one on a field released from a private record does. None
+   * for a read of the value at `path` alone.
+   */
+  readonly parts: readonly (readonly CfcConfClause[])[];
+
+  /**
+   * Whether any stored entry labels something the read could have taken in:
+   * one at or above `path`, or one below it. Where this is false, nothing
+   * stored says anything about who may read what was read.
+   */
+  readonly labeled: boolean;
+};
+
+/**
  * Join confidentiality and integrity across the transaction's non-internal
  * labeled reads, retaining each source in first-seen order for refusal details.
  * A sink request can depend on any handler read, so the consumed set is
@@ -12519,6 +12565,19 @@ const collectConsumedLabelImpl = (
    * never over the union above.
    */
   locations: () => readonly ConsumedLocation[];
+
+  /**
+   * Every read of a document's payload the transaction made, of a labeled
+   * document or not, each with what covers it, resolved on first ask. The
+   * union above is a join, which holds the clauses of the most restricted
+   * part read and says nothing of a part with no label, so a boundary that
+   * vouches for who else can read what it shows fits these instead. A
+   * read that observes a reference and none of the content is left out: a
+   * link-resolution probe, and a read of a slot the transaction followed a
+   * reference out of. So are a scheduler's dependency reads and reads of a
+   * content-addressed document, which hold no value a pattern wrote.
+   */
+  payloadReads: () => readonly ConsumedPayloadRead[];
 } => {
   tx.noteCfcConsumedLabelWalk?.();
   const atoms: unknown[] = [];
@@ -12527,6 +12586,16 @@ const collectConsumedLabelImpl = (
   // Collection is synchronous and read-only. Share one validated metadata
   // snapshot per document here; another collection observes its current view.
   const labelIndexes = new Map<string, ConsumedLabelIndex | undefined>();
+  // The payload reads, each with the entries of the document it read, for
+  // `payloadReads()`.
+  const labelEntries = new Map<string, readonly LabelMapEntry[]>();
+  const payloadReadsSeen: {
+    read: ConsumedReadAddress & Pick<IReadActivity, "space" | "id">;
+    path: ValuePath;
+  }[] = [];
+  // The slots the transaction has followed a reference out of so far, which
+  // `payloadReads()` leaves out.
+  const followedSoFar = [...tx.getCfcState().dereferenceTraces];
   // Integrity evidence riding the same consumed entries, pooled the way the
   // confidentiality union is. The release gates evaluate rules over
   // `locations()` instead, and use this union only to tell whether any
@@ -12557,6 +12626,7 @@ const collectConsumedLabelImpl = (
         type,
         options.subscribe ? SUBSCRIBED_ENVELOPE_META : INTERNAL_VERIFIER_META,
       );
+      labelEntries.set(metadataKey, metadata?.labelMap.entries ?? []);
       labelIndexes.set(
         metadataKey,
         metadata === undefined
@@ -12649,17 +12719,29 @@ const collectConsumedLabelImpl = (
   for (const read of tx.getReadActivities?.() ?? []) {
     if (isInternalVerifierRead(read.meta)) continue;
     const labels = labelsOf(read);
-    if (labels === undefined) continue;
     // A read of one of the document's own members observes no payload.
     const path = canonicalizeDocumentPath(read.path);
     if (path === undefined) continue;
-    collectAt(read, labels, path, read.nonRecursive);
+    const payload = !isLinkResolutionProbe(read.meta) &&
+      !isSchedulerDependencyRead(read.meta) &&
+      !read.id.startsWith("cid:");
+    if (payload) payloadReadsSeen.push({ read, path });
     const lengthOf = isLinkResolutionProbe(read.meta)
       ? undefined
       : nativeLengthParent(tx, read);
     const lengthPath = lengthOf === undefined
       ? undefined
       : canonicalizeDocumentPath(lengthOf);
+    // A read of a `length` observes which members its array has, so it is a
+    // shape read of the array as well.
+    if (payload && lengthPath !== undefined) {
+      payloadReadsSeen.push({
+        read: { ...read, nonRecursive: true },
+        path: lengthPath,
+      });
+    }
+    if (labels === undefined) continue;
+    collectAt(read, labels, path, read.nonRecursive);
     if (lengthPath !== undefined) collectAt(read, labels, lengthPath, true);
   }
   // §8.9.2 / SC-3 (H5): a handler scheduled by a confidential write must not
@@ -12669,6 +12751,23 @@ const collectConsumedLabelImpl = (
   // its parent as a shape read (`triggerReadLengthParent`), as the journal's
   // read of that `length` does.
   for (const read of triggerReadSources(tx)) {
+    // The change that scheduled the run is a payload read too, though the
+    // run never read it again.
+    payloadReadsSeen.push({
+      read,
+      path: canonicalizeLogicalPath(read.path),
+    });
+    // A probe's trigger, read shallowly at its slot, is no read of a
+    // `length`.
+    const lengthOf = read.nonRecursive
+      ? undefined
+      : triggerReadLengthParent(read.path);
+    if (lengthOf !== undefined) {
+      payloadReadsSeen.push({
+        read: { ...read, nonRecursive: true },
+        path: lengthOf,
+      });
+    }
     const labels = labelsOf(read);
     if (labels === undefined) continue;
     collectAt(
@@ -12677,11 +12776,6 @@ const collectConsumedLabelImpl = (
       canonicalizeLogicalPath(read.path),
       read.nonRecursive,
     );
-    // A probe's trigger, read shallowly at its slot, is no read of a
-    // `length`.
-    const lengthOf = read.nonRecursive
-      ? undefined
-      : triggerReadLengthParent(read.path);
     if (lengthOf !== undefined) {
       collectAt(read, labels, lengthOf, true);
     }
@@ -12728,8 +12822,98 @@ const collectConsumedLabelImpl = (
     }
   }
   let locations: readonly ConsumedLocation[] | undefined;
+  let payloadReads: readonly ConsumedPayloadRead[] | undefined;
+  const documentKey = (
+    address: {
+      space: MemorySpace;
+      id: string;
+      scope?: ConsumedReadAddress["scope"];
+    },
+  ) =>
+    stringTupleKey([
+      address.space,
+      address.id,
+      normalizeCellScope(address.scope),
+    ]);
+  const resolvePayloadReads = (): ConsumedPayloadRead[] => {
+    const followed = new Set(
+      followedSoFar.map((trace) =>
+        stringTupleKey([
+          documentKey(trace.source),
+          pathKey(canonicalizeLogicalPath(trace.source.path)),
+        ])
+      ),
+    );
+    const resolved: ConsumedPayloadRead[] = [];
+    for (const { read, path } of payloadReadsSeen) {
+      if (followed.has(stringTupleKey([documentKey(read), pathKey(path)]))) {
+        continue;
+      }
+      const entries = labelEntries.get(
+        stringTupleKey([
+          read.space,
+          read.id,
+          normalizeCellScope(read.scope),
+          read.type ?? "application/json",
+        ]),
+      ) ?? [];
+      // What the read observed decides which entries speak for it, as it
+      // does for the labels the read consumes: an entry that labels only
+      // which reference sits in a slot says nothing of a value.
+      const shape = read.nonRecursive === true ? "shape" : "value";
+      const speaking = entries.filter((entry) =>
+        readConsumesEntry(shape, entry)
+      );
+      // The label in force at a path is what the entries at and above it
+      // resolve to, an entry replacing the one above it within its component.
+      const inForce = (at: readonly string[]): CfcConfClause[] => {
+        const clauses: CfcConfClause[] = [];
+        for (
+          const clause of labelForEntriesAtPath(speaking, at)
+            ?.confidentiality ?? []
+        ) {
+          clauses.push(clause);
+        }
+        return uniqueCfcAtoms(clauses);
+      };
+      // A member no entry names: a segment only a `*` entry matches. The
+      // label in force there is the label of a container's contents, which
+      // leaves out an entry that applies at the container's own path alone,
+      // and for a `*` path it is the label of an item no sibling's entry
+      // speaks for.
+      const unnamed = (at: readonly string[]) =>
+        at.map((segment) => segment === "*" ? UNNAMED_MEMBER : segment);
+      const parts: CfcConfClause[][] = [];
+      if (read.nonRecursive !== true) {
+        const below = new Map<string, readonly string[]>();
+        for (const entry of speaking) {
+          if (entry.path.length > path.length && isPrefix(path, entry.path)) {
+            below.set(pathKey(entry.path), entry.path);
+          }
+        }
+        parts.push(inForce([...path, UNNAMED_MEMBER]));
+        for (const at of below.values()) {
+          parts.push(inForce(unnamed(at)));
+          parts.push(inForce([...unnamed(at), UNNAMED_MEMBER]));
+        }
+      }
+      resolved.push({
+        space: read.space,
+        id: read.id,
+        scope: normalizeCellScope(read.scope),
+        path,
+        labeled: entries.some((entry) =>
+          isPrefix(entry.path, path) || isPrefix(path, entry.path)
+        ),
+        covering: inForce(path),
+        parts,
+      });
+    }
+    return resolved;
+  };
   // Structural dedup (deep-equal) — the same dedup the rest of CFC uses.
   return {
+    payloadReads: () => payloadReads ??= resolvePayloadReads(),
     confidentiality: uniqueCfcAtoms(atoms),
     integrity: uniqueCfcAtoms(integrityAtoms),
     modulePolicySpaces,

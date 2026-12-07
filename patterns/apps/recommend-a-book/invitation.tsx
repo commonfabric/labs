@@ -9,6 +9,7 @@ import {
   pattern,
   type PerSpace,
   type PerUser,
+  type Private,
   type ReadonlyCell,
   type RepresentsCurrentUser,
   type Stream,
@@ -25,7 +26,7 @@ import {
   prioritizeCandidateBooks,
   SuggestBooks,
 } from "./agents.tsx";
-import { type OriginatorIdentity, type ReaderPrivate } from "./privacy.tsx";
+import { type CreatorPrivate, type OriginatorIdentity } from "./privacy.tsx";
 import { InvitationView, type Profile } from "./views.tsx";
 
 /** Published library and creator profile carried into the invitation. */
@@ -210,16 +211,18 @@ export default pattern<InvitationInput, InvitationOutput>(
   ({ originatorProfile }) => {
     const originator = new Writable.perSpace<OriginatorIdentity>({});
     const library = new Writable.perSpace<PublishedLibrary>({});
-    const received = new Writable.perSpace<ReaderPrivate<ReadonlyCell<Book>[]>>(
+    const received = new Writable.perSpace<
+      CreatorPrivate<ReadonlyCell<Book>[]>
+    >(
       [],
     );
     const reviewedLibrary = new Writable.perUser<
       LibrarySlot
     >({});
     const recommended = new Writable.perUser<
-      ReaderPrivate<ReadonlyCell<Book>[]>
+      Private<ReadonlyCell<Book>[]>
     >([]);
-    const selected = new Writable.perUser<ReaderPrivate<SelectedBooks>>({
+    const selected = new Writable.perUser<Private<SelectedBooks>>({
       books: [],
     });
     const publish = publishLibrary({ library });

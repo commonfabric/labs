@@ -180,7 +180,9 @@ these hold:
 - the outbox holds no effect that is dispatched, held, or unretired.
 
 The snapshot covers the pieces with a computation that changed status or
-dependencies since the last one, which the scheduler's node registry reports.
+dependencies since the last one, which the scheduler's node registry reports,
+and the pieces whose program the runner installed since then, at a start or
+when a piece took on another pattern (`Scheduler.notePieceInstalled()`).
 The record is sent once the wave's commit has landed with every contribution
 committed, or at once when the cycle commits nothing. A wave that dropped,
 requeued, withdrew or aborted anything sends nothing, and its pieces are
@@ -190,6 +192,35 @@ Its `as_of` is the visible input head the settle covered
 (`#visibleInputHead()`), not the batch head and not the watermark. The
 sequence numbers of the loop's own derived commits above it, the wave's
 included, travel with it as seen.
+
+A piece whose program registers no computation under it has no node in the
+scheduler, so the registry never reports it: a piece of handlers alone, a piece
+that only instantiates others, as each element of a map over a pattern is, and
+a piece whose program has no node at all. The snapshot covers it because its
+program was installed, and its record names no slice and no write, beside the
+cells it owns, its source origin and the pieces that enclose it, which the
+runner reports (`Runner.pieceCurrencyFacts()`). The index stores a `space`
+slice for a record that names none, and every slice reads its piece's result
+document, so the piece holds one clean slice whose only read is that document.
+A write to its pattern pointer, to its argument or result links, or under its
+`value` marks the slice, and the next install of its program, at a start or
+when the running piece takes on the new pattern, records it again. A start of
+such a piece writes nothing but what setup writes, so the store holds
+everything a start of it would produce but the default of an owned cell a
+session holds no instance of, which the owned rows of the record refuse a root
+for as they do for any piece. A piece it instantiates in its own space is a
+piece of its own, recorded beneath it at the same quiescent point, and a stale
+or unvouched instance of that piece refuses the root above as it does under any
+enclosing piece. One it instantiates in another space is run, recorded and
+judged by that space's loop. With the record, a cell of the piece is one its
+setup wrote and no longer one "no computation may have produced yet" ("How a
+mark is cleared"), so a slice that reads the result of a map element with no
+computation is not held stale by it. An event to one of its streams starts it
+whether or not its root was left unstarted, and the handler runs on the started
+piece. The runner reports a piece as computing nothing only when every node of
+the program installed for it is a handler or instantiates another piece, and
+that program is the one its pattern pointer names; "Known limits" lists the
+pieces this leaves without a record.
 
 A slice is **not vouched for**, and is stored marked, when any of these hold
 of its runs at the snapshot:
@@ -1370,10 +1401,21 @@ each row.
   writer's inputs refuses that root and its start runs the writer. Where
   neither is demanded, a client reads what the store holds of the document,
   with the index or without it.
-- **A piece with no computation of its own has no record.** A pattern that
-  only instantiates others registers no computation under its own result
-  document, so no snapshot is taken of it, and a root that leads to it is
-  loaded.
+- **Three kinds of piece the scheduler holds no node of have no record.** A
+  piece with a node is recorded from its nodes, whatever its program. Of those
+  with none, these are not recorded: a piece whose result document is narrower
+  than the space, of which each viewer holds an instance; a piece whose program
+  has a `passthrough` node, which the runner does not count as computing
+  nothing; and a piece while the program installed for it is not the one its
+  pattern pointer names, as while a swap to the pointer's program is under way,
+  or whose program has no durable pointer. A root that leads to one is loaded,
+  and a slice that reads a cell of one is stored stale, as "How a mark is
+  cleared" says of a cell of a piece the index holds no record of.
+- **A map over a pattern stores a record for each element.** A map of N
+  elements with no computation of their own stores about 2N + 1 records at its
+  first settle: one for the enclosing piece, one for each element's piece, and
+  one for the piece each element instantiates. Replacing the whole list
+  installs every element's program again, and records each again.
 - **A write a computation makes outside its declared surface is not in the
   write rows.** A document written that way reads as an input nothing
   computes. The documents a lift writes through `Writable.for(...).set()`,
@@ -1639,6 +1681,18 @@ For the serving loop, in `space-server-currency.test.ts`:
     start when the first piece's pattern pointer moves.
 41. The experiment under "Measuring it", run on a clone of a board's space
     and of a viewer's home space, with its counts recorded.
+42. A piece with a handler and no computation is recorded clean once it has
+    started and settled, and again when its pattern pointer moves while it
+    runs. Under `skip` the next tenure leaves its root unstarted, following
+    its origin first where it records one; a move of its pattern pointer, or
+    an origin that offers new source, starts it; an event to its stream
+    starts it and the handler's write lands; and a session that demands an
+    owned cell with an object default it holds no instance of starts it and
+    is seeded. A piece with no computation of its own that instantiates
+    another is recorded clean and left unstarted while the piece beneath it
+    is current, and starts when an input of that piece changed. A piece
+    whose computation reads the results of map elements with no computation
+    of their own is stored clean and left unstarted.
 
 ## Related
 

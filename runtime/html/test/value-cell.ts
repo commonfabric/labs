@@ -20,6 +20,7 @@ const CONSUMED_NOTHING: SinkConsumedLabel = {
   modulePolicySpaces: new Map(),
   sources: [],
   locations: () => [],
+  payloadReads: () => [],
 };
 
 /** A value cell, and the way to give it a new value. */

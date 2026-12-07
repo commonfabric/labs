@@ -39,6 +39,25 @@ describe("host-mounts", () => {
     }
   });
 
+  it("round-trips hidden names, one hide field each", async () => {
+    const bare = {
+      name: "documents",
+      hostPath: root,
+      sandboxPath: "/documents",
+      mode: "writable" as const,
+    };
+    const mount = { ...bare, hidden: [".git", ".hg"] };
+    const spec = formatHostMountSpec(mount);
+    expect(spec).toBe(
+      `name=documents,source=${root},target=/documents,mode=writable,hide=.git,hide=.hg`,
+    );
+    expect(await parseHostMountSpecs([spec], root)).toEqual([mount]);
+    // No hidden names is no field, and parses back to a mount without one.
+    const none = formatHostMountSpec({ ...bare, hidden: [] });
+    expect(none).toBe(formatHostMountSpec(bare));
+    expect(await parseHostMountSpecs([none], root)).toEqual([bare]);
+  });
+
   it("refuses fields the grammar would split or trim", () => {
     const mount = {
       name: "documents",
@@ -52,6 +71,11 @@ describe("host-mounts", () => {
           "--host-mount fields",
         );
       }
+    }
+    for (const value of ["a,b", " leading", "trailing "]) {
+      expect(() => formatHostMountSpec({ ...mount, hidden: [value] })).toThrow(
+        "--host-mount fields",
+      );
     }
   });
 
@@ -115,6 +139,21 @@ describe("host-mounts", () => {
         await expect(parse(`${fields},source=${root}`)).rejects.toThrow(
           message,
         );
+      }
+    });
+
+    it("throws for a hidden name that is not one name in the mount's root, or is given twice", async () => {
+      for (
+        const [hide, message] of [
+          ["hide=a/b", "may hide only a name in its root, not `a/b`"],
+          ["hide=/abs", "may hide only a name in its root, not `/abs`"],
+          ["hide=.", "may hide only a name in its root, not `.`"],
+          ["hide=..", "may hide only a name in its root, not `..`"],
+          ["hide=.git,hide=.git", "hides `.git` twice"],
+        ]
+      ) {
+        await expect(parse(`name=m,target=/m,source=${root},${hide}`)).rejects
+          .toThrow(message);
       }
     });
 

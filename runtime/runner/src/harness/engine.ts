@@ -39,7 +39,10 @@ import {
   runtimeModuleRecords,
   type VirtualModuleRecord,
 } from "../sandbox/esm-module-loader.ts";
-import { isFabricImportSpecifier } from "../sandbox/fabric-import-specifier.ts";
+import {
+  isFabricImportSpecifier,
+  parseFabricRef,
+} from "../sandbox/fabric-import-specifier.ts";
 import {
   ensureSESLockdown,
   getRuntimeModuleExports,
@@ -483,6 +486,9 @@ export class Engine extends EventTarget {
    * web address, the fabric — so it is where a declaration in the source is
    * acted on. Re-resolving a program the engine already holds goes through
    * `#resolveModules()`, which follows imports and nothing else.
+   *
+   * A fabric (`cf:`) import is left as written, unresolved: its source is
+   * mounted at compile, from the space the program compiles into.
    */
   async resolve(
     program: ProgramResolver,
@@ -515,6 +521,10 @@ export class Engine extends EventTarget {
         unresolvedModules: {
           type: "allow",
           identifiers: Engine.runtimeModuleNames(),
+          // A fabric import names source the compile mounts from the space it
+          // compiles into, so assembling the program leaves it as written. A
+          // malformed one is refused here, by its parse error.
+          accepts: (identifier) => parseFabricRef(identifier) !== undefined,
         },
         resolveUnresolvedModuleTypes: true,
         target: TARGET,

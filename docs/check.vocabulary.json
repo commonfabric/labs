@@ -89,6 +89,7 @@
     "PerSession",
     "PerSpace",
     "PerUser",
+    "Private",
     "Reactive",
     "ReadonlyCell",
     "SchemaPathSelector",

@@ -715,6 +715,73 @@ describe("StoreCurrency", () => {
         });
       });
 
+      describe("for a piece the scheduler holds no node of", () => {
+        /** A runtime whose runner reports `facts` for every piece. */
+        const reporting = (facts: {
+          computesNothing: boolean;
+          enclosing: string[];
+          owned: string[];
+          absentAsDefault: string[];
+          followsOrigin?: boolean;
+        }) =>
+          ({
+            ...runtime,
+            runner: { pieceCurrencyFacts: () => facts },
+          }) as unknown as Runtime;
+
+        beforeEach(() => {
+          changed = ["of:piece"];
+        });
+
+        it("records one that computes nothing with no slice and no write, under the pieces that enclose it", () => {
+          const snapshot = currency.snapshot(
+            reporting({
+              computesNothing: true,
+              enclosing: ["of:outer"],
+              owned: ["of:owned"],
+              absentAsDefault: [],
+              followsOrigin: true,
+            }),
+            0,
+            [],
+          );
+
+          expect(snapshot?.records).toEqual([{
+            piece: "of:piece",
+            under: ["of:outer"],
+            vouched: true,
+            writes: [],
+            owned: ["of:owned"],
+            followsOrigin: true,
+            slices: [],
+          }]);
+        });
+
+        it("returns no record of one whose program registers a computation", () => {
+          expect(
+            currency.snapshot(
+              reporting({
+                computesNothing: false,
+                enclosing: [],
+                owned: [],
+                absentAsDefault: [],
+              }),
+              0,
+              [],
+            ),
+          ).toBeUndefined();
+        });
+
+        it("returns no record of one the runner reports nothing of", () => {
+          const stopped = {
+            ...runtime,
+            runner: { pieceCurrencyFacts: () => undefined },
+          } as unknown as Runtime;
+
+          expect(currency.snapshot(stopped, 0, [])).toBeUndefined();
+        });
+      });
+
       it("reports no change for a piece that reads no other space", () => {
         reads.set("of:piece", [{ space: SPACE, id: "of:near" }]);
         changed = ["of:piece"];

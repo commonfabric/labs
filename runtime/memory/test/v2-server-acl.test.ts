@@ -19,7 +19,13 @@ import { readGenesisRoot, readSpaceKind } from "../v2/genesis-root.ts";
 import { getSlowQueries, Server, SessionRegistry } from "../v2/server.ts";
 import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 import { sameAcl } from "../acl.ts";
-import { SpaceInviteError } from "../space-invites.ts";
+import {
+  createInviteCredentials,
+  inviteCodeVerifier,
+  SPACE_INVITES_REVISION_DOC_ID,
+  SpaceInviteError,
+} from "../space-invites.ts";
+import { executeInvite } from "../v2/invites.ts";
 import {
   encodeMemoryBoundary,
   getMemoryProtocolFlags,
@@ -279,6 +285,37 @@ const deleteElsewhere = async (
   } finally {
     Engine.close(other);
   }
+};
+
+/**
+ * Makes an invitation to `space` as `issuer`, an owner of it, in `engine`'s
+ * store. It is never redeemed, so its verifier need only be one: these tests'
+ * spaces are not DIDs a verifier can be made for.
+ */
+const inviteAs = (
+  engine: Engine.Engine,
+  space: string,
+  issuer: string,
+): void => {
+  const host = "https://acl-invites.test";
+  const credentials = createInviteCredentials();
+  executeInvite(engine, {
+    host,
+    space,
+    principal: issuer,
+    now: Date.now(),
+    operation: "create",
+    body: {
+      inviteId: credentials.inviteId,
+      codeVerifier: inviteCodeVerifier({
+        host,
+        space: "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
+        ...credentials,
+      }),
+      access: "READ",
+      ttlSeconds: 60,
+    },
+  });
 };
 
 describe("v2-server-acl", () => {
@@ -3923,6 +3960,70 @@ describe("v2-server-acl", () => {
       }
     });
 
+    it("retires, in the transaction of the change, the invitations of an issuer the change leaves without `OWNER`", async () => {
+      const server = await servedAclServer("retire", "enforce", {
+        e1: ALICE,
+        e2: ALICE,
+        e3: ALICE,
+      });
+      try {
+        await server.commitServedAclChange({
+          ...served(ALICE, "e1", { [BOB]: "OWNER" }),
+          ...envelope(1),
+        });
+        const engine = await server.engineForSpace(space);
+        inviteAs(engine, space, BOB);
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const demotion = {
+          ...served(ALICE, "e2", { [BOB]: "WRITE" }),
+          ...envelope(2),
+        };
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // Where the retirement cannot be written, the list does not change.
+        engine.database.exec(
+          "CREATE TRIGGER retirement_fails BEFORE DELETE ON space_invites " +
+            "BEGIN SELECT RAISE(ABORT, 'the retirement cannot be written'); END;",
+        );
+        await expect(server.commitServedAclChange(demotion)).rejects.toThrow(
+          "the retirement cannot be written",
+        );
+        expect((await server.readDocument(space, `of:${space}`))?.value)
+          .toEqual({ [ALICE]: "OWNER", [BOB]: "OWNER" });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+        engine.database.exec("DROP TRIGGER retirement_fails");
+
+        // A change that takes `OWNER` from no one retires nothing.
+        await server.commitServedAclChange({
+          ...served(ALICE, "e3", { [CAROL]: "READ" }),
+          ...envelope(2),
+        });
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // The retirement is told of, as the change itself is.
+        const told: string[] = [];
+        const unwatch = server.watchAdmittedCommits((notice) => {
+          if (notice.space !== space) return;
+          for (const { id } of notice.writes) told.push(id);
+        });
+        expect(
+          await server.commitServedAclChange({ ...demotion, ...envelope(3) }),
+        ).toMatchObject({ admitted: true });
+        unwatch();
+        expect(told.sort()).toEqual(
+          [SPACE_INVITES_REVISION_DOC_ID, `of:${space}`].sort(),
+        );
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
+      } finally {
+        await server.close();
+      }
+    });
+
     it("refuses a `WRITE` member's change, as a transact of the same list from that member is refused", async () => {
       const server = await servedAclServer("write-member", "enforce", {
         e1: BOB,
@@ -4374,6 +4475,68 @@ describe("v2-server-acl", () => {
             message.type === "session/admissible"
           ),
         ).toEqual([{ type: "session/admissible", space, principal: BOB }]);
+      } finally {
+        await server.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("retires the invitations of an issuer another connection demoted, when this server follows the change", async () => {
+      const directory = await Deno.makeTempDir({
+        prefix: "memory-acl-foreign-demotion-",
+      });
+      const store = toFileUrl(`${directory}/`);
+      const space = "did:key:z6Mk-acl-space-foreign-demotion";
+      const server = createAclServer(store, { mode: "enforce" });
+      try {
+        await initializeSpaceAcl(server, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "OWNER",
+        });
+        const engine = await server.engineForSpace(space);
+        inviteAs(engine, space, BOB);
+        const invitations = () =>
+          engine.database.prepare("SELECT issuedBy FROM space_invites").all();
+        const bob = await connect(server);
+        const bobSession = await openSession(bob, space, BOB);
+        expectExists(bobSession.ok);
+        // Admitted, and the grant is now the cached decision for Bob.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 1 },
+            1,
+          )).ok,
+        );
+        expect(invitations()).toEqual([{ issuedBy: BOB }]);
+
+        // A process that does not retire demotes Bob, who may still write.
+        await writeAclElsewhere(store, space, {
+          [ALICE]: "OWNER",
+          [BOB]: "WRITE",
+        });
+        // Bob's next write finds the list changed; the space's next refresh
+        // follows the change, and retires what Bob can no longer honor.
+        expectExists(
+          (await transactSet(
+            bob,
+            space,
+            bobSession.ok.sessionId,
+            "of:doc:bob",
+            { n: 2 },
+            2,
+          )).ok,
+        );
+        await server.flushSessions();
+
+        expect(invitations()).toEqual([]);
+        expect(
+          (await server.readDocument(space, SPACE_INVITES_REVISION_DOC_ID))
+            ?.value,
+        ).toEqual({ revision: 2 });
       } finally {
         await server.close();
         await Deno.remove(directory, { recursive: true });
