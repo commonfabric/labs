@@ -77,7 +77,7 @@ import {
  *   gets a container id minted here, fixed in width, so no id is a prefix
  *   of another (runsc resolves abbreviated ids).
  *
- * No session is offered under pasta's network (see {@link PASTA_ARGS}):
+ * No session is offered under pasta's network (see {@link pastaArgs}):
  * pasta starts what it runs in a PID namespace of its own, so a session's
  * container started under it records pids that `exec` and the control
  * commands, run outside pasta, cannot find.
@@ -103,14 +103,10 @@ export const DEFAULT_RUNSC_BINARY = "runsc";
 export const DEFAULT_RUNSC_WORKSPACE_MOUNT_PATH = "/workspace";
 export const DEFAULT_RUNSC_SHELL = "/bin/sh";
 /**
- * The network a run that names no network mode has. On macOS it is runsc's
- * own netstack, which the darwin runsc runs as the VM's network. On Linux it
- * is `pasta`'s network (egress, and the host at `host.docker.internal`) where
- * the configuration names a `networkHelper`, as the Linux default does;
- * without one, runsc's own netstack gives a container loopback alone. A lane
- * that wants isolation says so through `CF_HARNESS_DOCKER_NETWORK_MODE=none`.
+ * The network a configuration that names none has: a loopback of the
+ * sandbox's own, and nothing outside the sandbox.
  */
-export const DEFAULT_RUNSC_NETWORK_MODE: RunscNetworkMode = "sandbox";
+export const DEFAULT_RUNSC_NETWORK_MODE: RunscNetworkMode = "none";
 export const DEFAULT_RUNSC_FABRIC_MOUNT_PATH = "/fabric";
 /**
  * Sessions live in memory: the rootfs overlay and `/tmp` of every session
@@ -179,48 +175,7 @@ export const linuxRunscRootfs = (
 export type { RunscNetworkMode };
 
 /**
- * Helper for {@link PASTA_ARGS} and {@link pastaArgs}: what pasta is given,
- * with `toHost` the ports `-T` forwards from a container's loopback to the
- * host's, `none` for none.
- */
-const pastaNetworkArgs = (toHost: string): readonly string[] => [
-  "--config-net",
-  "--quiet",
-  "-4",
-  "-a",
-  "10.0.2.15",
-  "-n",
-  "24",
-  "-g",
-  "10.0.2.2",
-  "-t",
-  "none",
-  "-u",
-  "none",
-  "-T",
-  toHost,
-  "-U",
-  "none",
-];
-
-/**
- * How `pasta` (from passt) gives a container on Linux the `sandbox` network:
- * a network namespace of its own, whose one interface pasta translates to
- * the host's sockets, so the container has egress and reaches the host at
- * the gateway address, and sees none of the host's interfaces. The
- * addresses are fixed, slirp's, IPv4 alone, so the hosts file the container
- * gets can name the host by a constant. No port of the container's is
- * forwarded to the host, and none of the host's into the container: the host
- * is reached at the gateway alone, on every port its loopback serves. A run
- * that forwards host ports is given {@link pastaArgs} instead. Pasta's own
- * messages go to a log file the runtime names, not into a call's output, but
- * for the few it writes to its stderr before the call's command starts, which
- * the call shares, and which the driver drops ({@link afterPastaStart}).
- */
-export const PASTA_ARGS: readonly string[] = pastaNetworkArgs("none");
-
-/**
- * What pasta is given beside {@link PASTA_ARGS} for root: no user namespace
+ * What pasta is given beside {@link pastaArgs} for root: no user namespace
  * of its own, and root kept rather than dropped to `nobody`, since runsc then
  * runs as root inside it. Without a user namespace pasta mounts its own
  * `/proc` in the mount namespace it runs in, which would hide every process
@@ -252,8 +207,8 @@ export const UNSHARE_ARGS: readonly string[] = [
 export const SETPRIV_ARGS: readonly string[] = ["--pdeathsig", "KILL"];
 
 /**
- * The gateway of a container under pasta, where it reaches the host unless
- * the run forwards host ports, and where DNS is answered either way.
+ * The gateway of a container under pasta that reaches the internet, where
+ * DNS is answered. It does not lead to the host (`--no-map-gw`).
  */
 export const PASTA_HOST_ADDRESS = "10.0.2.2";
 
@@ -288,53 +243,82 @@ export const PASTA_RESOLV_PATH = "/etc/resolv.conf";
 
 /**
  * The resolver configuration a container under pasta gets: the gateway,
- * where pasta answers DNS with the host's resolver. A rootfs need not hold
- * one, and one that does may name a resolver the container cannot reach.
+ * where pasta answers DNS with the host's resolver for a container that
+ * reaches the internet. A rootfs need not hold one, and one that does may
+ * name a resolver the container cannot reach.
  */
 export const PASTA_RESOLV_FILE = `nameserver ${PASTA_HOST_ADDRESS}\n`;
 
-/** A hosts file naming `host.docker.internal` at `hostAddress`. */
-const pastaHostsFile = (hostAddress: string): string =>
-  "127.0.0.1\tlocalhost\n" +
+/**
+ * The hosts file a container under pasta gets: `host.docker.internal` is the
+ * container's own loopback, where pasta takes each forwarded port to the
+ * host's. Where the run forwards none, nothing listens there, so the name
+ * reaches no port of the host.
+ */
+export const PASTA_HOSTS_FILE = "127.0.0.1\tlocalhost\n" +
   "::1\tlocalhost ip6-localhost ip6-loopback\n" +
-  `${hostAddress}\thost.docker.internal\n`;
+  "127.0.0.1\thost.docker.internal\n";
 
 /**
- * The hosts file a container under pasta gets where the run forwards no host
- * ports: `host.docker.internal` is the gateway.
+ * What pasta is given for a container on Linux's `sandbox` network: a network
+ * namespace of its own, whose loopback reaches `ports` of the host's loopback
+ * and no other port of the host. Pasta forwards each port from the
+ * container's loopback to the host's (`-T`), listening on it there, so that a
+ * command in the container cannot listen on a forwarded port itself.
+ *
+ * The namespace has one other interface, which pasta translates to the
+ * host's sockets. It is configured only where `internet` is true, which gives
+ * the container a route to the internet and a resolver at the gateway. The
+ * addresses are fixed, slirp's, IPv4 alone. The gateway does not lead to the
+ * host (`--no-map-gw`), but the host's addresses on its other interfaces are
+ * reached as any other destination is. Where `internet` is false the
+ * interface stays down, pasta answers no DHCP, NDP or router advertisement on
+ * it, and the namespace has no route but its loopback, so the kernel refuses
+ * a connection to any other address, whatever program makes it. Nothing in
+ * the sandbox can configure it: gVisor's host network neither brings an
+ * interface up nor adds a route.
+ *
+ * Pasta's own messages go to a log file the runtime names, not into a call's
+ * output, but for the few it writes to its stderr before the call's command
+ * starts, which the call shares, and which the driver drops
+ * ({@link afterPastaStart}).
  */
-export const PASTA_HOSTS_FILE = pastaHostsFile(PASTA_HOST_ADDRESS);
-
-/**
- * The hosts file a container under pasta gets where the run forwards host
- * ports: `host.docker.internal` is the container's own loopback, where pasta
- * takes each forwarded port to the host's. For an empty list nothing listens
- * there, so the name reaches no port of the host.
- */
-export const PASTA_FORWARDING_HOSTS_FILE = pastaHostsFile("127.0.0.1");
-
-/**
- * What pasta is given for a container: {@link PASTA_ARGS} where `ports` is
- * `undefined`. Given `ports`, the container reaches those ports of the host's
- * loopback and no other port of it, and none at all for an empty list: the
- * gateway does not lead to the host (`--no-map-gw`), and pasta forwards each
- * port from the container's loopback to the host's (`-T`), listening on it
- * there, so that a command in the container cannot listen on a forwarded
- * port itself. The gateway answers DNS, as it does for {@link PASTA_ARGS}.
- * Egress is kept, and with it the host's own addresses on its other
- * interfaces, as for any destination.
- */
-export const pastaArgs = (ports?: readonly number[]): readonly string[] =>
-  ports === undefined ? PASTA_ARGS : [
-    ...pastaNetworkArgs(ports.length > 0 ? ports.join(",") : "none"),
-    "--no-map-gw",
-    // No `--dns` beside it: with one, pasta (passt 2024-02, Ubuntu 24.04's)
-    // forwards queries to the address `--dns` names rather than to the
-    // host's resolver, and none would be answered. Without it pasta warns
-    // that it finds no nameserver to hand the container (pastaStartMark).
-    "--dns-forward",
-    PASTA_HOST_ADDRESS,
-  ];
+export const pastaArgs = (
+  ports: readonly number[],
+  internet: boolean,
+): readonly string[] => [
+  "--quiet",
+  "-4",
+  "-t",
+  "none",
+  "-u",
+  "none",
+  "-T",
+  ports.length > 0 ? ports.join(",") : "none",
+  "-U",
+  "none",
+  ...(internet
+    ? [
+      "--config-net",
+      "-a",
+      "10.0.2.15",
+      "-n",
+      "24",
+      "-g",
+      PASTA_HOST_ADDRESS,
+      "--no-map-gw",
+      // No `--dns` beside it: with one, pasta (passt 2024-02, Ubuntu
+      // 24.04's) forwards queries to the address `--dns` names rather than
+      // to the host's resolver, and none would be answered. Without it pasta
+      // warns that it finds no nameserver to hand the container
+      // (pastaStartMark).
+      "--dns-forward",
+      PASTA_HOST_ADDRESS,
+    ]
+    // Nothing on that interface is answered either, so nothing in the
+    // container can learn an address or a route from pasta.
+    : ["--no-dhcp", "--no-ndp", "--no-dhcpv6", "--no-ra"]),
+];
 
 export interface RunscSandboxConfig {
   /**
@@ -375,7 +359,7 @@ export interface RunscSandboxConfig {
   rootless: boolean;
   /**
    * The `pasta` binary that gives a container the `sandbox` network on
-   * Linux, as {@link PASTA_ARGS} describes; absent where runsc's own
+   * Linux, as {@link pastaArgs} describes; absent where runsc's own
    * `sandbox` network is used as it is (the macOS `runsc` gives it the VM's
    * network), and read only under that network mode.
    */
@@ -395,11 +379,18 @@ export interface RunscSandboxConfig {
   setpriv?: string;
   /**
    * The ports of the host's loopback a container under pasta reaches, and
-   * the only ones, as {@link pastaArgs} says; absent where it reaches every
-   * port the host's loopback serves. Given only with `networkHelper` under
-   * the `sandbox` network mode.
+   * the only ones, as {@link pastaArgs} says; none where absent. Given only
+   * with `networkHelper` under the `sandbox` network mode.
    */
   forwardedHostPorts?: readonly number[];
+
+  /**
+   * Whether a container on the `sandbox` network reaches the internet: under
+   * pasta, whether pasta gives it a route outward. Without pasta it is what
+   * the `sandbox` network is, which is the VM's network on macOS and has to
+   * be granted, and runsc's own loopback alone on Linux.
+   */
+  internet?: boolean;
   /**
    * CFC policy file, as a canonical absolute path; `--cfc` is passed exactly
    * when this is set.
@@ -446,6 +437,9 @@ export interface ResolveRunscSandboxConfigOptions {
 
   /** The host ports a container reaches; see {@link RunscSandboxConfig}. */
   forwardedHostPorts?: readonly number[];
+
+  /** Whether a container reaches the internet; see {@link RunscSandboxConfig}. */
+  internet?: boolean;
 
   cfcPolicyPath?: string;
   scratchDir?: string;
@@ -878,10 +872,30 @@ export const resolveRunscSandboxConfig = (
   const additionalMounts = resolveAdditionalMounts(
     options.additionalMounts ?? [],
   );
+  const networkMode = options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE;
   // Under pasta's network the hosts file is bound in as well, and no mount
   // may cover it or sit in it.
   const underPasta = options.networkHelper !== undefined &&
-    (options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE) === "sandbox";
+    networkMode === "sandbox";
+  // The internet is reached under pasta where it is granted, and on macOS's
+  // own `sandbox` network, the VM's, which reaches it whatever the
+  // configuration says, so that network has to be granted it.
+  const vmNetwork = platform === "darwin" && networkMode === "sandbox" &&
+    !underPasta;
+  if (options.internet === true && !underPasta && !vmNetwork) {
+    throw new Error(
+      "an internet grant is honored by pasta's network and the macOS VM's " +
+        `alone, and this configuration names neither: the \`${networkMode}\` ` +
+        "network, with no pasta",
+    );
+  }
+  if (vmNetwork && options.internet !== true) {
+    throw new Error(
+      "on macOS the `sandbox` network is the VM's, which reaches the " +
+        "internet, and this configuration does not grant the internet: " +
+        "grant it, or name the `none` network",
+    );
+  }
   if (options.forwardedHostPorts !== undefined) {
     // Forwarded by pasta alone: anywhere else the ports would be dropped,
     // and the container would reach what the run said it should not.
@@ -1169,7 +1183,7 @@ export const resolveRunscSandboxConfig = (
     workspaceHostPath,
     workspaceMountPath,
     shellPath: options.shellPath ?? DEFAULT_RUNSC_SHELL,
-    networkMode: options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE,
+    networkMode,
     additionalMounts: Object.freeze(
       additionalMounts.map((mount) => Object.freeze(mount)),
     ),
@@ -1209,6 +1223,7 @@ export const resolveRunscSandboxConfig = (
         ]),
       }
       : {}),
+    ...(options.internet === true ? { internet: true } : {}),
     ...(cfcPolicyPath !== undefined ? { cfcPolicyPath } : {}),
     scratchDir,
     ...(options.scratchDir === undefined
@@ -1980,12 +1995,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       // the file as it is rewritten never finds it empty.
       for (
         const [path, text] of [
-          [
-            this.#hostsFile(),
-            this.config.forwardedHostPorts !== undefined
-              ? PASTA_FORWARDING_HOSTS_FILE
-              : PASTA_HOSTS_FILE,
-          ],
+          [this.#hostsFile(), PASTA_HOSTS_FILE],
           [this.#resolvFile(), PASTA_RESOLV_FILE],
         ]
       ) {
@@ -2035,7 +2045,10 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       );
     }
     const underPasta = [
-      ...pastaArgs(this.config.forwardedHostPorts),
+      ...pastaArgs(
+        this.config.forwardedHostPorts ?? [],
+        this.config.internet === true,
+      ),
       ...(this.config.unshare !== undefined ? PASTA_ROOT_ARGS : []),
       "--log-file",
       joinHostPath(this.config.scratchDir, "pasta.log"),

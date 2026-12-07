@@ -489,24 +489,33 @@ test("bash tool allows curl to localhost through the sandbox shell runtime", asy
   }]);
 });
 
-test("bash tool denies curl to non-localhost targets before sandbox execution", async () => {
-  const sandbox = new FakeSandboxRuntime();
-  const context = createContext(sandbox, "/workspace/old");
+test("bash tool hands a command naming any host to the sandbox, whose network decides what it reaches", async () => {
+  const refused =
+    "curl: (7) Failed to connect to example.com port 443: Network is unreachable\n";
+  const sandbox = new FakeSandboxRuntime([{
+    stdout: "",
+    stderr: refused,
+    exitCode: 7,
+  }]);
+  const context = createContext(sandbox);
   const output = await bashTool.invoke(context, {
     command: "curl https://example.com",
-    cwd: "/workspace/new",
   });
 
-  assertEquals(output, {
-    outputId: "run-1:bash:1",
-    stdout: "",
-    stderr:
-      "bash command denied: curl host example.com is not allowed from cf-harness bash: curl may name only localhost, a 127.x or ::1 address, or host.docker.internal, and a service that does not answer at one of those is out of this sandbox's reach",
-    exitCode: 126,
-    cwd: "/workspace/new",
-  });
-  assertEquals(sandbox.calls, []);
-  assertEquals(context.currentDir, "/workspace/new");
+  assertEquals(output.stderr, refused);
+  assertEquals(output.exitCode, 7);
+  assertEquals(stripCfcInvocationContexts(sandbox.calls), [{
+    type: "runShell",
+    request: {
+      command: [
+        '__cf_harness_cwd_marker="__CF_HARNESS_CWD__run-1:bash:1__"',
+        'trap \'__cf_harness_status=$?; trap - EXIT; { printf "%s%s" "$__cf_harness_cwd_marker" "$(pwd)" || true; }; exit "$__cf_harness_status"\' EXIT',
+        "curl https://example.com",
+      ].join("\n"),
+      cwd: "/workspace",
+      timeoutMs: undefined,
+    },
+  }]);
 });
 
 test("bash tool updates currentDir in enforce mode from observed CFC stdout", async () => {

@@ -159,12 +159,11 @@ Environment:
                                        store under ~/.local/share/runsc-cfc, rootless
                                        for a process that is not root (the host must
                                        allow unprivileged user namespaces; a refusal
-                                       names the sysctl -w to run), with Linux's own
-                                       default network, pasta's (passt), giving it
-                                       egress and the host. That network needs pasta
-                                       and setpriv on PATH, and unshare too for root,
-                                       which CF_HARNESS_DOCKER_NETWORK_MODE=none or
-                                       host does not need. Each refuses to start
+                                       names the sysctl -w to run), with pasta's
+                                       (passt) network for a sandbox that reaches
+                                       forwarded host ports or the internet. That
+                                       network needs pasta and setpriv on PATH,
+                                       and unshare too for root. Each refuses to start
                                        where its store is not set up; every other
                                        platform refuses. With no CFC policy
                                        named, macOS takes ~/.local/share/runsc-cfc/
@@ -172,13 +171,11 @@ Environment:
                                        store's own; on Linux that file is the store's
                                        own, looked for once. The local Loom host
                                        refuses to start with it unset
-  CFC_VM_FORWARD_PORTS                 Host ports the sandbox reaches,
-                                       comma-separated: the darwin runsc
-                                       forwards them into its VM; on Linux
-                                       pasta forwards them and no other port of
-                                       the host's loopback, for a named runsc
-                                       too, which under bridge reaches no port
-                                       of it where none are listed
+  CFC_VM_FORWARD_PORTS                 Host ports the sandbox reaches, and
+                                       the only ones, comma-separated: the
+                                       darwin runsc forwards them into its VM,
+                                       which only bridge reaches; on Linux
+                                       pasta forwards them
   CF_HARNESS_LOOM_AUTHORING_CONFIG     Default host authoring configuration file
   CF_HARNESS_FABRIC_API_URL            Default value for --fabric-api-url
   CF_HARNESS_FABRIC_IDENTITY           Default value for --fabric-identity
