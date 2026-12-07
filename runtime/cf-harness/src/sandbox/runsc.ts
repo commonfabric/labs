@@ -2154,7 +2154,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         call.started = true;
         result = await this.#runner.run({
           ...this.#starting("/bin/sh", shellArgs),
-          stdinText: request.stdinText,
+          stdin: request.stdin,
           timeoutMs: request.timeoutMs,
           ...(underPasta ? { signal: call.stop.signal } : {}),
         });
@@ -2436,7 +2436,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
             this.config.runscBinary,
             ...runscArgs,
           ],
-          stdinText: request.stdinText,
+          stdin: request.stdin,
           timeoutMs: request.timeoutMs,
         });
       } catch (error) {
@@ -2534,7 +2534,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       ],
       cwd: request.cwd,
       env: request.env,
-      stdinText: request.stdinText,
+      stdin: request.stdin,
       timeoutMs: request.timeoutMs,
       cfcInvocationContext: request.cfcInvocationContext,
       session: request.session,

@@ -1,5 +1,6 @@
 /** Checks the explicitly backed tool surface for durable Loom collections. */
 
+import { stdinText } from "../support/stdin-text.ts";
 import { createSession, Identity } from "@commonfabric/identity";
 import { PiecesController } from "@commonfabric/piece/ops";
 import { Runtime } from "@commonfabric/runner";
@@ -303,9 +304,10 @@ describe("loom-authoring", () => {
               expect(JSON.stringify(output)).not.toContain("did:key:");
             }
             if (candidate.allowed) {
-              expect(JSON.parse(calls[0].stdinText!).components[0].ref).toMatch(
-                /^pattern:did:key:.+\/fid1:/,
-              );
+              expect(JSON.parse(stdinText(calls[0].stdin)).components[0].ref)
+                .toMatch(
+                  /^pattern:did:key:.+\/fid1:/,
+                );
             }
             for (const command of ["loom.compose", "loom.add"]) {
               received.length = 0;
@@ -636,7 +638,7 @@ describe("loom-authoring", () => {
         });
         expect(output.status).toBe("ok");
         expect(calls).toHaveLength(1);
-        expect(JSON.parse(calls[0].stdinText ?? "").components).toEqual([{
+        expect(JSON.parse(stdinText(calls[0].stdin)).components).toEqual([{
           ref,
         }]);
       }

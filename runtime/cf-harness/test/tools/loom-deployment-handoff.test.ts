@@ -1,5 +1,6 @@
 /** Checks host deployment receipts at the model-facing Loom tool boundary. */
 
+import { stdinText } from "../support/stdin-text.ts";
 import { expect } from "@std/expect";
 
 import { createSession, Identity } from "@commonfabric/identity";
@@ -174,7 +175,7 @@ describe("loom-deployment-handoff", () => {
               const command = request.args.indexOf("loom.compose");
               let result: unknown;
               if (command >= 0) {
-                const input = JSON.parse(request.stdinText!);
+                const input = JSON.parse(stdinText(request.stdin));
                 submitted.push(input);
                 result = {
                   receipt: {

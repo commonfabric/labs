@@ -138,7 +138,7 @@ export const writeFileTool: HarnessToolDefinition<
       command,
       args,
       cwd: context.currentDir,
-      stdinText: input.content,
+      stdin: input.content,
       cfcInvocationContext: await context.createCfcInvocationContext({
         toolId: "write_file",
         toolOutputId: outputId,
@@ -146,7 +146,7 @@ export const writeFileTool: HarnessToolDefinition<
         cwd: context.currentDir,
         command,
         args,
-        stdinText: input.content,
+        stdin: input.content,
         ...(input.cfcInputLabels !== undefined
           ? { cfcInputLabels: input.cfcInputLabels }
           : {}),

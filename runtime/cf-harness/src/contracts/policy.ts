@@ -76,6 +76,7 @@ export interface HarnessWebFetchToolInputSummary {
   type: "cf-harness.tool-input-summary";
   toolId: "web_fetch";
   url?: string;
+  savePicture?: boolean;
   maxBytes?: number;
   maxTextChars?: number;
   timeoutMs?: number;

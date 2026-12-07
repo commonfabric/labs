@@ -211,7 +211,7 @@ describe("runsc-linux-live", () => {
 
         const stdin = await runtime.runShell({
           command: "cat",
-          stdinText: "piped\n",
+          stdin: "piped\n",
         });
         expect(stdin.stdout).toBe("piped\n");
 

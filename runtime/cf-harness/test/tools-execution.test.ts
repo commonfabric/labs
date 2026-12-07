@@ -1566,7 +1566,7 @@ test({
               "/workspace/skills/deno-memory-profiler/scripts/memory.ts",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1765,7 +1765,7 @@ test({
               "/workspace/skills/agent-browser/scripts/capture-workflow.sh",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1892,7 +1892,7 @@ test({
           CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
           AGENT_BROWSER_CDP: "http://localhost:9362",
         },
-        stdinText: scriptSource,
+        stdin: scriptSource,
         timeoutMs: 60000,
       });
       assertEquals(executions[0].executionTarget, "host");
@@ -2351,7 +2351,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   }
   assertEquals(calls[1].request.args, ["/workspace/notes/log.txt"]);
   assertEquals(calls[1].request.cwd, "/workspace");
-  assertEquals(calls[1].request.stdinText, edited);
+  assertEquals(calls[1].request.stdin, edited);
   assertEquals(
     sandbox.calls[1]?.request.cfcInvocationContext?.toolId,
     "edit_file",
@@ -2658,7 +2658,7 @@ test("write_file tool supports append mode and passes content over stdin", async
       ].join("\n"),
       args: ["/workspace/notes/log.txt", "append", "true"],
       cwd: "/workspace",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(
@@ -2758,7 +2758,7 @@ test("write_file uses the cwd established by an earlier bash call", async () => 
       ].join("\n"),
       args: ["/workspace/repo/notes/log.txt", "replace", "false"],
       cwd: "/workspace/repo",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(

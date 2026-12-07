@@ -330,6 +330,13 @@ describe("CFC external-ingest provenance mint (split-mint)", () => {
                     "1999-01-01T00:00:00.000Z",
                     "sha256:evil",
                   ),
+                  cfcAtom.externalUrlFetchIngest(
+                    "https://evil.example/a.png",
+                    "https://evil.example/a.png",
+                    "1999-01-01T00:00:00.000Z",
+                    "sha256:evil",
+                  ),
+                  cfcAtom.networkProvenance("evil.example", true),
                   "plain-claim",
                 ],
               },
@@ -358,11 +365,16 @@ describe("CFC external-ingest provenance mint (split-mint)", () => {
       expect(declared).not.toContainEqual(
         externalIngestAtom("sha256:evil"),
       );
-      expect(
-        declared.some((a) =>
-          (a as { type?: string })?.type === CFC_ATOM_TYPE.ExternalIngest
-        ),
-      ).toBe(false);
+      for (
+        const type of [
+          CFC_ATOM_TYPE.ExternalIngest,
+          CFC_ATOM_TYPE.NetworkProvenance,
+        ]
+      ) {
+        expect(
+          declared.some((a) => (a as { type?: string })?.type === type),
+        ).toBe(false);
+      }
 
       // The ONLY ExternalIngest mark on the doc is the runtime-minted one,
       // carrying the operator's verified metadata — not the attacker's.

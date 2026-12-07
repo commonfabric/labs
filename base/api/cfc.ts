@@ -119,6 +119,9 @@ export const CFC_ATOM_TYPE = {
   // docs/history/specs/cfc-trusted-agent-tool-integrity.md piece B). Evidence — not
   // authorable in schemas.
   LlmDerived: "https://commonfabric.org/cfc/atom/LlmDerived",
+  // Runtime-minted transport provenance (spec §5.6.1, §15): the host that
+  // answered a fetch with exactly these bytes, and whether over TLS.
+  NetworkProvenance: "https://commonfabric.org/cfc/atom/NetworkProvenance",
   Origin: "https://commonfabric.org/cfc/atom/Origin",
   // Policy principal (confidentiality; spec §4.1.2 PolicyRefAtom, §4.4.2):
   // references a policy record whose exchange rules may rewrite the clause
@@ -298,10 +301,42 @@ export type CfcFetchExternalIngestAtom = CfcAtomObject & {
   readonly audience?: never;
 };
 
+/**
+ * External-ingest provenance for a host fetch of an address that names no
+ * immutable source. The weakest variant: the host attests only that it
+ * asked for `url`, read the answer of `finalUrl` after any redirects, and
+ * received bytes with `valueDigest` at `receivedAt`. It says nothing of the
+ * transport, which `NetworkProvenance` carries, nor of what the address
+ * serves at another time, so it never stands for a pinned fetch.
+ */
+export type CfcUrlFetchExternalIngestAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.ExternalIngest;
+  readonly kind: "url-fetch";
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly receivedAt: string;
+  readonly valueDigest: string;
+  readonly pinnedSource?: never;
+  readonly channel?: never;
+  readonly audience?: never;
+};
+
+/**
+ * The transport facts of a fetch whose answer was exactly the bytes the atom
+ * labels: the host, with its port where the address names one, that answered
+ * last, and whether that answer came over TLS.
+ */
+export type CfcNetworkProvenanceAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.NetworkProvenance;
+  readonly host: string;
+  readonly tls: boolean;
+};
+
 /** Provenance for external bytes crossing a trusted host boundary. */
 export type CfcExternalIngestAtom =
   | CfcVouchedChannelExternalIngestAtom
-  | CfcFetchExternalIngestAtom;
+  | CfcFetchExternalIngestAtom
+  | CfcUrlFetchExternalIngestAtom;
 
 export type CfcUserAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.User;
@@ -725,6 +760,26 @@ export const cfcAtom = {
       type: CFC_ATOM_TYPE.ExternalIngest,
       kind: "fetch",
       pinnedSource,
+      receivedAt,
+      valueDigest,
+    };
+  },
+
+  networkProvenance(host: string, tls: boolean): CfcNetworkProvenanceAtom {
+    return { type: CFC_ATOM_TYPE.NetworkProvenance, host, tls };
+  },
+
+  externalUrlFetchIngest(
+    url: string,
+    finalUrl: string,
+    receivedAt: string,
+    valueDigest: string,
+  ): CfcUrlFetchExternalIngestAtom {
+    return {
+      type: CFC_ATOM_TYPE.ExternalIngest,
+      kind: "url-fetch",
+      url,
+      finalUrl,
       receivedAt,
       valueDigest,
     };

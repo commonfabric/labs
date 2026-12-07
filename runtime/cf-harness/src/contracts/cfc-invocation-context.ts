@@ -126,7 +126,7 @@ export interface CreateHarnessCfcInvocationContextOptions {
   command?: string;
   argv?: readonly string[];
   args?: readonly string[];
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   env?: Record<string, string>;
   cfcInputLabels?: CfcLabelView;
   cfcInputLabelPaths?: readonly HarnessCfcInvocationInputLabelPath[];
@@ -153,10 +153,11 @@ const sha256Digest = async (input: Uint8Array): Promise<string> => {
   }`;
 };
 
+/** The size and digest of `input`, text counted as its UTF-8 bytes. */
 export const summarizeCfcInvocationText = async (
-  text: string,
+  input: string | Uint8Array,
 ): Promise<HarnessCfcRedactedTextSummary> => {
-  const bytes = bytesForText(text);
+  const bytes = typeof input === "string" ? bytesForText(input) : input;
   return {
     type: "cf-harness.redacted-text-summary",
     bytes: bytes.byteLength,
@@ -302,9 +303,9 @@ export const createHarnessCfcInvocationContext = async (
   const args = options.args === undefined
     ? undefined
     : await summarizeCfcInvocationSequence(options.args);
-  const stdin = options.stdinText === undefined
+  const stdin = options.stdin === undefined
     ? undefined
-    : await summarizeCfcInvocationText(options.stdinText);
+    : await summarizeCfcInvocationText(options.stdin);
   const env = summarizeCfcInvocationEnv(options.env);
   const promptSlotInputLabelPaths = options.cfcPromptSlotInputLabelPaths ??
     options.cfcInputLabelPaths;
