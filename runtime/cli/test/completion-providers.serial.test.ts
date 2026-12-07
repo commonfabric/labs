@@ -469,6 +469,7 @@ test("provider keys report which commands each option provider answers on", () =
   assertEquals(options.get("documents"), ["space compact"]);
   assertEquals(options.get("list"), ["piece survey", "piece repair"]);
   assertEquals(options.get("diff"), ["piece survey"]);
+  assertEquals(options.get("role"), ["index admit"]);
   // Both projection flags answer on `get` alone. On `call` and `exec` they
   // name positions in a verb's result, and the piece's root is a different
   // value — so offering its fields there would offer plausible names for
@@ -495,6 +496,11 @@ test("provider keys report which commands each option provider answers on", () =
   // command list of its own.
   assert(positionals.has("piece call:callable"));
   assertFalse(positionals.has("callable"));
+});
+
+test("live candidates: index admit --role offers the roles an admission can give, never admin", async () => {
+  const result = await liveCandidates(lineFor("cf index admit --role "));
+  assertEquals(result.candidates.map((c) => c.value), ["user", "admitter"]);
 });
 
 test("live candidates: every probe reaches the slot it was built for", () => {

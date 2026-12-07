@@ -4,6 +4,10 @@ import {
   isCanonicalEd25519DID,
 } from "@commonfabric/identity";
 import {
+  PATTERN_INDEX_ADMIT_ROLES,
+  type PatternIndexAdmitRole,
+} from "@commonfabric/pattern-index/roles";
+import {
   type PatternIndexEmailAccessEntry,
   type PatternIndexEmailAccessStatus,
   PatternIndexError,
@@ -70,7 +74,7 @@ export const rethrowAsNotMember = (error: unknown): never => {
     (error.status === 401 || error.status === 403)
   ) {
     throw new Error(
-      "The pattern index does not know this identity as a member: join with your invite link (pipe it to cf index join), or adopt a chain from the machine that joined with cf index join --chain <file>.",
+      "The pattern index does not know this identity as a member, or its member's role may not do this (an admitter may only admit keys, remove the members it admitted, ask whoami and move its root). If it is not a member, join with your invite link (pipe it to cf index join), or adopt a chain from the machine that joined with cf index join --chain <file>.",
     );
   }
   throw error;
@@ -226,7 +230,7 @@ export async function sharing(
 }
 
 export async function admit(
-  options: IndexOptions,
+  options: IndexOptions & { role?: PatternIndexAdmitRole },
   did: string,
   { render: out = render, ...access }: IndexDeps = {},
 ): Promise<void> {
@@ -239,7 +243,7 @@ export async function admit(
     signer,
     ...access,
   });
-  const member = await client.admitKey({ did });
+  const member = await client.admitKey({ did, role: options.role });
   out(
     options.json
       ? { ...member, did }
@@ -409,10 +413,18 @@ export const index = new Command()
     indexAccessOptions(
       new Command()
         .description(
-          "Admit a key as a new member, without an invite. Admins only; an " +
-            "invite is the usual way in.",
+          "Admit a key as a new member, without an invite. Admins and " +
+            "admitters only; an invite is the usual way in.",
         )
-        .arguments("<did:string>"),
+        .arguments("<did:string>")
+        .type("admit-role", new EnumType(PATTERN_INDEX_ADMIT_ROLES))
+        .option(
+          "--role <role:admit-role>",
+          "user (the default), or admitter, which only an admin may make: " +
+            "a member the index lets only admit users, remove the members " +
+            "it admitted, ask whoami and move its root, for a service that " +
+            "admits people.",
+        ),
     ).action(admit),
   )
   /* index email-queue */

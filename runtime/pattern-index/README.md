@@ -163,8 +163,13 @@ one of three ways, each decided by the server:
   shell history), or the helper's `{"op":"join","link":"..."}`, redeems a
   single-use invite link with a key made for the index alone. That key becomes
   the member's root and issues a chain to the `--identity` key (`src/join.ts`).
-- **An admin.** `{"op":"admit","did":"..."}` calls `admitKey`, which makes the
-  key a new member's root directly. Only an admin's request succeeds.
+- **An admin or an admitter.** `{"op":"admit","did":"..."}` calls `admitKey`,
+  which makes the key a new member's root directly, as a `user`. An admitter is
+  a member the index lets call only `admitKey`, `removeMember` (for the members
+  it admitted), `whoami` and `moveRoot`: the role for a service that admits
+  people, such as the tester onboarding app. Only an admin makes one, with
+  `{"op":"admit","did":"...","role":"admitter"}` (`src/roles.ts` lists the
+  roles).
 
 A join records the membership under the membership store, the directory
 `--membership-store` names (`~/.local/state/commonfabric/pattern-index` for
