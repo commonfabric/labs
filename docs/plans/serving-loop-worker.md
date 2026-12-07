@@ -269,7 +269,8 @@ heartbeat every 10 s, and the main thread kills it after six consecutive 10 s
 intervals with no message of any kind from it (`serving-loop.md` §2, "The
 watchdog"), counting the leases the kill releases in `lease.lost`. A commit it left
 in flight reaches admission naming a holder the map no longer holds, and is
-refused.
+refused. Once the killed thread has been torn down, the pool closes the store
+connections it left open (`serving-loop.md` §2, "The watchdog").
 
 ## One worker per space
 
