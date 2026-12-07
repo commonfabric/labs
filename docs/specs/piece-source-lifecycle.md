@@ -967,7 +967,10 @@ does, and the commit checks again that the candidate is still the later
 release. A step to a release whose deployment states more pattern moves than
 this runtime's table records is refused, and taking the active origin's offer
 records it unapplied, as the automatic update does
-([pattern-updates.md](pattern-imports/pattern-updates.md)).
+([pattern-updates.md](pattern-imports/pattern-updates.md)). One whose
+deployment states a move count that is not a count is refused as an origin
+that cannot be reached is, and taking the active origin's offer records it
+unreachable.
 
 Every other origin — another piece, exact pinned source — is somebody else's, and nobody promised anything about it. A candidate from one
 is adopted only if it is an acceptable replacement for what the piece runs,

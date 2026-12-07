@@ -7,6 +7,7 @@
  * `docs/specs/piece-source-lifecycle.md` is the design of record.
  */
 
+import { debugStr } from "@commonfabric/data-model";
 import { isDID } from "@commonfabric/identity/did";
 import {
   type Cell,
@@ -207,13 +208,21 @@ export function qualifyFabricOrigin(
  * says is about the program the route advertises, so it says nothing about
  * any other, and a candidate it does not cover is one whose release is
  * unknown.
+ *
+ * `unreadable`, in place of `moves`, when the route sends a move count that
+ * is not one. A host that sends no count is taken as one from before the
+ * count, so that such hosts keep being followed; one that sends a count which
+ * does not read says nothing about its moves, so its offer is refused, as the
+ * reconciler refuses it.
  */
 export async function advertisedSystemOffer(
   runtime: Runtime,
   space: MemorySpace,
   recorded: string,
   identity: string,
-): Promise<{ releasedAt?: number; moves?: number } | undefined> {
+): Promise<
+  { releasedAt?: number; moves?: number; unreadable?: string } | undefined
+> {
   const origin = classifyOrigin(runtime, space, recorded);
   if (origin.kind !== "system") return undefined;
   const url = new URL(origin.url);
@@ -240,6 +249,10 @@ export async function advertisedSystemOffer(
   return {
     ...(releasedAt === undefined ? {} : { releasedAt }),
     ...(count === undefined ? {} : { moves: count }),
+    ...(moves === null || count !== undefined ? {} : {
+      unreadable:
+        debugStr`the origin's pattern move count is not a count: $quote${moves}`,
+    }),
   };
 }
 

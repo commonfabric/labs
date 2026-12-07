@@ -5007,6 +5007,17 @@ export class PieceController<T = unknown> {
       origin,
       candidateRef.identity,
     );
+    // An offer whose move count does not read is the origin's failure, as an
+    // origin that cannot be reached is.
+    if (offer?.unreadable !== undefined) {
+      if (action.kind === "adopt") {
+        await this.#recordReconciliation(expected, origin!, {
+          outcome: "unreachable",
+          detail: offer.unreadable,
+        });
+      }
+      throw new PieceOriginError(offer.unreadable);
+    }
     const releasedAt = offer?.releasedAt;
     if (
       action.kind === "adopt" &&

@@ -2464,6 +2464,33 @@ describe("piece source lifecycle", () => {
 
       expect(await piece.result.get(["version"])).toBe("origin-v2");
     });
+
+    it("is refused, and recorded unreachable, when the origin's move count is not a count", async () => {
+      const origin = "system:moves-unreadable.tsx";
+      const route = "/api/patterns/moves-unreadable.tsx";
+      const piece = await pieces.create(versionProgram("v1"), { input: {} });
+      await repointTo(
+        piece,
+        origin,
+        route,
+        versionProgram("origin-v1"),
+        earlier,
+      );
+      await offer(route, versionProgram("origin-v2"), later);
+      webMoves[route] = "-1";
+      const detail = 'the origin\'s pattern move count is not a count: `"-1"`';
+
+      await expect(piece.changeSource({ kind: "adopt" })).rejects.toThrow(
+        detail,
+      );
+
+      expect(await piece.result.get(["version"])).toBe("origin-v1");
+      expect(getPieceReconciliation(piece.getCell())).toMatchObject({
+        outcome: "unreachable",
+        origin,
+        detail,
+      });
+    });
   });
 
   it("validates every compatibility confirmation against current state", async () => {

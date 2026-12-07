@@ -1835,10 +1835,11 @@ describe("piece source reconciliation", () => {
     describe("offered by a host that counts the pattern moves it knows", () => {
       /**
        * A piece following the tracked pattern's system origin, running v1, and
-       * a function that makes its host offer v2 beside the move count `moves`
-       * and reconciles the piece against it, returning the outcome and whether
-       * the piece then runs v2. `sourceRequests` lists the path of every
-       * request for source rather than for an identity.
+       * a function that makes its host offer `marker` (v2 unless it says)
+       * beside the move count `moves` and reconciles the piece against it,
+       * returning the outcome and whether the piece then runs v2.
+       * `sourceRequests` lists the path of every request for source rather
+       * than for an identity.
        */
       async function offeredFromHost() {
         const identities = {
@@ -1863,8 +1864,11 @@ describe("piece source reconciliation", () => {
           ),
         );
         await stampSource(piece, PARENT_SOURCE);
-        const offer = async (moves: string | undefined) => {
-          served = { marker: "v2", moves };
+        const offer = async (
+          moves: string | undefined,
+          marker: "v1" | "v2" = "v2",
+        ) => {
+          served = { marker, moves };
           const outcome = await reconcile(piece);
           return {
             outcome,
@@ -1892,6 +1896,27 @@ describe("piece source reconciliation", () => {
             } pattern moves and this runtime ${PATTERN_KEY_MOVE_COUNT}, so a ` +
             "runtime that knows them adopts its release",
         });
+      });
+
+      it("compiles the running source again when its artifact is gone, though the host's table records more moves", async () => {
+        // Compiling again the source the piece already runs puts its artifact
+        // back and adopts nothing, so it records no succession that a move
+        // missing from this runtime's table could leave out.
+
+        const { identities, offer, sourceRequests } = await offeredFromHost();
+        const manager = runtime.patternManager;
+        const load = manager.loadPatternByIdentity.bind(manager);
+        manager.loadPatternByIdentity = (...args: Parameters<typeof load>) =>
+          args[0] === identities.v1
+            ? Promise.resolve(undefined)
+            : load(...args);
+        try {
+          expect(await offer(String(PATTERN_KEY_MOVE_COUNT + 1), "v1"))
+            .toEqual({ outcome: "current", updated: false });
+        } finally {
+          manager.loadPatternByIdentity = load;
+        }
+        expect(sourceRequests).toEqual([PARENT_PATH, SOURCE_PATH]);
       });
 
       it("adopts the release when the host's table records as many moves as this runtime's", async () => {

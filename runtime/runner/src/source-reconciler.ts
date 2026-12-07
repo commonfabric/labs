@@ -1045,7 +1045,13 @@ export class SourceReconciler {
       state.offered = { ...state.running };
       return "ahead";
     }
-    if (answer.moves !== undefined && answer.moves > PATTERN_KEY_MOVE_COUNT) {
+    // Compiling the running source again, where its artifact is gone, adopts
+    // nothing and records no succession, so only a release of another
+    // identity waits for a runtime that knows the host's moves.
+    if (
+      advertised !== state.running.identity &&
+      answer.moves !== undefined && answer.moves > PATTERN_KEY_MOVE_COUNT
+    ) {
       logger.debug("reconcile-behind-moves", () => [
         "not adopting a release from a host that knows more pattern moves",
         state.space,
