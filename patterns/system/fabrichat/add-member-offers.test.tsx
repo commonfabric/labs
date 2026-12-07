@@ -49,6 +49,7 @@ import {
 import type { ParticipantRoster } from "../loom/participants.tsx";
 import type { SpaceMember } from "../social-space/member-set.ts";
 import {
+  clickButton,
   countElements,
   findNodeById,
   propValue,
@@ -292,16 +293,20 @@ const ManagedRoom = pattern<ManagedRoomInput, ManagedRoomOutput>(
   },
 );
 
-/** How the room's picker of people to add is displayed, and how many it shows. */
+/**
+ * How the room's picker of people to add is displayed, and how many it shows;
+ * `closed` while the reader hasn't opened it, when the room holds none.
+ */
 const pickerOf = (root: unknown): string => {
   const picker = findNodeById(root, "fabrichat-add-member-people");
+  if (picker === undefined) return "closed";
   const style = propValue(picker, "style") as { display?: unknown };
   return `${readValue(style?.display)}:${
     countElements(picker, "cf-profile-badge")
   }`;
 };
 
-/** Whether the room's control asking the manager for the people shows. */
+/** Whether the room's control that opens the picker of people shows. */
 const askOf = (root: unknown): string =>
   String(
     readValue(
@@ -408,6 +413,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       requests: manager.requests,
       people: manager.people,
       askedPeople: manager.askedPeople,
+      askForPeople: manager.askForPeople,
     } as RoomManager,
   });
   // The same room, to a viewer whose manager is from before `askedPeople`,
@@ -520,27 +526,60 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         trustedUi: revokeGesture,
       },
       { action: action_list_room },
-      // The room's picker offers no one until the session asks for the
-      // people, as its control does, and then offers Alice, whom Bob's people
-      // list and the room's space doesn't.
+      // The room holds no picker until its reader opens one, as its control
+      // does, which also asks the manager for the people for the session. The
+      // picker then offers Alice, whom Bob's people list and the room's space
+      // doesn't.
       {
         assertion: assert(() =>
-          pickerOf(room[UI]) === "none:0" && askOf(room[UI]) === "block"
+          pickerOf(room[UI]) === "closed" && askOf(room[UI]) === "block"
         ),
       },
-      { action: manager.askForPeople, event: {} },
+      {
+        action: action(() =>
+          clickButton(room[UI], "Add people from your chats")
+        ),
+      },
       {
         assertion: assert(() =>
           pickerOf(room[UI]) === "block:1" && askOf(room[UI]) === "none"
         ),
       },
       // A manager from before `askedPeople` is read through its `people`,
-      // with no control to ask it, and a viewer with no manager has none
-      // either.
+      // which it lists without being asked, once the reader opens the picker.
+      // A viewer with no manager opens a picker that offers no one.
+      {
+        assertion: assert(() =>
+          pickerOf(legacy[UI]) === "closed" && askOf(legacy[UI]) === "block" &&
+          pickerOf(unmanaged[UI]) === "closed"
+        ),
+      },
+      {
+        action: action(() =>
+          clickButton(legacy[UI], "Add people from your chats")
+        ),
+      },
+      {
+        action: action(() =>
+          clickButton(unmanaged[UI], "Add people from your chats")
+        ),
+      },
       {
         assertion: assert(() =>
           pickerOf(legacy[UI]) === "block:1" && askOf(legacy[UI]) === "none" &&
-          askOf(unmanaged[UI]) === "none"
+          pickerOf(unmanaged[UI]) === "none:0"
+        ),
+      },
+      // Closing the picker takes it out of the room again.
+      {
+        action: action(() =>
+          clickButton(unmanaged[UI], "Done adding from your chats")
+        ),
+      },
+      {
+        assertion: assert(() =>
+          pickerOf(unmanaged[UI]) === "closed" &&
+          askOf(unmanaged[UI]) === "block"
         ),
       },
       // An offer names a group room, and nothing else in its space.

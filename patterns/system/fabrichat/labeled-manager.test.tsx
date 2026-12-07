@@ -122,7 +122,6 @@ export default pattern((input) => {
     places: {},
     openThreadKey: "",
     cannotWrite: false,
-    rowFacts: {},
     ...records,
     canJoin: true,
     manager,

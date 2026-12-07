@@ -98,7 +98,6 @@ describe("message-row", () => {
         composer: {},
         places: {},
         cannotWrite: false,
-        rowFacts: {},
         messages,
       },
       runtime.getCell(

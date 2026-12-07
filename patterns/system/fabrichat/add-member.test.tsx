@@ -60,7 +60,7 @@ const displayOf = (root: unknown, id: string): unknown =>
       ?.display,
   );
 
-// What a room shows about the session's latest add: how it is displayed, and
+// What a room shows about the reader's latest add: how it is displayed, and
 // what it says.
 const shownOutcome = (root: unknown): string =>
   `${displayOf(root, "fabrichat-add-member-outcome")}:` +

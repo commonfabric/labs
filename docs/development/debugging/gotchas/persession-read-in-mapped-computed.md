@@ -86,9 +86,9 @@ it; a client runtime runs only its own session's. Where that list is large or
 feeds other derivations, keep the rows cells, render each with a row pattern
 handed the row and the perSession cell as inputs, and read the cell at the row
 pattern's top level. FabriChat's message row
-(`patterns/system/fabrichat/message-row.tsx`) reads its session's editor and
-picker state that way, for each message cell of a list the room's `computed()`
-produces. See
+(`patterns/system/fabrichat/message-row.tsx`) reads its reader's editor and
+picker state that way, from cells it declares per user, for each message cell
+of a list the room's `computed()` produces. See
 [per-viewer work](../../../common/patterns/multi-user-patterns.md#per-viewer-work).
 
 **Verify:** deploy, click the per-row trigger, confirm the inline form opens

@@ -180,7 +180,7 @@ export default pattern(() => {
       // The room renders with the thread open, its rows among the rest.
       { render: alice[UI] },
 
-      // The open thread is the session's: another viewer's stays closed, and
+      // The open thread is its viewer's: another viewer's stays closed, and
       // their main conversation shows the same rows and the same count.
       {
         assertion: assert(() =>

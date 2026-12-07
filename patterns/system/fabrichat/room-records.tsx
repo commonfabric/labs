@@ -872,13 +872,21 @@ export interface TakenOutAttachment extends ComposerAttachment {
   removing?: boolean;
 }
 
+/** A composer's exact text and the edit that produced it. */
+export interface ComposerDraft {
+  /** The text. */
+  value: string;
+
+  /** The edit that produced it, as the composer's field names it. */
+  revision: string;
+}
+
 /**
- * Where a rendered composer keeps its drafts, reply, edit, and attachments.
+ * Where a rendered composer keeps its reply, its open thread, and its
+ * attachments. Its draft is a cell of its own, which no derivation reads, so
+ * typing changes nothing the room derives.
  */
 export interface ComposerState {
-  /** The main composer's exact text and the edit that produced it. */
-  draft?: { value: string; revision: string };
-
   /** The message the next send replies to in the main conversation. */
   replyTo?: MessageCell;
 
@@ -896,9 +904,6 @@ export interface ComposerState {
    */
   takenOut?: TakenOutAttachment[];
 
-  /** The message being edited. */
-  editing?: MessageCell;
-
   /**
    * The thread shown beside the conversation, by its root, read as a message
    * a reply names is.
@@ -909,10 +914,25 @@ export interface ComposerState {
   threadQuotes?: MessageCell;
 }
 
-/** The cell holding a session's composer state. */
+/** The cell holding a reader's composer state. */
 export type ComposerCell = Writable<
   ComposerState | Default<Record<PropertyKey, never>>
 >;
+
+/**
+ * The editor a reader has open: the message it edits, and the cell of that
+ * message's row that says whether the row's editor shows.
+ */
+export interface OpenEditor {
+  /** The message being edited. */
+  message: MessageCell;
+
+  /** Whether the message's row shows its editor. */
+  open: Writable<boolean>;
+}
+
+/** The cell holding a reader's open editor; it holds none while none is open. */
+export type OpenEditorCell = Writable<OpenEditor | undefined>;
 
 /** What a room asks of its viewer's manager's `joinRoom`: the room itself. */
 export interface JoinRoomRequest {
@@ -990,10 +1010,13 @@ export interface SendState extends ActState {
 /** What a rendered composer's send is bound to. */
 export interface ComposerSendState extends SendState {
   /**
-   * The session's composer state, whose reply and attachments the send takes
+   * The reader's composer state, whose reply and attachments the send takes
    * and ends.
    */
   composer: ComposerCell;
+
+  /** The composer's own draft; absent for a send that has none to clear. */
+  draft?: Writable<ComposerDraft | undefined>;
 
   /**
    * The space's file store, whose outcomes say which entry each attachment's
@@ -1019,9 +1042,6 @@ export interface EventSendState extends SendState, TitlingState {}
 
 /** What a rendered thread composer's send is bound to. */
 export interface ThreadSendState extends ComposerSendState, TitlingState {
-  /** The selected thread composer's own draft, absent for a direct send. */
-  draft?: Writable<{ value: string; revision: string } | undefined>;
-
   /** Where the reply is shown. */
   shownIn: ShownIn;
 }
@@ -1049,8 +1069,29 @@ export interface MessageActState extends ActState {
 
 /** What `commitEdit` is bound to. */
 export interface EditState extends MessageActState {
-  /** The session's composer state, whose edit an edit ends. */
-  composer: ComposerCell;
+  /** Whether a rendered row shows its editor, which its edit closes. */
+  editing?: Writable<boolean>;
+
+  /**
+   * The reader's open editor, which an edit of the message it names closes;
+   * absent where the reader has none to close.
+   */
+  openEditor?: OpenEditorCell;
+}
+
+/** What `openEditorOf` is bound to. */
+export interface OpenEditorState {
+  /** The row's message. */
+  message: MessageCell;
+
+  /** Whether the row shows its editor. */
+  editing: Writable<boolean>;
+
+  /**
+   * The reader's open editor, which opening this one replaces; absent, the
+   * row's editor opens beside any other.
+   */
+  openEditor?: OpenEditorCell;
 }
 
 /** What `commitObliterate` is bound to. */
@@ -1073,8 +1114,14 @@ export interface ReactionState extends MessageActState {
 
 /** What `commitDeleteReaction` is bound to. */
 export interface DeleteReactionState extends MessageActState {
-  /** A rendered tally's reaction of the viewer's, the one removed. */
+  /** A reaction of the viewer's, the one removed. */
   reaction?: Cell<ChatReaction>;
+
+  /**
+   * A rendered tally's emoji. Where neither the event nor the binding names
+   * a reaction, the one removed is the actor's own with this emoji.
+   */
+  emoji?: string;
 }
 
 /** What `commitSendReaction` is bound to. */
@@ -1600,7 +1647,7 @@ const settleTakenOut = (
  * composer's files taken out on, as `settleTakenOut()` does.
  */
 export const commitComposerSend = handler<RoomStreamEvent, ComposerSendState>(
-  (event, { myProfile, messages, composer, store, joined }) => {
+  (event, { myProfile, messages, composer, draft, store, joined }) => {
     // A cleared link still reads back as a cell, holding nothing.
     const link = composer.get()?.replyTo;
     const reply = link?.get() === undefined ? undefined : link;
@@ -1615,7 +1662,7 @@ export const commitComposerSend = handler<RoomStreamEvent, ComposerSendState>(
       reply === undefined ? undefined : { quotes: reply, shownIn: "main" },
       joined,
     );
-    clearSubmittedDraft(event, composer.key("draft"));
+    if (draft !== undefined) clearSubmittedDraft(event, draft);
     if (reply !== undefined) composer.key("replyTo").set(undefined);
     if (attaching.length > 0) composer.key("attaching").set(undefined);
     if (takenOut.length > 0) settleTakenOut(composer, store, takenOut);
@@ -1625,7 +1672,7 @@ export const commitComposerSend = handler<RoomStreamEvent, ComposerSendState>(
 /** Clears only the submitted edit, within the accepted send's transaction. */
 const clearSubmittedDraft = (
   event: RoomStreamEvent,
-  cell: Writable<{ value: string; revision: string } | undefined>,
+  cell: Writable<ComposerDraft | undefined>,
 ): void => {
   const target = cell.resolveAsCell();
   const draft = target.get();
@@ -1666,7 +1713,7 @@ export interface PrepareAttachState {
 
 /** What a composer's attach control is bound to, once files are stored. */
 export interface AttachState {
-  /** The session's composer state, whose attachments the control adds to. */
+  /** The reader's composer state, whose attachments the control adds to. */
   composer: ComposerCell;
 
   /** The space's file store, which holds nothing while the space keeps none. */
@@ -1681,7 +1728,7 @@ export interface AttachState {
 
 /** What a composer's control removing an attachment is bound to. */
 export interface DropAttachmentState {
-  /** The session's composer state, whose attachment the control removes. */
+  /** The reader's composer state, whose attachment the control removes. */
   composer: ComposerCell;
 
   /**
@@ -1696,7 +1743,7 @@ export interface DropAttachmentState {
 
 /** What a composer's control dismissing a refused removal is bound to. */
 export interface DismissRemovalState {
-  /** The session's composer state, whose file taken out the control drops. */
+  /** The reader's composer state, whose file taken out the control drops. */
   composer: ComposerCell;
 
   /** The request that added the file whose removal was refused. */
@@ -1883,11 +1930,12 @@ export const commitReply = handler<RoomStreamEvent, ReplyState>(
 /**
  * Records a new version of the sender's message, from `ChatEditSurface`: the
  * event's text, in place of the current one, empty only where the message has
- * attachments, which an edit leaves as they are. An edit of the message the
- * session's composer is editing ends that edit.
+ * attachments, which an edit leaves as they are. An edit closes the editor
+ * it is bound to, and the reader's open editor where that one edits the same
+ * message.
  */
 export const commitEdit = handler<RoomStreamEvent, EditState>(
-  (event, { myProfile, room, message, composer }) => {
+  (event, { myProfile, room, message, editing, openEditor }) => {
     const profile = resolvedProfile(myProfile);
     if (profile === undefined) throw new Error(NO_PROFILE);
     const { target, current } = messageInRoom(
@@ -1909,10 +1957,28 @@ export const commitEdit = handler<RoomStreamEvent, EditState>(
     }
     target.key("body").set(body);
     target.key("editedAt").set(now());
-    const editing = composer.get()?.editing;
-    if (editing !== undefined && equals(editing, target)) {
-      composer.key("editing").set(undefined);
+    editing?.set(false);
+    const open = openEditor?.get();
+    if (open !== undefined && equals(open.message, target)) {
+      open.open.set(false);
+      openEditor?.set(undefined);
     }
+  },
+);
+
+/**
+ * Opens a row's editor for its reader, and closes the one the reader had
+ * open in another row, so a reader has one editor open at a time. A message
+ * shown in the main list and in the thread panel has a row in each.
+ */
+export const openEditorOf = handler<unknown, OpenEditorState>(
+  (_, { message, editing, openEditor }) => {
+    const open = openEditor?.get();
+    if (open !== undefined && !equals(open.open, editing)) {
+      open.open.set(false);
+    }
+    editing.set(true);
+    openEditor?.set({ message, open: editing });
   },
 );
 
@@ -2032,16 +2098,31 @@ export const commitSendReaction = handler<RoomStreamEvent, AddReactionState>(
 );
 
 /**
+ * The actor's own reaction with `emoji` among those `list` holds, as each
+ * reaction's label names its author; `undefined` where they have none, or
+ * `emoji` names none.
+ */
+const ownReactionWith = (
+  list: ReactionsCell,
+  emoji: string | undefined,
+): Cell<ChatReaction> | undefined =>
+  emoji === undefined
+    ? undefined
+    : readableReactions(list).find(({ cell, record }) =>
+      record.emoji === emoji && isActorAuthor(cell)
+    )?.cell;
+
+/**
  * Removes the sender's reaction, from `ChatReactSurface`: the reaction the
- * event or the binding names, by its cell, from the reactions of the message
- * the event or the binding names. One no longer on the message removes
- * nothing.
+ * event or the binding names, by its cell, or else the sender's own with the
+ * emoji the binding names, from the reactions of the message the event or
+ * the binding names. One no longer on the message removes nothing.
  */
 export const commitDeleteReaction = handler<
   RoomStreamEvent,
   DeleteReactionState
 >(
-  (event, { myProfile, room, message, reaction }) => {
+  (event, { myProfile, room, message, reaction, emoji }) => {
     const profile = resolvedProfile(myProfile);
     if (profile === undefined) throw new Error(NO_PROFILE);
     const named = messageInRoom(room, event?.message ?? message);
@@ -2051,7 +2132,8 @@ export const commitDeleteReaction = handler<
     if (isDeleted(named.current) || list === undefined) {
       throw new Error(DELETED);
     }
-    const removed = (event?.reaction ?? reaction)?.resolveAsCell();
+    const removed = ((event?.reaction ?? reaction) ??
+      ownReactionWith(list, emoji))?.resolveAsCell();
     if (removed === undefined) throw new Error("This names no reaction.");
     const record = removed.get();
     // One no longer there, which reads as none, removes nothing.
@@ -2103,7 +2185,7 @@ export interface SetTitleState {
   outcomes: TitleRequestsCell;
 
   /**
-   * Why the session's latest retitle was refused, which the rendered control
+   * Why the reader's latest retitle was refused, which the rendered control
    * shows; empty once one takes effect.
    */
   refusal: Writable<string>;
@@ -2194,7 +2276,7 @@ export interface SetThreadTitleState {
   messages: MessagesCell;
 
   /**
-   * The session's composer state, whose open thread a rendered control
+   * The reader's composer state, whose open thread a rendered control
    * retitles. An event's `root` stands in its place.
    */
   composer?: ComposerCell;
@@ -2203,7 +2285,7 @@ export interface SetThreadTitleState {
   outcomes: ThreadTitleRequestsCell;
 
   /**
-   * Why the session's latest thread retitle was refused, which the rendered
+   * Why the reader's latest thread retitle was refused, which the rendered
    * control shows; empty once one takes effect.
    */
   refusal: Writable<string>;
