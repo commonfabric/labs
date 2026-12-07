@@ -2764,6 +2764,50 @@ describe("engine", () => {
         }
       });
 
+      it("refuses a record file that is a link or has a second name, and accepts a plain one", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const workspace = join(root, "workspace");
+          const records = join(root, "records");
+          await Deno.mkdir(workspace);
+          await Deno.mkdir(records);
+          await Deno.writeTextFile(join(workspace, "planted.jsonl"), "");
+          await Deno.symlink(
+            join(records, "elsewhere.jsonl"),
+            join(records, "link.jsonl"),
+          );
+          await Deno.link(
+            join(workspace, "planted.jsonl"),
+            join(records, "hard.jsonl"),
+          );
+          await Deno.writeTextFile(join(records, "plain.jsonl"), "");
+          const recordAt = (path: string) =>
+            new CfHarnessEngine({
+              sandboxRuntime: new FakeSandboxRuntime(),
+              workspaceHostPath: workspace,
+              webFetchRecordPath: path,
+            }).accessForTestingOnly.toolContext().recordWebFetchPicture!(
+              record,
+            );
+
+          for (const name of ["link.jsonl", "hard.jsonl"]) {
+            await expect(recordAt(join(records, name))).rejects.toThrow(
+              "lies where the sandbox can reach it",
+            );
+          }
+          expect(await Deno.readTextFile(join(workspace, "planted.jsonl")))
+            .toBe("");
+          await recordAt(join(records, "plain.jsonl"));
+          expect(
+            JSON.parse(
+              (await Deno.readTextFile(join(records, "plain.jsonl"))).trim(),
+            ),
+          ).toEqual(record);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
       it("makes the record file's directory when it does not exist", async () => {
         const root = await Deno.realPath(await Deno.makeTempDir());
         try {

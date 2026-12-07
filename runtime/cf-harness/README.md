@@ -330,17 +330,18 @@ What works today:
   `unsupported_content_type`. Every result the model is shown carries the
   prompt-injection and prompt-influence caveats, each sourced to the web page at
   every origin the fetch asked (`src/cfc-web-fetch.ts`). A run whose read
-  ceiling and observation policy do not admit those caveats is answered
-  `not_admitted`, and the network is asked nothing; a result they do not admit
-  is withheld. Where the sandbox runs under a CFC policy, a saved file carries
-  the same caveats, with the run's model-context label, as the label of the
-  bytes written. With `--web-fetch-record <path>`, the run appends one JSON line
-  for each picture it receives to save, before writing it
-  (`WebFetchPictureRecord`): the result, the file's label joined with all the
-  run's model had read, the URL fetch's `ExternalIngest` atom, and the
-  `NetworkProvenance` of the address that answered, which a host is to attach to
-  a stored copy only when its bytes have that digest. The run refuses a record
-  file in the workspace or any mount, where the sandbox could forge a line
+  ceiling and observation policy do not admit the caveats of an address, the one
+  asked for or one a redirect names, is answered `not_admitted` before a request
+  is sent to it; a result they do not admit is withheld. Where the sandbox runs
+  under a CFC policy, a saved file carries the same caveats, with the run's
+  model-context label, as the label of the bytes written. With
+  `--web-fetch-record <path>`, the run appends one JSON line for each picture it
+  receives to save, before writing it (`WebFetchPictureRecord`): the result, the
+  file's label joined with all the run's model had read, the URL fetch's
+  `ExternalIngest` atom, and the `NetworkProvenance` of the address that
+  answered, which a host is to attach to a stored copy only when its bytes have
+  that digest. The run refuses a record file in the workspace or any mount,
+  where the sandbox could forge a line
 - provider-neutral bounded prompt/tool loop with OpenAI-compatible gateway and
   opt-in ChatGPT/Codex subscription transports
 - interactive chat NDJSON stdio transport with opt-in SQLite session, turn, and

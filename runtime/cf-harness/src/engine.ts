@@ -3075,8 +3075,10 @@ export class CfHarnessEngine {
   }
 
   /**
-   * Throws when `path`, or the nearest directory above it that exists, lies
-   * in the workspace or in any mount of the sandbox, read-only ones included.
+   * Throws when the sandbox could reach the file at `path`: when `path` as
+   * written, or as its nearest existing directory resolves, lies in the
+   * workspace or in any mount of the sandbox, read-only ones included, or when
+   * a file there is a link or has another name it could be written through.
    */
   async #refuseSandboxReachable(path: string, what: string): Promise<void> {
     const refuse = (): never => {
@@ -3084,21 +3086,31 @@ export class CfHarnessEngine {
         `${what} ${path} lies where the sandbox can reach it; name a file outside the workspace and every mount`,
       );
     };
-    const target = await this.#nearestExistingRealHostPath(path);
-    if (target === undefined) return refuse();
+    const named = normalizeHostPath(path);
+    const resolved = await this.#nearestExistingRealHostPath(path) ?? named;
     const roots = [
       this.workspaceHostPath,
       ...(this.sandbox.describe().cfc?.mounts ?? []).map((mount) =>
         mount.hostPath
       ),
-    ];
+    ].filter((root) => root !== undefined);
     for (const root of roots) {
-      const realRoot = root === undefined
-        ? undefined
-        : await this.#realHostPath(root);
-      if (realRoot !== undefined && isHostPathWithinRoot(realRoot, target)) {
-        return refuse();
+      const forms = [normalizeHostPath(root), await this.#realHostPath(root)];
+      for (const form of forms) {
+        if (
+          form !== undefined &&
+          (isHostPathWithinRoot(form, named) ||
+            isHostPathWithinRoot(form, resolved))
+        ) {
+          refuse();
+        }
       }
+    }
+    const existing = await Deno.lstat(path).catch(() => undefined);
+    if (
+      existing !== undefined && (!existing.isFile || (existing.nlink ?? 1) > 1)
+    ) {
+      refuse();
     }
   }
 

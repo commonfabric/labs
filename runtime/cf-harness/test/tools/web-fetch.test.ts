@@ -1765,6 +1765,29 @@ describe("web-fetch", () => {
       expect(server!.requests).toHaveLength(1);
     });
 
+    it("returns `not_admitted`, following no redirect, to an origin whose caveats the read ceiling does not admit", async () => {
+      const { sandbox, shells } = recordingSandbox();
+      await server?.close();
+      const { port } = startServer(redirectingTo(picture(PNG, "image/png")));
+      const output = await createWebFetchTool({
+        localNetworks: () => [],
+        network: servedNetwork(port),
+      }).invoke(
+        {
+          ...createContext(sandbox),
+          cfcReadMaxConfidentiality: caveatsOf("http://public.example"),
+        },
+        { url: "http://public.example/start", ...SAVE },
+      );
+
+      expect(expectError(output)).toMatchObject({
+        code: "not_admitted",
+        finalUrl: "http://public.example/start",
+      });
+      expect(server!.requests).toHaveLength(1);
+      expect(shells).toHaveLength(0);
+    });
+
     it("throws for a text limit given with savePicture", async () => {
       for (const limit of [{ maxBytes: 10 }, { maxTextChars: 10 }]) {
         await expect(

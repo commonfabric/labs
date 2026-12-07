@@ -12857,6 +12857,35 @@ describe("CfHarnessPromptLoop web_fetch results", () => {
   });
 });
 
+test("delegate_task refuses images for a subagent profile other than image-review", async () => {
+  const loop = new CfHarnessPromptLoop({
+    engine: new CfHarnessEngine({
+      sandboxRuntime: new FakeSandboxRuntime(),
+      runId: "run-images-to-default",
+      model: "gpt-test",
+    }),
+    allowedSubagentProfiles: ["default"],
+    modelClient: scriptedModelClient([
+      toolCallsTurn([["delegate_task", {
+        profile: "default",
+        goal: "Describe the picture.",
+        imageOutputIds: ["run-images-to-default:view_image:1"],
+      }]]),
+    ]),
+  });
+
+  const result = await loop.runPrompt({
+    prompt: "Describe it.",
+    promptSlotBinding: directPromptSlotBinding,
+  });
+
+  expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+    reason: "invalid-argument",
+    field: "imageOutputIds",
+    expected: "images are accepted only for image-review",
+  });
+});
+
 test("image-review returns prose with only the author's previously observed frames", async () => {
   const workspace = await Deno.realPath(await Deno.makeTempDir());
   try {

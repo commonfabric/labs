@@ -459,13 +459,13 @@ export const createWebFetchTool = <
       // What a fetch returns comes under the caveats of a web page, so a run
       // whose read ceiling and observation policy do not admit them asks the
       // network nothing.
-      if (
-        !cfcObservationFitsBound(
-          webFetchCaveatLabel([input.url]).confidentiality ?? [],
+      const admits = (urls: readonly [string, ...string[]]) =>
+        cfcObservationFitsBound(
+          webFetchCaveatLabel(urls).confidentiality ?? [],
           context.cfcReadMaxConfidentiality,
           context,
-        )
-      ) {
+        );
+      if (!admits([input.url])) {
         return webFetchError({
           outputId,
           url: input.url,
@@ -538,6 +538,7 @@ export const createWebFetchTool = <
             environment,
             signal: controller.signal,
             redirects,
+            admits,
           });
           finalUrl = fetchResult.finalUrl;
           if (!fetchResult.ok) {
@@ -1427,6 +1428,12 @@ interface FetchWithRedirectsOptions {
 
   /** Each redirect followed is added here as it is followed. */
   redirects: WebFetchRedirect[];
+
+  /**
+   * Whether the run may read what the addresses in `urls` answer, asked of
+   * every address before a request is sent to it.
+   */
+  admits: (urls: readonly [string, ...string[]]) => boolean;
 }
 
 type FetchWithRedirectsResult =
@@ -1437,7 +1444,7 @@ type FetchWithRedirectsResult =
   }
   | {
     ok: false;
-    code: "blocked_url" | "too_many_redirects";
+    code: "blocked_url" | "too_many_redirects" | "not_admitted";
     message: string;
     finalUrl?: string;
   };
@@ -1498,6 +1505,21 @@ const fetchWithRedirects = async (
           ? "blocked_url"
           : validation.code,
         message: `web_fetch redirect target denied: ${validation.message}`,
+        finalUrl: currentUrl,
+      };
+    }
+    if (
+      !options.admits([
+        options.url,
+        ...redirects.map((hop) => hop.location),
+        validation.url,
+      ])
+    ) {
+      return {
+        ok: false,
+        code: "not_admitted",
+        message:
+          "this run's read ceiling does not admit what the redirect's target writes, so web_fetch did not follow it",
         finalUrl: currentUrl,
       };
     }
