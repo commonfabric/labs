@@ -10,6 +10,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
+  carries the mount a DOM event came from through to `navigateTo`'s callback,
+  so that when several documents share one runtime, a navigation reaches the
+  document whose button was clicked instead of the one that started the
+  runtime.
 - [What patterns and agents are made of, in the spec's terms](spec-surface-alignment.md)
   maps the runtime onto the CFC specification's abstract surface (§14.2.2):
   labeled values, references, node contexts, trusted and untrusted transitions
