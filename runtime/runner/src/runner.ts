@@ -340,6 +340,7 @@ import {
   type TrustSnapshot,
 } from "./cfc/types.ts";
 import {
+  MODULE_SUCCESSION_MOVES,
   MODULE_SUCCESSION_RULES,
   type ModuleDelegationMap,
   prepareSourceClosureVerification,
@@ -2349,10 +2350,19 @@ export interface PieceSourceDelegations {
    * which `edges` hold every earlier source update of the piece re-derived:
    * the revision of the runtime whose source update wrote the member, carried
    * unchanged by any other transition. Absent where no source update by a
-   * runtime that records it has written the member since, so the next one
-   * re-derives them (`succession-replay.ts`).
+   * runtime that records it has written the member since, or where the one
+   * that did lacked a closure the replay needed, so the next one re-derives
+   * them (`succession-replay.ts`).
    */
   successionRules?: number;
+
+  /**
+   * How many pattern moves the table of that runtime recorded
+   * (`MODULE_SUCCESSION_MOVES`), written and carried with `successionRules`.
+   * A runtime whose table records more re-derives the earlier source updates
+   * again.
+   */
+  successionMoves?: number;
 }
 
 export interface PieceSourceSnapshot {
@@ -18832,6 +18842,7 @@ export function getPieceSourceRecord(
     return emptyPieceSourceRecord(position, transitions);
   }
   const rules = raw?.successionRules;
+  const moves = raw?.successionMoves;
   return {
     delegations,
     edges,
@@ -18839,6 +18850,9 @@ export function getPieceSourceRecord(
     ...(transitions.length === 0 ? {} : { transitions }),
     ...(Number.isSafeInteger(rules) && (rules as number) > 0
       ? { successionRules: rules as number }
+      : {}),
+    ...(Number.isSafeInteger(moves) && (moves as number) >= 0
+      ? { successionMoves: moves as number }
       : {}),
   };
 }
@@ -19504,7 +19518,11 @@ export function applyPieceSourceTransition(
   // are and closes the next pattern's modules over them, on this trusted
   // path: a module the next pattern keeps or brings back gets what the
   // piece's history granted it, and a new module gets nothing.
-  let next: { delegations: ModuleDelegationMap; edges: StampedEdges };
+  let next: {
+    delegations: ModuleDelegationMap;
+    edges: StampedEdges;
+    rederived?: boolean;
+  };
   if (options.sourceUpdate !== undefined) {
     // A backstop: every transition appends a revision, so the snapshot check
     // above refuses one that came between preparing and here. This refuses a
@@ -19538,22 +19556,33 @@ export function applyPieceSourceTransition(
     };
   }
   // A source update re-derived the piece's earlier ones under this runtime's
-  // rules unless the member said a later revision had, and derived its own
-  // under them, so it records this runtime's revision either way. Any other
-  // transition derives nothing.
-  const successionRules = options.sourceUpdate !== undefined
-    ? MODULE_SUCCESSION_RULES
-    : recorded.successionRules;
+  // rules and table of moves, unless the member said they already had been,
+  // and derived its own under them, so it records this runtime's rules and
+  // moves, unless a closure it needed was not at hand. Any other transition
+  // derives nothing, and carries what the member records.
+  const succession = next.rederived === true
+    ? {
+      successionRules: MODULE_SUCCESSION_RULES,
+      successionMoves: MODULE_SUCCESSION_MOVES,
+    }
+    : {
+      ...(recorded.successionRules === undefined
+        ? {}
+        : { successionRules: recorded.successionRules }),
+      ...(recorded.successionMoves === undefined
+        ? {}
+        : { successionMoves: recorded.successionMoves }),
+    };
   candidate.setMetaRaw(
     "pieceSourceDelegations",
     next.delegations.size === 0 && next.edges.size === 0 &&
-      successionRules === undefined
+      Object.keys(succession).length === 0
       ? undefined
       : {
         identity: nextPattern.identity,
         delegations: pieceSourceDelegationList(next.delegations),
         edges: pieceSourceStampedEdgeList(next.edges),
-        ...(successionRules === undefined ? {} : { successionRules }),
+        ...succession,
       },
     rawMetaWriteAuthorization,
   );

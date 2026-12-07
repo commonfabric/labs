@@ -123,7 +123,7 @@ describe("succession-replay", () => {
     const transition = { previous: "e0", next: "e1", position: 2 };
 
     it("adds each module's edge to the one it succeeds, at the transition's position, where the next entry's document lists the previous entry", async () => {
-      const replayed = await replaySuccession(
+      const { edges: replayed } = await replaySuccession(
         new Map(),
         [transition],
         loader(closures(["e0"])),
@@ -133,7 +133,7 @@ describe("succession-replay", () => {
     });
 
     it("adds nothing for a transition whose next entry's document does not list the previous entry, before the span the record's stamps cover", async () => {
-      const replayed = await replaySuccession(
+      const { edges: replayed } = await replaySuccession(
         new Map(),
         [transition],
         loader(closures()),
@@ -156,7 +156,7 @@ describe("succession-replay", () => {
         },
       });
 
-      const replayed = await replaySuccession(
+      const { edges: replayed } = await replaySuccession(
         recorded,
         [transition, { previous: "e1", next: "e2", position: 3 }],
         load,
@@ -167,18 +167,33 @@ describe("succession-replay", () => {
       expect(load.loads).toEqual(["e0", "e1"]);
     });
 
-    it("adds nothing for a transition either of whose closures does not load", async () => {
+    it("adds nothing for a transition either of whose closures does not load, and reports the replay incomplete", async () => {
       const replayed = await replaySuccession(
         new Map(),
         [transition],
         loader({ e1: closures(["e0"]).e1 }),
       );
 
-      expect(listed(replayed)).toEqual([]);
+      expect(listed(replayed.edges)).toEqual([]);
+      expect(replayed.complete).toBe(false);
+    });
+
+    it("reports the replay complete where every transition the record does not rule out loaded, though one it rules out would not", async () => {
+      // `e2`'s closure is missing, and the transition into it recorded no
+      // entry edge within the record's span, so it is never loaded.
+
+      const replayed = await replaySuccession(
+        stamped([["e1", "e0", 2]]),
+        [transition, { previous: "e1", next: "e2", position: 3 }],
+        loader(closures(["e0"])),
+      );
+
+      expect(listed(replayed.edges)).toEqual(["e1<-e0@2", "w1<-w0@2"]);
+      expect(replayed.complete).toBe(true);
     });
 
     it("matches a module across a move the table of moved pattern keys records", async () => {
-      const replayed = await replaySuccession(
+      const { edges: replayed } = await replaySuccession(
         new Map(),
         [transition],
         loader({
@@ -202,7 +217,7 @@ describe("succession-replay", () => {
       const recorded = stamped([["x1", "x0", 1], ["e1", "e0", 2]]);
       const before = listed(recorded);
 
-      const replayed = await replaySuccession(
+      const { edges: replayed } = await replaySuccession(
         recorded,
         [transition],
         loader(closures()),

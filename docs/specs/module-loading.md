@@ -677,7 +677,7 @@ reads the piece's data and would label every document it wrote with that data's
 flow label. It records what it grants in the piece's `pieceSourceDelegations`
 meta member instead, which names the pattern it is for and which every source
 transition writes for the next pattern (see
-[piece-source-lifecycle.md](piece-source-lifecycle.md)). The member has three
+[piece-source-lifecycle.md](piece-source-lifecycle.md)). The member has four
 fields. `edges` holds every delegation edge the piece's history recorded, each
 with every position in the piece's source history at which a transition recorded
 it, a derivation or a terminal entry; nothing is removed from it. `delegations`
@@ -685,12 +685,15 @@ holds, for each module of the named pattern's closure, every predecessor it
 reaches over `edges` along a path whose positions do not increase, so a module
 takes what its predecessor held when the module was granted it, and nothing the
 predecessor was granted later. `successionRules` names the revision of the
-matching rules (`MODULE_SUCCESSION_RULES` in `cell-cache.ts`) under which
-`edges` hold the piece's earlier source updates re-derived: a source update
-writes its runtime's revision, and any other transition carries the member's.
-When the update is prepared by a runtime whose revision is later than the
-member's, or the member names none, it first re-derives each earlier transition
-that the record shows was a source update, adding each successor's edge to the
+matching rules (`MODULE_SUCCESSION_RULES` in `cell-cache.ts`), and
+`successionMoves` how many moves the table of moved pattern keys recorded
+(`MODULE_SUCCESSION_MOVES`), under which `edges` hold the piece's earlier source
+updates re-derived: a source update writes its runtime's two, any other
+transition carries the member's, and so does a source update when a closure its
+re-derivation needed did not load. When the update is prepared by a runtime
+whose revision is later than the member's, whose table records more moves, or
+whose member names neither, it first re-derives each earlier transition that
+the record shows was a source update, adding each successor's edge to the
 module it succeeds, as this runtime matches them, at the position that
 transition recorded at (`succession-replay.ts`). A source update always matches
 the two entry modules, so the evidence is the edge between them at that

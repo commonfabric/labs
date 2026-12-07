@@ -19,6 +19,7 @@ import {
 import {
   loadCompiledClosure,
   loadVerifiedSourceClosure,
+  MODULE_SUCCESSION_MOVES,
   MODULE_SUCCESSION_RULES,
   setCompileCacheRuntimeVersionForTesting,
   sourceDocKey,
@@ -523,6 +524,7 @@ export default pattern<{seed?: ${seedType}}>(() => {
             }[];
           }[];
           successionRules?: number;
+          successionMoves?: number;
         }
         | undefined;
 
@@ -1684,11 +1686,12 @@ export default pattern<{seed?: ${seedType}}>(() => {
 
     describe("after an update whose record holds the entry's edge and not the writer's", () => {
       // v0 to v1 changes the writer, and its staging never lands. The member
-      // is then put back holding only the entry's edge, without succession
-      // rules, as a runtime whose matcher missed the writer leaves it, so the
-      // piece's record is the only place the transition is evidenced.
+      // is then put back holding only the entry's edge, with the succession
+      // rules and move count `succession` gives, none by default, as a
+      // runtime whose matcher missed the writer leaves it, so the piece's
+      // record is the only place the transition is evidenced.
       const updateLosingTheWriter = async (
-        successionRules?: number,
+        succession: { successionRules?: number; successionMoves?: number } = {},
       ): Promise<Piece> => {
         const piece = await pieces.create(splitWriterProgram("w0", "e0"), {
           input: {},
@@ -1707,9 +1710,26 @@ export default pattern<{seed?: ${seedType}}>(() => {
             identity === e1
           ),
           edges: left.edges.filter(({ identity }) => identity === e1),
-          ...(successionRules === undefined ? {} : { successionRules }),
+          ...succession,
         });
         return piece;
+      };
+
+      // Throws when `on` is asked for `identity`'s source document, where a
+      // replica that cannot reach the space fails the sync that loads it; the
+      // replay's load takes either failure the same way.
+      const failSourceLoad = (on: Runtime, identity: string) => {
+        const getCell = on.getCell.bind(on);
+        return stub(
+          on,
+          "getCell",
+          ((...args: Parameters<typeof getCell>) => {
+            if (args[1] === sourceDocKey(identity)) {
+              throw new Error("injected source load failure");
+            }
+            return getCell(...args);
+          }) as typeof on.getCell,
+        );
       };
 
       it("authorizes the next successor's writes through the writer's predecessor, which the next update re-derives", async () => {
@@ -1721,8 +1741,31 @@ export default pattern<{seed?: ${seedType}}>(() => {
           await runtime.patternManager.flushCompileCacheWrites();
           await pieces.synced();
 
-          expect(recordedMember(piece)?.successionRules).toBe(
-            MODULE_SUCCESSION_RULES,
+          expect(recordedMember(piece)).toMatchObject({
+            successionRules: MODULE_SUCCESSION_RULES,
+            successionMoves: MODULE_SUCCESSION_MOVES,
+          });
+          const observed = await freshPieces.get(piece.id, true);
+          expect(await invokeSetName(observed, "b")).toBe("w2:b");
+        } finally {
+          await fresh.dispose({ closeStorage: false });
+        }
+      });
+
+      it("authorizes the next successor's writes through the writer's predecessor when the member records fewer pattern moves than this runtime's table", async () => {
+        const { on: fresh, controller: freshPieces } = await freshController();
+        try {
+          const piece = await updateLosingTheWriter({
+            successionRules: MODULE_SUCCESSION_RULES,
+            successionMoves: MODULE_SUCCESSION_MOVES - 1,
+          });
+
+          await piece.setPattern(splitWriterProgram("w2", "e2"));
+          await runtime.patternManager.flushCompileCacheWrites();
+          await pieces.synced();
+
+          expect(recordedMember(piece)?.successionMoves).toBe(
+            MODULE_SUCCESSION_MOVES,
           );
           const observed = await freshPieces.get(piece.id, true);
           expect(await invokeSetName(observed, "b")).toBe("w2:b");
@@ -1731,10 +1774,40 @@ export default pattern<{seed?: ${seedType}}>(() => {
         }
       });
 
-      it("refuses the next successor's writes when the member says its edges were re-derived under this runtime's succession rules", async () => {
+      it("re-derives at the update after one whose replay could not load the earlier closure, and records succession rules only then", async () => {
         const { on: fresh, controller: freshPieces } = await freshController();
         try {
-          const piece = await updateLosingTheWriter(MODULE_SUCCESSION_RULES);
+          const piece = await updateLosingTheWriter();
+          // The only edge left names v0's entry as v1's predecessor.
+          const e0 = recordedMember(piece)!.edges[0].predecessors[0].identity;
+          {
+            using _noClosure = failSourceLoad(runtime, e0);
+            await piece.setPattern(splitWriterProgram("w2", "e2"));
+          }
+          expect(recordedMember(piece)?.successionRules).toBeUndefined();
+
+          await piece.setPattern(splitWriterProgram("w3", "e3"));
+          await runtime.patternManager.flushCompileCacheWrites();
+          await pieces.synced();
+
+          expect(recordedMember(piece)).toMatchObject({
+            successionRules: MODULE_SUCCESSION_RULES,
+            successionMoves: MODULE_SUCCESSION_MOVES,
+          });
+          const observed = await freshPieces.get(piece.id, true);
+          expect(await invokeSetName(observed, "b")).toBe("w3:b");
+        } finally {
+          await fresh.dispose({ closeStorage: false });
+        }
+      });
+
+      it("refuses the next successor's writes when the member says its edges were re-derived under this runtime's succession rules and moves", async () => {
+        const { on: fresh, controller: freshPieces } = await freshController();
+        try {
+          const piece = await updateLosingTheWriter({
+            successionRules: MODULE_SUCCESSION_RULES,
+            successionMoves: MODULE_SUCCESSION_MOVES,
+          });
 
           await piece.setPattern(splitWriterProgram("w2", "e2"));
           await runtime.patternManager.flushCompileCacheWrites();
@@ -1769,14 +1842,16 @@ export default pattern<{seed?: ${seedType}}>(() => {
       }
     });
 
-    it("records this runtime's succession rules with a source update, and keeps them across a transition that is no source update", async () => {
+    it("records this runtime's succession rules and moves with a source update, and keeps them across a transition that is no source update", async () => {
       const piece = await pieces.create(splitWriterProgram("w0", "e0"), {
         input: {},
       });
       await piece.setPattern(splitWriterProgram("w1", "e1"));
-      expect(recordedMember(piece)?.successionRules).toBe(
-        MODULE_SUCCESSION_RULES,
-      );
+      const succession = {
+        successionRules: MODULE_SUCCESSION_RULES,
+        successionMoves: MODULE_SUCCESSION_MOVES,
+      };
+      expect(recordedMember(piece)).toMatchObject(succession);
 
       await moveWithoutUpdate(piece, splitWriterProgram("w2", "e2"));
 
@@ -1784,7 +1859,7 @@ export default pattern<{seed?: ${seedType}}>(() => {
       expect(member?.identity).toBe(
         getPatternIdentityRef(piece.getCell())!.identity,
       );
-      expect(member?.successionRules).toBe(MODULE_SUCCESSION_RULES);
+      expect(member).toMatchObject(succession);
     });
 
     it("keeps the recorded grant of a module two updates leave unchanged", async () => {

@@ -1157,16 +1157,21 @@ before the transaction opens, so the transaction is pinned to the closed set;
 the transition is refused as a source that moved if the member has changed
 since. Before it composes, a source update whose runtime's succession rules
 (`MODULE_SUCCESSION_RULES` in `cell-cache.ts`) are later than the revision the
-member's `successionRules` names, or whose member names none, re-derives each
+member's `successionRules` names, whose table of moved pattern keys records more
+moves (`MODULE_SUCCESSION_MOVES`) than its `successionMoves`, or whose member
+names neither, re-derives each
 earlier transition of the piece that the record shows was a source update, and
 adds each successor's edge to the module it succeeds, as this runtime matches
 them, at the position that transition recorded at (`replaySuccession` in
-`succession-replay.ts`); the update then writes its runtime's revision. The
+`succession-replay.ts`); the update then writes its runtime's revision and move
+count, unless a closure the re-derivation needed did not load, when it carries
+the member's, so the next source update re-derives again. The
 evidence that a transition was a source update is the edge between its two
 entry modules at its position, which every source update records, or, before
 the earliest position the edges hold, the next entry's source document listing
 the previous entry, which its staging writes. Any other transition carries
-`edges` and `successionRules` and closes the next pattern's modules over them,
+`edges`, `successionRules`, and `successionMoves` and closes the next pattern's
+modules over them,
 so a module the next pattern keeps or brings back keeps its grant and a new
 module gets none. Once a source update's transition commits, the
 runtime registers its delegations and stages them on the successor's source and
