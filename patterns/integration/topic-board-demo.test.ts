@@ -47,11 +47,12 @@
  * records than this journey sent.
  *
  * Some of what the journey navigates by is rendered copy rather than behavior:
- * the `Referenced by` heading, the `Send` button's text, the one `cf-textarea`
- * a topic page carries, and the profile wish's `#wish-profile-name-input` and
- * `CreateProfile` action. The computation work touches none of them, so a
- * failure naming one is a copy or markup change in Topics or in the wish —
- * move the anchor, rather than reading it as a regression in what this shows.
+ * the `Referenced by` heading, the `Send` button's text, the composer's
+ * `topic-comment-draft` field id, and the profile wish's
+ * `#wish-profile-name-input` and `CreateProfile` action. The computation work
+ * touches none of them, so a failure naming one is a copy or markup change in
+ * Topics or in the wish — move the anchor, rather than reading it as a
+ * regression in what this shows.
  */
 
 import { Identity } from "@commonfabric/identity";
@@ -68,9 +69,9 @@ import { expect } from "@std/expect";
 import {
   clickTrustedAction,
   fillCfInput,
-  fillCfTextarea,
   logStepTimings,
   StepTimer,
+  waitForDisabled,
   waitForRuntimeIdle,
   waitForSettledText,
 } from "./cfc-browser-helpers.ts";
@@ -135,11 +136,10 @@ const VIEWER = "Robin";
 const COMMENT = "Followed the backlink here from the topic this one cites.";
 
 /**
- * The thread's composer. `patterns/apps/topics/topic.tsx` authors exactly
- * one `cf-textarea`, the Thread card's, so its element type names it without
- * reaching for the structure around it.
+ * The thread composer's field. `patterns/apps/topics/topic.tsx` gives it this
+ * id, which reaches the `<textarea>` inside its `cf-submit-input`.
  */
-const COMMENT_DRAFT = "cf-textarea";
+const COMMENT_DRAFT = "#topic-comment-draft";
 
 /**
  * One rendered comment. `topic.tsx` puts `data-comment-row` on each row of the
@@ -259,7 +259,14 @@ describe("Topics board demo", () => {
     await waitForSettledText(page, "body", topicTitle(CITING));
 
     await timeline.run("Adding a comment to the thread", async () => {
-      await fillCfTextarea(page, COMMENT_DRAFT, COMMENT);
+      // As a person does it: keys typed into the field, then a click on Send
+      // straight away. The click carries the text it sends, so nothing waits
+      // for the field's own writes to land first.
+      await waitForDisabled(page, COMMENT_DRAFT, false);
+      const draft = await page.waitForSelector(COMMENT_DRAFT, {
+        strategy: "pierce",
+      });
+      await draft.type(COMMENT);
       await clickButtonWithExactText(page, "Send");
       // The thread's own rows, because "the thread shows it" is the claim.
       // Against `body` this would pass on the text being anywhere on the page,
