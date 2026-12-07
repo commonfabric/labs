@@ -30,7 +30,11 @@ import type { Database } from "@db/sqlite";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { libraryPath, librarySource } from "./column-origin.ts";
+import {
+  libraryPath,
+  type LibrarySource,
+  librarySource,
+} from "./column-origin.ts";
 
 /** How many connections a record holds by default. */
 export const DEFAULT_CONNECTION_LEDGER_SLOTS = 64;
@@ -75,10 +79,16 @@ export class ConnectionLedger {
    * Writes `database`'s handle into a free slot, and returns the function
    * that clears it, which the caller calls just before closing `database`,
    * and which clears nothing after its first call. Returns `undefined`,
-   * recording nothing, when every slot is taken.
+   * recording nothing, when every slot is taken, and throws for a closed
+   * `database`.
    */
   record(database: Database): (() => void) | undefined {
-    const handle = handleValue(database.unsafeHandle);
+    // A closed connection keeps its handle's address, which names freed
+    // memory once it is closed.
+    if (!database.open) {
+      throw new Error("a closed SQLite connection cannot be recorded");
+    }
+    const handle = BigInt(Deno.UnsafePointer.value(database.unsafeHandle));
     for (let slot = 0; slot < this.#slots.length; slot++) {
       if (Atomics.compareExchange(this.#slots, slot, 0n, handle) === 0n) {
         // Clears once: a second call could otherwise clear the record of a
@@ -129,14 +139,16 @@ export type LeftConnections =
  * statements each still holds, then closes it. Call it only once every thread
  * that records into `ledger` has ended (the module's doc comment says why).
  * Returns how many it closed, or why it could close none: the symbols it
- * calls bind against the libsqlite3 image `@db/sqlite` loaded, and a process
- * whose image cannot be found again leaves the connections open.
+ * calls bind against the libsqlite3 file `source` names, which is the one
+ * `@db/sqlite` loaded unless a test names another, and a process whose file
+ * cannot be found or bound again leaves the connections open and recorded.
  */
 export async function closeLeftConnections(
   ledger: ConnectionLedger,
+  source: LibrarySource = librarySource(),
 ): Promise<LeftConnections> {
   if (ledger.handles.length === 0) return { closed: 0 };
-  const bound = await bindCloseSymbols();
+  const bound = await bindCloseSymbols(source);
   if ("problem" in bound) return { closed: 0, problem: bound.problem };
   const { symbols } = bound.lib;
   let closed = 0;
@@ -155,15 +167,6 @@ export async function closeLeftConnections(
   return { closed };
 }
 
-/** The handle's address as a slot holds it, never `0n` for an open handle. */
-function handleValue(handle: Deno.PointerValue): bigint {
-  const value = BigInt(Deno.UnsafePointer.value(handle));
-  if (value === 0n) {
-    throw new Error("a closed SQLite connection cannot be recorded");
-  }
-  return value;
-}
-
 const CLOSE_SYMBOLS = {
   sqlite3_next_stmt: { parameters: ["pointer", "pointer"], result: "pointer" },
   sqlite3_finalize: { parameters: ["pointer"], result: "i32" },
@@ -172,19 +175,24 @@ const CLOSE_SYMBOLS = {
 
 type CloseLibrary = Deno.DynamicLibrary<typeof CLOSE_SYMBOLS>;
 
-let closeBinding:
-  | Promise<{ lib: CloseLibrary } | { problem: string }>
-  | undefined;
+/** The bindings of this thread, by the source they bind against. */
+const closeBindings = new Map<
+  string,
+  Promise<{ lib: CloseLibrary } | { problem: string }>
+>();
 
 /**
  * Helper for {@link closeLeftConnections}, which binds the symbols it calls
- * against the file `@db/sqlite` loaded, once per thread.
+ * against the file `source` names, once per thread and source.
  */
-function bindCloseSymbols(): Promise<
-  { lib: CloseLibrary } | { problem: string }
-> {
-  closeBinding ??= (async () => {
-    const found = await libraryPath(librarySource());
+function bindCloseSymbols(
+  source: LibrarySource,
+): Promise<{ lib: CloseLibrary } | { problem: string }> {
+  const key = source.kind === "path" ? `path:${source.path}` : source.kind;
+  let binding = closeBindings.get(key);
+  if (binding !== undefined) return binding;
+  binding = (async () => {
+    const found = await libraryPath(source);
     if ("problem" in found) return found;
     try {
       return { lib: Deno.dlopen(found.path, CLOSE_SYMBOLS) };
@@ -195,5 +203,6 @@ function bindCloseSymbols(): Promise<
       };
     }
   })();
-  return closeBinding;
+  closeBindings.set(key, binding);
+  return binding;
 }

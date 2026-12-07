@@ -110,6 +110,49 @@ describe("connection-ledger", () => {
       expect(await closeLeftConnections(ledger)).toEqual({ closed: 0 });
       expect(checkpointBusy()).toBe(false);
     });
+
+    describe("with a libsqlite3 it cannot bind", () => {
+      // A connection of this thread stands in for one a worker left open;
+      // nothing is closed, so the test closes it.
+
+      let database: Database;
+
+      beforeEach(() => {
+        database = new Database(":memory:");
+        ledger.record(database);
+      });
+
+      afterEach(() => {
+        database.close();
+      });
+
+      it("reports why for a source whose path it cannot derive, and keeps the record", async () => {
+        const left = await closeLeftConnections(ledger, { kind: "local" });
+
+        expect(left).toEqual({
+          closed: 0,
+          problem: expect.stringContaining("DENO_SQLITE_LOCAL=1"),
+        });
+        expect(ledger.handles).toHaveLength(1);
+      });
+
+      it("reports why for a file that cannot be opened, on every call, and keeps the record", async () => {
+        const path = `${directory}/missing-libsqlite3`;
+
+        const left = await closeLeftConnections(ledger, { kind: "path", path });
+
+        expect(left).toEqual({
+          closed: 0,
+          problem: expect.stringContaining(
+            `$DENO_SQLITE_PATH names ${path}, whose connection symbols could ` +
+              "not be bound",
+          ),
+        });
+        expect(await closeLeftConnections(ledger, { kind: "path", path }))
+          .toEqual(left);
+        expect(ledger.handles).toHaveLength(1);
+      });
+    });
   });
 
   describe("ConnectionLedger", () => {
@@ -133,10 +176,44 @@ describe("connection-ledger", () => {
       }
     });
 
+    it("clears nothing from a second call of the function `record()` returned", () => {
+      const single = ConnectionLedger.create(1);
+      const first = new Database(":memory:");
+      const second = new Database(":memory:");
+      try {
+        const unrecordFirst = single.record(first)!;
+        unrecordFirst();
+        single.record(second);
+
+        unrecordFirst();
+
+        expect(single.handles).toEqual([
+          BigInt(Deno.UnsafePointer.value(second.unsafeHandle)),
+        ]);
+      } finally {
+        first.close();
+        second.close();
+      }
+    });
+
+    it("refuses to record a closed connection", () => {
+      const database = new Database(":memory:");
+      database.close();
+
+      expect(() => ledger.record(database)).toThrow(
+        "a closed SQLite connection cannot be recorded",
+      );
+    });
+
     it("refuses a buffer that does not hold whole slots", () => {
       expect(() => new ConnectionLedger(new SharedArrayBuffer(12))).toThrow(
         RangeError,
       );
+    });
+
+    it("refuses a slot count that is not a positive whole number", () => {
+      expect(() => ConnectionLedger.create(0)).toThrow(RangeError);
+      expect(() => ConnectionLedger.create(1.5)).toThrow(RangeError);
     });
   });
 
@@ -152,6 +229,35 @@ describe("connection-ledger", () => {
       ]);
 
       Engine.close(engine);
+
+      expect(ledger.handles).toEqual([]);
+    });
+
+    it("opens without recording its connection when the ledger is full", async () => {
+      const full = ConnectionLedger.create(1);
+      const holder = new Database(":memory:");
+      try {
+        full.record(holder);
+
+        const engine = await Engine.open({
+          url: store,
+          connectionLedger: full,
+        });
+        Engine.close(engine);
+
+        expect(full.handles).toEqual([
+          BigInt(Deno.UnsafePointer.value(holder.unsafeHandle)),
+        ]);
+      } finally {
+        holder.close();
+      }
+    });
+
+    it("clears its record when opening the store fails", async () => {
+      await Deno.writeTextFile(store, "not a SQLite database ".repeat(64));
+
+      await expect(Engine.open({ url: store, connectionLedger: ledger }))
+        .rejects.toThrow();
 
       expect(ledger.handles).toEqual([]);
     });
