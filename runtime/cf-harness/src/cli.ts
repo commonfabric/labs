@@ -268,6 +268,7 @@ const CLI_STRING_FLAGS = [
   "structured-result-schema",
   "structured-result-schema-file",
   "run-manifest",
+  "web-fetch-record",
   "cfc-enforcement-mode",
   "sandbox-runtime",
   "sandbox-rootfs",
@@ -751,6 +752,9 @@ Options:
   --structured-result-schema <j> JSON Schema for --structured-result-path
   --structured-result-schema-file <p> JSON Schema file for --structured-result-path
   --run-manifest <path>         Optional Loom run manifest JSON path
+  --web-fetch-record <path>     File to append a JSON line to for each picture
+                                web_fetch saves; outside the workspace and
+                                every mount
   --browser-access-lease-id <id> Browser Access lease id for browser subagents
   --browser-access-cdp-url <url> Local CDP origin for the Browser Access lease
   --browser-access-owner <name>  Optional owner label for the Browser Access lease
@@ -2126,6 +2130,9 @@ export const parseCfHarnessCliArgs = async (
   const fabricMount = rawFabricMount !== undefined
     ? resolve(cwd, rawFabricMount)
     : undefined;
+  const webFetchRecordPath = typeof args["web-fetch-record"] === "string"
+    ? resolve(cwd, args["web-fetch-record"])
+    : undefined;
   const fabricSession = resolveHarnessFabricSessionConfig(args, env, cwd);
   const rawSpaceDb = typeof args["space-db"] === "string"
     ? args["space-db"].trim()
@@ -2369,6 +2376,7 @@ export const parseCfHarnessCliArgs = async (
     ...(loomAuthoring !== undefined ? { loomAuthoring } : {}),
     ...(loomRetrieval !== undefined ? { loomRetrieval } : {}),
     ...(loomCommands !== undefined ? { loomCommands } : {}),
+    ...(webFetchRecordPath !== undefined ? { webFetchRecordPath } : {}),
     ...(patternIndex !== undefined ? { patternIndex } : {}),
     ...(skillsSh !== undefined ? { skillsSh } : {}),
     hostMounts,

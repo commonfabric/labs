@@ -133,7 +133,7 @@ test("DenoProcessRunner throws the reason of a signal that stopped a process its
   const running = runner.run({
     command: "/bin/sh",
     args: ["-c", "exec sleep 60"],
-    stdinText: "x".repeat(4 * 1024 * 1024),
+    stdin: "x".repeat(4 * 1024 * 1024),
     signal: stop.signal,
   });
   stop.abort(new Error("stopped by its caller"));
@@ -150,9 +150,23 @@ test("DenoProcessRunner throws the write's failure when a process ends without r
     runner.run({
       command: "/bin/sh",
       args: ["-c", "exit 0"],
-      stdinText: "x".repeat(4 * 1024 * 1024),
+      stdin: "x".repeat(4 * 1024 * 1024),
     })
   );
+});
+
+test("DenoProcessRunner writes bytes given on stdin unchanged, and text as UTF-8", async () => {
+  const runner = new DenoProcessRunner();
+  const hexOf = async (stdin: string | Uint8Array) =>
+    (await runner.run({
+      command: "/bin/sh",
+      args: ["-c", "od -An -tx1 | tr -d ' \\n'"],
+      stdin,
+    })).stdout;
+
+  // Bytes that are not UTF-8 reach the process as they are.
+  expect(await hexOf(new Uint8Array([0x89, 0x00, 0xff]))).toBe("8900ff");
+  expect(await hexOf("é")).toBe("c3a9");
 });
 
 test("DenoProcessRunner refuses, running nothing, a run whose signal has already aborted", async () => {

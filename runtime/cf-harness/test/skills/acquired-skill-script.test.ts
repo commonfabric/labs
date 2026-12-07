@@ -247,7 +247,7 @@ describe("run_skill_script on an acquired skill's script", () => {
     expect(output.stdout).toBe("acquired\n");
     expect(output.sandboxResourcePath).toBe(`${SANDBOX_ROOT}/${SCRIPT_PATH}`);
     expect(sandbox.calls.length).toBe(1);
-    expect(sandbox.calls[0]?.stdinText).toBe(SCRIPT_TEXT);
+    expect(sandbox.calls[0]?.stdin).toBe(SCRIPT_TEXT);
     expect(sandbox.calls[0]?.env).toEqual({
       CF_HARNESS_RUN_ID: "run-1",
       SKILL_NAME: PIN,

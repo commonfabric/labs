@@ -225,6 +225,7 @@ import {
   browsingHoldsMaterialRisk,
   browsingHoldsReleasedValue,
 } from "./cfc-browsing.ts";
+import { webFetchCaveatLabel } from "./cfc-web-fetch.ts";
 import {
   type BrowsingAgentOutcome,
   type BrowsingAgentSpec,
@@ -329,6 +330,7 @@ import {
 import { isViewImageToolSuccessOutput } from "./tools/view-image.ts";
 import {
   toModelFacingWebFetchOutput,
+  webFetchOutputUrls,
   type WebFetchToolOutput,
 } from "./tools/web-fetch.ts";
 
@@ -339,6 +341,12 @@ const BASH_CWD_MARKER_PREFIX = "__CF_HARNESS_CWD__";
 export interface CreateHarnessPromptLoopOptions
   extends CreateHarnessEngineOptions, HarnessModelLimits {
   engine?: CfHarnessEngine;
+
+  /**
+   * Whether every call the run makes must be a read, as a subagent profile
+   * that says `readOnly` requires.
+   */
+  readOnly?: boolean;
   gatewayClient?: OpenAICompatibleGatewayClient;
   modelClient?: HarnessModelClient;
   apiKey?: string;
@@ -901,6 +909,7 @@ const summarizeToolInput = async (
         type: "cf-harness.tool-input-summary",
         toolId,
         ...(typeof input.url === "string" ? { url: input.url } : {}),
+        ...(input.savePicture === true ? { savePicture: true } : {}),
         ...(isSafeNonNegativeInteger(input.maxBytes)
           ? { maxBytes: input.maxBytes }
           : {}),
@@ -3299,6 +3308,7 @@ export class CfHarnessPromptLoop {
   readonly #nativeModelToolIds: readonly HarnessNativeModelToolId[];
   readonly #parentToolAllowanceMode: HarnessParentToolAllowance;
   readonly #allowedSubagentProfiles: ReadonlySet<HarnessSubagentProfile>;
+  readonly #readOnly: boolean;
   readonly #browserAccess?: HarnessBrowserAccessLease;
   readonly #cacheAffinityKey?: string;
   readonly #promptCacheMode?: "implicit" | "explicit";
@@ -3440,6 +3450,7 @@ export class CfHarnessPromptLoop {
     // release what the run holds, by its labels. Its only subagents are the
     // browsing agents, so it delegates to no other.
     const browsingRun = this.engine.browsing !== undefined;
+    this.#readOnly = options.readOnly === true;
     this.#allowedSubagentProfiles = new Set(
       browsingRun ? [] : options.allowedSubagentProfiles ??
         (options.allowedToolIds === undefined
@@ -5400,13 +5411,23 @@ export class CfHarnessPromptLoop {
       signal,
       sideEffectsAuthorized,
     );
-    const decision = evaluateToolPolicy(
-      this.engine.getRunState().cfcEnforcementMode,
-      tool.descriptor,
-      callEffectClass,
-      promptSlotBinding,
-      input,
-    );
+    const decision: ToolPolicyDecision =
+      this.#readOnly && callEffectClass !== "read"
+        ? {
+          allowed: false,
+          reasonCodes: ["subagent_profile_read_only"],
+          denial: makeObservationDenied("not-authorized", {
+            detail:
+              `${toolId} would ${callEffectClass} here, and this subagent's profile only reads`,
+          }),
+        }
+        : evaluateToolPolicy(
+          this.engine.getRunState().cfcEnforcementMode,
+          tool.descriptor,
+          callEffectClass,
+          promptSlotBinding,
+          input,
+        );
     let policyDecision: HarnessToolPolicyDecision = "allowed";
     const policyDecisionReasonCodes = [...decision.reasonCodes];
     let policyDecisionDetail: string | undefined;
@@ -6075,8 +6096,54 @@ export class CfHarnessPromptLoop {
       };
     }
     if (toolId === "web_fetch") {
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/120
+      // Whatever a fetch returns enters the model's context under the
+      // caveats of every origin the fetch asked, and only where the run's
+      // read ceiling and observation policy admit them.
+      const fetched = output as WebFetchToolOutput;
+      const label = webFetchCaveatLabel(webFetchOutputUrls(fetched));
+      const fabricSession = this.engine.config.fabricSession;
+      if (
+        !cfcObservationFitsBound(
+          label.confidentiality ?? [],
+          fabricSession?.cfcReadMaxConfidentiality,
+          fabricSession,
+        )
+      ) {
+        const detail =
+          "web_fetch result holds text a web page wrote, which this run's read ceiling does not admit";
+        const denial = makeObservationDenied("not-observable", {
+          detail,
+          handle: createOutputHandle(resultRef, "output"),
+        });
+        await writePolicyEvent({
+          severity: "denied",
+          mode,
+          toolId,
+          toolCallId,
+          detail,
+          observationDenied: denial,
+        });
+        return {
+          output: denial,
+          omissionRules: omissionRules(
+            createHarnessTranscriptOmissionRuleRecord(
+              "observation-denied",
+              resultRef,
+              [""],
+            ),
+          ),
+        };
+      }
       return {
-        output: toModelFacingWebFetchOutput(output as WebFetchToolOutput),
+        output: toModelFacingWebFetchOutput(fetched),
+        cfcModelContextObservations: [{
+          toolCallId,
+          toolId,
+          outputId: resultRef.outputId,
+          channels: ["output" as const],
+          label,
+        }],
         omissionRules: omissionRules(
           createHarnessTranscriptOmissionRuleRecord(
             "artifact-only",
@@ -6613,6 +6680,9 @@ export class CfHarnessPromptLoop {
         }
         : {}),
       workspaceHostPath: this.engine.workspaceHostPath,
+      ...(this.engine.config.webFetchRecordPath !== undefined
+        ? { webFetchRecordPath: this.engine.config.webFetchRecordPath }
+        : {}),
       processRunner: this.engine.hostProcessRunner,
       artifactRoot: this.engine.artifactStore?.artifactRoot,
       // The child ends in the same space the parent does, so its label
@@ -6863,6 +6933,7 @@ export class CfHarnessPromptLoop {
       engine: childEngine,
       modelClient: this.modelClient,
       cacheAffinityKey: childRunId,
+      ...(profileConfig.readOnly === true ? { readOnly: true } : {}),
       // Provider controls follow only a child that inherits the parent model.
       // A profile-overridden child keeps its model's own reasoning/cache
       // defaults, and a chat-routed override like web_search cannot honor the
@@ -7340,6 +7411,9 @@ export class CfHarnessPromptLoop {
         ? { sandboxRuntimeChoice: this.engine.sandboxRuntimeChoice }
         : {}),
       workspaceHostPath: this.engine.workspaceHostPath,
+      ...(this.engine.config.webFetchRecordPath !== undefined
+        ? { webFetchRecordPath: this.engine.config.webFetchRecordPath }
+        : {}),
       processRunner: this.engine.hostProcessRunner,
       artifactRoot: this.engine.artifactStore?.artifactRoot,
       model,

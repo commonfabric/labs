@@ -297,6 +297,9 @@ interface HarnessCommonConfig {
   /** Explicit host command endpoint; never inferred from a model input. */
   loomCommands?: HarnessLoomCommandsConfig;
 
+  /** Where the run records the pictures `web_fetch` saves, if anywhere. */
+  webFetchRecordPath?: string;
+
   patternIndex?: HarnessPatternIndexConfig;
   skillsSh?: HarnessSkillsShConfig;
   runManifest?: HarnessRunManifest;
@@ -378,6 +381,12 @@ export interface ResolveHarnessConfigOptions {
 
   /** Explicit host command endpoint; never inferred from a model input. */
   loomCommands?: HarnessLoomCommandsConfig;
+
+  /**
+   * A host file, outside the workspace and every sandbox mount, to which the
+   * run appends one JSON line for each picture `web_fetch` receives to save.
+   */
+  webFetchRecordPath?: string;
 
   patternIndex?: HarnessPatternIndexConfig;
   skillsSh?: HarnessSkillsShConfig;
@@ -859,6 +868,9 @@ export const resolveHarnessConfig = (
       : {}),
     ...(options.loomCommands !== undefined
       ? { loomCommands: structuredClone(options.loomCommands) }
+      : {}),
+    ...(options.webFetchRecordPath !== undefined
+      ? { webFetchRecordPath: options.webFetchRecordPath }
       : {}),
     ...(options.patternIndex !== undefined
       ? { patternIndex: options.patternIndex }

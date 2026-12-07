@@ -4,7 +4,7 @@ export interface ProcessRunRequest {
   cwd?: string;
   env?: Record<string, string>;
   clearEnv?: boolean;
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
   /**
    * Stops the process with SIGTERM when it aborts, as a timeout does; the
@@ -128,19 +128,23 @@ export class DenoProcessRunner implements ProcessRunner {
         cwd: request.cwd,
         env: request.env,
         clearEnv: request.clearEnv,
-        stdin: request.stdinText !== undefined ? "piped" : "null",
+        stdin: request.stdin !== undefined ? "piped" : "null",
         stdout: "piped",
         stderr: "piped",
         signal: controller.signal,
       }).spawn();
 
       const writeInput = async () => {
-        if (request.stdinText === undefined || child.stdin === null) {
+        if (request.stdin === undefined || child.stdin === null) {
           return;
         }
         const writer = child.stdin.getWriter();
         try {
-          await writer.write(textEncoder.encode(request.stdinText));
+          await writer.write(
+            typeof request.stdin === "string"
+              ? textEncoder.encode(request.stdin)
+              : request.stdin,
+          );
         } finally {
           await writer.close();
         }
