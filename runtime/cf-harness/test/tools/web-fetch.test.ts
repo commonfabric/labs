@@ -1504,6 +1504,7 @@ describe("web-fetch", () => {
       const path = `/workspace/web-fetch/${digest.slice(7)}.png`;
       expect(output).toEqual({
         type: "cf-harness.web-fetch-file",
+        rawOutcome: true,
         outputId: "run-1:web_fetch:1",
         url: "http://public.example/harbor.png",
         finalUrl: "http://public.example/harbor.png",
@@ -1777,10 +1778,13 @@ describe("web-fetch", () => {
         const output = await saved.output;
         const digest = await sha256Bytes(PNG);
 
+        // The record is what the host received, before the sandbox wrote it,
+        // so it has no outcome to mark.
+        expect(output).toMatchObject({ rawOutcome: true });
         expect(saved.records).toEqual([{
           type: "cf-harness.web-fetch-picture",
           runId: "run-1",
-          picture: output,
+          picture: { ...output, rawOutcome: undefined },
           label: { confidentiality: caveatsOf("http://public.example") },
           ingest: cfcAtom.externalUrlFetchIngest(
             "http://public.example/harbor.png",

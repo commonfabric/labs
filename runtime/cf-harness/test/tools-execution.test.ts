@@ -2323,6 +2323,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   assertEquals(output, {
     outputId: "run-1:edit_file:1",
     path: "/workspace/notes/log.txt",
+    rawOutcome: true,
     editsApplied: 1,
     replacements: 1,
     oldDigest: await digestText(original),
@@ -2594,6 +2595,7 @@ test("write_file tool supports append mode and passes content over stdin", async
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     mode: "append",
+    rawOutcome: true,
   });
   assertEquals(stripCfcInvocationContexts(sandbox.calls)[0], {
     type: "runShell",
@@ -2754,6 +2756,7 @@ test("write_file tool returns a recoverable permission_denied result", async () 
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     ok: false,
+    rawOutcome: true,
     error: {
       type: "cf-harness.structured-file-tool-error",
       code: "permission_denied",
