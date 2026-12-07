@@ -625,6 +625,16 @@ export class WebSocketTransport implements MemoryClient.Transport {
    */
   #unanswered: EncodedMemoryMessage[] | null = null;
 
+  /** Whether a socket of the current dial has opened. */
+  #dialOpened = false;
+
+  /**
+   * The sockets closed because their rival was kept. A write still in flight
+   * on one fails as it closes, and is no failure of the frame, which the
+   * kept socket is sent.
+   */
+  #replaced = new WeakSet<MemorySocket>();
+
   /** How many of `#unanswered` have been handed to `#rival`. */
   #rivalFed = 0;
 
@@ -1032,6 +1042,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
     });
     this.#silence = silence;
     this.#unanswered = [];
+    this.#dialOpened = false;
     this.#socket = connection.socket;
     this.#connection = connection;
     void this.#attempt(connection, silence, dial);
@@ -1040,7 +1051,9 @@ export class WebSocketTransport implements MemoryClient.Transport {
 
   /**
    * Helper for `#dial()`, which makes `#rival` the transport's socket in
-   * place of `#socket`, and closes the socket it replaces.
+   * place of `#socket`, and closes the socket it replaces. When the replaced
+   * socket had opened, the kept one is first sent whatever of `#unanswered`
+   * it has not been, ahead of any later send.
    */
   #keepRival(): void {
     const kept = this.#rival;
@@ -1049,7 +1062,35 @@ export class WebSocketTransport implements MemoryClient.Transport {
     this.#rival = null;
     this.#socket = kept.socket;
     this.#connection = kept;
-    if (replaced !== null) closeSocket(replaced);
+    if (this.#dialOpened) {
+      // A send that follows waits on the kept socket, not the replaced one.
+      this.#opening = Promise.resolve(kept);
+      const rest = this.#unanswered?.slice(this.#rivalFed) ?? [];
+      const fed = this.#rivalFeeding.then(async () => {
+        for (const frame of rest) {
+          if (this.#socket !== kept.socket) return;
+          this.#bytesSent += frameSize(frame);
+          await kept.send(frame);
+        }
+      }).catch((cause) => {
+        if (this.#socket !== kept.socket) return;
+        const error = MemoryClient.connectionError(
+          cause instanceof Error
+            ? cause.message
+            : "Memory websocket write failed",
+          cause,
+        );
+        this.#detachSocket(error);
+        this.#closeReceiver(error);
+        closeSocket(kept.socket);
+      });
+      this.#rivalFeeding = fed;
+      this.#sending = Promise.all([this.#sending, fed]).then(() => {});
+    }
+    if (replaced !== null) {
+      this.#replaced.add(replaced);
+      closeSocket(replaced);
+    }
   }
 
   /**
@@ -1100,7 +1141,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
           return;
         }
         if (this.#rival === connection) {
-          if (this.#socket?.readyState === WebSocket.OPEN) {
+          if (this.#dialOpened) {
             // The first socket opened and has not answered, so this one is
             // asked the same and the first to answer is kept.
             this.#feedRival(silence);
@@ -1114,6 +1155,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
           this.#rival = null;
           closeSocket(rival);
         }
+        this.#dialOpened = true;
         silence.opened();
         dial.resolve(connection);
       }, { once: true });
@@ -1466,6 +1508,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
       await connection.send(frame);
     } catch (cause) {
       const { socket } = connection;
+      if (handed && this.#replaced.has(socket)) return;
       const ownFailure = this.#socket === socket &&
         socket.readyState === WebSocket.OPEN;
       const failure = () =>

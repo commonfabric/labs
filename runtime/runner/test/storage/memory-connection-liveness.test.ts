@@ -161,6 +161,8 @@ describe("memory connection liveness", () => {
         sockets.dials[0].close();
         const waiting = watch(client.restoreConnection());
         await sockets.dialed(2);
+        sockets.dials[1].openConnection();
+        await sockets.dials[1].whenSent(1);
 
         await clock.tick(MEMORY_SOCKET_SILENCE_MS);
         await sockets.dialed(3);
@@ -520,6 +522,53 @@ describe("memory connection liveness", () => {
           expect(losses).toEqual([]);
           await transport.send("next");
           expect(sockets.dials[1].sent).toEqual(["hello", "next"]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("sends the second socket what the first was sent when the second opens while the first is closing", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          // A socket whose peer has begun to close it, before its `close`.
+          sockets.dials[0].readyState = DrivableWebSocket.CLOSING;
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+
+          expect(sockets.dials[1].sent).toEqual(["hello"]);
+          expect(losses).toEqual([]);
+        } finally {
+          // The closing socket's `close` arrives, which the transport's own
+          // close would otherwise wait for.
+          sockets.dials[0].close();
+          await transport.close();
+        }
+      });
+
+      it("writes a later send to the second socket once it is kept, and reports the loss when that write fails", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+          sockets.dials[1].receive("hello.ok");
+          await clock.settle();
+          // The kept socket begins to close before its `close` arrives.
+          sockets.dials[1].readyState = DrivableWebSocket.CLOSING;
+          sockets.dials[1].send = () => {
+            throw new Error("socket is closing");
+          };
+
+          const send = watch(transport.send("next"));
+          await clock.settle();
+
+          expect(send.error).toMatchObject({ message: "socket is closing" });
+          expect(losses.map((loss) => loss?.message)).toEqual([
+            "socket is closing",
+          ]);
         } finally {
           await transport.close();
         }
