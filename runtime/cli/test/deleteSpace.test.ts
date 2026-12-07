@@ -56,9 +56,9 @@ describe("deleteSpace()", () => {
         { loadPieces: () => Promise.resolve(homePieces) },
       ),
     ).rejects.toThrow(
-      `${home} is the identity's Home space, which records the spaces the ` +
-        "identity owns. `cf id retire` deletes it after them; nothing was " +
-        "deleted.",
+      `${home} is the identity's Home space, which lists the spaces the ` +
+        "identity created or keeps. `cf id retire` deletes it after them; " +
+        "nothing was deleted.",
     );
   });
 

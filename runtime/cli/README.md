@@ -2052,11 +2052,11 @@ It refuses while the access list names any principal besides the identity the
 command connects as, `"*"` included, and names those principals, so that each
 one's removal is a `cf acl remove` of its own. It runs only when `--confirm` is
 the space's own DID, which a mistyped `--space` never resolves to. A space that
-owns itself, whose list's one entry is its own DID, it deletes through a
-delegation chain the command holds (`--delegations`). It refuses the identity's
-Home space, which `cf id retire` deletes. The memory server decides the deletion
-again, refusing a list that changed since, and revokes every session on the
-space.
+owns itself, whose access list's one entry is its own DID, is deleted through a
+delegation chain the command holds (`--delegations`); that entry is not one of
+the other principals it refuses for. It refuses the identity's Home space, which
+`cf id retire` deletes. The memory server decides the deletion again, refusing a
+list that changed since, and revokes every session on the space.
 
 ## Retiring an identity
 

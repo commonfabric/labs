@@ -182,8 +182,8 @@ export async function deleteSpace(
       }
       if (space === me) {
         throw new Error(
-          `${space} is the identity's Home space, which records the spaces ` +
-            `the identity owns. \`${
+          `${space} is the identity's Home space, which lists the spaces ` +
+            `the identity created or keeps. \`${
               cliText("cf id retire")
             }\` deletes it after them; nothing was deleted.`,
         );

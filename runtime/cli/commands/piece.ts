@@ -2285,9 +2285,11 @@ export function buildRetireIdentityCommand(
   // deno-lint-ignore no-explicit-any
   const command: Command<any> = new Command()
     .description(
-      "Delete, for good, the identity's data on the server that nobody else " +
-        "can read, then its Home space. A space anyone else can read is " +
-        "kept. Each line names a space and whether it was deleted, already " +
+      "Delete, for good, the identity's spaces on the server that nobody " +
+        "else can read, among those its Home space lists and those they " +
+        "record through inSpace, then its Home space. A space anyone else " +
+        "can read is kept, and a space none of these records name is left " +
+        "in place. Each line names a space and whether it was deleted, already " +
         "deleted, absent, or kept, with why. A failure stops before the " +
         "Home space; running again carries on. Runs only with --confirm " +
         "naming the identity's own DID.",
