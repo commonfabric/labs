@@ -107,13 +107,6 @@ export default pattern(() => {
     profileName: "Test person",
   };
   const browserAddComment = submitProfileComment(browserState);
-  // The composer's draft through a refused submit: the click sends the edit
-  // the draft holds, and the refusal leaves it there.
-  const refusedComposer = new Writable({ value: "Kept", revision: "sent" });
-  const browserComposedComment = submitProfileComment({
-    ...browserState,
-    commentComposer: refusedComposer,
-  });
   const browserRemoveComment = retractProfileComment(browserState);
   const browserAddLink = submitProfileLink(browserState);
   const browserRemoveLink = retractProfileLink(browserState);
@@ -157,18 +150,6 @@ export default pattern(() => {
     subject.unmention.send({ topic: targetA })
   );
   const action_browser_add_comment = action(() => browserAddComment.send());
-  const action_browser_composed_comment = action(() =>
-    // The stream is published as `Stream<void>`; a click sends it more.
-    browserComposedComment.send(
-      {
-        target: { value: "Kept", dataset: { draftRevision: "sent" } },
-      } as never,
-    )
-  );
-  const assert_refused_composer_kept = assert(() =>
-    refusedComposer.get().value === "Kept" &&
-    refusedComposer.get().revision === "sent"
-  );
   const action_browser_remove_comment = action(() =>
     browserRemoveComment.send()
   );
@@ -300,7 +281,7 @@ export default pattern(() => {
   );
 
   return {
-    expectRuntimeErrors: 20,
+    expectRuntimeErrors: 19,
     [TESTS]: [
       { action: action_seed_mention },
       { assertion: assert_no_durable_writes },
@@ -324,9 +305,6 @@ export default pattern(() => {
       { assertion: assert_no_durable_writes },
       { action: action_browser_add_comment },
       { assertion: assert_no_durable_writes },
-      { action: action_browser_composed_comment },
-      { assertion: assert_no_durable_writes },
-      { assertion: assert_refused_composer_kept },
       { action: action_browser_remove_comment },
       { assertion: assert_no_durable_writes },
       { action: action_browser_add_link },

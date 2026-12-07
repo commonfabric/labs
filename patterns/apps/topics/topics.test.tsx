@@ -357,16 +357,11 @@ export default pattern(() => {
     profileName: "Grace",
     profileFace: { avatar: "🦊" },
   });
-  // A composer click carries its text, and the composer's draft holds the
-  // edit it sent; the headless draft holds other text. The comment is the
-  // click's text, the composer's draft is cleared keeping its revision, and
-  // the headless draft is left as is.
+  // A composer click carries its text, and the draft holds other text: what
+  // a person typed after sending, or nothing yet because the field's write has
+  // not landed. The comment is the click's text, and the draft is left as is.
   const carriedComments = new Writable<TopicComment[] | Default<[]>>([]);
   const carriedCommentDraft = new Writable("not what the click sent");
-  const carriedComposer = new Writable({
-    value: "carried by the click",
-    revision: "sent",
-  });
   const carriedSubmitComment = submitProfileComment({
     upgrade: {
       ...profileUpgrade,
@@ -376,26 +371,6 @@ export default pattern(() => {
     },
     comments: carriedComments,
     commentDraft: carriedCommentDraft,
-    commentComposer: carriedComposer,
-    profileName: "Ada",
-  });
-  // The same click after the composer was edited again: that newer edit was
-  // not sent, so it stays.
-  const editedComments = new Writable<TopicComment[] | Default<[]>>([]);
-  const editedComposer = new Writable({
-    value: "typed after the send",
-    revision: "newer",
-  });
-  const editedSubmitComment = submitProfileComment({
-    upgrade: {
-      ...profileUpgrade,
-      comments: editedComments,
-      commentCount: new Writable(0),
-      lastActivityAt: new Writable(0),
-    },
-    comments: editedComments,
-    commentDraft: new Writable(""),
-    commentComposer: editedComposer,
     profileName: "Ada",
   });
   const profileSaveBody = saveProfileBody({
@@ -496,20 +471,7 @@ export default pattern(() => {
   const action_submit_carried_comment = action(() => {
     // The stream is published as `Stream<void>`; a click sends it more.
     carriedSubmitComment.send(
-      {
-        target: {
-          value: "carried by the click",
-          dataset: { draftRevision: "sent" },
-        },
-      } as never,
-    );
-    editedSubmitComment.send(
-      {
-        target: {
-          value: "carried by the click",
-          dataset: { draftRevision: "sent" },
-        },
-      } as never,
+      { target: { value: "carried by the click" } } as never,
     );
   });
   const action_save_profile_body = action(() => {
@@ -698,17 +660,8 @@ export default pattern(() => {
 
   const assert_carried_comment_submitted = assert(() => {
     const list = carriedComments.get() ?? [];
-    const composer = carriedComposer.get();
     return list.length === 1 && list[0]?.body === "carried by the click" &&
-      composer.value === "" && composer.revision === "sent" &&
       carriedCommentDraft.get() === "not what the click sent";
-  });
-  const assert_newer_composer_edit_kept = assert(() => {
-    const list = editedComments.get() ?? [];
-    const composer = editedComposer.get();
-    return list.length === 1 && list[0]?.body === "carried by the click" &&
-      composer.value === "typed after the send" &&
-      composer.revision === "newer";
   });
 
   const assert_profile_body_saved = assert(() =>
@@ -1377,7 +1330,6 @@ export default pattern(() => {
       { assertion: assert_text_comment_carries_avatar },
       { action: action_submit_carried_comment },
       { assertion: assert_carried_comment_submitted },
-      { assertion: assert_newer_composer_edit_kept },
       { action: action_save_profile_body },
       { assertion: assert_profile_body_saved },
       { assertion: assert_profile_references_published },

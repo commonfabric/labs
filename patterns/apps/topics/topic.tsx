@@ -1594,14 +1594,6 @@ type SubmitProfileCommentState = {
    */
   commentDraft: Writable<string>;
 
-  /**
-   * The browser composer's session draft and the edit that produced it,
-   * which the composer binds as its `$draft`. Cleared, keeping its revision,
-   * once the comment it held is appended, and only while it still holds that
-   * edit, so a refused submit leaves the text where it was.
-   */
-  commentComposer?: Writable<{ value: string; revision: string }>;
-
   /** Resolved canonical Profile name for attribution. */
   profileName: string;
 
@@ -1619,12 +1611,6 @@ export type SubmitCommentEvent = {
   target?: {
     /** The text the composer showed when it was clicked. */
     value?: string;
-
-    /** The composer's own attributes. */
-    dataset?: {
-      /** The revision of the composer's draft that the click sent. */
-      draftRevision?: string;
-    };
   };
 };
 
@@ -1650,7 +1636,6 @@ export const submitProfileComment = handler<void, SubmitProfileCommentState>(
       upgrade,
       comments,
       commentDraft,
-      commentComposer,
       profileName,
       profileFace: face,
     },
@@ -1658,29 +1643,15 @@ export const submitProfileComment = handler<void, SubmitProfileCommentState>(
     // Typed `void`, as the stream it backs is published, and as a headless
     // send is: it carries nothing. The schema above admits what a click
     // carries.
-    const target = (event as SubmitCommentEvent | undefined)?.target;
-    const carried = target?.value;
+    const carried = (event as SubmitCommentEvent | undefined)?.target?.value;
     const text = typeof carried === "string" ? carried : commentDraft.get();
     const author = topicAuthorFromPerson(profileName, face);
     if (!text.trim() || !author) return;
     upgradeTopicState(upgrade.get(), "submitProfileComment");
     const comment = appendComment(comments, text, author);
     noteActivity(upgrade.get(), comment.sentAt, 1);
-    if (typeof carried !== "string") {
-      // A submit sent without text, from a caller that set the draft first.
-      commentDraft.set("");
-      return;
-    }
-    // The composer's draft holds the edit the click sent, unless it has been
-    // edited since; a newer edit is text that was not sent.
-    const composed = commentComposer?.get();
-    const revision = target?.dataset?.draftRevision;
-    if (
-      commentComposer !== undefined && revision !== undefined &&
-      composed?.revision === revision && composed.value === text
-    ) {
-      commentComposer.set({ value: "", revision });
-    }
+    // A submit sent without text took it from the draft, which is spent.
+    if (typeof carried !== "string") commentDraft.set("");
   },
 );
 
@@ -2525,9 +2496,6 @@ export default pattern<TopicInput, TopicOutput>(
     const linkLabelDraft = new Writable.perSession("");
     const linkKindDraft = new Writable.perSession<TopicLinkKind>("web");
     const referencesDraft = new Writable.perSession<TopicMentionRefMap>({});
-    const commentComposer = new Writable.perSession<
-      { value: string; revision: string }
-    >({ value: "", revision: "" });
 
     // Browser mutations snapshot the current viewer's canonical Profile.
     // Agent-facing streams below deliberately remain wish-free and accept the
@@ -2599,7 +2567,6 @@ export default pattern<TopicInput, TopicOutput>(
       upgrade,
       comments,
       commentDraft,
-      commentComposer,
       profileName,
       profileFace: viewerFace,
     });
@@ -3050,7 +3017,6 @@ export default pattern<TopicInput, TopicOutput>(
                     multiline
                     rows={3}
                     inputId="topic-comment-draft"
-                    $draft={commentComposer}
                     placeholder="Add to the thread…"
                     buttonText="Send"
                     disabled={!hasProfile}
