@@ -12,6 +12,7 @@ import type { Database } from "@db/sqlite";
 import { type DeletionTombstone, isDeletionTombstone } from "../acl.ts";
 import { decodeTrustedMemoryBoundary, type EntityDocument } from "../v2.ts";
 import { prefixRange } from "./prefix-range.ts";
+import { readStoredValueText, type ValueCell } from "./value-store.ts";
 
 /**
  * The ids a space's ACL document can have, as a range of the `head` table's
@@ -45,15 +46,15 @@ export type AclHead = {
   /** That revision's op. */
   op: string;
 
-  /** That revision's stored payload, or `null` when it holds none. */
+  /** That revision's stored payload as text, or `null` when it holds none. */
   data: string | null;
 };
 
 /**
  * The heads of the `of:did:…` documents in `db`'s store, on the default branch
- * and in the space scope. The op is the revision's, which every store's
- * `revision` table has: a store from before the current-op migration has a
- * `head` without one.
+ * and in the space scope, each payload read as text whichever form the store
+ * holds it in. The op is the revision's, which every store's `revision` table
+ * has: a store from before the current-op migration has a `head` without one.
  */
 export const readAclHeads = (db: Database): AclHead[] =>
   db.prepare(
@@ -64,7 +65,10 @@ export const readAclHeads = (db: Database): AclHead[] =>
      WHERE h.branch = '' AND h.scope_key = 'space' AND ${
       aclIdCondition("h.id")
     }`,
-  ).all<AclHead>();
+  ).all<Omit<AclHead, "data"> & { data: ValueCell }>().map((head) => ({
+    ...head,
+    data: readStoredValueText(db, head.data),
+  }));
 
 /**
  * The deletion tombstone `head` holds, or `undefined` when it holds none: when

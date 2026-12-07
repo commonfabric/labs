@@ -8,11 +8,14 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { encodeMemoryBoundary } from "../v2.ts";
 import { readAclHeads } from "../v2/acl-heads.ts";
 import { applyCommit, close, type Engine, open } from "../v2/engine.ts";
 
 const SPACE = "did:key:z6MkAclHeadsSpace";
 const ALICE = "did:key:z6MkAclHeadsAlice";
+const BOB = "did:key:z6MkAclHeadsBob";
+const CAROL = "did:key:z6MkAclHeadsCarol";
 const ACL = `of:${SPACE}`;
 
 describe("acl-heads", () => {
@@ -58,6 +61,20 @@ describe("acl-heads", () => {
 
       expect(readAclHeads(engine.database).map((head) => head.id)).toEqual([
         ACL,
+      ]);
+    });
+
+    it("returns as text a payload the store holds as a value object", () => {
+      const acl = { [ALICE]: "OWNER", [BOB]: "WRITE", [CAROL]: "READ" };
+      setAll({ [ACL]: acl });
+      expect(
+        engine.database.prepare(
+          `SELECT typeof(data) AS stored FROM revision WHERE id = ?`,
+        ).all<{ stored: string }>(ACL),
+      ).toEqual([{ stored: "integer" }]);
+
+      expect(readAclHeads(engine.database).map((head) => head.data)).toEqual([
+        encodeMemoryBoundary({ value: acl }),
       ]);
     });
 

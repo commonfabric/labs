@@ -24,8 +24,14 @@ import {
   HOLLOWED_MARKER_PREFIX,
 } from "@commonfabric/memory/v2/compact";
 import { COMPACTION_SESSION_PREFIX } from "@commonfabric/memory/v2/engine";
+import { utf8ByteLength } from "@commonfabric/text/utf8";
 
-import { openSpace, type SpaceDb } from "./db.ts";
+import {
+  openSpace,
+  type SpaceDb,
+  type StoredCommitCells,
+  type ValueCell,
+} from "./db.ts";
 import { decodeStored } from "./decode.ts";
 import {
   contentFingerprint,
@@ -82,6 +88,23 @@ const NOT_ACL_ID = `NOT ${aclIdCondition("id")}`;
 /** The tables the history checks cover one by one; every other table is
  * held to the backup whole (I7). */
 const HISTORY_TABLES = new Set(["commit", "revision", "snapshot", "head"]);
+
+/**
+ * The compact store's tables (value objects, dictionaries, read chunks, the
+ * format mark and the conversion's progress): stores the history's rows name
+ * by id, which a run adds to as it writes boundaries and audits, so they are
+ * held to nothing beyond what the history checks read through them.
+ */
+const COMPACT_STORE_TABLE = /^mem_/;
+
+/**
+ * SQL that is true when a `commit.original` cell is a hollowing marker in
+ * either form: the marker's text, or the compact form's blob tagged 0x03.
+ */
+const markerSql = (column: string): string =>
+  `(substr(${column}, 1, ${HOLLOWED_MARKER_PREFIX.length}) = '${
+    HOLLOWED_MARKER_PREFIX.replaceAll("'", "''")
+  }' OR (typeof(${column}) = 'blob' AND substr(${column}, 1, 1) = x'03'))`;
 const OP_TABLES = [
   "op_field_epoch",
   "op_submission",
@@ -207,16 +230,15 @@ export function verifyCompaction(
     );
 
     // The compaction commits: what the run inserted, and what it planned.
-    const commits = main.all<{
-      seq: number;
-      branch: string;
-      session_id: string;
-      local_seq: number;
-      created_at: string;
-      original: string;
-      class: string;
-    }>(
-      `SELECT seq, branch, session_id, local_seq, created_at, original, class
+    const commits = main.all<
+      StoredCommitCells & {
+        branch: string;
+        local_seq: number;
+        created_at: string;
+        class: string;
+      }
+    >(
+      `SELECT branch, local_seq, created_at, class, ${main.commitCells()}
        FROM main."commit" WHERE session_id LIKE ? ORDER BY seq`,
       `${COMPACTION_SESSION_PREFIX}%`,
     );
@@ -224,7 +246,7 @@ export function verifyCompaction(
     records = commits.map((row) => {
       let report: CompactionReport | undefined;
       try {
-        const payload = decodeStored(row.original) as {
+        const payload = decodeStored(main.originalText(row)) as {
           compaction?: { report?: unknown };
         };
         const candidate = payload?.compaction?.report;
@@ -492,7 +514,7 @@ export function verifyCompaction(
       scope_key: string;
       seq: number;
       op_index: number;
-      data: string | null;
+      data: ValueCell;
     }>(
       `SELECT r.branch, r.id, r.scope_key, r.seq, r.op_index, r.data
        FROM main.revision r JOIN against.revision a
@@ -516,8 +538,9 @@ export function verifyCompaction(
           seq: row.seq,
           opIndex: row.op_index,
         });
-        same = row.data !== null && expected !== undefined &&
-          sameValue(decodeStored(row.data), expected);
+        const data = main.valueText(row.data);
+        same = data !== null && expected !== undefined &&
+          sameValue(decodeStored(data), expected);
       } catch {
         same = false;
       }
@@ -771,7 +794,7 @@ export function verifyCompaction(
           // document — not only the one the head reads. A run interrupted
           // after its audit left one behind, and a changed owner in it would
           // be history a reader of the log believes.
-          const audits = main.all<{ seq: number; data: string | null }>(
+          const audits = main.all<{ seq: number; data: ValueCell }>(
             `SELECT seq, data FROM main.revision
              WHERE id = ? AND scope_key = 'space' AND branch = '' AND op_index = 0 AND op = 'set'
                AND seq IN (${newAudits.join(", ") || "NULL"}) ORDER BY seq`,
@@ -781,7 +804,9 @@ export function verifyCompaction(
           for (const audit of audits) {
             let document: Record<string, FabricValue>;
             try {
-              document = decodeStored(audit.data ?? "") as Record<
+              document = decodeStored(
+                main.valueText(audit.data) ?? "",
+              ) as Record<
                 string,
                 FabricValue
               >;
@@ -877,7 +902,9 @@ export function verifyCompaction(
     const otherTables = main.all<{ name: string }>(
       `SELECT name FROM against.sqlite_master
        WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
-    ).map((row) => row.name).filter((name) => !HISTORY_TABLES.has(name));
+    ).map((row) => row.name).filter((name) =>
+      !HISTORY_TABLES.has(name) && !COMPACT_STORE_TABLE.test(name)
+    );
     const tableDiffs: string[] = [];
     for (const table of otherTables) {
       const inMain = main.get(
@@ -954,11 +981,10 @@ export function verifyCompaction(
     // 5. Hollowed payloads: exactly the set the runs' windows reach, each
     //    marker naming a compaction commit and the bytes it replaced; every
     //    other commit column and every commit row the backup's.
-    const hollowedRows = main.all<{ seq: number; original: string }>(
-      `SELECT seq, original FROM main."commit" WHERE substr(original, 1, ?) = ? ORDER BY seq`,
-      HOLLOWED_MARKER_PREFIX.length,
-      HOLLOWED_MARKER_PREFIX,
-    );
+    const hollowedRows = main.all<StoredCommitCells>(
+      `SELECT ${main.commitCells()} FROM main."commit"
+       WHERE ${markerSql("original")} ORDER BY seq`,
+    ).map((cells) => ({ seq: cells.seq, original: main.originalText(cells) }));
     const hollowedSeqs = new Set(hollowedRows.map((row) => row.seq));
     const cutoffs = records.map((record) => record.report?.payloads.cutoffAt)
       .filter((at): at is string => typeof at === "string");
@@ -1011,11 +1037,15 @@ export function verifyCompaction(
     let hashed = 0;
     let hashMismatches = 0;
     const badMarkers: string[] = [];
-    const backupPayload = (seq: number) =>
-      backup.get<{ original: string; bytes: number }>(
-        `SELECT original, length(CAST(original AS BLOB)) AS bytes FROM "commit" WHERE seq = ?`,
+    const backupPayload = (seq: number) => {
+      const cells = backup.get<StoredCommitCells>(
+        `SELECT ${backup.commitCells()} FROM "commit" WHERE seq = ?`,
         seq,
       );
+      if (cells === undefined) return undefined;
+      const original = backup.originalText(cells);
+      return { original, bytes: utf8ByteLength(original) };
+    };
     for (let index = 0; index < hollowedRows.length; index += stride) {
       const row = hollowedRows[index];
       hashed++;
@@ -1056,7 +1086,10 @@ export function verifyCompaction(
     );
     const commitColumns = main.all<{ name: string }>(
       `SELECT name FROM pragma_table_info('commit')`,
-    ).map((column) => column.name).filter((name) => name !== "original")
+    ).map((column) => column.name).filter((name) =>
+      // A compact row hollowed in place keeps its digest and drops its reads.
+      name !== "original" && name !== "digest" && name !== "reads"
+    )
       .map((name) => `"${name}"`).join(", ");
     const commitsChanged = count(
       main,
@@ -1072,9 +1105,7 @@ export function verifyCompaction(
     const payloadsChanged = count(
       main,
       `SELECT count(*) AS n FROM main."commit" m JOIN against."commit" a ON a.seq = m.seq
-       WHERE m.original <> a.original AND substr(m.original, 1, ?) <> ?`,
-      HOLLOWED_MARKER_PREFIX.length,
-      HOLLOWED_MARKER_PREFIX,
+       WHERE m.original IS NOT a.original AND NOT ${markerSql("m.original")}`,
     );
     check(
       "every commit row survives; only payloads go",
@@ -1108,11 +1139,7 @@ export function verifyCompaction(
       const newlyHollowed = count(
         main,
         `SELECT count(*) AS n FROM main."commit" m JOIN against."commit" a ON a.seq = m.seq
-         WHERE substr(m.original, 1, ?) = ? AND substr(a.original, 1, ?) <> ?`,
-        HOLLOWED_MARKER_PREFIX.length,
-        HOLLOWED_MARKER_PREFIX,
-        HOLLOWED_MARKER_PREFIX.length,
-        HOLLOWED_MARKER_PREFIX,
+         WHERE ${markerSql("m.original")} AND NOT ${markerSql("a.original")}`,
       );
       const agrees = plan.instances.truncated === newBoundaries &&
         plan.instances.headOpChanges === materializedHeads &&

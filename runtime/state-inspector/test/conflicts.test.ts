@@ -23,7 +23,7 @@ import {
 import { encodeStoredCommit } from "@commonfabric/memory/v2/stored-commit";
 import { test } from "@commonfabric/test-support/test";
 
-import { openSpace } from "../db.ts";
+import { openSpace, type StoredCommitCells } from "../db.ts";
 import { contendedEntities, entityConflicts } from "../conflicts.ts";
 import { listCommits } from "../queries.ts";
 import { readCoherence } from "../oracle.ts";
@@ -528,10 +528,9 @@ test("conflicts: counts commits compaction hollowed as unchecked", async () => {
     });
     const space = openSpace(out);
     try {
-      const hollowed = space.db.prepare(
-        `SELECT seq, original FROM "commit" ORDER BY seq`,
-      ).all<{ seq: number; original: string }>()
-        .filter(({ original }) => isHollowedPayload(original))
+      const hollowed = space.all<StoredCommitCells>(
+        `SELECT ${space.commitCells()} FROM "commit" ORDER BY seq`,
+      ).filter((cells) => isHollowedPayload(space.originalText(cells)))
         .map(({ seq }) => seq);
       expect(hollowed).toEqual([2, 3, 4, 5]);
       // Compaction left of:x's history no first write before its own

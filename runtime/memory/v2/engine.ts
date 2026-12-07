@@ -73,8 +73,8 @@ import { HeldDocuments } from "./held-documents.ts";
 import { prepare, type PreparedStatement } from "./prepared-statement.ts";
 import {
   encodeStoredCommit,
+  someStoredForm,
   type StoredClientCommit,
-  storesCommit,
 } from "./stored-commit.ts";
 import {
   insertExecutionOutboxRows,
@@ -92,6 +92,18 @@ import {
   containsSyncSchemaRefString,
   findSyncSchemaRef,
 } from "./sync-schema-ref.ts";
+import {
+  VALUE_STORE_SCHEMA,
+  type ValueCell,
+  ValueStore,
+} from "./value-store.ts";
+import {
+  COMMIT_RECORD_SCHEMA,
+  CommitRecords,
+  encodeResolution,
+  resolutionText,
+} from "./commit-record.ts";
+import { SharedValues } from "./shared-values.ts";
 import { aclDocId, isDeletionTombstone } from "../acl.ts";
 import { SPACE_INVITES_REVISION_DOC_ID } from "../space-invites.ts";
 import { deletionTombstoneOf, readAclHeads } from "./acl-heads.ts";
@@ -106,8 +118,6 @@ import {
   type ClientCommit,
   type CommitClass,
   commitPreconditionValueHash,
-  decodeStoredDocumentPayload,
-  decodeStoredPatchListPayload,
   decodeTrustedMemoryBoundary,
   DEFAULT_BRANCH,
   type DeleteOperation,
@@ -316,14 +326,17 @@ CREATE TABLE IF NOT EXISTS "commit" (
   acting_principal   TEXT,
   acting_session     TEXT,
   capability_ref     TEXT,
+  -- The compact form of a row (commit-record.ts): the replay identity of a
+  -- row whose \`original\` is a blob, and its chunked confirmed reads. Both
+  -- NULL on a row in text form. Declared last so a migrated store, which
+  -- gains them by ALTER TABLE, agrees on column order.
+  digest             BLOB,
+  reads              BLOB,
   FOREIGN KEY (invocation_ref) REFERENCES invocation(ref),
   FOREIGN KEY (authorization_ref) REFERENCES authorization(ref)
 );
-CREATE INDEX IF NOT EXISTS idx_commit_branch ON "commit" (branch);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_commit_session_local_seq
   ON "commit" (session_id, local_seq);
-CREATE INDEX IF NOT EXISTS idx_commit_invocation_ref
-  ON "commit" (invocation_ref);
 
 CREATE TABLE IF NOT EXISTS revision (
   branch      TEXT    NOT NULL DEFAULT '',
@@ -337,10 +350,10 @@ CREATE TABLE IF NOT EXISTS revision (
   PRIMARY KEY (branch, id, scope_key, seq, op_index),
   FOREIGN KEY (commit_seq) REFERENCES "commit"(seq)
 );
-CREATE INDEX IF NOT EXISTS idx_revision_branch_id_seq
-  ON revision (branch, id, scope_key, seq, op_index);
 CREATE INDEX IF NOT EXISTS idx_revision_commit
   ON revision (commit_seq);
+-- Serves a read of a branch's revisions in a range of seqs, whatever their
+-- ids: the primary key leads with the id and cannot bound such a read.
 CREATE INDEX IF NOT EXISTS idx_revision_branch
   ON revision (branch, seq);
 
@@ -353,7 +366,6 @@ CREATE TABLE IF NOT EXISTS head (
   op        TEXT    NOT NULL CHECK (op IN ('set', 'patch', 'delete')),
   PRIMARY KEY (branch, id, scope_key)
 );
-CREATE INDEX IF NOT EXISTS idx_head_branch ON head (branch);
 
 CREATE TABLE IF NOT EXISTS snapshot (
   branch  TEXT    NOT NULL DEFAULT '',
@@ -363,7 +375,6 @@ CREATE TABLE IF NOT EXISTS snapshot (
   value   JSON    NOT NULL,
   PRIMARY KEY (branch, id, scope_key, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_snapshot_lookup ON snapshot (branch, id, scope_key, seq);
 
 CREATE TABLE IF NOT EXISTS op_field_epoch (
   branch         TEXT    NOT NULL DEFAULT '',
@@ -490,11 +501,6 @@ CREATE TABLE IF NOT EXISTS scheduler_basis (
   PRIMARY KEY (branch, action, action_scope_key,
                entity_space, entity, entity_scope_key)
 );
--- Entity-keyed lookup mirror (implementation detail per serving-loop.md
--- §3b): activation's re-mark scan resolves "who read this doc" without a
--- full-table walk, the successor of idx_scheduler_read_index_lookup.
-CREATE INDEX IF NOT EXISTS idx_scheduler_basis_entity
-  ON scheduler_basis (branch, entity_space, entity, entity_scope_key);
 
 -- Server-execution v2: the currency index
 -- (docs/specs/server-side-execution/serving-loop.md §3b) — which stored
@@ -791,6 +797,31 @@ CREATE TABLE IF NOT EXISTS instance_name_mark (
   FOREIGN KEY (commit_seq) REFERENCES "commit"(seq)
 );
 
+-- The compact store. Value objects (value-store.ts) hold what a
+-- \`revision.data\` or \`snapshot.value\` cell names by vid; the dictionaries
+-- and read chunks (commit-record.ts) hold what a compact \`commit\` row names.
+-- Every table is prefixed \`mem_\` because pattern SQL shares this file, and
+-- its rows are never updated.
+${VALUE_STORE_SCHEMA}
+${COMMIT_RECORD_SCHEMA}
+
+-- The store's format: 1 when rows may be in the compact form. An engine
+-- refuses a store whose version it does not know.
+CREATE TABLE IF NOT EXISTS mem_store_format (
+  singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+  version   INTEGER NOT NULL
+);
+
+-- The conversion of rows written in text form to the compact form, one row
+-- per phase. A store this engine created has every phase \`done\`.
+CREATE TABLE IF NOT EXISTS mem_store_migration (
+  phase   TEXT    NOT NULL PRIMARY KEY
+          CHECK (phase IN ('basis', 'values', 'snapshots', 'commits', 'vacuum')),
+  state   TEXT    NOT NULL CHECK (state IN ('pending', 'done', 'failed')),
+  cursor  TEXT,
+  detail  TEXT
+);
+
 COMMIT;
 `;
 
@@ -821,7 +852,9 @@ INSERT INTO "commit" (
   derived_through,
   acting_principal,
   acting_session,
-  capability_ref
+  capability_ref,
+  digest,
+  reads
 )
 VALUES (
   :seq,
@@ -839,7 +872,9 @@ VALUES (
   :derived_through,
   :acting_principal,
   :acting_session,
-  :capability_ref
+  :capability_ref,
+  :digest,
+  :reads
 )
 `;
 
@@ -1099,7 +1134,8 @@ WHERE class = 'authored' AND seq <= :seq AND branch = :branch
 `;
 
 const SELECT_EXISTING_COMMIT = `
-SELECT seq, branch, original, resolution, class, holder
+SELECT seq, branch, session_id, original, resolution, digest, reads, class,
+  holder
 FROM "commit"
 WHERE session_id = :session_id
   AND local_seq = :local_seq
@@ -1378,6 +1414,11 @@ export type DocumentCacheEntry = {
    * as it would be stored: what the entry retains, not the rows replayed
    * to produce it. */
   weight: number;
+
+  /** Set when `document` is the one {@link Engine.shared} holds for a vid
+   * cell. That table already gives every revision holding the vid one copy,
+   * so the document is not interned in {@link Engine.heldDocuments}. */
+  shared?: true;
 };
 
 /**
@@ -1576,6 +1617,28 @@ export type Engine = {
    * by the branches that exist rather than by the names readers ask for.
    */
   branchLineages: Map<BranchName, BranchLineage>;
+
+  /**
+   * The value objects `revision.data` and `snapshot.value` cells name by vid:
+   * every value is written through it and every cell read through it.
+   */
+  values: ValueStore;
+
+  /** The compact `commit` rows: every commit is written and read through it. */
+  commits: CommitRecords;
+
+  /**
+   * The decoded form of each value object, shared by vid: every vid cell is
+   * decoded through it.
+   */
+  shared: SharedValues;
+
+  /**
+   * Set by {@link close}. Work that runs between event-loop turns on this
+   * engine, such as the store migration (store-migration.ts), stops when it
+   * finds the flag set.
+   */
+  closed: boolean;
 };
 
 /** What {@link Engine.branchLineages} records of one branch. */
@@ -2013,8 +2076,11 @@ type HeadRow = {
 type CommitRow = {
   seq: number;
   branch: string;
-  original: string;
-  resolution: string;
+  session_id: string;
+  original: string | Uint8Array;
+  resolution: string | Uint8Array;
+  digest: Uint8Array | null;
+  reads: Uint8Array | null;
   class: string;
   holder: string | null;
 };
@@ -2026,7 +2092,7 @@ type RevisionRow = {
   seq: number;
   op_index: number;
   op: AppliedRevision["op"];
-  data: string | null;
+  data: ValueCell;
   commit_seq: number;
 };
 
@@ -2034,12 +2100,12 @@ type ReadRow = {
   seq: number;
   op_index: number;
   op: AppliedRevision["op"];
-  data: string | null;
+  data: ValueCell;
 };
 
 type SnapshotRow = {
   seq: number;
-  value: string;
+  value: string | number;
 };
 
 type BlobRow = {
@@ -2693,6 +2759,164 @@ const migrateSchedulerObservationTablesToBasis = (database: Database): void => {
   }).immediate();
 };
 
+// A compact `commit` row (commit-record.ts) adds two columns, one guarded
+// statement per column (the migrateCommitWaveCarriage crash-window
+// rationale). Runs after every other `commit` migration so migrated stores
+// and fresh stores agree on column order.
+const migrateCommitDigestColumns = (database: Database): void => {
+  for (const column of ["digest", "reads"]) {
+    if (!hasColumn(database, "commit", column)) {
+      database.exec(`
+ALTER TABLE "commit"
+ADD COLUMN ${column} BLOB;
+`);
+    }
+  }
+};
+
+/**
+ * Indexes no statement reads through: each repeats a primary key's prefix, or
+ * serves a lookup the primary key already serves. The schema above declares
+ * none of them; a store that holds one loses it at every open, after the
+ * migrations above, which re-create some of them when they rebuild a table.
+ */
+const REDUNDANT_INDEXES = [
+  "idx_revision_branch_id_seq",
+  "idx_head_branch",
+  "idx_commit_branch",
+  "idx_snapshot_lookup",
+];
+
+/**
+ * Drops `idx_commit_invocation_ref`, the index over every row's
+ * `invocation_ref` that a store from before the compact form holds. It serves
+ * the same lookups as the partial index {@link createInvocationRefIndex}
+ * creates, which is what lets a store keep it until its `commit` table is
+ * compact.
+ */
+export const dropFullInvocationRefIndex = (database: Database): void => {
+  database.exec(`DROP INDEX IF EXISTS idx_commit_invocation_ref`);
+};
+
+/**
+ * Creates the index the foreign-key checks of `invocation_ref` read through,
+ * over the rows that hold one. Creating it reads the whole `commit` table.
+ */
+export const createInvocationRefIndex = (database: Database): void => {
+  database.exec(`
+CREATE INDEX IF NOT EXISTS idx_commit_invocation_ref_present
+  ON "commit" (invocation_ref) WHERE invocation_ref IS NOT NULL
+`);
+};
+
+/**
+ * Gives the store its partial `invocation_ref` index, unless it holds the full
+ * one and its store migration is not complete: building the partial index
+ * reads the whole `commit` table, which takes seconds on a large store in
+ * text form, so the migration's `vacuum` phase builds it once the table is
+ * compact.
+ */
+const settleInvocationRefIndex = (database: Database): void => {
+  const holdsFull = database.prepare(
+    `SELECT 1 FROM sqlite_master
+     WHERE type = 'index' AND name = 'idx_commit_invocation_ref'`,
+  ).get() !== undefined;
+  const pending = database.prepare(
+    `SELECT 1 FROM mem_store_migration WHERE state != 'done' LIMIT 1`,
+  ).get() !== undefined;
+  if (holdsFull && pending) return;
+  dropFullInvocationRefIndex(database);
+  createInvocationRefIndex(database);
+};
+
+const dropRedundantIndexes = (database: Database): void => {
+  database.exec(
+    REDUNDANT_INDEXES.map((name) => `DROP INDEX IF EXISTS ${name};`).join("\n"),
+  );
+};
+
+/** The columns of each `mem_` table, in order, as the schema declares them. */
+const MEM_TABLE_COLUMNS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["mem_value_object", ["vid", "body"]],
+  ["mem_value_hash", ["hash", "vid"]],
+  ["mem_entity", ["eid", "id"]],
+  ["mem_read_shape", ["shid", "shape"]],
+  ["mem_read_chunk", ["cid", "hash", "body"]],
+  ["mem_store_format", ["singleton", "version"]],
+  ["mem_store_migration", ["phase", "state", "cursor", "detail"]],
+];
+
+/**
+ * Throws, naming the table, when a `mem_` table has columns other than the
+ * schema's: `CREATE TABLE IF NOT EXISTS` keeps a table a pattern created
+ * under the same name, and the engine would read it as its own.
+ */
+const checkMemTables = (database: Database): void => {
+  for (const [table, declared] of MEM_TABLE_COLUMNS) {
+    const columns = (database.prepare(`PRAGMA table_info("${table}")`)
+      .all() as Array<{ name: string }>).map((row) => row.name);
+    if (columns.join(",") !== declared.join(",")) {
+      throw new Error(
+        `The table ${table} has the columns (${
+          columns.join(", ")
+        }) where the engine declares (${
+          declared.join(", ")
+        }); something other than the engine created it.`,
+      );
+    }
+  }
+};
+
+/** The store format this engine writes and reads: rows may be compact. */
+export const STORE_FORMAT_VERSION = 1;
+
+/** The phases of the conversion of a store's text rows to the compact form. */
+export const STORE_MIGRATION_PHASES = [
+  "basis",
+  "values",
+  "snapshots",
+  "commits",
+  "vacuum",
+] as const;
+
+/**
+ * Writes the format mark, refusing a store marked with a later format, and,
+ * on the first open by an engine that writes the compact form, one
+ * `mem_store_migration` row per phase: `done` when the store holds no commit,
+ * so nothing is in text form, and `pending` otherwise.
+ *
+ * @throws Error when the store's format is later than this engine's.
+ */
+const markStoreFormat = (database: Database): void => {
+  database.transaction(() => {
+    database.prepare(
+      `INSERT OR IGNORE INTO mem_store_format (singleton, version) VALUES (1, ?)`,
+    ).run(STORE_FORMAT_VERSION);
+    const { version } = database.prepare(
+      `SELECT version FROM mem_store_format WHERE singleton = 1`,
+    ).get() as { version: number };
+    if (version > STORE_FORMAT_VERSION) {
+      throw new Error(
+        `The store is in format ${version}, and this engine reads formats up to ${STORE_FORMAT_VERSION}.`,
+      );
+    }
+    if (
+      database.prepare(`SELECT 1 FROM mem_store_migration LIMIT 1`).get() !==
+        undefined
+    ) {
+      return;
+    }
+    const state =
+      database.prepare(`SELECT 1 FROM "commit" LIMIT 1`).get() === undefined
+        ? "done"
+        : "pending";
+    const insert = database.prepare(
+      `INSERT OR IGNORE INTO mem_store_migration (phase, state) VALUES (?, ?)`,
+    );
+    for (const phase of STORE_MIGRATION_PHASES) insert.run(phase, state);
+  }).immediate();
+};
+
 /**
  * Drops the currency index of a store that holds it laid out one row per
  * piece, ahead of the schema that creates it laid out per slice. The index
@@ -2779,7 +3003,11 @@ CREATE INDEX IF NOT EXISTS idx_currency_reader_position
 
 /**
  * Brings a store's tables to the current schema: drops the layouts the schema
- * replaces, creates whatever it lacks, and migrates what remains.
+ * replaces, creates whatever it lacks, and migrates what remains. It then
+ * writes the store's format mark and settles its `invocation_ref` index.
+ *
+ * @throws Error when a `mem_` table is not the engine's, or the store's
+ *   format is later than this engine's.
  */
 const prepareSchema = (database: Database): void => {
   dropUnslicedCurrencyTables(database);
@@ -2797,14 +3025,20 @@ const prepareSchema = (database: Database): void => {
   migrateSchedulerObservationTablesToBasis(database);
   migrateIntegratedOperationIds(database);
   migrateCurrencyRowPaths(database);
+  migrateCommitDigestColumns(database);
+  dropRedundantIndexes(database);
+  checkMemTables(database);
+  markStoreFormat(database);
+  settleInvocationRefIndex(database);
 };
 
 /**
- * The in-memory database holding the current schema and no rows, which
- * `open()` copies into every in-memory store with SQLite's backup API before
- * seeding the store's default branch. It depends on nothing but this module's
- * schema and is never written once prepared, so each isolate keeps one for as
- * long as it runs.
+ * The in-memory database holding the current schema and, of its rows, only
+ * the format mark of a store with nothing to convert, which `open()` copies
+ * into every in-memory store with SQLite's backup API before seeding the
+ * store's default branch. It depends on nothing but this module's schema and
+ * is never written once prepared, so each isolate keeps one for as long as it
+ * runs.
  */
 let memorySchema: Database | undefined;
 
@@ -2853,13 +3087,21 @@ export const open = async (
   });
   database.exec(NEW_DB_PRAGMAS);
   database.exec(PRAGMAS);
-  if (inFile) {
-    prepareSchema(database);
-  } else {
-    memorySchemaTemplate().backup(database);
-    database.exec(SEED_DEFAULT_BRANCH);
+  try {
+    if (inFile) {
+      prepareSchema(database);
+    } else {
+      memorySchemaTemplate().backup(database);
+      database.exec(SEED_DEFAULT_BRANCH);
+    }
+  } catch (error) {
+    database.close();
+    throw error;
   }
   const prepared = preparedOnFirstUse(database);
+  const values = new ValueStore(database);
+  const commits = new CommitRecords(database, values);
+  const shared = new SharedValues(values);
   return {
     url,
     database,
@@ -2892,6 +3134,10 @@ export const open = async (
       : { documentCacheCoordinator }),
     ...(commitObserver === undefined ? {} : { commitObserver }),
     branchLineages: new Map(),
+    values,
+    commits,
+    shared,
+    closed: false,
   };
 };
 
@@ -2957,12 +3203,15 @@ const storedByteLength = (text: string | null | undefined): number =>
   text ? utf8Encoder.encode(text).byteLength : 0;
 
 export const close = (engine: Engine): void => {
+  engine.closed = true;
   // The cache goes with the engine, and its coordinator stops counting it.
   engine.documentCacheCoordinator?.removed(engine);
   engine.documentCache.clear();
   engine.documentCacheRevisions.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
+  engine.commits.close();
+  engine.values.close();
   engine.database.close();
 };
 
@@ -3440,7 +3689,7 @@ const readStateForScopeKey = (
     row.seq,
     row.op_index,
     row.op,
-    row.data?.length ?? -1,
+    cellKey(row.data),
   );
   let document: EntityDocument | null;
   const cached = cachedDocumentForRevision(engine, cacheKey);
@@ -3458,10 +3707,12 @@ const readStateForScopeKey = (
     document = held;
   } else {
     engine.documentCacheStats.misses++;
-    let weight = storedByteLength(row.data);
+    let weight = engine.values.rowByteLength(row.data);
+    let shared: true | undefined;
     switch (row.op) {
       case "set":
-        document = decodeStoredDocument(row.data);
+        document = decodeStoredDocument(engine, row.data);
+        if (typeof row.data === "number") shared = true;
         break;
       case "delete":
         document = null;
@@ -3487,7 +3738,7 @@ const readStateForScopeKey = (
       address: revisionKey(resolvedBranch, id, scopeKey),
       seq: row.seq,
       opIndex: row.op_index,
-    }, { document, weight });
+    }, { document, weight, ...(shared === undefined ? {} : { shared }) });
   }
 
   return {
@@ -3617,14 +3868,19 @@ export const selectRetirableEffectsInstances = (
   options: { branch?: BranchName } = {},
 ): RetirableEffectsInstance[] => {
   const branch = options.branch ?? DEFAULT_BRANCH;
-  const heads = engine.prepare(`
-SELECT id, scope_key
+  // A deletion is left out here rather than in SQL: `op <> 'delete'` would
+  // let the planner pick the covering `idx_head_live_entity_ids`, which
+  // cannot seek by id and so walks every live head of the branch.
+  const heads = (engine.prepare(`
+SELECT id, scope_key, op
 FROM head
-WHERE branch = :branch AND id = :id AND op != 'delete'
+WHERE branch = :branch AND id = :id
 `).all({
       branch,
       id: SERVER_EXECUTION_EFFECTS_DOC_ID,
-    }) as Array<{ id: string; scope_key: string }>;
+    }) as Array<{ id: string; scope_key: string; op: string }>).filter((head) =>
+      head.op !== "delete"
+    );
   const retirable: RetirableEffectsInstance[] = [];
   for (const head of heads) {
     if (scopeOfScopeKey(head.scope_key) !== "session") continue;
@@ -4766,6 +5022,10 @@ export const runAtomicCommit = <T>(
   }
   const staged = new Map<string, CachedDocument>();
   engine.stagedDocumentCache = staged;
+  // The value and commit stores keep what the transaction teaches them about
+  // ids aside on the same terms.
+  stageStores(engine);
+  let storesSettled = false;
   // Every commit the operation applied, as the observer will be told of it
   // once the transaction has settled: one that threw is rejected either
   // way, and one that applied is accepted only if the transaction then
@@ -4786,6 +5046,8 @@ export const runAtomicCommit = <T>(
           }
         })
       ).immediate();
+      settleStores(engine, true);
+      storesSettled = true;
     } catch (error) {
       for (const decision of decided) {
         observeCommit(engine, { ...decision, accepted: false });
@@ -4807,6 +5069,7 @@ export const runAtomicCommit = <T>(
   } finally {
     // Also the rollback path, where `staged` is dropped unread.
     engine.stagedDocumentCache = undefined;
+    if (!storesSettled) settleStores(engine, false);
     if (previousSync !== undefined) {
       engine.database.exec(`PRAGMA synchronous = ${previousSync}`);
     }
@@ -5030,11 +5293,11 @@ ORDER BY seq, op_index
       id: options.id,
       scope_key: options.scopeKey,
       since_seq: options.sinceSeq,
-    }) as Array<{ op: string; data: string | null }>;
+    }) as Array<{ op: string; data: ValueCell }>;
   const paths: Array<readonly string[]> = [];
   for (const row of rows) {
     if (row.op === "patch" && row.data !== null) {
-      const patches = decodeTrustedMemoryBoundary(row.data) as PatchOp[];
+      const patches = decodeStoredPatchList(engine, row.data);
       for (const patch of patches) {
         paths.push(parsePointer(patch.path));
       }
@@ -5104,12 +5367,12 @@ ORDER BY r.seq, r.op_index
       since_seq: options.sinceSeq,
       session_id: resolveCommitSessionKey(options.sessionId, options.principal),
     }) as Array<
-      { seq: number; op_index: number; op: string; data: string | null }
+      { seq: number; op_index: number; op: string; data: ValueCell }
     >;
   const paths: Array<SessionOverwrite> = [];
   for (const row of rows) {
     if (row.op === "patch" && row.data !== null) {
-      const patches = decodeTrustedMemoryBoundary(row.data) as PatchOp[];
+      const patches = decodeStoredPatchList(engine, row.data);
       const splicedArrays = new Map<string, SplicedArray>();
       for (const patch of patches) {
         if (
@@ -5666,7 +5929,7 @@ ORDER BY r.seq DESC, r.op_index DESC
       after_seq: options.afterSeq,
       through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
       holder: options.holder ?? null,
-    }) as Array<{ seq: number; op: string; data: string | null }>;
+    }) as Array<{ seq: number; op: string; data: ValueCell }>;
 
 /**
  * Returns the `seq` of the newest write after `afterSeq` that a read at `path`
@@ -5698,7 +5961,7 @@ export const findStaleReadSeq = (
   const rows = handlerRevisions(engine, options);
   for (const row of rows) {
     if (row.op !== "patch") return row.seq;
-    const patches = decodeStoredPatchList(row.data).filter((patch) =>
+    const patches = decodeStoredPatchList(engine, row.data).filter((patch) =>
       options.commutes?.(patch) !== true
     );
     const overlaps = options.nonRecursive === true
@@ -5855,7 +6118,7 @@ export const createHandlerReadCheck = (
         scan.rows = [];
         continue;
       }
-      for (const patch of decodeStoredPatchList(row.data)) {
+      for (const patch of decodeStoredPatchList(engine, row.data)) {
         const index = isStreamTailAppend(patch) ? scan.tails : scan.index;
         const changesKeys = patchOpChangesParentKeySet(patch);
         for (const path of touchedPointerPaths(patch)) {
@@ -6292,14 +6555,36 @@ export const applyWaveCommit = (
   );
   const decision = decisionOf(options, true);
   let applied: AppliedCommit;
+  stageStores(engine);
   try {
     applied = applyUnderTransaction.immediate(engine, options);
   } catch (error) {
+    settleStores(engine, false);
     observeCommit(engine, { ...decision, accepted: false });
     throw error;
   }
+  settleStores(engine, true);
   observeCommit(engine, decision);
   return applied;
+};
+
+/**
+ * Opens a staging scope on the engine's value and commit stores around a
+ * write transaction, so that what the transaction reads or writes by id is
+ * cached only once it commits (value-store.ts, `stage`). Each call is
+ * closed by one {@link settleStores}.
+ */
+export const stageStores = (engine: Engine): void => {
+  engine.values.stage();
+  engine.commits.stage();
+  engine.shared.stage();
+};
+
+/** Closes the scope {@link stageStores} opened: publishes on commit, drops on rollback. */
+export const settleStores = (engine: Engine, committed: boolean): void => {
+  engine.shared.settle(committed);
+  engine.commits.settle(committed);
+  engine.values.settle(committed);
 };
 
 // Per-version record of stored schema documents whose content verified
@@ -7629,7 +7914,7 @@ const applyCommitTransaction = (
   // NEW derived commits, and a network retry of an already-ACCEPTED one must
   // keep its stored answer after the producing lease was released or
   // succeeded by a new holder. The stored
-  // identity spans the payload (`storesCommit()`) AND the admission
+  // identity spans the payload (`someStoredForm()`) AND the admission
   // envelope (class; for derived, the producing holder): a same-key
   // resubmission differing in either is a DIFFERENT submission and is
   // refused, never answered.
@@ -7638,7 +7923,12 @@ const applyCommitTransaction = (
     local_seq: commit.localSeq,
   }) as CommitRow | undefined;
   if (existing) {
-    if (!storesCommit(existing.original, commit)) {
+    if (
+      !someStoredForm(
+        commit,
+        (form) => engine.commits.matchesStored(existing, form),
+      )
+    ) {
       throw new ProtocolError(
         `commit replay mismatch for session ${sessionId} localSeq ${commit.localSeq}`,
       );
@@ -7669,7 +7959,9 @@ const applyCommitTransaction = (
         ? [opIndex]
         : []
     );
-    const storedResolution = decodeTrustedMemoryBoundary(existing.resolution) as
+    const storedResolution = decodeTrustedMemoryBoundary(
+      resolutionText(existing.resolution, existing.seq),
+    ) as
       & FabricValue
       & {
         operationResolutions?: ApplyOpResolution[];
@@ -8734,7 +9026,7 @@ const applyCommitTransaction = (
           return { known: false };
         }
         const layer = decodeTrustedMemoryBoundary(
-          row.original,
+          engine.commits.originalText(row),
         ) as StoredClientCommit;
         for (const operation of layer.operations) {
           if (operation.op === "sqlite" || !sameDocument(operation)) continue;
@@ -9075,6 +9367,13 @@ const applyCommitTransaction = (
       invocation: encodeMemoryBoundary(LEGACY_EMPTY_INVOCATION),
     });
   }
+  // The row's cells in the compact form where it reads back as `original`;
+  // the text itself otherwise. `original` stays the text every check below
+  // reads.
+  const record = engine.commits.encode(original, {
+    seq,
+    sessionId: sessionKey,
+  });
   engine.statement("insertCommit").run({
     seq,
     branch,
@@ -9082,8 +9381,10 @@ const applyCommitTransaction = (
     local_seq: commit.localSeq,
     invocation_ref: invocationRef,
     authorization_ref: authorizationRef,
-    original,
-    resolution,
+    original: record.original,
+    resolution: encodeResolution(resolution, seq),
+    digest: record.digest,
+    reads: record.reads,
     class: commitClass,
     holder: commitClass === "derived" ? holder ?? null : null,
     annotations: commitClass === "derived" && annotations !== undefined &&
@@ -9494,7 +9795,7 @@ const writeOperation = (
         seq,
         op_index: opIndex,
         op: "set",
-        data: encodeMemoryBoundary(operation.value),
+        data: engine.values.storeRowText(encodeMemoryBoundary(operation.value)),
         commit_seq: seq,
       });
       engine.statement("upsertHead").run({
@@ -9524,7 +9825,9 @@ const writeOperation = (
         seq,
         op_index: opIndex,
         op: "patch",
-        data: encodeMemoryBoundary(operation.patches),
+        data: engine.values.storeRowText(
+          encodeMemoryBoundary(operation.patches),
+        ),
         commit_seq: seq,
       });
       engine.statement("upsertHead").run({
@@ -10000,7 +10303,7 @@ const identityLayerBasis = (
     if (row === undefined || row.seq <= identityBasis) continue;
     if ((row.branch || DEFAULT_BRANCH) !== branch) continue;
     const layer = decodeTrustedMemoryBoundary(
-      row.original,
+      engine.commits.originalText(row),
     ) as StoredClientCommit;
     const opIndexes: number[] = [];
     let replayable = true;
@@ -10314,10 +10617,10 @@ const findConflictSeqOnBranch = (
   for (
     const conflict of patchStatement.iter(params) as Iterable<{
       seq: number;
-      data: string | null;
+      data: ValueCell;
     }>
   ) {
-    for (const patch of decodeStoredPatchList(conflict.data)) {
+    for (const patch of decodeStoredPatchList(engine, conflict.data)) {
       const leaves = touchedLeafPathsForPatch(patch);
       const changesKeys = patchOpChangesParentKeySet(patch);
       for (const path of leaves) index.add(path, conflict.seq, changesKeys);
@@ -10444,11 +10747,15 @@ LIMIT :revisions
 `;
 
 /**
- * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
- * asked about, read once their count is within its bound.
+ * The size of each patch of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound: the byte length of
+ * a patch held as text, and the id of the value object that holds any other.
  */
-const SELECT_REVISIONS_TOUCHED_BYTES = `
-SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+const SELECT_REVISIONS_TOUCHED_PATCH_SIZES = `
+SELECT
+  CASE WHEN typeof(data) = 'integer' THEN data END AS vid,
+  CASE WHEN typeof(data) = 'integer' THEN 0
+    ELSE COALESCE(length(CAST(data AS BLOB)), 0) END AS bytes
 FROM revision
 WHERE branch = :branch
   AND id = :id
@@ -10457,6 +10764,24 @@ WHERE branch = :branch
   AND seq <= :through_seq
   AND op = 'patch'
 `;
+
+/**
+ * Helper for {@link revisionsTouchedSince}, which returns the bytes of patch
+ * data one row of `SELECT_REVISIONS_TOUCHED_PATCH_SIZES` stands for. A value
+ * object the store does not hold counts as none: reading its revision's
+ * operations fails in turn, and that function reports the revision.
+ */
+const touchedPatchBytes = (
+  engine: Engine,
+  size: { vid: number | null; bytes: number },
+): number => {
+  if (size.vid === null) return size.bytes;
+  try {
+    return engine.values.rowByteLength(size.vid);
+  } catch {
+    return 0;
+  }
+};
 
 /** The revisions {@link revisionsTouchedSince} reads, newest first. */
 const SELECT_REVISIONS_TOUCHED = `
@@ -10522,14 +10847,19 @@ export const revisionsTouchedSince = (
   if (seqs.length > options.limit.revisions) {
     return { whole: true, seq: newest, reason: "revisions" };
   }
-  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
-    params,
-  ) as { bytes: number };
+  let bytes = 0;
+  for (
+    const size of engine.prepare(SELECT_REVISIONS_TOUCHED_PATCH_SIZES).all(
+      params,
+    ) as Array<{ vid: number | null; bytes: number }>
+  ) {
+    bytes += touchedPatchBytes(engine, size);
+  }
   if (bytes > options.limit.bytes) {
     return { whole: true, seq: newest, reason: "revisions" };
   }
   const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
-    { seq: number; op: string; data: string | null }
+    { seq: number; op: string; data: ValueCell }
   >;
   const index = new TouchedPathIndex();
   const roots = new Map<string, number>();
@@ -10544,7 +10874,7 @@ export const revisionsTouchedSince = (
     // this build does not read, says nothing of where it wrote, which is an
     // answer here: it touched every path.
     try {
-      patches = decodeStoredPatchList(data);
+      patches = decodeStoredPatchList(engine, data);
       touched = patches.map((patch) => {
         const leaves = touchedLeafPathsForPatch(patch);
         return { leaves, changesKeys: patchOpChangesParentKeySet(patch) };
@@ -10653,13 +10983,13 @@ const selectCommitRevisions = (
     if (row.op === "set") {
       return {
         ...base,
-        document: decodeStoredDocument(row.data),
+        document: decodeStoredDocument(engine, row.data),
       } satisfies AppliedRevision;
     }
     if (row.op === "patch") {
       return {
         ...base,
-        patches: decodeStoredPatchList(row.data),
+        patches: decodeStoredPatchList(engine, row.data),
       } satisfies AppliedRevision;
     }
     return base as AppliedRevision;
@@ -10884,12 +11214,14 @@ const storedEntitySourcesMayContainRef = (
   if (snapshotRow && (!baseRow || snapshotRow.seq >= baseRow.seq)) {
     baseSeq = snapshotRow.seq;
     baseOpIndex = Number.MAX_SAFE_INTEGER;
-    baseMayContain = containsReservedSchemaRefSubstring(snapshotRow.value);
+    baseMayContain = engine.values.rowMayContainReservedSchemaRef(
+      snapshotRow.value,
+    );
   } else if (baseRow) {
     baseSeq = baseRow.seq;
     baseOpIndex = baseRow.op_index;
-    baseMayContain = baseRow.op === "set" && baseRow.data !== null &&
-      containsReservedSchemaRefSubstring(baseRow.data);
+    baseMayContain = baseRow.op === "set" &&
+      engine.values.rowMayContainReservedSchemaRef(baseRow.data);
   }
   if (baseMayContain) return true;
   // With no base on this branch the pre-state starts from the document the
@@ -10909,9 +11241,9 @@ const storedEntitySourcesMayContainRef = (
     base_op_index: baseOpIndex,
     seq,
     op_index: opIndex,
-  }) as Array<{ data: string }>;
+  }) as Array<{ data: ValueCell }>;
   return patches.some((patch) =>
-    containsReservedSchemaRefSubstring(patch.data)
+    engine.values.rowMayContainReservedSchemaRef(patch.data)
   );
 };
 
@@ -10951,7 +11283,7 @@ const maybeMaterializeSnapshot = (
     id,
     scope_key: scopeKey,
     seq: current.seq,
-    value: encodeMemoryBoundary(current.document),
+    value: engine.values.storeRowText(encodeMemoryBoundary(current.document)),
   });
   compactSnapshots(engine, branch, id, scopeKey);
 };
@@ -11032,7 +11364,7 @@ export const readRevision = (
   }
   switch (row.op) {
     case "set":
-      return decodeStoredDocument(row.data);
+      return decodeStoredDocument(engine, row.data);
     case "delete":
       return null;
     case "patch":
@@ -11091,7 +11423,7 @@ const reconstructPatchedDocument = (
     base_op_index: baseOpIndex,
     seq,
     op_index: opIndex,
-  }) as Array<{ data: string; seq: number; op_index: number }>;
+  }) as Array<{ data: ValueCell; seq: number; op_index: number }>;
 
   // A cached revision is an immutable prefix of this exact branch, scope,
   // and operation range. Replaying its suffix preserves frozen subtrees
@@ -11118,7 +11450,7 @@ const reconstructPatchedDocument = (
         patch.seq,
         patch.op_index,
         "patch",
-        patch.data.length,
+        cellKey(patch.data),
       ),
     );
     if (cached?.document !== undefined && cached.document !== null) {
@@ -11141,8 +11473,9 @@ const reconstructPatchedDocument = (
         snapshotRow.seq,
       );
       if (snapshotted !== undefined) engine.documentCacheStats.resumes++;
-      document = snapshotted ?? decodeStoredDocument(snapshotRow.value);
-      encodedBytes = storedByteLength(snapshotRow.value);
+      document = snapshotted ??
+        decodeStoredDocument(engine, snapshotRow.value);
+      encodedBytes = engine.values.rowByteLength(snapshotRow.value);
     } else if (baseRow?.op === "set") {
       const cachedBase = cachedDocumentForRevision(
         engine,
@@ -11153,11 +11486,13 @@ const reconstructPatchedDocument = (
           baseRow.seq,
           baseRow.op_index,
           baseRow.op,
-          baseRow.data?.length ?? -1,
+          cellKey(baseRow.data),
         ),
       );
-      document = cachedBase?.document ?? decodeStoredDocument(baseRow.data);
-      encodedBytes = cachedBase?.weight ?? storedByteLength(baseRow.data);
+      document = cachedBase?.document ??
+        decodeStoredDocument(engine, baseRow.data);
+      encodedBytes = cachedBase?.weight ??
+        engine.values.rowByteLength(baseRow.data);
     } else {
       // With no base on this branch, the patches were written over the
       // document the branch inherits, which its parent holds as of the fork
@@ -11188,7 +11523,7 @@ const reconstructPatchedDocument = (
     const previous = document;
     document = applyPatchToDocument(
       document,
-      decodeStoredPatchList(patch.data),
+      decodeStoredPatchList(engine, patch.data),
     );
     const growth = carried ? replayedGrowth(previous, document) : undefined;
     if (growth === undefined) {
@@ -11262,7 +11597,7 @@ const cachedSnapshottedRevision = (
         row.seq,
         row.op_index,
         row.op,
-        row.data?.length ?? -1,
+        cellKey(row.data),
       ),
     )
     : undefined;
@@ -11595,10 +11930,10 @@ const documentCacheKey = (
   seq: number,
   opIndex: number,
   op: string,
-  dataLength: number,
+  cell: number | string,
 ): string =>
   `${branch}\u0000${id}\u0000${scopeKey}\u0000${seq}\u0000${opIndex}` +
-  `\u0000${op}\u0000${dataLength}`;
+  `\u0000${op}\u0000${cell}`;
 
 /** Looks up a revision and records its use without publishing staged entries.
  * The counters stay with the callers: serving a read and finding where a
@@ -11674,8 +12009,8 @@ const cacheDocumentForRevision = (
   if (engine.database.inTransaction) {
     return entry.document;
   }
-  const document = entry.document === null
-    ? null
+  const document = entry.document === null || entry.shared
+    ? entry.document
     : engine.heldDocuments.intern(revision.key, entry.document);
   // A weight of at least one keeps the byte budget a real bound even for
   // rows with no data (a delete).
@@ -11758,11 +12093,23 @@ const dropSupersededRevisions = (
   }
 };
 
-const decodeStoredDocument = (data: string | null): EntityDocument =>
-  decodeStoredDocumentPayload(decodeTrustedMemoryBoundary, data);
+/** The document a stored `set` cell holds: shared by vid, or decoded from text. */
+const decodeStoredDocument = (
+  engine: Engine,
+  cell: ValueCell,
+): EntityDocument => engine.shared.documentOf(cell);
 
-const decodeStoredPatchList = (data: string | null): PatchOp[] =>
-  decodeStoredPatchListPayload(decodeTrustedMemoryBoundary, data);
+/** The patches a stored `patch` cell holds: shared by vid, or decoded from text. */
+const decodeStoredPatchList = (engine: Engine, cell: ValueCell): PatchOp[] =>
+  engine.shared.patchListOf(cell);
+
+/**
+ * The stored cell's part of {@link documentCacheKey}: a text cell's length, a
+ * vid as `#<vid>`, and `-1` for no payload. A row converted from text to a vid
+ * changes key, and is decoded once more under the new one.
+ */
+const cellKey = (cell: ValueCell): number | string =>
+  cell === null ? -1 : typeof cell === "string" ? cell.length : `#${cell}`;
 
 const revisionKey = (
   branch: BranchName,
