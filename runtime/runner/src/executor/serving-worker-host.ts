@@ -10,6 +10,10 @@
 
 import { type Identity, realmValueFromKeyPair } from "@commonfabric/identity";
 import { getLogger } from "@commonfabric/logger";
+import {
+  closeLeftConnections,
+  ConnectionLedger,
+} from "@commonfabric/memory/sqlite/connection-ledger";
 import { acquireServerExecutionEnabler } from "@commonfabric/memory/v2";
 import { executionLeaseHolder } from "@commonfabric/memory/v2/execution-lease";
 import type {
@@ -63,6 +67,7 @@ import {
   closedHostServingLoopStats,
   mergeServingLoopStats,
 } from "./stats-merge.ts";
+import { TeardownWatch } from "./thread-teardown.ts";
 
 const logger = getLogger("serving-worker-host", {
   enabled: true,
@@ -285,6 +290,13 @@ export type ServingWorkerPoolOptions = {
     spaces: readonly string[],
     cause: "retired" | "evicted" | "failed",
   ) => void;
+
+  /**
+   * DIAGNOSTIC (tests): how many SQLite connections the pool closed for a
+   * worker whose thread was torn down with them still open, reported for
+   * each such worker once the pool has closed them.
+   */
+  onWorkerConnectionsClosed?: (closed: number) => void;
 };
 
 /** One isolate's collected memory, with the spaces placed on its worker. */
@@ -575,6 +587,13 @@ export class ServingWorkerPool {
 
   readonly #ready: Promise<void>;
   readonly #releaseServerExecution: () => void;
+
+  /**
+   * What tells the pool that a worker's thread has been torn down, after which
+   * the pool closes the SQLite connections the worker left open; `undefined`
+   * where it could not be opened.
+   */
+  readonly #teardownWatch: TeardownWatch | undefined;
   #closed = false;
 
   /**
@@ -610,6 +629,7 @@ export class ServingWorkerPool {
       );
     }
     this.#options = options;
+    this.#teardownWatch = openTeardownWatch();
     this.#maxWorkers = maxWorkers;
     this.#spareWorkers = spareWorkers;
     this.#maxParkedWorkers = options.policy?.maxParkedRuntimes ??
@@ -910,6 +930,7 @@ export class ServingWorkerPool {
       [...this.#workers].map((worker) => this.#closeWorker(worker)),
     );
     await Promise.allSettled([...this.#teardowns]);
+    this.#teardownWatch?.close();
     this.#placements.clear();
     this.#waiting.clear();
     registerServingLoopStatsProvider(undefined);
@@ -1253,7 +1274,7 @@ export class ServingWorkerPool {
       reportedWhileRetiring: false,
     };
     started.watchdog = this.#watch(started, intervalMs);
-    const init: ServingWorkerInit = {
+    let init: ServingWorkerInit = {
       serviceKeyPair: realmValueFromKeyPair(identity.keyPair),
       processInstanceId,
       heartbeatIntervalMs: intervalMs,
@@ -1266,6 +1287,20 @@ export class ServingWorkerPool {
       compileCacheDir: this.#options.compileCacheDir,
       runBeacon: started.beacon,
     };
+    const teardown = this.#teardownWatch?.expect();
+    if (teardown !== undefined) {
+      const connectionLedger = ConnectionLedger.create();
+      // Closes nothing the worker closed itself, which clears its record of
+      // a connection before closing it.
+      teardown.tornDown.then(() =>
+        this.#closeLeftConnections(connectionLedger)
+      );
+      init = {
+        ...init,
+        connectionLedger: connectionLedger.buffer,
+        teardown: teardown.address,
+      };
+    }
     started.ready = started.bridge.init(init).then((
       { lifetimeLock, heapSizeLimit },
     ) => {
@@ -1290,6 +1325,28 @@ export class ServingWorkerPool {
     this.#workers.add(started);
     this.#counts.started += 1;
     return started;
+  }
+
+  /**
+   * Helper for `#spawn()`, which closes the SQLite connections a worker's
+   * engines recorded in `ledger` and left open, once the worker's thread has
+   * been torn down, and logs how many it closed.
+   */
+  async #closeLeftConnections(ledger: ConnectionLedger): Promise<void> {
+    if (this.#closed) return;
+    const left = await closeLeftConnections(ledger);
+    if ("problem" in left) {
+      logger.warn("worker-connections-left-open", () => [
+        "a serving worker's thread ended with SQLite connections open, " +
+        `which stay open: ${left.problem}`,
+      ]);
+    } else if (left.closed > 0) {
+      logger.warn("worker-connections-closed", () => [
+        `a serving worker's thread ended with ${left.closed} SQLite ` +
+        "connection(s) open; closed them",
+      ]);
+      this.#options.onWorkerConnectionsClosed?.(left.closed);
+    }
   }
 
   /**
@@ -1866,5 +1923,23 @@ export class ServingWorkerPool {
       }),
       { failed: true },
     );
+  }
+}
+
+/**
+ * Helper for the pool's constructor, which opens the watch that tells it when
+ * a worker's thread has been torn down, or logs why it could not and returns
+ * `undefined`.
+ */
+function openTeardownWatch(): TeardownWatch | undefined {
+  try {
+    return TeardownWatch.open();
+  } catch (error) {
+    logger.warn("teardown-watch-failed", () => [
+      "the serving workers' teardown watch could not be opened, so the " +
+      "SQLite connections a worker leaves open when it ends stay open",
+      error,
+    ]);
+    return undefined;
   }
 }

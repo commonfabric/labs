@@ -69,6 +69,7 @@
     "./v2/acl-heads": "./v2/acl-heads.ts",
     "./sqlite": "./v2/sqlite/mod.ts",
     "./sqlite/columns": "./v2/sqlite/columns.ts",
+    "./sqlite/connection-ledger": "./v2/sqlite/connection-ledger.ts",
     "./sqlite/guard": "./v2/sqlite/guard.ts",
     "./sqlite/schema": "./v2/sqlite/schema.ts",
     "./sqlite/row-label": "./v2/sqlite/row-label.ts",
