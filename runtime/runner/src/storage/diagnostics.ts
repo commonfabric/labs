@@ -157,6 +157,13 @@ export type MemoryConnectionSizes = {
   /** Transports whose socket is open right now. */
   socketsOpen: number;
 
+  /**
+   * Transports whose socket has yet to open. A transport counted in neither
+   * this nor `socketsOpen` holds no socket: its dial is waiting its turn, or
+   * its client is between reconnect attempts.
+   */
+  socketsConnecting: number;
+
   /** Frames handed to a socket. */
   messagesSent: number;
 

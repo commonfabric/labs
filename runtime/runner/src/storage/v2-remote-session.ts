@@ -411,22 +411,85 @@ function frameSize(frame: unknown): number {
 export const MEMORY_FIRST_HANDSHAKE_ATTEMPTS = 5;
 
 /**
+ * How long a socket the transport has just dialed may stay silent, at each of
+ * the two points where nothing else ends the wait: before it opens, and
+ * between the first frame written to it and the first frame it delivers. The
+ * first frame a memory client writes is its `hello`, which a server answers
+ * before anything else. A peer or a network path that has gone silent raises
+ * no event, so only a clock can end either wait. The transport then abandons
+ * the socket as it does one that failed, and the client dials again after
+ * its reconnect backoff. Nothing but that first frame has reached the socket,
+ * so abandoning one that would have answered costs a repeated handshake and
+ * loses nothing; a path whose handshake always takes longer than this never
+ * connects.
+ */
+export const MEMORY_SOCKET_SILENCE_MS = 20_000;
+
+/**
+ * The wait a socket is under from its dial until it delivers its first
+ * frame, which calls `onSilent` once, with what the socket failed to do, if
+ * the socket stays silent for `MEMORY_SOCKET_SILENCE_MS` at either point.
+ */
+class SocketSilence {
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #written = false;
+  #ended = false;
+  readonly #onSilent: (failure: string) => void;
+
+  /** Constructs an instance for a socket dialed now, which waits to open. */
+  constructor(onSilent: (failure: string) => void) {
+    this.#onSilent = onSilent;
+    this.#wait("did not open");
+  }
+
+  /** Notes that the socket opened. */
+  opened(): void {
+    clearTimeout(this.#timer);
+  }
+
+  /** Notes that a frame is being written to the socket. */
+  wrote(): void {
+    if (this.#written || this.#ended) return;
+    this.#written = true;
+    this.#wait("did not answer its first frame");
+  }
+
+  /**
+   * Ends the wait, as the socket delivered a frame or its transport let go
+   * of it.
+   */
+  end(): void {
+    this.#ended = true;
+    clearTimeout(this.#timer);
+  }
+
+  /** Helper for the constructor and `wrote()`, which starts one wait. */
+  #wait(failure: string): void {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => {
+      this.#ended = true;
+      this.#onSilent(failure);
+    }, MEMORY_SOCKET_SILENCE_MS);
+  }
+}
+
+/**
  * How many memory sockets to one host may be opening at once. With a
  * connection per space, a runtime would otherwise hand the platform every
  * space's dial together, and a web view handed that many can leave some
  * `CONNECTING` for good. Six is how many connections a browser opens to one
  * host for its own page loads, so the burst stays within what the platform
- * handles routinely. A handshake that never answers holds its place until its
- * transport closes, so a host's later dials wait only once six such handshakes
- * are in flight.
+ * handles routinely. A socket that never opens holds its place for
+ * `MEMORY_SOCKET_SILENCE_MS`, so six of them hold up a host's later dials for
+ * that long.
  */
 export const MEMORY_DIALS_PER_HOST = 6;
 
 /**
  * The dials of a set of transports, queued per host so that no more than
  * a fixed number to one host are opening at once. A dial holds its place until
- * its socket opens, closes or fails, and each of those admits the next one
- * waiting for that host.
+ * its socket opens, closes or fails, or its transport abandons it for staying
+ * silent, and each of those admits the next one waiting for that host.
  */
 export class MemoryDialLimiter {
   readonly #perHost: number;
@@ -477,6 +540,10 @@ export class WebSocketTransport implements MemoryClient.Transport {
   #receiver: (payload: string) => void = () => {};
   #closeReceiver: (error?: Error) => void = () => {};
   #socket: MemorySocket | null = null;
+
+  /** The wait `#socket` is under until it delivers its first frame. */
+  #silence: SocketSilence | null = null;
+
   #connection: MemorySocketConnection | null = null;
   #opening: Promise<MemorySocketConnection> | null = null;
   #receiveCompressionEnabled = false;
@@ -531,6 +598,11 @@ export class WebSocketTransport implements MemoryClient.Transport {
   /** Whether this transport holds a socket that is open right now. */
   get socketOpen(): boolean {
     return this.#socket?.readyState === WebSocket.OPEN;
+  }
+
+  /** Whether this transport holds a socket that has yet to open. */
+  get socketConnecting(): boolean {
+    return this.#socket?.readyState === WebSocket.CONNECTING;
   }
 
   /**
@@ -752,6 +824,8 @@ export class WebSocketTransport implements MemoryClient.Transport {
   #detachSocket(error: Error): MemorySocket | null {
     const socket = this.#socket;
     const abandonDial = this.#abandonDial;
+    this.#silence?.end();
+    this.#silence = null;
     this.#socket = null;
     this.#connection = null;
     this.#opening = null;
@@ -801,7 +875,8 @@ export class WebSocketTransport implements MemoryClient.Transport {
 
   /**
    * Helper for `#open()`, which creates a socket to `address` and returns the
-   * promise that settles as the socket opens, closes or fails.
+   * promise that settles as the socket opens, closes or fails, or as the
+   * transport abandons it for not opening within `MEMORY_SOCKET_SILENCE_MS`.
    */
   #dial(address: URL): Promise<MemorySocketConnection> {
     return new Promise<MemorySocketConnection>((resolve, reject) => {
@@ -816,12 +891,33 @@ export class WebSocketTransport implements MemoryClient.Transport {
       this.#routedFrameSlots = ROUTED_FRAME_SLOTS;
       this.#routerStreaming = false;
       this.#routedCompression = false;
+      // A detach ends the wait, so the socket is still this transport's when
+      // it runs out. The dial is rejected here rather than by the socket's
+      // `close`, so its place among the host's dials does not depend on the
+      // platform reporting the close of a socket that never opened.
+      const silence = new SocketSilence((failure) => {
+        const error = MemoryClient.connectionError(
+          `Memory websocket ${failure} within ${MEMORY_SOCKET_SILENCE_MS} ms`,
+        );
+        this.#detachSocket(error);
+        this.#closeReceiver(error);
+        reject(error);
+        if (
+          socket.readyState === WebSocket.CONNECTING ||
+          socket.readyState === WebSocket.OPEN
+        ) {
+          socket.close();
+        }
+      });
+      this.#silence = silence;
       let opened = false;
       socket.addEventListener("open", () => {
         opened = true;
+        silence.opened();
         resolve(connection);
       }, { once: true });
       socket.addEventListener("message", (event) => {
+        silence.end();
         const frame = event.data;
         this.#messagesReceived++;
         this.#bytesReceived += frameSize(frame);
@@ -1127,6 +1223,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
         }
       }
       handed = true;
+      if (this.#socket === connection.socket) this.#silence?.wrote();
       await connection.send(frame);
     } catch (cause) {
       const { socket } = connection;
@@ -1511,6 +1608,7 @@ export class RemoteSessionFactory implements SessionFactory {
     const sizes = {
       ...this.#closedTransportSizes,
       socketsOpen: 0,
+      socketsConnecting: 0,
       bufferedAmount: 0,
     };
     for (const transport of this.#transports) {
@@ -1520,6 +1618,7 @@ export class RemoteSessionFactory implements SessionFactory {
       sizes.messagesReceived += carried.messagesReceived;
       sizes.bytesReceived += carried.bytesReceived;
       if (transport.socketOpen) sizes.socketsOpen++;
+      if (transport.socketConnecting) sizes.socketsConnecting++;
       sizes.bufferedAmount += transport.bufferedAmount;
     }
     return {

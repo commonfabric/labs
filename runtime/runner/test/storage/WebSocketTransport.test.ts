@@ -11,7 +11,14 @@ import {
   drivableSockets,
   type DrivableWebSocket,
 } from "./drivable-web-socket.ts";
+import { useRealClock } from "@commonfabric/test-support/fake-clock";
 import { describe, it } from "@commonfabric/test-support/test";
+
+// This file runs on the real clock because two of its cases use real
+// WebSockets. Auto-advance treats a handshake in flight as idle time and
+// jumps past `MEMORY_SOCKET_SILENCE_MS`, so the transport abandons a socket
+// that was about to open. The cases wait on socket events.
+useRealClock();
 
 describe("WebSocketTransport", () => {
   it("receives a large native frame with a null limit and rejects it after the limit is omitted", async () => {
