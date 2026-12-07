@@ -78,7 +78,9 @@ export interface PatternsRouteOptions {
   /**
    * When the deployment released what it serves, in milliseconds since the
    * epoch (`pattern-release-time.ts`). Sent beside every identity the route
-   * advertises; absent, the route advertises identities alone.
+   * advertises; absent, the route states no release time, and sends its
+   * identities with only the move count it always sends
+   * (`patternResponseHeaders()`).
    */
   readonly releasedAt?: number;
 }
