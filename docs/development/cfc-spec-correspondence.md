@@ -603,6 +603,18 @@ marker. @danfuzz authorized landing this design ahead of the ruling, without a
 flag, on 2026-11-14. The conformance statement's §11 records the gap, what it
 gives up, and what it leaves to a separate repair.
 
+A source update that first re-derives the piece's earlier source updates under
+its runtime's succession rules (`replaySuccession()` in
+`succession-replay.ts`) amends that design ahead of the same ruling, and the
+marker at its deciding site, `PatternManager`'s `#replayedSuccession`, names
+specs#101 too. It admits more at strict, with no default-off dial: a successor
+inherits the authority of a module an earlier update recorded no edge to, and
+for history older than the piece's record the evidence is the space's source
+documents, which another piece's source update can write. It also changes what
+the member stores, adding `successionRules` and `successionMoves`. So it does
+not satisfy step 4 above, and the 2026-11-14 authorization does not cover it.
+The conformance statement's §11 records it and its residuals.
+
 The repair of compile-cache records that carry a flow stamp
 (`repairCompileCacheStamps()` in `compilation-cache/cell-cache.ts`) implements
 [specs#103](https://github.com/commonfabric/specs/pull/103) ahead of its
