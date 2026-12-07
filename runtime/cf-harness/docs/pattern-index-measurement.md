@@ -108,6 +108,11 @@ named as not taken rather than left out.
    the refusals about the store do not apply to it; those about pasta, and about
    a user namespace for pasta, do where its network is pasta's. A run written
    before runs recorded the runtime reads as not recorded.
+8. **The sandbox's network.** `CF_HARNESS_DOCKER_NETWORK_MODE` and
+   `CFC_VM_FORWARD_PORTS`, which the console's launch report prints as its
+   `network` row. A run whose sandbox reaches the internet and one whose sandbox
+   reaches nothing outside itself are different experiments with the same tasks,
+   even on one runtime.
 
 ## Running a batch
 
