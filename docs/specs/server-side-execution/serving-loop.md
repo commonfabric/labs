@@ -1036,7 +1036,8 @@ the lease:
   `node:worker_threads` thread come while the thread may still run, and so
   does the release of its Web Locks. On that end the pool finalizes and
   closes what the ledger still names. A thread that stalls for good is never
-  torn down, and its connections stay open with it.
+  torn down, and its connections stay open with it; so are those of a thread
+  torn down only after the pool has closed, since closing stops the watch.
 - Each lease a kill releases counts in `lease.lost` (§7), summed across every
   worker killed. A commit the killed worker left in flight reaches
   admission naming a holder the map no longer holds, and is refused.

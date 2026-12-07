@@ -1445,6 +1445,7 @@ export type Engine = {
    * {@link OpenOptions.connectionLedger} names; absent when it names none.
    */
   unrecordConnection?: () => void;
+
   snapshotInterval: number;
   snapshotRetention: number;
   operationCheckpointInterval: number;
@@ -2929,8 +2930,8 @@ export const close = (engine: Engine): void => {
   engine.documentCache.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
-  // Cleared first: a thread that ended between the two would otherwise leave
-  // a record of a connection it had already closed.
+  // Cleared first: a thread ended between the two then leaks the connection,
+  // where the other order would leave a record of one it had closed.
   engine.unrecordConnection?.();
   engine.database.close();
 };

@@ -13,10 +13,15 @@
  * on and holds the connection open, and the end of that connection is the
  * thread's teardown. The thread names itself with a random token, and a
  * connection with any other token is closed, so another process on the host
- * that connects settles nothing.
+ * that connects settles nothing. A connection that has not named itself yet
+ * is closed once a few more than the threads still expected are waiting, the
+ * longest waiting first, so connections that never name themselves cannot
+ * pile up.
  *
  * A thread that stalls for good never reaches its teardown, and its
- * connection stays open for as long as the process runs.
+ * connection stays open until the watch closes. The watch's accept and its
+ * reads are pending operations of the thread that opened it until then, so
+ * whoever opens a watch closes it.
  */
 
 import { getLogger } from "@commonfabric/logger";
@@ -43,6 +48,12 @@ export type ExpectedTeardown = {
    * once the watch has closed.
    */
   tornDown: Promise<void>;
+
+  /**
+   * Stops expecting the thread, for one that will never connect: `tornDown`
+   * then never settles, and a connection with its token is closed.
+   */
+  forget(): void;
 };
 
 /** The address the watch listens on and threads connect to. */
@@ -52,6 +63,12 @@ const LOOPBACK = "127.0.0.1";
 const TOKEN_LENGTH = 36;
 
 /**
+ * How many connections past the number of threads still expected may wait to
+ * name themselves before the longest waiting is closed.
+ */
+const UNNAMED_SLACK = 8;
+
+/**
  * The starting thread's side: one listener, which every thread it watches
  * connects to.
  */
@@ -59,14 +76,15 @@ export class TeardownWatch {
   #listener: Deno.TcpListener;
   #expected = new Map<string, () => void>();
   #connections = new Set<Deno.Conn>();
+
+  /** The connections that have not sent their token yet, oldest first. */
+  #unnamed = new Set<Deno.Conn>();
+
   #closed = false;
 
   /** A watch over `listener`, which listens on a loopback address. */
   constructor(listener: Deno.TcpListener) {
     this.#listener = listener;
-    // The listener's accept stays pending for as long as the watch is open,
-    // and is not what keeps the process running.
-    this.#listener.unref();
     this.#accept();
   }
 
@@ -78,6 +96,9 @@ export class TeardownWatch {
     return {
       address: { port: this.#listener.addr.port, token },
       tornDown: promise,
+      forget: () => {
+        this.#expected.delete(token);
+      },
     };
   }
 
@@ -89,6 +110,7 @@ export class TeardownWatch {
     if (this.#closed) return;
     this.#closed = true;
     this.#expected.clear();
+    this.#unnamed.clear();
     this.#listener.close();
     for (const connection of this.#connections) closeQuietly(connection);
     this.#connections.clear();
@@ -113,37 +135,53 @@ export class TeardownWatch {
         closeQuietly(connection);
         return;
       }
+      if (this.#unnamed.size >= this.#expected.size + UNNAMED_SLACK) {
+        const [oldest] = this.#unnamed;
+        this.#unnamed.delete(oldest);
+        closeQuietly(oldest);
+      }
       this.#follow(connection);
     }
   }
 
   /**
    * Helper for `#accept()`, which reads `connection`'s token, and settles
-   * the thread's `tornDown` once the connection ends.
+   * the thread's `tornDown` once the connection reaches its end. A connection
+   * that fails instead settles nothing: only the end the thread's teardown
+   * closes it with says that nothing of the thread runs any more, and closing
+   * what the thread still uses would free memory under it.
    */
   async #follow(connection: Deno.Conn): Promise<void> {
     this.#connections.add(connection);
-    connection.unref();
-    let ended: () => void = () => {};
+    this.#unnamed.add(connection);
+    let tornDown: (() => void) | undefined;
     try {
       const token = await readToken(connection);
-      const torn = token === undefined ? undefined : this.#expected.get(token);
-      if (torn === undefined) return;
+      this.#unnamed.delete(connection);
+      tornDown = token === undefined ? undefined : this.#expected.get(token);
+      if (tornDown === undefined) return;
       this.#expected.delete(token!);
-      ended = torn;
       // The thread writes nothing after its token, so the first read to
       // return is the end of the connection.
       const rest = new Uint8Array(1);
       while (await connection.read(rest) !== null) {
         // A byte past the token is ignored.
       }
-    } catch {
-      // A connection that failed has ended too.
+    } catch (error) {
+      if (tornDown !== undefined && !this.#closed) {
+        logger.warn("connection-failed", () => [
+          "a thread's teardown connection failed before it ended, so the " +
+          "thread's teardown goes unreported",
+          error,
+        ]);
+      }
+      tornDown = undefined;
     } finally {
+      this.#unnamed.delete(connection);
       this.#connections.delete(connection);
       closeQuietly(connection);
-      if (!this.#closed) ended();
     }
+    if (tornDown !== undefined && !this.#closed) tornDown();
   }
 
   /** A watch over a port of its own on the loopback address. */
@@ -177,9 +215,6 @@ export async function holdTeardownConnection(
     closeQuietly(connection);
     throw error;
   }
-  // Nothing reads from it, so no pending operation keeps the thread's event
-  // loop running for it.
-  connection.unref();
 }
 
 /** Helper for {@link TeardownWatch}, which reads a connection's token. */

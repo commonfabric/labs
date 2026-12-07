@@ -337,6 +337,12 @@ type PoolWorker = {
   /** The timer that watches this worker for silence. */
   watchdog: ReturnType<typeof setInterval> | undefined;
 
+  /**
+   * Stops the teardown watch expecting this worker, for one that never
+   * served; absent where the pool has no watch.
+   */
+  forgetTeardown?: () => void;
+
   /** The worker's run beacon, which the watchdog reads (`run-beacon.ts`). */
   beacon: SharedArrayBuffer;
 
@@ -594,6 +600,7 @@ export class ServingWorkerPool {
    * where it could not be opened.
    */
   readonly #teardownWatch: TeardownWatch | undefined;
+
   #closed = false;
 
   /**
@@ -1292,9 +1299,14 @@ export class ServingWorkerPool {
       const connectionLedger = ConnectionLedger.create();
       // Closes nothing the worker closed itself, which clears its record of
       // a connection before closing it.
-      teardown.tornDown.then(() =>
-        this.#closeLeftConnections(connectionLedger)
-      );
+      teardown.tornDown.then(() => this.#closeLeftConnections(connectionLedger))
+        .catch((error) => {
+          logger.warn("worker-connections-close-failed", () => [
+            "closing the SQLite connections a serving worker left open failed",
+            error,
+          ]);
+        });
+      started.forgetTeardown = teardown.forget;
       init = {
         ...init,
         connectionLedger: connectionLedger.buffer,
@@ -1333,7 +1345,6 @@ export class ServingWorkerPool {
    * been torn down, and logs how many it closed.
    */
   async #closeLeftConnections(ledger: ConnectionLedger): Promise<void> {
-    if (this.#closed) return;
     const left = await closeLeftConnections(ledger);
     if ("problem" in left) {
       logger.warn("worker-connections-left-open", () => [
@@ -1670,12 +1681,16 @@ export class ServingWorkerPool {
    * Takes `worker` out of the pool: its watchdog stops; its bridge closes,
    * which closes the loopback connections its runtimes held, fails whatever
    * still waits on the worker, and drops every message the worker sends
-   * afterwards; and its host's counters join those of the hosts that closed
-   * before it. Its spaces stay placed on it for the caller to move.
+   * afterwards; its host's counters join those of the hosts that closed
+   * before it; and, for a worker that never served, the teardown watch stops
+   * expecting it. Its spaces stay placed on it for the caller to move.
    */
   #forget(worker: PoolWorker): void {
     worker.gone = true;
     clearInterval(worker.watchdog);
+    // A worker opens no store before it answers its init, so one that never
+    // served has no connection to close, and may never connect at all.
+    if (!worker.serving) worker.forgetTeardown?.();
     this.#closedStats = mergeServingLoopStats([
       this.#closedStats,
       closedHostServingLoopStats(

@@ -85,6 +85,50 @@ describe("thread-teardown", () => {
         watch.close();
       }
     });
+
+    it("closes a connection with the token of a thread it was told to forget", async () => {
+      const watch = TeardownWatch.open();
+      try {
+        const expected = watch.expect();
+        expected.forget();
+        const connection = await Deno.connect({
+          hostname: "127.0.0.1",
+          port: expected.address.port,
+        });
+        try {
+          await connection.write(
+            new TextEncoder().encode(expected.address.token),
+          );
+
+          expect(await connection.read(new Uint8Array(1))).toBeNull();
+        } finally {
+          connection.close();
+        }
+      } finally {
+        watch.close();
+      }
+    });
+
+    it("closes the longest-waiting unnamed connection once eight more than the threads expected wait", async () => {
+      // One thread is expected, so nine connections may wait to name
+      // themselves, and the tenth closes the first.
+
+      const watch = TeardownWatch.open();
+      const connections: Deno.Conn[] = [];
+      try {
+        const { address } = watch.expect();
+        for (let i = 0; i < 10; i++) {
+          connections.push(
+            await Deno.connect({ hostname: "127.0.0.1", port: address.port }),
+          );
+        }
+
+        expect(await connections[0].read(new Uint8Array(1))).toBeNull();
+      } finally {
+        for (const connection of connections) connection.close();
+        watch.close();
+      }
+    });
   });
 
   describe("holdTeardownConnection()", () => {

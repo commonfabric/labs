@@ -14,11 +14,12 @@
  *
  * The record is a `SharedArrayBuffer` of handle slots. The thread that opens a
  * connection writes the handle into a free slot before it does anything else
- * with it, and clears the slot just before it closes the connection itself, so
- * a slot that still holds a handle once the thread has ended names a
- * connection nothing closed. The two writes run in one synchronous stretch
- * with the open and the close, which no `terminate()` interrupts, so the slot
- * never names a connection the thread has closed.
+ * with it, and clears the slot before it closes the connection itself, so a
+ * slot that still holds a handle once the thread has ended names a connection
+ * nothing closed. The order is what keeps the record from naming a closed
+ * connection: a thread ended between opening and recording, or between
+ * clearing and closing, leaves a connection open and unrecorded, which leaks
+ * it, and never a record of one it closed.
  *
  * {@link closeLeftConnections} closes what the slots name. It may be called
  * only once the thread that wrote them has ended, since closing a connection
@@ -72,14 +73,20 @@ export class ConnectionLedger {
 
   /**
    * Writes `database`'s handle into a free slot, and returns the function
-   * that clears it, which the caller calls just before closing `database`.
-   * Returns `undefined`, recording nothing, when every slot is taken.
+   * that clears it, which the caller calls just before closing `database`,
+   * and which clears nothing after its first call. Returns `undefined`,
+   * recording nothing, when every slot is taken.
    */
   record(database: Database): (() => void) | undefined {
     const handle = handleValue(database.unsafeHandle);
     for (let slot = 0; slot < this.#slots.length; slot++) {
       if (Atomics.compareExchange(this.#slots, slot, 0n, handle) === 0n) {
+        // Clears once: a second call could otherwise clear the record of a
+        // later connection that took the same slot at the same address.
+        let cleared = false;
         return () => {
+          if (cleared) return;
+          cleared = true;
           Atomics.compareExchange(this.#slots, slot, handle, 0n);
         };
       }
