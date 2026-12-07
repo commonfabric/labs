@@ -134,7 +134,11 @@ the navigation. An `eventId` is unique only among one stream's entries
 (`events.md` §4), so the root event is the pair of the stream's address
 (space and document) and the `eventId`, a `RootEventRef`, and the worker's
 table is keyed by that pair. Two streams that hold equal ids cannot
-overwrite each other's entry.
+overwrite each other's entry. The table records only ids the worker mints
+itself for a client's send (`mintEventId`, a fresh random UUID per send),
+never a caller-supplied one, so a pair can recur only as a retry of that same
+send from that same client. Compaction below the stream's dedupe horizon
+therefore cannot hand an entry to another client.
 
 Being accepted into a serving wave does not make an intent final: settlement
 can still withdraw it. The worker's record for the root event therefore has
