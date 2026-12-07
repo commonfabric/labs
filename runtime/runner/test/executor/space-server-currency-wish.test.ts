@@ -1,10 +1,13 @@
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { aclDocId } from "@commonfabric/memory/acl";
-import { scopeOfScopeKey } from "@commonfabric/memory/v2";
+import { resolveScopeKey, scopeOfScopeKey } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
-import { selectCurrencyPiece } from "@commonfabric/memory/v2/currency-index";
+import {
+  selectCurrencyPiece,
+  selectCurrencyWriters,
+} from "@commonfabric/memory/v2/currency-index";
 import type * as MemoryV2Server from "@commonfabric/memory/v2/server";
 import {
   afterEach,
@@ -19,7 +22,9 @@ import { ExecutorHost } from "../../src/executor/host.ts";
 import type { CurrencyIndexMode } from "../../src/executor/store-currency.ts";
 import type { RuntimeProgram } from "../../src/harness/types.ts";
 import { resolveEntryIdentity } from "../../src/index.ts";
+import type { Cell } from "../../src/cell.ts";
 import type { NormalizedFullLink } from "../../src/link-types.ts";
+import { rawMetaWriteAuthorization } from "../../src/meta-seam.ts";
 import { RELEASED_AT_HEADER } from "../../src/pattern-release-time.ts";
 import { Runtime, type RuntimeFetch } from "../../src/runtime.ts";
 import type {
@@ -75,6 +80,43 @@ const wishProgram = (options: string): RuntimeProgram => ({
     ].join("\n"),
   }],
 });
+
+/**
+ * A piece whose wish reads the viewer's favorites, with one derived output,
+ * `reader`, that holds what the wish resolved to, and a handler, `add`, that
+ * appends to `notes`.
+ */
+const KEEPER_PROGRAM: RuntimeProgram = {
+  main: "/main.tsx",
+  files: [{
+    name: "/main.tsx",
+    contents: [
+      "import {",
+      "  computed,",
+      "  handler,",
+      "  pattern,",
+      "  type Stream,",
+      "  wish,",
+      "  Writable,",
+      "} from 'commonfabric';",
+      "const add = handler<{ text: string }, { notes: Writable<string[]> }>(",
+      "  (event, { notes }) => { notes.push(event.text); },",
+      ");",
+      "export default pattern<",
+      "  { n?: number },",
+      "  { reader: string; notes: string[]; add: Stream<{ text: string }> }",
+      ">(() => {",
+      "  const found = wish<any>({ query: '#favorites' });",
+      "  const notes = new Writable<string[]>([]).for('notes');",
+      "  return {",
+      "    reader: computed(() => JSON.stringify(found.result ?? null)),",
+      "    notes,",
+      "    add: add({ notes }),",
+      "  };",
+      "});",
+    ].join("\n"),
+  }],
+};
 
 // A piece with one derived output, `out`, and one computation that writes
 // twice its `value` through `sink`, a cell the piece was handed.
@@ -312,17 +354,19 @@ describe("SpaceServer", () => {
 
   /**
    * Runs `program` as alice's own client, which watches its result, and
-   * resolves with the piece's root once the serving loop runs it and has
-   * stored a record. `argument` makes the piece's argument inside the
-   * transaction that starts it.
+   * resolves with the piece's root and that result once the serving loop
+   * runs it and has stored a record. `argument` makes the piece's argument
+   * inside the transaction that starts it.
    */
-  const watch = async (
+  const watch = async <Result = Record<string, unknown>>(
     program: RuntimeProgram,
     argument: (
       alice: Runtime,
       tx: ReturnType<Runtime["edit"]>,
     ) => Record<string, unknown> = () => ({}),
-  ): Promise<{ alice: Runtime; root: NormalizedFullLink }> => {
+  ): Promise<
+    { alice: Runtime; root: NormalizedFullLink; result: Cell<Result> }
+  > => {
     const alice = openRuntime(aliceSigner, true);
     const compiled = await alice.patternManager.compilePattern(program, {
       space,
@@ -332,7 +376,7 @@ describe("SpaceServer", () => {
       "currency wish argument",
       compiled.argumentSchema,
     );
-    const result = alice.getCell<Record<string, unknown>>(
+    const result = alice.getCell<Result>(
       space,
       "currency wish result",
       compiled.resultSchema,
@@ -349,7 +393,67 @@ describe("SpaceServer", () => {
       cycles,
       () => host!.stats().currency.recordsStored > 0 && serves(root),
     );
-    return { alice, root };
+    return { alice, root, result };
+  };
+
+  /** Resolves once a slice of the piece at `root` read the space `read`. */
+  const sliceReads = (root: NormalizedFullLink, read: MemorySpace) =>
+    awaitEach(
+      cycles,
+      () =>
+        slicesAt(snapshotOf(root), "user").some((slice) =>
+          slice.reads.some((entry) => entry.space === read)
+        ),
+    );
+
+  /**
+   * Renames the favorite of `viewer`, alice by default, as a runtime that
+   * runs nothing.
+   */
+  const renameFavorite = async (viewer = aliceSigner) => {
+    const writer = openRuntime(viewer, false);
+    const favorite = writer.getCell<{ name: string }>(
+      viewer.did() as MemorySpace,
+      "favorite",
+      { type: "object", properties: { name: { type: "string" } } },
+    );
+    await favorite.sync();
+    const tx = writer.edit();
+    favorite.withTx(tx).key("name").set("another name");
+    expect((await tx.commit().settled).error).toBeUndefined();
+    await writer.storageManager.synced();
+    await closeLastRuntime();
+  };
+
+  /** Resolves once the loop has left a root unloaded on a judgment. */
+  const servedFromStore = () =>
+    awaitEach(cycles, () => host!.stats().currency.servedFromStore > 0);
+
+  /**
+   * Moves the pattern pointer of the piece rooted at `root` to the pattern
+   * `program` compiles to, as a runtime that runs nothing.
+   */
+  const movePatternPointer = async (
+    root: NormalizedFullLink,
+    program: RuntimeProgram,
+  ) => {
+    const writer = openRuntime(setupSigner, false);
+    const compiled = await writer.patternManager.compilePattern(
+      program,
+      { space },
+    );
+    const ref = writer.patternManager.getArtifactEntryRef(compiled)!;
+    const cell = writer.getCellFromLink(root);
+    await cell.sync();
+    const tx = writer.edit();
+    cell.withTx(tx).setMetaRaw(
+      "patternIdentity",
+      { identity: ref.identity, symbol: ref.symbol },
+      rawMetaWriteAuthorization,
+    );
+    expect((await tx.commit().settled).error).toBeUndefined();
+    await writer.storageManager.synced();
+    await closeLastRuntime();
   };
 
   describe("instance members", () => {
@@ -398,16 +502,6 @@ describe("SpaceServer", () => {
         });
       }
 
-      /** Resolves once a slice of the piece at `root` read the space `read`. */
-      const sliceReads = (root: NormalizedFullLink, read: MemorySpace) =>
-        awaitEach(
-          cycles,
-          () =>
-            slicesAt(snapshotOf(root), "user").some((slice) =>
-              slice.reads.some((entry) => entry.space === read)
-            ),
-        );
-
       /**
        * Serves a piece that wishes for `#favorites` until alice's slice of
        * it is recorded, then parks the space, and returns the piece's root
@@ -422,29 +516,6 @@ describe("SpaceServer", () => {
         await host!.spaceServer(space)!.park("test-park");
         return watched;
       };
-
-      /**
-       * Renames the favorite of `viewer`, alice by default, as a runtime
-       * that runs nothing.
-       */
-      const renameFavorite = async (viewer = aliceSigner) => {
-        const writer = openRuntime(viewer, false);
-        const favorite = writer.getCell<{ name: string }>(
-          viewer.did() as MemorySpace,
-          "favorite",
-          { type: "object", properties: { name: { type: "string" } } },
-        );
-        await favorite.sync();
-        const tx = writer.edit();
-        favorite.withTx(tx).key("name").set("another name");
-        expect((await tx.commit().settled).error).toBeUndefined();
-        await writer.storageManager.synced();
-        await closeLastRuntime();
-      };
-
-      /** Resolves once the loop has left a root unloaded on a judgment. */
-      const servedFromStore = () =>
-        awaitEach(cycles, () => host!.stats().currency.servedFromStore > 0);
 
       it("counts a root that rests on the viewer's slice as one the store could serve, under `record`", async () => {
         await seedHome();
@@ -854,6 +925,209 @@ describe("SpaceServer", () => {
           expect(await recordOf(root)).toEqual({ mark: 0, epoch: EPOCH });
         });
       }
+    });
+
+    describe("judging a document a wish keeps for each user, which a client watches as a root", () => {
+      // A wish that reads the viewer's home space keeps what it found in a
+      // document each user holds an instance of, which a computation of the
+      // piece writes, and a client that watches the piece watches that
+      // document as a root. A run with no demander writes the serving
+      // identity's instance of it, with a back-link to the piece, and a
+      // structure load of the root reads that instance and starts the piece.
+
+      /** Runs `KEEPER_PROGRAM` as the serving identity's own client, and stops. */
+      const runAsServingIdentity = async () => {
+        const service = openRuntime(serviceSigner, false);
+        const compiled = await service.patternManager.compilePattern(
+          KEEPER_PROGRAM,
+          { space },
+        );
+        const argument = service.getCell<Record<string, unknown>>(
+          space,
+          "currency wish argument",
+          compiled.argumentSchema,
+        );
+        const result = service.getCell<Record<string, unknown>>(
+          space,
+          "currency wish result",
+          compiled.resultSchema,
+        );
+        const tx = service.edit();
+        argument.withTx(tx).set({});
+        service.run(tx, compiled, argument, result);
+        expect((await tx.commit().settled).error).toBeUndefined();
+        await result.pull();
+        service.runner.stop(result);
+        await service.idle();
+        await service.storageManager.synced();
+        await closeLastRuntime();
+      };
+
+      /**
+       * The ids of the documents no computation's id names that the
+       * sessions of `principal` demand as roots at that user's own instance.
+       */
+      const userRootsOf = (principal: string): string[] => [
+        ...new Set(
+          server.demandForSpace(space, {
+            excludePrincipal: serviceSigner.did(),
+          }).flatMap((share) => [...share.rows.values()]).filter((row) =>
+            row.root && row.scope === "user" &&
+            row.identity?.principal === principal &&
+            !row.id.startsWith("computed:")
+          ).map((row) => row.id),
+        ),
+      ];
+
+      /**
+       * Seeds alice's home space, has the serving identity run the piece
+       * with no demander, serves it to alice until her slice is recorded,
+       * and parks the space. Returns what `watch()` does.
+       */
+      const serveAliceAndPark = async () => {
+        await seedHome();
+        await runAsServingIdentity();
+        host = newHost("skip");
+        const watched = await watch<
+          { reader: string; notes: string[]; add: { text: string } }
+        >(KEEPER_PROGRAM);
+        await sliceReads(watched.root, home);
+        await host.whenQuiescent();
+        await host.spaceServer(space)!.park("test-park");
+        return watched;
+      };
+
+      /**
+       * Has the next tenure judge alice's roots, and resolves once it left
+       * one unloaded and came to rest.
+       */
+      const returnAsAlice = async () => {
+        await touchSpace();
+        await servedFromStore();
+        await host!.whenQuiescent();
+      };
+
+      it("holds the serving identity's instance of that document and the user's, and one record that writes it", async () => {
+        const { root } = await serveAliceAndPark();
+        const engine = await server.engineForSpace(space);
+
+        const [kept, ...others] = userRootsOf(aliceSigner.did());
+        expect(others).toEqual([]);
+        expect(selectCurrencyWriters(engine, { space, id: kept })).toEqual([
+          root.id,
+        ]);
+        for (const signer of [serviceSigner, aliceSigner]) {
+          expect(
+            Engine.read(engine, {
+              id: kept,
+              scopeKey: resolveScopeKey("user", { principal: signer.did() }),
+            }),
+          ).not.toBeNull();
+        }
+      });
+
+      it("leaves the piece unstarted for a returning user, under `skip`", async () => {
+        const { root } = await serveAliceAndPark();
+
+        await returnAsAlice();
+
+        expect(serves(root)).toBe(false);
+        expect(host!.stats().currency.falseClean).toBe(0);
+      });
+
+      it("returns that document as a root the store can serve, judged as the piece, for a returning user", async () => {
+        const { root } = await serveAliceAndPark();
+        await returnAsAlice();
+        const [kept] = userRootsOf(aliceSigner.did());
+
+        expect(
+          (await server.judgeCurrencyRoots(space, [kept], {
+            excludePrincipal: serviceSigner.did(),
+            epoch: EPOCH,
+            scoped: [kept],
+          })).servable,
+        ).toEqual([{ root: kept, piece: root.id, origins: [] }]);
+      });
+
+      it("starts the piece for a user who has not visited, and counts that user's instance as not vouched for, under `skip`", async () => {
+        const { root } = await serveAliceAndPark();
+        await returnAsAlice();
+        await seedHome(bobSigner);
+        const bob = openRuntime(bobSigner, true);
+        const result = bob.getCellFromLink(root);
+        await result.sync();
+
+        result.sink(() => {});
+
+        await awaitEach(cycles, () => serves(root));
+        await host!.whenQuiescent();
+        expect(host!.stats().currency.refused["unvouched-instance"])
+          .toBeGreaterThan(0);
+        expect(
+          (await recordOf(
+            root,
+            resolveScopeKey("user", { principal: bobSigner.did() }),
+          ))?.mark,
+        ).toBe(0);
+      });
+
+      it("starts the piece once the returning user's home space changes while it is left unstarted, under `skip`", async () => {
+        const { alice, root } = await serveAliceAndPark();
+        await returnAsAlice();
+        expect(serves(root)).toBe(false);
+
+        await renameFavorite();
+
+        await awaitEach(cycles, () => serves(root));
+        await waitForCellValue(
+          alice,
+          alice.getCellFromLink<{ reader: string }>(root).key("reader"),
+          (value: string | undefined) =>
+            value?.includes("another name") === true,
+          { stuckLabel: "alice's `reader` to hold the favorite's new name" },
+        );
+      });
+
+      it("starts the piece once its pattern pointer moves while it is left unstarted, under `skip`", async () => {
+        const { root } = await serveAliceAndPark();
+        await returnAsAlice();
+        expect(serves(root)).toBe(false);
+        const rearmed = host!.stats().currency.rearmed;
+
+        await movePatternPointer(root, wishProgram("{ query: '#favorites' }"));
+
+        await awaitEach(cycles, () => serves(root));
+        expect(host!.stats().currency.rearmed).toBeGreaterThan(rearmed);
+      });
+
+      it("starts the piece for an event to its stream, and runs the handler, where it was left unstarted, under `skip`", async () => {
+        const { result, root } = await serveAliceAndPark();
+        await returnAsAlice();
+        expect(serves(root)).toBe(false);
+
+        result.key("add").send({ text: "sent while unstarted" });
+
+        await awaitEach(cycles, () => serves(root));
+        await host!.whenQuiescent();
+        // Read as a runtime that runs nothing, which holds what the store
+        // does and no preview of the handler's write.
+        const reader = openRuntime(setupSigner, false);
+        const stored = reader.getCellFromLink(root).asSchema<
+          { notes: string[] }
+        >({
+          type: "object",
+          properties: {
+            notes: { type: "array", items: { type: "string" } },
+          },
+        });
+        await waitForCellValue(
+          reader,
+          stored.key("notes"),
+          (notes: string[] | undefined) => notes?.length === 1,
+          { stuckLabel: "the handler's note in the store" },
+        );
+        expect(stored.key("notes").get()).toEqual(["sent while unstarted"]);
+      });
     });
 
     describe("recording a piece whose headless wish shares a hashtag resolver", () => {

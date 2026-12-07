@@ -190,6 +190,7 @@ import {
   selectCurrencyNextExpiry,
   selectCurrencyPiece,
   selectCurrencyReadersMoved,
+  selectCurrencySoleOwner,
   selectCurrencySourcePosition,
   selectCurrencySources,
   selectCurrencyWriters,
@@ -14393,8 +14394,8 @@ export class Server {
   }
 
   /**
-   * Judges which of `roots`, ids of space-scoped documents awaiting a
-   * structure load, the store can serve with no piece started
+   * Judges which of `roots`, ids of documents awaiting a structure load,
+   * the store can serve with no piece started
    * (serving-loop.md §1), against the demand rows of `space`'s client
    * sessions as `demandForSpace()` reads them, after bringing the currency
    * index's marks up to the store's head. A root that is no result document
@@ -14408,6 +14409,17 @@ export class Server {
    * is absent or carries neither a `result` field nor a pattern pointer
    * (`isPlainDocument()`) is one a structure load starts no piece from,
    * whatever writes it. It is judged as no piece and returned in `plain`.
+   *
+   * `scoped` are the roots demanded at an instance narrower than the space.
+   * A structure load of such a root reads the serving identity's instance of
+   * it before the space's, so the space instance's back-links do not say
+   * which piece that load starts, and a root of `scoped` that is no
+   * `computed:` document is judged as the one piece recorded as writing or
+   * owning it (`selectCurrencySoleOwner()`), with no document read. Its
+   * instance for each viewer who demands it is among the demand rows, so
+   * that piece passes only where its slice at each such viewer's key
+   * answers for the instance. One that no record names, or that the records
+   * of several pieces name, is judged as no piece, and is never plain.
    *
    * A root may rest on a slice that read another space. Each space read by
    * a slice the demand rows are resolved under is followed first: one that
@@ -14436,6 +14448,7 @@ export class Server {
       excludePrincipal?: string;
       epoch: string;
       running?: readonly string[];
+      scoped?: readonly string[];
     },
   ): Promise<{
     /**
@@ -14482,16 +14495,24 @@ export class Server {
     /** The roots a structure load starts no piece from. */
     const plain = new Set<string>();
 
+    /** The roots demanded at an instance narrower than the space. */
+    const scoped = new Set(options.scoped);
+
     /**
      * The recorded piece `root` leads to: the one piece recorded as deriving
-     * it where it is a computed document, or else the piece its back-links
-     * reach, if they reach one. A root that is no computed document and
-     * whose stored space instance is plain leads to none, and is noted in
-     * `plain`.
+     * it where it is a computed document, the one piece recorded as writing
+     * or owning it where it is any other document demanded narrower than
+     * the space, or else the piece its back-links reach, if they reach one.
+     * A root that is no computed document and whose stored space instance is
+     * plain leads to none, and is noted in `plain` unless it is demanded
+     * narrower than the space.
      */
     const pieceOf = (root: string): string | undefined => {
       const deriver = selectCurrencyDeriver(engine, { space, id: root });
       if (deriver !== undefined) return deriver;
+      if (scoped.has(root) && !isComputedId(root)) {
+        return selectCurrencySoleOwner(engine, { space, id: root });
+      }
       let id = root;
       for (let hops = 0; hops <= CURRENCY_ROOT_HOPS_MAX; hops++) {
         if (selectCurrencyPiece(engine, { piece: id }) !== undefined) {

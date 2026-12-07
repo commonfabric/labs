@@ -534,6 +534,7 @@ class PlaneMemoryServer implements HostMemoryServer {
       excludePrincipal?: string;
       epoch: string;
       running?: readonly string[];
+      scoped?: readonly string[];
     },
   ): ReturnType<HostMemoryServer["judgeCurrencyRoots"]> {
     return this.#endpoint.request("server.judgeCurrencyRoots", {
@@ -544,6 +545,7 @@ class PlaneMemoryServer implements HostMemoryServer {
       running: options.running === undefined ? undefined : [
         ...options.running,
       ],
+      scoped: options.scoped === undefined ? undefined : [...options.scoped],
     });
   }
 

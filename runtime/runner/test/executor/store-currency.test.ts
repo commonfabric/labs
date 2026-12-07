@@ -876,55 +876,156 @@ describe("StoreCurrency", () => {
     });
 
     describe("judge()", () => {
-      it("asks the memory server about the space-scoped roots and the `computed:` roots of any scope, and about no other narrower root", async () => {
-        const asked: string[][] = [];
-        const currency = new StoreCurrency({
-          space: SPACE,
-          server: {
-            judgeCurrencyRoots: (_space, roots) => {
-              asked.push([...roots]);
-              return Promise.resolve({
-                servable: roots.map((root) => ({
-                  root,
-                  piece: "of:piece",
-                  origins: [],
-                })),
-                held: [],
-                upstream: [],
-                refused: {},
-                marked: [],
-              });
-            },
-          } as Pick<HostMemoryServer, "judgeCurrencyRoots"> as HostMemoryServer,
-          mode: "skip",
-          epoch: "epoch-one",
-          serviceIdentity: "did:key:service",
-          stats: emptyServingLoopStats(),
-          onOwed: () => {},
-          onMarked: () => {},
-        });
+      describe("for roots demanded at more than one scope", () => {
+        let asked: Array<{ roots: string[]; scoped: string[] | undefined }>;
+
         const idleRuntime = {
           scheduler: { hasNodesUnderDemandRoot: () => false },
         } as unknown as Runtime;
 
-        const judged = await currency.judge(
-          idleRuntime,
-          new Map([
-            ["shared", { id: "of:result", scope: "space" }],
-            ["derived", { id: "computed:total", scope: "space" }],
-            ["own-derived", { id: "computed:draft", scope: "user" }],
-            ["own-state", { id: "of:draft", scope: "user" }],
-          ]),
-          () => true,
-          true,
-        );
+        /** An instance whose memory server finds every root servable. */
+        const newCurrency = () =>
+          new StoreCurrency({
+            space: SPACE,
+            server: {
+              judgeCurrencyRoots: (_space, roots, options) => {
+                asked.push({
+                  roots: [...roots],
+                  scoped: options.scoped === undefined
+                    ? undefined
+                    : [...options.scoped],
+                });
+                return Promise.resolve({
+                  servable: roots.map((root) => ({
+                    root,
+                    piece: "of:piece",
+                    origins: [],
+                  })),
+                  held: [],
+                  upstream: [],
+                  refused: {},
+                  marked: [],
+                });
+              },
+            } as Pick<
+              HostMemoryServer,
+              "judgeCurrencyRoots"
+            > as HostMemoryServer,
+            mode: "skip",
+            epoch: "epoch-one",
+            serviceIdentity: "did:key:service",
+            stats: emptyServingLoopStats(),
+            onOwed: () => {},
+            onMarked: () => {},
+          });
 
-        expect(asked).toEqual([[
-          "of:result",
-          "computed:total",
-          "computed:draft",
-        ]]);
-        expect(judged.servable).toEqual(["shared", "derived", "own-derived"]);
+        beforeEach(() => {
+          asked = [];
+        });
+
+        it("asks the memory server about the roots of every scope, and names to it those demanded narrower than the space", async () => {
+          const judged = await newCurrency().judge(
+            idleRuntime,
+            new Map([
+              ["shared", { id: "of:result", scope: "space" }],
+              ["derived", { id: "computed:total", scope: "space" }],
+              ["own-derived", { id: "computed:draft", scope: "user" }],
+              ["own-state", { id: "of:draft", scope: "user" }],
+              ["own-field", { id: "of:field", scope: "session" }],
+            ]),
+            () => true,
+            true,
+          );
+
+          expect(asked).toEqual([{
+            roots: [
+              "of:result",
+              "computed:total",
+              "computed:draft",
+              "of:draft",
+              "of:field",
+            ],
+            scoped: ["computed:draft", "of:draft", "of:field"],
+          }]);
+          expect(judged.servable).toEqual([
+            "shared",
+            "derived",
+            "own-derived",
+            "own-state",
+            "own-field",
+          ]);
+        });
+
+        it("names no root to the memory server as demanded narrower than the space where every root is space-scoped", async () => {
+          await newCurrency().judge(
+            idleRuntime,
+            new Map([["shared", { id: "of:result", scope: "space" }]]),
+            () => true,
+            true,
+          );
+
+          expect(asked).toEqual([{ roots: ["of:result"], scoped: undefined }]);
+        });
+
+        it("judges a root narrower than the space under each key that names its id", async () => {
+          const judged = await newCurrency().judge(
+            idleRuntime,
+            new Map([
+              ["alice", { id: "of:draft", scope: "user" }],
+              ["bob", { id: "of:draft", scope: "user" }],
+            ]),
+            () => true,
+            true,
+          );
+
+          expect(asked).toEqual([{
+            roots: ["of:draft"],
+            scoped: ["of:draft"],
+          }]);
+          expect(judged.servable).toEqual(["alice", "bob"]);
+        });
+
+        it("leaves a root narrower than the space that is no `computed:` document unjudged while its id is judged at the space's scope", async () => {
+          const judged = await newCurrency().judge(
+            idleRuntime,
+            new Map([
+              ["own-state", { id: "of:draft", scope: "user" }],
+              ["shared-state", { id: "of:draft", scope: "space" }],
+              ["own-derived", { id: "computed:total", scope: "user" }],
+              ["derived", { id: "computed:total", scope: "space" }],
+            ]),
+            () => true,
+            true,
+          );
+
+          expect(asked).toEqual([{
+            roots: ["of:draft", "computed:total"],
+            scoped: ["computed:total"],
+          }]);
+          expect(judged.servable).toEqual([
+            "shared-state",
+            "own-derived",
+            "derived",
+          ]);
+        });
+
+        it("judges a root narrower than the space whose id is demanded at the space's scope by a root that is not eligible", async () => {
+          const judged = await newCurrency().judge(
+            idleRuntime,
+            new Map([
+              ["own-state", { id: "of:draft", scope: "user" }],
+              ["shared-state", { id: "of:draft", scope: "space" }],
+            ]),
+            (key) => key !== "shared-state",
+            true,
+          );
+
+          expect(asked).toEqual([{
+            roots: ["of:draft"],
+            scoped: ["of:draft"],
+          }]);
+          expect(judged.servable).toEqual(["own-state"]);
+        });
       });
 
       describe("for a root the memory server finds plain", () => {

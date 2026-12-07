@@ -14,6 +14,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { stub } from "@std/testing/mock";
 import { namesInstancesByDefault } from "../../src/builder/instance-name.ts";
 import {
   ServingPlane,
@@ -270,6 +271,45 @@ describe("ServingPortBridge", () => {
       bridge.observer.viewsChanged(space, "a");
       await views.promise;
       expect(changed).toEqual([space, other]);
+    });
+
+    it("hands the server a judgment's options as the worker gave them, and each one only where the worker gave it", async () => {
+      start();
+      const asked: unknown[] = [];
+      using _judge = stub(
+        server,
+        "judgeCurrencyRoots",
+        (_space, _roots, options) => {
+          asked.push(options);
+          return Promise.resolve({
+            servable: [],
+            held: [],
+            upstream: [],
+            refused: {},
+            marked: [],
+          });
+        },
+      );
+
+      await plane.server.judgeCurrencyRoots(space, ["of:state"], {
+        excludePrincipal: alice,
+        epoch: "release-7",
+        running: ["of:running"],
+        scoped: ["of:state"],
+      });
+      await plane.server.judgeCurrencyRoots(space, ["of:state"], {
+        epoch: "release-7",
+      });
+
+      expect(asked).toStrictEqual([
+        {
+          excludePrincipal: alice,
+          epoch: "release-7",
+          running: ["of:running"],
+          scoped: ["of:state"],
+        },
+        { epoch: "release-7" },
+      ]);
     });
 
     it("replaces the demand a space carries through the server, which refuses a row of a serving session of the excluded principal", async () => {
