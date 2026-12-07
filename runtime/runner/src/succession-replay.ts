@@ -91,7 +91,10 @@ export type SuccessionClosureLoader = (
  * position; before it, the next entry's source document listing the previous
  * entry among its delegations, which a source update stages there once it
  * commits. A transition whose staging failed before the member recorded it
- * adds nothing.
+ * adds nothing. That document is the space's rather than the piece's, so a
+ * source update of another piece between the same two patterns evidences a
+ * transition of this one that was no source update as well, which
+ * `docs/specs/cfc-conformance-statement.md` carries as a residual.
  *
  * Only the edges a match makes are added. The transition also took in each
  * predecessor's attested list as it was written then, and the document holding

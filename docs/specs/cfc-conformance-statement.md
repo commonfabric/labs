@@ -1245,6 +1245,23 @@ carries the specs#101 `SPEC-PENDING` marker.
   itself under 10 milliseconds, measured. It adds an edge per module per
   earlier source update not already recorded at that position, 514 on that
   Home.
+- An over-grant before the record's span. There the evidence that a
+  transition was a source update is the next entry's source document listing
+  the previous entry, and that document belongs to the space rather than to
+  the piece, and says nothing of when the listing was written. A source update
+  of another piece between the same two patterns, made before or after, writes
+  the same listing, so a transition of this piece that was no source update is
+  re-derived as one. The modules that succeed it in this piece then reach the
+  previous pattern's modules, where the design grants what another piece adds
+  to a record only to a module that succeeds after the addition
+  (`composeRecordedEdges`), and a later transition that is no source update,
+  back to the pattern it moved to, grants them as well. It takes a transition
+  older than the piece's record that was no source update, between two patterns
+  that a source update of another piece in the same space also went between. A
+  piece keeps no record of its own older than the member that tells its source
+  updates apart from its other transitions, so the alternative is to re-derive
+  nothing before the record's span, which leaves a piece damaged there to a
+  repair its owner makes explicitly.
 - A grant whose staging failed. The piece's own authority does not depend on
   the staging, but the grant stays missing from the cache records where nothing
   of the piece's carries it to them, so three readers of the records alone are
