@@ -1435,8 +1435,9 @@ When both peers advertise `syncLabelTableV1`, a `SessionSync` in
 `labelPathTable` arrays. Only `upserts[].doc.cfc.labelMap.entries[]` uses these
 tables: a `.label` object or `.path` array may be replaced with its nonnegative
 integer index into the corresponding table. Each table is selected independently
-when it saves bytes. Canonical content hashes deduplicate equal labels and paths
-internally; the wire carries only indices and one copy of each selected value.
+when it saves bytes. The sender deduplicates equal labels and paths by their
+canonical memory wire text; the wire carries only indices and one copy of each
+selected value.
 
 Inline, nonindexed CFC metadata is preserved unchanged for semantic readers,
 including malformed metadata and `cfc: null` (no stored policy). The codec

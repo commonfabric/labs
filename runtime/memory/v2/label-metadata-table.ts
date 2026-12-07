@@ -9,7 +9,6 @@ import {
   deepFreeze,
   type FabricPlainObject,
   type FabricValue,
-  hashOf,
   isValidFabricPlainObject,
   isValidFabricValue,
 } from "@commonfabric/data-model";
@@ -74,8 +73,11 @@ const tables: readonly TableSpec[] = [
 
 /** Candidate shared value and its exact transport cost. */
 interface Candidate {
-  /** Canonical content identity, including the hash algorithm tag. */
-  hash: string;
+  /**
+   * The value's canonical memory wire text, which two values share exactly
+   * when their contents are equal.
+   */
+  text: string;
 
   /** Original value, kept opaque to the transport. */
   value: TableValue;
@@ -92,11 +94,11 @@ interface CompressionTable {
   /** Position and accepted input shape. */
   spec: TableSpec;
 
-  /** Avoids repeated validation and hashing of the same object. */
+  /** Avoids repeated validation and encoding of the same object. */
   byIdentity: WeakMap<object, Candidate>;
 
-  /** Deduplicates independently allocated equal values by canonical hash. */
-  byHash: Map<string, Candidate>;
+  /** Deduplicates independently allocated equal values by canonical text. */
+  byText: Map<string, Candidate>;
 
   /** Index selected for each beneficial candidate. */
   selected: Map<string, number>;
@@ -128,7 +130,7 @@ export function compressLabelMetadata(
     return {
       spec,
       byIdentity: new WeakMap(),
-      byHash: new Map(),
+      byText: new Map(),
       selected: new Map(),
       values: [],
     };
@@ -159,7 +161,7 @@ export function compressLabelMetadata(
     const candidate = state.byIdentity.get(value);
     return candidate === undefined
       ? value
-      : state.selected.get(candidate.hash) ?? value;
+      : state.selected.get(candidate.text) ?? value;
   });
   return { ...rewritten, ...dictionaries };
 }
@@ -247,7 +249,13 @@ function isLabelPath(value: unknown): value is readonly string[] {
   return true;
 }
 
-/** Helper for compression, which hashes each object once within its envelope. */
+/**
+ * Helper for compression, which encodes each object once within its envelope
+ * and groups equal values by the encoded text. The text caches nothing:
+ * `hashOf()` caches a hash on every deep-frozen object it is given for as long
+ * as the object lives, and a stored label map keeps its labels and paths that
+ * long.
+ */
 function collectCandidate(state: CompressionTable, value: unknown): void {
   if (!isPlainObject(value) && !Array.isArray(value)) {
     return;
@@ -257,11 +265,16 @@ function collectCandidate(state: CompressionTable, value: unknown): void {
     if (!state.spec.valid(value)) {
       return;
     }
-    const hash = hashOf(value).toString();
-    candidate = state.byHash.get(hash);
+    const text = encodeMemoryBoundary(value);
+    candidate = state.byText.get(text);
     if (candidate === undefined) {
-      candidate = { hash, value, count: 0, bytes: encodedBytes(value) };
-      state.byHash.set(hash, candidate);
+      candidate = {
+        text,
+        value,
+        count: 0,
+        bytes: textEncoder.encode(text).byteLength,
+      };
+      state.byText.set(text, candidate);
     }
     state.byIdentity.set(value, candidate);
   }
@@ -275,7 +288,7 @@ function collectCandidate(state: CompressionTable, value: unknown): void {
 function selectCandidates(state: CompressionTable): number {
   let savings = 0;
   let expandedBytes = 0;
-  for (const candidate of state.byHash.values()) {
+  for (const candidate of state.byText.values()) {
     const reference = state.values.length;
     // The codec tag cancels between the two one-value encodings. A singleton
     // array measures the table member including escaped content.
@@ -287,7 +300,7 @@ function selectCandidates(state: CompressionTable): number {
     // expansion still sees it; it gets no slot. Checked only for a label
     // that would otherwise be interned, since the check walks the label.
     if (net > 0 && isSelfContainedLabel(candidate.value, state.spec)) {
-      state.selected.set(candidate.hash, reference);
+      state.selected.set(candidate.text, reference);
       state.values.push(candidate.value);
       savings += net;
       expandedBytes += candidate.bytes * candidate.count;
