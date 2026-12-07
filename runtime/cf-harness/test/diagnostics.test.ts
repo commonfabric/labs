@@ -1281,6 +1281,24 @@ describe("diagnostics", () => {
         ]);
       });
 
+      it("records no failure for an outcome the sandbox withheld", () => {
+        for (const toolId of ["view_image", "edit_file", "write_file"]) {
+          expect(
+            classifyBuiltinToolFailure(toolId, {}, fileError("withheld"), AT),
+          ).toBeUndefined();
+        }
+        expect(
+          classifyBuiltinToolFailure("web_fetch", {}, {
+            type: "cf-harness.web-fetch-error",
+            outputId: createToolOutputId("run-file", "web_fetch", 1),
+            url: "https://public.example/a.png",
+            code: "withheld",
+            message: "withheld",
+            fetchedAt: AT,
+          }, AT),
+        ).toBeUndefined();
+      });
+
       it("records the tool it ran and the exit code it carried", () => {
         for (const toolId of ["view_image", "edit_file", "write_file"]) {
           const failure = classifyBuiltinToolFailure(

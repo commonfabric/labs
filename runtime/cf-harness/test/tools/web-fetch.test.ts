@@ -6,6 +6,7 @@ import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { createHarnessCfcInvocationContext } from "../../src/contracts/cfc-invocation-context.ts";
 import { createToolOutputId } from "../../src/contracts/tool-result.ts";
 import type {
+  SandboxCommandResult,
   SandboxRuntime,
   SandboxShellRequest,
 } from "../../src/sandbox/types.ts";
@@ -40,6 +41,7 @@ import {
   TEST_TLS_COMMON_NAME_ONLY,
   TEST_TLS_SERVER,
 } from "../support/web-fetch-network.ts";
+import { mediatedResult } from "../support/mediated-result.ts";
 import { MAX_IMAGE_ATTACHMENT_BYTES } from "../../src/image-attachments.ts";
 import { DenoProcessRunner } from "../../src/sandbox/process-runner.ts";
 import { afterEach, describe, it } from "@commonfabric/test-support/test";
@@ -1428,15 +1430,21 @@ describe("web-fetch", () => {
      * A sandbox that records each shell it runs and answers `exitCode`, or
      * fails as a broken sandbox does when `exitCode` is an error.
      */
-    const recordingSandbox = (exitCode: number | Error = 0) => {
+    const recordingSandbox = (
+      answer: number | Error | SandboxCommandResult = 0,
+    ) => {
       const shells: SandboxShellRequest[] = [];
       const sandbox: SandboxRuntime = {
         ...unusedSandbox,
         runShell: (request) => {
           shells.push(request);
-          return exitCode instanceof Error
-            ? Promise.reject(exitCode)
-            : Promise.resolve({ stdout: "", stderr: "", exitCode });
+          return answer instanceof Error
+            ? Promise.reject(answer)
+            : Promise.resolve(
+              typeof answer === "number"
+                ? { stdout: "", stderr: "", exitCode: answer }
+                : answer,
+            );
         },
       };
       return { sandbox, shells };
@@ -1496,6 +1504,7 @@ describe("web-fetch", () => {
       const path = `/workspace/web-fetch/${digest.slice(7)}.png`;
       expect(output).toEqual({
         type: "cf-harness.web-fetch-file",
+        rawOutcome: true,
         outputId: "run-1:web_fetch:1",
         url: "http://public.example/harbor.png",
         finalUrl: "http://public.example/harbor.png",
@@ -1669,6 +1678,75 @@ describe("web-fetch", () => {
       });
     });
 
+    describe("the write's exit status", () => {
+      const SECRET = { confidentiality: ["secret"] };
+      const save = async (
+        answer: SandboxCommandResult,
+        run: Pick<HarnessToolContext, "cfcEnforcementMode"> = {
+          cfcEnforcementMode: "observe",
+        },
+      ) => {
+        await server?.close();
+        const { port } = startServer(picture(PNG, "image/png"));
+        return createWebFetchTool({
+          localNetworks: () => [],
+          network: servedNetwork(port),
+        }).invoke(
+          { ...createContext(recordingSandbox(answer).sandbox), ...run },
+          { url: "http://public.example/harbor.png", ...SAVE },
+        );
+      };
+
+      it("labels a saved picture and a failed save with the exit status the sandbox released", async () => {
+        expect(await save(mediatedResult(0, { label: SECRET }))).toMatchObject({
+          type: "cf-harness.web-fetch-file",
+          outcomeLabel: SECRET,
+        });
+        // The failure shows no error output, so its label stays out.
+        expect(
+          await save(
+            mediatedResult(1, {
+              label: SECRET,
+              stderr: "disk full",
+              stderrLabel: { confidentiality: ["stderr-secret"] },
+            }),
+          ),
+        ).toMatchObject({ code: "write_failed", outcomeLabel: SECRET });
+        expect(await save(mediatedResult(0))).not.toHaveProperty(
+          "outcomeLabel",
+        );
+      });
+
+      it("withholds a save and a failed save the sandbox did not release alike, under the page's caveats, keeping each raw outcome for the run's record", async () => {
+        for (const exitCode of [0, 1]) {
+          const result = mediatedResult(exitCode, {
+            label: SECRET,
+            released: false,
+          });
+          const output = expectError(await save(result));
+          expect(output).toMatchObject({
+            code: "withheld",
+            message:
+              "the sandbox did not release whether web_fetch saved the picture",
+            outcomeLabel: {
+              confidentiality: caveatsOf("http://public.example"),
+            },
+            exitCode,
+            cfcResult: result.cfcResult,
+          });
+        }
+      });
+
+      it("returns `withheld` for a raw exit status in an enforcing run", async () => {
+        expect(
+          await save(
+            { stdout: "", stderr: "", exitCode: 0 },
+            { cfcEnforcementMode: "enforce-strict" },
+          ),
+        ).toMatchObject({ code: "withheld" });
+      });
+    });
+
     describe("the run's record of saved pictures", () => {
       /** web_fetch's output, and its records, with `sandbox` and `record`. */
       const fetchRecording = async (
@@ -1700,10 +1778,13 @@ describe("web-fetch", () => {
         const output = await saved.output;
         const digest = await sha256Bytes(PNG);
 
+        // The record is what the host received, before the sandbox wrote it,
+        // so it has no outcome to mark.
+        expect(output).toMatchObject({ rawOutcome: true });
         expect(saved.records).toEqual([{
           type: "cf-harness.web-fetch-picture",
           runId: "run-1",
-          picture: output,
+          picture: { ...output, rawOutcome: undefined },
           label: { confidentiality: caveatsOf("http://public.example") },
           ingest: cfcAtom.externalUrlFetchIngest(
             "http://public.example/harbor.png",
@@ -1741,13 +1822,16 @@ describe("web-fetch", () => {
     it("returns `not_admitted`, asking the network nothing, in a run whose read ceiling does not admit a page's caveats", async () => {
       await server?.close();
       const { port } = startServer(picture(PNG, "image/png"));
+      const saved = mediatedResult(0, {
+        label: { confidentiality: caveatsOf("http://public.example") },
+      });
       const fetchUnder = (cfcReadCaveatKinds?: string[]) =>
         createWebFetchTool({
           localNetworks: () => [],
           network: servedNetwork(port),
         }).invoke(
           {
-            ...createContext(recordingSandbox().sandbox),
+            ...createContext(recordingSandbox(saved).sandbox),
             cfcReadMaxConfidentiality: ["did:key:zOwner"],
             ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
           },
