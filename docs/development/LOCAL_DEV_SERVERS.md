@@ -64,9 +64,9 @@ installer writes, and does not start where that store is not set up, and any
 other Mac does not start at all; Linux serves on its native runtime too, the
 store gVisor's Linux installer writes under `~/.local/share/runsc-cfc`, and does
 not start where that store is not set up, where a console that forwards host
-ports or names the `bridge` network finds no `pasta` (passt) or `setpriv` on
-`PATH` or, for a root console, no `unshare` (a console that does neither needs
-none of the three), or
+ports or sets `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` finds no `pasta` (passt)
+or `setpriv` on `PATH` or, for a root console, no `unshare` (a console that does
+neither, `none` and `host` among them, needs none of the three), or
 where the console is not root and the host gives it no unprivileged user
 namespace (`user.max_user_namespaces` 0, `kernel.unprivileged_userns_clone` 0
 or `kernel.apparmor_restrict_unprivileged_userns` 1), which the store's

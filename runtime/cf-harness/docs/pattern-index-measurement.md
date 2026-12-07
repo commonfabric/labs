@@ -105,8 +105,9 @@ named as not taken rather than left out.
    `CF_HARNESS_RUNSC_BINARY`, and where a network that forwards host ports or
    names `bridge` finds no `pasta` or `setpriv` (or, for root, no `unshare`),
    which any other network does not need. A named `runsc` takes no default, so
-   none of those refusals applies to it. A run written before runs recorded the
-   runtime reads as not recorded.
+   the refusals about the store do not apply to it; those about pasta, and about
+   a user namespace for pasta, do where its network is pasta's. A run written
+   before runs recorded the runtime reads as not recorded.
 
 ## Running a batch
 

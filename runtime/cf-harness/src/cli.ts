@@ -861,8 +861,9 @@ Environment:
   CF_HARNESS_SKILLS_REGISTRY_URL Default value for --skills-registry-url
   CF_HARNESS_DOCKER_NETWORK_MODE none | bridge | host, in Docker's words. bridge
                                 reaches the forwarded host ports and the internet;
-                                unset, the forwarded host ports alone, and with none
-                                forwarded a loopback of the sandbox's own (none). The
+                                unset, on Linux the forwarded host ports alone, and
+                                with none forwarded, on any platform, a loopback of
+                                the sandbox's own (none). The
                                 network itself holds every program to that; host is
                                 the host's own network. On macOS bridge is the VM's
                                 network, and the only one that reaches forwarded

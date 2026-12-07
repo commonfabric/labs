@@ -179,13 +179,14 @@ dependency readiness.
   `bash` tool inspects no command's text. What the network grants is set per
   launch (deviation 3). A run that forwards no host port and names no network
   has a loopback of its own and nothing more. A Linux run that forwards host
-  ports (`CFC_VM_FORWARD_PORTS`) reaches those ports of the host's loopback and
-  nothing else. A run reaches the internet only where its launch names the
-  `bridge` network (`CF_HARNESS_DOCKER_NETWORK_MODE=bridge`), and then reaches
-  it as the host does, the host's other addresses and its local network
-  included; on macOS only such a run reaches forwarded host ports. A launch that
-  names the `host` network gives the sandbox the host's own. `web_fetch` and web
-  child profiles run on the host, under their own bounded request policies.
+  ports (`CFC_VM_FORWARD_PORTS`) and names no network reaches those ports of the
+  host's loopback and nothing else. A launch that sets
+  `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` grants the internet beside any
+  forwarded ports, as the host reaches it, the host's other addresses and its
+  local network included; on macOS only such a run reaches forwarded host ports.
+  A launch that sets it to `host` gives the sandbox the host's own network, the
+  internet included. `web_fetch` and web child profiles run on the host, under
+  their own bounded request policies.
 - Gateway attribution: OpenAI-compatible requests carry bounded `x-cf-harness-*`
   and `User-Agent` provenance fields. These contain operational origin labels,
   not prompts, tool content, secrets, or personal identifiers. The Codex
