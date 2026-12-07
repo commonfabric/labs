@@ -19,6 +19,9 @@ export const GRAVITY = 1800;
 /** How long a heap's balls take to grow or shrink to a new size, in seconds. */
 export const GROWING = 0.5;
 
+/** How long a heap's balls wait after growing before they may grow again, in seconds. */
+export const REGROWING = 60 * 60;
+
 /**
  * Returns how big the balls are so that `count` of them fit in an area
  * `width` by `height`, heaped as loosely as poured balls heap, but no bigger
@@ -76,7 +79,10 @@ export function heapDiameter(
  * does nothing until something changes. A heap at rest with balls sticking out
  * of the top of the box, or that has stopped moving with balls stuck on the
  * slope, is made of balls half a pixel smaller, and smaller again, until they
- * all fit.
+ * all fit. The heap remembers how big it has had to make its balls to fit
+ * each number of them in its box, and makes them no bigger than that while it
+ * holds as many or more, so that they do not grow only to shrink again. Its
+ * balls grow at most once every `REGROWING` seconds.
  */
 export class HeapWorld {
   #width: number;
@@ -103,6 +109,10 @@ export class HeapWorld {
   #insideSince = Infinity;
   #resting = true;
   #columns = 0;
+  /** How big the heap has had to make its balls to fit, by how many it held. */
+  #fitted = new Map<number, number>();
+  /** When the balls last grew, in seconds. */
+  #grewAt = -Infinity;
 
   /** Constructs an instance for a box `width` by `height`, with balls `diameter` across. */
   constructor(width: number, height: number, diameter: number) {
@@ -151,20 +161,41 @@ export class HeapWorld {
     return this.#members.has(id);
   }
 
-  /** Makes the box `width` by `height`, and wakes the heap. */
+  /**
+   * Makes the box `width` by `height`, forgets how big the balls had to be
+   * to fit the box it was, and wakes the heap.
+   */
   resize(width: number, height: number): void {
     if (width === this.#width && height === this.#height) return;
     this.#width = width;
     this.#height = height;
+    this.#fitted.clear();
     this.#awake.fill(1);
     this.#wake();
   }
 
   /**
-   * Makes the balls `diameter` across, over `GROWING` seconds from the size
-   * they are now, or at once when not `gently`, and wakes the heap.
+   * Makes the balls `planned` across, or, when smaller, the smallest the heap
+   * has had to make them to fit as many balls as it holds or fewer, over
+   * `GROWING` seconds from the size they are now, or at once when not
+   * `gently`, and wakes the heap; but leaves them as they are when that would
+   * make them bigger than they are and are becoming less than `REGROWING`
+   * seconds after they last grew, `now` being the time in seconds.
    */
-  setDiameter(diameter: number, gently: boolean): void {
+  plan(planned: number, gently: boolean, now: number): void {
+    let diameter = planned;
+    for (const [count, fitted] of this.#fitted) {
+      if (count <= this.#ids.length) diameter = Math.min(diameter, fitted);
+    }
+    if (diameter > Math.max(this.#d, this.#to)) {
+      if (now < this.#grewAt + REGROWING) return;
+      this.#grewAt = now;
+    }
+    this.#setDiameter(diameter, gently);
+  }
+
+  /** Helper for the methods that size the balls, which makes them `diameter` across as `plan()` says. */
+  #setDiameter(diameter: number, gently: boolean): void {
     if (diameter === this.#to && (gently || diameter === this.#d)) return;
     this.#from = gently ? this.#d : diameter;
     this.#to = diameter;
@@ -236,6 +267,7 @@ export class HeapWorld {
     let d = this.#to;
     const rowsOf = (size: number) => Math.ceil(this.#ids.length / Math.max(1, Math.floor(this.#width / size)));
     while (d > 1 && rowsOf(d) * d > this.#height) d = Math.max(1, d - 0.5);
+    if (d < this.#to) this.#fitted.set(this.#ids.length, d);
     const across = Math.max(1, Math.floor(this.#width / d));
     for (let i = 0; i < this.#ids.length; i++) {
       this.#x[i] = this.#px[i] = d / 2 + (i % across) * d;
@@ -363,7 +395,9 @@ export class HeapWorld {
       if (this.#x[i] >= 0 && this.#y[i] < this.#d / 2 - 0.5) over = true;
     }
     if (over && this.#d > 1) {
-      this.setDiameter(Math.max(1, this.#to - 0.5), true);
+      const smaller = Math.max(1, this.#to - 0.5);
+      this.#fitted.set(this.#ids.length, smaller);
+      this.#setDiameter(smaller, true);
       return;
     }
     this.#resting = true;

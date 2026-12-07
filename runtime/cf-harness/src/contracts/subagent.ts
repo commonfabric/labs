@@ -18,6 +18,7 @@ import type {
   HarnessReviewedSkillEvidence,
   HarnessSkillScriptExecutionTarget,
 } from "./skill.ts";
+import type { BrowsingAgentRole } from "./browsing-receipt.ts";
 import type { BuiltinToolId } from "./tool-descriptor.ts";
 
 export const IMAGE_REVIEW_SUBAGENT_PROFILE = "image-review" as const;
@@ -327,7 +328,13 @@ export const HARNESS_SUBAGENT_PROFILES = [
 
 export type HarnessDelegableSubagentProfile =
   typeof HARNESS_SUBAGENT_PROFILES[number];
-export type HarnessSubagentProfile = HarnessDelegableSubagentProfile;
+/**
+ * Every profile a child run can have: the ones a delegation names, and the
+ * browsing roles, which only the harness starts.
+ */
+export type HarnessSubagentProfile =
+  | HarnessDelegableSubagentProfile
+  | BrowsingAgentRole;
 export type HarnessSubagentModelSource = "parent" | "profile";
 export type { HarnessNativeModelToolId } from "./native-model-tool.ts";
 export type HarnessSubagentRunStatus = "completed" | "failed" | "canceled";
@@ -395,6 +402,27 @@ export interface HarnessSubagentProfileConfig {
   returnContractAuthority?: HarnessSubagentReturnContractAuthority;
 
   returnPolicy: HarnessSubagentReturnPolicy;
+
+  /**
+   * Whether every call the child makes must be a read: a call its tool
+   * classes as a write or a side effect, on the input given, is refused.
+   */
+  readOnly?: true;
+}
+
+/** Helper for {@link BROWSING_AGENT_PROFILE_CONFIGS}. */
+function browsingProfileConfig(
+  profile: BrowsingAgentRole,
+  allowedToolIds: readonly BuiltinToolId[],
+): HarnessSubagentProfileConfig {
+  return {
+    type: "cf-harness.subagent-profile-config",
+    profile,
+    allowedToolIds,
+    hostToolIds: NO_HOST_TOOL_IDS,
+    maxModelTurns: DEFAULT_SUBAGENT_MAX_MODEL_TURNS,
+    returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
+  };
 }
 
 export const DEFAULT_SUBAGENT_RETURN_POLICY: HarnessSubagentReturnPolicy = {
@@ -444,6 +472,23 @@ export const BROWSER_HOST_SUBAGENT_PROFILE_CONFIG:
     returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
   };
 
+/**
+ * The browsing subagents' profiles. Each finishes only through `answer`; a
+ * research agent reads the web with `browse`; a logged-in agent, a reader,
+ * and a checker read their one locked-down session with `page`; and the
+ * consent checker reads nothing but its question. None runs anything on this
+ * machine.
+ */
+export const BROWSING_AGENT_PROFILE_CONFIGS: Readonly<
+  Record<BrowsingAgentRole, HarnessSubagentProfileConfig>
+> = {
+  research: browsingProfileConfig("research", ["browse", "answer"]),
+  "logged-in": browsingProfileConfig("logged-in", ["page", "answer"]),
+  reader: browsingProfileConfig("reader", ["page", "answer"]),
+  checker: browsingProfileConfig("checker", ["page", "answer"]),
+  "consent-checker": browsingProfileConfig("consent-checker", ["answer"]),
+};
+
 export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
   type: "cf-harness.subagent-profile-config",
   profile: WEB_FETCH_SUBAGENT_PROFILE,
@@ -451,6 +496,7 @@ export const WEB_FETCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig = {
   hostToolIds: NO_HOST_TOOL_IDS,
   maxModelTurns: DEFAULT_SUBAGENT_MAX_MODEL_TURNS,
   returnPolicy: DEFAULT_SUBAGENT_RETURN_POLICY,
+  readOnly: true,
 };
 
 export const WEB_SEARCH_SUBAGENT_PROFILE_CONFIG: HarnessSubagentProfileConfig =
@@ -514,6 +560,8 @@ export const getHarnessSubagentProfileConfig = (
       return WEB_SEARCH_SUBAGENT_PROFILE_CONFIG;
     case PATTERN_AUTHOR_SUBAGENT_PROFILE:
       return PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG;
+    default:
+      return BROWSING_AGENT_PROFILE_CONFIGS[profile];
   }
 };
 

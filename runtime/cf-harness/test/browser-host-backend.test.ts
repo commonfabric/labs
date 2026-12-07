@@ -771,6 +771,49 @@ describe("browser-host-backend", () => {
       ]);
     });
 
+    it("gives a run whose observation policy admits the unscreened caveat the page, labeled with that caveat, and withholds it from a policy of another kind", async () => {
+      const snapshot = async (caveatKinds: readonly string[]) => {
+        const host = new FakeBrowserHost([
+          { status: "ok", page: PAGE, text: "Cart: one kettle." },
+        ]);
+        const engine = new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+          runId: `browser-host-test-${crypto.randomUUID()}`,
+          workspaceHostPath: "/tmp/cf-harness-workspace",
+          artifactRoot,
+          browserHost: host,
+          cfcEnforcementMode: "observe",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            cfcReadCaveatKinds: caveatKinds,
+          },
+        });
+        const output = await invoke(engine, { action: "snapshot" });
+        return { output, label: browserHostResultLabel(host, output) };
+      };
+
+      const admitted = await snapshot([
+        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      ]);
+      const otherKind = await snapshot([
+        CFC_CONCEPT_KIND.PromptInfluence,
+      ]);
+
+      expect(admitted.output).toMatchObject({
+        status: "ok",
+        output: "Cart: one kettle.",
+        page: PAGE,
+      });
+      expect(admitted.label).toEqual({ confidentiality: [shopCaveat] });
+      expect(otherKind.output).toMatchObject({
+        status: "error",
+        code: "command_failed",
+      });
+    });
+
     it("confines the session after a hand-off the owner declined, in every mode, and leaves a session with no hand-off free", async () => {
       const outcomes = [];
       for (const mode of ["disabled", "observe", "enforce-strict"] as const) {

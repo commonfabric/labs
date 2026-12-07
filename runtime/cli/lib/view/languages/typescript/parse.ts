@@ -30,7 +30,7 @@ import type {
   TokenClass,
   TypeMember,
 } from "../../model.ts";
-import { flattenStructure } from "../../model.ts";
+import { flattenStructure, isCommentClass } from "../../model.ts";
 import { cpLen } from "../../ansi.ts";
 import {
   codePointColumns,
@@ -478,7 +478,7 @@ function createTypeScriptHighlighter(
           to,
         );
         return {
-          segLines: spansToLinesRange(
+          segLines: spansToLines(
             text,
             lineStarts,
             spans,
@@ -728,61 +728,6 @@ function collectTokensInRange(
   walk(sf);
   tokens.sort((a, b) => a.start - b.start);
   return tokens;
-}
-
-/** Like {@link spansToLines} but only for lines [fromLine, toLine); `spans` must
- * cover exactly that line range. */
-function spansToLinesRange(
-  text: string,
-  lineStarts: number[],
-  spans: GlobalSpan[],
-  fromLine: number,
-  toLine: number,
-): Line[] {
-  const count = toLine - fromLine;
-  const lineSpans: Span[][] = Array.from({ length: count }, () => []);
-  const lineCol = new Array(count).fill(0);
-  for (const span of spans) {
-    let li = lineIndexOf(lineStarts, span.start);
-    let pos = span.start;
-    while (pos < span.end && li < toLine) {
-      const lineEnd = li + 1 < lineStarts.length
-        ? lineStarts[li + 1] - 1
-        : text.length;
-      const segEnd = Math.min(span.end, lineEnd);
-      if (segEnd > pos && li >= fromLine) {
-        const idx = li - fromLine;
-        const segText = text.slice(pos, segEnd);
-        lineSpans[idx].push({
-          col: lineCol[idx],
-          text: segText,
-          cls: span.cls,
-          bracketDepth: span.bracketDepth,
-          exactDefinitionName: pos === span.start
-            ? span.exactDefinitionName
-            : undefined,
-          exactDefinitionDisplayName: pos === span.start
-            ? span.exactDefinitionDisplayName
-            : undefined,
-        });
-        lineCol[idx] += cpLen(segText);
-      }
-      pos = lineEnd + 1;
-      li++;
-    }
-  }
-  const out: Line[] = [];
-  for (let i = 0; i < count; i++) {
-    const li = fromLine + i;
-    const lineEnd = li + 1 < lineStarts.length
-      ? lineStarts[li + 1] - 1
-      : text.length;
-    out.push({
-      text: text.slice(lineStarts[li], lineEnd),
-      spans: lineSpans[i],
-    });
-  }
-  return out;
 }
 
 function lineEq(a: Line, b: Line): boolean {
@@ -2491,30 +2436,39 @@ function attachSections(
 // Lines
 //
 
+/**
+ * The lines in [fromLine, toLine) of `text`, which are all of them by default;
+ * `spans` must cover exactly that line range.
+ */
 function spansToLines(
   text: string,
   lineStarts: number[],
   spans: GlobalSpan[],
+  fromLine = 0,
+  toLine = lineStarts.length,
 ): Line[] {
-  const rawLines = text.split("\n");
-  const lineSpans: Span[][] = rawLines.map(() => []);
+  const count = toLine - fromLine;
+  const lineSpans: Span[][] = Array.from({ length: count }, () => []);
   // Running display column (code points) per line. Spans arrive left-to-right
   // (global spans are sorted and gapless), so this stays accurate.
-  const lineCol = rawLines.map(() => 0);
+  const lineCol = new Array(count).fill(0);
   // Every character is covered (tokens + trivia), so each line's spans are
   // gapless and concatenate back to the verbatim line text.
   for (const span of spans) {
     let li = lineIndexOf(lineStarts, span.start);
     let pos = span.start;
-    while (pos < span.end && li < lineStarts.length) {
+    while (pos < span.end && li < toLine) {
       const lineEnd = li + 1 < lineStarts.length
         ? lineStarts[li + 1] - 1
         : text.length;
       const segEnd = Math.min(span.end, lineEnd);
-      if (segEnd > pos) {
+      const shown = segEnd > pos ||
+        (lineStarts[li] === lineEnd && isCommentClass(span.cls));
+      if (shown && li >= fromLine) {
+        const idx = li - fromLine;
         const segText = text.slice(pos, segEnd);
-        lineSpans[li].push({
-          col: lineCol[li],
+        lineSpans[idx].push({
+          col: lineCol[idx],
           text: segText,
           cls: span.cls,
           bracketDepth: span.bracketDepth,
@@ -2525,13 +2479,24 @@ function spansToLines(
             ? span.exactDefinitionDisplayName
             : undefined,
         });
-        lineCol[li] += cpLen(segText);
+        lineCol[idx] += cpLen(segText);
       }
       pos = lineEnd + 1;
       li++;
     }
   }
-  return rawLines.map((t, i) => ({ text: t, spans: lineSpans[i] }));
+  const out: Line[] = [];
+  for (let i = 0; i < count; i++) {
+    const li = fromLine + i;
+    const lineEnd = li + 1 < lineStarts.length
+      ? lineStarts[li + 1] - 1
+      : text.length;
+    out.push({
+      text: text.slice(lineStarts[li], lineEnd),
+      spans: lineSpans[i],
+    });
+  }
+  return out;
 }
 
 /** Internals exposed for tests only. `safe` wraps the best-effort metadata

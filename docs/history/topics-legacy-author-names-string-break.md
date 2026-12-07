@@ -51,8 +51,8 @@ comment author, before the change and after it.
 
 ## What broke, on purpose
 
-Over the 21 baselines from `20260911T185348Z-TLZ8gBXbqm4PebTM` to
-`20261201T031844Z-R_48bRxveTrkuvYF`, the compatibility proof reports two paths,
+Over the 22 baselines from `20260911T185348Z-TLZ8gBXbqm4PebTM` to
+`20261207T194315Z-oiNdtP4LDQtLj_wD`, the compatibility proof reports two paths,
 each with "the candidate no longer accepts every previous type":
 
 - `argument.createdByName`

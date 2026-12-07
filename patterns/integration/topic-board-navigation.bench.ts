@@ -59,7 +59,7 @@ import {
   clickTrustedAction,
   collectBrowserLoadSummary,
   fillCfInput,
-  fillCfTextarea,
+  waitForDisabled,
   waitForRuntimeIdle,
   waitForSettledText,
   writeAllSync,
@@ -120,8 +120,8 @@ const CROSSREF_INDEX = 0;
 /** Heading of the card a topic's backlink rows are listed under. */
 const BACKLINKS_HEADING = "Referenced by";
 
-/** The comment composer's field. A topic page holds one `cf-textarea`. */
-const COMMENT_FIELD = "cf-textarea";
+/** The comment composer's field, the `<textarea>` `topic.tsx` gives this id. */
+const COMMENT_FIELD = "#topic-comment-draft";
 
 /** The thread's rendered rows, which are what a sent comment has to reach. */
 const COMMENT_ROW = "[data-comment-row]";
@@ -495,7 +495,11 @@ async function reachComment(
   // Unique to the topic, and no seeded title or body holds it: the fixture's
   // prose is drawn from a fixed vocabulary that does not include these words.
   const body = `benchmark comment on topic ${index}`;
-  await fillCfTextarea(navigation.page, COMMENT_FIELD, body);
+  await waitForDisabled(navigation.page, COMMENT_FIELD, false);
+  const field = await navigation.page.waitForSelector(COMMENT_FIELD, {
+    strategy: "pierce",
+  });
+  await field.type(body);
   await waitForRuntimeIdle(navigation.page);
   return async () => {
     await clickButtonWithExactText(navigation.page, SEND_BUTTON);

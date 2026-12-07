@@ -154,6 +154,7 @@ test("health routes", async (t) => {
             "misses",
             "patchReplays",
             "resumes",
+            "superseded",
           ],
         );
         assertEquals(

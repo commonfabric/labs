@@ -16,7 +16,7 @@ import { normalize } from "@std/path/posix";
 
 import { CFC_ENFORCEMENT_MODES } from "@commonfabric/runner/cfc";
 import type { CfcSandboxResult } from "@commonfabric/runner/cfc";
-import { cfcAtom } from "@commonfabric/api/cfc";
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import { describe, it, test } from "@commonfabric/test-support/test";
 
@@ -40,6 +40,7 @@ import type { HarnessSkillActivations } from "../src/contracts/skill.ts";
 import {
   BROWSER_SUBAGENT_PROFILE_CONFIG,
   type HarnessSubagentRunRef,
+  PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
   PATTERN_AUTHOR_SUBAGENT_SKILL_NAMES,
 } from "../src/contracts/subagent.ts";
 import type { HarnessRunReport } from "../src/contracts/run-report.ts";
@@ -204,7 +205,7 @@ class FakeRunSandboxRuntime extends FakeSandboxRuntime {
       command: request.argv.join(" "),
       cwd: request.cwd,
       env: request.env,
-      stdinText: request.stdinText,
+      stdin: request.stdin,
       timeoutMs: request.timeoutMs,
       cfcInvocationContext: request.cfcInvocationContext,
     });
@@ -6669,6 +6670,28 @@ test("buildSubagentSystemPrompt tells a child about host skill script execution 
   assertEquals(sandboxPrompt.includes(hostLine), false);
 });
 
+test("buildSubagentSystemPrompt tells a pattern author how to revise a piece only when it may call revise_piece", () => {
+  const reviseLine =
+    "send revise_piece only the files you change, named as the read lists them";
+  const withRevise = buildSubagentSystemPrompt("/workspace", {
+    ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
+    allowedToolIds: [
+      ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG.allowedToolIds.filter((id) =>
+        id !== "revise_piece"
+      ),
+      "revise_piece",
+    ],
+  });
+  assertStringIncludes(withRevise, reviseLine);
+
+  const withoutRevise = buildSubagentSystemPrompt("/workspace", {
+    ...PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG,
+    allowedToolIds: PATTERN_AUTHOR_SUBAGENT_PROFILE_CONFIG.allowedToolIds
+      .filter((id) => id !== "revise_piece"),
+  });
+  assertEquals(withoutRevise.includes(reviseLine), false);
+});
+
 test("CfHarnessPromptLoop activates browser subagent skills and host skill scripts", async () => {
   const workspace = await Deno.makeTempDir({
     prefix: "cf-harness-browser-subagent-skills-",
@@ -6903,7 +6926,7 @@ test("CfHarnessPromptLoop activates browser subagent skills and host skill scrip
         CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
         AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
       },
-      stdinText: scriptSource,
+      stdin: scriptSource,
       timeoutMs: 60000,
     });
     const delegateToolMessage = result.transcript.at(-2);
@@ -12659,6 +12682,208 @@ describe("CfHarnessPromptLoop web_fetch results", () => {
       "web_fetch",
     ]);
   });
+
+  it("adds both prompt caveats, sourced to the fetched address's origin, to the model's context", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-caveats",
+        model: "gpt-test",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      code: "blocked_url",
+    });
+    const page = cfcAtom.resource("WebPage", "http://localhost:8080");
+    expect(result.runState.cfcModelContext?.observations).toMatchObject([{
+      toolId: "web_fetch",
+      outputId: "run-web-fetch-caveats:web_fetch:1",
+      channels: ["output"],
+      label: {
+        confidentiality: [
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+        ],
+      },
+    }]);
+  });
+
+  it("withholds a result whose caveats the run's read ceiling does not admit, and passes one its observation policy admits", async () => {
+    const resultUnder = async (cfcReadCaveatKinds?: string[]) => {
+      const loop = new CfHarnessPromptLoop({
+        engine: new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+          runId: "run-web-fetch-ceiling",
+          model: "gpt-test",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
+          },
+        }),
+        allowedToolIds: ["web_fetch"],
+        modelClient: scriptedModelClient([
+          toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+          toolCallsTurn([["finish_task", {
+            outcome: "completed",
+            message: "Done.",
+          }]]),
+        ]),
+      });
+      const result = await loop.runPrompt({
+        prompt: "Fetch it.",
+        promptSlotBinding: directPromptSlotBinding,
+      });
+      return {
+        content: toolMessageContent(result.transcript, "call-1"),
+        observations: result.runState.cfcModelContext?.observations ?? [],
+      };
+    };
+
+    const withheld = await resultUnder();
+    expect(withheld.content).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-observable",
+    });
+    expect(JSON.stringify(withheld.content)).not.toContain("localhost");
+    expect(withheld.observations).toEqual([]);
+
+    const admitted = await resultUnder([
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      CFC_CONCEPT_KIND.PromptInfluence,
+    ]);
+    expect(admitted.content).toMatchObject({ code: "blocked_url" });
+    expect(admitted.observations).toHaveLength(1);
+  });
+
+  it("refuses to save a picture without a direct command under enforce-explicit, and fetches text", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-context",
+        model: "gpt-test",
+        cfcEnforcementMode: "enforce-explicit",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([
+          ["web_fetch", {
+            url: "https://images.example/harbor.png",
+            savePicture: true,
+          }],
+          ["web_fetch", { url: "http://localhost:8080/page" }],
+        ]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: contextPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+    });
+    expect(toolMessageContent(result.transcript, "call-2")).toMatchObject({
+      code: "blocked_url",
+    });
+  });
+
+  it("refuses a web_fetch subagent's call to save a picture, as its profile only reads, and lets it read", async () => {
+    const childTranscripts: HarnessTranscriptMessage[][] = [];
+    const turns: HarnessAssistantTranscriptMessage[] = [
+      toolCallsTurn([["delegate_task", {
+        profile: "web_fetch",
+        goal: "Save the harbor picture.",
+      }]]),
+      toolCallsTurn([
+        ["web_fetch", { url: "http://localhost:8080/harbor.png" }],
+        ["web_fetch", {
+          url: "https://images.example/harbor.png",
+          savePicture: true,
+        }],
+      ]),
+      { role: "assistant", content: "Could not save it." },
+      { role: "assistant", content: "Done." },
+    ];
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-child",
+        model: "gpt-test",
+        cfcEnforcementMode: "disabled",
+      }),
+      allowedSubagentProfiles: ["web_fetch"],
+      modelClient: {
+        providerId: "openai-compatible-gateway",
+        complete(request) {
+          if (request.runId !== "run-web-fetch-child") {
+            childTranscripts.push([...request.transcript]);
+          }
+          return Promise.resolve({
+            assistant: turns.shift() ?? { role: "assistant", content: "Done." },
+          });
+        },
+      },
+    });
+
+    await loop.runPrompt({
+      prompt: "Save it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(childTranscripts.at(-1)!, "call-1"))
+      .toMatchObject({ code: "blocked_url" });
+    const answer = toolMessageContent(childTranscripts.at(-1)!, "call-2");
+    expect(answer).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+      detail:
+        "web_fetch would write here, and this subagent's profile only reads",
+    });
+  });
+});
+
+test("delegate_task refuses images for a subagent profile other than image-review", async () => {
+  const loop = new CfHarnessPromptLoop({
+    engine: new CfHarnessEngine({
+      sandboxRuntime: new FakeSandboxRuntime(),
+      runId: "run-images-to-default",
+      model: "gpt-test",
+    }),
+    allowedSubagentProfiles: ["default"],
+    modelClient: scriptedModelClient([
+      toolCallsTurn([["delegate_task", {
+        profile: "default",
+        goal: "Describe the picture.",
+        imageOutputIds: ["run-images-to-default:view_image:1"],
+      }]]),
+    ]),
+  });
+
+  const result = await loop.runPrompt({
+    prompt: "Describe it.",
+    promptSlotBinding: directPromptSlotBinding,
+  });
+
+  expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+    reason: "invalid-argument",
+    field: "imageOutputIds",
+    expected: "images are accepted only for image-review",
+  });
 });
 
 test("image-review returns prose with only the author's previously observed frames", async () => {
@@ -12758,6 +12983,71 @@ test("image-review returns prose with only the author's previously observed fram
     expect(JSON.parse(reply?.content ?? "{}")).toMatchObject({
       subagent: { summary: finding },
     });
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+  }
+});
+
+test("image-review reviews a frame whose caveat only the run's observation policy admits, and the author's context keeps the caveat", async () => {
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  try {
+    await Deno.writeFile(join(workspace, "frame.png"), ONE_PIXEL_PNG);
+    const caveat = cfcAtom.caveat(
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      cfcAtom.resource("WebPage", "https://shop.example"),
+    );
+    const label = { confidentiality: ["did:key:zOwner", caveat] };
+    const runId = "review-admitted-caveat";
+    const frame = runId + ":view_image:1";
+    const finding = "The kettle is the only item in the cart.";
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime([
+          observedImageRead(ONE_PIXEL_PNG, label),
+        ]),
+        runId,
+        workspaceHostPath: workspace,
+        model: "gpt-test",
+        cfcEnforcementMode: "observe",
+        fabricSession: {
+          apiUrl: "https://toolshed.example/",
+          identityKeyPath: "/keys/agent.pkcs8",
+          space: "my-space",
+          cfcReadMaxConfidentiality: ["did:key:zOwner"],
+          cfcReadCaveatKinds: [CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened],
+        },
+      }),
+      allowedSubagentProfiles: ["image-review"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["view_image", { path: "frame.png" }]]),
+        toolCallsTurn([["delegate_task", {
+          profile: "image-review",
+          goal: "Review the cart.",
+          imageOutputIds: [frame],
+        }]]),
+        { role: "assistant", content: finding },
+        // A run with a fabric session finishes through finish_task.
+        toolCallsTurn([["finish_task", {
+          outcome: "completed",
+          message: finding,
+        }]]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Review",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    const reply = result.transcript.find((m) =>
+      m.role === "tool" && m.toolName === "delegate_task"
+    );
+    expect(JSON.parse(reply?.content ?? "{}")).toMatchObject({
+      subagent: { status: "completed", summary: finding },
+    });
+    expect(result.runState.cfcModelContext?.label.confidentiality).toEqual(
+      expect.arrayContaining([caveat]),
+    );
   } finally {
     await Deno.remove(workspace, { recursive: true });
   }

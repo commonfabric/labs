@@ -808,21 +808,28 @@ const demanderPairKey = (identity: ScopeKeyIdentity): string =>
  * once: the pairs `demandersByKey` records for every registry key that one of
  * `keyIndexes` files under one of the roots, then `transient`. A key an index
  * still files under a root after its pairs were retired contributes none.
+ *
+ * `recordedByRoot` holds, by pair key, the recorded pairs of each root it has
+ * an entry for, and gains an entry for each root it lacks one for. Its
+ * entries hold only while the registry is unchanged, so the caller empties it
+ * at every change to `keyIndexes` or `demandersByKey`.
  */
 export function demandersOfRoots(
   pieceRootIds: readonly string[],
   keyIndexes: ReadonlyArray<ReadonlyMap<string, ReadonlySet<string>>>,
   demandersByKey: ReadonlyMap<string, ReadonlyMap<string, ScopeKeyIdentity>>,
   transient: Iterable<ScopeKeyIdentity>,
+  recordedByRoot = new Map<string, ReadonlyMap<string, ScopeKeyIdentity>>(),
 ): ScopeKeyIdentity[] {
   const demanders = new Map<string, ScopeKeyIdentity>();
   for (const rootId of pieceRootIds) {
-    for (const index of keyIndexes) {
-      for (const key of index.get(rootId) ?? []) {
-        for (const [pairKey, identity] of demandersByKey.get(key) ?? []) {
-          if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
-        }
-      }
+    let recorded = recordedByRoot.get(rootId);
+    if (recorded === undefined) {
+      recorded = recordedDemandersOfRoot(rootId, keyIndexes, demandersByKey);
+      recordedByRoot.set(rootId, recorded);
+    }
+    for (const [pairKey, identity] of recorded) {
+      if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
     }
   }
   for (const identity of transient) {
@@ -830,6 +837,28 @@ export function demandersOfRoots(
     if (!demanders.has(pairKey)) demanders.set(pairKey, identity);
   }
   return [...demanders.values()];
+}
+
+/**
+ * Helper for `demandersOfRoots()`, which returns the pairs `demandersByKey`
+ * records for the keys `keyIndexes` file under `rootId`, by pair key, each
+ * pair once and in the order the indexes, their keys, and each key's pairs
+ * are listed.
+ */
+function recordedDemandersOfRoot(
+  rootId: string,
+  keyIndexes: ReadonlyArray<ReadonlyMap<string, ReadonlySet<string>>>,
+  demandersByKey: ReadonlyMap<string, ReadonlyMap<string, ScopeKeyIdentity>>,
+): Map<string, ScopeKeyIdentity> {
+  const recorded = new Map<string, ScopeKeyIdentity>();
+  for (const index of keyIndexes) {
+    for (const key of index.get(rootId) ?? []) {
+      for (const [pairKey, identity] of demandersByKey.get(key) ?? []) {
+        if (!recorded.has(pairKey)) recorded.set(pairKey, identity);
+      }
+    }
+  }
+  return recorded;
 }
 
 /**
@@ -1013,6 +1042,14 @@ type RunningLifecycleVerb = {
   contributions: { wave: WaveAccumulator; index: number }[];
   directCommitSeqs: number[];
 };
+
+/**
+ * Compares the seqs of two stream entries in the order the drain delivers
+ * them: by seq, seq-less legacy entries last.
+ */
+function deliveryOrder(a: number | undefined, b: number | undefined): number {
+  return (a ?? Number.MAX_SAFE_INTEGER) - (b ?? Number.MAX_SAFE_INTEGER);
+}
 
 /** Where a durable stream entry sits, by the identity no compaction moves. */
 type StreamEntryAddress = {
@@ -1261,6 +1298,9 @@ export class SpaceServer implements TransactionSealDestination {
    * park.
    */
   readonly #uncommittedWaves = new Set<WaveAccumulator>();
+
+  /** Databases whose writes a wave deferred, handed to each wave in turn. */
+  readonly #waitingDatabases = new Set<string>();
 
   /**
    * The `sealsCommitted` barriers not yet resolved, each with the waves it
@@ -1534,6 +1574,18 @@ export class SpaceServer implements TransactionSealDestination {
    * the key — structure and walk — but own no instance and are not
    * demanders. */
   readonly #demandersByKey = new Map<string, Map<string, ScopeKeyIdentity>>();
+
+  /**
+   * Piece root id → the pairs `#demandersByKey` records for the keys
+   * `#keysByRootId` and `#keysByResolvedRoot` file under that root, for the
+   * roots `#demandersFor()` has been asked about since the registry last
+   * changed. `#demandRegistryChanged()` empties it at every change to one of
+   * those three maps.
+   */
+  readonly #recordedDemandersByRoot = new Map<
+    string,
+    ReadonlyMap<string, ScopeKeyIdentity>
+  >();
 
   /**
    * Demanding pair → how many demand keys of the client demand set name that
@@ -1938,13 +1990,17 @@ export class SpaceServer implements TransactionSealDestination {
    * step that records one, which a test drives past the set's bound; and the
    * ids of the documents whose keys the demand pass has structure-loaded as
    * roots this tenure, while a session still demands them; and the view
-   * planner.
+   * planner; and the demand registry with its two indexes, from which a test
+   * computes the run supply's demanders afresh.
    */
   get accessForTestingOnly(): {
     readonly ownDerivedSeqs: Set<number>;
     recordOwnDerivedCommit(seq: number, hasContent: boolean): void;
     readonly demandedRootIds: ReadonlySet<string>;
     readonly viewPlanPublisher: ViewPlanPublisher;
+    readonly demandersByKey: Map<string, Map<string, ScopeKeyIdentity>>;
+    readonly keysByRootId: Map<string, Set<string>>;
+    readonly keysByResolvedRoot: Map<string, Set<string>>;
   } {
     return {
       viewPlanPublisher: this.#viewPlanPublisher,
@@ -1954,6 +2010,9 @@ export class SpaceServer implements TransactionSealDestination {
       demandedRootIds: new Set(
         [...this.#demandedRoots].map((key) => key.slice(key.indexOf("\0") + 1)),
       ),
+      demandersByKey: this.#demandersByKey,
+      keysByRootId: this.#keysByRootId,
+      keysByResolvedRoot: this.#keysByResolvedRoot,
     };
   }
 
@@ -3107,6 +3166,7 @@ export class SpaceServer implements TransactionSealDestination {
         scopeKeyIdentity: runtime.scopeKeyIdentity,
         replicaFor: (s) => runtime.storageManager.open(s).replica,
         lease: this.#lease,
+        waitingDatabases: this.#waitingDatabases,
         // §3d refusals are COUNTED (§7): a non-zero count names an
         // undeclared commit path — the class that wedged the resumed
         // list builtins' recovery seeds until they stamped bookkeeping.
@@ -3165,6 +3225,8 @@ export class SpaceServer implements TransactionSealDestination {
         // the run seals, as its commit would against the store then.
         spaceAccessAuthority: (change) =>
           this.#options.server.checkServedAclChange(change),
+        undeliveredStreamEventIds: (sidecarId) =>
+          this.#undeliveredStreamEventIds(sidecarId),
       });
       this.#currentWave = wave;
       this.#uncommittedWaves.add(wave);
@@ -3463,6 +3525,7 @@ export class SpaceServer implements TransactionSealDestination {
       [this.#keysByRootId, this.#keysByResolvedRoot],
       this.#demandersByKey,
       this.#runtime?.scheduler.transientEventDemandersFor(pieceRootIds) ?? [],
+      this.#recordedDemandersByRoot,
     );
   }
 
@@ -4558,6 +4621,20 @@ export class SpaceServer implements TransactionSealDestination {
   }
 
   /**
+   * The event ids of the entries of the stream whose sidecar is `sidecarId`
+   * that the store holds undelivered, in the order the drain delivers them:
+   * by seq, seq-less entries last (events.md §2).
+   */
+  #undeliveredStreamEventIds(sidecarId: string): string[] {
+    const value = Engine.read(this.#options.engine, {
+      id: sidecarId as never,
+    })?.value;
+    return Engine.undeliveredStreamEntries(value).entries
+      .toSorted((a, b) => deliveryOrder(a.seq, b.seq))
+      .map((entry) => entry.eventId);
+  }
+
+  /**
    * Whether the store holds any of the first `count` of `addresses`' entries
    * without its consequence.
    */
@@ -5159,8 +5236,7 @@ export class SpaceServer implements TransactionSealDestination {
     const ordered = pendingDocs
       .flatMap((doc) => doc.entries.map((entry) => ({ doc, entry })))
       .sort((a, b) =>
-        ((a.entry.seq ?? Number.MAX_SAFE_INTEGER) -
-          (b.entry.seq ?? Number.MAX_SAFE_INTEGER)) ||
+        deliveryOrder(a.entry.seq, b.entry.seq) ||
         a.doc.id.localeCompare(b.doc.id)
       );
     // Sidecars materialize into the SERVING replica on first touch, once
@@ -5578,6 +5654,9 @@ export class SpaceServer implements TransactionSealDestination {
             this.#deliveryFailureBudgetMs(),
           );
           if (attention !== undefined) {
+            // The notice completes the event at its arrival position (§2),
+            // as the error of a failed worker's event does above.
+            if (this.#anyStreamEntryPending(ahead, ahead.length)) break;
             if (this.#drainInFlight.has(entry.eventId)) {
               this.#options.stats.events.drainInFlightSkips += 1;
               this.#options.onDrainInFlightSkip?.(entry.eventId);
@@ -6504,6 +6583,7 @@ export class SpaceServer implements TransactionSealDestination {
       for (const pairKey of [...known.keys()]) {
         if (pairs.has(pairKey)) continue;
         known.delete(pairKey);
+        this.#demandRegistryChanged();
         this.#demandedPairCount -= 1;
       }
       for (const [pairKey, identity] of pairs) {
@@ -6513,6 +6593,7 @@ export class SpaceServer implements TransactionSealDestination {
           identity,
         );
         known.set(pairKey, identity);
+        this.#demandRegistryChanged();
         this.#demandedPairCount += 1;
         identityByPair.set(pairKey, identity);
         if (this.#demandedRoots.has(key)) arrivals.add(key);
@@ -7332,6 +7413,7 @@ export class SpaceServer implements TransactionSealDestination {
       this.#keysByRootId.set(id, keys);
     }
     keys.add(key);
+    this.#demandRegistryChanged();
   }
 
   #indexResolvedRoot(key: string, rootId: string): void {
@@ -7341,6 +7423,19 @@ export class SpaceServer implements TransactionSealDestination {
       this.#keysByResolvedRoot.set(rootId, keys);
     }
     keys.add(key);
+    this.#demandRegistryChanged();
+  }
+
+  /**
+   * Forgets the demanders `#recordedDemandersByRoot` holds, for a change to
+   * `#demandersByKey`, `#keysByRootId` or `#keysByResolvedRoot`.
+   */
+  #demandRegistryChanged(): void {
+    // The demand pass calls this once for each pair it enters or retires, and
+    // a clear allocates a new table even for an empty map.
+    if (this.#recordedDemandersByRoot.size > 0) {
+      this.#recordedDemandersByRoot.clear();
+    }
   }
 
   /**
@@ -7603,6 +7698,7 @@ export class SpaceServer implements TransactionSealDestination {
     this.#demandedRoots.delete(key);
     this.#readRootKeys.delete(key);
     this.#unindexDemandKey(key);
+    this.#demandRegistryChanged();
     this.#pieceRootByDemandKey.delete(key);
     this.#pieceRootAddressByDemandKey.delete(key);
     this.#pendingStructureLoads.delete(key);
@@ -9305,8 +9401,8 @@ export class SpaceServer implements TransactionSealDestination {
     // metadata and this loop's `#watermark` still advance while the doc
     // lags, and on a quiet space no re-advance follows (the advance is
     // input-driven; the next one comes with the next input batch).
-    // Accepted, not a gap to fix here: watermark forgery is an authored
-    // intrusion inside protocol.md §1's threat model, and the failure
+    // Watermark forgery is the open problem protocol.md §1's threat
+    // model records. The failure
     // is conservative for clients — waitForSettled reads the DOC, so a
     // dropped doc write leaves them unsettled (never settled early),
     // until the next input-driven advance re-lands it.
@@ -9688,6 +9784,7 @@ export class SpaceServer implements TransactionSealDestination {
     stats.supersededWrites += outcome.supersededWrites;
     stats.events.orphanDeliveriesRefused += outcome.orphanDeliveriesRefused;
     stats.events.staleReadRequeues += outcome.staleReadRequeues;
+    stats.events.streamOrderRequeues += outcome.streamOrderRequeues;
     // Phase 3: a REQUEUED event's consequence contribution was rolled
     // back whole — its entry stays unconsequenced and durable, so the
     // next wave's scan re-finds and re-runs it (serving-loop.md §3d's
@@ -10087,6 +10184,7 @@ export class SpaceServer implements TransactionSealDestination {
     this.#passedOverByRoot.clear();
     this.#keysByRootId.clear();
     this.#keysByResolvedRoot.clear();
+    this.#demandRegistryChanged();
     this.#enclosingRootsByDemandKey.clear();
     this.#enclosingRootsByOwningRoot.clear();
     this.#demandRootAddresses.clear();

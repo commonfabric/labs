@@ -16,7 +16,12 @@
  * Workspace code should import these types via `@commonfabric/builder`.
  */
 
-import type { Cfc, CurrentPrincipal, WriteAuthorizedBy } from "./cfc.ts";
+import type {
+  Cfc,
+  Confidential,
+  CurrentPrincipal,
+  WriteAuthorizedBy,
+} from "./cfc.ts";
 
 //
 // Common internal definitions
@@ -1120,6 +1125,29 @@ export type PerSpace<T> = Scoped<T, "space">;
 export type PerUser<T> = Scoped<T, "user">;
 export type PerSession<T> = Scoped<T, "session">;
 export type PerAny<T> = Scoped<T, "any">;
+
+/**
+ * `T`, labeled with the person whose write creates it as its only reader; a
+ * value created beneath a stored private value takes that value's readers.
+ * A read by anyone else is refused where a ceiling is enforced, which by
+ * default is the display.
+ * It is the value type of a private cell, whose scope the cell's constructor
+ * states: `new Writable.perUser<Private<T>>(…)` for state each person keeps,
+ * `new Writable.perSession<Private<T>>(…)` for state of one session. A scope
+ * alone selects whose instance a read or write reaches and labels nothing.
+ * The label follows the value into whatever a handler or a computation makes
+ * from it, and while the display ceiling is on a view shows nothing that
+ * carries it to anyone else. It belongs on the type the cell is constructed
+ * with, and not on a pattern's argument or result type, where it labels the
+ * document every person shares.
+ */
+export type Private<T> = Confidential<
+  T,
+  readonly [{
+    readonly type: "https://commonfabric.org/cfc/atom/User";
+    readonly subject: CurrentPrincipal;
+  }]
+>;
 
 type ScopedConstructorResult<
   Scope extends CellScope,

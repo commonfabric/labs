@@ -145,6 +145,32 @@ describe("fetch-json mutex mechanism: protected request auth", () => {
     expect(verified.userDid).toBe(signer.did());
   });
 
+  it("adds auth headers to a GET request for a generated image", async () => {
+    const fetchBinary = byRef("fetchBinary");
+    const testRecipe = pattern<{ prompt: string }>(
+      ({ prompt }) =>
+        fetchBinary({ url: "/api/ai/img?prompt=cat", options: { prompt } }),
+    );
+    const resultCell = runtime.getCell(
+      space,
+      "signed-image-request",
+      undefined,
+      tx,
+    );
+    const result = runtime.run(tx, testRecipe, { prompt: "cat" }, resultCell);
+    tx.commit();
+
+    await result.pull();
+    await runtime.settled();
+
+    const call = fetchCalls.find((call) => call.url.includes("/api/ai/img"));
+    expect(call).toBeDefined();
+    const verified = await verifyFirstPartyHttpRequest({
+      request: new Request(call!.url, { headers: call!.init?.headers }),
+    });
+    expect(verified.userDid).toBe(signer.did());
+  });
+
   it("replaces caller-supplied auth headers on protected fetchJson requests", async () => {
     const fetchJson = byRef("fetchJson");
     const testRecipe = pattern<{ query: string }>(

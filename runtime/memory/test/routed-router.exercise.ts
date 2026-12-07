@@ -1,5 +1,6 @@
 /** Disposable Linux acceptance against a compiled Rust router and real SQLite toolsheds. */
 import {
+  debugStr,
   deepFreeze,
   fabricFromConvertibleJsValue,
   taggedHashStringOf,
@@ -61,6 +62,48 @@ if (
   binary === undefined || Deno.build.os !== "linux" ||
   Deno.env.get("ROUTER_DISPOSABLE_EXERCISE") !== "yes"
 ) throw new Error("Set MEMORY_ROUTER_BINARY on disposable Linux");
+const usersConf = "/infra/memory-router/deploy/users.conf";
+
+/**
+ * Reads the ID of each router role's account from the router's own
+ * `users.conf`, which gives an account one number as both its UID and its
+ * GID. Throws unless each role has one line there, with a positive integer
+ * that no other role has.
+ */
+function readRoleIds() {
+  const lines = Deno.readTextFileSync(usersConf).split("\n").map((line) =>
+    line.trim().split(/\s+/)
+  );
+  const id = (role: string) => {
+    const account = `memory-router-${role}`;
+    const found = lines.flatMap(([type, name, value]) =>
+      type === "u" && name === account ? [value] : []
+    );
+    if (
+      found.length !== 1 || !/^[1-9]\d*$/.test(found[0]) ||
+      !Number.isSafeInteger(Number(found[0]))
+    ) {
+      throw new Error(
+        debugStr`${usersConf} must have one line giving \`${account}\` a positive integer ID; it gives $quote${found}`,
+      );
+    }
+    return Number(found[0]);
+  };
+  const ids = {
+    listener: id("listener"),
+    key: id("key"),
+    link: id("link"),
+    directory: id("directory"),
+  };
+  if (new Set(Object.values(ids)).size !== 4) {
+    throw new Error(
+      debugStr`${usersConf} gives two roles one ID: $quote,long${ids}`,
+    );
+  }
+  return ids;
+}
+
+const roleIds = readRoleIds();
 const systemd = Deno.env.get("ROUTER_SYSTEMD_EXERCISE") === "yes";
 // Under systemd the units have private /tmp, and the listener unit sees an
 // empty /run, so the fixture files live where every unit can read them.
@@ -209,7 +252,7 @@ Deno.writeTextFileSync(
   }),
 );
 for (
-  const [name, seed, uid] of [["router", 21, 992]] as const
+  const [name, seed, uid] of [["router", 21, roleIds.link]] as const
 ) {
   const path = `${root}/${name}.seed`;
   Deno.writeFileSync(path, new Uint8Array(32).fill(seed), { mode: 0o400 });
@@ -217,11 +260,11 @@ for (
 }
 Deno.copyFileSync(publicTls.key, `${root}/tls.key`);
 Deno.chmodSync(`${root}/tls.key`, 0o400);
-Deno.chownSync(`${root}/tls.key`, 991, 991);
+Deno.chownSync(`${root}/tls.key`, roleIds.key, roleIds.key);
 for (
-  const [name, uid] of [["key", 991], ["link", 992], [
+  const [name, uid] of [["key", roleIds.key], ["link", roleIds.link], [
     "directory",
-    993,
+    roleIds.directory,
   ]] as const
 ) {
   Deno.mkdirSync(`${root}/ipc/${name}`, { recursive: true, mode: 0o700 });
@@ -251,7 +294,7 @@ Deno.writeTextFileSync(
       ? "/sys/fs/cgroup/system.slice/memory-router-listener.service/workers"
       : `${cgParent}/workers`,
     worker_uid_base: 100000,
-    listener_uid: 990,
+    listener_uid: roleIds.listener,
     // Small limits, set explicitly, so the gates below reach them.
     max_workers: 32,
     max_unauthenticated: 8,
@@ -649,10 +692,10 @@ async function startRouter() {
     } catch { /* Not present. */ }
   }
   for (
-    const [role, uid] of [["key-agent", 991], ["link-agent", 992], [
-      "directory",
-      993,
-    ]] as const
+    const [role, uid] of [["key-agent", roleIds.key], [
+      "link-agent",
+      roleIds.link,
+    ], ["directory", roleIds.directory]] as const
   ) {
     const child = new Deno.Command("setpriv", {
       args: [
@@ -823,6 +866,26 @@ class Client {
     assert(response.ok !== undefined, JSON.stringify(response));
     return statement;
   }
+  /**
+   * Opens a session as `signer` and returns the router's reply, signing for
+   * `seconds` each time the router holds the open for another signature.
+   */
+  async open(space: string, signer: Identity, seconds = 60) {
+    const id = this.send({
+      type: "session.open",
+      space,
+      principal: signer.did(),
+      session: {},
+    });
+    for (;;) {
+      const message = await this.take((m) =>
+        m.requestId === id ||
+        m.type === "connection/challenge" && m.principal === signer.did()
+      );
+      if (message.requestId === id) return message;
+      await this.authenticate(signer, seconds, false, message);
+    }
+  }
   close() {
     this.ws.terminate();
   }
@@ -922,10 +985,7 @@ try {
         `/opt/memory-router/scripts/${file}`,
       );
     }
-    Deno.copyFileSync(
-      "/infra/memory-router/deploy/users.conf",
-      "/opt/memory-router/deploy/users.conf",
-    );
+    Deno.copyFileSync(usersConf, "/opt/memory-router/deploy/users.conf");
     Deno.mkdirSync("/var/lib/memory-router-secrets", {
       recursive: true,
       mode: 0o700,
@@ -953,10 +1013,7 @@ try {
       }
     }
     Deno.mkdirSync("/etc/sysusers.d", { recursive: true });
-    Deno.copyFileSync(
-      "/infra/memory-router/deploy/users.conf",
-      "/etc/sysusers.d/memory-router.conf",
-    );
+    Deno.copyFileSync(usersConf, "/etc/sysusers.d/memory-router.conf");
     await command(["systemd-sysusers"]);
     await command(["systemctl", "daemon-reload"]);
     await command(["systemctl", "start", "memory-router.target"]);
@@ -1031,7 +1088,7 @@ try {
       "output",
       "meta",
       "skuid",
-      "991",
+      String(roleIds.key),
       "accept",
     ]);
     for (const role of ["key", "link", "directory", "listener"]) {
@@ -1066,18 +1123,29 @@ try {
     );
 
     const before = await table();
+    // An ID to give an account in place of its own: one that no role has.
+    const wrongId = (id: number) => {
+      let wrong = id + 1000;
+      while (Object.values(roleIds).includes(wrong)) wrong += 1000;
+      return String(wrong);
+    };
     for (
       const [change, restore] of [
-        [["usermod", "-u", "1992", "memory-router-link"], [
+        [["usermod", "-u", wrongId(roleIds.link), "memory-router-link"], [
           "usermod",
           "-u",
-          "992",
+          String(roleIds.link),
           "memory-router-link",
         ]],
-        [["groupmod", "-g", "1993", "memory-router-directory"], [
+        [[
           "groupmod",
           "-g",
-          "993",
+          wrongId(roleIds.directory),
+          "memory-router-directory",
+        ], [
+          "groupmod",
+          "-g",
+          String(roleIds.directory),
           "memory-router-directory",
         ]],
       ]
@@ -1424,7 +1492,7 @@ finally:
     "output",
     "meta",
     "skuid",
-    "993",
+    String(roleIds.directory),
     "ip",
     "daddr",
     "127.0.0.1",
@@ -1706,7 +1774,10 @@ finally:
   const renewing = new Client("127.0.0.63");
   clients.push(renewing);
   await renewing.start();
-  await renewing.authenticate(alice, 3, true);
+  // A lease runs from the start of the second it is signed in, so a
+  // five-second one lasts as little as four: two for the pause below and
+  // about two for the renewal to arrive in.
+  await renewing.authenticate(alice, 5, true);
   const renewed = await renewing.request({
     type: "session.open",
     space: spaces[0],
@@ -1717,9 +1788,9 @@ finally:
   const renewedId = (renewed.ok as { sessionId: string }).sessionId;
   for (let i = 0; i < 5; i++) {
     await pause(2000);
-    await renewing.authenticate(alice, 3);
+    await renewing.authenticate(alice, 5);
   }
-  // Ten seconds on, past three of its three-second leases.
+  // Ten seconds on, the first three of its leases have ended.
   const stillOpen = await renewing.request({
     type: "session.watch.set",
     space: spaces[0],
@@ -1929,15 +2000,10 @@ finally:
   });
   assert(short.ok);
   await expiring.take((m) => m.type === "session/revoked");
-  const held = expiring.send({
-    type: "session.open",
-    space: spaces[0],
-    principal: alice.did(),
-    session: {},
-  });
-  const pushed = await expiring.take((m) => m.type === "connection/challenge");
-  await expiring.authenticate(alice, 60, false, pushed);
-  assert((await expiring.take((m) => m.requestId === held)).ok);
+  const beforeRenewal = expiring.sequence;
+  expect(await expiring.open(spaces[0], alice)).toHaveProperty("ok.sessionId");
+  // The open and one `connection.auth`.
+  assertEquals(expiring.sequence - beforeRenewal, 2);
   pass(
     "lease expiry revokes sessions and pushed challenge renewal releases a held open",
   );
@@ -2184,12 +2250,7 @@ finally:
       try {
         await c.start();
         await c.authenticate(signerFor(index), 300, true);
-        const r = await c.request({
-          type: "session.open",
-          space: spaces[index],
-          principal: signerFor(index).did(),
-          session: {},
-        });
+        const r = await c.open(spaces[index], signerFor(index), 300);
         if (r.ok !== undefined) {
           return {
             client: c,
@@ -2464,20 +2525,12 @@ finally:
     })).ok !== undefined,
   );
   // Bob signed before toolshed 1 relinked, so he signs again before opening there.
-  const heldOpen = otherShed.send({
-    type: "session.open",
-    space: spaces[1],
-    principal: bob.did(),
-    session: {},
-  });
-  const pushedChallenge = await otherShed.take(
-    (m) => m.type === "connection/challenge",
+  const beforeOpen = otherShed.sequence;
+  expect(await otherShed.open(spaces[1], bob, 300)).toHaveProperty(
+    "ok.sessionId",
   );
-  await otherShed.authenticate(bob, 300, false, pushedChallenge);
-  assert(
-    (await otherShed.take((m) => m.requestId === heldOpen)).ok !==
-      undefined,
-  );
+  // The open and one `connection.auth`.
+  assertEquals(otherShed.sequence - beforeOpen, 2);
   pass(
     "other clients stay connected and sign again before opening on the relinked toolshed",
   );

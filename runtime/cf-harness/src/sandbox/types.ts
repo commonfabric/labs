@@ -8,8 +8,10 @@ import type { HarnessCfcInvocationContext } from "../contracts/cfc-invocation-co
 
 /**
  * How a direct runsc sandbox is networked: `none`, loopback alone; `sandbox`,
- * runsc's own network stack in the container's network namespace; `host`,
- * the host's network.
+ * the network that reaches forwarded host ports and, where granted, the
+ * internet: pasta's on Linux where a `pasta` is configured, and runsc's own
+ * loopback alone where none is, and the VM's on macOS; `host`, the host's
+ * network.
  */
 export type RunscNetworkMode = "none" | "sandbox" | "host";
 
@@ -27,6 +29,8 @@ export interface SandboxRuntimeMountDescription {
   sandboxPath: string;
   readOnly: boolean;
   mode?: SandboxHostMountMode;
+  /** A host bind's hidden names, as {@link SandboxHostBindAdditionalMountConfig} says. */
+  hidden?: readonly string[];
 }
 
 export interface SandboxFabricAdditionalMountConfig {
@@ -42,6 +46,16 @@ export interface SandboxHostBindAdditionalMountConfig {
   hostPath: string;
   sandboxPath: string;
   readOnly?: boolean;
+  /**
+   * Names in the root of the mount that the sandbox does not see, such as
+   * `.git`: each spelling the host's volume reads as one is covered by an
+   * empty read-only directory, and no path inside one resolves. A name that
+   * does not exist on the host is left alone, and a container is refused
+   * one that names anything but a directory, or a volume that ignores
+   * characters in names. See `requireHiddenMountNames()` in
+   * `hidden-names.ts`.
+   */
+  hidden?: readonly string[];
 }
 
 export type SandboxAdditionalMountConfig =
@@ -61,6 +75,8 @@ export interface SandboxHostBindAdditionalMount {
   hostPath: string;
   sandboxPath: string;
   readOnly: boolean;
+  /** Present when not empty. */
+  hidden?: readonly string[];
 }
 
 export type SandboxAdditionalMount =
@@ -95,7 +111,7 @@ export interface SandboxCommandRequest {
   argv: string[];
   cwd?: string;
   env?: Record<string, string>;
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
   cfcInvocationContext?: HarnessCfcInvocationContext;
   session?: SandboxSessionName;
@@ -106,7 +122,7 @@ export interface SandboxShellRequest {
   args?: readonly string[];
   cwd?: string;
   env?: Record<string, string>;
-  stdinText?: string;
+  stdin?: string | Uint8Array;
   timeoutMs?: number;
   cfcInvocationContext?: HarnessCfcInvocationContext;
   session?: SandboxSessionName;

@@ -331,6 +331,47 @@ describe("space.invite", () => {
       expect(afterwards?.name).toBe("AuthorizationError");
     });
 
+    it("refuses with `not-addressee` an open by anyone but the principal an invitation is addressed to, granting nothing, and opens for that principal", async () => {
+      const server = serverWith({ inviteHost: INVITE_HOST });
+      const { space, owner, session } = await ownedSpace(server);
+      const addressee = {
+        principal: (await Identity.generate()).did(),
+        profile: (await Identity.generate()).did(),
+      };
+      const stranger = (await Identity.generate()).did();
+      const { invite, inviteId, code } = creation(space);
+      await session.administerInvites({
+        ...invite,
+        body: { ...invite.body, addressee },
+      } as InviteAdministration);
+      const client = await connect({ transport: loopback(server) });
+      clients.push(client);
+
+      const failure = await failureOf(
+        client.mountRedeeming(space, { inviteId, code }, authAs(stranger)),
+      );
+      const acl = await server.readDocument(space, `of:${space}`);
+      const afterwards = await failureOf(sessionAs(server, space, stranger));
+      const theirs = await connect({ transport: loopback(server) });
+      clients.push(theirs);
+      const { redemption } = await theirs.mountRedeeming(
+        space,
+        { inviteId, code },
+        authAs(addressee.principal),
+      );
+
+      expect(failure?.name).toBe("SpaceInviteRefusal");
+      expect(failure?.code).toBe("not-addressee");
+      expect(acl?.value).toEqual({ [owner]: "OWNER" });
+      expect(afterwards?.name).toBe("AuthorizationError");
+      expect(redemption).toEqual({
+        outcome: "redeemed",
+        redemption: { inviteId, did: addressee.principal },
+        currentAccess: "READ",
+        addressee,
+      });
+    });
+
     it("refuses with `invalid-request` an anonymous open carrying an invitation, and grants nothing", async () => {
       const server = serverWith({ inviteHost: INVITE_HOST });
       const { space, owner, session } = await ownedSpace(server);
@@ -530,7 +571,53 @@ describe("space.invite", () => {
       expect(redeemedRevision).toEqual({ value: { revision: 2 } });
     });
 
-    it("reaches an owner watching it when a refused preview retires an invitation whose issuer no longer owns the space", async () => {
+    it("lands a change to the access list and the retirement it causes together, and neither when the retirement cannot be written", async () => {
+      const server = serverWith({ inviteHost: INVITE_HOST });
+      const other = (await Identity.generate()).did();
+      const { space, owner, session } = await ownedSpace(server, {
+        [other]: "OWNER",
+      });
+      const otherSession = await sessionAs(server, space, other);
+      await otherSession.administerInvites(creation(space).invite);
+      const accessList = (access: "OWNER" | "WRITE", localSeq: number) =>
+        session.transact({
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: `of:${space}`,
+            value: { value: { [owner]: "OWNER", [other]: access } },
+          }],
+        });
+      // The store refuses the retirement's write, as a full disk or a held
+      // lock would.
+      const database = (await server.engineForSpace(space)).database;
+      database.exec(
+        "CREATE TRIGGER retirement_fails BEFORE DELETE ON space_invites " +
+          "BEGIN SELECT RAISE(ABORT, 'the retirement cannot be written'); END;",
+      );
+
+      const refused = await failureOf(accessList("WRITE", 2));
+      const kept = await server.readDocument(space, `of:${space}`);
+      const stillListed = await otherSession.administerInvites({
+        operation: "list",
+        body: {},
+      });
+      database.exec("DROP TRIGGER retirement_fails");
+      await accessList("WRITE", 3);
+
+      expect(refused).not.toBeUndefined();
+      // The issuer is an owner still, and their invitation stands: the list
+      // did not change without the retirement.
+      expect(kept).toEqual({
+        value: { [owner]: "OWNER", [other]: "OWNER" },
+      });
+      expect(stillListed).toHaveLength(1);
+      expect(await session.administerInvites({ operation: "list", body: {} }))
+        .toEqual([]);
+    });
+
+    it("reaches an owner watching it when a change to the access list retires an invitation whose issuer no longer owns the space", async () => {
       const server = serverWith({ inviteHost: INVITE_HOST });
       const other = (await Identity.generate()).did();
       const stranger = (await Identity.generate()).did();
@@ -540,15 +627,6 @@ describe("space.invite", () => {
       const otherSession = await sessionAs(server, space, other);
       const { invite, inviteId, code } = creation(space);
       await otherSession.administerInvites(invite);
-      await session.transact({
-        localSeq: 2,
-        reads: { confirmed: [], pending: [] },
-        operations: [{
-          op: "set",
-          id: `of:${space}`,
-          value: { value: { [owner]: "OWNER", [other]: "WRITE" } },
-        }],
-      });
       const view = await session.watchSet([{
         id: "ledger",
         kind: "graph",
@@ -560,8 +638,25 @@ describe("space.invite", () => {
         },
       }]);
       const updates = view.subscribe();
+      const accessList = (access: "OWNER" | "WRITE", localSeq: number) =>
+        session.transact({
+          localSeq,
+          reads: { confirmed: [], pending: [] },
+          operations: [{
+            op: "set",
+            id: `of:${space}`,
+            value: { value: { [owner]: "OWNER", [other]: access } },
+          }],
+        });
 
       const retired = updates.next();
+      await accessList("WRITE", 2);
+      const next = await retired;
+      const listed = await session.administerInvites({
+        operation: "list",
+        body: {},
+      });
+      // A preview afterwards is refused, and moves nothing.
       const refusal = await failureOf(server.invite({
         operation: "preview",
         body: { inviteId, code },
@@ -570,9 +665,12 @@ describe("space.invite", () => {
         principal: stranger,
         now: Date.now(),
       }));
-      const next = await retired;
+      const afterPreview = await server.readDocument(
+        space,
+        SPACE_INVITES_REVISION_DOC_ID,
+      );
+      await accessList("OWNER", 3);
 
-      expect(refusal).toMatchObject({ code: "invite-unavailable" });
       expect(
         next.done
           ? undefined
@@ -580,21 +678,23 @@ describe("space.invite", () => {
             id === SPACE_INVITES_REVISION_DOC_ID
           )?.document,
       ).toEqual({ value: { revision: 2 } });
+      expect(listed).toEqual([]);
+      expect(refusal).toMatchObject({ code: "invite-unavailable" });
+      expect(afterPreview).toEqual({ value: { revision: 2 } });
       expect(await session.administerInvites({ operation: "list", body: {} }))
         .toEqual([]);
     });
 
     it("moves in commits that name no principal, so a reader's history names no one whose operation moved it", async () => {
       // A space's history names each commit's principal to every reader of
-      // the space. The revision commit is the service's: neither a member
-      // whose redemption left the access list alone nor a stranger whose
-      // refused preview retired an invitation appears in it.
+      // the space. The revision commit is the service's: a member whose
+      // redemption left the access list alone does not appear in it, and the
+      // retirement a change to the access list makes names no one.
 
       const server = serverWith({ inviteHost: INVITE_HOST });
       const other = (await Identity.generate()).did();
       const member = (await Identity.generate()).did();
       const reader = (await Identity.generate()).did();
-      const stranger = (await Identity.generate()).did();
       const { space, owner, session } = await ownedSpace(server, {
         [other]: "OWNER",
         [member]: "WRITE",
@@ -629,14 +729,6 @@ describe("space.invite", () => {
           },
         }],
       });
-      await failureOf(server.invite({
-        operation: "preview",
-        body: { inviteId: retired.inviteId, code: retired.code },
-        host: INVITE_HOST,
-        space,
-        principal: stranger,
-        now: Date.now(),
-      }));
 
       const readerSession = await sessionAs(server, space, reader);
       const history = await readerSession.listHistory();
@@ -644,9 +736,10 @@ describe("space.invite", () => {
         history.flatMap((commit) => [commit.principal, commit.actingPrincipal]),
       );
 
-      expect(history.length).toBeGreaterThan(4);
+      expect(history.length).toBeGreaterThan(5);
       expect(named.has(member)).toBe(false);
-      expect(named.has(stranger)).toBe(false);
+      expect(await session.administerInvites({ operation: "list", body: {} }))
+        .toEqual([]);
     });
   });
 });

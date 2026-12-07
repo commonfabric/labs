@@ -1,3 +1,5 @@
+import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
+import type { WebFetchPictureRecord } from "../src/tools/web-fetch.ts";
 import { checkoutDocsCorpusRoots } from "../src/docs-corpus/corpus.ts";
 import { resolveHarnessSkillsRoot } from "../src/skills/root.ts";
 import { discoverHarnessSkills } from "../src/skills/registry.ts";
@@ -2392,6 +2394,89 @@ test("CfHarnessEngine records the fabric session's read ceiling in run state and
   );
 });
 
+test("CfHarnessEngine records the caveat kinds the read ceiling's observation policy admits and refuses to resume under others", () => {
+  const unscreened =
+    "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened";
+  const admitting = {
+    apiUrl: "https://toolshed.example/",
+    identityKeyPath: "/keys/agent.pkcs8",
+    space: "my-space",
+    cfcReadMaxConfidentiality: ["did:key:zOwner"],
+    cfcReadCaveatKinds: [unscreened],
+  };
+  const runState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+  }).getRunState();
+  assertEquals(runState.fabricSessionCfc?.readCaveatKinds, [unscreened]);
+
+  new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: admitting,
+    runState,
+  });
+  const { cfcReadCaveatKinds: _kinds, ...bare } = admitting;
+  const refusal = assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: bare,
+        runState,
+      }),
+    HarnessControlError,
+    "admitted caveat kinds (1 kind against none)",
+  );
+  assertEquals(refusal.code, "provider-mismatch");
+
+  const bareState = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: bare,
+  }).getRunState();
+  assertEquals(
+    Object.hasOwn(bareState.fabricSessionCfc ?? {}, "readCaveatKinds"),
+    false,
+  );
+  assertThrows(
+    () =>
+      new CfHarnessEngine({
+        ...INERT_RUNSC,
+        workspaceHostPath: "/host/project",
+        fabricSession: admitting,
+        runState: bareState,
+      }),
+    HarnessControlError,
+    "admitted caveat kinds (none against 1 kind)",
+  );
+});
+
+test("CfHarnessEngine admits no caveat kind once a run manifest's read ceiling is met in", () => {
+  const recorded = new CfHarnessEngine({
+    ...INERT_RUNSC,
+    workspaceHostPath: "/host/project",
+    fabricSession: {
+      apiUrl: "https://toolshed.example/",
+      identityKeyPath: "/keys/agent.pkcs8",
+      space: "my-space",
+      cfcReadMaxConfidentiality: ["did:key:zOwner"],
+      cfcReadCaveatKinds: [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ],
+    },
+    runManifest: {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { maxConfidentiality: ["did:key:zOwner"] },
+    },
+  }).getRunState().fabricSessionCfc;
+  assertEquals(recorded?.readMaxConfidentiality, ["did:key:zOwner"]);
+  assertEquals(recorded?.readCaveatKinds, undefined);
+});
+
 test("CfHarnessEngine records the same read ceiling in a delegated child as in its parent", () => {
   const runManifest = {
     type: "cf-harness.loom-run-manifest" as const,
@@ -2546,6 +2631,210 @@ describe("engine", () => {
         } finally {
           await Deno.remove(root, { recursive: true });
         }
+      });
+    });
+
+    describe("recording the pictures web_fetch saves", () => {
+      const page = cfcAtom.resource("WebPage", "https://images.example");
+      const caveats = [
+        cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+        cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+      ];
+      const record: WebFetchPictureRecord = {
+        type: "cf-harness.web-fetch-picture",
+        runId: "run-pictures",
+        picture: {
+          type: "cf-harness.web-fetch-file",
+          outputId: "run-pictures:web_fetch:1",
+          url: "https://images.example/harbor.png",
+          finalUrl: "https://images.example/harbor.png",
+          status: 200,
+          mediaType: "image/png",
+          bytes: 10,
+          digest: "sha256:0123",
+          path: "/workspace/web-fetch/0123.png",
+          fetchedAt: "2026-12-03T12:00:00.000Z",
+        },
+        label: { confidentiality: caveats },
+        ingest: cfcAtom.externalUrlFetchIngest(
+          "https://images.example/harbor.png",
+          "https://images.example/harbor.png",
+          "2026-12-03T12:00:01.000Z",
+          "sha256:0123",
+        ),
+        transport: cfcAtom.networkProvenance("images.example", true),
+      };
+
+      it("appends one JSON line per picture, joining what the run's model has read to its label", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const path = join(root, "pictures.jsonl");
+          const engine = new CfHarnessEngine({
+            sandboxRuntime: new FakeSandboxRuntime(),
+            webFetchRecordPath: path,
+          });
+          const context = engine.accessForTestingOnly.toolContext();
+          await context.recordWebFetchPicture?.(record);
+          await engine.recordCfcModelContextObservations([{
+            toolCallId: "call-1",
+            toolId: "read_file",
+            outputId: createToolOutputId("run-pictures", "read_file", 2),
+            channels: ["output"],
+            label: { confidentiality: ["read-earlier"] },
+          }]);
+          await context.recordWebFetchPicture?.(record);
+
+          const lines = (await Deno.readTextFile(path)).split("\n");
+          expect(lines).toHaveLength(3);
+          expect(lines[2]).toBe("");
+          expect(JSON.parse(lines[0]!)).toEqual(record);
+          expect(JSON.parse(lines[1]!).label).toEqual({
+            confidentiality: [...caveats, "read-earlier"],
+          });
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("refuses a record file in the workspace, writing nothing", async () => {
+        const workspace = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const path = join(workspace, "records", "pictures.jsonl");
+          const engine = new CfHarnessEngine({
+            sandboxRuntime: new FakeSandboxRuntime(),
+            workspaceHostPath: workspace,
+            webFetchRecordPath: path,
+          });
+
+          await expect(
+            engine.accessForTestingOnly.toolContext().recordWebFetchPicture!(
+              record,
+            ),
+          ).rejects.toThrow("lies where the sandbox can reach it");
+          await expect(Deno.stat(path)).rejects.toThrow(Deno.errors.NotFound);
+        } finally {
+          await Deno.remove(workspace, { recursive: true });
+        }
+      });
+
+      it("refuses a record file in a read-only mount, or behind a link into the workspace", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const workspace = join(root, "workspace");
+          const mount = join(root, "captures");
+          await Deno.mkdir(workspace);
+          await Deno.mkdir(mount);
+          await Deno.symlink(workspace, join(root, "link"));
+          const sandbox = new FakeSandboxRuntime();
+          const described = sandbox.describe();
+          sandbox.describe = () => ({
+            ...described,
+            cfc: {
+              ...described.cfc!,
+              mounts: [{
+                kind: "host-bind",
+                name: "captures",
+                hostPath: mount,
+                sandboxPath: "/captures",
+                readOnly: true,
+              }],
+            },
+          });
+          for (
+            const path of [
+              join(mount, "pictures.jsonl"),
+              join(root, "link", "pictures.jsonl"),
+            ]
+          ) {
+            const engine = new CfHarnessEngine({
+              sandboxRuntime: sandbox,
+              workspaceHostPath: workspace,
+              webFetchRecordPath: path,
+            });
+            await expect(
+              engine.accessForTestingOnly.toolContext().recordWebFetchPicture!(
+                record,
+              ),
+            ).rejects.toThrow("lies where the sandbox can reach it");
+          }
+          expect(await Array.fromAsync(Deno.readDir(mount))).toEqual([]);
+          expect(await Array.fromAsync(Deno.readDir(workspace))).toEqual([]);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("refuses a record file that is a link or has a second name, and accepts a plain one", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const workspace = join(root, "workspace");
+          const records = join(root, "records");
+          await Deno.mkdir(workspace);
+          await Deno.mkdir(records);
+          await Deno.writeTextFile(join(workspace, "planted.jsonl"), "");
+          await Deno.symlink(
+            join(records, "elsewhere.jsonl"),
+            join(records, "link.jsonl"),
+          );
+          await Deno.link(
+            join(workspace, "planted.jsonl"),
+            join(records, "hard.jsonl"),
+          );
+          await Deno.writeTextFile(join(records, "plain.jsonl"), "");
+          const recordAt = (path: string) =>
+            new CfHarnessEngine({
+              sandboxRuntime: new FakeSandboxRuntime(),
+              workspaceHostPath: workspace,
+              webFetchRecordPath: path,
+            }).accessForTestingOnly.toolContext().recordWebFetchPicture!(
+              record,
+            );
+
+          for (const name of ["link.jsonl", "hard.jsonl"]) {
+            await expect(recordAt(join(records, name))).rejects.toThrow(
+              "lies where the sandbox can reach it",
+            );
+          }
+          expect(await Deno.readTextFile(join(workspace, "planted.jsonl")))
+            .toBe("");
+          await recordAt(join(records, "plain.jsonl"));
+          expect(
+            JSON.parse(
+              (await Deno.readTextFile(join(records, "plain.jsonl"))).trim(),
+            ),
+          ).toEqual(record);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("makes the record file's directory when it does not exist", async () => {
+        const root = await Deno.realPath(await Deno.makeTempDir());
+        try {
+          const path = join(root, "records", "job-1.jsonl");
+          const engine = new CfHarnessEngine({
+            sandboxRuntime: new FakeSandboxRuntime(),
+            webFetchRecordPath: path,
+          });
+          await engine.accessForTestingOnly.toolContext()
+            .recordWebFetchPicture!(
+              record,
+            );
+          expect(JSON.parse((await Deno.readTextFile(path)).trim())).toEqual(
+            record,
+          );
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("offers no record to a tool when the run was given no record file", () => {
+        const engine = new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+        });
+        expect(
+          engine.accessForTestingOnly.toolContext().recordWebFetchPicture,
+        ).toBeUndefined();
       });
     });
 

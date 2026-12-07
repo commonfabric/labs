@@ -38,9 +38,10 @@
  * sandboxes. Where the environment names none, a console takes its
  * platform's default, the native runtime on macOS (Apple silicon alone: any
  * other Mac is refused) and Linux, and is refused on every other platform.
- * On Linux the default network needs `pasta` and `setpriv` (and for root
- * `unshare`), which a `none` or `host` network does not, and a console that
- * is not root needs unprivileged user namespaces whatever the network
+ * On Linux a network that forwards host ports or names `bridge` needs
+ * `pasta` and `setpriv` (and for root `unshare`), which any other network
+ * does not, and a console that is not root needs unprivileged user
+ * namespaces whatever the network
  * (`user.max_user_namespaces`, `kernel.unprivileged_userns_clone`,
  * `kernel.apparmor_restrict_unprivileged_userns`; a refusal names the
  * `sysctl -w`). All of that holds unless `host.sandboxRuntimeNamedBy` says
@@ -85,6 +86,7 @@ import {
   OpenAICodexAuthService,
   OpenAICodexCredentialResolver,
 } from "../src/auth/openai-codex.ts";
+import type { HarnessCredentialStatus } from "../src/auth/types.ts";
 import {
   defaultHarnessProviderSettingsPath,
   FileHarnessProviderSettingsStore,
@@ -207,6 +209,7 @@ import {
   type ConsoleResolvedValue,
 } from "./health.ts";
 import {
+  consoleCodexAuthHealthProbe,
   consolePatternIndexHealthProbes,
   consoleRunscHealthProbe,
   consoleVmHealthProbe,
@@ -1142,9 +1145,11 @@ const CONSOLE_PROMPT_SLOT = createCliPromptSlotBinding({
 
 /**
  * The provider binding, resolved the way the local single-user host resolves
- * it: the persisted preference names the provider, and a Codex provider is
- * preflighted so an unconnected harness is a startup failure rather than a
- * turn that fails after the page said it had started.
+ * it: the persisted preference names the provider. A Codex provider is bound
+ * whether or not its credential is connected, to a client that reads the
+ * credential store on each model call, so a credential `cf-harness auth`
+ * writes while the console runs is used from the next turn on. A task is
+ * refused while there is none; see `ConsoleServer`.
  */
 export const resolveConsoleModelOptions = async (
   config: ConsoleConfig,
@@ -1174,18 +1179,6 @@ export const resolveConsoleModelOptions = async (
       ...(apiKey !== undefined ? { apiKey } : {}),
     };
   }
-  const credentialStore = new FileHarnessCredentialStore({
-    path: defaultHarnessCredentialStorePath(config.harnessHome),
-  });
-  const status = await new OpenAICodexAuthService(
-    credentialStore,
-    CONSOLE_CREDENTIAL_OWNER.ownerKey,
-  ).status();
-  if (status.status !== "connected") {
-    throw new Error(
-      `cf-harness Codex is ${status.status}; connect it with \`cf-harness auth\` before starting the console server`,
-    );
-  }
   return {
     modelProvider: provider,
     modelAuthSource: "cf-harness-local-store",
@@ -1193,7 +1186,7 @@ export const resolveConsoleModelOptions = async (
     credentialOwnerKey: CONSOLE_CREDENTIAL_OWNER.ownerKey,
     modelClient: new OpenAICodexResponsesClient({
       credentialResolver: new OpenAICodexCredentialResolver({
-        store: credentialStore,
+        store: consoleCredentialStore(config),
         ownerKey: CONSOLE_CREDENTIAL_OWNER.ownerKey,
         credentialOwner: CONSOLE_CREDENTIAL_OWNER,
       }),
@@ -1201,6 +1194,31 @@ export const resolveConsoleModelOptions = async (
     }),
   };
 };
+
+/** The credential store under the console's harness home. */
+const consoleCredentialStore = (
+  config: ConsoleConfig,
+): FileHarnessCredentialStore =>
+  new FileHarnessCredentialStore({
+    path: defaultHarnessCredentialStorePath(config.harnessHome),
+  });
+
+/**
+ * Returns a read of the status of the Codex credential that turns built with
+ * `modelOptions` use, or `undefined` for turns bound to another provider. Each
+ * read asks the credential store afresh.
+ */
+const consoleCodexStatusReader = (
+  config: ConsoleConfig,
+  modelOptions: CreateHarnessPromptLoopOptions | undefined,
+): (() => Promise<HarnessCredentialStatus>) | undefined =>
+  modelOptions?.modelProvider === "openai-codex"
+    ? () =>
+      new OpenAICodexAuthService(
+        consoleCredentialStore(config),
+        CONSOLE_CREDENTIAL_OWNER.ownerKey,
+      ).status()
+    : undefined;
 
 const openSessionStore = async (
   sessionDbPath: string,
@@ -1350,38 +1368,37 @@ export const consoleHealthRows = (
       detail: defaultHarnessProviderSettingsPath(config.harnessHome),
       state: "ok",
       checkedAt,
-    }, {
-      id: "model.auth",
-      group: "model",
-      label: "Model Authentication",
-      value: missingKey
-        ? "bearer API key not configured"
-        : provider === "openai-codex"
-        ? "cf-harness-local-store connected"
-        : modelOptions.gatewayAuthMode === "none"
-        ? "gateway authentication disabled"
-        : "API key configured; provider acceptance not checked",
-      source: provider === "openai-codex"
-        ? "harness credential store"
-        : "console environment",
-      detail: provider === "openai-codex"
-        ? defaultHarnessCredentialStorePath(config.harnessHome)
-        : modelOptions.gatewayAuthMode === "none"
-        ? "CF_HARNESS_GATEWAY_AUTH_MODE"
-        : missingKey
-        ? "CF_HARNESS_API_KEY / OPENAI_API_KEY"
-        : nonEmpty(env.CF_HARNESS_API_KEY) !== undefined
-        ? "CF_HARNESS_API_KEY"
-        : "OPENAI_API_KEY",
-      state: missingKey ? "failed" : "ok",
-      checkedAt,
-      ...(missingKey
-        ? {
-          remedy:
-            "Set CF_HARNESS_API_KEY for the configured model gateway, then restart the console.",
-        }
-        : {}),
     });
+    // A Codex credential can be connected while the console runs, so its row
+    // is an observation of the store, which `createConsoleHealth()` adds.
+    if (provider !== "openai-codex") {
+      rows.push({
+        id: "model.auth",
+        group: "model",
+        label: "Model Authentication",
+        value: missingKey
+          ? "bearer API key not configured"
+          : modelOptions.gatewayAuthMode === "none"
+          ? "gateway authentication disabled"
+          : "API key configured; provider acceptance not checked",
+        source: "console environment",
+        detail: modelOptions.gatewayAuthMode === "none"
+          ? "CF_HARNESS_GATEWAY_AUTH_MODE"
+          : missingKey
+          ? "CF_HARNESS_API_KEY / OPENAI_API_KEY"
+          : nonEmpty(env.CF_HARNESS_API_KEY) !== undefined
+          ? "CF_HARNESS_API_KEY"
+          : "OPENAI_API_KEY",
+        state: missingKey ? "failed" : "ok",
+        checkedAt,
+        ...(missingKey
+          ? {
+            remedy:
+              "Set CF_HARNESS_API_KEY for the configured model gateway, then restart the console.",
+          }
+          : {}),
+      });
+    }
   }
   return rows;
 };
@@ -1419,6 +1436,7 @@ const resolveConsoleRunscConfig = (
       ? { setpriv: options.sandboxRunscSetpriv }
       : {}),
     forwardedHostPorts: options.sandboxRunscForwardedHostPorts,
+    internet: options.sandboxRunscInternet,
     additionalMounts: options.additionalMounts,
     ...(platform !== undefined ? { platform } : {}),
     homeDir: env.HOME,
@@ -1489,7 +1507,9 @@ const consoleSandboxSelected = (config: ConsoleConfig): string | undefined =>
  * its turns resolve from the options each is built with, in `env`. On macOS
  * it also asks the VM that driver runs in, from the store `env` names. `env`
  * is the process's environment unless given, since that is the one runsc
- * runs with. `host.platform` replaces `Deno.build.os`.
+ * runs with. `host.platform` replaces `Deno.build.os`. For turns bound to
+ * Codex by `modelOptions`, the Model Authentication row is an observation of
+ * the credential store.
  */
 export const createConsoleHealth = (
   config: ConsoleConfig,
@@ -1498,23 +1518,34 @@ export const createConsoleHealth = (
   env: Record<string, string | undefined> = Deno.env.toObject(),
   indexFactory?: HarnessPatternIndexClientFactory,
   host: { platform?: SandboxPlatform } = {},
-): ConsoleHealth =>
-  new ConsoleHealth(consoleHealthRows(config, launch, modelOptions, env), [
-    consoleRunscHealthProbe(
-      () => resolveConsoleRunscConfig(config, env, host.platform),
-      consoleTurnEnforcementMode(config),
-      undefined,
-      undefined,
-      consoleSandboxSelected(config),
-    ),
-    ...consoleVmHealthProbes(config, env, host),
-    ...(indexFactory !== undefined && config.patternIndex !== undefined
-      ? consolePatternIndexHealthProbes(
-        config.patternIndex.baseUrl,
-        indexFactory,
-      )
-      : []),
-  ]);
+): ConsoleHealth => {
+  const readCodexStatus = consoleCodexStatusReader(config, modelOptions);
+  return new ConsoleHealth(
+    consoleHealthRows(config, launch, modelOptions, env),
+    [
+      ...(readCodexStatus !== undefined
+        ? [consoleCodexAuthHealthProbe(
+          readCodexStatus,
+          defaultHarnessCredentialStorePath(config.harnessHome),
+        )]
+        : []),
+      consoleRunscHealthProbe(
+        () => resolveConsoleRunscConfig(config, env, host.platform),
+        consoleTurnEnforcementMode(config),
+        undefined,
+        undefined,
+        consoleSandboxSelected(config),
+      ),
+      ...consoleVmHealthProbes(config, env, host),
+      ...(indexFactory !== undefined && config.patternIndex !== undefined
+        ? consolePatternIndexHealthProbes(
+          config.patternIndex.baseUrl,
+          indexFactory,
+        )
+        : []),
+    ],
+  );
+};
 
 /**
  * One connected browser. `deliveredSequence` is what it has been written so
@@ -1595,6 +1626,14 @@ export class ConsoleServer {
     | undefined;
 
   /**
+   * Reads the status of the Codex credential this console's turns are bound
+   * to, or `undefined` for turns bound to another provider.
+   */
+  readonly #readCodexStatus:
+    | (() => Promise<HarnessCredentialStatus>)
+    | undefined;
+
+  /**
    * The tail of the fan-out a terminal event is holding, or `undefined` when
    * nothing is waiting — which is the ordinary case, and the one where an
    * envelope reaches the streams on the call that broadcast it.
@@ -1620,6 +1659,10 @@ export class ConsoleServer {
    * disk to sign with, so it is built lazily, afresh for each use (it carries
    * the member's chain as of its building; each run's engine keeps its own
    * for the run), and handed in by a test that has no keyfile to read.
+   *
+   * `readCodexStatus` is given for a console whose turns are bound to Codex,
+   * and reads the credential's status; a task is refused while it reads
+   * anything but connected.
    */
   constructor(
     config: ConsoleConfig,
@@ -1628,8 +1671,10 @@ export class ConsoleServer {
     ) => HarnessInteractiveChatService,
     patternIndexClientFactory?: HarnessPatternIndexClientFactory,
     health?: ConsoleHealth,
+    readCodexStatus?: () => Promise<HarnessCredentialStatus>,
   ) {
     this.#config = config;
+    this.#readCodexStatus = readCodexStatus;
     this.#clientFeatures = config.allowBrowserHost
       ? [...HARNESS_SUPPORTED_CLIENT_FEATURES, "browser_host"]
       : HARNESS_SUPPORTED_CLIENT_FEATURES;
@@ -1928,7 +1973,7 @@ export class ConsoleServer {
     }
     // Retirement (2026-10-09): The labs console-feedback cleanup PR removes
     // this route after supported Weaver clients use CFS `index.feedback`
-    // from loom #7564.
+    // from cfs #7564.
     if (request.method === "POST" && url.pathname === "/api/index/feedback") {
       return await this.#indexFeedback(request);
     }
@@ -2325,6 +2370,10 @@ export class ConsoleServer {
       browserHostToken = crypto.randomUUID();
       browserHost = new ConsoleBrowserHost(browserHostToken);
     }
+    const unconnected = await this.#codexRefusal();
+    if (unconnected !== undefined) {
+      return unconnected;
+    }
     let sessionId = body.sessionId;
     if (sessionId === undefined) {
       const session = await this.#service.startSession(crypto.randomUUID(), {
@@ -2374,6 +2423,35 @@ export class ConsoleServer {
       turnId: turn.result.turnId,
       ...(browserHostToken !== undefined ? { browserHostToken } : {}),
       protocol: harnessClientProtocolEcho(this.#clientFeatures),
+    });
+  }
+
+  /**
+   * The refusal of a task while the Codex credential this console's turns are
+   * bound to is not connected, or its status could not be read, and otherwise
+   * `undefined`. The store is read for each task, so a credential connected
+   * while the console runs is taken by the next one, and a turn is never
+   * started, nor the page told it has, only to fail at its first model call.
+   */
+  async #codexRefusal(): Promise<Response | undefined> {
+    if (this.#readCodexStatus === undefined) {
+      return undefined;
+    }
+    let status: HarnessCredentialStatus;
+    try {
+      status = await this.#readCodexStatus();
+    } catch (error) {
+      return chatErrorJson({
+        code: "provider-unavailable",
+        message: `cf-harness Codex credential status could not be read: ${
+          describeFailure(error)
+        }`,
+      });
+    }
+    return status.status === "connected" ? undefined : chatErrorJson({
+      code: "provider-auth-required",
+      message:
+        `cf-harness Codex is ${status.status}; connect it with \`cf-harness auth\``,
     });
   }
 
@@ -2854,11 +2932,15 @@ const CHAT_ERROR_STATUS: Readonly<Record<HarnessChatError["code"], number>> = {
   internal_error: 500,
 };
 
-const chatErrorResponse = (response: HarnessChatResponse): Response =>
-  response.ok ? Response.json(response.result) : Response.json(
-    { error: response.error.message, code: response.error.code },
-    { status: CHAT_ERROR_STATUS[response.error.code] },
+/** The response carrying `error`, with the status its code maps to. */
+const chatErrorJson = (error: HarnessChatError): Response =>
+  Response.json(
+    { error: error.message, code: error.code },
+    { status: CHAT_ERROR_STATUS[error.code] },
   );
+
+const chatErrorResponse = (response: HarnessChatResponse): Response =>
+  response.ok ? Response.json(response.result) : chatErrorJson(response.error);
 
 /**
  * Carries resolved console configuration into each interactive chat session.
@@ -3131,6 +3213,7 @@ export const startConsoleServer = async (
         indexFactory,
         host,
       ),
+      consoleCodexStatusReader(config, modelOptions),
     );
     await server.service.initializeFromStore();
   } catch (error) {

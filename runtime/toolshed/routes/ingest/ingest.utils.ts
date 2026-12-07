@@ -26,6 +26,11 @@ import {
   durableSet,
   type VouchedChannel,
 } from "@/lib/custody-ingest.ts";
+import {
+  authorizeSpaceOwner,
+  type SpaceAuthorityDeps,
+  type SpaceWriterAuthority,
+} from "@/lib/space-authority.ts";
 
 // The two kinds of vouched ingest channel, each a durable, ExternalIngest-
 // marked write into the channel's space. A `device` channel is an append-only
@@ -65,10 +70,10 @@ export const MAX_BATCH = 1000;
 // For `installId` it IS a security boundary, and deliberately so. Under
 // self-serve minting the caller chooses `installId`, and it becomes the
 // `audience` recorded on every ExternalIngest mark. The token-less integration
-// channels use audiences of the form `did:web:commonfabric.org#oauth2` /
-// `#plaid` (oauth2-common.utils.ts, plaid-oauth.utils.ts). Excluding `:` and `#`
-// is what keeps a user-minted audience out of that namespace, so a minted
-// channel cannot produce marks that read as an OAuth or Plaid ingest. Do not
+// channels use the audience `did:web:commonfabric.org#oauth2`
+// (oauth2-common.utils.ts). Excluding `:` and `#` is what keeps a user-minted
+// audience out of that namespace, so a minted channel cannot produce marks
+// that read as an OAuth ingest. Do not
 // widen this charset without namespacing minted audiences first.
 const SEGMENT_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const isValidSegment = (s: string): boolean =>
@@ -273,8 +278,9 @@ export interface IngestRegistration {
 
   /**
    * Hard expiry, enforced on the data plane by `processIngest` — not merely
-   * stored. A minted token otherwise outlives any later ACL change (the
-   * authorization is checked once, at mint), so this is the bound on that.
+   * stored. Each write also checks that `owner` still holds its grant
+   * (`checkChannelOwner()`); this bounds a channel that names no owner, as
+   * one the operator provisioned does.
    */
   expiresAt?: string;
 
@@ -643,9 +649,9 @@ const ownerIndexCell = (
 // A per-SPACE index. The owner index answers "what did I mint"; this answers
 // "what can write into this space", which is the question a space's CURRENT
 // owner needs and the one that makes a channel revocable by whoever owns the
-// resource now. Without it, a channel minted by someone whose grant has since
-// been removed is invisible to the person who owns the space — live, and
-// undiscoverable by the only party entitled to revoke it.
+// resource now. Without it, a channel the operator provisioned, which names no
+// owner and writes until it is revoked or expires, is invisible to the person
+// who owns the space, the only party entitled to revoke it.
 const spaceIndexCell = (
   runtime: Runtime,
   serviceSpace: string,
@@ -731,10 +737,10 @@ export const isValidRequestId = isValidSegment;
  * spelling) puts no entry in the transaction's read set, so `durableSet`'s
  * blind write has nothing to conflict on: two concurrent replays would both
  * observe `undefined`, both mint, and both receive a live-looking token while
- * the loser's is silently dead. `durableUpdate` calls `bound.get()` inside the
- * transaction, so the read joins the read set and `editWithRetry` sees the
- * conflict — which is the whole basis of the claim that a replay can never
- * reach `generateIngestSecret`.
+ * the loser's is silently dead. A `get()` on the cell bound to the transaction
+ * joins the read set, and `editWithRetry` sees the conflict — which is the
+ * whole basis of the claim that a replay can never reach
+ * `generateIngestSecret`.
  */
 
 /** The claim a lifecycle write records, atomically with the write itself. */
@@ -1378,6 +1384,24 @@ export async function recordLastSeen(
   }
 }
 
+/**
+ * Returns whether the person who minted `registration` still holds the
+ * `OWNER` grant on its space that minting it required, as
+ * `authorizeSpaceOwner()` decides it. A channel that names no owner, as one
+ * the operator provisioned does, is the operator's to retire, and passes.
+ */
+export async function checkChannelOwner(
+  authority: SpaceAuthorityDeps,
+  registration: IngestRegistration,
+): Promise<SpaceWriterAuthority> {
+  if (registration.owner === undefined) return { ok: true };
+  return await authorizeSpaceOwner(
+    authority,
+    registration.space,
+    registration.owner,
+  );
+}
+
 const DUMMY_HASH = hashSecret("");
 
 /** A minimal logger shape so the ingest paths are testable without pino. */
@@ -1404,7 +1428,7 @@ export type IngestResult =
  * an unknown channel, whatever token came with it.
  */
 export async function processIngest(
-  runtime: Runtime,
+  authority: SpaceAuthorityDeps,
   serviceSpace: string,
   id: string,
   token: string,
@@ -1412,6 +1436,7 @@ export async function processIngest(
   logger?: IngestLogger,
   addressedSpace?: string,
 ): Promise<IngestResult> {
+  const { runtime } = authority;
   // Storage errors must 502, not masquerade as 401.
   let registration: IngestRegistration | null;
   try {
@@ -1494,6 +1519,31 @@ export async function processIngest(
     return {
       status: 403,
       body: { error: "Channel expired — re-pair this device" },
+    };
+  }
+  const owner = await checkChannelOwner(authority, registration);
+  if (!owner.ok) {
+    const context = {
+      id,
+      space: registration.space,
+      owner: registration.owner,
+      detail: owner.logDetail,
+    };
+    // A deployment that cannot read or write the space says nothing about
+    // the owner's grant, and the device should send again rather than re-pair.
+    if (owner.kind !== "not-owner") {
+      logger?.error(context, "ingest: could not check a channel's owner");
+      return { status: 502, body: { error: "Failed to process request" } };
+    }
+    logger?.info(
+      context,
+      "ingest: refused a channel whose owner no longer owns its space",
+    );
+    return {
+      status: 403,
+      body: {
+        error: "Channel owner no longer owns its space — re-pair this device",
+      },
     };
   }
 

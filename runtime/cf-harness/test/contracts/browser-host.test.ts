@@ -99,13 +99,35 @@ describe("browser-host", () => {
         "http://a.b",
         "https://example.co.uk",
         "https://xn--bcher-kva.example",
+        "https://my_bucket.s3.amazonaws.com",
+        "https://example.1-2",
+        "https://example.0xyz",
+        "https://127.0.0.1.example",
       ];
       for (const site of sites) {
         expect(isBrowserHostSite(site)).toBe(true);
       }
     });
 
-    it("returns false for an address, a port, a trailing dot, one label, an IP literal, a label edged with a hyphen, uppercase, or another scheme", () => {
+    it("returns true for the site of every host the browser host gives one", async () => {
+      // The vectors the Weaver's own site computation is tested on. Their
+      // third column is a host's registrable domain, or `-` for none.
+      const vectors = await Deno.readTextFile(
+        new URL("../fixtures/site-vectors.txt", import.meta.url),
+      );
+      const domains = vectors.split("\n")
+        .filter((row) => row !== "" && !row.startsWith("#"))
+        .map((row) => row.split(" ")[2])
+        .filter((domain) => domain !== "-");
+
+      expect(domains).toContain("ex_ample.com");
+      for (const domain of domains) {
+        expect([domain, isBrowserHostSite(`https://${domain}`)])
+          .toEqual([domain, true]);
+      }
+    });
+
+    it("returns false for an address, a port, a trailing dot, one label, an IP literal, a label edged with a hyphen or an underscore, uppercase, or another scheme", () => {
       const sites = [
         "https://shop.example/",
         "https://shop.example/cart?id=1",
@@ -115,7 +137,12 @@ describe("browser-host", () => {
         "https://127.0.0.1",
         "https://-shop.example",
         "https://shop-.example",
+        "https://_shop.example",
+        "https://shop_.example",
         "https://shop.123",
+        "https://127.1",
+        "https://127.0.0.0x1",
+        "https://shop.0x",
         "https://Shop.example",
         "ftp://shop.example",
         "shop.example",
@@ -193,6 +220,35 @@ describe("browser-host", () => {
   });
 
   describe("isBrowserHostResult", () => {
+    it("returns true for a result or refusal that reports the owner's state, or does not, and false for any other report", () => {
+      const request: BrowserHostRequest = {
+        session: "site-1",
+        operation: { action: "snapshot", interactive: true },
+      };
+      const account = { input: false, signOn: true, sites: [SITE] };
+      const results = [
+        { status: "ok", page: { ...PAGE, tls: true } },
+        { status: "failed", message: "no" },
+      ];
+      for (const result of results) {
+        for (const reported of [account, undefined]) {
+          expect(isBrowserHostResult({ ...result, account: reported }, request))
+            .toBe(true);
+        }
+        for (
+          const reported of [
+            true,
+            { ...account, input: 1 },
+            { ...account, signOn: undefined },
+            { ...account, sites: [SITE, SITE] },
+          ]
+        ) {
+          expect(isBrowserHostResult({ ...result, account: reported }, request))
+            .toBe(false);
+        }
+      }
+    });
+
     describe("pages", () => {
       it("returns true for an unnamed session's page with sites or without them", () => {
         const unnamed: BrowserHostRequest = { operation: { action: "reload" } };
@@ -395,6 +451,22 @@ describe("browser-host", () => {
         ).toBe(true);
       });
 
+      it("returns true for a hand-off in a session that says how the person ended it, and false for one that does not", () => {
+        const request = {
+          session: "shop",
+          operation: { action: "handoff", reason: "choice" },
+        } as const;
+
+        expect(
+          isBrowserHostResult(
+            { status: "ok", page: LOCKED, handoff: "declined" },
+            request,
+          ),
+        ).toBe(true);
+        expect(isBrowserHostResult({ status: "ok", page: LOCKED }, request))
+          .toBe(false);
+      });
+
       it("returns false without a page, for a page missing its title, or for text, pixels, or a hand-off of the wrong type", () => {
         const { title: _title, ...untitled } = PAGE;
         const results = [
@@ -494,7 +566,19 @@ describe("browser-host", () => {
         ).toBe(true);
       });
 
-      it("returns false without the session, for another kind, or for a locked-down session bound to no site", () => {
+      it("returns true for a read-only session on an http site", () => {
+        const site = "http://shop.example";
+
+        expect(
+          isBrowserHostResult({
+            status: "ok",
+            page: { ...PAGE, site, sites: [site] },
+            session: { kind: "read-only", site },
+          }, open("read-only")),
+        ).toBe(true);
+      });
+
+      it("returns false without the session, for another kind, or for a locked-down session bound to no https site", () => {
         const results = [
           { status: "ok", page: PAGE },
           {
@@ -513,6 +597,15 @@ describe("browser-host", () => {
             session: { kind: "locked-down", site: "x" },
           },
           { status: "ok", session: { kind: "locked-down", site: SITE } },
+          {
+            status: "ok",
+            page: {
+              ...LOCKED,
+              site: "http://shop.example",
+              sites: ["http://shop.example"],
+            },
+            session: { kind: "locked-down", site: "http://shop.example" },
+          },
           {
             status: "ok",
             page: LOCKED,
@@ -660,6 +753,12 @@ describe("browser-host", () => {
         const sessions = [
           { name: "bank", kind: "locked-down", site: SITE, away: true },
           { name: "r1", kind: "read-only", site: null, away: false },
+          {
+            name: "r2",
+            kind: "read-only",
+            site: "http://shop.example",
+            away: false,
+          },
         ];
 
         expect(isBrowserHostResult({ status: "ok", sessions }, list)).toBe(
@@ -669,7 +768,7 @@ describe("browser-host", () => {
           .toBe(true);
       });
 
-      it("returns false without the list, or for an entry with a malformed name, an away read-only session, or a locked-down one bound to no site", () => {
+      it("returns false without the list, or for an entry with a malformed name, an away read-only session, or a locked-down one bound to no https site", () => {
         const entry = {
           name: "bank",
           kind: "locked-down",
@@ -682,6 +781,7 @@ describe("browser-host", () => {
           [{ ...entry, name: "a b" }],
           [{ ...entry, kind: "read-only", away: true }],
           [{ ...entry, site: null }],
+          [{ ...entry, site: "http://shop.example" }],
           [{ ...entry, away: "no" }],
           [{ ...entry, kind: "signed-in" }],
         ];
@@ -767,6 +867,17 @@ describe("browser-host", () => {
         ).toBe(true);
         expect(isBrowserHostResult({ status: "ok", page: PAGE }, evaluate))
           .toBe(false);
+      });
+
+      it("returns true for a script that failed only with the page its message came from, and for another refusal or operation without one", () => {
+        const failed = { status: "failed", message: "Error: from the page" };
+
+        expect(isBrowserHostResult({ ...failed, page: PAGE }, evaluate))
+          .toBe(true);
+        expect(isBrowserHostResult(failed, evaluate)).toBe(false);
+        expect(isBrowserHostResult({ ...failed, status: "invalid" }, evaluate))
+          .toBe(true);
+        expect(isBrowserHostResult(failed, RELOAD)).toBe(true);
       });
     });
 

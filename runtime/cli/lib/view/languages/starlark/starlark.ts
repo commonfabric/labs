@@ -47,6 +47,8 @@ export const starlarkGrammar: TreeSitterGrammar = {
 
   highlightQuery: HIGHLIGHT_QUERY,
 
+  docComments: pythonGrammar.docComments,
+
   // Every entry is a statement, or a call or assignment that is one.
   structureParents: new Set([
     "module",

@@ -44,6 +44,7 @@ import {
   parseCfHarnessCliArgs,
   runCfHarnessCli,
 } from "./support/on-linux.ts";
+import type { BrowsingAccess } from "../src/browsing/access.ts";
 import type { HarnessBrowserHost } from "../src/contracts/browser-host.ts";
 import { CFC_PROMPT_SLOT_BOUND_ATOM_TYPE } from "../src/contracts/prompt-slot.ts";
 import { HarnessControlError } from "../src/control-errors.ts";
@@ -3131,6 +3132,61 @@ test("runCfHarnessCli hands an embedder's browser host to the run's engine", asy
   assertEquals(createdOptions?.allowedSubagentProfiles, ["browser"]);
 });
 
+test("runCfHarnessCli gives the run's main agent an embedder's browser sessions, with the consent it supplied", async () => {
+  const { io } = createIoBuffers();
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const run = async (role: "direct-command" | "context") => {
+    let createdOptions: Record<string, unknown> | undefined;
+    const exitCode = await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        role,
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        browserHost,
+        browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+        createPromptLoop: (options) => {
+          createdOptions = options as Record<string, unknown>;
+          return {
+            runPrompt: () =>
+              Promise.reject(new Error("the loop is not run in this test")),
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
+      },
+    );
+    assertEquals(exitCode, 1);
+    return (createdOptions?.engine as { browsing?: BrowsingAccess })
+      ?.browsing;
+  };
+
+  const direct = await run("direct-command");
+  const context = await run("context");
+
+  assertEquals(direct?.role, "main");
+  assertEquals(direct?.sessions.consent, {
+    intents: [{ authorizedBy: "intent-1", prompt: "Find the opening hours" }],
+    standingGrants: [],
+  });
+  assertEquals(direct?.sessions.person, "did:key:zPerson");
+  // Without the person's command, the run does not start.
+  assertEquals(context, undefined);
+});
+
 test("runCfHarnessCli executes the prompt loop and prints result metadata", async () => {
   const { io, stdout, stderr } = createIoBuffers();
   let createdOptions: Record<string, unknown> | undefined;
@@ -6005,6 +6061,54 @@ test("parseCfHarnessCliArgs uses the most specific overlapping host mount", asyn
   assertEquals(parsed.structuredResult?.sandboxPath, "/inner/result.json");
 });
 
+test("parseCfHarnessCliArgs rejects a path inside a name a host mount hides, in any spelling", async () => {
+  const workspace = await Deno.makeTempDir();
+  const mountRoot = await Deno.makeTempDir();
+  await Deno.mkdir(join(mountRoot, ".git"));
+  for (const hidden of [".git", ".GIT", ".gIt"]) {
+    await assertRejects(
+      () =>
+        parseCfHarnessCliArgs(
+          [
+            "--workspace",
+            workspace,
+            "--host-mount",
+            `name=cabinet,source=${mountRoot},target=/cabinet,mode=writable,hide=.git`,
+            "--structured-result-path",
+            join(mountRoot, hidden, "result.json"),
+            "--structured-result-schema",
+            '{"type":"object"}',
+            "--prompt",
+            "hi",
+          ],
+          { cwd: workspace, env: {} },
+        ),
+      Error,
+      "--structured-result-path must not be inside .git, which host mount cabinet hides",
+    );
+  }
+  const parsed = await parseCfHarnessCliArgs(
+    [
+      "--workspace",
+      workspace,
+      "--host-mount",
+      `name=cabinet,source=${mountRoot},target=/cabinet,mode=writable,hide=.git`,
+      "--structured-result-path",
+      join(mountRoot, ".git-results", "result.json"),
+      "--structured-result-schema",
+      '{"type":"object"}',
+      "--prompt",
+      "hi",
+    ],
+    { cwd: workspace, env: {} },
+  );
+  if ("help" in parsed) throw new Error("expected config result");
+  assertEquals(
+    parsed.structuredResult?.sandboxPath,
+    "/cabinet/.git-results/result.json",
+  );
+});
+
 test("parseCfHarnessCliArgs rejects missing paths under symlink parents outside allowed roots", async () => {
   const workspace = await Deno.makeTempDir();
   const outside = await Deno.makeTempDir();
@@ -8232,6 +8336,21 @@ test("parseCfHarnessCliArgs reads the host command endpoint from its three flags
   assertEquals(absent.loomCommands, undefined);
 });
 
+test("parseCfHarnessCliArgs reads --web-fetch-record as a path from the working directory", async () => {
+  const flagged = await parseCfHarnessCliArgs(
+    ["--prompt", "hi", "--web-fetch-record", "../records/pictures.jsonl"],
+    { cwd: "/tmp/project", env: {} },
+  );
+  if ("help" in flagged) throw new Error("expected config result");
+  assertEquals(flagged.webFetchRecordPath, "/tmp/records/pictures.jsonl");
+  const absent = await parseCfHarnessCliArgs(
+    ["--prompt", "hi"],
+    { cwd: "/tmp/project", env: {} },
+  );
+  if ("help" in absent) throw new Error("expected config result");
+  assertEquals(absent.webFetchRecordPath, undefined);
+});
+
 test("parseCfHarnessCliArgs reads each repeated --commands-relevant, and refuses one without an endpoint", async () => {
   const endpoint = [
     "--commands-url",
@@ -9703,6 +9822,101 @@ describe("cli", () => {
         await Deno.remove(workspace, { recursive: true });
       }
     });
+
+    for (
+      const { recorded, host, resumed, admitted } of [
+        { recorded: true, host: true, resumed: false, admitted: true },
+        { recorded: false, host: false, resumed: false, admitted: true },
+        { recorded: false, host: false, resumed: true, admitted: true },
+        { recorded: true, host: false, resumed: false, admitted: false },
+        { recorded: false, host: true, resumed: false, admitted: false },
+        { recorded: true, host: true, resumed: true, admitted: false },
+        { recorded: true, host: false, resumed: true, admitted: false },
+        { recorded: false, host: true, resumed: true, admitted: false },
+        // A run whose browser is a child's is one that does not browse.
+        { recorded: false, host: "child", resumed: false, admitted: true },
+        { recorded: true, host: "child", resumed: false, admitted: false },
+      ]
+    ) {
+      it(
+        `${admitted ? "lets" : "does not let"} a run that ${
+          host === "child"
+            ? "has a browser child"
+            : host
+            ? "browses"
+            : "does not browse"
+        } ${resumed ? "resume" : "continue"} one that ${
+          recorded ? "browsed" : "did not browse"
+        }`,
+        async () => {
+          const workspace = await Deno.realPath(
+            await Deno.makeTempDir({ prefix: "cf-harness-cli-browsing-" }),
+          );
+          try {
+            const prior = join(workspace, ".cf-harness-artifacts", "prior");
+            await Deno.mkdir(prior, { recursive: true });
+            const { io, stderr } = createIoBuffers();
+            await runCfHarnessCli(
+              resumed ? ["--resume-run", prior] : [
+                "--continue-run",
+                prior,
+                "--prompt",
+                "Next task",
+                "--prompt-slot-role",
+                "direct-command",
+              ],
+              {
+                io,
+                cwd: workspace,
+                env: { CF_HARNESS_API_KEY: "test-key" },
+                ...(host !== false
+                  ? {
+                    browserHost: {
+                      perform: () => Promise.reject(new Error("never asked")),
+                    },
+                  }
+                  : {}),
+                ...(host === true
+                  ? {
+                    browsing: {
+                      authorizedBy: "intent-1",
+                      person: "did:key:zPerson",
+                      browsingScope: "want-1",
+                    },
+                  }
+                  : {}),
+                readRunArtifacts: () =>
+                  Promise.resolve({
+                    ...recordedArtifacts({
+                      status: "completed",
+                      ...(recorded
+                        ? {
+                          browses: {
+                            person: "did:key:zPerson",
+                            browsingScope: "want-1",
+                          },
+                        }
+                        : {}),
+                    }),
+                    runRoot: prior,
+                  }),
+                createPromptLoop: () => {
+                  throw new Error("reached the loop");
+                },
+              },
+            );
+
+            // A run resumed holds no prompt, and so no consent to one.
+            expect(
+              /a run that browses continues|only with the person's consent/
+                .test(stderr.join("")),
+            ).toBe(!admitted);
+          } finally {
+            await Deno.remove(workspace, { recursive: true });
+          }
+        },
+      );
+    }
 
     it("exits nonzero for a Loom Codex run recorded without its owner", async () => {
       const { exitCode, stderr, loops } = resume(

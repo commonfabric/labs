@@ -241,7 +241,7 @@ who or what vouches for it (`PolicyCertified`, `InjectionSafe`,
 (conjunctive normal form, including author-written disjunctions) saying who
 may observe it. The runtime derives a conservative flow join per
 transaction — LLM output is stamped `LlmDerived` at the store boundary;
-data arriving over vouched channels (OAuth, Plaid, the ingest endpoint of
+data arriving over vouched channels (OAuth, the ingest endpoint of
 Chapter 11) gets a runtime-minted, unforgeable `ExternalIngest` provenance
 mark — and can refuse operations that would launder a label or fall below a
 required-integrity floor (e.g. tool inputs that demand certified data).

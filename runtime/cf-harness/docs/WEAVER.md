@@ -117,18 +117,20 @@ printout's `sandbox` row says which and why:
   any other Mac is refused outright. Linux runs the native runtime too, the
   direct driver over the store gVisor's Linux installer writes under
   `~/.local/share/runsc-cfc`, rootless for a console that is not root, with
-  `pasta` (passt) for its default network. The launch is refused where the host
-  gives a user that is not root no unprivileged user namespace
-  (`user.max_user_namespaces` 0, `kernel.unprivileged_userns_clone` 0 or
+  `pasta` (passt) for the network of a console that forwards host ports or names
+  `bridge`. The launch is refused where the host gives a user that is not root
+  no unprivileged user namespace (`user.max_user_namespaces` 0,
+  `kernel.unprivileged_userns_clone` 0 or
   `kernel.apparmor_restrict_unprivileged_userns` 1), naming the
   `sudo sysctl -w <parameter>=<value>` that allows them, or running as root: the
   store's rootless `runsc` needs one whatever the network, and pasta's network
   needs one even for a `runsc` named by `CF_HARNESS_RUNSC_BINARY`, which runs as
-  it is. It is refused where the default network finds no `pasta` or `setpriv`
-  on `PATH` or, for root, no `unshare`, naming passt or util-linux to install (a
-  named `none` or `host` network needs none of the three), and where that store
-  is not set up, naming what it lacks. Every other platform has no default, and
-  the launch is refused there unless the variable names `runsc`.
+  it is. It is refused where that network finds no `pasta` or `setpriv` on
+  `PATH` or, for root, no `unshare`, naming passt or util-linux to install (a
+  console that forwards no port and names no `bridge` needs none of the three),
+  and where that store is not set up, naming what it lacks. Every other platform
+  has no default, and the launch is refused there unless the variable names
+  `runsc`.
 
 The printout names the console's `runsc` binary, rootfs and CFC policy, each
 beside the variable or the store it came from, or beside `harness default` where
@@ -156,12 +158,13 @@ CF_HARNESS_SANDBOX_RUNTIME=runsc \
 
 **A console that cannot start does not take the fabric down.** It needs its
 sandbox runtime (on a Mac or Linux the native store, which on Linux needs
-`pasta` and `setpriv` for its default network, `unshare` too for root, and
-unprivileged user namespaces for a user that is not root, unless
-`CF_HARNESS_SANDBOX_RUNTIME` names it with its settings) and a connected model
-provider, and when either is missing the flag reports it in the script's output
-and in `runtime/cf-harness/local-dev-console.log`, and the shell and toolshed
-keep running. A Mac or a Linux host whose native store is not set up is one such
+`pasta` and `setpriv` for the network of a console that forwards host ports or
+names `bridge`, `unshare` too for root, and unprivileged user namespaces for a
+user that is not root, unless `CF_HARNESS_SANDBOX_RUNTIME` names it with its
+settings) and a connected model provider, and when either is missing the flag
+reports it in the script's output and in
+`runtime/cf-harness/local-dev-console.log`, and the shell and toolshed keep
+running. A Mac or a Linux host whose native store is not set up is one such
 case: the log holds the refusal, with the store and what it lacks. That is the
 shape to expect: the pair is the fabric, and the console is a surface on it.
 
@@ -281,32 +284,38 @@ fronting its toolshed.
 
 ## 4. Pre-demo preflight
 
-Run all four from the operator's Mac, against the loom host's tailnet name, in
-this order. Each one fails in a way the next cannot diagnose.
+The daemon's front gate answers another device only a request signed with the
+owner's identity key, or a short public list. `curl` signs nothing, so run the
+first block on the loom host, over loopback, and the second from the operator's
+Mac.
 
 ```sh
-FRONT=https://<host>.ts.net
-
 # 1. The serve topology carries the daemon's front and the toolshed's own port.
 tailscale serve status
 
-# 2. The URLs a pattern's runtime is handed resolve from this device.
-curl -s "$FRONT/config" | jq '.serverUrls'
-curl -s -o /dev/null -w '%{http_code}\n' "$(
-  curl -s "$FRONT/config" | jq -r '.serverUrls.toolshed'
-)"
+# 2. The console answers behind the daemon's prefix.
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://127.0.0.1:<loom-port>/harness-console/api/health
 
-# 3. The console answers behind the daemon's prefix.
-curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/harness-console/api/health"
-
-# 4. The live pane the pill embeds is served behind that prefix.
-curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/harness-console/live/x"
+# 3. The live pane the pill embeds is served behind that prefix.
+curl -s -o /dev/null -w '%{http_code}\n' \
+  http://127.0.0.1:<loom-port>/harness-console/live/x
 ```
 
-Both `/api/health` and `/live/x` answer 200, and the toolshed URL `/config`
-hands out answers rather than refusing to connect. A `serverUrls` entry that
-resolves from the loom host and not from this device is the half-fronted tailnet
-in section 3.
+```sh
+FRONT=https://<host>.ts.net:<loom-port>
+
+# 4. The front reaches the daemon.
+curl -s -o /dev/null -w '%{http_code}\n' "$FRONT/_identity-bootstrap"
+
+# 5. The toolshed a pattern's runtime is handed answers this device.
+curl -s -o /dev/null -w '%{http_code}\n' https://<host>.ts.net:<toolshed-port>/api/meta
+```
+
+All four requests answer 200. A toolshed that answers on the loom host and not
+from this device is the half-fronted tailnet in section 3. Weaver's own Test in
+section 5 signs its request, and shows that the console answers through the
+front.
 
 ## 5. Weaver, built and configured
 

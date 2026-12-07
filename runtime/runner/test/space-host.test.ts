@@ -6,6 +6,7 @@ import {
   parseMemoryUrl,
   readHttpOrigin,
   readMemoryUrl,
+  readPublishedMemoryUrl,
   spaceHostFromFabricAuthority,
   SpaceHostValidationError,
 } from "../src/space-host.ts";
@@ -252,6 +253,72 @@ describe("space-host", () => {
         captureError(() => normalizeSpaceHost("https://h.example/api")).message,
       )
         .toBe("Space host must not include a path");
+    });
+  });
+
+  describe("readPublishedMemoryUrl", () => {
+    const exposed = ["http://192.0.2.10:8001", "http://router.example"];
+    const kept = [
+      "https://router.example",
+      "http://localhost:8001",
+      "http://127.0.0.1:8001",
+      "http://[::1]:8001",
+    ];
+
+    it("returns the reason it refuses a memory URL less protected on its way than the API URL that names it", () => {
+      for (
+        const [api, reached] of [
+          ["https://app.example", "under TLS"],
+          ["http://localhost:8000", "on this machine"],
+          ["http://127.0.0.1:8000", "on this machine"],
+          ["http://[::1]:8000", "on this machine"],
+        ]
+      ) {
+        for (const value of exposed) {
+          expect(readPublishedMemoryUrl(value, new URL(api))).toEqual({
+            refused: `${value} is plain HTTP on another machine, while ` +
+              `${api}, which names it, is reached ${reached}`,
+            unprotected: true,
+          });
+        }
+        for (const value of kept) {
+          expect(readPublishedMemoryUrl(value, new URL(api))).toEqual({
+            memoryUrl: new URL(value),
+          });
+        }
+      }
+    });
+
+    it("returns any HTTP or HTTPS origin named by an API URL that is itself plain HTTP on another machine", () => {
+      const api = new URL("http://192.0.2.20:8000");
+      for (const value of [...exposed, ...kept]) {
+        expect(readPublishedMemoryUrl(value, api)).toEqual({
+          memoryUrl: new URL(value),
+        });
+      }
+    });
+
+    it("returns what `readMemoryUrl` returns for a value that names none or is refused there", () => {
+      const api = new URL("https://app.example/base/");
+      for (
+        const value of [
+          undefined,
+          null,
+          "",
+          "https://app.example",
+          42,
+          "http://router.example/api",
+          "wss://router.example",
+        ]
+      ) {
+        expect(readPublishedMemoryUrl(value, api)).toEqual(
+          readMemoryUrl(value, api),
+        );
+        // A value refused for its form is not one refused as unprotected.
+        expect("unprotected" in readPublishedMemoryUrl(value, api)).toBe(
+          false,
+        );
+      }
     });
   });
 

@@ -1765,10 +1765,20 @@ export class Scheduler {
   }
 
   /**
+   * Records that the program of the piece whose result document has the raw
+   * id `piece` was installed, so that `takeChangedPieces()` returns it. The
+   * runner calls this each time it instantiates a piece's nodes, since a
+   * piece whose program registers no computation changes no node.
+   */
+  notePieceInstalled(piece: string): void {
+    this.#nodes.notePieceInstalled(piece);
+  }
+
+  /**
    * The pieces a node of which joined, left, or had its status written since
-   * this was last called, each named by the raw id of its result document.
-   * Every piece a run touched is among them. Empty unless
-   * `trackChangedPieces()` was called.
+   * this was last called, and those whose program was installed since then,
+   * each named by the raw id of its result document. Every piece a run
+   * touched is among them. Empty unless `trackChangedPieces()` was called.
    */
   takeChangedPieces(): string[] {
     return this.#nodes.takeChangedPieces();
@@ -1806,6 +1816,7 @@ export class Scheduler {
   pieceCurrencySnapshot(
     space: MemorySpace,
     pieceRootId: string,
+    paths: "full" | "store" = "full",
   ): PieceCurrencySnapshot | undefined {
     return snapshotPieceCurrency(
       {
@@ -1831,6 +1842,7 @@ export class Scheduler {
       },
       space,
       pieceRootId,
+      paths,
     );
   }
 

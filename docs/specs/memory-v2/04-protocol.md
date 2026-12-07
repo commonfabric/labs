@@ -81,6 +81,7 @@ The client MUST declare its protocol version in the first WebSocket message:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -109,6 +110,7 @@ If the server accepts the protocol, it returns:
     "syncSchemaTableV2": true,
     "syncLabelTableV1": true,
     "commitLabelTableV1": true,
+    "groupedCommitReadsV1": true,
     "verdictCatchUpMarkers": true,
     "entityIdListing": true,
     "entityIdPagination": true,
@@ -322,6 +324,9 @@ advertises `true`; omission means `false`. Both peers must advertise it before
 either endpoint compacts transaction metadata.
 `syncLabelTableV1` authorizes only server sync encoding and does not authorize
 compact commits. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
+
+`groupedCommitReadsV1` independently advertises shared read headers and path
+prefixes for client transact requests. See [commit metadata encoding](#negotiated-commit-metadata-encoding).
 
 `syncCrossingsV1` is a server capability: its session sync payloads carry
 `crossings`, the links its schema traversals followed out of the space, as
@@ -727,9 +732,9 @@ Rules:
 - a connection may hold sessions for several spaces, and several sessions for
   one space, each opened as the principal its own `session.open` was
   authorized as
-- `sessionId` is caller-supplied in the current pass when the client wants to
-  resume an existing logical session; server-issued, principal-bound ids remain
-  deferred
+- the client supplies `sessionId` to resume an existing logical session; the
+  server issues one to an open that names none. A resume by a principal other
+  than the one the session is bound to is refused
 - `sessionToken` is a server-issued opaque resume capability; clients MUST
   present the latest token when resuming an existing session
 - `seenSeq` is the highest canonical seq the client has fully integrated into
@@ -920,6 +925,7 @@ interface HelloMessage {
     syncSchemaTableV2?: boolean;
     syncLabelTableV1?: boolean;
     commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
     syncCrossingsV1?: boolean;
     watchRemoveV1?: boolean;
     entityIdListing?: boolean;
@@ -1558,6 +1564,21 @@ Path conventions on the wire:
   traversal layer.
 
 #### Negotiated commit metadata encoding
+
+When both peers advertise `groupedCommitReadsV1`, a transact request can
+carry `groupedReads: true`. In each of its confirmed and pending read lists,
+a run of 2–16 consecutive reads with identical basis metadata can be sent
+as `[header, prefix, ...suffixes]`. The header holds the shared read fields
+other than `path` and `nonRecursive`. Each suffix is `[mode, ...segments]`:
+0 omits `nonRecursive`, 1 sets it true, and 2 sets it false. All path
+components are literal strings. Other reads stay inline and in order.
+The receiver reconstructs the original commit before admission and replay.
+The expanded request must fit its slot limit, and repeated encoded headers
+and prefixes together may account for at most 16 MiB per request.
+Before a first send, the client checks the grouped frame against its transport
+bounds and the expanded read list against the endpoint slot limit when known.
+A routed hello that carries only the router's frame limit leaves the expanded
+read check to the endpoint. Replays are encoded for the current connection.
 
 When both peers advertise `commitLabelTableV1`, a `transact` may carry dense
 `commit.labelTable` and `commit.labelPathTable` arrays. Each table is local to
@@ -2465,11 +2486,12 @@ it does when an owner replaces the list; and since `by` still names the
 committing principal, the deletion tombstone is the one place such a space
 records the identity that acted for it. A self-owned profile's space, whose list
 also grants `"*"` WRITE, has that entry removed by an ordinary list replacement
-through the chain before it is deleted. A Home space is not deleted while its
-list has a Home's shape, through a chain or without one: a space whose list
-grants its own DID OWNER and that declares no kind, which is how the server
-already tells a home when it resolves the `actingAs` binding. INV-15 says what
-that test guarantees and what it leaves to a service identity's trust.
+through the chain before it is deleted. A Home space, while its list has a
+Home's shape, is deleted only by its own DID acting as itself, never through a
+chain: a space whose list grants its own DID OWNER and that declares no kind,
+which is how the server already tells a home when it resolves the `actingAs`
+binding. INV-15 says what that test guarantees, and that an OWNER who first
+replaces the list is no longer held to it.
 "Nothing else" binds the document's `value`, the deletion tombstone itself; the
 fields beside it are held to what any ACL write holds them to.
 

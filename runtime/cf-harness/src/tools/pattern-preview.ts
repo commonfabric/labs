@@ -30,14 +30,14 @@ async function transfer(
   const result = await context.sandbox.runShell({
     cwd,
     command,
-    stdinText,
+    stdin: stdinText,
     cfcInvocationContext: await context.createCfcInvocationContext({
       toolId: "pattern_preview",
       toolOutputId: outputId,
       operation: "shell",
       cwd,
       command,
-      stdinText,
+      stdin: stdinText,
       cfcModelContextInputLabelPaths: [["stdin"]],
     }),
   });

@@ -44,6 +44,12 @@ export interface SeededTopic {
   /** The number the board filed the topic under, which its card's badge
    * shows. */
   name: string;
+
+  /**
+   * When the topic was last active, as the board's index lists it. Absent
+   * where the index has not been read for it.
+   */
+  lastActivityAt?: number;
 }
 
 export interface TopicBoardFixture {
@@ -298,23 +304,30 @@ export async function topicAt(
 }
 
 /**
- * Waits until the board's index lists `titles`, in that order. The index is a
- * query over the board's collection, which follows a topic's fields after the
- * write that changed them, so a board seeded a moment ago can still list a
- * topic under the name it had before it was named.
+ * Waits until the board's index lists `titles`, in that order, each with the
+ * time its topic was last active, and returns those times in the same order.
+ * The index is a query over the board's collection, which follows a topic's
+ * fields after the write that changed them, so a board seeded a moment ago can
+ * still list a topic without its fields, or under the name it had before it was
+ * named.
  */
-export async function topicIndexTitles(
+export async function topicIndexActivity(
   board: PieceController,
   titles: readonly string[],
-): Promise<void> {
-  await waitForCellValue(
+): Promise<number[]> {
+  const rows = await waitForCellValue<
+    readonly ({ title?: string; lastActivityAt?: number } | undefined)[]
+  >(
     board.pieces().runtime,
     topicBoardIndex(board),
-    (rows: readonly { title?: string }[] | undefined) =>
+    (rows) =>
       rows !== undefined && rows.length === titles.length &&
-      rows.every((row, at) => row?.title === titles[at]),
+      rows.every((row, at) =>
+        row?.title === titles[at] && (row?.lastActivityAt ?? 0) > 0
+      ),
     { stuckLabel: "the board's index in filing order" },
   );
+  return rows.map((row) => row?.lastActivityAt ?? 0);
 }
 
 /** A topic read for its title and nothing else. */

@@ -304,6 +304,7 @@ export interface MainOutput {
   retainedPrivateInboxes: RetainedPrivateInboxes;
   privateInboxRefusal: PrivateInboxRefusalHolder;
   profiles: ProfileHomeOutput[];
+  senderProfile: StandInProfile;
   offered: OfferedSpace[];
   sharedSpaceCatalog: SharedSpaceCatalog;
 
@@ -426,6 +427,7 @@ export default pattern<MainInput, MainOutput>((
     retainedPrivateInboxes,
     privateInboxRefusal,
     profiles,
+    senderProfile,
     offered,
     sharedSpaceCatalog: computed(() => readSharedSpaceCatalog(catalog)),
     registerSharedSpace: registerSharedSpace({ catalog }),

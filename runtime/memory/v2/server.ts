@@ -204,6 +204,8 @@ import {
   type InviteRequest,
   type InviteResult,
   parseInviteOperation,
+  retireUnownedInvites,
+  retireUnownedInvitesWith,
 } from "./invites.ts";
 import {
   type RedeemReceipt,
@@ -305,6 +307,7 @@ import { ReadConnectionPool } from "./sqlite/read-pool.ts";
 import type { TableSchema } from "./sqlite/schema.ts";
 import { cellDatabaseFileName, resolveSpaceStoreUrl } from "./storage-path.ts";
 import { compressServerMessageLabels } from "./sync-label-table.ts";
+import { expandCommitReads } from "./grouped-commit-reads.ts";
 import {
   compressServerMessageCommitLabels,
   expandClientMessageLabels,
@@ -1881,6 +1884,7 @@ class Connection {
   #syncSchemaTable = false;
   #syncLabelTable = false;
   #commitLabelTable = false;
+  #groupedCommitReads = false;
 
   /** Whether both peers advertised `syncCidReferencesV1`. */
   #syncCidReferences = false;
@@ -2655,6 +2659,7 @@ class Connection {
   async receive(payload: string): Promise<void> {
     const parsed = parseClientMessage(payload, {
       commitLabelTableV1: this.#commitLabelTable,
+      groupedCommitReadsV1: this.#groupedCommitReads,
       slotLimit: this.#slotLimit,
     });
     // A presence message or a session report is handled as it is handed
@@ -3167,6 +3172,8 @@ class Connection {
         serverFlags?.syncSchemaTableV2 === true;
       this.#syncLabelTable = clientFlags?.syncLabelTableV1 === true &&
         serverFlags?.syncLabelTableV1 === true;
+      this.#groupedCommitReads = clientFlags?.groupedCommitReadsV1 === true &&
+        serverFlags?.groupedCommitReadsV1 === true;
       this.#commitLabelTable = clientFlags?.commitLabelTableV1 === true &&
         serverFlags?.commitLabelTableV1 === true;
       this.#syncPartBounds = clientFlags?.syncPartsV1 === true &&
@@ -4039,11 +4046,14 @@ export type ServedRequestHandler = (
  * The engine opener a test supplies in place of `Server`'s own step, which
  * opens the engine for a space or hands back the one already open. It
  * receives that step as `open`, so it can pause before it or fail in its
- * stead, and returns what that step returns.
+ * stead, and returns what that step returns. `purpose` is `"sqlite-read"` for
+ * the open `sqliteQuery()` makes after its access check to find a cell
+ * database's file, and is absent for every other open.
  */
 export type EngineOpener = (
   space: string,
   open: (space: string) => Promise<Engine.Engine>,
+  purpose?: "sqlite-read",
 ) => Promise<Engine.Engine>;
 
 /** Whether every member of `subset` is in `superset`. */
@@ -5524,12 +5534,12 @@ export class Server {
    * transaction, which decides `commit`, writing a deletion tombstone to
    * `space`'s ACL document, against INV-15: `null` to admit it, or the
    * refusal. After INV-12's shape clauses, it is refused unless its deletion
-   * tombstone names `committer` and nothing else, the space is not a Home
-   * (its stored list granting its own DID OWNER while it declares no kind),
-   * and the stored list is valid with one entry, at OWNER, naming
-   * `committer` or the principal its capability resolves to through a proof
-   * chain. A service DID's implicit OWNER does not count: the stored list
-   * has to name the principal.
+   * tombstone names `committer` and nothing else, the committer of a Home
+   * (a space whose stored list grants its own DID OWNER while it declares no
+   * kind) is the Home's own DID acting as itself, and the stored list is
+   * valid with one entry, at OWNER, naming `committer` or the principal its
+   * capability resolves to through a proof chain. A service DID's implicit
+   * OWNER does not count: the stored list has to name the principal.
    */
   #deletionCommitRefusal(
     engine: Engine.Engine,
@@ -5551,8 +5561,11 @@ export class Server {
           "else",
       );
     }
-    if (this.#isHome(engine, space)) {
-      return toError("AuthorizationError", "A Home space cannot be deleted");
+    if (this.#isHome(engine, space) && committer.principal !== space) {
+      return toError(
+        "AuthorizationError",
+        "A Home space is deleted only by its own identity",
+      );
     }
     const state = this.#aclState(engine, space);
     const entries = state.kind === "valid" ? Object.entries(state.acl) : [];
@@ -5667,7 +5680,8 @@ export class Server {
    * list: decides again whether the space's own key is a person's for each,
    * binds the owner-bound sessions that had no owner to bind to
    * ({@link #bindToNewOwner}), revokes those the list no longer admits, and
-   * notices the admissions it now allows.
+   * notices the admissions it now allows. It also retires the invitations
+   * whose issuer the list no longer names an owner.
    * `writerSessionId` names the session whose commit made the change, as
    * {@link #revokeDeauthorizedSessions} takes it.
    */
@@ -5685,6 +5699,29 @@ export class Server {
     // A space that rests on `space` may hold an instance of an actor the
     // list no longer grants, so each pulls again before it rests on.
     this.#disarmCurrencyReaders(space);
+  }
+
+  /**
+   * Publishes the move of the invitation ledger's revision document that a
+   * retirement made (`retireUnownedInvitesWith`), as an invitation
+   * operation's is; nothing where it retired no invitation that `list`
+   * returns. An issuer the access list no longer names an owner cannot honor
+   * their invitations, so a commit that can take `OWNER` from someone retires
+   * them in its own transaction, and tells of it here once that has landed.
+   */
+  #publishRetirement(
+    space: string,
+    revision: Engine.AppliedCommit | undefined,
+  ): void {
+    if (revision === undefined) return;
+    this.markSpaceDirty(space, [toDirtyKey(SPACE_INVITES_REVISION_DOC_ID)]);
+    this.#notifyCommitAdmitted({
+      space,
+      seq: revision.seq,
+      class: "system",
+      sessionId: "invite-service",
+      writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
+    });
   }
 
   /**
@@ -6318,6 +6355,8 @@ export class Server {
       const { commit, revision } = outcome;
       if (commit !== undefined) {
         this.#invalidateAclCapabilities(request.space);
+        // A redemption's grant takes `OWNER` from no one, so it leaves no
+        // invitation for a retirement to find.
         this.#accessListChanged(engine, request.space);
         this.markSpaceDirty(request.space, [
           toDirtyKey(aclDocId(request.space)),
@@ -6330,8 +6369,8 @@ export class Server {
           writes: [{ id: aclDocId(request.space), scopeKey: "space" }],
         });
       }
-      // Published before a refusal is thrown, since a refused preview or
-      // redemption can have retired an invitation.
+      // Published before a refusal is thrown, since a refused redemption can
+      // have retired an invitation.
       if (revision !== undefined) {
         this.markSpaceDirty(request.space, [
           toDirtyKey(SPACE_INVITES_REVISION_DOC_ID),
@@ -6492,7 +6531,7 @@ export class Server {
     // multi-statement) is refused even against a never-written cell-db rather
     // than silently returning [].
     assertReadOnly(sql);
-    const engine = await this.#openEngine(space);
+    const engine = await this.#openEngine(space, "sqlite-read");
     const path = this.#cellDbPath(engine, space, db.id, scopeKey);
     // A never-written cell-db has no file yet (its schema is created on the
     // first write, via the attach path). Treat a missing file as an empty
@@ -6542,9 +6581,10 @@ export class Server {
    * internal cell-db file — otherwise a caller could point a handle at another
    * space's (or a cell-derived) `.sqlite` file and read it cross-tenant.
    * (Confining injected sources to an operator allowlist, and gating the verb to
-   * an operator capability rather than any session, awaits CFC labels —
-   * 08-open-questions Q18. Mode A already admits only service DIDs, since any
-   * client there can create and own a space; see `sqliteRegisterDiskSource`.)
+   * an operator capability, awaits CFC labels — 08-open-questions Q18. It needs
+   * OWNER on the space where ACLs are on, and any session where they are off.
+   * Mode A also admits only service DIDs, since any client there can create and
+   * own a space; see `sqliteRegisterDiskSource`.)
    */
   async registerDiskSource(
     space: string,
@@ -7068,7 +7108,10 @@ export class Server {
           apply,
         ):
           | { refused: string; deleted?: true }
-          | { applied?: Engine.AppliedCommit } => {
+          | {
+            applied?: Engine.AppliedCommit;
+            retired?: Engine.AppliedCommit;
+          } => {
           const prepared = this.#prepareServedAclChange(
             engine,
             sourceEngine,
@@ -7077,21 +7120,27 @@ export class Server {
           );
           if ("refused" in prepared) return prepared;
           if (prepared.commit === undefined) return {};
-          return {
-            applied: apply({
-              sessionId: request.sessionId,
-              space: request.space,
-              commit: prepared.commit,
-              commitClass: "authored",
-              delegated: {
-                actingPrincipal: request.actingPrincipal,
-                ...(request.actingSession === undefined
-                  ? {}
-                  : { actingSession: request.actingSession }),
-                capabilityRef: request.capabilityRef,
-              },
-            }),
-          };
+          const applied = apply({
+            sessionId: request.sessionId,
+            space: request.space,
+            commit: prepared.commit,
+            commitClass: "authored",
+            delegated: {
+              actingPrincipal: request.actingPrincipal,
+              ...(request.actingSession === undefined
+                ? {}
+                : { actingSession: request.actingSession }),
+              capabilityRef: request.capabilityRef,
+            },
+          });
+          // With the list, in the one transaction.
+          const retired = retireUnownedInvitesWith(
+            engine,
+            apply,
+            request.space,
+            Date.now(),
+          );
+          return { applied, ...(retired === undefined ? {} : { retired }) };
         },
       );
       if ("refused" in outcome) return outcome;
@@ -7100,6 +7149,7 @@ export class Server {
       const aclId = aclDocId(request.space);
       this.#invalidateAclCapabilities(request.space);
       this.#accessListChanged(engine, request.space);
+      this.#publishRetirement(request.space, outcome.retired);
       this.markSpaceDirty(request.space, [toDirtyKey(aclId)]);
       this.#notifyCommitAdmitted({
         space: request.space,
@@ -8856,6 +8906,7 @@ export class Server {
           }
           const marks = !marked && session.instanceNames === true;
           let markedNow = false;
+          let retired: Engine.AppliedCommit | undefined;
           // Fold-in SQLite writes: ATTACH their cell-db(s) BEFORE applyCommit (ATTACH
           // cannot run inside a transaction); the engine executes them inside the
           // commit txn (atomic with cell ops). Detach in finally.
@@ -8931,6 +8982,18 @@ export class Server {
                       markedNow = Engine.recordInstanceNameMark(
                         engine,
                         applied.seq,
+                      );
+                    }
+                    // An issuer the list no longer names an owner cannot
+                    // honor their invitations: retired here, in the
+                    // transaction that changes the list, so the two land
+                    // together or not at all.
+                    if (aclTouched) {
+                      retired = retireUnownedInvitesWith(
+                        engine,
+                        apply,
+                        message.space,
+                        Date.now(),
                       );
                     }
                     return applied;
@@ -9139,6 +9202,7 @@ export class Server {
             // applies immediately instead of waiting for a marker no
             // detached session will ever be delivered.
             this.#accessListChanged(engine, message.space, message.sessionId);
+            this.#publishRetirement(message.space, retired);
             this.#attributeSpan(span, session);
           }
           span.setAttribute("commit.seq", commit.seq);
@@ -15670,6 +15734,15 @@ export class Server {
               // session.
               const engine = await this.#openEngine(space);
               this.#accessListChanged(engine, space);
+              // The list changed through another connection to the store,
+              // in a commit this process did not make, so the retirement
+              // follows it in a transaction of its own
+              // (`retireUnownedInvites`). A server of this build retired in
+              // its own commit already, and this finds nothing to do.
+              this.#publishRetirement(
+                space,
+                retireUnownedInvites(engine, space, Date.now()),
+              );
             }
             await tracer.startActiveSpan(
               "memory.fanout",
@@ -16105,10 +16178,13 @@ export class Server {
    * Opens the engine for `space`, or hands back the one already open or
    * opening. An opener a test supplied wraps the whole step.
    */
-  #openEngine(space: string): Promise<Engine.Engine> {
+  #openEngine(
+    space: string,
+    purpose?: "sqlite-read",
+  ): Promise<Engine.Engine> {
     const opener = this.#engineOpener;
     if (opener !== undefined) {
-      return opener(space, (space) => this.#openEngineInner(space));
+      return opener(space, (space) => this.#openEngineInner(space), purpose);
     }
     return this.#openEngineInner(space);
   }
@@ -16260,7 +16336,11 @@ export const deleteInapplicableEntries = (
  */
 export const parseClientMessage = (
   payload: string,
-  options: { commitLabelTableV1?: boolean; slotLimit?: number } = {},
+  options: {
+    commitLabelTableV1?: boolean;
+    groupedCommitReadsV1?: boolean;
+    slotLimit?: number;
+  } = {},
 ): ClientMessage | RejectedClientMessage | null => {
   let parsed: FabricValue;
   try {
@@ -16279,12 +16359,23 @@ export const parseClientMessage = (
     ? { type: "invalid", requestId }
     : null;
   try {
+    if (isFabricPlainObject(parsed) && Object.hasOwn(parsed, "groupedReads")) {
+      if (options.groupedCommitReadsV1 !== true) return rejected;
+      parsed = expandCommitReads(
+        parsed,
+        payload,
+        options.slotLimit ?? MAX_UNTRUSTED_MESSAGE_SLOTS,
+      );
+    }
     if (options.commitLabelTableV1 === true) {
       parsed = expandClientMessageLabels(parsed);
     } else if (hasClientMessageLabelMetadata(parsed)) {
       return rejected;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof SlotLimitError && rejected !== null) {
+      return { type: "oversized", requestId: rejected.requestId };
+    }
     return rejected;
   }
   return parseDecodedClientMessage(parsed) ?? rejected;

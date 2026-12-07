@@ -56,7 +56,7 @@ const channelHarness = (
       open: (space: MemorySpace) => {
         if (openError !== undefined) throw openError;
         return {
-          sync: (id: string, _selector: unknown, scope: string) => {
+          syncWhileOpen: (id: string, _selector: unknown, scope: string) => {
             syncs.push(`${space} ${id} ${scope}`);
             return sync();
           },

@@ -8,7 +8,7 @@ meet.
 
 > **Audience.** You are embedding `@commonfabric/ui` components and labs
 > patterns in a host that is *not* the labs shell — most concretely Loom
-> ([loom#3627](https://github.com/commonfabric/loom/pull/3627)). Bind
+> ([cfs#3627](https://github.com/commonfabric/cfs/pull/3627)). Bind
 > only to what is listed here; treat everything else (component
 > internals, create-surface DOM, resolution *implementation*) as in
 > motion.
@@ -466,8 +466,11 @@ preview is returned only after it passes.
 The trusted host displays that value and audience and requires a trusted user
 confirmation before calling `RuntimeClient.commitSnapshotShare(id)`. The result
 is a new `CellHandle` naming the shared copy. The source remains unchanged. The
-runtime permits release only of the authenticated actor's own User clauses.
-Other clauses must already admit the recipient and remain on the copy. A changed
+runtime releases only clauses that have the authenticated actor's `User` as an
+alternative, and none of those alternatives is carried to the copy. A clause
+made only of `Caveat` alternatives, and any clause that already admits the
+recipient, remains on the copy. A clause with a `Caveat` or `Expires`
+alternative refuses the share, as does any other clause. A changed
 source, recipient, or actor invalidates the preview. Each confirmation is
 consumed once, including on a failed commit.
 

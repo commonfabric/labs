@@ -14,8 +14,7 @@ import {
   darwinCfcVmRootfs,
   defaultDarwinCfcVmStore,
   executableOnPath,
-  PASTA_ARGS,
-  PASTA_FORWARDING_HOSTS_FILE,
+  hiddenPathMasksForTestingOnly,
   PASTA_HOSTS_FILE,
   PASTA_ROOT_ARGS,
   pastaArgs,
@@ -243,11 +242,9 @@ test("resolveRunscSandboxConfig defaults to the cfc-vm image on macOS", async ()
     c.rootfs,
     darwinCfcVmRootfs(defaultDarwinCfcVmStore("/Users/someone")),
   );
-  // The docker runtime defaults to `bridge`; the runsc runtime's default is
-  // the runsc spelling of the same posture, so a run that names no network
-  // mode gets the same reach on either runtime. `none` here would leave a
-  // chat session on runsc without the network the docker session has.
-  assertEquals(c.networkMode, "sandbox");
+  // A configuration that names no network reaches nothing outside the
+  // sandbox.
+  assertEquals(c.networkMode, "none");
   assertEquals(c.runscBinary, join(bin, "runsc"));
   assertEquals(c.cfcPolicyPath, undefined);
 });
@@ -465,7 +462,7 @@ test("RunscSandboxRuntime runs a call as one container with the CFC transport on
   const globals = argv.slice(0, runAt);
   assert(globals.includes("--cfc"), "policy configured, so --cfc is passed");
   assertEquals(globals[globals.indexOf("--cfc-policy") + 1], "/policy.json");
-  assert(globals.includes("--network=sandbox"), "the default network mode");
+  assert(globals.includes("--network=none"), "the default network mode");
   assert(globals.includes("--overlay2=root:memory"));
   const sub = argv.slice(runAt + 1);
   assertEquals(sub[sub.indexOf("--cfc-invocation-context-fd") + 1], "3");
@@ -957,7 +954,7 @@ test("RunscSandboxRuntime describes itself with its mounts and session support",
   assertEquals(d.cfc?.runtimeRequested, true);
   assertEquals(d.cfc?.invocationContextTransport, "fd");
   // The audit record names the network mode, as the Docker record does.
-  assertEquals(d.cfc?.networkMode, "sandbox");
+  assertEquals(d.cfc?.networkMode, "none");
   const mounts = d.cfc?.mounts ?? [];
   assertEquals(mounts.map((m) => m.sandboxPath), [
     "/workspace",
@@ -967,6 +964,470 @@ test("RunscSandboxRuntime describes itself with its mounts and session support",
   assertEquals(mounts[1].mode, "writable");
   assertEquals(mounts[1].name, "cabinet");
   assertEquals(mounts[2].kind, "fabric-fuse");
+});
+
+/**
+ * A runner that records the spec of the first container it is asked to run,
+ * answering as {@link FakeRunscRunner} does.
+ */
+const specCapturingRunner = () => {
+  const runner = new FakeRunscRunner();
+  const captured: {
+    spec?: {
+      mounts: Array<
+        { destination: string; type: string; source: string; options: string[] }
+      >;
+    };
+  } = {};
+  runner.run = async function (this: FakeRunscRunner, request) {
+    if (request.command === "/bin/sh" && captured.spec === undefined) {
+      const bundle = request.args[request.args.indexOf("--bundle") + 1];
+      captured.spec = JSON.parse(
+        await Deno.readTextFile(join(bundle, "config.json")),
+      );
+    }
+    return FakeRunscRunner.prototype.run.call(this, request);
+  };
+  return { runner, captured };
+};
+
+/** A writable host bind of `hostPath` at `sandboxPath` that hides `.git`. */
+const hidingGit = (name: string, hostPath: string, sandboxPath: string) => ({
+  kind: "host-bind" as const,
+  name,
+  hostPath,
+  sandboxPath,
+  readOnly: false,
+  hidden: [".git"],
+});
+
+/**
+ * The mask destinations a hidden `.git` under `root` needs on this host's
+ * volume: its eight ASCII spellings where the volume ignores case, as macOS
+ * volumes do by default, and `.git` alone where it does not. Read off the
+ * volume by naming `.GIT`, apart from the code under test.
+ */
+const gitSpellingsOn = async (
+  root: string,
+  sandboxRoot: string,
+): Promise<string[]> => {
+  const git = await Deno.lstat(join(root, ".git"));
+  const upper = await Deno.lstat(join(root, ".GIT")).catch(() => undefined);
+  const ignoresCase = upper !== undefined && upper.ino === git.ino;
+  const spellings = ignoresCase
+    ? [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"]
+    : [".git"];
+  return spellings.map((spelling) => `${sandboxRoot}/${spelling}`);
+};
+
+describe("a host bind's hidden names", () => {
+  it("covers one that is a directory on the host with an empty read-only tmpfs after the bind, and adds nothing for one that is absent", async () => {
+    const cabinet = await Deno.makeTempDir();
+    const bare = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(cabinet, ".git"));
+      await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+      const { runner, captured } = specCapturingRunner();
+      const runtime = new RunscSandboxRuntime(
+        config({
+          additionalMounts: [
+            hidingGit("cabinet", cabinet, "/file-cabinet"),
+            hidingGit("bare", bare, "/bare"),
+          ],
+        }),
+        runner,
+      );
+      await runtime.run({ argv: ["/bin/true"] });
+      await runtime.close();
+      const mounts = captured.spec!.mounts;
+      const masked = mounts.filter((m) =>
+        m.destination === "/file-cabinet/.git"
+      );
+      assertEquals(masked.map((m) => [m.type, m.source]), [["tmpfs", "tmpfs"]]);
+      assertEquals(
+        mounts.filter((m) => m.destination.startsWith("/file-cabinet/")).map((
+          m,
+        ) => m.destination),
+        await gitSpellingsOn(cabinet, "/file-cabinet"),
+      );
+      assert(masked[0].options.includes("ro"));
+      assert(
+        mounts.indexOf(masked[0]) >
+          mounts.findIndex((m) => m.destination === "/file-cabinet"),
+      );
+      // runsc makes a mount point only where a mount names one, and there
+      // it would make it inside the writable bind, on the host.
+      assertEquals(
+        mounts.filter((m) => m.destination.startsWith("/bare/")),
+        [],
+      );
+      await assertRejects(
+        () => Deno.lstat(join(bare, ".git")),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      await Deno.remove(cabinet, { recursive: true });
+      await Deno.remove(bare, { recursive: true });
+    }
+  });
+
+  it("keeps them in a sealed call's configuration, which binds every mount read-only", async () => {
+    const cabinet = await Deno.makeTempDir();
+    try {
+      await Deno.mkdir(join(cabinet, ".git"));
+      const { runner, captured } = specCapturingRunner();
+      const runtime = new RunscSandboxRuntime(
+        sealedSkillScriptRunscConfig(
+          config({
+            additionalMounts: [hidingGit("cabinet", cabinet, "/file-cabinet")],
+          }),
+          "call-1",
+        ),
+        runner,
+      );
+      await runtime.run({ argv: ["/bin/true"] });
+      await runtime.close();
+      assertEquals(
+        captured.spec!.mounts.filter((m) => m.type === "tmpfs").map((m) =>
+          m.destination
+        ).filter((d) => d.startsWith("/file-cabinet")),
+        await gitSpellingsOn(cabinet, "/file-cabinet"),
+      );
+    } finally {
+      await Deno.remove(cabinet, { recursive: true });
+    }
+  });
+
+  for (
+    const [what, make, message] of [
+      [
+        "a file",
+        (path: string) => Deno.writeTextFile(path, "gitdir: elsewhere\n"),
+        "the host has something other than a directory",
+      ],
+      [
+        "a link to a directory",
+        async (path: string) => {
+          await Deno.mkdir(`${path}-target`);
+          await Deno.symlink(`${path}-target`, path);
+        },
+        "the host has a symbolic link",
+      ],
+    ] as const
+  ) {
+    it(`refuses to start a container where one is ${what} on the host`, async () => {
+      const cabinet = await Deno.makeTempDir();
+      try {
+        await make(join(cabinet, ".git"));
+        const runner = new FakeRunscRunner();
+        const runtime = new RunscSandboxRuntime(
+          config({
+            additionalMounts: [hidingGit("cabinet", cabinet, "/file-cabinet")],
+          }),
+          runner,
+        );
+        await assertRejects(
+          () => runtime.run({ argv: ["/bin/true"] }),
+          Error,
+          message,
+        );
+        await assertRejects(
+          () => runtime.run({ argv: ["/bin/true"], session: "s" }),
+          Error,
+          message,
+        );
+        await runtime.close();
+        assertEquals(runner.requests.filter((r) => r.args.includes("run")), []);
+        assertEquals(runner.spawns, []);
+      } finally {
+        await Deno.remove(cabinet, { recursive: true });
+      }
+    });
+  }
+
+  it("refuses a path inside one, and nothing beside it", () => {
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+      }),
+      new FakeRunscRunner(),
+    );
+    for (
+      const [path, cwd] of [
+        ["/file-cabinet/.git", undefined],
+        ["/file-cabinet/.git/config", undefined],
+        [".git/hooks/pre-commit", "/file-cabinet"],
+        ["config", "/file-cabinet/.git"],
+        ["/file-cabinet/notes/../.git/config", undefined],
+        // Each spelling some volume reads as `.git`.
+        ["/file-cabinet/.GIT/config", undefined],
+        ["/file-cabinet/.Git/hooks/pre-commit", undefined],
+        ["/file-cabinet/.g\u0131t/config", undefined],
+        ["/file-cabinet/.gI\u0307t/config", undefined],
+        ["/file-cabinet/.g\u200cit/config", undefined],
+      ] as const
+    ) {
+      assertThrows(
+        () => runtime.resolvePath(path, cwd),
+        SandboxPathEscapeError,
+        "path is hidden from the sandbox",
+      );
+    }
+    assert(!runtime.isPathWithinAllowedRoots("/file-cabinet/.git/config"));
+    for (
+      const path of [
+        "/file-cabinet",
+        "/file-cabinet/.gitignore",
+        "/file-cabinet/.git-old/config",
+        "/file-cabinet/.GITIGNORE",
+        "/file-cabinet/notes/.git/config",
+      ]
+    ) {
+      assertEquals(runtime.resolvePath(path), path);
+    }
+  });
+
+  it("refuses a call whose working directory is inside one", async () => {
+    const runner = new FakeRunscRunner();
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+      }),
+      runner,
+    );
+    await assertRejects(
+      () => runtime.run({ argv: ["/bin/true"], cwd: "/file-cabinet/.git" }),
+      SandboxPathEscapeError,
+    );
+    await runtime.close();
+    assertEquals(runner.requests.filter((r) => r.args.includes("run")), []);
+  });
+
+  describe("on a volume that reads names in more than one spelling", () => {
+    /** A host whose one directory, `.git` under `/h`, `reads` takes `name` to. */
+    const volume = (reads: (name: string) => boolean) => {
+      const looked: string[] = [];
+      const lstat = (path: string) => {
+        looked.push(path);
+        const name = path.slice("/h/".length);
+        if (path.startsWith("/h/") && reads(name)) {
+          return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+        }
+        throw new Deno.errors.NotFound(path);
+      };
+      return { lstat, looked };
+    };
+    const masksOn = (reads: (name: string) => boolean) =>
+      hiddenPathMasksForTestingOnly(volume(reads).lstat, [
+        hidingGit("cabinet", "/h", "/file-cabinet"),
+      ]).map((m) => m.destination);
+
+    it("masks every spelling a volume that ignores case reads as the name, and only those", () => {
+      assertEquals(
+        masksOn((name) => name.toLowerCase() === ".git"),
+        [".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT"].map((
+          spelling,
+        ) => `/file-cabinet/${spelling}`),
+      );
+    });
+
+    it("masks the dotless and dotted i where a volume upper-cases names", () => {
+      const masks = masksOn((name) => name.toUpperCase() === ".GIT");
+      assert(masks.includes("/file-cabinet/.g\u0131t"));
+      assert(masks.includes("/file-cabinet/.G\u0131T"));
+      assertEquals(masks.length, 12);
+    });
+
+    it("masks only the name where another spelling is another directory", () => {
+      const { lstat } = volume((name) => name === ".git");
+      const other = (path: string) =>
+        path === "/h/.GIT"
+          ? { isSymlink: false, isDirectory: true, dev: 1, ino: 8 }
+          : lstat(path);
+      assertEquals(
+        hiddenPathMasksForTestingOnly(other, [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+        ]).map((m) => m.destination),
+        ["/file-cabinet/.git"],
+      );
+    });
+
+    it("refuses a volume that ignores characters in names: HFS+, exFAT and FAT", () => {
+      for (
+        const ignored of [
+          /\u200c/g, // HFS+, anywhere in a name
+          /^\uFEFF/, // exFAT on macOS, before a name
+          /\.+$/, // FAT on Linux, after a name
+          / +$/, // Windows over SMB, after a name
+        ]
+      ) {
+        assertThrows(
+          () =>
+            masksOn((name) =>
+              name.replace(ignored, "").toLowerCase() === ".git"
+            ),
+          Error,
+          "ignores some characters in names",
+          String(ignored),
+        );
+      }
+    });
+
+    it("refuses where a spelling cannot be read, or the host gives no inode", () => {
+      assertThrows(
+        () =>
+          hiddenPathMasksForTestingOnly((path) => {
+            if (path === "/h/.git") {
+              return { isSymlink: false, isDirectory: true, dev: 1, ino: 7 };
+            }
+            throw new Deno.errors.PermissionDenied(path);
+          }, [hidingGit("cabinet", "/h", "/file-cabinet")]),
+        Error,
+        "cannot tell whether /file-cabinet/.git, which a mount hides, exists at /h/",
+      );
+      assertThrows(
+        () =>
+          hiddenPathMasksForTestingOnly(
+            () => ({ isSymlink: false, isDirectory: true, dev: 1, ino: null }),
+            [hidingGit("cabinet", "/h", "/file-cabinet")],
+          ),
+        Error,
+        "the host reports no inode for /h/.git",
+      );
+    });
+
+    it("looks up nothing but the name where it is absent", () => {
+      const { lstat, looked } = volume(() => false);
+      assertEquals(
+        hiddenPathMasksForTestingOnly(lstat, [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+        ]),
+        [],
+      );
+      assertEquals(looked, ["/h/.git"]);
+    });
+  });
+
+  it("are refused where another mount would show them or let the sandbox write them", async () => {
+    const parent = await Deno.realPath(await Deno.makeTempDir());
+    try {
+      const cabinet = join(parent, "cabinet");
+      await Deno.mkdir(join(cabinet, ".git", "hooks"), { recursive: true });
+      // Another spelling of `.git`, a directory of its own where the volume
+      // does not fold the dotless i, as APFS and ext4 do not.
+      await Deno.mkdir(join(cabinet, ".g\u0131t", "sub"), { recursive: true });
+      const hiding = hidingGit("cabinet", cabinet, "/file-cabinet");
+      const bind = (
+        name: string,
+        hostPath: string,
+        readOnly: boolean,
+        hidden?: string[],
+      ) => ({
+        kind: "host-bind" as const,
+        name,
+        hostPath,
+        sandboxPath: `/${name}`,
+        readOnly,
+        ...(hidden !== undefined ? { hidden } : {}),
+      });
+      for (
+        const [other, message] of [
+          [
+            bind("hooks", join(cabinet, ".git", "hooks"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("git", join(cabinet, ".git"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("spelt", join(cabinet, ".g\u0131t", "sub"), true),
+            "which host bind cabinet hides: the sandbox would see it there",
+          ],
+          [
+            bind("parent", parent, false),
+            "lies inside the writable mount",
+          ],
+          [
+            bind("again", cabinet, false),
+            "lies inside the writable mount",
+          ],
+        ] as const
+      ) {
+        assertThrows(
+          () => config({ additionalMounts: [hiding, other] }),
+          Error,
+          message,
+        );
+      }
+      // A read-only mount of the folder that holds it shows it read-only;
+      // a second writable mount that hides it too shows nothing.
+      config({ additionalMounts: [hiding, bind("parent", parent, true)] });
+      config({
+        additionalMounts: [hiding, bind("again", cabinet, false, [".git"])],
+      });
+    } finally {
+      await Deno.remove(parent, { recursive: true });
+    }
+  });
+
+  it("cannot be changed once the configuration has checked them", () => {
+    const [mount] = config({
+      additionalMounts: [hidingGit("cabinet", "/h", "/file-cabinet")],
+    }).additionalMounts;
+    assert(mount.kind === "host-bind" && Object.isFrozen(mount.hidden));
+  });
+
+  it("are described on their mount, and a mount with none describes none", () => {
+    const runtime = new RunscSandboxRuntime(
+      config({
+        additionalMounts: [
+          hidingGit("cabinet", "/h", "/file-cabinet"),
+          {
+            kind: "host-bind",
+            name: "notes",
+            hostPath: "/n",
+            sandboxPath: "/notes",
+            hidden: [],
+          },
+        ],
+      }),
+      new FakeRunscRunner(),
+    );
+    const mounts = runtime.describe().cfc?.mounts ?? [];
+    assertEquals(
+      mounts.map((m) => [m.sandboxPath, m.hidden]),
+      [["/workspace", undefined], ["/file-cabinet", [".git"]], [
+        "/notes",
+        undefined,
+      ]],
+    );
+  });
+
+  it("are refused unless each is one name in the mount's root, given once", () => {
+    for (
+      const [hidden, message] of [
+        [["a/b"], "may hide only a name in its root, not `a/b`"],
+        [["/.git"], "may hide only a name in its root"],
+        [[".."], "may hide only a name in its root, not `..`"],
+        [["."], "may hide only a name in its root, not `.`"],
+        [[""], "may hide only a name in its root"],
+        [[".git", ".git"], "host bind cabinet hides `.git` twice"],
+      ] as const
+    ) {
+      assertThrows(
+        () =>
+          config({
+            additionalMounts: [{
+              ...hidingGit("cabinet", "/h", "/file-cabinet"),
+              hidden,
+            }],
+          }),
+        Error,
+        message,
+      );
+    }
+  });
 });
 
 test("RunscSandboxRuntime resolves paths inside its roots and refuses escapes", () => {
@@ -1793,16 +2254,26 @@ const UNSHARE = "/opt/util-linux/bin/unshare";
 /** The `setpriv` that ties what pasta runs to pasta; nothing is there. */
 const SETPRIV = "/opt/util-linux/bin/setpriv";
 
-/** A configuration with pasta's network, as the Linux default's is. */
+/**
+ * A configuration with pasta's network, as the Linux default's is for a run
+ * that forwards host ports or is granted the internet.
+ */
 const pastaConfig = (
   overrides: Partial<Parameters<typeof resolveRunscSandboxConfig>[0]> = {},
-) => config({ networkHelper: PASTA, setpriv: SETPRIV, ...overrides });
+) =>
+  config({
+    networkMode: "sandbox",
+    networkHelper: PASTA,
+    setpriv: SETPRIV,
+    ...overrides,
+  });
 
 /**
  * A runner that hands the fake what a command run under pasta runs, and
  * keeps every command it was given as it was given, with the spec of each
  * container started and the request that started it. Pasta is to be given
- * `pastaOwnArgs` first, {@link PASTA_ARGS} unless the case says otherwise.
+ * `pastaOwnArgs` first, what a run that forwards no port and is not granted
+ * the internet gives it unless the case says otherwise.
  */
 class UnderPasta implements ProcessRunner {
   readonly fake = new FakeRunscRunner();
@@ -1816,7 +2287,7 @@ class UnderPasta implements ProcessRunner {
    * Constructs an instance that expects pasta to be given `pastaOwnArgs`
    * first.
    */
-  constructor(pastaOwnArgs: readonly string[] = PASTA_ARGS) {
+  constructor(pastaOwnArgs: readonly string[] = pastaArgs([], false)) {
     this.#pastaOwnArgs = pastaOwnArgs;
   }
 
@@ -1891,7 +2362,7 @@ class UnderPasta implements ProcessRunner {
 const rootOf = (args: readonly string[]): string =>
   args[args.indexOf("--root") + 1];
 
-test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the host", async () => {
+test("under pasta, a call starts its container in pasta's namespace, on that namespace as runsc's host network, with a hosts file naming the container's loopback as the host", async () => {
   const runner = new UnderPasta();
   const c = pastaConfig({ unshare: UNSHARE });
   const runtime = new RunscSandboxRuntime(c, runner);
@@ -1921,7 +2392,10 @@ test("under pasta, a call starts its container in pasta's namespace, on that nam
     options: ["rbind", "ro"],
   });
   assertEquals(await Deno.readTextFile(hosts.source), PASTA_HOSTS_FILE);
-  assertMatch(PASTA_HOSTS_FILE, /^10\.0\.2\.2\thost\.docker\.internal$/m);
+  // Pasta listens there on each forwarded port, and the gateway does not
+  // lead to the host.
+  assertMatch(PASTA_HOSTS_FILE, /^127\.0\.0\.1\thost\.docker\.internal$/m);
+  assert(!PASTA_HOSTS_FILE.includes("10.0.2.2"));
   // The gateway is the container's resolver, whatever the rootfs holds.
   const resolv = spec.mounts.find((m: { destination: string }) =>
     m.destination === "/etc/resolv.conf"
@@ -1988,17 +2462,10 @@ test("under pasta, a call's stderr is given from after the line its shell writes
   ]);
 });
 
-test("under pasta, a call that forwards host ports gives pasta those ports alone, takes the host off the gateway, and names the container's loopback as the host", async () => {
+test("under pasta, a call that is not granted the internet gives pasta the forwarded host ports alone and no outward interface", async () => {
   const forwarding = [
-    "--config-net",
     "--quiet",
     "-4",
-    "-a",
-    "10.0.2.15",
-    "-n",
-    "24",
-    "-g",
-    "10.0.2.2",
     "-t",
     "none",
     "-u",
@@ -2007,11 +2474,12 @@ test("under pasta, a call that forwards host ports gives pasta those ports alone
     "8000,9000",
     "-U",
     "none",
-    "--no-map-gw",
-    "--dns-forward",
-    "10.0.2.2",
+    "--no-dhcp",
+    "--no-ndp",
+    "--no-dhcpv6",
+    "--no-ra",
   ];
-  assertEquals(pastaArgs([8000, 9000]), forwarding);
+  assertEquals(pastaArgs([8000, 9000], false), forwarding);
   // Listed twice, forwarded once.
   const c = pastaConfig({ forwardedHostPorts: [8000, 9000, 8000] });
   assertEquals(c.forwardedHostPorts, [8000, 9000]);
@@ -2023,25 +2491,78 @@ test("under pasta, a call that forwards host ports gives pasta those ports alone
 
   assertEquals(result.exitCode, 0);
   assertEquals(runner.given[0].command, PASTA);
-  const hosts = JSON.parse(runner.specs[0]).mounts.find((
-    m: { destination: string },
-  ) => m.destination === "/etc/hosts");
-  assertEquals(
-    await Deno.readTextFile(hosts.source),
-    PASTA_FORWARDING_HOSTS_FILE,
-  );
-  assertMatch(
-    PASTA_FORWARDING_HOSTS_FILE,
-    /^127\.0\.0\.1\thost\.docker\.internal$/m,
-  );
-  assert(!PASTA_FORWARDING_HOSTS_FILE.includes("10.0.2.2"));
+  assertEquals(runner.pastaFlags, [[]]);
 });
 
-test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback", () => {
-  const args = pastaArgs([]);
+test("under pasta, a call granted the internet gives pasta an outward interface whose gateway answers DNS and does not lead to the host", async () => {
+  const granted = [
+    "--quiet",
+    "-4",
+    "-t",
+    "none",
+    "-u",
+    "none",
+    "-T",
+    "8000",
+    "-U",
+    "none",
+    "--config-net",
+    "-a",
+    "10.0.2.15",
+    "-n",
+    "24",
+    "-g",
+    "10.0.2.2",
+    "--no-map-gw",
+    "--dns-forward",
+    "10.0.2.2",
+  ];
+  assertEquals(pastaArgs([8000], true), granted);
+  const c = pastaConfig({ forwardedHostPorts: [8000], internet: true });
+  assertEquals(c.internet, true);
+  const runner = new UnderPasta(granted);
 
-  assertEquals(args[args.indexOf("-T") + 1], "none");
-  assert(args.includes("--no-map-gw"));
+  const result = await new RunscSandboxRuntime(c, runner).runShell({
+    command: "echo hi",
+  });
+
+  assertEquals(result.exitCode, 0);
+  assertEquals(runner.pastaFlags, [[]]);
+});
+
+test("under pasta, a call that forwards an empty list of host ports reaches no port of the host's loopback, with or without the internet", () => {
+  for (const internet of [false, true]) {
+    const args = pastaArgs([], internet);
+
+    assertEquals(args[args.indexOf("-T") + 1], "none");
+    assertEquals(args.includes("--config-net"), internet);
+  }
+});
+
+test("a configuration refuses an internet grant its network cannot honor, and a `sandbox` network on macOS without one", () => {
+  // Linux's own `sandbox` network, without pasta, is loopback alone.
+  for (const networkMode of ["none", "host", "sandbox"] as const) {
+    assertThrows(
+      () => config({ networkMode, internet: true }),
+      Error,
+      "an internet grant is honored by pasta's network and the macOS VM's " +
+        `alone, and this configuration names neither: the \`${networkMode}\` ` +
+        "network, with no pasta",
+    );
+  }
+  assertEquals(config({ networkMode: "sandbox" }).internet, undefined);
+  // The macOS VM's network reaches the internet, so it has to be granted.
+  assertThrows(
+    () => config({ networkMode: "sandbox", platform: "darwin" }),
+    Error,
+    "on macOS the `sandbox` network is the VM's, which reaches the " +
+      "internet, and this configuration does not grant the internet",
+  );
+  assertEquals(
+    config({ networkMode: "sandbox", platform: "darwin", internet: true })
+      .internet,
+    true,
+  );
 });
 
 test("a configuration refuses forwarded host ports where no pasta would forward them, and a port that is not a port number", () => {
@@ -2097,7 +2618,7 @@ test("under pasta, root keeps root in a network namespace alone and a mount name
 test("under pasta, a call is refused, starting nothing, where no setpriv was given", async () => {
   const runner = new UnderPasta();
   const runtime = new RunscSandboxRuntime(
-    config({ networkHelper: PASTA, unshare: UNSHARE }),
+    config({ networkMode: "sandbox", networkHelper: PASTA, unshare: UNSHARE }),
     runner,
   );
 

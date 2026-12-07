@@ -730,7 +730,9 @@ export type EnsurePrivateInboxEvent = {
  *
  * The pointing is a second step, queued behind this one, so that it points the
  * profiles at the inbox this run leaves Home holding once the run has
- * committed.
+ * committed. It is queued only when it would change a profile: this run leaves
+ * Home holding an inbox, and a profile in the list that has a `setInbox`
+ * points at none, or at one Home retains.
  */
 export const ensurePrivateInbox = handler<
   EnsurePrivateInboxEvent,
@@ -775,7 +777,8 @@ type EnsurePrivateInboxState = {
 
 /**
  * Decides what Home holds, records or clears the host's refusal, and has the
- * profiles pointed, as {@link ensurePrivateInbox} says.
+ * profiles pointed when the pointing would change one, as
+ * {@link ensurePrivateInbox} says.
  */
 function decidePrivateInbox(
   event: EnsurePrivateInboxEvent | undefined,
@@ -881,7 +884,36 @@ function decidePrivateInbox(
   ) {
     privateInboxRefusal.set({});
   }
-  pointProfiles.send();
+  // The pointing changes a profile only while Home holds an inbox, and only
+  // one with a `setInbox` that points at none or at an inbox Home retains.
+  if (holding === undefined) return;
+  const retained = retainedPrivateInboxes.get();
+  if (
+    (profiles ?? []).some((profile) =>
+      profile !== undefined && profile?.setInbox !== undefined &&
+      (profile?.inbox?.piece === undefined ||
+        retainedPointedAt(profile, retained) !== undefined)
+    )
+  ) {
+    pointProfiles.send();
+  }
+}
+
+/**
+ * The inbox in `retained` that `profile` points at, or `undefined` when it
+ * points at none of them, or at no inbox. Call it as {@link advertisedInbox}
+ * is called.
+ */
+function retainedPointedAt(
+  profile: PointTarget | undefined,
+  retained: Readonly<RetainedPrivateInboxes> | undefined,
+): Cell<PrivateInboxPiece> | undefined {
+  const pointer = profile?.inbox?.piece;
+  return pointer === undefined
+    ? undefined
+    : (retained ?? []).find((each) =>
+      each !== undefined && equals(each, pointer)
+    );
 }
 
 /**
@@ -971,13 +1003,8 @@ export const pointProfilesAtPrivateInbox = handler<
   }
 >((_event, { privateInbox, retainedPrivateInboxes, profiles }) => {
   for (const profile of profiles ?? []) {
-    const pointer = profile?.inbox?.piece;
     // The retained list never holds the inbox Home holds.
-    const given = pointer === undefined
-      ? undefined
-      : (retainedPrivateInboxes ?? []).find((each) =>
-        each !== undefined && equals(each, pointer)
-      );
+    const given = retainedPointedAt(profile, retainedPrivateInboxes);
     if (given === undefined) pointAtInboxIfUnset(profile, privateInbox);
     else pointAtInboxInPlaceOf(profile, given, privateInbox);
   }

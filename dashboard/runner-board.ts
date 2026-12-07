@@ -20,7 +20,7 @@ export type RunnersMessage =
     readonly tracker: TrackerSnapshot;
     readonly runners: readonly Runner[];
     readonly larger: readonly LargerRunner[];
-    readonly problems: readonly string[];
+    readonly trouble: Trouble;
   }
   | { readonly type: "news"; readonly news: News }
   /** Says the server is still there, on its tick, so that a page can tell a dead socket. */
@@ -29,8 +29,26 @@ export type RunnersMessage =
     readonly type: "runners";
     readonly runners: readonly Runner[];
     readonly larger: readonly LargerRunner[];
-    readonly problems: readonly string[];
-  };
+  }
+  | { readonly type: "trouble"; readonly trouble: Trouble }
+  /** Says a delivery arrived from the relay `latency` milliseconds after GitHub made it. */
+  | { readonly type: "delivery"; readonly latency: number };
+
+/** How long a failed request to GitHub's API counts as recent. */
+export const FAILURE_WINDOW_MS = 60 * 60_000;
+
+/** What the runners page says is wrong. */
+export interface Trouble {
+  /**
+   * Whether the relay has been silent for two minutes or more, so that jobs
+   * may have started or ended unseen.
+   */
+  readonly silent: boolean;
+  /** How many requests to GitHub's API failed in the last `FAILURE_WINDOW_MS`. */
+  readonly failures: number;
+  /** What the latest of those failures was, or `null` when there were none. */
+  readonly latest: string | null;
+}
 
 /** What a runners page says up its socket: whether a reader can see it. */
 export interface PageMessage {
@@ -70,7 +88,7 @@ export interface Token {
   readonly pullRequest: number | null;
   /** The first digits of the commit its run runs. */
   readonly commit: string;
-  /** The run's ID, which tells runs apart by color. */
+  /** The run's ID, which GitHub gives no other run. */
   readonly runId: string;
   readonly running: boolean;
   /** When it was queued, or started, in milliseconds. */
@@ -110,8 +128,15 @@ export interface Box {
   jobs: Token[];
   /** How many runners that come and go are online and idle. */
   idle: number;
-  /** How many jobs the box's runners can run at once, when known. */
-  readonly capacity: number | null;
+}
+
+/**
+ * How many jobs the boxes of a pool that are for runners with a label that
+ * starts with `prefix` can run at once between them.
+ */
+export interface SharedCapacity {
+  readonly prefix: string;
+  readonly capacity: number;
 }
 
 /** What kind of runners a pool has, in the order the board lists them. */
@@ -124,14 +149,22 @@ export interface Pool {
   readonly kind: PoolKind;
   readonly title: string;
   readonly detail: string;
+  /** How many jobs the pool's runners can run at once, when known. */
+  readonly capacity: number | null;
+  /** How many of those some of the pool's boxes can run between them. */
+  readonly shared: readonly SharedCapacity[];
   boxes: Box[];
   /** The jobs queued for the pool, the oldest first. */
   queue: Token[];
 }
 
-/** A run with jobs on the board, and how many. */
+/** A run with jobs on the board, what it is, its page, and how many of its jobs show. */
 export interface BoardRun {
   readonly id: string;
+  /** What `runTitle()` returns for its jobs. */
+  readonly title: string;
+  /** The run's page on GitHub. */
+  readonly url: string;
   readonly jobs: number;
 }
 
@@ -140,8 +173,6 @@ export interface Board {
   pools: Pool[];
   /** The runs of the jobs on the board, those with the most first. */
   readonly runs: readonly BoardRun[];
-  /** What is wrong, in words. */
-  readonly problems: readonly string[];
 }
 
 /**
@@ -172,9 +203,13 @@ export function compareTuples(
   return a.length - b.length;
 }
 
-/** Returns `text` with each full commit hash in it cut to seven digits. */
+/**
+ * Returns `text` with each full commit hash in it, forty or sixty-four
+ * hexadecimal digits standing alone, cut to seven digits, as git shortens
+ * them.
+ */
 export function abbreviateHashes(text: string): string {
-  return text.replace(/\b([0-9a-f]{7})[0-9a-f]{33}\b/g, "$1");
+  return text.replace(/\b([0-9a-f]{7})(?:[0-9a-f]{57}|[0-9a-f]{33})\b/g, "$1");
 }
 
 /**
@@ -235,6 +270,11 @@ export function poolTitle(machines: readonly string[]): string {
  * Builds the board for `jobs`, queued and running, on `listed`, the
  * self-hosted runners GitHub lists, and on those the jobs say they run on,
  * which it may not have listed, and on `larger`, the larger runners.
+ * `maximums` says how many jobs a pool's runners can run at once, by the
+ * pool's title, for a pool of runners that are neither machines' nor larger
+ * runners whose number `larger` gives; and how many GitHub's own runners with
+ * a label that starts a given way can run between them, by that start
+ * followed by `*`.
  *
  * A runner whose name is one of its labels, or one of its labels, a dash and
  * a word, as `ci-mac-01-3` is, and that has another label to say what it is
@@ -254,8 +294,8 @@ export function buildBoard(
   jobs: Iterable<ActiveJob>,
   listed: readonly Runner[],
   larger: readonly LargerRunner[],
+  maximums: Readonly<Record<string, number>>,
   pullRequest: (runId: number) => number | undefined,
-  problems: readonly string[],
 ): Board {
   const SYSTEM = [
     "self-hosted",
@@ -319,6 +359,9 @@ export function buildBoard(
     runUrl: `https://github.com/${job.owner}/${job.repository}/actions/runs/${job.runId}`,
   });
 
+  const maximumOf = (title: string): number | null =>
+    Object.entries(maximums).find(([name]) => lower(name) === lower(title))?.[1] ?? null;
+
   const active = [...jobs].sort((a, b) => a.id - b.id);
   const runners = [...listed];
   const known = new Set(listed.map((runner) => `${runner.owner}/${runner.name}`));
@@ -354,14 +397,9 @@ export function buildBoard(
         kind: 2,
         title: runner.name,
         detail: joined(["GitHub-hosted", size]),
-        boxes: [{
-          id: lower(runner.name),
-          title: "",
-          slots: null,
-          jobs: [],
-          idle: 0,
-          capacity: runner.maximum,
-        }],
+        capacity: runner.maximum ?? maximumOf(runner.name),
+        shared: [],
+        boxes: [{ id: lower(runner.name), title: "", slots: null, jobs: [], idle: 0 }],
         queue: [],
       });
     }
@@ -437,6 +475,8 @@ export function buildBoard(
       kind: 0,
       title: poolTitle(members.map((member) => member.name)),
       detail: joined([system(labels), roles]),
+      capacity: null,
+      shared: [],
       boxes: members.map(({ name: machine, runners }) => {
         const slots = runners.map((runner): Slot => {
           places.set(`${runner.owner}/${runner.name}`, { pool: id, box: machine, slot: true, runner });
@@ -455,7 +495,7 @@ export function buildBoard(
           return [number, slot.label, slot.id];
         };
         slots.sort((a, b) => compareTuples(order(a), order(b)));
-        return { id: machine, title: machine, slots, jobs: [], idle: 0, capacity: null };
+        return { id: machine, title: machine, slots, jobs: [], idle: 0 };
       }),
       queue: [],
     });
@@ -465,13 +505,15 @@ export function buildBoard(
     const k = key(labels);
     const id = `labelled ${k}`;
     if (!pools.has(id)) {
-      const title = distinctive(labels).join(", ");
+      const title = distinctive(labels).join(", ") || "unlabelled";
       pools.set(id, {
         id,
         kind: 1,
-        title: title === "" ? "unlabelled" : title,
+        title,
         detail: system(labels),
-        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: 0, capacity: null }],
+        capacity: maximumOf(title),
+        shared: [],
+        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: 0 }],
         queue: [],
       });
     }
@@ -496,18 +538,22 @@ export function buildBoard(
       .sort((a, b) => compareTuples([lower(a)], [lower(b)]));
     const title = labels.length ? labels.join(", ") : "any runner";
     if (!pools.has(HOSTED)) {
+      const title = "GitHub-hosted";
       pools.set(HOSTED, {
         id: HOSTED,
         kind: 3,
-        title: "GitHub-hosted",
+        title,
         detail: "a fresh runner for each job",
+        capacity: maximumOf(title),
+        shared: Object.entries(maximums).filter(([name]) => name.endsWith("*"))
+          .map(([name, capacity]) => ({ prefix: lower(name.slice(0, -1)), capacity })),
         boxes: [],
         queue: [],
       });
     }
     const pool = pools.get(HOSTED)!;
     if (!pool.boxes.some((box) => box.id === lower(title))) {
-      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: 0, capacity: null });
+      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: 0 });
     }
     return lower(title);
   };
@@ -595,18 +641,20 @@ export function buildBoard(
     if (pool.kind === 3) pool.boxes.sort((a, b) => compareTuples([a.title], [b.title]));
     for (const box of pool.boxes) box.jobs.sort(older);
   }
-  const board: Board = { pools: sorted, runs: [], problems };
-  const counts = new Map<string, number>();
+  const board: Board = { pools: sorted, runs: [] };
+  const counts = new Map<string, { id: string; title: string; url: string; jobs: number }>();
   for (const token of boardTokens(board)) {
-    counts.set(token.runId, (counts.get(token.runId) ?? 0) + 1);
+    const run = counts.get(token.runId);
+    if (run) run.jobs++;
+    else counts.set(token.runId, { id: token.runId, title: runTitle(token), url: token.runUrl, jobs: 1 });
   }
-  const runs = [...counts].map(([id, count]) => ({ id, jobs: count }))
+  const runs = [...counts.values()]
     .sort((a, b) => compareTuples([-a.jobs, a.id], [-b.jobs, b.id]));
   return { ...board, runs };
 }
 
-/** The most places a box of places is given when its capacity is known. */
-export const MOST_PLACES = 64;
+/** The most places the board's boxes are given, between them, for jobs they may yet run. */
+export const MOST_PLACES = 512;
 
 /** Returns a new, empty memory of what the board has shown. */
 export function newSteadiness(): Steadiness {
@@ -642,10 +690,13 @@ export function forgetBeyond(memory: Steadiness, board: Board): void {
 /**
  * Returns `board` as it was last shown, as far as it can be: pools and boxes
  * where they were, empty if their jobs have gone, those that are new after
- * them; and each box that is not a machine's given numbered places, as many
- * as its capacity, up to `MOST_PLACES`, or else as many as it has needed,
- * each job in the place it had, or else the first free one, or else a new one
- * at the end. A job that finishes leaves its place empty. Updates `memory`.
+ * them; and each box that is not a machine's given numbered places, each job
+ * in the place it had, or else the first free one, or else a new one at the
+ * end. A box has as many places as it has needed. The only box of a larger
+ * runner's pool, or of a pool of runners that come and go, has at least as
+ * many as its pool's capacity, if so many are left of `MOST_PLACES` by the
+ * pools before it. A job that finishes leaves its place empty. Updates
+ * `memory`.
  */
 export function steadyBoard(board: Board, memory: Steadiness): Board {
   const emptyBox = (box: Box): Box => ({
@@ -677,13 +728,16 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
     };
   });
   const places = new Map<string, number>();
+  let reserve = MOST_PLACES;
   const steadied = pools.map((pool) => ({
     ...pool,
     boxes: pool.boxes.map((box): Box => {
       if (box.slots !== null) return box;
       const boxKey = `${pool.id}\n${box.id}`;
-      const fixed = box.capacity !== null && box.capacity <= MOST_PLACES ? box.capacity : null;
-      const count = fixed ?? memory.counts.get(boxKey) ?? 0;
+      const reserved = pool.kind !== 3 && pool.capacity !== null && pool.capacity <= reserve ? pool.capacity : 0;
+      reserve -= reserved;
+      const needed = memory.counts.get(boxKey) ?? 0;
+      const count = Math.max(reserved, needed);
       if (count === 0 && box.jobs.length === 0) return box;
       const taken: (Token | null)[] = new Array(count).fill(null);
       const unplaced: Token[] = [];
@@ -692,17 +746,15 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
         if (place !== undefined && place < count && taken[place] === null) taken[place] = job;
         else unplaced.push(job);
       }
-      const overflow: Token[] = [];
       for (const job of unplaced) {
         const free = taken.indexOf(null);
         if (free >= 0) taken[free] = job;
-        else if (fixed === null) taken.push(job);
-        else overflow.push(job);
+        else taken.push(job);
       }
       taken.forEach((job, place) => {
         if (job) places.set(`${boxKey}\n${job.id}`, place);
       });
-      if (fixed === null) memory.counts.set(boxKey, taken.length);
+      memory.counts.set(boxKey, Math.max(needed, taken.findLastIndex((job) => job !== null) + 1));
       return {
         ...box,
         slots: taken.map((job, place) => ({
@@ -713,90 +765,10 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
           job,
           place: true,
         })),
-        jobs: overflow,
+        jobs: [],
       };
     }),
   }));
   memory.places = places;
   return { ...board, pools: steadied };
-}
-
-/**
- * The colors runs are told apart by: twelve strong ones, each far from the
- * others, then a paler shade of each, taken only when the strong ones are all
- * in use.
- */
-export const RUN_COLORS = [
-  "#1f77b4",
-  "#ff7f0e",
-  "#2ca02c",
-  "#d62728",
-  "#9467bd",
-  "#8c564b",
-  "#e377c2",
-  "#bcbd22",
-  "#17becf",
-  "#393b79",
-  "#e7ba52",
-  "#7b4173",
-  "#aec7e8",
-  "#ffbb78",
-  "#98df8a",
-  "#ff9896",
-  "#c5b0d5",
-  "#c49c94",
-  "#f7b6d2",
-  "#dbdb8d",
-  "#9edae5",
-  "#9c9ede",
-  "#e7cb94",
-  "#de9ed6",
-];
-
-/** Returns a number for `text` that is the same everywhere: FNV-1a's. */
-export function stableHash(text: string): number {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
-  }
-  return hash;
-}
-
-/**
- * Says which of `RUN_COLORS` each run on the board is shown in. A run keeps
- * its color while it is on the board. One that comes onto it takes the
- * strong color its ID hashes to, or, when another run on the board has that
- * one, the next that none has, while there is one, strong ones first, those
- * with the most jobs choosing first.
- */
-export class RunPalette {
-  #colors = new Map<string, number>();
-
-  /** Forgets the runs not in `runs`, and gives each new one a color. */
-  update(runs: readonly BoardRun[]): void {
-    const present = new Set(runs.map((run) => run.id));
-    for (const id of [...this.#colors.keys()]) {
-      if (!present.has(id)) this.#colors.delete(id);
-    }
-    const strong = 12;
-    for (const run of runs) {
-      if (this.#colors.has(run.id)) continue;
-      const taken = new Set(this.#colors.values());
-      const preferred = stableHash(run.id) % strong;
-      let chosen = preferred;
-      for (let i = 0; i < RUN_COLORS.length; i++) {
-        const candidate = i < strong ? (preferred + i) % strong : i;
-        if (!taken.has(candidate)) {
-          chosen = candidate;
-          break;
-        }
-      }
-      this.#colors.set(run.id, chosen);
-    }
-  }
-
-  /** Returns the color of run `id`. */
-  color(id: string): string {
-    return RUN_COLORS[this.#colors.get(id) ?? stableHash(id) % RUN_COLORS.length];
-  }
 }

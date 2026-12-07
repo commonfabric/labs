@@ -67,9 +67,9 @@ The four §18.2.7 obligations that are this package's:
 
 - **Which mounts are CFC-mediated, rootfs, scratch, or out of scope.** Mounts
   are classified as `workspace`, `fabric-fuse`, or `host-bind` and recorded per
-  run with host path, sandbox path, read-only flag, and mode. That inventory is
-  published and does not carry §18.2.7's classification; no mount carries a
-  measured image or rootfs digest.
+  run with host path, sandbox path, read-only flag, mode, and the names a host
+  bind hides. That inventory is published and does not carry §18.2.7's
+  classification; no mount carries a measured image or rootfs digest.
 - **Where the opaque-handle store and label store live.** The handle table is
   session-local, persisted with the run's artifacts, reconstructed across batch
   resume, and never visible to the sandbox, which sees only tokens. The label
@@ -174,9 +174,19 @@ dependency readiness.
   runner's commit boundary — not the writer — decides whether the derived join
   fits. A refusal reaches the caller as a typed failure carrying the refusal
   code and the boundary's structured detail, with no label atom in its message.
-- Network: explicit in configuration but still provisional. Sandboxed `bash`
-  applies a direct-`curl` destination guard; `web_fetch` and web child profiles
-  have their own bounded request policies.
+- Network: the sandbox's network is what limits its destinations, so the limit
+  holds for every program in it, at the address actually connected to; the
+  `bash` tool inspects no command's text. What the network grants is set per
+  launch (deviation 3). A run that forwards no host port and names no network
+  has a loopback of its own and nothing more. A Linux run that forwards host
+  ports (`CFC_VM_FORWARD_PORTS`) and names no network reaches those ports of the
+  host's loopback and nothing else. A launch that sets
+  `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` grants the internet beside any
+  forwarded ports, as the host reaches it, the host's other addresses and its
+  local network included; on macOS only such a run reaches forwarded host ports.
+  A launch that sets it to `host` gives the sandbox the host's own network, the
+  internet included. `web_fetch` and web child profiles run on the host, under
+  their own bounded request policies.
 - Gateway attribution: OpenAI-compatible requests carry bounded `x-cf-harness-*`
   and `User-Agent` provenance fields. These contain operational origin labels,
   not prompts, tool content, secrets, or personal identifiers. The Codex
@@ -376,11 +386,16 @@ placeholders resolve only at the SQLite query boundary.
    it. Owners: Loom plus the cf-harness/CFC integration. Retirement: real
    sidecar evidence is present for every exposed observation and enforcing-mode
    adapter suites pass without opaque-output regressions.
-3. **Provisional network policy.** The package-default `sandbox` network, which
-   on the Linux default `pasta` gives egress and the host, and the shell `curl`
-   guard are integration mechanisms, not a complete destination capability
-   system. Owner: `cf-harness`. Retirement: network authority is represented and
-   enforced as an explicit profile across sandbox and dedicated web tools.
+3. **Network authority is a launch-wide grant.** The sandbox's network limits
+   every program in it, but what it grants is one setting for the whole launch:
+   the host ports it forwards, and the internet under `bridge`. No grant names a
+   destination, none is made per run or per child profile, and sandbox egress
+   passes through no intent, commit-point check or egress record. A `bridge` run
+   reaches the internet as the host does, the host's other addresses and its
+   local network included, and on macOS every host port any run on the machine
+   forwards into the VM. Owner: `cf-harness`. Retirement: network authority is
+   represented and enforced as an explicit, destination-bound profile per run,
+   across sandbox and dedicated web tools.
 4. **Incomplete opaque-reference boundary.** Address handles cover cell
    addresses but not the reserved value-handle form. Denial-path messages are
    not swapped, and cross-agent transfer exists only across an explicit

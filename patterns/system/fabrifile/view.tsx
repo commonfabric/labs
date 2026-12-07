@@ -12,11 +12,14 @@ import {
   type AnyCell,
   type Cell,
   computed,
+  entityRefToString,
   equals,
+  getEntityId,
   handler,
   NAME,
   pattern,
   type PerSession,
+  type ReadonlyCell,
   spaceAccess,
   spaceOf,
   type Stream,
@@ -80,6 +83,15 @@ type SentCell = Writable<SentRequest[]>;
  * until its display has a value.
  */
 type ControlDisplay = "block" | "none";
+
+/** Which changes to one entry the view offers. */
+interface EntryOffer {
+  /** Whether it offers to remove the entry. */
+  remove: boolean;
+
+  /** Whether it offers to rename the entry. */
+  rename: boolean;
+}
 
 /** What a view renders: a store's files group. */
 export interface FileStoreViewInput {
@@ -170,6 +182,12 @@ const mayWriteIn = (anchor: AnyCell<unknown>): boolean => {
   return level === "WRITE" || level === "OWNER";
 };
 
+/** The entity `entry` names, as a string, or `undefined` if it names none. */
+const entryKeyOf = (entry: Cell<FileEntry>): string | undefined => {
+  const ref = getEntityId(entry.resolveAsCell());
+  return ref === undefined ? undefined : entityRefToString(ref);
+};
+
 /** What one row of the view renders. */
 interface FileRowInput {
   /** The entry. */
@@ -177,6 +195,15 @@ interface FileRowInput {
 
   /** The store the entry is in. */
   store: FileStoreFiles;
+
+  /**
+   * Whether the store says what this session may do to its entries, in its
+   * `entryRights`. A store that doesn't leaves the view to its own rule.
+   */
+  storeOffers: boolean;
+
+  /** What the store says this session may do, by each entry's key. */
+  offers: ReadonlyCell<Record<string, EntryOffer>>;
 
   /** The requests this session sent. */
   sent: SentCell;
@@ -190,7 +217,7 @@ interface FileRowInput {
  * is, who added it, and the controls that rename and remove it.
  */
 const FileRow = pattern<FileRowInput, { [UI]: VNode }>(
-  ({ entry, store, sent, viewer }) => {
+  ({ entry, store, storeOffers, offers, sent, viewer }) => {
     const name = computed(() => entry.get().name);
     const mediaType = computed(() => entry.get().mediaType);
     const blob = computed(() => entry.get().blob);
@@ -199,14 +226,25 @@ const FileRow = pattern<FileRowInput, { [UI]: VNode }>(
       `${formatSize(entry.get().size)} · ${entry.get().mediaType}`
     );
     const addedBy = computed(() => entry.get().addedBy);
-    // Offered to its adder, as the viewer's profile names them, and to an
-    // OWNER; the store decides who may change an entry, by who wrote it.
-    const changeDisplay = computed((): ControlDisplay =>
-      spaceAccess(entry) === "OWNER" ||
+    // What the store says, where it says it. A store that doesn't leaves the
+    // view to its own rule: a change is offered to an OWNER, and to the
+    // entry's adder, as the viewer's profile names them.
+    const offer = computed((): EntryOffer => {
+      if (storeOffers) {
+        const key = entryKeyOf(entry);
+        const said = key === undefined ? undefined : offers.key(key).get();
+        return { remove: said?.remove === true, rename: said?.rename === true };
+      }
+      const may = spaceAccess(entry) === "OWNER" ||
         (mayWriteIn(entry) && viewer?.get() !== undefined &&
-          equals(entry.get().addedBy, viewer))
-        ? "block"
-        : "none"
+          equals(entry.get().addedBy, viewer));
+      return { remove: may, rename: may };
+    });
+    const removeDisplay = computed((): ControlDisplay =>
+      offer.remove ? "block" : "none"
+    );
+    const renameDisplay = computed((): ControlDisplay =>
+      offer.rename ? "block" : "none"
     );
     return {
       [UI]: (
@@ -228,7 +266,7 @@ const FileRow = pattern<FileRowInput, { [UI]: VNode }>(
               <div
                 className="fabrifile-rename"
                 hidden
-                style={{ display: changeDisplay }}
+                style={{ display: renameDisplay }}
               >
                 <cf-input
                   placeholder="Rename to…"
@@ -244,7 +282,7 @@ const FileRow = pattern<FileRowInput, { [UI]: VNode }>(
             <div
               className="fabrifile-remove"
               hidden
-              style={{ display: changeDisplay }}
+              style={{ display: removeDisplay }}
             >
               <cf-button
                 size="sm"
@@ -271,6 +309,22 @@ export const FileStoreView = pattern<FileStoreViewInput, FileStoreViewOutput>(
       mayWriteIn(store.add) ? "block" : "none"
     );
     const count = computed(() => store.entries.length);
+    // What the store says this session may do to each entry, keyed by the
+    // entry, so that each row reads its own entry's rather than the whole
+    // list. A store that predates `entryRights` says nothing.
+    const storeOffers = computed((): PerSession<boolean> =>
+      store.entryRights !== undefined
+    );
+    const offers = computed((): PerSession<Record<string, EntryOffer>> =>
+      Object.fromEntries(
+        (store.entryRights ?? []).flatMap(({ entry, canRemove, canRename }) => {
+          const key = entryKeyOf(entry);
+          return key === undefined
+            ? []
+            : [[key, { remove: canRemove, rename: canRename }]];
+        }),
+      )
+    );
     // What came of this session's requests, where that is not what was asked:
     // a refusal, or a file added under a name other than its own.
     const notices = computed((): PerSession<string[]> =>
@@ -317,7 +371,14 @@ export const FileStoreView = pattern<FileStoreViewInput, FileStoreViewOutput>(
             {count === 0 ? <cf-text tone="muted">No files yet.</cf-text> : null}
 
             {store.entries.map((entry) =>
-              FileRow({ entry, store, sent, viewer: viewerWish.result })
+              FileRow({
+                entry,
+                store,
+                storeOffers,
+                offers,
+                sent,
+                viewer: viewerWish.result,
+              })
             )}
           </cf-vstack>
         </cf-screen>

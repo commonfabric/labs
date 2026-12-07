@@ -5,7 +5,6 @@
  */
 
 import { getLogger } from "@commonfabric/logger";
-import { cors } from "@hono/hono/cors";
 
 import {
   createOAuth2Handlers,
@@ -25,21 +24,9 @@ import type {
 import { discoverProviderConfig } from "./oauth2-common/oauth2-common.utils.ts";
 import { createRouter } from "@/lib/create-app.ts";
 import type { AppRouteHandler } from "@/lib/types.ts";
+import { requireFirstPartyHttpAuth } from "@/middlewares/first-party-http-auth.ts";
 
 const logger = getLogger("provider-registry");
-
-//
-// Shared CORS configuration for all OAuth2 provider routes
-//
-
-const OAUTH_CORS_CONFIG = {
-  origin: "*",
-  allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-  allowHeaders: ["Content-Type", "Authorization"],
-  exposeHeaders: ["Content-Length", "X-Disk-Cache"],
-  maxAge: 3600,
-  credentials: true,
-};
 
 //
 // Descriptor → OAuth2ProviderConfig
@@ -117,10 +104,13 @@ async function createProviderRouter(
   });
 
   const router = createRouter();
-  router.use(
-    `/api/integrations/${descriptor.name}-oauth/*`,
-    cors(OAUTH_CORS_CONFIG),
-  );
+  // No `cors()`: a cross-origin request carrying proof headers preflights,
+  // and the preflight, which carries no proof, gets a 401 with no CORS
+  // headers. The callback needs none, since the provider sends the user's
+  // browser to it.
+  for (const route of [routes.login, routes.refresh, routes.logout]) {
+    router.use(route.path, requireFirstPartyHttpAuth());
+  }
   // The generic factory handlers return broader types than the route schemas
   // declare (e.g. Record<string, unknown> vs specific fields). We cast to the
   // route-specific handler types here; runtime behavior is correct.

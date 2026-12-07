@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 
 import { createLinkPreviewRouter } from "./link-preview.index.ts";
 import { createTestApp } from "@/lib/create-app.ts";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 import {
   afterEach,
   beforeEach,
@@ -31,7 +32,8 @@ describe("link-preview.handlers", () => {
       jinaApiKey: "test-jina-key",
       cacheDir,
     }));
-    return app.request(
+    return firstPartyRequest(
+      app,
       `/api/link-preview/${encodeURIComponent(url)}${suffix}`,
     );
   }

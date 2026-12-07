@@ -231,7 +231,7 @@ describe("publish", () => {
       });
     });
 
-    it("throws for a source that imports a published pattern, naming the import", async () => {
+    it("throws for a source whose published-pattern import is malformed, naming the import and its importer", async () => {
       await Deno.writeTextFile(
         join(dir, "main.tsx"),
         'import doubler from "cf:pattern:some-id";\nexport default doubler;\n',
@@ -241,7 +241,9 @@ describe("publish", () => {
         compileLocalPattern(runtime, pieces.getSpace(), {
           main: join(dir, "main.tsx"),
         }),
-      ).rejects.toThrow('Could not resolve "cf:pattern:some-id"');
+      ).rejects.toThrow(
+        'Cannot import "cf:pattern:some-id", imported by "/main.tsx"',
+      );
     });
   });
 });

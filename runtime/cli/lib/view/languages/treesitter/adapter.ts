@@ -81,6 +81,12 @@ export interface TreeSitterGrammar {
    * wins between captures of the same extent. */
   readonly highlightQuery: string;
 
+  /**
+   * The nodes that are doc comments by where they are, found in a parse of the
+   * source. Each colors all of its extent, over what the query claims.
+   */
+  docComments?(root: SyntaxNode): Iterable<SyntaxNode>;
+
   /** The structure entry a node declares, or undefined when it declares none.
    * The walk descends into the node either way, unless
    * {@link structureParents} leaves out the node's type. */
@@ -696,10 +702,11 @@ function colorLines(
  * The token class of every character in the source, left undefined where the
  * query claims nothing. A narrower capture colors over the one containing it,
  * and the earliest pattern wins between captures of identical extent. A
- * comment the parse read as blank space is a comment, and a stretch another
- * language colors takes that language's classes. Those are taken from
- * `previous` when it holds the stretch's key, and kept in `memo`, which an
- * editing highlighter gives, with the colorings a later coloring works from.
+ * comment the parse read as blank space is a comment, a node the grammar names
+ * as a doc comment is one, and a stretch another language colors takes that
+ * language's classes. Those are taken from `previous` when it holds the
+ * stretch's key, and kept in `memo`, which an editing highlighter gives, with
+ * the colorings a later coloring works from.
  */
 function classify(
   grammar: TreeSitterGrammar,
@@ -729,6 +736,9 @@ function classify(
   }
   for (const { start, end } of parse.comments) {
     classes.fill("comment", start, end);
+  }
+  for (const node of grammar.docComments?.(parse.tree.rootNode) ?? []) {
+    classes.fill("docComment", node.startIndex, node.endIndex);
   }
   const seen = memo ?? embeddedMemo();
   for (const stretch of grammar.embedded?.(parse.tree.rootNode) ?? []) {

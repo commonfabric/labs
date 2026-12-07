@@ -131,9 +131,7 @@ A client that draws natively MUST:
   tell which one is the reader, as when titling a direct room with the other
   person's name, it compares each member's `principal` with the reader's. It
   is derived for each reader: a profile the reader can't read counts toward no
-  member. The room's `participantEntries` and `participantPrincipals` hold the
-  same members in older shapes, and are deprecated: a client that reads them
-  moves to `members`, and they will be retired once clients have.
+  member.
 - **Offer any single emoji as a reaction** (see
   [`ChatReaction`](ChatReaction.md)), and show any that others have used, even
   ones the client wouldn't offer itself.

@@ -50,11 +50,18 @@
 // leak) — and paid the CFC probe over that read set; the same shape as
 // the intent watch, on a smaller doc. Now: ONE `storageManager.subscribe`
 // per channel, the doc kept WATCHED through the schema-less selector
-// (`sync(id, { path: [], schema: false }, "session")` — also the LT8
-// resubscribe re-read), and ONE coalesced MICROTASK reconcile per
+// (`syncWhileOpen(id, { path: [], schema: false }, "session")` — also
+// the LT8 resubscribe re-read), and ONE coalesced MICROTASK reconcile per
 // (space) that reads the RAW replica doc: no transaction, no proxy, no
 // probe, no scheduler node, no demand edge. The reconcile itself is
 // unchanged.
+//
+// Reading the raw doc means nothing in the runtime holds it, so the watch
+// is one the storage provider keeps for as long as the space is open
+// (`IStorageProvider.syncWhileOpen()`): a document-release pass in a space
+// that stays open leaves it in place, and it ends when the space is
+// released, after which `forgetSpace()` lets the next open subscribe
+// again.
 
 import {
   SERVER_EXECUTION_EFFECTS_DOC_ID,
@@ -196,7 +203,7 @@ export class EffectsChannel {
       // next commit otherwise. Reconcile when it lands (the arrival's
       // own notification reconciles too; the reconcile is idempotent by
       // nonce).
-      const pulled = this.#runtime.storageManager.open(space).sync(
+      const pulled = this.#runtime.storageManager.open(space).syncWhileOpen(
         SERVER_EXECUTION_EFFECTS_DOC_ID as URI,
         { path: [], schema: false },
         "session",

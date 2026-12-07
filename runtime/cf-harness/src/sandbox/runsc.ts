@@ -1,4 +1,4 @@
-import { pathsOverlap } from "@commonfabric/memory/v2/path";
+import { isPrefixPath, pathsOverlap } from "@commonfabric/memory/v2/path";
 import { PreviewService, publicServiceObservation } from "./preview-service.ts";
 import {
   isAbsolute as isAbsoluteHostPath,
@@ -34,6 +34,12 @@ import {
   deniedCfcResult,
   type RunscCfcResultSidecar,
 } from "./runsc-cfc-result.ts";
+import {
+  hiddenNameIgnoringProbes,
+  hiddenNameSpellings,
+  requireHiddenMountNames,
+  spellsHiddenName,
+} from "./hidden-names.ts";
 import {
   type RunscNetworkMode,
   SANDBOX_SESSION_NAME_PATTERN,
@@ -71,7 +77,7 @@ import {
  *   gets a container id minted here, fixed in width, so no id is a prefix
  *   of another (runsc resolves abbreviated ids).
  *
- * No session is offered under pasta's network (see {@link PASTA_ARGS}):
+ * No session is offered under pasta's network (see {@link pastaArgs}):
  * pasta starts what it runs in a PID namespace of its own, so a session's
  * container started under it records pids that `exec` and the control
  * commands, run outside pasta, cannot find.
@@ -97,14 +103,10 @@ export const DEFAULT_RUNSC_BINARY = "runsc";
 export const DEFAULT_RUNSC_WORKSPACE_MOUNT_PATH = "/workspace";
 export const DEFAULT_RUNSC_SHELL = "/bin/sh";
 /**
- * The network a run that names no network mode has. On macOS it is runsc's
- * own netstack, which the darwin runsc runs as the VM's network. On Linux it
- * is `pasta`'s network (egress, and the host at `host.docker.internal`) where
- * the configuration names a `networkHelper`, as the Linux default does;
- * without one, runsc's own netstack gives a container loopback alone. A lane
- * that wants isolation says so through `CF_HARNESS_DOCKER_NETWORK_MODE=none`.
+ * The network a configuration that names none has: a loopback of the
+ * sandbox's own, and nothing outside the sandbox.
  */
-export const DEFAULT_RUNSC_NETWORK_MODE: RunscNetworkMode = "sandbox";
+export const DEFAULT_RUNSC_NETWORK_MODE: RunscNetworkMode = "none";
 export const DEFAULT_RUNSC_FABRIC_MOUNT_PATH = "/fabric";
 /**
  * Sessions live in memory: the rootfs overlay and `/tmp` of every session
@@ -173,48 +175,7 @@ export const linuxRunscRootfs = (
 export type { RunscNetworkMode };
 
 /**
- * Helper for {@link PASTA_ARGS} and {@link pastaArgs}: what pasta is given,
- * with `toHost` the ports `-T` forwards from a container's loopback to the
- * host's, `none` for none.
- */
-const pastaNetworkArgs = (toHost: string): readonly string[] => [
-  "--config-net",
-  "--quiet",
-  "-4",
-  "-a",
-  "10.0.2.15",
-  "-n",
-  "24",
-  "-g",
-  "10.0.2.2",
-  "-t",
-  "none",
-  "-u",
-  "none",
-  "-T",
-  toHost,
-  "-U",
-  "none",
-];
-
-/**
- * How `pasta` (from passt) gives a container on Linux the `sandbox` network:
- * a network namespace of its own, whose one interface pasta translates to
- * the host's sockets, so the container has egress and reaches the host at
- * the gateway address, and sees none of the host's interfaces. The
- * addresses are fixed, slirp's, IPv4 alone, so the hosts file the container
- * gets can name the host by a constant. No port of the container's is
- * forwarded to the host, and none of the host's into the container: the host
- * is reached at the gateway alone, on every port its loopback serves. A run
- * that forwards host ports is given {@link pastaArgs} instead. Pasta's own
- * messages go to a log file the runtime names, not into a call's output, but
- * for the few it writes to its stderr before the call's command starts, which
- * the call shares, and which the driver drops ({@link afterPastaStart}).
- */
-export const PASTA_ARGS: readonly string[] = pastaNetworkArgs("none");
-
-/**
- * What pasta is given beside {@link PASTA_ARGS} for root: no user namespace
+ * What pasta is given beside {@link pastaArgs} for root: no user namespace
  * of its own, and root kept rather than dropped to `nobody`, since runsc then
  * runs as root inside it. Without a user namespace pasta mounts its own
  * `/proc` in the mount namespace it runs in, which would hide every process
@@ -246,8 +207,8 @@ export const UNSHARE_ARGS: readonly string[] = [
 export const SETPRIV_ARGS: readonly string[] = ["--pdeathsig", "KILL"];
 
 /**
- * The gateway of a container under pasta, where it reaches the host unless
- * the run forwards host ports, and where DNS is answered either way.
+ * The gateway of a container under pasta that reaches the internet, where
+ * DNS is answered. It does not lead to the host (`--no-map-gw`).
  */
 export const PASTA_HOST_ADDRESS = "10.0.2.2";
 
@@ -282,53 +243,82 @@ export const PASTA_RESOLV_PATH = "/etc/resolv.conf";
 
 /**
  * The resolver configuration a container under pasta gets: the gateway,
- * where pasta answers DNS with the host's resolver. A rootfs need not hold
- * one, and one that does may name a resolver the container cannot reach.
+ * where pasta answers DNS with the host's resolver for a container that
+ * reaches the internet. A rootfs need not hold one, and one that does may
+ * name a resolver the container cannot reach.
  */
 export const PASTA_RESOLV_FILE = `nameserver ${PASTA_HOST_ADDRESS}\n`;
 
-/** A hosts file naming `host.docker.internal` at `hostAddress`. */
-const pastaHostsFile = (hostAddress: string): string =>
-  "127.0.0.1\tlocalhost\n" +
+/**
+ * The hosts file a container under pasta gets: `host.docker.internal` is the
+ * container's own loopback, where pasta takes each forwarded port to the
+ * host's. Where the run forwards none, nothing listens there, so the name
+ * reaches no port of the host.
+ */
+export const PASTA_HOSTS_FILE = "127.0.0.1\tlocalhost\n" +
   "::1\tlocalhost ip6-localhost ip6-loopback\n" +
-  `${hostAddress}\thost.docker.internal\n`;
+  "127.0.0.1\thost.docker.internal\n";
 
 /**
- * The hosts file a container under pasta gets where the run forwards no host
- * ports: `host.docker.internal` is the gateway.
+ * What pasta is given for a container on Linux's `sandbox` network: a network
+ * namespace of its own, whose loopback reaches `ports` of the host's loopback
+ * and no other port of the host. Pasta forwards each port from the
+ * container's loopback to the host's (`-T`), listening on it there, so that a
+ * command in the container cannot listen on a forwarded port itself.
+ *
+ * The namespace has one other interface, which pasta translates to the
+ * host's sockets. It is configured only where `internet` is true, which gives
+ * the container a route to the internet and a resolver at the gateway. The
+ * addresses are fixed, slirp's, IPv4 alone. The gateway does not lead to the
+ * host (`--no-map-gw`), but the host's addresses on its other interfaces are
+ * reached as any other destination is. Where `internet` is false the
+ * interface stays down, pasta answers no DHCP, NDP or router advertisement on
+ * it, and the namespace has no route but its loopback, so the kernel refuses
+ * a connection to any other address, whatever program makes it. Nothing in
+ * the sandbox can configure it: gVisor's host network neither brings an
+ * interface up nor adds a route.
+ *
+ * Pasta's own messages go to a log file the runtime names, not into a call's
+ * output, but for the few it writes to its stderr before the call's command
+ * starts, which the call shares, and which the driver drops
+ * ({@link afterPastaStart}).
  */
-export const PASTA_HOSTS_FILE = pastaHostsFile(PASTA_HOST_ADDRESS);
-
-/**
- * The hosts file a container under pasta gets where the run forwards host
- * ports: `host.docker.internal` is the container's own loopback, where pasta
- * takes each forwarded port to the host's. For an empty list nothing listens
- * there, so the name reaches no port of the host.
- */
-export const PASTA_FORWARDING_HOSTS_FILE = pastaHostsFile("127.0.0.1");
-
-/**
- * What pasta is given for a container: {@link PASTA_ARGS} where `ports` is
- * `undefined`. Given `ports`, the container reaches those ports of the host's
- * loopback and no other port of it, and none at all for an empty list: the
- * gateway does not lead to the host (`--no-map-gw`), and pasta forwards each
- * port from the container's loopback to the host's (`-T`), listening on it
- * there, so that a command in the container cannot listen on a forwarded
- * port itself. The gateway answers DNS, as it does for {@link PASTA_ARGS}.
- * Egress is kept, and with it the host's own addresses on its other
- * interfaces, as for any destination.
- */
-export const pastaArgs = (ports?: readonly number[]): readonly string[] =>
-  ports === undefined ? PASTA_ARGS : [
-    ...pastaNetworkArgs(ports.length > 0 ? ports.join(",") : "none"),
-    "--no-map-gw",
-    // No `--dns` beside it: with one, pasta (passt 2024-02, Ubuntu 24.04's)
-    // forwards queries to the address `--dns` names rather than to the
-    // host's resolver, and none would be answered. Without it pasta warns
-    // that it finds no nameserver to hand the container (pastaStartMark).
-    "--dns-forward",
-    PASTA_HOST_ADDRESS,
-  ];
+export const pastaArgs = (
+  ports: readonly number[],
+  internet: boolean,
+): readonly string[] => [
+  "--quiet",
+  "-4",
+  "-t",
+  "none",
+  "-u",
+  "none",
+  "-T",
+  ports.length > 0 ? ports.join(",") : "none",
+  "-U",
+  "none",
+  ...(internet
+    ? [
+      "--config-net",
+      "-a",
+      "10.0.2.15",
+      "-n",
+      "24",
+      "-g",
+      PASTA_HOST_ADDRESS,
+      "--no-map-gw",
+      // No `--dns` beside it: with one, pasta (passt 2024-02, Ubuntu
+      // 24.04's) forwards queries to the address `--dns` names rather than
+      // to the host's resolver, and none would be answered. Without it pasta
+      // warns that it finds no nameserver to hand the container
+      // (pastaStartMark).
+      "--dns-forward",
+      PASTA_HOST_ADDRESS,
+    ]
+    // Nothing on that interface is answered either, so nothing in the
+    // container can learn an address or a route from pasta.
+    : ["--no-dhcp", "--no-ndp", "--no-dhcpv6", "--no-ra"]),
+];
 
 export interface RunscSandboxConfig {
   /**
@@ -369,7 +359,7 @@ export interface RunscSandboxConfig {
   rootless: boolean;
   /**
    * The `pasta` binary that gives a container the `sandbox` network on
-   * Linux, as {@link PASTA_ARGS} describes; absent where runsc's own
+   * Linux, as {@link pastaArgs} describes; absent where runsc's own
    * `sandbox` network is used as it is (the macOS `runsc` gives it the VM's
    * network), and read only under that network mode.
    */
@@ -389,11 +379,18 @@ export interface RunscSandboxConfig {
   setpriv?: string;
   /**
    * The ports of the host's loopback a container under pasta reaches, and
-   * the only ones, as {@link pastaArgs} says; absent where it reaches every
-   * port the host's loopback serves. Given only with `networkHelper` under
-   * the `sandbox` network mode.
+   * the only ones, as {@link pastaArgs} says; none where absent. Given only
+   * with `networkHelper` under the `sandbox` network mode.
    */
   forwardedHostPorts?: readonly number[];
+
+  /**
+   * Whether a container on the `sandbox` network reaches the internet: under
+   * pasta, whether pasta gives it a route outward. Without pasta it is what
+   * the `sandbox` network is, which is the VM's network on macOS and has to
+   * be granted, and runsc's own loopback alone on Linux.
+   */
+  internet?: boolean;
   /**
    * CFC policy file, as a canonical absolute path; `--cfc` is passed exactly
    * when this is set.
@@ -440,6 +437,9 @@ export interface ResolveRunscSandboxConfigOptions {
 
   /** The host ports a container reaches; see {@link RunscSandboxConfig}. */
   forwardedHostPorts?: readonly number[];
+
+  /** Whether a container reaches the internet; see {@link RunscSandboxConfig}. */
+  internet?: boolean;
 
   cfcPolicyPath?: string;
   scratchDir?: string;
@@ -523,6 +523,10 @@ const resolveAdditionalMounts = (
     if (mount.name.trim() === "") {
       throw new Error("host bind mount name must be non-empty");
     }
+    const hidden = requireHiddenMountNames(
+      `host bind ${mount.name}`,
+      mount.hidden ?? [],
+    );
     return {
       kind: "host-bind",
       name: mount.name,
@@ -535,6 +539,9 @@ const resolveAdditionalMounts = (
         mount.sandboxPath,
       ),
       readOnly: mount.readOnly ?? true,
+      // Frozen with the rest of the configuration: a name added once the
+      // names are checked would be masked unchecked, `..` included.
+      ...(hidden.length > 0 ? { hidden: Object.freeze([...hidden]) } : {}),
     };
   });
 
@@ -865,10 +872,30 @@ export const resolveRunscSandboxConfig = (
   const additionalMounts = resolveAdditionalMounts(
     options.additionalMounts ?? [],
   );
+  const networkMode = options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE;
   // Under pasta's network the hosts file is bound in as well, and no mount
   // may cover it or sit in it.
   const underPasta = options.networkHelper !== undefined &&
-    (options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE) === "sandbox";
+    networkMode === "sandbox";
+  // The internet is reached under pasta where it is granted, and on macOS's
+  // own `sandbox` network, the VM's, which reaches it whatever the
+  // configuration says, so that network has to be granted it.
+  const vmNetwork = platform === "darwin" && networkMode === "sandbox" &&
+    !underPasta;
+  if (options.internet === true && !underPasta && !vmNetwork) {
+    throw new Error(
+      "an internet grant is honored by pasta's network and the macOS VM's " +
+        `alone, and this configuration names neither: the \`${networkMode}\` ` +
+        "network, with no pasta",
+    );
+  }
+  if (vmNetwork && options.internet !== true) {
+    throw new Error(
+      "on macOS the `sandbox` network is the VM's, which reaches the " +
+        "internet, and this configuration does not grant the internet: " +
+        "grant it, or name the `none` network",
+    );
+  }
   if (options.forwardedHostPorts !== undefined) {
     // Forwarded by pasta alone: anywhere else the ports would be dropped,
     // and the container would reach what the run said it should not.
@@ -980,22 +1007,23 @@ export const resolveRunscSandboxConfig = (
       canonicalHostPath(label, normalizeHostPath(path)),
     ]),
   ];
+  const hidesNothing: readonly string[] = [];
   const hostMounts = [
     {
-      label: "workspace host path",
+      what: "workspace",
       hostPath: workspaceHostPath,
       readOnly: false,
+      hidden: hidesNothing,
     },
     ...additionalMounts.map((m) => ({
-      label: m.kind === "fabric-fuse"
-        ? "fabric mount host path"
-        : `host bind ${m.name} host path`,
+      what: m.kind === "fabric-fuse" ? "fabric mount" : `host bind ${m.name}`,
       hostPath: m.hostPath,
       readOnly: m.readOnly,
+      hidden: m.kind === "host-bind" ? m.hidden ?? hidesNothing : hidesNothing,
     })),
   ].map((mount) => ({
     ...mount,
-    canonical: everyReading(mount.label, mount.hostPath),
+    canonical: everyReading(`${mount.what} host path`, mount.hostPath),
   }));
   for (const scratch of everyReading("sandbox scratch directory", scratchDir)) {
     for (const mount of hostMounts) {
@@ -1003,6 +1031,58 @@ export const resolveRunscSandboxConfig = (
         throw new Error(
           `sandbox scratch directory ${scratchDir} lies inside the mount ${mount.hostPath}: the CFC result and context files there would be writable from the sandbox`,
         );
+      }
+    }
+  }
+  // The name right below `root` on the way to `path`, where `path` lies
+  // below `root`.
+  const nameBelow = (root: string, path: string): string | undefined => {
+    const rootNames = root.split("/").filter(Boolean);
+    const names = path.split("/").filter(Boolean);
+    return names.length > rootNames.length &&
+        isPrefixPath(rootNames.map(comparable), names.map(comparable))
+      ? names[rootNames.length]
+      : undefined;
+  };
+  // What a host bind hides must not be in reach through another mount: not
+  // as the root of a mount or anything inside one, in any spelling of the
+  // name, which would show what it holds, and not inside a mount the sandbox
+  // may write, unless that mount hides it too. A read-only mount of a folder
+  // that holds it still shows it, read-only; hiding is there to keep a job
+  // from writing what the host runs, such as a `.git`.
+  for (const hider of hostMounts) {
+    for (const name of hider.hidden) {
+      const hiddenPaths = hider.canonical.map((root) =>
+        joinHostPath(root, name)
+      );
+      const given = joinHostPath(hider.hostPath, name);
+      const reachesIt = (path: string): boolean =>
+        hider.canonical.some((root) => {
+          const below = nameBelow(root, path);
+          return below !== undefined && spellsHiddenName(name, below);
+        });
+      for (const other of hostMounts) {
+        if (other === hider) continue;
+        if (other.canonical.some(reachesIt)) {
+          throw new Error(
+            `the mount ${other.hostPath} lies inside ${given}, which ${hider.what} hides: the sandbox would see it there`,
+          );
+        }
+        const hidesItToo = other.hidden.some((otherName) =>
+          other.canonical.some((root) =>
+            hiddenPaths.some((hidden) =>
+              comparable(joinHostPath(root, otherName)) === comparable(hidden)
+            )
+          )
+        );
+        if (
+          !other.readOnly && !hidesItToo &&
+          hiddenPaths.some((hidden) => inside(hidden, other.canonical))
+        ) {
+          throw new Error(
+            `${given}, which ${hider.what} hides, lies inside the writable mount ${other.hostPath}: the sandbox could write it there`,
+          );
+        }
       }
     }
   }
@@ -1103,7 +1183,7 @@ export const resolveRunscSandboxConfig = (
     workspaceHostPath,
     workspaceMountPath,
     shellPath: options.shellPath ?? DEFAULT_RUNSC_SHELL,
-    networkMode: options.networkMode ?? DEFAULT_RUNSC_NETWORK_MODE,
+    networkMode,
     additionalMounts: Object.freeze(
       additionalMounts.map((mount) => Object.freeze(mount)),
     ),
@@ -1143,6 +1223,7 @@ export const resolveRunscSandboxConfig = (
         ]),
       }
       : {}),
+    ...(options.internet === true ? { internet: true } : {}),
     ...(cfcPolicyPath !== undefined ? { cfcPolicyPath } : {}),
     scratchDir,
     ...(options.scratchDir === undefined
@@ -1179,6 +1260,119 @@ interface OciMount {
   source: string;
   options: string[];
 }
+
+/** An empty read-only tmpfs at `destination`, covering what a bind shows there. */
+const maskMount = (destination: string): OciMount => ({
+  destination,
+  type: "tmpfs",
+  source: "tmpfs",
+  options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
+});
+
+/** What a hidden name's mask reads of an entry on the host. */
+export type HiddenEntryInfo = Pick<
+  Deno.FileInfo,
+  "isSymlink" | "isDirectory" | "dev" | "ino"
+>;
+
+/**
+ * Reads what the host path `path` itself is, as `Deno.lstatSync()` does,
+ * throwing `Deno.errors.NotFound` where there is nothing.
+ */
+export type HiddenEntryLstat = (path: string) => HiddenEntryInfo;
+
+/**
+ * The masks that hide what `mounts` name hidden, from the host as `lstat`
+ * reads it: an empty read-only tmpfs over each spelling of a hidden name
+ * that the host's volume reads as the directory there, mounted over the
+ * bind as `maskedPaths` are. A job can neither write, remove nor rename a
+ * mask, since it is a mount point, nor unmount it, since the container has
+ * no capabilities. On a volume that ignores case `.GIT` is `.git`, and is
+ * masked with it; on one that does not, `.GIT` is another directory and is
+ * left alone.
+ *
+ * A hidden name that does not exist gets no mask. runsc would make the
+ * mount point first, and inside a writable bind it would make it on the
+ * host: an empty `.git` in a directory that had none. Left alone, a job
+ * that may write the mount can create it, as it can create any other name
+ * there. One that is anything but a directory, a link included, is
+ * refused: a tmpfs covers only a directory, and runsc would follow a link
+ * to mount somewhere else. So is one on a volume that ignores some
+ * characters in names, as HFS+ ignores zero-width ones and FAT a trailing
+ * dot: such a name has more spellings than masks can cover.
+ *
+ * Read when the container's spec is written, so it describes the host
+ * then. A name the host makes later, while a session's container runs, is
+ * not masked in it, and gVisor drops a mask when the host replaces the
+ * directory under it.
+ *
+ * @throws When a hidden name is not a directory, sits on such a volume, or
+ * cannot be examined.
+ */
+const hiddenPathMasksThrough = (
+  lstat: HiddenEntryLstat,
+  mounts: ReadonlyArray<
+    { hostPath: string; sandboxPath: string; hidden?: readonly string[] }
+  >,
+): OciMount[] =>
+  mounts.flatMap((mount) =>
+    (mount.hidden ?? []).flatMap((name) => {
+      const sandboxPath = joinSandboxPath(mount.sandboxPath, name);
+      const hostPath = joinHostPath(mount.hostPath, name);
+      const look = (spelling: string): HiddenEntryInfo | undefined => {
+        const spelt = joinHostPath(mount.hostPath, spelling);
+        try {
+          return lstat(spelt);
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return undefined;
+          throw new Error(
+            `cannot tell whether ${sandboxPath}, which a mount hides, exists at ${spelt}: ${
+              describeFailure(error)
+            }`,
+          );
+        }
+      };
+      const entry = look(name);
+      if (entry === undefined) return [];
+      if (entry.isSymlink || !entry.isDirectory) {
+        throw new Error(
+          `refusing to start a container: a mount hides ${sandboxPath}, and at ${hostPath} the host has ${
+            entry.isSymlink
+              ? "a symbolic link"
+              : "something other than a directory"
+          }; only a directory can be hidden`,
+        );
+      }
+      if (entry.ino === null) {
+        throw new Error(
+          `cannot tell which names reach ${sandboxPath}, which a mount hides: the host reports no inode for ${hostPath}`,
+        );
+      }
+      const isEntry = (other: HiddenEntryInfo | undefined): boolean =>
+        other !== undefined && other.dev === entry.dev &&
+        other.ino === entry.ino;
+      if (
+        hiddenNameIgnoringProbes(name).some((probe) => isEntry(look(probe)))
+      ) {
+        throw new Error(
+          `refusing to start a container: the volume under ${mount.hostPath} ignores some characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot, so ${sandboxPath} has more spellings there than masks can cover; keep the mount on an APFS or a case-sensitive volume`,
+        );
+      }
+      return hiddenNameSpellings(name)
+        .filter((spelling) => isEntry(look(spelling)))
+        .map((spelling) =>
+          maskMount(joinSandboxPath(mount.sandboxPath, spelling))
+        );
+    })
+  );
+
+/**
+ * {@link hiddenPathMasksThrough} over the host `lstat` describes. A test
+ * reaches through it volumes this host does not have: one that ignores
+ * case, one that ignores characters, one that cannot be read. The suffix
+ * is there to keep it from gaining any other caller.
+ */
+export const hiddenPathMasksForTestingOnly = hiddenPathMasksThrough;
 
 interface SessionState {
   name: string;
@@ -1480,16 +1674,24 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return isWithinRoot(this.config.workspaceMountPath, path);
   }
 
+  /** Inside a mount, and not inside a path a host bind hides. */
   isPathWithinAllowedRoots(path: string): boolean {
     return this.#mounts().some((mount) =>
       isWithinRoot(mount.sandboxPath, path)
-    );
+    ) && this.#hiddenPathCovering(path) === undefined;
   }
 
   resolvePath(path: string, cwd?: string): string {
     const normalized = isAbsoluteSandboxPath(path)
       ? normalize(path)
       : normalize(joinSandboxPath(cwd ?? this.defaultWorkingDirectory(), path));
+    const hidden = this.#hiddenPathCovering(normalized);
+    if (hidden !== undefined) {
+      throw new SandboxPathEscapeError(
+        path,
+        `path is hidden from the sandbox: ${path} (inside ${hidden})`,
+      );
+    }
     if (!this.isPathWithinAllowedRoots(normalized)) {
       throw new SandboxPathEscapeError(
         path,
@@ -1499,6 +1701,32 @@ export class RunscSandboxRuntime implements SandboxRuntime {
     return normalized;
   }
 
+  /**
+   * The hidden path `path` is inside, in any spelling of its name, or
+   * `undefined` when it is in none.
+   */
+  #hiddenPathCovering(path: string): string | undefined {
+    const normalized = normalizeSandboxRoot(path);
+    for (const mount of this.#mounts()) {
+      const root = normalizeSandboxRoot(mount.sandboxPath);
+      if (mount.hidden === undefined || !isWithinRoot(root, normalized)) {
+        continue;
+      }
+      const name = normalized.slice(root === "/" ? 1 : root.length + 1)
+        .split("/")[0];
+      const hidden = mount.hidden.find((hiddenName) =>
+        spellsHiddenName(hiddenName, name)
+      );
+      if (hidden !== undefined) return joinSandboxPath(root, hidden);
+    }
+    return undefined;
+  }
+
+  /** See {@link hiddenPathMasksThrough}. */
+  #hiddenPathMasks(): OciMount[] {
+    return hiddenPathMasksThrough(Deno.lstatSync, this.#mounts());
+  }
+
   #mounts(): Array<
     {
       kind: "workspace" | "fabric-fuse" | "host-bind";
@@ -1506,6 +1734,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       hostPath: string;
       sandboxPath: string;
       readOnly: boolean;
+      hidden?: readonly string[];
     }
   > {
     return [
@@ -1521,6 +1750,9 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         hostPath: m.hostPath,
         sandboxPath: m.sandboxPath,
         readOnly: m.readOnly,
+        ...(m.kind === "host-bind" && m.hidden !== undefined
+          ? { hidden: m.hidden }
+          : {}),
       })),
     ];
   }
@@ -1535,6 +1767,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       ...(m.kind === "host-bind"
         ? { mode: m.readOnly ? "readonly" as const : "writable" as const }
         : {}),
+      ...(m.hidden !== undefined ? { hidden: m.hidden } : {}),
     }));
   }
 
@@ -1655,12 +1888,8 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         source: m.hostPath,
         options: ["rbind", m.readOnly ? "ro" : "rw"],
       })),
-      ...(this.config.maskedPaths ?? []).map((path) => ({
-        destination: path,
-        type: "tmpfs",
-        source: "tmpfs",
-        options: ["ro", "nosuid", "nodev", "noexec", "mode=000", "size=4k"],
-      })),
+      ...(this.config.maskedPaths ?? []).map(maskMount),
+      ...this.#hiddenPathMasks(),
       ...(this.#pasta() !== undefined
         ? [{
           destination: PASTA_HOSTS_PATH,
@@ -1766,12 +1995,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       // the file as it is rewritten never finds it empty.
       for (
         const [path, text] of [
-          [
-            this.#hostsFile(),
-            this.config.forwardedHostPorts !== undefined
-              ? PASTA_FORWARDING_HOSTS_FILE
-              : PASTA_HOSTS_FILE,
-          ],
+          [this.#hostsFile(), PASTA_HOSTS_FILE],
           [this.#resolvFile(), PASTA_RESOLV_FILE],
         ]
       ) {
@@ -1821,7 +2045,10 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       );
     }
     const underPasta = [
-      ...pastaArgs(this.config.forwardedHostPorts),
+      ...pastaArgs(
+        this.config.forwardedHostPorts ?? [],
+        this.config.internet === true,
+      ),
       ...(this.config.unshare !== undefined ? PASTA_ROOT_ARGS : []),
       "--log-file",
       joinHostPath(this.config.scratchDir, "pasta.log"),
@@ -1940,7 +2167,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
         call.started = true;
         result = await this.#runner.run({
           ...this.#starting("/bin/sh", shellArgs),
-          stdinText: request.stdinText,
+          stdin: request.stdin,
           timeoutMs: request.timeoutMs,
           ...(underPasta ? { signal: call.stop.signal } : {}),
         });
@@ -2222,7 +2449,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
             this.config.runscBinary,
             ...runscArgs,
           ],
-          stdinText: request.stdinText,
+          stdin: request.stdin,
           timeoutMs: request.timeoutMs,
         });
       } catch (error) {
@@ -2320,7 +2547,7 @@ export class RunscSandboxRuntime implements SandboxRuntime {
       ],
       cwd: request.cwd,
       env: request.env,
-      stdinText: request.stdinText,
+      stdin: request.stdin,
       timeoutMs: request.timeoutMs,
       cfcInvocationContext: request.cfcInvocationContext,
       session: request.session,

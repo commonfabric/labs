@@ -31,10 +31,10 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours on a schedule, on the dedicated runner group. It runs `deno bench --json`
-over `runtime/runner/test/*.bench.ts` plus explicitly listed benchmarks in
-`base/collections`, `base/js-values`, `runtime/fuse`, `runtime/memory`,
-`base/data-model`, `runtime/piece`, `dashboard`, and
+hours on a schedule, on the 32-core hosted runner `ubuntu-32-core`. It runs
+`deno bench --json` over `runtime/runner/test/*.bench.ts` plus explicitly listed
+benchmarks in `base/collections`, `base/js-values`, `runtime/fuse`,
+`runtime/memory`, `base/data-model`, `runtime/piece`, `dashboard`, and
 `patterns`. It uploads JSON stdout and a copy of stderr in the `bench-results`
 artifact with 90-day retention. A bench file outside those paths does not run in
 CI until it is added to the workflow. The workflow's manual trigger measures a
@@ -83,10 +83,10 @@ is visible. A benchmark that measures a whole user-facing journey rather than
 one operation has a different balance here, because its tail is the thing being
 measured.
 
-The runner group does not make two runs comparable, and the processor field
-only goes part of the way. Over a forty-five day stretch the group served six
-processor models, and within one model two runs have measured a fifth apart on
-work that touches no repository code, because a run gets whatever share of a
+The runner does not make two runs comparable, and the processor field only goes
+part of the way. Over a forty-five day stretch a 32-core hosted runner served
+six processor models, and within one model two runs have measured a fifth apart
+on work that touches no repository code, because a run gets whatever share of a
 shared host the other tenants leave it. So every run also measures the machine,
 through the benchmarks in `dashboard/machine-calibration.bench.ts`,
 which call no repository code. The dashboard divides their geometric mean out of
@@ -156,6 +156,16 @@ nothing has written since the last read, and stays flat across the sizes;
 `one watch added` rebuilds the session's share and folds in a change of one
 key, and grows with the session's closure. The fixture's watch evaluation stays
 outside timing.
+
+`runtime/runner/test/demanders-of-roots.bench.ts` measures `demandersOfRoots()`,
+which a serving loop calls for each run of an action to find the demanding
+pairs of the action's demand roots. Its registry is shaped like a served chat
+room: a room piece with 164 demand keys and 200 message-row pieces with 36
+each, every key demanded by 8 sessions. One iteration resolves the room's roots
+once and each row's once. `recomputed` keeps nothing between calls, so each
+call walks every key under its roots, as the first calls after a change to the
+registry do; `recorded` keeps each root's pairs across iterations, as the calls
+between two changes do. Building the registry stays outside timing.
 
 `runtime/runner/test/view-producer-proof.bench.ts` measures a client's currency
 proof over 10, 14, 18, and 36 producers, where each producer reads the preceding
@@ -849,8 +859,8 @@ Four things follow from that shape:
 Ten runtimes is a large footprint, and the cost is worth knowing before adding
 a voter to it. **Measured with the loop off on a four-core container, the file
 takes 1,044 seconds and peaks at 8.73GB resident**, more than half of a default
-hosted runner's 15.6GB. The runner group this workflow uses is a larger machine
-than that one, so the share it takes there is smaller.
+hosted runner's 15.6GB. The 32-core runner this workflow uses is a larger
+machine than that one, so the share it takes there is smaller.
 
 Read that peak as a working set rather than as a requirement. A run over
 clients that hold no view completed in 3.5GB under `--max-old-space-size=512`,

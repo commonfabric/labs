@@ -723,14 +723,15 @@ one by `runtime/memory/test/v2-client-holdings.test.ts`.
 > A commit that replaces a space's ACL document with a deletion tombstone,
 > `{ "deleted": { "by": <principal> } }`, is admitted only if it satisfies
 > INV-12's shape clauses; the deletion tombstone holds nothing else and its `by`
-> is the committing principal; the space is not a Home, that is, not a space
-> whose stored list grants its own DID OWNER and that declares no kind; and the
-> stored ACL is valid and its one entry is at OWNER and is either the committing
-> principal or the principal the session's capability resolves to through a
-> proof chain. `by` names the committing principal in both cases. Once one is
-> admitted the space is deleted: every command any principal sends it, a service
-> DID's included, is refused, and no commit to it is admitted again on any write
-> path, an ACL commit included. It holds in every ACL mode, `off` included.
+> is the committing principal; if the space is a Home, that is, a space whose
+> stored list grants its own DID OWNER and that declares no kind, the committing
+> principal is the space's own DID; and the stored ACL is valid and its one
+> entry is at OWNER and is either the committing principal or the principal the
+> session's capability resolves to through a proof chain. `by` names the
+> committing principal in both cases. Once one is admitted the space is deleted:
+> every command any principal sends it, a service DID's included, is refused,
+> and no commit to it is admitted again on any write path, an ACL commit
+> included. It holds in every ACL mode, `off` included.
 
 Deleting a space ends it for everyone. It writes the space's ACL document and
 never removes it: a document `delete` of the ACL stays refused under INV-12. The
@@ -739,25 +740,31 @@ remove every other entry, one ordinary ACL commit at a time. What it adds is
 that each other member's loss of access is a commit of its own, made before the
 space is deleted, rather than a side effect of deleting it. A service DID's
 implicit OWNER does not satisfy it: the stored list has to name the principal.
-The Home clause refuses a deletion tombstone while the stored list has a Home's
-shape, since nothing could replace a Home. It turns on the space rather than on
-who commits, so it holds whether the deleting session acts as itself or through
-a chain. A Home's DID is its user's own, so its list grants its own DID OWNER,
-and it declares no kind; that is the test the server already applies when it
-resolves the `actingAs` binding, which takes a space that owns itself and
-declares no kind for a home. A self-owned space that declares a kind, such as a
-profile's space, which declares `profile`, is not a Home, and the chain clause
-below admits deleting it. A self-owned space that declares no kind is
-Home-shaped by this test, and so is never deleted; a self-owned space meant to
-be deletable declares a kind. The kind is read from the space's genesis
-receipt, which never changes once written
-([`space-kinds.md`](../../features/space-kinds.md)).
+The Home clause admits a deletion tombstone, while the stored list has a Home's
+shape, only from the space's own DID acting as itself. Nothing could replace a
+Home, since its DID is its user's identity, so the deletion is the identity's
+own act, made with its key, and is how an identity whose user is leaving takes
+its Home with it, last, after the spaces the Home records ([retiring an
+identity](../random-space-identities.md#retiring-an-identity)). A Home's DID is
+its user's own, so its list grants its own DID OWNER, and it declares no kind;
+that is the test the server already applies when it resolves the `actingAs`
+binding, which takes a space that owns itself and declares no kind for a home. A
+self-owned space that declares a kind, such as a profile's space, which declares
+`profile`, is not a Home, and the chain clause below admits deleting it. A
+self-owned space that declares no kind is Home-shaped by this test, so its
+deletion tombstone is admitted only from its own key, which a space created to
+own itself does not keep; a self-owned space meant to be deletable through a
+chain declares a kind. The kind is read from the space's genesis receipt, which
+never changes once written ([`space-kinds.md`](../../features/space-kinds.md)).
 
 What the clause guarantees is bounded by what it reads, which is the list. A
 deployment's service identity may rewrite any list, as it may repair one
-([`04-protocol.md`](04-protocol.md#451-current-pass) §4.5.1), and a Home whose
-list no longer grants its own DID OWNER is no longer Home-shaped, so the clause
-trusts a service identity not to reshape a Home's list first. A Home with no
+([`04-protocol.md`](04-protocol.md#451-current-pass) §4.5.1), and so may any
+OWNER the list names, the Home's own key among them, as may a session acting
+for that key through a chain. A Home whose list no longer grants its own DID
+OWNER is no longer Home-shaped, so whoever can replace the list can then delete
+the space as its sole member, the deletion tombstone naming them rather than
+the Home. A Home with no
 access-control document has no list to test, and the clause does not protect
 it; every Home has one before deletion is deployed
 ([the order deletion lands in](../../plans/random-space-identities.md#deleting-a-space)).
@@ -790,7 +797,7 @@ The clauses are checked after INV-12's shape clauses, in this order:
 | Clause | Rejection |
 | --- | --- |
 | the deletion tombstone holds `by` alone, naming the committing principal | `ProtocolError`: `A deletion tombstone must name the deleting principal and nothing else` |
-| the space is not a Home: its stored list does not grant its own DID OWNER, or it declares a kind | `AuthorizationError`: `A Home space cannot be deleted` |
+| the space is not a Home (its stored list does not grant its own DID OWNER, or it declares a kind), or the committing principal is its own DID | `AuthorizationError`: `A Home space is deleted only by its own identity` |
 | the stored ACL is valid, and its one entry is at OWNER and is the committing principal or the principal its capability resolves to through a proof chain | `AuthorizationError`: `Only the sole member of <space> may delete it` |
 
 The first clause constrains the document's `value`, which is the deletion
@@ -926,19 +933,19 @@ Checked by: the "a deleted space" cases of
 `runtime/memory/test/v2-server-acl.test.ts`, for the refusal of a space whose
 ACL document holds a deletion tombstone: at `session.open` in every mode; on
 each command of an open session, ahead of the command's other checks, in `off`
-and `enforce`; on an operator's direct write; on an invitation operation; on
-the foreign grant; and on a fresh commit inside the engine's write transaction,
-with an exact replay still answered. The same file's served-change cases cover
-a served change to a deleted space's access list, and
+and `enforce`; on an operator's direct write; on an invitation operation; on the
+foreign grant; and on a fresh commit inside the engine's write transaction, with
+an exact replay still answered. The same file's served-change cases cover a
+served change to a deleted space's access list, and
 `runtime/toolshed/test/space-invites.test.ts` the invitation route's
 `space-deleted`. The same "a deleted space" cases cover admitting a deletion:
 the sole OWNER's in every mode, answered before every session on the space is
-revoked as `deleted`; the deletion tombstone's shape; another member; a Home;
-a service identity; a patch in `off` mode; and an operator's direct write.
-`runtime/memory/test/v2-server-session-open-proofs.test.ts` covers the chain
-clause, and the Home clause through a chain. The clauses are decided again
-inside the transact's write transaction, which no test reaches with a member
-added in between.
+revoked as `deleted`; the deletion tombstone's shape; another member; a Home, by
+its own identity; a service identity; a patch in `off` mode; and an operator's
+direct write. `runtime/memory/test/v2-server-session-open-proofs.test.ts` covers
+the chain clause, and the refusal of a Home's deletion through a chain. The
+clauses are decided again inside the transact's write transaction, which no test
+reaches with a member added in between.
 
 ### INV-16 — Instance-naming admission
 

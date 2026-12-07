@@ -7,6 +7,7 @@ import {
   createInviteCredentials,
   INVITE_LINK_SCHEME,
   inviteCodeVerifier,
+  isInviteAddressee,
   isInviteId,
   isInviteProfileSuggestion,
   isInviteSecret,
@@ -408,6 +409,35 @@ describe("space-invites", () => {
       expect(refusal(() => parseInviteLink(scheme, { code: "short" }))).toBe(
         "invalid-request",
       );
+    });
+  });
+  describe("isInviteAddressee()", () => {
+    it("returns `true` for a principal and a profile, each a DID key", () => {
+      expect(isInviteAddressee({ principal: inviter, profile: space })).toBe(
+        true,
+      );
+    });
+    it("returns `false` for a value that is not a record", () => {
+      for (
+        const value of [null, undefined, inviter, 7, [inviter, space]]
+      ) expect(isInviteAddressee(value)).toBe(false);
+    });
+    it("returns `false` for a record missing a field or holding another", () => {
+      for (
+        const value of [
+          { principal: inviter },
+          { profile: space },
+          { principal: inviter, profile: space, name: "Sam" },
+        ]
+      ) expect(isInviteAddressee(value)).toBe(false);
+    });
+    it("returns `false` for a principal or a profile that is not a DID key", () => {
+      for (
+        const value of [
+          { principal: "*", profile: space },
+          { principal: inviter, profile: "did:web:example.com" },
+        ]
+      ) expect(isInviteAddressee(value)).toBe(false);
     });
   });
   describe("isInviteProfileSuggestion()", () => {

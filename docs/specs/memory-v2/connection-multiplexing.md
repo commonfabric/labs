@@ -329,7 +329,7 @@ it holds and can keep current. A compromised router can therefore act as every
 client connected to it, in every space those clients' keys can reach, for as
 long as they stay connected and sign renewals, and for one lease after the
 last signature it obtained. It cannot act as a key whose client has not signed
-within a lease. This exposure is accepted.
+within a lease. This exposure is an open problem.
 
 **Parsing untrusted frames.** A router on public ingress reads what any
 client sends. Expanding and parsing a frame — JSON, and the gzip member of a

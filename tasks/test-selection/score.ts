@@ -105,6 +105,12 @@ export interface Observation {
   place: NewRealTestFailurePlace;
 
   /**
+   * Whether the run's tree held uncommitted changes, so that the code it
+   * tested is not the code at `commit`.
+   */
+  dirty: boolean;
+
+  /**
    * The job that recorded it, for a continuous-integration run. One object
    * is shared by every observation its job recorded.
    */
@@ -291,6 +297,15 @@ function disagreedAt(
   }]);
 }
 
+/**
+ * What names a run: its place and, for a continuous-integration run, its
+ * job. Two copies of one run, as a batch replayed from disk or a stored
+ * context gives them, name it alike.
+ */
+function runKey({ place, ci }: SeenRun): string {
+  return JSON.stringify([place, ci?.runId, ci?.runAttempt, ci?.job]);
+}
+
 /** The run an observation was made in. */
 function runOfObservation(observation: Observation): SeenRun {
   return observation.ci === undefined
@@ -421,7 +436,7 @@ export interface PendingMainFailure {
  * of them; an aggregate carrying none was written before the stamps
  * began. It is stored under the name `catchRule`.
  */
-export const NEW_REAL_TEST_FAILURE_RULE = 5;
+export const NEW_REAL_TEST_FAILURE_RULE = 6;
 
 /** One day's new real test failures of one identity. */
 export interface NewRealTestFailureDay {
@@ -844,8 +859,8 @@ function pointOf(observation: Pick<Observation, "commit" | "seed">): string {
 /**
  * The run an observation belongs to, as the rule about crowds counts
  * one: what one source saw at one point (see `pointOf`), and for a
- * workstation, at one start. A workstation runs its uncommitted changes
- * on top of the commit it names, so two of its runs at one commit ran
+ * workstation, at one start. A workstation can run uncommitted changes on
+ * top of the commit it names, so two of its runs at one commit can run
  * two different trees. A continuous-integration run is held together by
  * its point and source alone, so its lanes, and a rerun of some of them,
  * count as one run.
@@ -867,12 +882,12 @@ function runOf(observation: Observation): string {
 export interface FoldContext {
   /**
    * The outcomes seen at one commit in one order, by identity, with the
-   * commit's day. Keyed by that point (see `pointOf`) rather than by the
-   * pair of point and identity so that the window below can drop a whole
-   * point at once, and so that a point's name is stored once instead of
-   * against every identity that ran at it. Each outcome maps to the first
-   * run that gave it, which is unknown for one a context stored before
-   * runs were kept.
+   * commit's day. Runs with uncommitted changes are left out. Keyed by
+   * that point (see `pointOf`) rather than by the pair of point and
+   * identity so that the window below can drop a whole point at once, and
+   * so that a point's name is stored once instead of against every
+   * identity that ran at it. Each outcome maps to the first run that gave
+   * it, which is unknown for one a context stored before runs were kept.
    */
   outcomesAtCommit: Map<
     string,
@@ -976,13 +991,14 @@ export function serializeContext(context: FoldContext): StoredFoldContext {
   return {
     outcomesAtCommit: [...context.outcomesAtCommit].map(([commit, seen]) => {
       const runs: SeenRun[] = [];
-      const indices = new Map<SeenRun, number>();
+      const indices = new Map<string, number>();
       const indexOf = (run: SeenRun | undefined): number => {
         if (run === undefined) return -1;
-        let index = indices.get(run);
+        const key = runKey(run);
+        let index = indices.get(key);
         if (index === undefined) {
           index = runs.push(run) - 1;
-          indices.set(run, index);
+          indices.set(key, index);
         }
         return index;
       };
@@ -1163,7 +1179,8 @@ export interface FoldOptions {
  * at what `main` last said and forwards at what it says next.
  * Observations at one commit in one order are considered together: an
  * identity that both passed and failed there disagreed with itself, which
- * is a flake observation and never a new real test failure.
+ * is a flake observation and never a new real test failure. A run with
+ * uncommitted changes takes no part in that.
  *
  * Both of those need the whole batch in view before any one observation is
  * judged, so this walks the batch more than once and the iterable has to
@@ -1284,10 +1301,11 @@ export function foldObservations(
   const crowds = context.crowds;
   const lastMainOf = new Map<string, MainOutcomes>();
   // One run object for each job, rather than one for each observation the
-  // context remembers.
-  const runs = new Map<CiJob | NewRealTestFailurePlace, SeenRun>();
+  // context remembers. A job is found by what it names, since a batch
+  // replayed from disk gives each observation its own copy of its job.
+  const runs = new Map<string, SeenRun>();
   const sharedRun = (observation: Observation): SeenRun => {
-    const job = observation.ci ?? observation.place;
+    const job = runKey(observation);
     let run = runs.get(job);
     if (run === undefined) {
       run = runOfObservation(observation);
@@ -1336,7 +1354,9 @@ export function foldObservations(
         crowd.identities.add(key);
       }
     }
-    if (!counted) continue;
+    // A run with uncommitted changes did not run the code at its commit, so
+    // what it saw is no outcome there.
+    if (!counted || observation.dirty) continue;
     const point = pointOf(observation);
     let seen = outcomesAtCommit.get(point);
     if (seen === undefined) {
@@ -1362,10 +1382,12 @@ export function foldObservations(
   }
 
   // It passed and failed at one commit in one order, with nothing between
-  // the two runs but chance.
+  // the two runs but chance. A run with uncommitted changes ran other code,
+  // so it is no part of a disagreement at its commit.
   const disagreed = (key: string, observation: Observation): boolean =>
+    !observation.dirty &&
     (outcomesAtCommit.get(pointOf(observation))?.identities.get(key)?.size ??
-      0) > 1;
+        0) > 1;
 
   // A failure the default branch was already failing is that branch's
   // breakage, counted once through the branch's own source rather than

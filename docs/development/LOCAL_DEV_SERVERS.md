@@ -63,9 +63,10 @@ with Apple silicon serves on its native runtime, the cfc-vm store gVisor's macOS
 installer writes, and does not start where that store is not set up, and any
 other Mac does not start at all; Linux serves on its native runtime too, the
 store gVisor's Linux installer writes under `~/.local/share/runsc-cfc`, and does
-not start where that store is not set up, where its default network finds no
-`pasta` (passt) or `setpriv` on `PATH` or, for a root console, no `unshare`
-(`CF_HARNESS_DOCKER_NETWORK_MODE=none` or `host` needs none of the three), or
+not start where that store is not set up, where a console that forwards host
+ports or sets `CF_HARNESS_DOCKER_NETWORK_MODE=bridge` finds no `pasta` (passt)
+or `setpriv` on `PATH` or, for a root console, no `unshare` (a console that does
+neither, `none` and `host` among them, needs none of the three), or
 where the console is not root and the host gives it no unprivileged user
 namespace (`user.max_user_namespaces` 0, `kernel.unprivileged_userns_clone` 0
 or `kernel.apparmor_restrict_unprivileged_userns` 1), which the store's
@@ -458,8 +459,9 @@ A run's sandbox is the one the harness selects.
 Mac with Apple silicon runs each run on its native runtime, from the cfc-vm
 store, Linux on its own, from the store under `~/.local/share/runsc-cfc`, the
 store's `runsc` rootless for a runner that is not root (a `runsc` named with
-`CF_HARNESS_RUNSC_BINARY` runs as it is) and `pasta` for its default network,
-with `setpriv`, and `unshare` for a root runner, and
+`CF_HARNESS_RUNSC_BINARY` runs as it is) and `pasta` for a network that
+forwards host ports or names `bridge`, with `setpriv`, and `unshare` for a root
+runner, and
 every other platform names it. The runner derives that selection as it
 starts, and where the harness would refuse its runs, any other Mac, and a Mac
 or a Linux host whose store is not set up, among them, it exits with the harness's refusal before either of its lanes, the

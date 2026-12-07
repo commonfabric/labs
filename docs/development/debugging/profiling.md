@@ -709,7 +709,7 @@ process:
   `totalBudgetEvictions`: entries given up to hold that total rather than a
   space's own bounds): per space, `entries` and `bytes` against `budgetBytes`
   and `maxEntries`, `held`, and the lifetime `hits`, `heldHits`, `misses`,
-  `evictions`, `patchReplays` and `resumes`. `held` counts the decoded
+  `evictions`, `superseded`, `patchReplays` and `resumes`. `held` counts the decoded
   revisions the engine knows a reader may still hold, cached or not
   (`Engine.heldDocuments`): a read the cache does not serve takes the held
   copy in place of decoding the revision, so sessions watching the same
@@ -718,7 +718,7 @@ process:
   A collected copy leaves `held` shortly after the collection. The occupancy
   figures (`entries`, `bytes`, `held`, and
   which spaces appear at all) are a snapshot of the moment — an exception to
-  the paragraph below, as `commitRates` is; the six counters accumulate. `hits`,
+  the paragraph below, as `commitRates` is; the seven counters accumulate. `hits`,
   `heldHits` and `misses`
   count reads of a document and nothing else, and each read that resolved to a
   stored revision lands in one of the three: `hits` for one the cache served,
@@ -730,8 +730,18 @@ process:
   rising only with
   commits. A commit misses, on the revision it has just written. The lookup of
   the revision before it, where rebuilding that document resumes, is not a read
-  of the document and moves `resumes` rather than `hits`. `evictions` climbing
-  while a corpus is being walked means its working set does not fit the budget.
+  of the document and moves `resumes` rather than `hits`. The cache does not
+  keep a document's history: caching a revision drops the older revisions of
+  the same document, and `superseded` counts those, so it climbs with commits
+  to documents that are read again and is not a sign of pressure. Two cases
+  leave an older revision cached. A read at an older seq that the cache does
+  not serve rebuilds the revision it asks for unless a reader still holds a
+  copy of it, and caches it beside
+  the newest only while it fits without evicting anything, until a newer
+  revision supersedes both. A revision heavier than `budgetBytes` is served
+  but not cached, so it supersedes nothing and the revision before it stays.
+  `evictions` counts only what the bounds drop, and climbing while a corpus is
+  being walked means its working set does not fit the budget.
   Where sessions hold that working set, the walk still decodes nothing and
   `heldHits` climbs with the evictions. Where nothing holds it, as on the
   first walk after a start, `misses` climbs instead and

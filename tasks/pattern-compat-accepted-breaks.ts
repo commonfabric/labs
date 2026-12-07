@@ -819,6 +819,7 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261129T013934Z-ib0rp4klLpMNwIxJ",
       "20261201T014356Z-fDUcArNLKV5_2TOI",
       "20261201T031844Z-R_48bRxveTrkuvYF",
+      "20261207T194315Z-oiNdtP4LDQtLj_wD",
     ],
     paths: ["argument.createdByName", "argument.comments[].authorName"],
     reason: "The legacy author-name keys are declared `string` rather than " +
@@ -2541,11 +2542,18 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's `participantEntries` and `participantPrincipals`, which
+      // `fabrichat-room-participant-outputs-break.md` records.
+      "result.$VIEWS.room.participantEntries",
+      "result.$VIEWS.room.participantPrincipals",
+      "result.participantEntries",
+      "result.participantPrincipals",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2677,10 +2685,17 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's `participantEntries` and `participantPrincipals`, which
+      // `fabrichat-room-participant-outputs-break.md` records.
+      "result.$VIEWS.room.participantEntries",
+      "result.$VIEWS.room.participantPrincipals",
+      "result.participantEntries",
+      "result.participantPrincipals",
     ],
     reason:
       "a room's answers about its reader, `canSend`, `canAdd`, `viewer` and `messageRights`, are per session, as its `#profile` wish is, so one session's answer is not another's" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
     record: "docs/history/fabrichat-room-viewer-per-session-reland.md",
   },
   {
@@ -3152,6 +3167,14 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
     record: "docs/history/pattern-catalog-get-it-entries-break.md",
   },
   {
+    pattern: "system/pattern-catalog/fake-catalog.tsx",
+    baselines: ["20261128T171420Z-E1qb6NGUIvoGAXRe"],
+    paths: ["result.page.standalone"],
+    reason:
+      "the catalog is standalone by default and a page asks for parts with `parts`, so the request no longer carries `standalone`",
+    record: "docs/history/pattern-catalog-parts-opt-in-break.md",
+  },
+  {
     // The manager's `people` lists the people its rooms hold only for a
     // session that has asked for them, as `askedPeople` does, and is declared
     // per session where it was declared per user. The proof reads that as a
@@ -3297,9 +3320,39 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "20261121T182936Z-j58c1v59ElDgijPv",
       "20261121T222045Z-KCrKrNPKmcLFjZMB",
     ],
-    paths: ["result.$VIEWS.room.roster", "result.roster"],
+    paths: [
+      "result.$VIEWS.room.roster",
+      "result.roster",
+      // The room's `participantEntries` and `participantPrincipals`, which
+      // `fabrichat-room-participant-outputs-break.md` records.
+      "result.$VIEWS.room.participantEntries",
+      "result.$VIEWS.room.participantPrincipals",
+      "result.participantEntries",
+      "result.participantPrincipals",
+    ],
     reason:
-      "the room's `roster` is optional, a link to the stored participant list, so a handler reading it reads the list as stored rather than as some runtime last derived it",
+      "the room's `roster` is optional, a link to the stored participant list, so a handler reading it reads the list as stored rather than as some runtime last derived it" +
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
     record: "docs/history/fabrichat-room-roster-stored-break.md",
+  },
+  {
+    // A room offers its members only as `members`: `participantEntries` and
+    // `participantPrincipals`, which held the same members in other shapes,
+    // are gone. The proof reads that as existing result fields that were
+    // removed. These are the baselines no other entry names.
+    pattern: "system/fabrichat/room.tsx",
+    baselines: [
+      "20261122T211025Z-SKc99Uko2TEICZOL",
+      "20261122T212043Z-AHnMdkgn_9BON3Xh",
+    ],
+    paths: [
+      "result.$VIEWS.room.participantEntries",
+      "result.$VIEWS.room.participantPrincipals",
+      "result.participantEntries",
+      "result.participantPrincipals",
+    ],
+    reason:
+      "a room offers its members only as `members`, so `participantEntries` and `participantPrincipals`, derived from it in other shapes, are gone",
+    record: "docs/history/fabrichat-room-participant-outputs-break.md",
   },
 ];

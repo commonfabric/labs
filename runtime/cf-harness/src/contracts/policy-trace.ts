@@ -35,6 +35,7 @@ export type HarnessPolicyDecisionReasonCode =
   | "structured_result_return"
   | "subagent_profile_allowed"
   | "subagent_profile_not_allowed"
+  | "subagent_profile_read_only"
   | "invalid_tool_call"
   | HarnessReleaseDecisionReasonCode;
 

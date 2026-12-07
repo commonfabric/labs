@@ -526,7 +526,7 @@ dials.
   `computed:` cells, stream entry documents and compilation-cache documents
   from the writer-fit refusal at every rung; the meta seam's residual, a
   runtime write of label-derived data arriving unlabeled, is `SC-55`'s
-  accepted residual, and for the others a declaration that reaches such a
+  open residual, and for the others a declaration that reaches such a
   document stays a read floor and stops being a write ceiling, as the same
   section states.
 - A served run is measured as any run is: its whole join fits a target by
@@ -1266,3 +1266,141 @@ procedure's step 4. Its two deciding sites, the recording in
   reads it re-stamps the importer's compiled record, which the next load
   erases again; a setup of the importer still commits, since it reads source
   records only.
+
+## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+
+A run of the harness may browse through a trusted browser host's sessions, as
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
+specification has no text for this arrangement: §13.13.19 is
+commonfabric/specs#113, open and unruled, and the implementation follows its head
+`2e61a4da`. The arrangement admits more in the agents' observing the person's account data
+and released values and in the main agent's acting. It is on wherever a job's
+browser host declares that it keeps sessions and the command host names the
+person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+
+Where the implementation departs from that text:
+
+- None of its evidence atoms but `ReleaseDecided` and `AnswerReleased` is minted.
+  The code enforces each guard directly, and the run's receipts record each
+  verdict, with the digests of the proposal and the action it judged.
+- The consent checker judges the whole set of the run's intents and standing
+  grants, and the receipt names no one of them.
+- Whether a node reference names an element of the current document, in a frame on
+  the bound site, is learned from the host's description of it, after consent
+  rather than in the first step. A refusal there delivers nothing.
+- A standing grant is the command host's to vouch for. The harness does not see
+  one withdrawn while its job runs; a job withdrawn stops at once.
+- An input that enters a value into a field of a form with a card field is
+  judged by the elevated checkers, and leaves the session holding account data.
+  Step 3 of §13.13.19.9 of the head has code refuse it. The browser host
+  refuses a value entered into a password field (`owner-only-field`), but
+  neither the harness nor the host refuses one entered into a card form's
+  fields. This admits more than the head. It is an open problem, which adding
+  the refusal resolves.
+- The sources a search reads are the command host's to keep to the person's own.
+  A hit with a clause that is neither the person's nor a caveat joins that clause
+  to the label of the answer, which no agent's ceiling may then admit.
+- The label of a job's result is kept with the job's report, not with the result.
+  The receipts and turn texts of a job, which are the person's record of it, carry
+  no label.
+- The record of a browsing scope outlives the want it belongs to. The runner bounds the
+  length of each record and how many it keeps, and drops a record beyond either
+  bound. A later job's list of sessions then lacks the
+  label of the openings and closings before that, and of what filled the record.
+
+`agent-browsing-sessions.md`, "Where the code departs from the CFC
+specification", lists those and the departures of the components outside this
+repository.
+
+## 13. A display region that declares an audience (§8.10.6, pending)
+
+§8.10.6 gives a display sink one audience, the acting user, and a ceiling the
+consumed labels have to fit after exchange-rule evaluation. It has no display
+region that declares an audience of its own and admits only a stored value no
+one outside it can read.
+
+**What the runtime does.** Inside a Shelf (`cf-shelf`, or an element carrying
+`shelfMark`) the render worker fits, before the exchange rules and the ceiling,
+each payload read behind a value against the viewer's `User` atoms:
+`audienceRefusal()` in `runtime/html/src/worker/display-fit.ts`, over the reads
+`collectConsumedLabel()` reports in `payloadReads()`
+(`runtime/runner/src/cfc/prepare.ts`).
+[`cfc-render-boundary-composition.md`](cfc-render-boundary-composition.md),
+"Shelf audience", states the fit, the four kinds of read it leaves out, and
+how it treats a view's own markup.
+
+**Direction.** It refuses more than the pinned text and admits nothing the
+pinned text refuses: the ceiling fit of §8.10.6 runs after it, unchanged, and a
+display with no Shelf decides as before. It reads labels the render already
+reads and persists nothing. The one `SPEC-PENDING` marker, at the fit, stands
+for the whole of the rule: the fit, the reads `payloadReads()` leaves out, and
+the markup admission. Each of those can make a Shelf show more than a stricter
+reading would, and none can make any display show what the ceiling refuses.
+It runs at the `enforce-strict` default, as step 4 of the correspondence
+procedure allows for a fail-closed rule.
+
+**What the fit does not establish.**
+
+- View-shaped content in a document that no stored entry labels is admitted
+  as markup. A pattern that copies an unlabeled value into a view node shows
+  it inside a Shelf, and so does anyone who writes a view node into an
+  unlabeled document a Shelf shows. With `cfcFlowLabels` below `persist`, a
+  computation over labeled data stores no label on the view node it returns,
+  and that copy is admitted too. This is an open problem, and the markup rule
+  is proposed until it is decided.
+- The fit is over the stored value shown. A value made from a private input
+  and a shared one is stored under the private input's clause and fits.
+- The fit is over the display alone: it says nothing of a value's other routes
+  out, which the sink ceilings and the store's read rules decide.
+- The audience is read from the root ceiling. A host that configures no
+  ceiling gets a Shelf that shows only markup.
+
+## 14. Web fetches in runs that do not browse (§13.14, after the pin)
+
+The harness's `web_fetch` tool fetches one public HTTP(S) address on the host,
+with no cookies or credentials, refusing local, private and reserved addresses
+at every redirect. commonfabric/specs#120 ruled on it (§13.14, rows WF1 to
+WF5, and §4.1.2, §5.6, §8.10.5, §15 and §18.3.4) after the snapshot's pin, so
+the pinned text does not hold the ruling. The implementation follows it
+(`runtime/cf-harness/src/cfc-web-fetch.ts`):
+
+- Every result the model is shown, whether text, a saved picture or an error,
+  enters the run's model context with `Caveat(prompt-injection-risk-unscreened)`
+  and `Caveat(prompt-influence)`, each sourced to the web page at every origin
+  the fetch asked, and with no `Origin` clause (WF1). Where the run's read
+  ceiling and observation policy do not admit those caveats, the tool fetches
+  nothing, and a result whose label they do not admit is withheld.
+- A call with `savePicture: true` is a write, refused to a read-only subagent
+  profile such as `web_fetch`. It saves a PNG, JPEG, GIF or WebP reply in the
+  workspace through the sandbox, with the same caveats as the label of the
+  bytes written and of the file's name, and the run's model-context label on
+  both (WF2). The sandbox keeps those labels only where it runs under a CFC
+  policy.
+- The run writes the URL-fetch `ExternalIngest` (WF3) and the
+  `NetworkProvenance` of the address that answered last, with the file's label
+  joined to all its model had read, to the record a host asks for with
+  `--web-fetch-record`. A host is to attach both to a stored copy only when
+  the copy's bytes have that digest and the record is of the same run (WF4);
+  CFS's storing service is to do so, and does not yet.
+
+Where this departs from specs#120, in which direction:
+
+- §8.10.5 now requires evidence whose source is a web page to carry a
+  `valueRef` matching the current value, and to authorize nothing otherwise.
+  The standard profile's discharge rules (`runtime/runner/src/cfc/standard-profile.ts`)
+  match disclosure, disclaimer and assessment evidence on its source and sink
+  alone, so evidence for one value of an origin, or of a site in a browser
+  session, would discharge the caveats of every value from it: an under-taint.
+- `NetworkProvenance` carries no `codeHash`, which the ruling makes optional.
+
+Where this departs from the pinned text, which predates the ruling:
+
+- §5.6.1 and the ruled D1 of `13-11-decisions.md` give every fetched value
+  `Origin{uri, fetchedAt}`; no `web_fetch` result carries it: an under-taint.
+- §5.6.1 gives the caveats only to free-form text, sourced to a reference;
+  every `web_fetch` result carries them, sourced to a web page: an over-taint
+  in what is labeled, and an under-taint in how narrowly evidence binds.
+- §15 lists two shapes of `ExternalIngest`; `kind: "url-fetch"` is a third.
+  It is stored nowhere here, so it grants nothing.
+- The address a model asks for is itself a channel out of the run, as it is
+  for every `web_fetch`; specs#120 records it as an open problem (§14.3.11).

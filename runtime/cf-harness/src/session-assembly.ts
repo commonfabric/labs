@@ -135,6 +135,8 @@ export interface HarnessSessionConfig {
   sandboxRunscSetpriv?: string;
   /** The host ports a container under pasta reaches, and the only ones. */
   sandboxRunscForwardedHostPorts?: readonly number[];
+  /** Whether a container on the `sandbox` network reaches the internet. */
+  sandboxRunscInternet?: boolean;
 
   /** How the sandbox runtime was selected, as the run records it. */
   sandboxRuntimeChoice?: SandboxRuntimeChoice;
@@ -182,6 +184,9 @@ export interface HarnessSessionConfig {
 
   /** Explicit host-owned endpoint for the commands the host offers. */
   loomCommands?: HarnessLoomCommandsConfig;
+
+  /** Where the run records the pictures `web_fetch` saves, if anywhere. */
+  webFetchRecordPath?: string;
 
   patternIndex?: HarnessPatternIndexConfig;
   skillsSh?: HarnessSkillsShConfig;
@@ -367,6 +372,9 @@ export const harnessSessionEngineOptions = (
         sandboxRunscForwardedHostPorts: config.sandboxRunscForwardedHostPorts,
       }
       : {}),
+    ...(config.sandboxRunscInternet === true
+      ? { sandboxRunscInternet: true }
+      : {}),
     ...(config.sandboxRuntimeChoice !== undefined
       ? { sandboxRuntimeChoice: config.sandboxRuntimeChoice }
       : {}),
@@ -409,6 +417,9 @@ export const harnessSessionEngineOptions = (
       : {}),
     ...(config.loomCommands !== undefined
       ? { loomCommands: config.loomCommands }
+      : {}),
+    ...(config.webFetchRecordPath !== undefined
+      ? { webFetchRecordPath: config.webFetchRecordPath }
       : {}),
     ...(config.patternIndex !== undefined
       ? { patternIndex: config.patternIndex }

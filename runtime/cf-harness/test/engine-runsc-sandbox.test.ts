@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { decodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { join } from "@std/path";
 
 import { CfHarnessEngine } from "../src/engine.ts";
@@ -14,11 +14,13 @@ import type {
 } from "../src/sandbox/types.ts";
 import { test } from "@commonfabric/test-support/test";
 
+/** A runner that records each call and answers it with `stdout`. */
 class RecordingRunner implements ProcessRunner {
   readonly calls: ProcessRunRequest[] = [];
+  constructor(readonly stdout = "") {}
   run(request: ProcessRunRequest): Promise<ProcessRunResult> {
     this.calls.push(request);
-    return Promise.resolve({ stdout: "", stderr: "", exitCode: 0 });
+    return Promise.resolve({ stdout: this.stdout, stderr: "", exitCode: 0 });
   }
 }
 
@@ -31,6 +33,7 @@ test("CfHarnessEngine builds the runsc sandbox when asked", () => {
     sandboxRootfs: "/images/kitchensink",
     sandboxCfcPolicy: "/policy.json",
     sandboxRunscNetworkMode: "sandbox",
+    sandboxPlatform: "linux",
     processRunner: new RecordingRunner(),
   });
   const description = engine.sandbox.describe();
@@ -38,6 +41,37 @@ test("CfHarnessEngine builds the runsc sandbox when asked", () => {
   assertEquals(description.sessions, true);
   assertEquals(description.cfc?.image, "/images/kitchensink");
   assertEquals(engine.workspaceHostPath, "/host/project");
+});
+
+test("CfHarnessEngine gives its runsc sandbox under pasta the host ports it forwards, and a route to the internet only where it is granted", async () => {
+  const pastaFlags = async (internet: boolean) => {
+    const runner = new RecordingRunner();
+    const engine = new CfHarnessEngine({
+      runId: "run-1",
+      workspaceHostPath: "/host/project",
+      sandboxRuntimeKind: "runsc",
+      sandboxRunscBinary: "/opt/runsc",
+      sandboxRootfs: "/images/kitchensink",
+      sandboxRunscNetworkMode: "sandbox",
+      sandboxRunscNetworkHelper: "/usr/bin/pasta",
+      sandboxRunscSetpriv: "/usr/bin/setpriv",
+      sandboxRunscForwardedHostPorts: [8000],
+      ...(internet ? { sandboxRunscInternet: true } : {}),
+      sandboxPlatform: "linux",
+      processRunner: runner,
+    });
+    await engine.sandbox.runShell({ command: "true" });
+    const [call] = runner.calls;
+    assertEquals(call.command, "/usr/bin/pasta");
+    return call.args.slice(0, call.args.indexOf("--"));
+  };
+
+  const granted = await pastaFlags(true);
+  assertEquals(granted[granted.indexOf("-T") + 1], "8000");
+  assertEquals(granted.includes("--config-net"), true);
+  const ungranted = await pastaFlags(false);
+  assertEquals(ungranted[ungranted.indexOf("-T") + 1], "8000");
+  assertEquals(ungranted.includes("--config-net"), false);
 });
 
 test("CfHarnessEngine refuses the runsc sandbox without a workspace", () => {
@@ -328,7 +362,8 @@ test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mo
         sandboxPath: "/file-cabinet",
         readOnly: true,
       }],
-      processRunner: new RecordingRunner(),
+      // The container prints the image, as `view_image` asks it to.
+      processRunner: new RecordingRunner(encodeBase64(ONE_PIXEL_PNG)),
     });
     try {
       const viewed = await engine.invokeBuiltinTool("view_image", {
@@ -344,6 +379,83 @@ test("CfHarnessEngine resolves a host-backed path through the runsc runtime's mo
       assertEquals(output.path, "/file-cabinet/pixel.png");
       assertEquals(output.mediaType, "image/png");
       assertEquals(output.bytes, ONE_PIXEL_PNG.length);
+    } finally {
+      await engine.completeRun("assistant_completed");
+    }
+  } finally {
+    await Deno.remove(workspace, { recursive: true });
+    await Deno.remove(cabinet, { recursive: true });
+  }
+});
+
+test("CfHarnessEngine's file tools refuse a path a host mount hides, and start no container for it", async () => {
+  // The host-backed mapping (view_image) and the tools that run a shell in
+  // the sandbox (read_file, write_file, edit_file) resolve the path first; a
+  // hidden one is refused there, before a host path or a container exists.
+  const workspace = await Deno.makeTempDir({ prefix: "cf-runsc-workspace-" });
+  const cabinet = await Deno.makeTempDir({ prefix: "cf-runsc-cabinet-" });
+  try {
+    await Deno.mkdir(join(cabinet, ".git"));
+    await Deno.writeFile(join(cabinet, ".git", "pixel.png"), ONE_PIXEL_PNG);
+    await Deno.writeTextFile(join(cabinet, ".git", "config"), "[core]\n");
+    const runner = new RecordingRunner();
+    const engine = new CfHarnessEngine({
+      runId: "run-hidden-mount-paths",
+      workspaceHostPath: workspace,
+      sandboxRuntimeKind: "runsc",
+      sandboxRunscBinary: "/opt/runsc",
+      sandboxRootfs: "/images/kitchensink",
+      cfcEnforcementMode: "observe",
+      additionalMounts: [{
+        kind: "host-bind",
+        name: "cabinet",
+        hostPath: cabinet,
+        sandboxPath: "/file-cabinet",
+        readOnly: false,
+        hidden: [".git"],
+      }],
+      processRunner: runner,
+    });
+    try {
+      const config = "/file-cabinet/.git/config";
+      const calls = {
+        view_image: () =>
+          engine.invokeBuiltinTool("view_image", {
+            path: "/file-cabinet/.git/pixel.png",
+          }),
+        read_file: () =>
+          engine.invokeBuiltinTool("read_file", { path: config }),
+        write_file: () =>
+          engine.invokeBuiltinTool("write_file", {
+            path: config,
+            content: "[core]\n\tfsmonitor = touch /tmp/owned\n",
+          }),
+        edit_file: () =>
+          engine.invokeBuiltinTool("edit_file", {
+            path: config,
+            edits: [{
+              oldText: "[core]",
+              newText: "[core]\n\tfsmonitor = touch /tmp/owned",
+            }],
+          }),
+      };
+      // The run's capability probe starts a container of its own, once.
+      await engine.ensureDiagnosticsInitialized();
+      const probes = runscRunCommandLines(runner).length;
+      for (const [tool, call] of Object.entries(calls)) {
+        const { output } = await call();
+        const detail = "error" in output ? output.error?.detail : undefined;
+        assertEquals(
+          detail?.includes("path is hidden from the sandbox"),
+          true,
+          `${tool}: ${JSON.stringify(output)}`,
+        );
+      }
+      assertEquals(runscRunCommandLines(runner).length, probes);
+      assertEquals(
+        await Deno.readTextFile(join(cabinet, ".git", "config")),
+        "[core]\n",
+      );
     } finally {
       await engine.completeRun("assistant_completed");
     }

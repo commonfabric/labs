@@ -25,6 +25,9 @@ export interface AppStateConfig {
 
   /** Whether the panel listing the viewed space's history is open. */
   showHistoryView?: boolean;
+
+  /** Whether the panel listing the viewed space's people is open. */
+  showPeopleView?: boolean;
 }
 
 export type AppStateConfigKey = keyof AppStateConfig;
@@ -41,6 +44,7 @@ export function isAppStateConfigKey(
     case "showDebuggerView":
     case "showSidebar":
     case "showHistoryView":
+    case "showPeopleView":
       return true;
   }
   return false;

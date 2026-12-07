@@ -322,7 +322,7 @@ describe("loom-retrieval", () => {
       expect(call.command).toBe("/trusted/loom");
       expect(call.args).toEqual(["search", "donuts", "--json"]);
       expect(call.clearEnv).toBe(true);
-      expect(call.stdinText).toBeUndefined();
+      expect(call.stdin).toBeUndefined();
       expect(call.env?.LOOM_PAGE_RPC_QUEUE).toBe("/trusted/queue");
       expect(call.env?.LOOM_SEARCH_BROKER_QUEUE).toBe("/trusted/queue");
       expect(call.env?.LOOM_INSTANCE_DIR).toBeUndefined();

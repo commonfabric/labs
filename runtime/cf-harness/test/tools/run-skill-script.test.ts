@@ -58,13 +58,20 @@ const sha256 = async (content: Uint8Array): Promise<string> => {
 
 class RecordingSandbox implements SandboxRuntime {
   readonly calls: SandboxCommandRequest[] = [];
+  readonly #description: SandboxRuntimeDescription;
 
-  describe(): SandboxRuntimeDescription {
-    return {
+  constructor(
+    description: SandboxRuntimeDescription = {
       kind: "runsc-cfc",
       defaultWorkingDirectory: "/workspace",
       cfc: { runtimeRequested: true, workspaceMountPath: "/workspace" },
-    };
+    },
+  ) {
+    this.#description = description;
+  }
+
+  describe(): SandboxRuntimeDescription {
+    return this.#description;
   }
 
   resolvePath(path: string, cwd = "/workspace"): string {
@@ -227,6 +234,7 @@ describe("run-skill-script", () => {
     browserAccess?: HarnessBrowserAccessLease;
     workspaceHostPath?: string;
     artifactRootHostPath?: string;
+    sealedSandboxRuntime?: () => SandboxRuntime;
   }
 
   const createContext = (options: ContextOptions = {}): HarnessToolContext => {
@@ -247,6 +255,7 @@ describe("run-skill-script", () => {
       skillScriptExecutionTarget: options.skillScriptExecutionTarget ??
         "sandbox",
       browserAccess: options.browserAccess,
+      sealedSandboxRuntime: options.sealedSandboxRuntime,
       currentDir: "/workspace",
       sandbox,
       hostProcessRunner: options.hostProcessRunner ??
@@ -542,7 +551,7 @@ describe("run-skill-script", () => {
         const output = await run({ path: "scripts/a.ts", args: ["x"] });
 
         expect(output.argv).toEqual(["deno", "run", "-", "x"]);
-        expect(sandbox.calls[0]?.stdinText).toBe("console.log(1);\n");
+        expect(sandbox.calls[0]?.stdin).toBe("console.log(1);\n");
       });
 
       it("runs a script with no permission flags when its shebang does not run Deno", async () => {
@@ -642,7 +651,7 @@ describe("run-skill-script", () => {
 
         expect(output.error).toBeUndefined();
         expect(output.status).toBe("executed");
-        expect(sandbox.calls[0]?.stdinText).toBe(source);
+        expect(sandbox.calls[0]?.stdin).toBe(source);
       });
 
       it("runs a script whose only import is inside a block comment left open", async () => {
@@ -663,7 +672,7 @@ describe("run-skill-script", () => {
 
         expect(output.runtime).toBe("shebang");
         expect(output.argv).toEqual(["bash", "-s", "--", "one"]);
-        expect(sandbox.calls[0]?.stdinText).toBe(source);
+        expect(sandbox.calls[0]?.stdin).toBe(source);
       });
 
       it("returns `unsupported_runtime` for interpreters other than a bare Bash", async () => {
@@ -760,6 +769,39 @@ describe("run-skill-script", () => {
 
         expect(output.error).toBeUndefined();
         expect(output.status).toBe("executed");
+      });
+    });
+
+    describe("sealed runs", () => {
+      const sealedOn = (kind: SandboxRuntimeDescription["kind"]) =>
+        new RecordingSandbox({
+          kind,
+          defaultWorkingDirectory: "/workspace",
+          cfc: { runtimeRequested: true, networkMode: "none" },
+        });
+
+      it("returns `permission_denied` for a call on a sealed runtime of another kind, and runs it on a sealed runsc runtime", async () => {
+        await addDenoScript("scripts/a.ts", "console.log(1);\n");
+        const docker = sealedOn("docker-runsc-cfc");
+        const refused = await refusal({ path: "scripts/a.ts" }, {
+          sealedSandboxRuntime: () => docker,
+        });
+        expect(refused.error).toEqual({
+          code: "permission_denied",
+          message:
+            'a sealed skill-script run needs a runsc runtime, and its runtime is "docker-runsc-cfc"',
+        });
+        expect(docker.calls).toEqual([]);
+
+        const sealed = sealedOn("runsc-cfc");
+        const output = await run({ path: "scripts/a.ts" }, {
+          sealedSandboxRuntime: () => sealed,
+        });
+        expect(output.status).toBe("executed");
+        expect(sealed.calls.map((call) => call.stdin)).toEqual([
+          "console.log(1);\n",
+        ]);
+        expect(sandbox.calls).toEqual([]);
       });
     });
 

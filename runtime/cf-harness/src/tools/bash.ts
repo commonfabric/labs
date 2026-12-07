@@ -7,11 +7,6 @@ import type {
 } from "@commonfabric/runner/cfc";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import {
-  BASH_COMMAND_DENIED_EXIT_CODE,
-  BASH_COMMAND_DENIED_PREFIX,
-  validateBashCurlCommand,
-} from "./bash-curl-policy.ts";
-import {
   commandWithFinalWorkingDirectoryMarker,
   cwdMarkerForOutput,
   extractFinalWorkingDirectory,
@@ -29,9 +24,9 @@ import { escapeForOperatorLog } from "../operator-log.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 
 // Two RECOVERABLE tool errors the model itself can fix: it passed a `cwd`
-// outside the sandbox, or its command overran the time budget. Like the
-// curl-denied branch below, bash surfaces each as an ordinary failed
-// BashToolOutput the model reacts to on its next turn — it does NOT throw.
+// outside the sandbox, or its command overran the time budget. Bash surfaces
+// each as an ordinary failed BashToolOutput the model reacts to on its next
+// turn — it does NOT throw.
 // A throw here would propagate through `CfHarnessEngine.invokeBuiltinTool`,
 // which records it as a failure, to the prompt loop, which fails the whole
 // run on it — killing an agent for a mistake it could simply correct. This
@@ -313,19 +308,6 @@ export const bashTool: HarnessToolDefinition<BashToolInput, BashToolOutput> = {
         stderr: `${BASH_CWD_OUTSIDE_SANDBOX_PREFIX}: ${input.cwd ?? ""}`,
         exitCode: BASH_CWD_OUTSIDE_SANDBOX_EXIT_CODE,
         cwd: context.currentDir,
-      };
-    }
-    const curlPolicy = validateBashCurlCommand(input.command);
-    if (!curlPolicy.allowed) {
-      context.setCurrentDir(commandCwd);
-      return {
-        outputId,
-        stdout: "",
-        stderr: `${BASH_COMMAND_DENIED_PREFIX}: ${
-          curlPolicy.reason ?? "curl is not allowed"
-        }`,
-        exitCode: BASH_COMMAND_DENIED_EXIT_CODE,
-        cwd: commandCwd,
       };
     }
     // The tool's own refusals over `session`, made from the input and the

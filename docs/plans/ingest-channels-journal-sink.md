@@ -16,7 +16,7 @@ the split-mint seam this stands on.
 An outside source with no runtime of its own — a phone location beacon, a GitHub webhook, an OAuth refresh, a wearable, an inbound-mail gateway — needs to durably deposit data into your fabric while your laptop is closed. Today every version of this is half-built and inconsistent:
 
 - **Webhooks** take the POST but `sendToStream`-**dispatch** it (a transient event; `cell.ts:1235` queues a scheduler event and notifies in-memory listeners — it never persists a readable history). Consumers that want the *history* of what arrived have nothing to read.
-- **OAuth and Plaid** each hand-rolled a durable write, now unified onto `custodyIngest` — but by direct library calls, not a general inbound endpoint.
+- **OAuth** writes through `custodyIngest` — but by direct library calls, not a general inbound endpoint.
 - **Nothing** that arrives over any of these paths is marked as having come from outside — once it lands it is indistinguishable from data your own patterns wrote.
 
 The forcing case is the **ambient-context location beacon**: the phone posts location points over HTTP because it has no runtime, and an agent reading your data must be able to tell "a third party sent this over the phone" apart from "I computed this myself." But the *need* is general — it is "durably ingest a sequence of externally-sourced records, with attached provenance, addressable by consumers as an accumulated log."
@@ -99,8 +99,8 @@ Provenance at rest is the runtime-minted `ExternalIngest` mark — stronger and 
 
 - **Blast radius is the registered target.** A channel's bearer token can only write within its registered base cell + space (plus a validated leaf under it) — the same blast radius as a webhook today.
 - **The mark cannot be forged.** The payload is written under the ordinary member identity and gated (`gateRuntimeMintedIntegrity` strips any smuggled `ExternalIngest`); the trusted mark comes only from the runtime's builtin mint step. Sandboxed pattern code cannot mint it.
-- **~~Open gap~~ — confused-deputy on create. CLOSED.** Creation was unauthed with a self-asserted `createdBy`, inherited from webhooks. Harmless-ish for a `stream` webhook; **not** acceptable for a `journal` sink, which writes *provenance-marked* data into a caller-named user space — anyone reaching create could register a channel targeting *another* user's space and get legitimately-minted marks written there. `journal`-sink creation now requires a verified caller principal plus an explicit `OWNER` grant for that DID on the target space's ACL; see decision 2 below and [self-serve-ingest-channels.md](../features/self-serve-ingest-channels.md). The `stream` sink still creates through the webhook route and inherits the old behavior.
-- **Honest limit.** The toolshed runtime is `as: identity` and sees plaintext; the split-mint protects the *mark*, not the *bytes*. Estuary now holds and appends over plaintext record data as an operator-trusted process; a signer-key compromise is a cross-user breach + the ability to write marked fabricated records. Document in the custody/data-flow docs; treat the signer key as high-value.
+- **~~Open gap~~ — confused-deputy on create. CLOSED.** Creation was unauthed with a self-asserted `createdBy`, inherited from webhooks. Harmless-ish for a `stream` webhook; **not** acceptable for a `journal` sink, which writes *provenance-marked* data into a caller-named user space — anyone reaching create could register a channel targeting *another* user's space and get legitimately-minted marks written there. `journal`-sink creation now requires a verified caller principal plus an explicit `OWNER` grant for that DID on the target space's ACL; see decision 2 below and [self-serve-ingest-channels.md](../features/self-serve-ingest-channels.md). The `stream` sink creates through the webhook route, which requires a verified caller with a write grant on the target space.
+- **Open problem.** The toolshed runtime is `as: identity` and sees plaintext; the split-mint protects the *mark*, not the *bytes*. Estuary now holds and appends over plaintext record data as an operator-trusted process; a signer-key compromise is a cross-user breach + the ability to write marked fabricated records. Document in the custody/data-flow docs; treat the signer key as high-value.
 
 ## The cross-space commit gate (blocker A) — resolved: buildable now, latent dependency later
 
@@ -151,7 +151,6 @@ The seam requires these changes on loom's side (Workstream A/D-read):
 ## Out of scope
 
 - Per-service identities / owner-granted, revocable access (the deferred grant/delegation work).
-- Ingest where the runtime never sees the raw bytes (Estuary is operator-trusted v1).
 - Per-record (vs per-POST) provenance attestation — would need `custodyIngest.append` (N marks); a future fork.
 - Retention/GC of old journal partitions (a future generic trail-management concern).
 - **Intra-partition size cap.** `appendToJournal` appends with no per-partition ceiling, so the list of records one partition holds grows unbounded within per-POST limits. Confined to the token holder's own space and bounded in practice by per-day partitioning (one UTC day of genuine traffic); a cheap element-count backstop is a tracked follow-up, not v1.

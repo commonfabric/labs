@@ -112,6 +112,7 @@ export const childSandboxOptions = (
   sandboxRunscUnshare?: string;
   sandboxRunscSetpriv?: string;
   sandboxRunscForwardedHostPorts?: readonly number[];
+  sandboxRunscInternet?: boolean;
   additionalMounts?: readonly SandboxAdditionalMountConfig[];
 } => {
   if (parent.ownedRunscSandboxConfig === undefined) {
@@ -156,6 +157,7 @@ export const childSandboxOptions = (
     ...(runsc.forwardedHostPorts !== undefined
       ? { sandboxRunscForwardedHostPorts: runsc.forwardedHostPorts }
       : {}),
+    ...(runsc.internet === true ? { sandboxRunscInternet: true } : {}),
     additionalMounts: mounts,
   };
 };

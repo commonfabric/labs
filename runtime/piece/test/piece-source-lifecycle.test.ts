@@ -438,6 +438,28 @@ describe("piece source lifecycle", () => {
     expect(revisionSource.dataFiles).toEqual(["/data/cities.json"]);
   });
 
+  it("says which of a piece's source files are further entries, such as its tests", async () => {
+    const piece = await pieces.create({
+      main: "/main.tsx",
+      files: [
+        ...versionProgram("rooted").files,
+        {
+          name: "/main.test.tsx",
+          contents: "import main from './main.tsx';\nexport default main;\n",
+        },
+      ],
+      sourceRoots: ["/main.test.tsx"],
+    }, { input: {} });
+    const sourceState = await readPieceSourceState(runtime, piece.getCell());
+    expect(sourceState.sourceRoots).toEqual(["/main.test.tsx"]);
+    const revisionSource = await readPieceSourceRevision(
+      runtime,
+      piece.getCell(),
+      sourceState.history[0].revisionId,
+    );
+    expect(revisionSource.sourceRoots).toEqual(["/main.test.tsx"]);
+  });
+
   it("rejects malformed actions and actions that do not apply", async () => {
     const piece = await pieces.create(versionProgram("current"), { input: {} });
     const state = await readPieceSourceState(runtime, piece.getCell());

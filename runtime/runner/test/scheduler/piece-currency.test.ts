@@ -113,7 +113,7 @@ describe("piece-currency", () => {
     >;
     attributed?: Read["id"][];
     foreignWrite?: Read["id"];
-  } = {}) => {
+  } = {}, paths: "full" | "store" = "full") => {
     const instances = options.instances ?? [];
     const nodes = new NodeRegistry();
     registry = nodes;
@@ -234,7 +234,7 @@ describe("piece-currency", () => {
       ),
       sourceSeqOf: ({ id }) => options.sourceSeqs?.[id],
     };
-    return snapshotPieceCurrency(state, SPACE, PIECE)!;
+    return snapshotPieceCurrency(state, SPACE, PIECE, paths)!;
   };
 
   /**
@@ -577,6 +577,25 @@ describe("piece-currency", () => {
             },
           },
         ]);
+      });
+
+      it("collects only the index depth for a store snapshot, including inherited and shallow root reads", () => {
+        const taken = snapshotOf({
+          reads: [
+            { id: "of:shared", path: ["value", "a"] },
+            { id: "of:shared", path: ["value", "b"] },
+            { id: "of:shared", path: [], shallow: true },
+          ],
+          unattributed: [{
+            writes: "of:shared",
+            reads: [{ id: "of:source", path: ["", "child"], shallow: true }],
+          }],
+        }, "store");
+        expect(sliceOf(taken, "space")?.reads.map(({ paths }) => paths))
+          .toEqual([
+            { deep: [["value"]], shallow: [[]] },
+            { deep: [], shallow: [[""]] },
+          ]);
       });
 
       it("takes over what a writer that names no piece read through a second such writer", () => {

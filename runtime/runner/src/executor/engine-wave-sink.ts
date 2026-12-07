@@ -51,8 +51,8 @@ import type { Engine, SessionOverwrite } from "@commonfabric/memory/v2/engine";
 import {
   applyCommit,
   applyWaveCommit,
+  createHandlerReadCheck,
   DerivedAclDocumentWriteError,
-  findHandlerStaleReadSeq,
   hasIntrusionSince,
   readState,
   RowLabelCommitError,
@@ -489,15 +489,9 @@ export class EngineWaveCommitSink implements WaveCommitSink {
   ): Promise<ReadonlyArray<{ read: WaveReadQuery; seq: number }>> {
     const engine = this.#engineFor(space);
     const stale: Array<{ read: WaveReadQuery; seq: number }> = [];
-    const heads = new Map<string, number>();
+    const checkRead = createHandlerReadCheck(engine, holder);
     for (const read of reads) {
-      const seq = findHandlerStaleReadSeq(
-        engine,
-        read,
-        holder,
-        undefined,
-        heads,
-      );
+      const seq = checkRead(read);
       if (seq !== null) stale.push({ read, seq });
     }
     return Promise.resolve(stale);

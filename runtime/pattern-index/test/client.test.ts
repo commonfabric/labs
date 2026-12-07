@@ -960,6 +960,17 @@ describe("PatternIndexClient", () => {
         body: { did: "did:key:z6Mk" },
       },
       { fn: "whoami", call: (c) => c.whoami(), body: {} },
+      { fn: "listEmailAccess", call: (c) => c.listEmailAccess(), body: {} },
+      {
+        fn: "listEmailAccess",
+        call: (c) => c.listEmailAccess({ status: "allowed" }),
+        body: { status: "allowed" },
+      },
+      {
+        fn: "decideEmail",
+        call: (c) => c.decideEmail({ email: "a@example.com", allow: true }),
+        body: { email: "a@example.com", allow: true },
+      },
       {
         fn: "setPatternHidden",
         call: (c) =>

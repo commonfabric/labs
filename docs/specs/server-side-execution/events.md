@@ -218,6 +218,21 @@ handler fires
   later entry of another stream the wave consequenced keeps its commit,
   and across streams the arrival order holds between requeues
   (PROPOSED 2026-10-23, awaiting ruling; serving-loop.md §3d).
+  A wave commits the consequence of an entry the drain delivered only
+  when every earlier entry of the stream has its consequence in the
+  store, or in a contribution the same wave sealed before it: a run that
+  sealed first ran without the earlier entry's writes. A same-wave
+  in-process copy (§4) carries no stored entry and is not held to this.
+  The serving loop commits a wave only once the wave before it has its
+  outcome, so the store is final about every earlier wave by then. The
+  wave requeues a consequence that would overtake an earlier entry the
+  store holds undelivered (`events.streamOrderRequeues`), and the drain
+  delivers that entry again behind the earlier one. This covers an
+  earlier entry whose own seal failed, which never reached a wave, and
+  one an earlier wave requeued. The drain queues a pass's entries
+  together and the scheduler runs them before their seals settle, so the
+  order is held where consequences commit rather than where entries are
+  queued.
 - **Terminal positions.** An error consequence, a T3 dropped notice,
   and a `needs-attention` notice each complete processing at the event's
   arrival position even when the handler produces no domain writes. A
@@ -678,8 +693,12 @@ loop's duty).
   (`spaceAccessError()`) delivers nothing, so the check made after the
   run does not wait on one, and a run that reads such a space reads the
   lost state, whether or not a retry of the space's access is in flight.
-  The checks made as a run reads (`resolveAsCell()`, a send into another
-  space) take that load as they take any other.
+  The checks made as a run reads (`resolveAsCell()` among them) take that
+  load as they take any other, except in a deleted space, where no load
+  lands and the run proceeds. Any other refusal can be lifted, so there the
+  run is withdrawn. So is a run that writes or sends through a link into
+  any lost space, deleted ones included, since the target may be a stream
+  and the write would replace the link.
   Sealing the skip is the
   defect this rule prevents: the mark committed ALONE — a 1-op derived
   commit, the user's event permanently consumed with zero effects and
@@ -729,13 +748,14 @@ loop's duty).
   iteration stops the pass before it queues later arrivals behind the
   barrier's back — else a later arrival's consequence lands ahead of
   the withdrawn entry's re-drain, the b01 inversion. A requeue decided
-  at the wave commit — a stale recorded read or a semantic rebase
-  conflict (serving-loop.md §3d) — is the barrier's third arm: the
-  later entries of the same stream that sealed into that wave are
-  withdrawn with the requeued head, and the drain holds them, and every
-  later same-space arrival, behind it until its replay commits; a head
-  waiting on §3d's catch-up gate is a deferred head like any other
-  (PROPOSED 2026-10-23, awaiting ruling). The piece-start
+  at the wave commit — a stale recorded read, a semantic rebase
+  conflict, or a write to a database the commit does not attach
+  (serving-loop.md §3d) — is the barrier's third arm: the later entries
+  of the same stream that sealed into that wave, those the wave appends
+  included, are withdrawn with the requeued head, and the drain holds
+  them, and every later same-space arrival, behind it until its replay
+  commits; a head waiting on §3d's catch-up gate is a deferred head like
+  any other (PROPOSED 2026-10-23, awaiting ruling). The piece-start
   deferral (a served entry whose piece could not be started, or whose
   piece stands registered between pattern graphs — T3) carries
   the same in-queue sweep; cross-space neighbours and LT1 in-process

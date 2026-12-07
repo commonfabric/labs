@@ -66,7 +66,9 @@ dashboard/
   runners-page.ts  the runners page, and the script it hands the browser
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
-  runner-board.ts  the pools, boxes, and slots the runners page shows, and run colors
+  runner-board.ts  the pools, boxes, and slots the runners page shows
+  run-colors.ts    the color each run on the runners page is shown in
+  runner-maximums.ts how many jobs some kinds of runner can run at once
   runner-layout.ts where everything on the runners page's board goes
   runner-physics.ts the heaps and flights of the runners page's balls
   runner-gl.ts     the WebGL drawing of the runners page's balls
@@ -831,15 +833,16 @@ The **Runners** button at the bottom of the dashboard opens `/runners`, which
 shows what every runner of the organization is doing, and what is waiting for
 one. Each job queued or running on any branch that the server has read from
 GitHub or been told of by the relay is a ball, colored by its run, so that the
-jobs of one workflow for two pull requests have two colors. Runs on the board at
-the same time have colors of their own while there are enough to go round:
-twelve strong ones, then a paler shade of each. A run keeps its color while it
-has jobs on the board. The legend beside the board lists each run in its color,
-alphabetically, with how many of its jobs show, each line a link to the run on
-GitHub. The board is laid out 780 pixels wide, and shown at that size beside the
-legend; on a window with no room for both, the legend goes under the board, and
-the board is scaled, with everything on it, to fill the window's width without
-growing taller than the window.
+jobs of one workflow for two pull requests have two colors. Runs whose titles
+start the same way have similar colors, and runs of different repositories have
+clearly different ones, as [Run colors](#run-colors) describes. Two runs can
+look the same only once more than 136 have held colors at the same time, and a
+run keeps its color while it has jobs on the board. The legend beside the board
+lists each run in its color, alphabetically, with how many of its jobs show,
+each line a link to the run on GitHub. The board is laid out 780 pixels wide,
+and shown at that size beside the legend; on a window with no room for both, the
+legend goes under the board, and the board is scaled, with everything on it, to
+fill the window's width without growing taller than the window.
 
 The board is split into pools, each a set of runners that the same jobs can run
 on, as a band across the board. A pool's heading names it, says what its runners
@@ -852,17 +855,30 @@ its queue is on the left and its runners are on the right, in boxes:
   a slot for each of its runners. An offline runner's slot is red and crossed
   out. Machines that share a label other than their names form one pool.
 - Other self-hosted runners, such as virtual machines made for each job, are
-  pooled by their labels. A job that asks for a runner group rather than labels,
-  as `runs-on: group: labs` does, is pooled by that group, queued or running.
-- Each larger runner, such as `ubuntu-24.04-32-core`, is a pool of its own, with
-  a place for each job it can run at once when that is 64 or fewer; one that can
-  run more has places as many as it has needed, as a box of autoscaled runners
-  does.
+  pooled by their labels. A job that asks for a runner group rather than labels
+  is pooled by that group, queued or running.
+- Each larger runner, such as `ubuntu-32-core`, is a pool of its own.
 - GitHub's own runners are one pool, with a box for each set of labels jobs ask
   for, such as `ubuntu-latest`.
 
+A pool whose runners can run a known number of jobs at once says so in its
+heading, as `12 of 300 running`. GitHub's API says how many a larger runner can
+run. `RUNNER_MAXIMUMS`, in `runner-maximums.ts`, says it for pools whose number
+no API the dashboard reads gives, by the pool's heading: `cf-spot`, and
+`GitHub-hosted`, whose boxes share one limit. A name there ending in `*`, as
+`macos-*`, is a smaller limit shared by those of GitHub's own runners with a
+label that starts that way, which the heading gives as well while the pool has a
+box for such labels: `45 of 500 running, including 5 of 50 on macos-*`, where
+the 45 jobs count the 5. A pool with no known number says only how many jobs it
+is running.
+
 A box of runners that are not a machine's has numbered places. A job takes the
-first empty place and keeps it while it runs, so a running job never moves.
+first empty place and keeps it while it runs, so a running job never moves. A
+larger runner's box, or that of autoscaled runners, has a place for each job its
+pool can run at once, when that is known and so many are left of the 512 the
+board gives out to its pools in turn. Any other box, such as one of GitHub's own
+runners, has as many places as it has needed.
+
 Pools and boxes stay where they are, empty if their jobs have gone, until
 keeping them would make the balls smaller or leave a pool off the board. The
 balls are as big as lets every pool fit, from 16 pixels down to 6; pools that do
@@ -879,7 +895,12 @@ are piled up out of sight far to the left of the heap, fall onto a slope at 45
 degrees that leads down to the heap's top left corner, and roll into the heap
 one after another. When a job leaves the queue, the balls above it fall into its
 place. The heap's balls are as big as lets them all fit, and half a pixel
-smaller again while any sticks out of the top. When a job starts running, its
+smaller again while any sticks out of the top. The heap remembers how big it has
+had to make its balls to fit each number of them, until its box changes size,
+and makes them no bigger than that while it holds as many or more, so that they
+do not grow only to shrink again. Its balls grow at most once an hour. A queue
+that empties takes its heap with it, so the next job queued starts a new heap
+of balls of the planned size. When a job starts running, its
 ball is drawn to its runner's place by a pull that comes on over a quarter of a
 second, so that a ball still falling goes on falling a moment and then curves
 round. When a job ends, its ball gains an outline and a mark: a green ✓ if it
@@ -891,9 +912,10 @@ end. One that neither passed nor failed rises like a puff of smoke. A job that
 goes for any other reason simply goes. While the system asks for reduced motion,
 the board changes without moving anything.
 
-Pointing at a ball says what run and job it is, how long it has run and where,
-or how long it has waited and for what labels. Pointing at a slot names its
-runner and says what it is doing. Clicking a ball opens its job on GitHub.
+Pointing at a ball shows its run's color and says what run and job it is, how
+long it has run and where, or how long it has waited and for what labels.
+Pointing at a slot names its runner and says what it is doing. Clicking a ball
+opens its job on GitHub.
 
 The server keeps which jobs are queued and running (`runner-jobs.ts`), from each
 `workflow_job` and `workflow_run` delivery of the GitHub webhook relay. A page's
@@ -928,23 +950,22 @@ each run under way, starts afresh from what it read, takes in again what the
 relay delivered during the read, and sends every page a new snapshot. A held run
 found completed ends its jobs as it ended. A repository GitHub says does not
 exist has no runs. One the dashboard is forbidden to read keeps the jobs the
-relay told of, is named on the board, and does not keep the read from counting
-as current, since reading it again would be forbidden again. The jobs of a
-repository that could not be read for any other reason, or of a run whose jobs
-could not be read, are kept as they were, and the read does not count as
+relay told of, counts as a failed request, and does not keep the read from
+counting as current, since reading it again would be forbidden again. The jobs
+of a repository that could not be read for any other reason, or of a run whose
+jobs could not be read, are kept as they were, and the read does not count as
 current; a read that cannot list the repositories changes nothing. While no page
 is open, the server holds no jobs and takes in no deliveries, and the next page
 to open has them read afresh. A page tells the server whether a reader can see
 it, and the server reads GitHub, jobs and runners alike, only while one can: a
 page left open behind other tabs is still sent every delivery, which costs
 nothing, and what is not current is read when a reader looks at one again. When
-the relay falls silent for two minutes, or is heard again, open pages are told,
-and while it is silent the board says that jobs may have started or ended
-unseen. The organization's self-hosted and larger runners are read when a page
+the relay falls silent for two minutes, or is heard again, open pages are told.
+The organization's self-hosted and larger runners are read when a page
 opens, at most twice a minute, and on the server's tick every five minutes while
 a page is open, since no delivery says when a runner comes, goes, or loses its
-connection. A list that cannot be read is kept as it was, and named on the
-board. The larger runners are read group by group, so listing both takes one
+connection. A list that cannot be read is kept as it was, and counts as a failed
+request. The larger runners are read group by group, so listing both takes one
 permission: a GitHub App or a fine-grained token needs read-only access to the
 organization's "Self-hosted runners", and a classic token needs `admin:org`.
 Without it, the jobs' runners are pooled by what the jobs say.
@@ -984,6 +1005,104 @@ fifteen seconds, as the main dashboard page looks at its stream. The server says
 it is still there on each tick, every fifteen seconds, so a page gives up on a
 socket that has carried nothing for forty-five, as one left open after the
 computer slept does, or that has not opened in that time, and opens another.
+
+At the end of the line that holds the page's name, a status line says whether
+the relay is heard. While it is, a chart beside that has a bar for each delivery
+of the last ten seconds, as tall as the delivery was late after GitHub made it,
+up to eight seconds. A bar is gray up to two seconds, turns orange by five, and
+is red at eight. Each bar moves left across the chart and off it. Beside the
+chart, the page says how late the latest delivery was, in orange when that was
+more than five seconds, fading as its bar crosses the chart. GitHub says when it
+made a delivery through the time-based UUID in its `X-GitHub-Delivery` header,
+so a late delivery may mean that GitHub or the relay is slow, that the
+dashboard's clock is wrong, or that someone had GitHub make it again. A delivery
+that seems to arrive before it was made arrived on time. The browser moves and
+fades all of this without the page drawing anything between deliveries. A page
+no reader can see charts nothing, and while the system asks for reduced motion,
+there is no chart. While the relay is silent, the status
+line says so in red, since jobs may have started or ended unseen. When requests
+to GitHub's API failed in the last hour, the status line says how many, and
+pointing at that says what the latest failure was. The server tells pages again
+whenever that count changes, including on its tick when a failure stops being
+recent.
+
+#### Run colors
+
+`run-colors.ts` chooses each run's color. cibar, the menu bar app that shows
+the same board, chooses colors the same way, so the two show a run in the same
+color when they see the same runs start in the same order and build the same
+title for each.
+
+A run's title is what the legend shows, such as
+`cfs · Tests (fast) on main @ 5a0a73c` or
+`cfs PR #11531 · Tests (fast) @ 62fd498`. A title is split into words on runs of
+whitespace, so the middle dot, with spaces round it, is a word of its own, and
+two titles share as many words as they have the same at the start, case
+counting.
+
+Each theme has a palette of 34 colors, in `RUN_PALETTES`. Thirty-two of them
+have a clear hue, spread round the OKLCh hue circle, and the last two are
+neutral: white and a gray on the dark board, black and a gray on the light one.
+Every color has at least 3:1 contrast with the board, except `#aa9500`, at
+2.9965:1 on the light board. Every color but white and black has a CIELAB
+lightness between 30 and 90. The colors are spread as far apart as their
+generator could, measured as differences between small marks are seen, by
+Stone, Szafir and Setlur's model ("An Engineering Model for Color Difference as
+a Function of Size", 2014) for a 12-pixel ball. Order matters in a palette,
+since ties go to the lowest index.
+
+A run takes a color when its first job comes onto the board, the runs that come
+on together in the order GitHub numbered them, and gives it up when its last job
+has left. A run that already holds a color keeps it, whatever else changes. To
+choose, the board first finds the lowest *generation* with a free color: a
+generation is a copy of the palette, drawn with its own pattern, and generation
+0 is the palette itself, so a run is patterned only while every color of the
+generations below it is held. Then, among that generation's free colors, it
+picks the one of lowest cost, the lowest index among equals. A color's cost has
+a term for each run on the board, of any generation. For a run whose title
+shares k words with the new one, the target hue difference is 90 degrees halved
+k times, and the term is the square of (the hue difference from that run's
+color, less the target, over 180). A run sharing no words adds nothing once the
+hue difference reaches 90 degrees, so it only pushes the new color away;
+related runs also pull it towards their target. The neutral colors count as one
+hue of their own, 180 degrees from every other. A last term, 0.03 times the
+square of the small-mark distance from the title's *own color* over the
+palette's median distance between two of its colors, breaks ties and keeps a
+title's color much the same from day to day.
+
+The own color comes from the title alone. Its hash starts as FNV-1a's offset,
+0x811c9dc5, its hue as 360/26 degrees times the title's first code point modulo
+26, and its lightness term at 0. For each word k, counting from 0, each code
+point of the word and then a space is XORed into the hash, which is then
+multiplied by FNV-1a's prime, 0x01000193, keeping 32 bits, carried on from word
+to word. The hash, mixed by an integer mixing function, gives dh, and that mixed
+value XORed with 0x9e3779b9 and mixed again gives dl, each scaled to [-1, 1).
+The first word adds 0.4 × 360/26 × dh to the hue and sets the lightness term to
+dl; each later word adds 50 × dh and dl, each times 0.7 to the power k − 1. The lightness term,
+folded back and forth into [0, 1], gives an OKLCh lightness from 0.5 to 0.85,
+and the color has that lightness, the hue, and a chroma of 0.12, reduced until
+it fits in sRGB. `RunColors.ownColor()` has the exact arithmetic, which cibar
+reproduces, and both tools' tests expect the same colors for the same titles.
+The two can differ in the last bits of a cube root, sine, or cosine, so a choice
+between two colors of all but equal cost could go either way in the two tools.
+
+The board keeps the colors of both palettes, each claimed as runs come and go
+whichever theme shows, and shows those of the current theme. A change of theme
+therefore gives each run the color it would have had in that theme all along,
+and changing back gives back the colors it had.
+
+Each generation is drawn with a pattern cut out of the ball, through which the
+board shows, so that it stays readable on small balls and cannot be mistaken
+for the marks of a job leaving. Generation 1 is a ring with a hole half the
+ball's width. Generation 2 is the left half of the ball, and generation 3 and
+later the top-left and bottom-right quarters, each with a thin ring round the
+whole circle, a tenth of the ball's width or a pixel, but at most a quarter of
+its width, so that it still reads as one ball. Generations 3 and later look
+alike, so two runs can look the same only once more than 136 have held colors at
+the same time. The legend and the tooltip show the same pattern as the ball. The
+mark of a job leaving the board is black or white, whichever shows better on its
+ball, with an edge in its ball's color, so that it can be seen over the
+pattern's holes too.
 
 ### The `TileView` a tile returns
 
@@ -1405,7 +1524,10 @@ Under `tests`, each test held back as flaky has, worst share first:
   was seen disagreeing with itself anywhere, which says how lately it failed
   while its share is still falling. A failure on a pull request or a
   workstation counts only as part of a disagreement, since on its own it may
-  be the change being worked on breaking the test. It is `null` where the
+  be the change being worked on breaking the test. A failure in a run with
+  uncommitted changes is never part of a disagreement, so it does not count
+  here, though it can still count toward the test's score as a failure the
+  test found. It is `null` where the
   manifest does not carry it, which never means the test has not failed: a
   test is held back only for disagreeing with itself;
 - `lastRun`, the last day anything ran it, which is long ago for a test the
@@ -1419,9 +1541,12 @@ Under `tests`, each test held back as flaky has, worst share first:
   test has not failed with the fix, so it needs no fixing. `unchecked` means
   that the dashboard could not place some failure before or after the fix;
 - `disagreements`, the newest ten times it both passed and failed at one
-  commit in one order, newest first. Each gives the `day` of the failing run,
-  the `commit`, the `seed` the runs shuffled their tests by (`null` for
-  declared order), the `failed` run, and the first run that `passed` there.
+  commit in one order, newest first. A run with uncommitted changes is never
+  one of the two runs compared, since it did not run the code at its commit.
+  Each gives the `day` of
+  the failing run, the `commit`, the `seed` the runs shuffled their tests by
+  (`null` for declared order), the `failed` run, and the first run that
+  `passed` there.
   A run gives its `place` (`main`, `pr` or `local`), and for a
   continuous-integration run its `runId`, `runAttempt` and `job`, and the
   `url` of that attempt on GitHub. A run on a workstation gives its place
@@ -2110,8 +2235,8 @@ Notes:
   whole index step stays unchanged, including machine calibration. Both tiles
   use the same workflow runs and artifacts when collecting concurrently.
   A CPU change starts another line instead of connecting measurements from
-  unlike machines. A CPU model is not a machine, though. The runner group has
-  served six processor models over a forty-five day stretch, and two runs on
+  unlike machines. A CPU model is not a machine, though. A 32-core hosted runner
+  has served six processor models over a forty-five day stretch, and two runs on
   one model have measured a fifth apart on work that touches no repository code
   at all, because a run gets whatever share of a shared host the other tenants
   leave it. So the workflow also runs
@@ -2551,16 +2676,15 @@ summary; no service-account JSON key is used.
 
 Stage runs whatever image infra `main` pins. The infra stage overlay,
 `k8s/overlays/stage/dev-dashboard/kustomization.yaml`, names the image by its
-`sha256:` digest in `images[].digest`. Infra's image pin roller, a scheduled
-infra workflow (`.github/workflows/roll-image-pins.yml`, described in infra's
+`sha256:` digest in `images[].digest`. Infra's image pin roller, an infra
+workflow (`.github/workflows/roll-image-pins.yml`, described in infra's
 `scripts/image-pins/README.md`), moves that pin forward each time this workflow
 publishes from a push to `main`. Nobody has to act:
 
-1. The roller runs at 7, 22, 37, and 52 minutes past each hour. When one of
-   those runs finds this workflow running on labs `main`, it watches that run
-   and starts the roller again within about a minute of the run finishing. A
-   run that starts and finishes between two scheduled roller runs waits for
-   the next one.
+1. When a run of this workflow for a push to `main` succeeds,
+   `.github/workflows/notify-image-pins.yml` starts the roller, with a token of
+   the `common-tools-ci` GitHub App (`RAPIDS_APP_ID` and
+   `RAPIDS_APP_PRIVATE_KEY`) that can only start infra workflows.
 2. The roller picks the newest run of this workflow that a push to `main`
    started, whose commit is ahead of the commit pinned now, and whose latest
    attempt succeeded. It never moves the pin back. It checks the image's labels against GitHub with
@@ -2576,9 +2700,9 @@ publishes from a push to `main`. Nobody has to act:
    checks for a new artifact every minute, applies it: the Deployment replaces
    the pod and Flux waits for the new pod to become ready.
 
-The stage dashboard usually changes 15 to 25 minutes after a labs pull request
-that touches it merges. Most of that time is the publish run, the wait for the
-next roller run, and infra's Checks on the pin pull request.
+Most of the time between a labs pull request that touches the dashboard merging
+and the stage dashboard changing is the publish run and infra's Checks on the pin
+pull request.
 
 To see that a deploy happened, or where one is held up:
 

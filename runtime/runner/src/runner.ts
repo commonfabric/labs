@@ -2953,7 +2953,20 @@ function atEveryScope(
  * so a caller asking what the piece can serve right now reads the probe
  * rather than the registration's presence.
  */
-type PieceRegistration = Cancel & { graphIsInstalled: () => boolean };
+type PieceRegistration = Cancel & {
+  graphIsInstalled: () => boolean;
+
+  /**
+   * The program whose graph is installed, for a registration that tracks it:
+   * the pattern pointer it was instantiated as, absent for a pattern with no
+   * durable pointer, and whether it registers no computation under the piece
+   * (`Runner.pieceCurrencyFacts()`). `undefined` while no graph is installed.
+   */
+  installedProgram?: () => {
+    ref?: { identity: string; symbol: string };
+    computesNothing: boolean;
+  } | undefined;
+};
 
 /**
  * A piece-start commit that failed, as `Runner.#reportPieceStartCommitFailure()`
@@ -3230,8 +3243,10 @@ export class Runner {
   #releasingServedResult = false;
 
   /**
-   * Registrations a run installed in a transaction refused for a stale basis,
-   * by result document. The run keeps such a registration, but its graph read
+   * Registrations a run installed in a transaction that did not land, by
+   * result document: one refused for a stale basis, whose registration is
+   * kept, or one refused or withdrawn otherwise whose registration has a
+   * lifetime of its own. The run keeps such a registration, but its graph read
    * setup writes that never landed, and a winner's writes do not stand in for
    * all of them: a nested child whose scope is not `space` has instances only
    * this runtime writes. The next run of the same result retires the
@@ -6899,6 +6914,24 @@ export class Runner {
     // between the retirement a refused instantiation commit performs and the
     // instantiation that replaces it.
     cancel.graphIsInstalled = () => cancelNodes !== undefined;
+    cancel.installedProgram = () => {
+      if (cancelNodes === undefined || installedPattern === undefined) {
+        return undefined;
+      }
+      const ref = this.#runtime.patternManager.getArtifactEntryRef(
+        installedPattern,
+      );
+      return {
+        ...(ref !== undefined &&
+          !PatternManager.isKeylessPatternIdentity(ref.identity) && { ref }),
+        // A node whose module is named by a ref is one of the registry's
+        // modules, and is not counted as computing nothing.
+        computesNothing: installedPattern.nodes.every(({ module }) =>
+          (module.type === "javascript" && module.wrapper === "handler") ||
+          module.type === "pattern"
+        ),
+      };
+    };
     registrations.set(key, cancel);
     this.#allCancels.add(cancel);
 
@@ -6943,6 +6976,12 @@ export class Runner {
     // value's module-addressed PRODUCER — the first real entry ref up its
     // derivation chain (`resolveProducerEntryRef`).
     let runningPattern: Pattern | undefined;
+    // The pattern every node of which was instantiated by the instantiation
+    // made last, which `installedProgram()` reads both its pointer and its
+    // nodes from, so the two are of one program. It stands empty from the
+    // moment an instantiation begins until its last node is in, so one that
+    // throws part way names no program.
+    let installedPattern: Pattern | undefined;
     let cancelNodes: Cancel | undefined;
     let initialSchedulerRehydrationAvailable = true;
     // The cold-start setup repair `instantiateInitialPattern` found owed for
@@ -7139,6 +7178,17 @@ export class Runner {
             schedulerRehydration,
           ));
         }
+        installedPattern = undefined;
+        // A program that registers no computation changes no node of the
+        // scheduler's, so the piece is reported as changed here, for a
+        // serving loop that records it (`pieceCurrencyFacts()`). A variant
+        // is one program of a piece whose result each viewer holds an
+        // instance of, which always has the node that selects its programs.
+        if (variantRegistration === undefined) {
+          this.#runtime.scheduler.notePieceInstalled(
+            resultCell.getAsNormalizedFullLink().id,
+          );
+        }
         for (const [nodeIndex, node] of pattern.nodes.entries()) {
           const baseCell = resultCell.withTx(actualTx);
           this.#instantiateNode(
@@ -7156,6 +7206,7 @@ export class Runner {
             },
           );
         }
+        installedPattern = pattern;
       } finally {
         if (shouldCommit) {
           this.#runtime.prepareTxForCommit(actualTx);
@@ -10791,31 +10842,30 @@ export class Runner {
     // exception: the re-run that follows reuses what is already there. A wave
     // withdrawing the transaction after accepting it releases the registration
     // too, because the runs of its nodes are withdrawn with the transaction and
-    // a later setup of the same result starts nothing while it stands.
+    // a later setup of the same result starts nothing while it stands. The next
+    // run of the result retires a registration left standing.
     if (installedCancel !== undefined) {
       const startedCancel = installedCancel;
-      tx.addCommitCallback((settledTx, result) => {
-        if (!result.error) {
-          const settlement = waveSettlementOf(settledTx) ??
-            waveSettlementOf(tx);
-          void settlement?.then(({ error }) => {
-            if (error) this.releaseChild(resultCell, startedCancel);
-          });
-          return;
-        }
+      const retire = (reuse: boolean) => {
         if (
-          isConflictRejection(result.error) ||
-          isStorageTransactionInconsistent(result.error)
+          (reuse || !this.releaseChild(resultCell, startedCancel)) &&
+          this.#cancels.get(docKey) === startedCancel
         ) {
-          if (this.#cancels.get(docKey) === startedCancel) {
-            this.#registrationsInstalledByRefusedRuns.set(
-              docKey,
-              startedCancel,
-            );
-          }
+          this.#registrationsInstalledByRefusedRuns.set(docKey, startedCancel);
+        }
+      };
+      tx.addCommitCallback((settledTx, { error }) => {
+        if (error) {
+          retire(
+            isConflictRejection(error) ||
+              isStorageTransactionInconsistent(error),
+          );
           return;
         }
-        this.releaseChild(resultCell, startedCancel);
+        const settlement = waveSettlementOf(settledTx) ?? waveSettlementOf(tx);
+        void settlement?.then((verdict) => {
+          if (verdict.error) retire(false);
+        });
       });
     }
 
@@ -13413,14 +13463,30 @@ export class Runner {
    * program that owns them. For a piece whose result document is narrower
    * than the space, `resultCell` is at that scope, and the answer is taken
    * over every viewer's instance: whether any of them records an origin,
-   * and the cells owned under any program the instances point at. Returns
-   * `undefined` for a piece that is not running here, or whose pattern
-   * this runtime cannot name from what its replica holds.
+   * and the cells owned under any program the instances point at.
+   * `computesNothing` is whether the program installed for the piece
+   * registers no computation under it: every node of it is a handler or
+   * instantiates another piece, which is a piece of its own. A start of such
+   * a piece writes nothing but what setup writes. It is `false` while the
+   * program installed is not the one the piece's pattern pointer names, as
+   * while a swap to the pointer's program is under way, since the setup the
+   * store holds may then be another program's; for a program with no durable
+   * pointer; and for a piece whose result document is narrower than the
+   * space. `enclosing` are the roots of the pieces whose start instantiated
+   * this one in this runtime, none for a piece started alone. Returns
+   * `undefined` for a piece that is not running here, or whose pattern this
+   * runtime cannot name from what its replica holds.
    */
   pieceCurrencyFacts(
     resultCell: Cell<any>,
   ):
-    | { followsOrigin: boolean; owned: string[]; absentAsDefault: string[] }
+    | {
+      followsOrigin: boolean;
+      owned: string[];
+      absentAsDefault: string[];
+      computesNothing: boolean;
+      enclosing: string[];
+    }
     | undefined {
     const link = resultCell.getAsNormalizedFullLink();
     const rootCell = link.path.length > 0
@@ -13428,6 +13494,9 @@ export class Runner {
       : resultCell;
     if (!this.isRunning(rootCell)) return undefined;
     const ownerScope = rootCell.getAsNormalizedFullLink().scope;
+    const enclosing = (this.#demandRootChains.get(link.id) ?? []).filter((
+      root,
+    ) => root !== link.id);
     const ownedBy = (patterns: readonly Pattern[]) => {
       const owned = new Set<string>();
       const notAsDefault = new Set<string>();
@@ -13452,6 +13521,8 @@ export class Runner {
     if (scoped !== undefined) {
       if (scoped.programs.size === 0) return undefined;
       return {
+        computesNothing: false,
+        enclosing,
         followsOrigin: scoped.originInstances.size > 0,
         ...ownedBy(
           [...scoped.programs.values()].map((program) =>
@@ -13483,9 +13554,16 @@ export class Runner {
         rootCell.space,
       );
     if (loaded === undefined) return undefined;
+    const pattern = this.#resolveToPattern(loaded as Pattern);
+    const installed = this.#cancels.get(this.#getDocKey(rootCell))
+      ?.installedProgram?.();
     return {
+      computesNothing: installed?.computesNothing === true &&
+        installed.ref !== undefined &&
+        patternIdentityKey(installed.ref) === patternIdentityKey(ref),
+      enclosing,
       followsOrigin,
-      ...ownedBy([this.#resolveToPattern(loaded as Pattern)]),
+      ...ownedBy([pattern]),
     };
   }
 

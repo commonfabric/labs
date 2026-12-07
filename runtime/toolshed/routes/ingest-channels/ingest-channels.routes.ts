@@ -24,10 +24,9 @@ import { MAX_TTL_DAYS } from "./ingest-channels.utils.ts";
 // strings — a future `ingest*` pattern would silently merge them again.
 //
 // EVERY verb is POST, including list and revoke. Not aesthetics: the in-runtime
-// signer is a hardcoded POST-only path allowlist
-// (PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES), so a GET or DELETE cannot be signed
-// by an in-pattern caller at all. POST-only keeps a future shell/pattern client
-// reachable.
+// signer is a hardcoded allowlist of methods and paths
+// (PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES) that admits no DELETE. POST-only
+// keeps a future shell/pattern client reachable.
 
 const tags = ["Ingest Channels"];
 

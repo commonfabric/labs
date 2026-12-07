@@ -23,6 +23,9 @@ export interface BootRoot<S> {
 
   /** Signs the shell in as `identity`. */
   setIdentity(identity: Identity): Promise<void>;
+
+  /** The invitation link the page was opened on, handed over once read. */
+  joinLink: string | undefined;
 }
 
 /** Everything {@link bootShell} touches. */
@@ -38,6 +41,12 @@ export interface ShellBootDependencies<S, R> {
 
   /** Reads a Loom pairing link out of the address and scrubs it. */
   consumeLoomPairingFragment(): LoomPairingFragment;
+
+  /**
+   * Reads an invitation link out of the address and scrubs it, returning it,
+   * or `undefined` for a page opened on anything else.
+   */
+  consumeJoinLink(): string | undefined;
 
   /** Acts on a Loom pairing link; never throws. */
   handleLoomPairingLink(
@@ -91,6 +100,10 @@ export async function bootShell<S extends RootKeyReader, R extends BootRoot<S>>(
   // Loom pairing: /#pair=<code>[&loom=<Loom URL>]. Scrubbed at once for the
   // same reason, though a code is one-time and expires in ten minutes.
   const loomPairingLink = deps.consumeLoomPairingFragment();
+
+  // An invitation link: /join?host&space&invite#code=<code>. Scrubbed at once
+  // for the same reason, and only offered to the person, never redeemed, here.
+  const joinLink = deps.consumeJoinLink();
 
   // Handle a scan while the app is ALREADY loaded at the QR's target URL. The
   // QR deliberately points at the page the user bookmarked as mobile Loom, so
@@ -148,6 +161,7 @@ export async function bootShell<S extends RootKeyReader, R extends BootRoot<S>>(
   root.keyStore = keyStore;
   const identity = await keyStore.get(ROOT_KEY);
   if (identity) await root.setIdentity(identity);
+  root.joinLink = joinLink;
 
   deps.startNavigation(root);
 

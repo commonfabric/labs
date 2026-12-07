@@ -91,6 +91,13 @@ export interface LocalJobProfile extends HarnessModelLimits {
   loomRetrievalConfig?: string;
 
   /**
+   * A host directory in which each job records the pictures `web_fetch`
+   * receives to save, as `<job id>.jsonl`. The harness refuses one in the
+   * job's workspace or any of its mounts.
+   */
+  webFetchRecords?: string;
+
+  /**
    * The host's command endpoint behind `list_commands` and `run_command`,
    * when a tool needs it. Every job's requests carry its own id.
    */
@@ -132,7 +139,8 @@ export interface LocalJobProfile extends HarnessModelLimits {
   /**
    * Whether a job may declare a browser host. A job that does browses
    * through it: the lane adds `delegate_task` and the `browser` subagent
-   * profile to that job alone, so a job without a host never gains them.
+   * profile to that job alone, so a job without a host never gains them. One
+   * that browses in its host's sessions gains the session tools instead.
    * The console's operator flag, `--allow-browser-host`, is the same grant.
    */
   browserHost?: boolean;
@@ -200,6 +208,14 @@ export interface LocalJobFabric {
 
   /** The absolute path of the PKCS#8 key the job reads and writes as. */
   identityKeyPath: string;
+
+  /**
+   * `true` when a job may observe the owner's data that carries the
+   * unscreened prompt-injection caveat: the job's observation policy admits
+   * that caveat kind beside its read ceiling, whatever the caveat's source.
+   * Its acts stay gated as any job's are. Absent otherwise.
+   */
+  admitsUnscreened?: true;
 }
 
 /** The profiles a host file names, by name. */
@@ -318,6 +334,7 @@ const profileOf = async (
     taskRole,
     retry,
     loomRetrievalConfig,
+    webFetchRecords,
     commands,
     model,
     modelProvider,
@@ -378,6 +395,12 @@ const profileOf = async (
     fail("`loomRetrievalConfig` must be an absolute path");
   }
   if (
+    webFetchRecords !== undefined &&
+    (typeof webFetchRecords !== "string" || !isAbsolute(webFetchRecords))
+  ) {
+    fail("`webFetchRecords` must be an absolute path");
+  }
+  if (
     commands !== undefined &&
     (!isObjectNotArray(commands) ||
       commandEndpointUrlProblem(commands.url) !== undefined ||
@@ -432,7 +455,7 @@ const profileOf = async (
         if (!isObjectNotArray(mount)) {
           return fail("each `hostMounts` entry must be an object");
         }
-        const { name, hostPath, sandboxPath, mode } = mount;
+        const { name, hostPath, sandboxPath, mode, hidden } = mount;
         if (
           typeof name !== "string" || typeof hostPath !== "string" ||
           typeof sandboxPath !== "string" || typeof mode !== "string"
@@ -441,7 +464,22 @@ const profileOf = async (
             "`hostMounts` entries require string name, hostPath, sandboxPath, and mode fields",
           );
         }
-        return formatHostMountSpec({ name, hostPath, sandboxPath, mode });
+        if (
+          hidden !== undefined &&
+          !(Array.isArray(hidden) &&
+            hidden.every((entry) => typeof entry === "string"))
+        ) {
+          return fail(
+            "a `hostMounts` entry's `hidden` must be a list of names",
+          );
+        }
+        return formatHostMountSpec({
+          name,
+          hostPath,
+          sandboxPath,
+          mode,
+          ...(hidden !== undefined ? { hidden } : {}),
+        });
       });
       mounts = await parseHostMountSpecs(specs, cwd);
       // Resolving a symlink can introduce characters the CLI grammar cannot
@@ -530,6 +568,9 @@ const profileOf = async (
     ...(loomRetrievalConfig !== undefined
       ? { loomRetrievalConfig: loomRetrievalConfig as string }
       : {}),
+    ...(webFetchRecords !== undefined
+      ? { webFetchRecords: webFetchRecords as string }
+      : {}),
     ...(commands !== undefined
       ? {
         commands: {
@@ -569,7 +610,10 @@ const fabricOf = (
   fail: (what: string) => never,
 ): LocalJobFabric => {
   if (!isObjectNotArray(value)) fail("`fabric` must be an object");
-  const { host, space, identityKeyPath } = value as Record<string, unknown>;
+  const { host, space, identityKeyPath, admitsUnscreened } = value as Record<
+    string,
+    unknown
+  >;
   if (!isUrl(host)) fail("`fabric.host` must be a URL");
   if (typeof space !== "string" || space === "") {
     fail("`fabric.space` must name a space");
@@ -577,10 +621,14 @@ const fabricOf = (
   if (typeof identityKeyPath !== "string" || !isAbsolute(identityKeyPath)) {
     fail("`fabric.identityKeyPath` must be an absolute path");
   }
+  if (admitsUnscreened !== undefined && typeof admitsUnscreened !== "boolean") {
+    fail("`fabric.admitsUnscreened` must be true or false");
+  }
   return {
     host: host as string,
     space: space as string,
     identityKeyPath: identityKeyPath as string,
+    ...(admitsUnscreened === true ? { admitsUnscreened } : {}),
   };
 };
 

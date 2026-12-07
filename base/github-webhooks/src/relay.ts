@@ -19,6 +19,13 @@ export interface GitHubDelivery {
 
   /** The body GitHub signed, parsed. */
   readonly payload: unknown;
+
+  /**
+   * When GitHub made the delivery, in milliseconds since the epoch by
+   * GitHub's clock, from the time-based UUID in its `X-GitHub-Delivery`
+   * header, or `undefined` when that header holds no such UUID.
+   */
+  readonly made?: number;
 }
 
 /** A connection to the relay, as far as a subscriber uses one. */
@@ -175,13 +182,14 @@ function parseDelivery(request: Uint8Array): RelayFrame {
   const event = headers.get("x-github-event");
   if (event === undefined) return { unreadable: "a request named no event" };
   const body = DECODER.decode(request.subarray(end + 4));
+  const made = madeAt(headers.get("x-github-delivery"));
   try {
     const form = headers.get("content-type")?.startsWith(
       "application/x-www-form-urlencoded",
     );
     const json = form ? new URLSearchParams(body).get("payload") : body;
     if (json === null) throw new Error("the form carries no payload");
-    return { delivery: { event, payload: JSON.parse(json) } };
+    return { delivery: { event, payload: JSON.parse(json), made } };
   } catch (error) {
     return {
       unreadable: `a ${event} delivery could not be read: ${
@@ -189,6 +197,24 @@ function parseDelivery(request: Uint8Array): RelayFrame {
       }`,
     };
   }
+}
+
+/**
+ * Helper for `parseDelivery()`, which returns the time, in milliseconds since
+ * the epoch, that `id` holds when it is a time-based (version 1) RFC 9562
+ * UUID, and otherwise `undefined`. Such a UUID holds a count of 100-nanosecond
+ * intervals since the start of the Gregorian calendar, 15 October 1582, as its
+ * third, second and first groups of digits, the third without the version
+ * digit that leads it.
+ */
+function madeAt(id: string | undefined): number | undefined {
+  const parts = id?.match(
+    /^([0-9a-f]{8})-([0-9a-f]{4})-1([0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+  );
+  if (!parts) return undefined;
+  const ticks = BigInt(`0x${parts[3]}${parts[2]}${parts[1]}`);
+  const GREGORIAN_TO_UNIX_MS = 12_219_292_800_000;
+  return Number(ticks / 10_000n) - GREGORIAN_TO_UNIX_MS;
 }
 
 /**

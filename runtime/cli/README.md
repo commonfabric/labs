@@ -143,19 +143,24 @@ takes one, with `VACUUM INTO`, one file per space.
 
 Each profile is then inspected live, through an ordinary connection as the
 signing identity, which needs no privilege: a profile space grants every
-principal `WRITE`. The command prints JSON with one row per profile, a tally by
-status, and an `inspection` receipt for the whole run:
+principal `WRITE`. A profile whose space owns itself, as the create pattern
+makes every profile's, is recognized as one only through the delegation its
+space issued to the person it represents, which that person's Home records and
+the signing identity's Home does not. An operator's run therefore reports it as
+`not-a-profile`, and leaves it to the person's own run below, or to their
+runtime's next bring-up of Home. The command prints JSON with one row per
+profile, a tally by status, and an `inspection` receipt for the whole run:
 
-| Status          | Meaning                                                                                                                                                                                                    | Applying it                  |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `root`          | the space's root already is the profile                                                                                                                                                                    | nothing                      |
-| `unrooted`      | the space has no root                                                                                                                                                                                      | links the profile            |
-| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it | replaces it with the profile |
-| `occupied`      | any other root                                                                                                                                                                                             | nothing                      |
-| `not-a-profile` | the piece's label names no single owner of its space that it represents                                                                                                                                    | nothing                      |
-| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                           | nothing                      |
-| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                      | nothing                      |
-| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                      | nothing                      |
+| Status          | Meaning                                                                                                                                                                                                               | Applying it                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `root`          | the space's root already is the profile                                                                                                                                                                               | nothing                      |
+| `unrooted`      | the space has no root                                                                                                                                                                                                 | links the profile            |
+| `junk-root`     | the root is one a space-root ensure created (see below): at the ensure's address, running the default app by its stored source, following the system default app or nothing, with nothing registered in it            | replaces it with the profile |
+| `occupied`      | any other root                                                                                                                                                                                                        | nothing                      |
+| `not-a-profile` | the piece's label names no single principal it represents, or that principal neither owns the space nor holds a delegation the space issued over itself that the signing identity's Home records; `reason` says which | nothing                      |
+| `unlisted`      | no Home in the snapshot lists it                                                                                                                                                                                      | nothing                      |
+| `unreadable`    | a space file of the snapshot did not open, or reading it failed; any profiles it holds are missing from the other rows, and `reason` says what failed                                                                 | nothing                      |
+| `failed`        | the inspection or the repair threw; `reason` says why                                                                                                                                                                 | nothing                      |
 
 Two ensures create the roots reported as `junk-root`. A client's open of a
 profile space creates one only when its signing identity holds `OWNER` there;
@@ -192,10 +197,12 @@ repaired profile as `root` and writes nothing.
 
 Rehearse it before running it against a store with real data. The live part of a
 repair reads and writes the profile's own space and nothing else, so a rehearsal
-clones one real profile space, as
+clones one real profile space whose access list names its creator as owner, as
 [the space clone procedure](../../docs/development/space-clone-rehearsal.md)
 does, and repairs that profile alone against the clone's server, naming it with
-`--cell` and taking the profile list from the snapshot:
+`--cell` and taking the profile list from the snapshot. A profile whose space
+owns itself is no subject for this rehearsal: the operator's run reports it as
+`not-a-profile`, as above, and writes nothing.
 
 ```bash
 deno task cf space clone <profile-space> --from <snapshot>/<profile-space>.sqlite \
@@ -220,7 +227,8 @@ it; any other changed entity means stop.
 ### A person's own profiles
 
 Without `--from-snapshot`, the command repairs the profiles the identity's own
-Home lists, read live as that identity, which owns them:
+Home lists, read live as that identity, which owns them or, for a profile whose
+space owns itself, holds the delegation its space issued:
 
 ```bash
 deno task cf profile repair-root -i <keyfile> -a <url>
@@ -919,10 +927,20 @@ reports its total added and removed lines under the selected count policy. The
 list's summary reports added and removed lines for the complete diff and for the
 files that are currently shown.
 
-Use `<` and `>` to move to the preceding or following commit header in the main
-view or the index list. From within a commit, `<` returns to that commit's
-header. These keys follow the order of commits in the input, including separate
-commits piped from `git show` or `git log -p`.
+Use `<` and `>` to move to the preceding or following commit header, and `,` and
+`.` to move to the preceding or following file header, in the main view or the
+index list. From within a commit in the main view, `<` returns to that commit's
+header, and from within a file, `,` returns to that file's header. The file keys
+stop at hidden files too, and pass between the files of one commit and those of
+the next. In the main view, these keys follow the order of the commits and files
+in the input, including separate commits piped from `git show` or `git log -p`.
+In the index list, they follow the order of the list, moving to the preceding or
+following commit or file row.
+
+Moving to a commit or a file with these keys, or from the index list, can bring
+the last one to the top of the screen. Scrolling stops once the end of the diff
+is at the bottom of the top quarter of the screen, and goes no further past that
+point when one of these moves has already passed it.
 
 Press `D` in that list to cycle its line-count policy. Normal counts include
 every added and removed line. The second policy removes pairs within one file
@@ -943,20 +961,31 @@ selected count policy, and the policy line in the summary says when the list is
 sorted.
 
 Press `C` in a diff or in its list to hide the files whose changes touch only
-comments, and press it again to show them. `C` compares the complete file before
-and after the change, using the comments that syntax highlighting finds. It
-therefore selects only files in a language whose highlighting marks comments, in
-a diff whose `index` line names both versions of the file (as `git diff` does),
-and only when the versions the viewer rebuilds from the repository or the
-working tree are the ones named. Editing a comment's text, or adding or removing
-a line that holds only comments and whitespace, leaves the code as it was. Where
-such a line can be content, an error, or an attribute, as in XML text, a YAML
-scalar, JSON, or a Rust doc comment, adding, removing, or editing it changes the
-file too. A line that follows code ending with a backslash continues that code,
-and a first line that starts with `#!` names the program that runs the file, so
-both are read exactly as written. Adding or removing a comment on a line that
-holds anything else changes the code, and so does a change to blank lines or
-other whitespace. Each side is read on its own, so a comment marker that turns
+comments, and press it again to show them. A Python or Starlark docstring is a
+comment, and syntax highlighting colors it as it colors other languages' doc
+comments. `C` compares the complete file before and after the change, using the
+comments that syntax highlighting finds. It therefore selects only files in a
+language whose highlighting marks comments, in a diff whose `index` line names
+both versions of the file (as `git diff` does), and only when the versions the
+viewer rebuilds from the repository or the working tree are the ones named.
+Editing a comment's text, or adding or removing a line that holds only comments
+and whitespace, leaves the code as it was. Where such a line can be content, an
+error, or an attribute, as in XML text, JSON, or a Rust doc comment, adding,
+removing, or editing it changes the file too. In YAML, adding or removing a
+comment line changes the file only where the comment ends a scalar before lines
+that would otherwise belong to it, or gives the last line of a block scalar a
+line break that it lacked. A line that starts with `#` inside a YAML block
+scalar, such as a shell comment in a workflow's `run: |` script, is part of the
+scalar's text. A `#cloud-config` or `## template:` header at the start of a YAML
+file, and the rest of a comment's line from a Helm or Jinja tag such as
+`{{ x }}`, are colored as keywords and are not comments, because cloud-init and
+template processors can act on them. A line that follows code ending with a
+backslash continues that code, and a first line that starts with `#!` names the
+program that runs the file, so both are read exactly as written. Adding or
+removing a docstring that is all that the body of a class or function holds
+changes the code. Adding or removing a comment on a line that holds anything
+else changes the code, and so does a change to blank lines or other whitespace
+outside comments. Each side is read on its own, so a comment marker that turns
 unchanged lines into a comment changes the code. `C` never selects a renamed or
 new file, a file whose mode changes, or a file whose byte order mark is added or
 removed.
@@ -2022,10 +2051,36 @@ sole member, for everyone and for good
 It refuses while the access list names any principal besides the identity the
 command connects as, `"*"` included, and names those principals, so that each
 one's removal is a `cf acl remove` of its own. It runs only when `--confirm` is
-the space's own DID, which a mistyped `--space` never resolves to. The memory
-server decides the deletion again, refusing a Home and a list that changed
-since, and revokes every session on the space. Deleting a self-owned space
-through a delegation chain is not part of this command.
+the space's own DID, which a mistyped `--space` never resolves to. A space that
+owns itself, whose access list's one entry is its own DID, is deleted through a
+delegation chain the command holds (`--delegations`); that entry is not one of
+the other principals it refuses for. It refuses the identity's Home space, which
+`cf id retire` deletes. The memory server decides the deletion again, refusing a
+list that changed since, and revokes every session on the space.
+
+## Retiring an identity
+
+`cf id retire --confirm <identity-DID>` deletes, for good, the identity's data
+on the server that nobody else can read, then its Home space
+([retiring an identity](../../docs/specs/random-space-identities.md#retiring-an-identity)).
+A space is deleted only when its access list names nobody but its owner: the
+identity, or, for a space that owns itself, the space, reached through a
+delegation its key issued to the identity. A space anyone else can read, whether
+through an entry or `"*"` (a shared space, a profile), is kept, so nobody else
+loses anything when the identity leaves. The command starts from the DIDs in
+Home's space list and the spaces of Home's profiles, and in each space it will
+delete it reads every document, following each one whose `did` field names a
+space, as an `inSpace` allocation record does. It reads every space first, and
+deletes nothing when an unshared space cannot be deleted: one that owns itself
+and declares no kind, or one it holds a delegation over that the server refuses.
+It prints a line per space: `deleted <DID>`, `already-deleted <DID>`,
+`absent
+<DID>` for a DID the server holds no space for, or `kept <DID>: <why>`,
+such as `kept <DID>: others can read it: anyone`. The Home space's line comes
+last, and a closing line restates what was kept. A failed deletion stops the
+command at the space it names, and running it again carries on; once the Home is
+deleted, it prints `already-deleted <identity-DID>` and does nothing more. It
+runs only when `--confirm` is the DID of the identity in the keyfile.
 
 ## Where a piece is created
 
@@ -2579,13 +2634,14 @@ platform names it, with its settings. The native runtime needs its store set up
 named, a Mac takes the home's default policy,
 `~/.local/share/runsc-cfc/cfc-policy.json`, where it is there, and the cfc-vm
 store's own otherwise; on Linux that file is the store's own policy, which the
-selection looks for once. On Linux its default network needs `pasta` (passt) and
-`setpriv` (util-linux) on `PATH`, and `unshare` for a root runner, and a refusal
-names the one missing; a named `none` or `host` network needs none of the three.
-A runner that is not root runs the store's `runsc` rootless, and pasta in a user
-namespace even with a `runsc` named by `CF_HARNESS_RUNSC_BINARY`, which runs as
-it is, so it needs a host that allows unprivileged user namespaces; where
-`user.max_user_namespaces` is 0, `kernel.unprivileged_userns_clone` is 0 or
+selection looks for once. On Linux a network that forwards host ports or names
+`bridge` needs `pasta` (passt) and `setpriv` (util-linux) on `PATH`, and
+`unshare` for a root runner, and a refusal names the one missing; any other
+network needs none of the three. A runner that is not root runs the store's
+`runsc` rootless, and pasta in a user namespace even with a `runsc` named by
+`CF_HARNESS_RUNSC_BINARY`, which runs as it is, so it needs a host that allows
+unprivileged user namespaces; where `user.max_user_namespaces` is 0,
+`kernel.unprivileged_userns_clone` is 0 or
 `kernel.apparmor_restrict_unprivileged_userns` is 1, the refusal names the
 `sudo sysctl -w` that allows them, or running as root. A Mac that is not Apple
 silicon has no native runtime. The runner derives that selection as it starts,
@@ -2745,6 +2801,25 @@ harness admits one level of delegation, so depth is `1`. Only a child's
 operation's arguments or page content. Other child tool steps, such as
 `submit_result`, omit `action`.
 
+A profile's fabric session reads at its identity's ceiling, that identity's own
+clause; the runner reads no space's ACL for a local job, so no space's clause is
+granted. A profile whose `fabric` sets `admitsUnscreened: true` also admits,
+beside that ceiling, a clause carrying either caveat on text someone else wrote,
+the unscreened prompt-injection caveat (`prompt-injection-risk-unscreened`) or
+the prompt-influence caveat (`prompt-influence`), from any source. That is how
+its jobs see the owner's data that came in unscreened, such as a Loom command's
+answer labeled the owner's and unscreened, and what a web page showed, which
+carries both. What agent browsing reads from a signed-in session is labeled
+`anyOf(User(<person>), web-account-data{<person>, <site>})`, so the person's own
+account data fits the identity's ceiling through its `User` alternative and
+needs no grant. A clause with no alternative that the ceiling or an admitted
+caveat kind covers stays outside the run, such as one made up of other
+principals or of caveats of other kinds, and every label stays on what the job
+observes. The jobs' acts are gated as any job's are: writes, external deliveries
+and unknown effects need a direct command under the enforce modes. A job that
+browses in its host's sessions keeps no fabric session, so the grant does not
+reach its agents.
+
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
 submitted task verbatim to `.job-task` before the first turn and puts its
@@ -2752,15 +2827,23 @@ location in the task's prompt slot. The workspace must have that name free.
 Follow-up messages arrive inline in the same conversation and workspace.
 
 A profile may grant `hostMounts`, a list of
-`{name, hostPath, sandboxPath, mode}` objects. Each names an existing host
-directory mounted into the job's sandbox, with `mode: "readonly"` or
-`"writable"`. Names start with an alphanumeric character and contain only
-alphanumerics, dots, underscores, or dashes; names must be unique. Host paths
-resolve relative to the profile file's directory and must name existing non-root
-directories. Sandbox paths must be absolute and non-root. The runner uses
-cf-harness's mount validation when reading the profile file, so an invalid grant
-refuses startup. Fields must fit the harness's comma-separated grammar: no
-commas or surrounding whitespace.
+`{name, hostPath, sandboxPath, mode, hidden?}` objects. Each names an existing
+host directory mounted into the job's sandbox, with `mode: "readonly"` or
+`"writable"`. `hidden` lists names in the directory's root the sandbox does not
+see, such as `.git`, each made of at most 255 ASCII letters, digits, dots,
+underscores or dashes. Where one is a directory on the host, every spelling the
+host's volume reads as it (`.GIT` on a volume that ignores case) is covered by
+an empty read-only one. Where it is a file or a link, or the volume ignores some
+characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot,
+every container is refused, so the job fails at its first command. A name that
+does not exist is left alone, so a writable mount lets a job create it. A
+narrowed request keeps a selected mount's hidden names. Mount names start with
+an alphanumeric character and contain only alphanumerics, dots, underscores, or
+dashes; names must be unique. Host paths resolve relative to the profile file's
+directory and must name existing non-root directories. Sandbox paths must be
+absolute and non-root. The runner uses cf-harness's mount validation when
+reading the profile file, so an invalid grant refuses startup. Fields must fit
+the harness's comma-separated grammar: no commas or surrounding whitespace.
 
 A request may narrow that grant with `hostMounts: [{name, mode?}]`, selecting
 only profile mounts and optionally lowering `writable` to `readonly`. An omitted
@@ -2965,15 +3048,19 @@ bindings.
 A caller that can show a browser declares `browserHost: {}` on enqueue, under a
 profile that admits one, and the job browses through it: the lane adds
 `delegate_task` and the `browser` subagent profile to that job alone, as the
-console's `--allow-browser-host` does for a turn. The caller holds
-`GET /jobs/<id>/browser/stream` open, a stream of server-sent
-`request {id, session, operation}` (with `session` absent for the job's unnamed
-session), `withdraw {id}` and `close` events, and answers each operation with
-`POST /jobs/<id>/browser/result {id, result}` (the operations and results are
-cf-harness's `contracts/browser-host.ts`). The semantics are the console host's:
-every operation is answered, one withdrawn while the host holds it is
-acknowledged by its answer before the next operation for the same session is
-sent, other sessions and every `session-list` and `site-of` carry on, and the
+console's `--allow-browser-host` does for a turn. A caller whose browser keeps
+named sessions declares `browserHost: {"sessions": true}`. Where the job's
+`context` also names the person, the runner reads the person's consent in it and
+in the messages to its conversation, and the job then browses in those sessions,
+or has no browser. A job that a runner which predates sessions added browses
+through a child. The caller holds `GET /jobs/<id>/browser/stream` open, a stream
+of server-sent `request {id, session, operation}` (with `session` absent for the
+job's unnamed session), `withdraw {id}` and `close` events, and answers each
+operation with `POST /jobs/<id>/browser/result {id, result}` (the operations and
+results are cf-harness's `contracts/browser-host.ts`). The semantics are the
+console host's: every operation is answered, one withdrawn while the host holds
+it is acknowledged by its answer before the next operation for the same session
+is sent, other sessions and every `session-list` and `site-of` carry on, and the
 job's end says `close` and settles anything outstanding as `session-ended`.
 Unlike the console's, the stream is resumable, since the caller is usually a
 relay: a dropped stream leaves the host open, a new attach replaces the old and
@@ -3824,8 +3911,22 @@ under a name, though a shared pattern opened by its id, as an import or
 `--from-index` does, still works. `--self-built` says whether that covers the
 patterns they build themselves in `cf` and Claude Code.
 
-`cf index whoami` says which member the index sees the identity as. An admin
-admits a key without an invite with `cf index admit <did>`.
+`cf index whoami` says which member the index sees the identity as, and how many
+keys of its own it has (`keys` in `--json`, absent from an index that does not
+count them): its root, a linked key for each further key the person enrolled by
+signing in on the index's enroll page, and any legacy keys. A linked key signs
+only for itself and always acts as `user`. An admin admits a key without an
+invite with `cf index admit <did>`.
+
+Anyone may sign in on the enroll page. An address in the index's own domain
+enrolls its keys at once; any other enrolls them only once an admin allows it.
+One nobody has decided on waits in a queue with the keys it presented.
+`cf index email-queue` lists the queue (`--status allowed` or
+`--status rejected` lists the decisions instead). An admin lets an address in
+with `cf index allow-email`, which enrolls the keys it was waiting with so the
+person has nothing more to do, and turns one away with `cf index reject-email`;
+both take the address. An address can be allowed before its person signs in. All
+three are for admins.
 
 ### Private versions
 
@@ -4495,6 +4596,12 @@ request instead.
   Redemption never lowers access someone already has. Output includes the bearer
   code; `--shell <origin>` also produces a join URL whose code is in the
   fragment. The link carries no access; the service holds it.
+  `--for-profile <space>` addresses the invitation to the profile that is that
+  space's root: the command reads the one principal the profile's label
+  represents, through a runtime of its own, and only that principal can redeem
+  or preview the invitation. It admits one identity, so `--max-uses` must be 1.
+  A space with no profile there, or one whose profile does not represent one
+  principal alone, is refused before anything is sent.
 - `cf space invite redeem <invite-id> --code-file <path>` reads the code from a
   file; `--code-file -` reads stdin. The signing identity receives the grant.
 - `cf space invite list` lists active metadata without codes or verifiers.
@@ -4512,11 +4619,12 @@ Creation saves its credentials before sending the request. With
 and exclusively creates a private file (0600), or loads an existing private
 regular file. Existing files are never overwritten; symlinks, malformed data,
 and mismatched host, space, signing identity, access, TTL, or max uses are
-refused before sending. Retry with the same creation flags and `--request-file`
-to reuse the exact invitation after a lost response or CLI restart. `--shell`
-only changes the output link and may differ on a retry. Retained requests are
-read through one verified open file descriptor. The CLI refuses reuse when it
-cannot verify the opened file's identity.
+refused before sending, as is a mismatched addressee, which the command reads
+again on a retry. Retry with the same creation flags and `--request-file` to
+reuse the exact invitation after a lost response or CLI restart. `--shell` only
+changes the output link and may differ on a retry. Retained requests are read
+through one verified open file descriptor. The CLI refuses reuse when it cannot
+verify the opened file's identity.
 
 Without `--request-file`, each creation saves a new file under
 `$XDG_STATE_HOME/commonfabric/space-invites`, defaulting to

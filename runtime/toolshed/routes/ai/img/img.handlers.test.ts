@@ -4,6 +4,7 @@ import type { QueueStatus } from "@fal-ai/client";
 import type { ImageClient } from "./img.handlers.ts";
 import { createImageRouter } from "./img.index.ts";
 import { createTestApp } from "@/lib/create-app.ts";
+import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 import {
   afterEach,
   beforeEach,
@@ -76,7 +77,7 @@ describe("img.handlers", () => {
 
   describe("GET /api/ai/img", () => {
     it("generates a square image, downloads it, and serves it as a cache miss", async () => {
-      const response = await app().request("/api/ai/img?prompt=cat");
+      const response = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
 
       expect(response.status).toBe(200);
       expect(response.headers.get("Content-Type")).toBe("image/webp");
@@ -90,20 +91,23 @@ describe("img.handlers", () => {
       expect(fetchedUrls).toEqual([IMAGE_URL]);
     });
 
-    it("returns the CORS origin header on the image response", async () => {
-      const response = await app().request("/api/ai/img?prompt=cat", {
-        headers: { Origin: "https://app.example.com" },
-      });
+    it("returns an image that neither a shared cache may keep nor another origin may read", async () => {
+      const response = await firstPartyRequest(
+        app(),
+        "/api/ai/img?prompt=cat",
+        {
+          headers: { Origin: "https://app.example.com" },
+        },
+      );
 
       expect(response.status).toBe(200);
-      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-      expect(response.headers.get("Access-Control-Expose-Headers")).toContain(
-        "X-Disk-Cache",
-      );
+      expect(response.headers.get("Cache-Control")).toContain("private");
+      expect(response.headers.get("Access-Control-Allow-Origin")).toBe(null);
     });
 
     it("requests a custom size when both width and height are given", async () => {
-      const response = await app().request(
+      const response = await firstPartyRequest(
+        app(),
         "/api/ai/img?prompt=cat&width=640&height=480",
       );
       await response.arrayBuffer();
@@ -116,16 +120,19 @@ describe("img.handlers", () => {
     });
 
     it("requests a square image when only the width is given", async () => {
-      const response = await app().request("/api/ai/img?prompt=cat&width=640");
+      const response = await firstPartyRequest(
+        app(),
+        "/api/ai/img?prompt=cat&width=640",
+      );
       await response.arrayBuffer();
 
       expect(subscribeCalls[0].input.image_size).toBe("square");
     });
 
     it("serves a repeated request from the disk cache without generating again", async () => {
-      const first = await app().request("/api/ai/img?prompt=cat");
+      const first = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
       await first.arrayBuffer();
-      const second = await app().request("/api/ai/img?prompt=cat");
+      const second = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
 
       expect(second.status).toBe(200);
       expect(second.headers.get("X-Disk-Cache")).toBe("HIT");
@@ -135,9 +142,10 @@ describe("img.handlers", () => {
     });
 
     it("keys the cache on the size as well as the prompt", async () => {
-      const square = await app().request("/api/ai/img?prompt=cat");
+      const square = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
       await square.arrayBuffer();
-      const sized = await app().request(
+      const sized = await firstPartyRequest(
+        app(),
         "/api/ai/img?prompt=cat&width=640&height=480",
       );
       await sized.arrayBuffer();
@@ -155,7 +163,7 @@ describe("img.handlers", () => {
           "?prompt=cat&width=640.5&height=480",
         ]
       ) {
-        const response = await app().request(`/api/ai/img${query}`);
+        const response = await firstPartyRequest(app(), `/api/ai/img${query}`);
         await response.arrayBuffer();
         expect(response.status).toBe(422);
       }
@@ -167,7 +175,10 @@ describe("img.handlers", () => {
         const data of [undefined, {}, { images: [] }, { images: [{}] }]
       ) {
         generate = () => Promise.resolve({ data });
-        const response = await app().request("/api/ai/img?prompt=cat");
+        const response = await firstPartyRequest(
+          app(),
+          "/api/ai/img?prompt=cat",
+        );
 
         expect(response.status).toBe(500);
         expect(await response.json()).toEqual({
@@ -180,7 +191,7 @@ describe("img.handlers", () => {
 
     it("returns 500 and caches nothing when the image download fails", async () => {
       download = () => Promise.resolve(new Response("gone", { status: 404 }));
-      const response = await app().request("/api/ai/img?prompt=cat");
+      const response = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
 
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({
@@ -189,14 +200,14 @@ describe("img.handlers", () => {
       await expect(Deno.stat(cacheDir)).rejects.toThrow(Deno.errors.NotFound);
 
       download = () => Promise.resolve(new Response(IMAGE_BYTES));
-      const retried = await app().request("/api/ai/img?prompt=cat");
+      const retried = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
       await retried.arrayBuffer();
       expect(retried.headers.get("X-Disk-Cache")).toBe("MISS");
     });
 
     it("returns 500 when the model call throws", async () => {
       generate = () => Promise.reject(new Error("quota exceeded"));
-      const response = await app().request("/api/ai/img?prompt=cat");
+      const response = await firstPartyRequest(app(), "/api/ai/img?prompt=cat");
 
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({
@@ -207,7 +218,7 @@ describe("img.handlers", () => {
 
   describe("POST /api/ai/img", () => {
     function post(body: unknown) {
-      return app().request("/api/ai/img", {
+      return firstPartyRequest(app(), "/api/ai/img", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),

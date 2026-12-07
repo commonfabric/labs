@@ -13,8 +13,8 @@
 
 import { bodyLimit } from "@hono/hono/body-limit";
 import { cors } from "@hono/hono/cors";
-import type { Runtime } from "@commonfabric/runner";
 import { createRouter } from "@/lib/create-app.ts";
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
 import type { AppRouteHandler } from "@/lib/types.ts";
 import {
   type IngestLogger,
@@ -26,10 +26,12 @@ import * as routes from "./ingest.routes.ts";
 /** What the ingest handlers reach outside the request. */
 export interface IngestHandlerDeps {
   /**
-   * The runtime that holds the registry and the journals. A function, because
-   * the server assigns its runtime after the module graph loads.
+   * The dependencies of a check of a channel's owner against its space's
+   * ACL, which include the runtime that holds the registry and the journals.
+   * A function, because the server assigns its runtime after the module graph
+   * loads.
    */
-  runtime: () => Runtime;
+  authority: () => SpaceAuthorityDeps;
 
   /** The space holding the channel registry. */
   serviceSpace: string;
@@ -67,7 +69,7 @@ const append = async (
   const rawBody = await request.text();
 
   return await processIngest(
-    deps.runtime(),
+    deps.authority(),
     deps.serviceSpace,
     id,
     token,

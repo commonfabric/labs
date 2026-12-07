@@ -63,16 +63,17 @@ first run does without.
    silicon) the console takes it from the cfc-vm store that gVisor's macOS
    installer writes; on Linux, from the store gVisor's Linux installer writes
    under `~/.local/share/runsc-cfc`, rootless for a user that is not root, with
-   `pasta` (passt) for the network. Install the store for your platform from the
-   gVisor release. On Linux, install passt as well (`sudo apt install passt`),
-   and util-linux, whose `setpriv` ties what `pasta` runs to `pasta`, and whose
-   `unshare` a root console's `pasta` runs under; the store's installer provides
-   neither; a refusal names what to install, and
-   `CF_HARNESS_DOCKER_NETWORK_MODE=none` or `host` needs none of the three. A
-   console that is not root also needs a host that allows unprivileged user
-   namespaces, for the store's `runsc`, which runs rootless whatever the
-   network, and for pasta's network even with a named `runsc`: where
-   `user.max_user_namespaces` is 0, `kernel.unprivileged_userns_clone` is 0 or
+   `pasta` (passt) for the network of a console that forwards host ports or
+   names `bridge`. Install the store for your platform from the gVisor release.
+   On Linux, install passt as well (`sudo apt install passt`), and util-linux,
+   whose `setpriv` ties what `pasta` runs to `pasta`, and whose `unshare` a root
+   console's `pasta` runs under; the store's installer provides neither; a
+   refusal names what to install, and a console that forwards no host port and
+   names no `bridge` network needs none of the three. A console that is not root
+   also needs a host that allows unprivileged user namespaces, for the store's
+   `runsc`, which runs rootless whatever the network, and for pasta's network
+   even with a named `runsc`: where `user.max_user_namespaces` is 0,
+   `kernel.unprivileged_userns_clone` is 0 or
    `kernel.apparmor_restrict_unprivileged_userns` is 1 (Ubuntu 23.10 and later),
    it is refused, naming the `sudo sysctl -w` that allows them, or running as
    root. With no CFC policy named, a Mac takes the home's default policy,

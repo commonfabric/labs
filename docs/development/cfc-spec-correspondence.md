@@ -141,8 +141,8 @@ The vocabulary:
    `FORMALIZATION.md`, `THEOREM-MAP.md`, `COVERAGE.md`, `MODULE-INDEX.md`
    when the module map changes, `PROOF-ROADMAP.md` when the frontier does, and
    the chapter's own formal-correspondence note, which is where a reader of
-   the prose meets the proof. A residual the ruling accepts is a theorem under
-   an explicit hypothesis; a cryptographic assumption is prose beside an
+   the prose meets the proof. A residual the ruling leaves open is a theorem
+   under an explicit hypothesis; a cryptographic assumption is prose beside an
    abstracted definition, never a theorem; a variant the ruling rejects is a
    `decide`-checked counterexample in the examples module. Deferring a
    proof is the exception, taken when the model the rule needs does not exist
@@ -248,8 +248,8 @@ a labs document as a blocking finding. A reviewer of a specs ruling pull
 request checks that the body says whether the entry was already answered at
 specs `main`, states the runtime's conformance under the current and the
 applied text, carries its proof, and, where it defers one, says why and names
-the `FUTURE-SPEC-WORK.md` entry. Ian Hickson reviews the pull requests that
-change this procedure or the machinery behind it; the CFC owner rules.
+the `FUTURE-SPEC-WORK.md` entry. Pull requests that change this procedure or the
+machinery behind it need human review; the CFC owner rules.
 
 ## Without access to the specification
 
@@ -487,6 +487,26 @@ until the next regeneration after the ruling. @danfuzz authorized landing this
 ahead of the ruling, without a flag, on 2026-11-14. The conformance statement's
 §9 records the gap.
 
+The Shelf's audience fit at a display (§8.10.6) runs ahead of a ruling. Inside
+a `cf-shelf`, or an element carrying `shelfMark`, the render worker shows a
+value only when each payload read behind it is covered by a stored clause that
+admits no reader but the viewer, fitted before the exchange rules. One kind of
+read is admitted without such a clause: view-shaped content in a document no
+label touches, which is how a pattern's own markup is stored, and which also
+covers an unlabeled value a pattern copies into a view node and a view node
+written into an unlabeled document. The pinned text has no display region that
+declares an audience. Against that text the rule only adds refusals: the
+ceiling fit runs afterwards unchanged, a display with no Shelf decides as
+before, and nothing is persisted, so it runs at the strict default under one
+`SPEC-PENDING` marker, at `audienceRefusal()` in
+`runtime/html/src/worker/display-fit.ts`. Against the rule's own stricter
+reading, under which an unlabeled value fails wherever it is stored, the
+markup admission is not fail-closed and has no dial, so in that respect the
+rule does not satisfy step 4 above, and is recorded here as an exception. The
+marker also stands for the reads `payloadReads()` in `cfc/prepare.ts` leaves
+out of the fit and for the markup admission. The conformance statement's §13
+records the gap.
+
 The owner release by intent (§8.12.7 route 2d) implements
 [specs#90](https://github.com/commonfabric/specs/pull/90) ahead of its ruling.
 A space's owner, on a request they sign and the store verifies, removes named
@@ -631,6 +651,56 @@ more and needs no marker. @danfuzz's authorization of regular labs pull
 requests ahead of unresolved specs dependencies covers landing it; that
 authorization does not establish specification conformance or amend this
 procedure. The conformance statement's §2 records the gap.
+
+The labels and release rules of agent browsing in separate sessions
+(`runtime/cf-harness/src/cfc-browsing.ts` and
+`runtime/cf-harness/src/browsing/`) implement
+[specs#113](https://github.com/commonfabric/specs/pull/113), §13.13.19, ahead of
+its ruling, as its head `2e61a4da` has it. Their deciding sites carry the
+`SPEC-PENDING` marker. One part admits more than that head: an input that enters
+a value into a field of a form with a card field is judged by checkers where the
+head has code refuse it. The conformance statement's §12 records it as an open
+problem. What labels a result, a session, a browsing scope or the person's words
+adds clauses, and what a site may receive is refused unless a rule names it, so
+each is fail-closed at the strict default. The agents' observing the person's
+account data and released values, and the main agent's acting, admit more at the
+strict default, with no default-off dial, so they do not satisfy step 4 above.
+They run only for a job whose browser host declares that it keeps sessions,
+whose command host names the person, and which the runner added reading that
+consent, and only when the person consented to its words, by an intent the
+runner minted over them or a standing grant with exactly those words, and those
+words plainly ask for the web and for nothing of the person's own. That
+condition keeps a browser host or command host that predates sessions working as
+before, and is not a dial. Ian Hickson directed landing it this way, recorded
+here as a nonconforming semantic gap pending specs#113, on 2026-12-01, in these
+words as given to the agent session coordinating the work: "you may assume
+specs#113 is going to be approved eventually; work under that assumption. do not
+put anything behind experimental flags." That direction does not supply a
+ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
+conformance statement's §12 records the gap until specs#113 merges and a
+reconciled pin addresses it.
+
+The labels and provenance of `web_fetch` in runs that do not browse
+(`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
+`runtime/cf-harness/src/tools/web-fetch.ts`, the `web_fetch` observation in
+`runtime/cf-harness/src/prompt-loop.ts`, and the record's label in
+`runtime/cf-harness/src/engine.ts`) implement
+[specs#120](https://github.com/commonfabric/specs/pull/120), §13.14 rows WF1 to
+WF5, which merged after the snapshot's pin. Those sites keep the
+`SPEC-PENDING` marker until the snapshot is regenerated at a commit that
+holds the ruling, as step 4 says. Every result the model is shown carries the
+two prompt caveats sourced to the web page at each origin the fetch asked, and
+none where the run's read ceiling and observation policy do not admit them,
+since then the tool fetches nothing. A call that saves a picture is a write,
+authorized as one and refused to a read-only subagent profile, and where the
+sandbox runs under a CFC policy the file carries those caveats and the run's
+model-context label. The `kind: "url-fetch"` variant of `ExternalIngest` and
+`NetworkProvenance` are declared in `base/api/cfc.ts`; the runtime mints them
+only into the record a host asks for with `--web-fetch-record`, and stores
+them nowhere. One rule of specs#120 is not implemented: §8.10.5's
+requirement that evidence about a web-page source carry a matching
+`valueRef`. The conformance statement's §14 records it, and the departures
+from the pinned text.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by

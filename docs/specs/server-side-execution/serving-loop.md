@@ -1021,6 +1021,27 @@ the lease:
   such a thread keeps whatever core it was spinning on until the process restarts.
   A thread that does wake has lost its port to the memory server, so no commit of
   its own reaches the store.
+- The pool closes the SQLite connections a worker leaves open once the worker's
+  thread has been torn down, whatever ended it: the watchdog, the heap limit,
+  or an error. `@db/sqlite` holds a connection as raw memory rather than as a
+  resource of the thread's runtime, so ending the thread closes none of them,
+  and each would keep its page cache (up to the `cache_size` of
+  memory-v2/02-storage.md §2), its file descriptors, and any read transaction
+  it was in, which stops every WAL checkpoint of the store from completing.
+  The worker's engines record each connection in a shared ledger the pool
+  hands the worker (`sqlite/connection-ledger.ts`), and clear the record just
+  before closing the connection themselves. The worker holds a loopback
+  connection to the pool's teardown watch (`thread-teardown.ts`), whose end
+  is the thread's teardown: `terminate()` and the `exit` event of a
+  `node:worker_threads` thread come while the thread may still run, and so
+  does the release of its Web Locks. On that end the pool finalizes and
+  closes what the ledger still names. A thread that stalls for good is never
+  torn down, and its connections stay open with it; so are those of a thread
+  torn down only after the pool has closed, since closing stops the watch.
+  Nor does the pool close the connections of a worker that could not connect
+  to the watch, a connection the ledger had no free slot for, or any
+  connection at all where the libsqlite3 file `@db/sqlite` loaded cannot be
+  bound again; each of these logs a warning.
 - Each lease a kill releases counts in `lease.lost` (§7), summed across every
   worker killed. A commit the killed worker left in flight reaches
   admission naming a holder the map no longer holds, and is refused.
@@ -1534,10 +1555,25 @@ executing:
 
   The loop records at the end of a cycle whose settle did not exhaust its
   deadline, with the scheduler idle and no effect outstanding, for the
-  pieces a computation of which changed, once the wave has committed every
-  contribution. A record names the slices a live computation of the piece
-  ran at, which are those of the viewers demanding the piece then, and
-  replaces them; a viewer's slice it does not name keeps its rows and its
+  pieces a computation of which changed and the pieces whose program was
+  installed, once the wave has committed every contribution. A piece whose
+  program registers no computation under it, handlers alone or pieces it
+  instantiates, has no computation to change: it is recorded when its
+  program is installed, and its record names no slice and no write, so the
+  index holds a `space` slice of it whose only read is the piece's result
+  document. A start of such a piece writes nothing but what setup writes,
+  so a root that leads to it is served from the store while that slice is
+  clean, its owned cells pass and the pieces beneath it pass, and an event
+  to one of its streams starts it as it starts any piece left unstarted. Its
+  cells are ones setup wrote, so a slice that reads one is not stale for
+  it. Three such pieces are not recorded this way, and where the scheduler
+  holds no node of one, a root that leads to it is loaded: a piece whose
+  result document is narrower than the space,
+  a piece whose program has a `passthrough` node, and a piece while the
+  program installed for it is not the one its pattern pointer names, as
+  while a swap is under way. A record names the slices a live computation of
+  the piece ran at, which are those of the viewers demanding the piece then,
+  and replaces them; a viewer's slice it does not name keeps its rows and its
   mark. A record that names no `space` slice was taken while nothing live
   ran at the space's key, as a runtime takes of a piece an enclosing start
   instantiated while no session demands what it writes. Where the record
@@ -2103,8 +2139,8 @@ are advances that commute, so they REBASE like other
 non-re-derivable writes; a rebase that conflicts semantically DROPS
 the contribution whole — there is no event to requeue, and the loop
 re-derives its bookkeeping next wave (a raced watermark advance is
-re-advanced; watermark forgery is an accepted authored intrusion —
-protocol.md §1's threat model). Bookkeeping writes conflict when their
+re-advanced; watermark forgery is the open problem protocol.md §1's
+threat model records). Bookkeeping writes conflict when their
 document moves past the wave's basis. A scoped-default seed also conflicts
 with another tenure's or a client's write that its replica had yet to see
 at seal. It can find a
@@ -2369,16 +2405,28 @@ first does so for free. The classes:
   Nothing bounds the laps themselves: a document written faster than
   the loop replays conflicts on every lap, and `events.staleReadRequeues`
   (§7) is where that shows. A requeue decided at the commit step, for a
-  stale read or a semantic rebase conflict alike, carries the order
-  events.md §2 promises: every `event-handler` contribution in the wave
-  whose durable entry sits later in the same stream requeues with it,
-  and the drain holds those entries behind the requeued head (events.md
-  §5's arrival-order barrier) until its replay commits. Derivations
+  stale read, a semantic rebase conflict, or a write to another database
+  alike, carries the order events.md §2 promises: every `event-handler`
+  contribution in the wave whose durable entry sits later in the same
+  stream requeues with it, an entry the wave appends sitting behind every
+  stored one, and the drain holds those entries behind the requeued head
+  (events.md §5's arrival-order barrier) until its replay commits. Derivations
   downstream of the withdrawn writes need no fold beyond the read
   closure: the replay's commit dirties the runs whose recorded reads it
   touches, and a replay that writes what the store already holds
   commits nothing, leaving values computed from exactly that state in
   place.
+
+  A run sealed into a later wave can read a pending write of an earlier
+  wave that is still to commit. When the earlier wave withdraws that
+  write, the replica rejects the later run on its own (a dependency
+  cascade): its sealed writes in that space, or, in a space where it
+  wrote nothing, the reads its seal handed over. The later wave
+  withdraws the run when it commits, as it withdraws one that read a
+  withdrawn contribution of its own: an `event-handler` contribution
+  requeues and anything else drops, a derivation being re-armed by the
+  replica's rollback. Committing it would put writes in the store
+  computed from a write that never landed.
 
 **A consequence write the firing session overwrote is SUPERSEDED.** An
 event's consequence takes effect at the event's place in the order of
@@ -2469,6 +2517,21 @@ takes over a policy manifest it consulted, for any kind of contribution.
 The batch carries no confirmed reads, so a value pin is how a
 contribution brings a document it read and did not write into the wave's
 concurrency check.
+
+A home wave commit writes at most one physical SQLite database. After
+conflict resolution, the databases the surviving contributions write take
+turns: the one that has waited longest goes first, or the first one sealed
+when none has waited. Contributions writing only other databases requeue when
+they are event handlers and drop whole otherwise, and those databases wait for
+a later wave. A derivation deferred this way is rearmed after rollback, whether
+or not its inputs changed. The maintenance of an indexed collection makes a
+deferred transaction again without counting it as a withdrawal. The withdrawal
+closure also removes the readers, same-event siblings, and cascade children of
+a deferred contribution before any foreign or home batch commits. Database
+instances are distinguished by the database id and the run's resolved scope
+key. Multiple writes to the selected instance stay together. A single run or
+event writing multiple instances is invalid. A wave holding it with the
+selected instance remains subject to the store's transaction refusal.
 
 **Recomputation after a drop arrives by DEPENDENCY ONLY (Q1, RULED
 2026-08-05).** A dropped superseded write has no recompute trigger of
@@ -3088,8 +3151,8 @@ drainInFlightSkips, failedWithWorker, visibilityBarriers, visibilityRecoveries,
 visibilityDeferrals, deferredRescansArmed, deferredRescansFired,
 lt1LeftoversPurged, lt1LateSealsRefused, orphanDeliveriesRefused,
 handlerNotRunDeferrals, handlerNotRunWaits, staleReadRequeues,
-arrivalHeldDeferrals, originPendingDeferrals, programWaitDeferrals,
-loadParkDeferrals,
+streamOrderRequeues, arrivalHeldDeferrals, originPendingDeferrals,
+programWaitDeferrals, loadParkDeferrals,
 loadParkFailures, deliveryDeferralsActive, deliveryFailuresActive,
 maxAccumulatedDeliveryFailureMs, deliveryFailureWakesArmed,
 deliveryFailureWakesFired, needsAttention: {total, byPhase},
@@ -3208,7 +3271,12 @@ the wave commit for a stale recorded read (§3d), once per requeue, the
 later entries of the stream folded in behind one included — a count that
 climbs on one stream names a document written faster than the loop
 replays the handler reading it, which the catch-up gate bounds per lap
-and nothing bounds in total; `storeReads` counts the engine reads that the store
+and nothing bounds in total; `events.streamOrderRequeues` counts events
+requeued at the wave commit because an earlier entry of their stream has
+its consequence neither in the store nor in a contribution the wave sealed
+before theirs (events.md §2, "Ordering"), each of which is delivered
+again, the later entries such a requeue takes with it not included;
+`storeReads` counts the engine reads that the store
 read-through posture (§1 plane (a)) performs for serving replicas, and
 `storeRefreshes` counts the held documents it re-reads off the feed, both
 zero while the posture is off; `unstampedSealRefusals` counts write-carrying

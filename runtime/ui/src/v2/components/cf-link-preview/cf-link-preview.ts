@@ -1,12 +1,16 @@
+import type { RuntimeClient } from "@commonfabric/runtime-client";
+import { consume } from "@lit/context";
 import { css, html, nothing } from "lit";
 import { property, state } from "lit/decorators.js";
 import { BaseElement } from "../../core/base-element.ts";
+import { runtimeContext } from "../../runtime-context.ts";
 
 /**
  * CFLinkPreview - Renders a rich link preview card for a given URL
  *
  * Fetches metadata and a screenshot via the /api/link-preview endpoint
- * (which proxies through Jina to avoid SSRF concerns).
+ * (which proxies through Jina to avoid SSRF concerns). The runtime signs the
+ * request; without a runtime, the card has no metadata.
  *
  * @element cf-link-preview
  * @attr {string} url - The URL to generate a preview for
@@ -172,6 +176,11 @@ export class CFLinkPreview extends BaseElement {
   @property({ type: String, reflect: true })
   accessor url = "";
 
+  /** The runtime that requests the preview. */
+  @consume({ context: runtimeContext, subscribe: true })
+  @property({ attribute: false })
+  accessor runtime: RuntimeClient | undefined = undefined;
+
   @state()
   private accessor _loading = false;
 
@@ -184,7 +193,8 @@ export class CFLinkPreview extends BaseElement {
   @state()
   private accessor _image = "";
 
-  private _abortController: AbortController | null = null;
+  /** Identifies the latest request, whose response is the one shown. */
+  #latest: object | undefined;
 
   constructor() {
     super();
@@ -196,56 +206,45 @@ export class CFLinkPreview extends BaseElement {
   ) {
     super.willUpdate(changedProperties);
 
-    if (changedProperties.has("url") && this.url) {
+    if (
+      (changedProperties.has("url") || changedProperties.has("runtime")) &&
+      this.url
+    ) {
       this._fetchPreview();
     }
   }
 
-  override disconnectedCallback() {
-    super.disconnectedCallback();
-    if (this._abortController) {
-      this._abortController.abort();
-      this._abortController = null;
-    }
-  }
-
   private async _fetchPreview() {
-    // Abort any in-flight fetch
-    if (this._abortController) {
-      this._abortController.abort();
-    }
+    const request = this.#latest = {};
 
     // Reset state
-    this._loading = true;
+    this._loading = this.runtime !== undefined;
     this._title = "";
     this._description = "";
     this._image = "";
 
-    // Create new abort controller
-    const controller = new AbortController();
-    this._abortController = controller;
+    if (!this.runtime) return;
 
     try {
-      const apiUrl = `/api/link-preview/${encodeURIComponent(this.url)}`;
-      const response = await fetch(apiUrl, {
-        signal: controller.signal,
-      });
+      const response = await this.runtime.fetchToolshed(
+        `/api/link-preview/${encodeURIComponent(this.url)}`,
+      );
 
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
 
       const data = await response.json();
+      if (this.#latest !== request) return;
 
       this._title = data.title || "";
       this._description = data.description || "";
       this._image = data.image || "";
       this._loading = false;
     } catch {
-      // Only update state if this controller is still the active one;
-      // otherwise a newer fetch has already taken over. A failed fetch
-      // leaves no title or image, so the fallback card is shown.
-      if (this._abortController !== controller) return;
+      // A failed fetch leaves no title or image, so the fallback card is
+      // shown.
+      if (this.#latest !== request) return;
       this._loading = false;
     }
   }

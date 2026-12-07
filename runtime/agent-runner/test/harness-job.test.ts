@@ -23,6 +23,7 @@ import {
 
 import {
   HARNESS_JOB_GRANT_ENV_KEYS,
+  type HarnessJobOptions,
   type HarnessJobSpec,
   runHarnessJob,
   selectHarnessJobSandboxRuntime,
@@ -123,6 +124,7 @@ describe("runHarnessJob()", () => {
       onEvent?: (event: HarnessTranscriptEvent) => void;
       report?: (message: string) => void;
       browserHost?: LocalJobBrowserHost;
+      browsing?: HarnessJobOptions["browsing"];
 
       /** Leaves the harness to read the process's environment. */
       processEnv?: boolean;
@@ -140,6 +142,7 @@ describe("runHarnessJob()", () => {
       ...(options.browserHost !== undefined
         ? { browserHost: options.browserHost }
         : {}),
+      ...(options.browsing !== undefined ? { browsing: options.browsing } : {}),
       harnessDeps: {
         ...(options.processEnv === true ? {} : { env: SCRIPTED_ENV }),
         fabricSessionFactory: () =>
@@ -468,6 +471,26 @@ describe("runHarnessJob()", () => {
     expect(seen.loopOptions!.loomCommands).toEqual(commands);
   });
 
+  it("passes the spec's picture record file into the harness, and none when the spec names none", async () => {
+    const records = await Deno.realPath(await Deno.makeTempDir());
+    try {
+      const path = join(records, "job-own-id.jsonl");
+      const named = await runScripted(
+        plainSpec({ tools: ["web_fetch"], webFetchRecordPath: path }),
+        answering("Titan"),
+      );
+      expect(named.result.outcome).toBe("completed");
+      expect(named.seen.loopOptions!.webFetchRecordPath).toBe(path);
+      const unnamed = await runScripted(
+        plainSpec({ tools: ["web_fetch"] }),
+        answering("Titan"),
+      );
+      expect(unnamed.seen.loopOptions!.webFetchRecordPath).toBeUndefined();
+    } finally {
+      await Deno.remove(records, { recursive: true });
+    }
+  });
+
   it("hands a browser host to the run's engine, with the subagent profiles the spec allows", async () => {
     const host = new LocalJobBrowserHost();
     const { result, seen } = await runScripted(
@@ -486,6 +509,43 @@ describe("runHarnessJob()", () => {
       "delegate_task",
       "submit_result",
     ]);
+  });
+
+  it("hands a browser host's sessions to the run's main agent, with the subagent profiles the spec allows", async () => {
+    const host = new LocalJobBrowserHost();
+    const { result, seen } = await runScripted(
+      plainSpec({
+        tools: ["web_fetch", "delegate_task"],
+        subagentProfiles: ["browser"],
+      }),
+      answering("Titan"),
+      {
+        browserHost: host,
+        browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+      },
+    );
+    expect(result.outcome).toBe("completed");
+    expect(seen.loopOptions?.engine?.browsing?.role).toBe("main");
+    expect(seen.loopOptions?.allowedSubagentProfiles).toEqual(["browser"]);
+    expect(seen.loopOptions?.allowedToolIds).toEqual([
+      "web_fetch",
+      "delegate_task",
+      "submit_result",
+    ]);
+  });
+
+  it("fails a run handed a browser host without the person's consent to its task", async () => {
+    const { result, seen } = await runScripted(
+      plainSpec({}),
+      answering("Titan"),
+      {
+        browserHost: new LocalJobBrowserHost(),
+        browsing: { person: "did:key:zPerson" },
+      },
+    );
+
+    expect(result).toMatchObject({ outcome: "failed" });
+    expect(seen.loopOptions).toBeUndefined();
   });
 
   it("takes no grant from the runner's environment, and keeps its model settings", async () => {
@@ -901,6 +961,36 @@ describe("runHarnessJob()", () => {
       expect(
         (seen.loopOptions?.inputCells ?? []).map((cell) => cell.name),
       ).toEqual(["book"]);
+    });
+
+    it("configures the observation policy the spec's fabric part admits beside its ceiling", async () => {
+      const ceiling = [{ type: "https://cfc.test/atom/user", subject: "me" }];
+      const fabric = {
+        host: "https://toolshed.example",
+        space: SPACE,
+        identityKeyPath: join(runRoot, "unused.key"),
+        maxConfidentiality: ceiling as never,
+        inputs: {},
+      };
+      const kinds = [
+        "https://commonfabric.org/cfc/concepts/prompt-injection-risk-unscreened",
+      ];
+      const admitting = await runScripted(
+        plainSpec({ fabric: { ...fabric, caveatKinds: kinds } }),
+        answering("Titan"),
+      );
+      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
+        cfcReadMaxConfidentiality: ceiling,
+        cfcReadCaveatKinds: kinds,
+      });
+
+      const plain = await runScripted(
+        plainSpec({ fabric }),
+        answering("Titan"),
+      );
+      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
+        "cfcReadCaveatKinds",
+      );
     });
 
     it("admits the spec's foreign spaces to the fabric session", async () => {

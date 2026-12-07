@@ -22,7 +22,10 @@ import {
 } from "@commonfabric/memory/v2";
 import { Server } from "@commonfabric/memory/v2/server";
 import { authorizeLoopbackSessionOpen } from "@commonfabric/memory/v2/session-open-auth";
-import { PiecesController } from "@commonfabric/piece/ops";
+import {
+  ensurePrivateInboxOf,
+  PiecesController,
+} from "@commonfabric/piece/ops";
 import {
   ACLManager,
   type Cell,
@@ -384,6 +387,21 @@ function watchHandlingCommits(runtime: Runtime) {
   return { outcomes, verdicts, [Symbol.dispose]: () => wrapped.restore() };
 }
 
+/** What a {@link withHome} body does to the serving loop of a served Home. */
+interface ServingControl {
+  /** Resolves once the serving loop is at rest. */
+  quiescent(): Promise<void>;
+
+  /**
+   * Closes the serving loop and starts another over the same memory server,
+   * as a restart of the server does, so that nothing is loaded or started.
+   */
+  restart(): Promise<void>;
+
+  /** The serving loop's counters, which count from its last restart. */
+  stats(): ReturnType<ExecutorHost["stats"]>;
+}
+
 /**
  * Independent replicas against an ACL-enforcing memory server. `connect`
  * wraps the server once, and every runtime connects through what it returns,
@@ -398,6 +416,7 @@ async function withHome(
       serverExecution?: boolean,
     ) => Promise<{ runtime: Runtime; home: Cell<HomeSurface> }>,
     server: Server,
+    serving: ServingControl,
   ) => Promise<void>,
   decorateWaveCommitSink?: ExecutorHostOptions["decorateWaveCommitSink"],
   connect: (server: Server) => Server = (server) => server,
@@ -442,8 +461,8 @@ async function withHome(
     const home = await openHome(first.runtime, true);
     first.cancel = home.key("sharedSpaceCatalog").sink(() => {});
     await first.runtime.idle();
-    if (serverExecution) {
-      executor = new ExecutorHost({
+    const serve = () =>
+      new ExecutorHost({
         server,
         decorateWaveCommitSink,
         serviceIdentity: service.did(),
@@ -471,14 +490,29 @@ async function withHome(
         },
         policy: { flushDeadlineMs: 5000, idleParkMs: 600000 },
       });
-    }
-    await body(first.runtime, home, async (executeOnServer) => {
-      const client = fresh(executeOnServer);
-      const home = await openHome(client.runtime, false);
-      client.cancel = home.key("sharedSpaceCatalog").sink(() => {});
-      await client.runtime.idle();
-      return { runtime: client.runtime, home };
-    }, server);
+    if (serverExecution) executor = serve();
+    await body(
+      first.runtime,
+      home,
+      async (executeOnServer) => {
+        const client = fresh(executeOnServer);
+        const home = await openHome(client.runtime, false);
+        client.cancel = home.key("sharedSpaceCatalog").sink(() => {});
+        await client.runtime.idle();
+        return { runtime: client.runtime, home };
+      },
+      server,
+      {
+        quiescent: async () => {
+          await executor!.whenQuiescent();
+        },
+        stats: () => executor!.stats(),
+        restart: async () => {
+          await executor!.close();
+          executor = serve();
+        },
+      },
+    );
   } finally {
     await executor?.close();
     await server.flushSessions();
@@ -2844,5 +2878,68 @@ describe("Home's Social spaces list", () => {
 
       for (const space of spaces) expect(text).toContain(space);
     });
+  });
+});
+
+describe("Home's private inbox ensure in a later session", () => {
+  it("appends no event to Home when every profile points at the inbox Home holds", async () => {
+    // The first session has Home create its inbox and point its one profile
+    // at it. The serving loop then restarts, as the server does, and a second
+    // runtime of the owner's, with a replica of its own, ensures the inbox.
+
+    await withHome(
+      true,
+      async (runtime, home, peer, server, serving) => {
+        await sendReviewed(
+          runtime,
+          home.key("createProfile"),
+          { name: "Ada" },
+          "ProfileCreateSurface",
+          "CreateProfile",
+        );
+        await waitForCellValue<unknown[]>(
+          runtime,
+          home.key("profiles"),
+          (value) => (value?.length ?? 0) === 1,
+          { stuckLabel: "the profile" },
+        );
+        const first = await ensurePrivateInboxOf(runtime, home, owner.did());
+        const [profile] = await home.key("profiles").asSchema(
+          { type: "array", items: { asCell: ["cell"] } } as const,
+        ).pull();
+        await waitForCellValue<{ piece?: unknown }>(
+          runtime,
+          profile.key("inbox" as never),
+          (value) => value?.piece !== undefined,
+          { stuckLabel: "the profile's pointer" },
+        );
+        await serving.quiescent();
+        const stream = home.key("ensurePrivateInbox" as keyof HomeSurface)
+          .resolveAsCell().getAsNormalizedFullLink();
+        const engine = await server.engineForSpace(stream.space);
+        const sent = () =>
+          ((Engine.read(engine, { id: streamEntriesDocId(stream) })?.value as
+            | StreamEventsDocValue
+            | undefined)?.entries ?? []).length;
+        const sentByFirst = sent();
+        await serving.restart();
+        const later = await peer();
+
+        const found = await ensurePrivateInboxOf(
+          later.runtime,
+          later.home,
+          owner.did(),
+        );
+        await serving.quiescent();
+
+        expect(first.outcome).toBe("none-advertised");
+        expect(sentByFirst).toBe(1);
+        expect(found).toMatchObject({ outcome: "held", settled: true });
+        expect(sent()).toBe(sentByFirst);
+        // The restarted loop counts from zero, so this is every event the
+        // later session had it handle, in any space.
+        expect(serving.stats().events.appended).toBe(0);
+      },
+    );
   });
 });

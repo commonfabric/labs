@@ -12,6 +12,7 @@ import { join } from "@std/path";
 import {
   createHarnessImageAttachment,
   decodeHarnessInlineImage,
+  imageMediaTypeOf,
   isRelativePathWithinWorkspace,
   materializeImageAttachmentContentPart,
   parseImageAttachmentPaths,
@@ -58,6 +59,46 @@ const makeWorkspaceImage = async (
   await Deno.writeFile(imagePath, bytes);
   return { workspace, imagePath };
 };
+
+describe("imageMediaTypeOf()", () => {
+  const bytes = (...parts: (string | number[])[]) =>
+    new Uint8Array(
+      parts.flatMap((part) =>
+        typeof part === "string"
+          ? [...part].map((char) => char.charCodeAt(0))
+          : part
+      ),
+    );
+
+  it("returns the format each picture signature opens", () => {
+    expect(imageMediaTypeOf(bytes([0x89], "PNG\r\n", [0x1a, 0x0a]))).toBe(
+      "image/png",
+    );
+    expect(imageMediaTypeOf(bytes([0xff, 0xd8, 0xff, 0xdb]))).toBe(
+      "image/jpeg",
+    );
+    expect(imageMediaTypeOf(bytes("GIF87a"))).toBe("image/gif");
+    expect(imageMediaTypeOf(bytes("GIF89a", [0]))).toBe("image/gif");
+    expect(imageMediaTypeOf(bytes("RIFF", [1, 2, 3, 4], "WEBPVP8 "))).toBe(
+      "image/webp",
+    );
+  });
+
+  it("returns `undefined` for bytes that only nearly open with a signature", () => {
+    for (
+      const near of [
+        bytes([0x89], "PNG\r\n", [0x1a]),
+        bytes([0xff, 0xd8]),
+        bytes("GIF88a"),
+        bytes("RIFF", [1, 2, 3, 4], "WAVE"),
+        bytes("<svg>"),
+        bytes(),
+      ]
+    ) {
+      expect(imageMediaTypeOf(near)).toBeUndefined();
+    }
+  });
+});
 
 test("isRelativePathWithinWorkspace rejects escaped and absolute relative results", () => {
   const cases: Array<[string, boolean]> = [
@@ -384,6 +425,42 @@ describe("image-attachments", () => {
       await expect(attach("notes.txt")).rejects.toThrow(
         "--image path is not a supported image type: notes.txt",
       );
+    });
+
+    describe("with the bytes the sandbox observed", () => {
+      const attachObserved = (observedBase64: string) =>
+        createHarnessImageAttachment({
+          workspaceHostPath: workspace,
+          cwd: workspace,
+          path: "render.png",
+          observedBase64,
+        });
+
+      it("returns an attachment of the observed bytes rather than the file's", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes(1, 2));
+        const observed = await attachObserved(encodeBase64(pngBytes(3)));
+        expect(observed.bytes).toBe(pngBytes(3).byteLength);
+        expect(observed.digest).not.toBe((await attach("render.png")).digest);
+      });
+
+      it("throws for an observation longer than an attachment's encoding may be", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes(1));
+        const limit = Math.ceil(20 * 1024 * 1024 / 3) * 4;
+        await expect(attachObserved("A".repeat(limit + 4))).rejects.toThrow(
+          "image path is too large",
+        );
+        expect((await attachObserved("A".repeat(limit - 4))).bytes).toBe(
+          (limit - 4) / 4 * 3,
+        );
+      });
+
+      it("throws for an observation in noncanonical base64, and not for the canonical spelling of its bytes", async () => {
+        await Deno.writeFile(join(workspace, "render.png"), pngBytes());
+        await expect(attachObserved("iVBORw0KGgp=")).rejects.toThrow(
+          "invalid observed image bytes",
+        );
+        expect((await attachObserved("iVBORw0KGgo=")).bytes).toBe(8);
+      });
     });
 
     it("returns the media type an image's name gives where its bytes carry no known signature", async () => {

@@ -1,12 +1,13 @@
 import { observedImageRead } from "./support/observed-image.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { decodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import { normalize } from "@std/path/posix";
 import { stub } from "@std/testing/mock";
 
 import type { CfcLabelView, CfcSandboxResult } from "@commonfabric/runner/cfc";
+import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import {
   afterEach,
   beforeEach,
@@ -488,24 +489,33 @@ test("bash tool allows curl to localhost through the sandbox shell runtime", asy
   }]);
 });
 
-test("bash tool denies curl to non-localhost targets before sandbox execution", async () => {
-  const sandbox = new FakeSandboxRuntime();
-  const context = createContext(sandbox, "/workspace/old");
+test("bash tool hands a command naming any host to the sandbox, whose network decides what it reaches", async () => {
+  const refused =
+    "curl: (7) Failed to connect to example.com port 443: Network is unreachable\n";
+  const sandbox = new FakeSandboxRuntime([{
+    stdout: "",
+    stderr: refused,
+    exitCode: 7,
+  }]);
+  const context = createContext(sandbox);
   const output = await bashTool.invoke(context, {
     command: "curl https://example.com",
-    cwd: "/workspace/new",
   });
 
-  assertEquals(output, {
-    outputId: "run-1:bash:1",
-    stdout: "",
-    stderr:
-      "bash command denied: curl host example.com is not allowed from cf-harness bash: curl may name only localhost, a 127.x or ::1 address, or host.docker.internal, and a service that does not answer at one of those is out of this sandbox's reach",
-    exitCode: 126,
-    cwd: "/workspace/new",
-  });
-  assertEquals(sandbox.calls, []);
-  assertEquals(context.currentDir, "/workspace/new");
+  assertEquals(output.stderr, refused);
+  assertEquals(output.exitCode, 7);
+  assertEquals(stripCfcInvocationContexts(sandbox.calls), [{
+    type: "runShell",
+    request: {
+      command: [
+        '__cf_harness_cwd_marker="__CF_HARNESS_CWD__run-1:bash:1__"',
+        'trap \'__cf_harness_status=$?; trap - EXIT; { printf "%s%s" "$__cf_harness_cwd_marker" "$(pwd)" || true; }; exit "$__cf_harness_status"\' EXIT',
+        "curl https://example.com",
+      ].join("\n"),
+      cwd: "/workspace",
+      timeoutMs: undefined,
+    },
+  }]);
 });
 
 test("bash tool updates currentDir in enforce mode from observed CFC stdout", async () => {
@@ -1565,7 +1575,7 @@ test({
               "/workspace/skills/deno-memory-profiler/scripts/memory.ts",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1764,7 +1774,7 @@ test({
               "/workspace/skills/agent-browser/scripts/capture-workflow.sh",
             CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "sandbox",
           },
-          stdinText: scriptSource,
+          stdin: scriptSource,
           timeoutMs: 60000,
         },
       }]);
@@ -1891,7 +1901,7 @@ test({
           CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
           AGENT_BROWSER_CDP: "http://localhost:9362",
         },
-        stdinText: scriptSource,
+        stdin: scriptSource,
         timeoutMs: 60000,
       });
       assertEquals(executions[0].executionTarget, "host");
@@ -2350,7 +2360,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   }
   assertEquals(calls[1].request.args, ["/workspace/notes/log.txt"]);
   assertEquals(calls[1].request.cwd, "/workspace");
-  assertEquals(calls[1].request.stdinText, edited);
+  assertEquals(calls[1].request.stdin, edited);
   assertEquals(
     sandbox.calls[1]?.request.cfcInvocationContext?.toolId,
     "edit_file",
@@ -2657,7 +2667,7 @@ test("write_file tool supports append mode and passes content over stdin", async
       ].join("\n"),
       args: ["/workspace/notes/log.txt", "append", "true"],
       cwd: "/workspace",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(
@@ -2757,7 +2767,7 @@ test("write_file uses the cwd established by an earlier bash call", async () => 
       ].join("\n"),
       args: ["/workspace/repo/notes/log.txt", "replace", "false"],
       cwd: "/workspace/repo",
-      stdinText: "line one\n",
+      stdin: "line one\n",
     },
   });
   assertEquals(
@@ -2881,6 +2891,116 @@ test("view_image tool uses the sandbox observation for a workspace image", async
     sandbox.calls[0].request.cfcInvocationContext?.toolId,
     "view_image",
   );
+});
+
+test("view_image tool reads nothing on the host that the sandbox could not read", async () => {
+  // As where `capture.png` links to a name a mount hides: the host would
+  // follow the link to bytes the sandbox's mask kept from it.
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.writeFile(join(workspace, "capture.png"), ONE_PIXEL_PNG);
+  const sandbox = new FakeSandboxRuntime([
+    { stdout: "", stderr: "Permission denied", exitCode: 13 },
+  ]);
+
+  const output = await viewImageTool.invoke(
+    createContext(
+      sandbox,
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    ),
+    { path: "capture.png" },
+  );
+
+  if ("imageAttachment" in output) {
+    throw new Error("expected no image the sandbox could not read");
+  }
+  assertEquals(output.error.code, "permission_denied");
+  assertEquals(sandbox.calls.length, 1);
+});
+
+test("view_image tool shows the bytes the sandbox read, not what the host holds after", async () => {
+  // As where a session swaps `capture.png` for a link to a name a mount
+  // hides once the sandbox has read it: the host would follow the link.
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.mkdir(join(workspace, ".git"));
+  await Deno.writeTextFile(join(workspace, ".git", "config"), "[core]\n");
+  await Deno.symlink(".git/config", join(workspace, "capture.png"));
+  const sandbox = new FakeSandboxRuntime([
+    { stdout: encodeBase64(ONE_PIXEL_PNG), stderr: "", exitCode: 0 },
+  ]);
+
+  const output = await viewImageTool.invoke(
+    createContext(
+      sandbox,
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    ),
+    { path: "capture.png" },
+  );
+
+  if (!("imageAttachment" in output)) {
+    throw new Error(
+      `expected the sandbox's image, got ${JSON.stringify(output)}`,
+    );
+  }
+  assertEquals(output.mediaType, "image/png");
+  assertEquals(output.bytes, ONE_PIXEL_PNG.byteLength);
+});
+
+test("view_image tool shows a frame whose caveat only the run's observation policy admits, labeled with it, and withholds it under no policy", async () => {
+  const workspace = await Deno.realPath(await Deno.makeTempDir());
+  await Deno.writeFile(join(workspace, "capture.png"), ONE_PIXEL_PNG);
+  const caveat = {
+    type: CFC_ATOM_TYPE.Caveat,
+    kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    source: {
+      type: CFC_ATOM_TYPE.Resource,
+      class: "WebPage",
+      subject: "https://shop.example",
+    },
+  };
+  const label = { confidentiality: ["did:key:zOwner", caveat] };
+  const view = (caveatKinds?: readonly string[]) => {
+    const context = createContext(
+      new FakeSandboxRuntime([observedImageRead(ONE_PIXEL_PNG, label)]),
+      "/workspace",
+      new FakeProcessRunner(),
+      "observe",
+      undefined,
+      undefined,
+      [],
+      workspace,
+    );
+    context.cfcReadMaxConfidentiality = ["did:key:zOwner"];
+    if (caveatKinds !== undefined) context.cfcReadCaveatKinds = caveatKinds;
+    return viewImageTool.invoke(context, { path: "capture.png" });
+  };
+
+  const admitted = await view([CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened]);
+  const withheld = await view();
+
+  if (!("imageAttachment" in admitted)) {
+    throw new Error("expected view_image success output");
+  }
+  assertEquals(admitted.bytes, ONE_PIXEL_PNG.byteLength);
+  assertEquals(admitted.sourceLabel?.confidentiality, [
+    "did:key:zOwner",
+    caveat,
+  ]);
+  expect(withheld).toMatchObject({
+    ok: false,
+    error: { code: "permission_denied" },
+  });
 });
 
 test("view_image tool denies reserved artifact paths", async () => {

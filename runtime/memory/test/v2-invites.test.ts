@@ -5,10 +5,11 @@ import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { Identity } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
-import { type ACL, aclDocId } from "../acl.ts";
+import { type ACL, aclDocId, type DeletionTombstone } from "../acl.ts";
 import {
   createInviteCredentials,
   type InviteAccess,
+  type InviteAddressee,
   inviteCodeVerifier,
   type InviteProfileSuggestion,
   SPACE_INVITE_CAPABILITY,
@@ -24,6 +25,8 @@ import {
   executeInvite,
   type InviteOperation,
   parseInviteOperation,
+  retireUnownedInvites,
+  retireUnownedInvitesWith,
 } from "../v2/invites.ts";
 
 const space = "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
@@ -38,7 +41,7 @@ async function fixture() {
   const guest = (await Identity.generate()).did();
   const second = (await Identity.generate()).did();
   let now = initialTime;
-  const acl = (value: ACL) =>
+  const acl = (value: ACL | DeletionTombstone) =>
     Engine.applyCommit(engine, {
       sessionId: crypto.randomUUID(),
       space,
@@ -62,6 +65,8 @@ async function fixture() {
       suggestedProfile?: InviteProfileSuggestion;
       spaceName?: string;
       issuerName?: string;
+      spaceKind?: string;
+      addressee?: InviteAddressee;
     } = {},
   ) => {
     const credentials = createInviteCredentials();
@@ -90,6 +95,7 @@ async function fixture() {
       applyInvite(engine, { host, space, principal, now, ...operation }),
     run,
     create,
+    retire: () => retireUnownedInvites(engine, space, now),
     advance(ms: number) {
       now += ms;
     },
@@ -129,6 +135,17 @@ function revisionOf(f: Awaited<ReturnType<typeof fixture>>): number {
   return isPlainObject(held) && typeof held.revision === "number"
     ? held.revision
     : 0;
+}
+
+/** The code of the `SpaceInviteError` `fn` throws. */
+function refusalOf(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (error) {
+    if (error instanceof SpaceInviteError) return error.code;
+    throw error;
+  }
+  throw new Error("no refusal");
 }
 
 function unavailable(fn: () => unknown) {
@@ -1013,34 +1030,31 @@ describe("invites", () => {
       await f.close();
     }
   });
-  it("retires an invitation whose preview finds its issuer no longer owns the space, so restoring them does not revive it", async () => {
+  it("returns `invite-unavailable` for a preview of an invitation whose issuer no longer owns the space, and retires nothing", async () => {
+    // The access list changes here with no retirement, as when another
+    // process changed it and this one has not yet followed.
+
     const f = await fixture();
     try {
-      const look = (
-        invite: { inviteId: string; code: string },
-        principal = f.guest,
-      ) =>
-        f.run({
-          operation: "preview",
-          body: { inviteId: invite.inviteId, code: invite.code },
-        }, principal);
       const named = {
         suggestedProfile: sam,
         spaceName: "Garden plans",
         issuerName: "Pat Example",
       };
       const fresh = f.create(named);
-      const redeemed = f.create(named);
-      f.run({ operation: "redeem", body: redeemed }, f.second);
       f.acl({ [f.guest]: "OWNER" });
-      unavailable(() => look(fresh));
-      unavailable(() => look(redeemed, f.second));
-      expect(previewRows(f)).toEqual([]);
-      expect(suggestionRows(f)).toEqual([]);
-      f.acl({ [f.owner]: "OWNER" });
-      unavailable(() => look(fresh));
-      unavailable(() => look(redeemed, f.second));
-      expect(f.run({ operation: "list", body: {} })).toEqual([]);
+      const preview = f.apply({
+        operation: "preview",
+        body: { inviteId: fresh.inviteId, code: fresh.code },
+      }, f.second);
+      expect(preview).toMatchObject({ failure: "invite-unavailable" });
+      expect(preview.revision).toBeUndefined();
+      expect(revisionOf(f)).toBe(1);
+      expect(previewRows(f)).toEqual([{ inviteId: fresh.inviteId }]);
+      expect(suggestionRows(f)).toEqual([{ inviteId: fresh.inviteId }]);
+      const listed = f.run({ operation: "list", body: {} }, f.guest);
+      expect(listed).toHaveLength(1);
+      expect(listed).toMatchObject([{ inviteId: fresh.inviteId }]);
     } finally {
       await f.close();
     }
@@ -1114,6 +1128,296 @@ describe("invites", () => {
     } finally {
       await f.close();
     }
+  });
+  it("shows the kind its issuer names the space as, beside the names", async () => {
+    const f = await fixture();
+    try {
+      const invite = f.create({
+        spaceName: "Garden plans",
+        spaceKind: "fabrichat-room",
+      });
+      const preview = { inviteId: invite.inviteId, code: invite.code };
+      expect(f.run({ operation: "preview", body: preview }, f.guest)).toEqual({
+        access: "READ",
+        spaceName: "Garden plans",
+        spaceKind: "fabrichat-room",
+      });
+      // Its redeemer reads the kind once the invitation is used up, as the
+      // names are read.
+      f.run({ operation: "redeem", body: invite }, f.guest);
+      expect(f.run({ operation: "preview", body: preview }, f.guest))
+        .toMatchObject({ spaceKind: "fabrichat-room" });
+    } finally {
+      await f.close();
+    }
+  });
+  it("refuses a malformed or oversized space kind", async () => {
+    const f = await fixture();
+    try {
+      const { maxKindLength } = SPACE_INVITE_CAPABILITY.preview;
+      expect(maxKindLength).toBe(32);
+      for (
+        const kind of [
+          "",
+          "Room",
+          "fabrichat_room",
+          "-room",
+          "room-",
+          "a".repeat(maxKindLength + 1),
+        ]
+      ) {
+        expect(() => f.create({ spaceKind: kind })).toThrow("invalid-request");
+      }
+      f.create({ spaceKind: "a".repeat(maxKindLength) });
+      expect(f.run({ operation: "list", body: {} })).toHaveLength(1);
+      const body = {
+        inviteId: "A".repeat(22),
+        codeVerifier: "B".repeat(43),
+        access: "READ",
+        ttlSeconds: 60,
+      };
+      expect(parseInviteOperation("create", { ...body, spaceKind: "loom" }))
+        .toEqual({ operation: "create", body: { ...body, spaceKind: "loom" } });
+      expect(parseInviteOperation("create", { ...body, spaceKind: 7 }))
+        .toBeNull();
+    } finally {
+      await f.close();
+    }
+  });
+  it("treats an identical issuance retry with its kind as the same invitation and refuses a changed kind", async () => {
+    const f = await fixture();
+    try {
+      const invite = f.create({ spaceKind: "loom" });
+      expect(f.run({ operation: "create", body: invite.request })).toEqual(
+        invite.result,
+      );
+      const { spaceKind: _, ...withoutKind } = invite.request;
+      for (
+        const request of [
+          withoutKind,
+          { ...invite.request, spaceKind: "fabrichat-room" },
+        ]
+      ) {
+        expect(() => f.run({ operation: "create", body: request })).toThrow(
+          "invite-id-unavailable",
+        );
+      }
+    } finally {
+      await f.close();
+    }
+  });
+  it("previews an invitation kept before previews named a kind as naming none, and keeps kinds after", async () => {
+    const f = await fixture();
+    try {
+      const earlier = f.create({ spaceName: "Garden plans" });
+      // The table as a store made before the kind holds it.
+      f.engine.database.exec(
+        "ALTER TABLE space_invite_previews DROP COLUMN spaceKind",
+      );
+      await f.reopen();
+      const later = f.create({ spaceKind: "fabrichat-room" });
+      const look = (invite: { inviteId: string; code: string }) =>
+        f.run({
+          operation: "preview",
+          body: { inviteId: invite.inviteId, code: invite.code },
+        }, f.guest);
+      expect(look(earlier)).toEqual({
+        access: "READ",
+        spaceName: "Garden plans",
+      });
+      expect(look(later)).toEqual({
+        access: "READ",
+        spaceKind: "fabrichat-room",
+      });
+    } finally {
+      await f.close();
+    }
+  });
+  describe("an invitation addressed to a profile", () => {
+    /** The space of the profile the cases address invitations to. */
+    const profile = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    it("admits the principal of its profile, and refuses anyone else with `not-addressee` before granting anything", async () => {
+      const f = await fixture();
+      try {
+        const addressee = { principal: f.guest, profile };
+        const invite = f.create({ addressee });
+        const body = { inviteId: invite.inviteId, code: invite.code };
+        const before = revisionOf(f);
+
+        const refused = f.apply({ operation: "redeem", body }, f.second);
+
+        expect(refused).toEqual({ failure: "not-addressee" });
+        expect(Engine.read(f.engine, { id: aclDocId(space) })?.value).toEqual({
+          [f.owner]: "OWNER",
+        });
+        expect(f.run({ operation: "receipts", body: {} })).toEqual([]);
+        expect(revisionOf(f)).toBe(before);
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([{
+          inviteId: invite.inviteId,
+          usedCount: 0,
+          remainingUses: 1,
+          addressee,
+        }]);
+
+        expect(f.run({ operation: "redeem", body }, f.guest)).toEqual({
+          outcome: "redeemed",
+          redemption: { inviteId: invite.inviteId, did: f.guest },
+          currentAccess: "READ",
+          addressee,
+        });
+        expect(Engine.read(f.engine, { id: aclDocId(space) })?.value).toEqual({
+          [f.owner]: "OWNER",
+          [f.guest]: "READ",
+        });
+      } finally {
+        await f.close();
+      }
+    });
+    it("refuses a wrong code as `invite-unavailable`, saying nothing of whom it is for", async () => {
+      const f = await fixture();
+      try {
+        const invite = f.create({ addressee: { principal: f.guest, profile } });
+        const body = {
+          inviteId: invite.inviteId,
+          code: createInviteCredentials().code,
+        };
+        for (const operation of ["redeem", "preview"] as const) {
+          expect(refusalOf(() => f.run({ operation, body }, f.second)))
+            .toBe("invite-unavailable");
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("is previewed by its addressee alone, naming the addressee, also once it is used up", async () => {
+      const f = await fixture();
+      try {
+        const addressee = { principal: f.guest, profile };
+        const invite = f.create({ addressee, spaceName: "Garden plans" });
+        const body = { inviteId: invite.inviteId, code: invite.code };
+        const preview = {
+          access: "READ",
+          spaceName: "Garden plans",
+          addressee,
+        };
+
+        expect(
+          refusalOf(() => f.run({ operation: "preview", body }, f.second)),
+        ).toBe("not-addressee");
+        expect(f.run({ operation: "preview", body }, f.guest)).toEqual(preview);
+        f.run({ operation: "redeem", body }, f.guest);
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+        expect(f.run({ operation: "preview", body }, f.guest)).toEqual(preview);
+        expect(f.run({ operation: "redeem", body }, f.guest)).toMatchObject({
+          outcome: "already-redeemed",
+          addressee,
+        });
+        expect(
+          refusalOf(() => f.run({ operation: "preview", body }, f.second)),
+        ).toBe("invite-unavailable");
+      } finally {
+        await f.close();
+      }
+    });
+    it("refuses a malformed addressee, and one on an invitation admitting more than one identity", async () => {
+      const f = await fixture();
+      try {
+        for (
+          const addressee of [
+            { principal: "*", profile },
+            { principal: f.guest, profile: "not a DID" },
+            { principal: "did:web:example.com", profile },
+          ]
+        ) {
+          expect(refusalOf(() => f.create({ addressee })))
+            .toBe("invalid-request");
+        }
+        expect(
+          refusalOf(() =>
+            f.create({ addressee: { principal: f.guest, profile }, maxUses: 2 })
+          ),
+        ).toBe("invalid-request");
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+        const body = {
+          inviteId: "A".repeat(22),
+          codeVerifier: "B".repeat(43),
+          access: "READ",
+          ttlSeconds: 60,
+        };
+        const addressee = { principal: f.guest, profile };
+        expect(parseInviteOperation("create", { ...body, addressee }))
+          .toEqual({ operation: "create", body: { ...body, addressee } });
+        for (
+          const malformed of [
+            { principal: f.guest },
+            { ...addressee, name: "Sam" },
+            { principal: 7, profile },
+            [f.guest, profile],
+          ]
+        ) {
+          expect(
+            parseInviteOperation("create", { ...body, addressee: malformed }),
+          )
+            .toBeNull();
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("treats an identical issuance retry with its addressee as the same invitation and refuses a changed addressee", async () => {
+      const f = await fixture();
+      try {
+        const invite = f.create({ addressee: { principal: f.guest, profile } });
+        expect(f.run({ operation: "create", body: invite.request })).toEqual(
+          invite.result,
+        );
+        const { addressee: _, ...unaddressed } = invite.request;
+        for (
+          const request of [
+            unaddressed,
+            { ...invite.request, addressee: { principal: f.second, profile } },
+            {
+              ...invite.request,
+              addressee: { principal: f.guest, profile: f.second },
+            },
+          ]
+        ) {
+          expect(refusalOf(() => f.run({ operation: "create", body: request })))
+            .toBe("invite-id-unavailable");
+        }
+      } finally {
+        await f.close();
+      }
+    });
+    it("admits anyone to an invitation kept before invitations were addressed, and addresses those made after", async () => {
+      const f = await fixture();
+      try {
+        const earlier = f.create({ spaceName: "Garden plans" });
+        // The tables as a store made before the addressee holds them.
+        for (const table of ["space_invites", "space_invite_previews"]) {
+          for (const column of ["addresseePrincipal", "addresseeProfile"]) {
+            f.engine.database.exec(
+              `ALTER TABLE ${table} DROP COLUMN ${column}`,
+            );
+          }
+        }
+        await f.reopen();
+        const later = f.create({ addressee: { principal: f.guest, profile } });
+        const redeem = (invite: { inviteId: string; code: string }) => () =>
+          f.run({
+            operation: "redeem",
+            body: { inviteId: invite.inviteId, code: invite.code },
+          }, f.second);
+
+        const receipt = redeem(earlier)();
+        expect(receipt).toMatchObject({ outcome: "redeemed" });
+        expect(receipt).not.toHaveProperty("addressee");
+        expect(refusalOf(redeem(later))).toBe("not-addressee");
+      } finally {
+        await f.close();
+      }
+    });
   });
   it("rolls back the ACL and receipt together when durable receipt insertion fails", async () => {
     const f = await fixture();
@@ -1416,27 +1720,34 @@ describe("invites", () => {
         await f.close();
       }
     });
-    it("moves when a refused preview or redemption retires an invitation whose issuer no longer owns the space", async () => {
+    it("moves when a change to the access list, or a refused redemption, retires an invitation whose issuer no longer owns the space", async () => {
       const f = await fixture();
       try {
-        const previewed = f.create();
-        const redeemed = f.create();
+        f.create();
         f.acl({ [f.second]: "OWNER", [f.owner]: "WRITE" });
-        const preview = f.apply(
-          { operation: "preview", body: previewed },
-          f.guest,
-        );
-        expect(preview).toMatchObject({ failure: "invite-unavailable" });
-        expect(preview.revision?.revisions.map(({ id }) => id)).toEqual([
+        const retired = f.retire();
+        expect(retired?.revisions.map(({ id }) => id)).toEqual([
           SPACE_INVITES_REVISION_DOC_ID,
         ]);
+        expect(Engine.commitClassOfSeq(f.engine, retired?.seq ?? 0)).toBe(
+          "system",
+        );
+        expect(revisionOf(f)).toBe(2);
+        expect(f.retire()).toBeUndefined();
+        expect(revisionOf(f)).toBe(2);
+
+        // One the retirement never reached: its issuer stops owning the
+        // space with no retirement after.
+        f.acl({ [f.second]: "OWNER", [f.owner]: "OWNER" });
+        const missed = f.create();
+        f.acl({ [f.second]: "OWNER", [f.owner]: "WRITE" });
         expect(revisionOf(f)).toBe(3);
         unavailable(() =>
-          f.run({ operation: "redeem", body: redeemed }, f.guest)
+          f.run({ operation: "preview", body: missed }, f.guest)
         );
-        expect(revisionOf(f)).toBe(4);
+        expect(revisionOf(f)).toBe(3);
         unavailable(() =>
-          f.run({ operation: "preview", body: previewed }, f.guest)
+          f.run({ operation: "redeem", body: missed }, f.guest)
         );
         expect(revisionOf(f)).toBe(4);
         expect(f.run({ operation: "list", body: {} }, f.second)).toEqual([]);
@@ -1510,6 +1821,185 @@ describe("invites", () => {
       }
     });
   });
+  describe("retireUnownedInvites()", () => {
+    it("retires each invitation whose issuer no longer owns the space, with what it shows, so restoring them does not revive it", async () => {
+      const f = await fixture();
+      try {
+        const look = (
+          invite: { inviteId: string; code: string },
+          principal = f.guest,
+        ) =>
+          f.run({
+            operation: "preview",
+            body: { inviteId: invite.inviteId, code: invite.code },
+          }, principal);
+        const named = {
+          suggestedProfile: sam,
+          spaceName: "Garden plans",
+          issuerName: "Pat Example",
+        };
+        const fresh = f.create(named);
+        const redeemed = f.create(named);
+        f.run({ operation: "redeem", body: redeemed }, f.second);
+        f.acl({ [f.guest]: "OWNER" });
+        f.retire();
+        expect(previewRows(f)).toEqual([]);
+        expect(suggestionRows(f)).toEqual([]);
+        f.acl({ [f.owner]: "OWNER" });
+        f.retire();
+        unavailable(() => look(fresh));
+        unavailable(() => look(redeemed, f.second));
+        expect(f.run({ operation: "list", body: {} })).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("keeps the invitations of an issuer who still owns the space", async () => {
+      const f = await fixture();
+      try {
+        f.acl({ [f.owner]: "OWNER", [f.second]: "OWNER" });
+        const kept = f.create({ suggestedProfile: sam });
+        const credentials = createInviteCredentials();
+        f.run({
+          operation: "create",
+          body: {
+            inviteId: credentials.inviteId,
+            codeVerifier: inviteCodeVerifier({ host, space, ...credentials }),
+            access: "READ",
+            ttlSeconds: 60,
+          },
+        }, f.second);
+        f.acl({ [f.owner]: "OWNER", [f.second]: "WRITE" });
+        expect(f.retire()).not.toBeUndefined();
+        const listed = f.run({ operation: "list", body: {} });
+        expect(listed).toHaveLength(1);
+        expect(listed).toMatchObject([{ inviteId: kept.inviteId }]);
+        expect(suggestionRows(f)).toEqual([{ inviteId: kept.inviteId }]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for an invitation that expired before its issuer stopped owning the space", async () => {
+      const f = await fixture();
+      try {
+        f.create({ ttlSeconds: 60 });
+        f.advance(61_000);
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).toBeUndefined();
+        expect(revisionOf(f)).toBe(1);
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for a deleted space, and leaves its invitations", async () => {
+      const f = await fixture();
+      try {
+        const held = f.create();
+        f.acl({ deleted: { by: f.owner } });
+        expect(f.retire()).toBeUndefined();
+        expect(
+          f.engine.database.prepare("SELECT inviteId FROM space_invites").all(),
+        ).toEqual([{ inviteId: held.inviteId }]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("retires inside the atomic commit it is given, and not at all when that commit does not land", async () => {
+      const f = await fixture();
+      try {
+        const held = f.create();
+        const demoting = (lands: boolean) =>
+          Engine.runAtomicCommit(f.engine, (apply) => {
+            apply({
+              sessionId: crypto.randomUUID(),
+              space,
+              commitClass: "system",
+              commit: {
+                localSeq: 1,
+                reads: { confirmed: [], pending: [] },
+                operations: [{
+                  op: "set",
+                  id: aclDocId(space),
+                  value: { value: { [f.guest]: "OWNER" } },
+                }],
+              },
+            });
+            const moved = retireUnownedInvitesWith(
+              f.engine,
+              apply,
+              space,
+              Date.now(),
+            );
+            if (!lands) throw new Error("the commit does not land");
+            return moved;
+          });
+        expect(() => demoting(false)).toThrow("the commit does not land");
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([
+          { inviteId: held.inviteId },
+        ]);
+        expect(revisionOf(f)).toBe(1);
+        expect(demoting(true)).not.toBeUndefined();
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+        expect(revisionOf(f)).toBe(2);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("retires on a store that holds invitations and lacks the tables that came after them", async () => {
+      const f = await fixture();
+      try {
+        // A store as a server from before suggestions and previews left it:
+        // only an invitation operation completes a store, and an
+        // access-list change comes first here.
+        const held = f.create();
+        f.engine.database.exec(
+          "DROP TABLE space_invite_suggestions; DROP TABLE space_invite_previews;",
+        );
+        // Its issuer still owns the space: nothing to retire.
+        expect(f.retire()).toBeUndefined();
+        expect(f.run({ operation: "list", body: {} })).toMatchObject([
+          { inviteId: held.inviteId },
+        ]);
+        f.engine.database.exec(
+          "DROP TABLE space_invite_suggestions; DROP TABLE space_invite_previews;",
+        );
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).not.toBeUndefined();
+        expect(f.run({ operation: "list", body: {} }, f.guest)).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("returns `undefined` for a space that has held no invitation, and makes it no invitation table", async () => {
+      const f = await fixture();
+      try {
+        f.acl({ [f.guest]: "OWNER" });
+        expect(f.retire()).toBeUndefined();
+        // And inside a commit, as the commit that changes the list runs it.
+        expect(
+          Engine.runAtomicCommit(
+            f.engine,
+            (apply) => retireUnownedInvitesWith(f.engine, apply, space, 0),
+          ),
+        ).toBeUndefined();
+        expect(
+          f.engine.database.prepare(
+            "SELECT name FROM sqlite_master WHERE name LIKE 'space_invite%'",
+          ).all(),
+        ).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+  });
+
   describe("parseInviteOperation()", () => {
     const inviteId = "A".repeat(22);
 

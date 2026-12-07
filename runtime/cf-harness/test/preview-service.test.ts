@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects } from "@std/assert";
-import { test } from "@commonfabric/test-support/test";
+import { expect } from "@std/expect";
+import { describe, it, test } from "@commonfabric/test-support/test";
 import {
   PreviewService,
   publicServiceObservation,
@@ -116,4 +117,65 @@ test("a rejected preview handshake leaves the worker unavailable", async () => {
     "preview unavailable",
   );
   await service.close();
+});
+
+describe("preview-service", () => {
+  const frameLimit = 64 * 1024 * 1024;
+  const utf8 = new TextEncoder();
+
+  it("reports ready for a handshake frame at the size limit, and unavailable for one a byte over", async () => {
+    const handshake = '{"ready":true}';
+    for (
+      const [padding, ready] of [
+        [frameLimit - handshake.length, true],
+        [frameLimit - handshake.length + 1, false],
+      ] as const
+    ) {
+      const service = new PreviewService(
+        new WritableStream(),
+        ReadableStream.from([
+          utf8.encode(handshake),
+          utf8.encode(" ".repeat(padding) + "\n"),
+        ]),
+        () => Promise.resolve(true),
+        () => Promise.resolve(),
+      );
+      expect(await service.ready).toBe(ready);
+      await service.close();
+    }
+  });
+
+  it("rejects a request holding a newline without sending it, and still answers the next request", async () => {
+    let output!: ReadableStreamDefaultController<Uint8Array>;
+    const stdout = new ReadableStream<Uint8Array>({
+      start(c) {
+        output = c;
+      },
+    });
+    const seen: string[] = [];
+    const stdin = new WritableStream<Uint8Array>({
+      write(data) {
+        const request = new TextDecoder().decode(data).trim();
+        seen.push(request);
+        output.enqueue(utf8.encode(`reply-${request}\n`));
+      },
+    });
+    const service = new PreviewService(
+      stdin,
+      stdout,
+      () => Promise.resolve(true),
+      () => {
+        output.close();
+        return Promise.resolve();
+      },
+    );
+    output.enqueue(utf8.encode('{"ready":true}\n'));
+    const request = (s: string) => service.run((send) => send(s));
+    await expect(request("one\ntwo")).rejects.toThrow(
+      "invalid preview request",
+    );
+    expect(await request("one")).toBe("reply-one");
+    expect(seen).toEqual(["one"]);
+    await service.close();
+  });
 });

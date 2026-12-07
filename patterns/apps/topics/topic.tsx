@@ -816,10 +816,18 @@ export interface TopicOutput extends TopicPiece {
   [UI]: VNode;
 
   /**
-   * Session-local composer/edit state. These controls belong to a direct Topic
-   * instance, not the shared TopicPiece projection a reference resolves to.
+   * Session-local text that `submitComment` sends when its event carries
+   * none, as a headless send's does. The browser composer carries its text on
+   * the Send click and does not write it. Like the drafts below, it belongs to
+   * a direct Topic instance, not the shared TopicPiece projection a reference
+   * resolves to.
    */
   commentDraft: PerSession<Writable<string>>;
+
+  /**
+   * Session-local body editor state. These controls belong to a direct Topic
+   * instance, not the shared TopicPiece projection a reference resolves to.
+   */
   bodyDraft: PerSession<Writable<string>>;
 
   /**
@@ -951,9 +959,10 @@ export interface TopicOutput extends TopicPiece {
   /** UI wrapper: close the rename editor; the session draft is the discard. */
   cancelEditTitle: Stream<void>;
 
-  /** UI wrapper: append the session comment draft under the viewer's
-   * Profile. Reads session-local state, so it is a silent no-op headless —
-   * the contract verb is `addComment`. */
+  /** UI wrapper: append the composer's text, or the session comment draft
+   * when the event carries none, under the viewer's Profile. Reads
+   * session-local state, so it is a silent no-op headless — the contract
+   * verb is `addComment`. */
   submitComment: Stream<void>;
 
   /** UI wrapper: open the body editor, seeding the session drafts from the
@@ -1514,7 +1523,11 @@ type SubmitProfileCommentState = {
   /** Stored thread containing the mutation target. */
   comments: Writable<TopicComment[] | Default<[]>>;
 
-  /** Session draft cleared after a successful comment submit. */
+  /**
+   * Session draft that a submit sent without text, such as the headless
+   * wrapper's, takes its text from; cleared after such a submit. The browser
+   * composer does not write it.
+   */
   commentDraft: Writable<string>;
 
   /** Resolved canonical Profile name for attribution. */
@@ -1524,14 +1537,31 @@ type SubmitProfileCommentState = {
   profileFace?: ProfileFace;
 };
 
+/**
+ * What a comment submit carries: the composer's click, whose target holds the
+ * text exactly as the composer showed it. A submit sent with nothing, as the
+ * headless wrapper is, takes the text from the session draft instead.
+ */
+export type SubmitCommentEvent = {
+  /** The composer the click came from. */
+  target?: {
+    /** The text the composer showed when it was clicked. */
+    value?: string;
+  };
+};
+
 /** Browser comment submit with Profile fields already resolved by the pattern.
  * Keeping the mutation in a module-scope handler lets tests bind deterministic
- * Profile snapshots while production still sources them only from wishes. */
+ * Profile snapshots while production still sources them only from wishes.
+ *
+ * The text comes from the event rather than from the draft cell, because the
+ * click can reach this handler before the draft's latest write has: a handler
+ * that read the draft could find it empty, and drop the comment. */
 export const submitProfileComment = handler<void, SubmitProfileCommentState>(
-  toSchema<void>(),
+  toSchema<SubmitCommentEvent>(),
   SUBMIT_PROFILE_COMMENT_STATE_SCHEMA,
   (
-    _,
+    event,
     {
       upgrade,
       comments,
@@ -1540,13 +1570,18 @@ export const submitProfileComment = handler<void, SubmitProfileCommentState>(
       profileFace: face,
     },
   ) => {
-    const text = commentDraft.get();
+    // Typed `void`, as the stream it backs is published, and as a headless
+    // send is: it carries nothing. The schema above admits what a click
+    // carries.
+    const carried = (event as SubmitCommentEvent | undefined)?.target?.value;
+    const text = typeof carried === "string" ? carried : commentDraft.get();
     const author = topicAuthorFromPerson(profileName, face);
     if (!text.trim() || !author) return;
     upgradeTopicState(upgrade, "submitProfileComment");
     const comment = appendComment(comments, text, author);
     noteActivity(upgrade, comment.sentAt, 1);
-    commentDraft.set("");
+    // A submit sent without text took it from the draft, which is spent.
+    if (typeof carried !== "string") commentDraft.set("");
   },
 );
 
@@ -2813,22 +2848,17 @@ export default pattern<TopicInput, TopicOutput>(
                     </cf-text>
                   )}
 
-                <cf-hstack gap="2" align="end">
-                  <cf-field label="Comment" style="flex: 1;">
-                    <cf-textarea
-                      $value={commentDraft}
-                      rows={3}
-                      placeholder="Add to the thread…"
-                    />
-                  </cf-field>
-                  <cf-button
-                    variant="primary"
+                <cf-field label="Comment">
+                  <cf-submit-input
+                    multiline
+                    rows={3}
+                    inputId="topic-comment-draft"
+                    placeholder="Add to the thread…"
+                    buttonText="Send"
                     disabled={!hasProfile}
                     onClick={submitComment}
-                  >
-                    Send
-                  </cf-button>
-                </cf-hstack>
+                  />
+                </cf-field>
               </cf-vstack>
             </cf-card>
 

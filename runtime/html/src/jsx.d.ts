@@ -2801,7 +2801,13 @@ declare namespace CFDOM {
 
 interface CFHTMLElement extends CFDOM.HTMLElement {}
 // Extend this to add attributes to only the CF elements.
-interface CFHTMLAttributes<T> extends CFDOM.HTMLAttributes<T> {}
+interface CFHTMLAttributes<T> extends CFDOM.HTMLAttributes<T> {
+  /**
+   * Marks one element as a Shelf of its own: its props and bindings, and what
+   * renders inside it, show only what its viewer alone can read.
+   */
+  "shelfMark"?: boolean;
+}
 
 // Theme typing for cf-theme
 type CFColorToken = string | {
@@ -2953,6 +2959,8 @@ interface CFRenderElement extends CFHTMLElement {}
 interface CFCFCAuthorshipElement extends CFHTMLElement {}
 interface CFCFCLabelElement extends CFHTMLElement {}
 interface CFCFCRenderBoundaryElement extends CFHTMLElement {}
+interface CFShelfElement extends CFHTMLElement {}
+interface CFSharedFromElement extends CFHTMLElement {}
 interface CFDragSourceElement extends CFHTMLElement {}
 interface CFDropZoneElement extends CFHTMLElement {}
 interface CFChatMessageElement extends CFHTMLElement {}
@@ -2971,7 +2979,6 @@ interface CFGoogleOAuthElement extends CFHTMLElement {}
 interface CFOAuthElement extends CFHTMLElement {}
 interface CFCanvasElement extends CFHTMLElement {}
 interface CFDraggableElement extends CFHTMLElement {}
-interface CFPlaidLinkElement extends CFHTMLElement {}
 interface CFPieceElement extends CFHTMLElement {}
 interface CFIFrameElement extends CFHTMLElement {}
 interface CFVoiceInputElement extends CFHTMLElement {}
@@ -3063,11 +3070,6 @@ interface CFCanvasAttributes<T> extends CFHTMLAttributes<T> {
   "width"?: string | number;
   "height"?: string | number;
   "oncf-canvas-click"?: EventHandler<any>;
-}
-
-interface CFPlaidLinkAttributes<T> extends CFHTMLAttributes<T> {
-  "$auth"?: any;
-  "products"?: string[];
 }
 
 interface CFGoogleOAuthAttributes<T> extends CFHTMLAttributes<T> {
@@ -3371,6 +3373,10 @@ interface CFSubmitInputAttributes<T> extends CFHTMLAttributes<T> {
   "placeholder"?: string;
   "buttonText"?: string;
   "inputId"?: string;
+  /** Whether the field is a `<textarea>` rather than a single-line `<input>`. */
+  "multiline"?: boolean;
+  /** Visible lines of a multiline field. */
+  "rows"?: number;
   "disabled"?: boolean | CellLike<boolean>;
   /** Shared editable draft; its caller clears it after accepting a submit. */
   "$draft"?: CellLike<{ value: string; revision: string } | undefined>;
@@ -3671,6 +3677,32 @@ interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
   "allowLiteralText"?: boolean;
   "requiredTextIntegrity"?: unknown | readonly unknown[];
   "textIntegrityState"?: "ok" | "blocked";
+}
+
+interface CFSharedFromAttributes<T> extends CFHTMLAttributes<T> {
+  /**
+   * The shared copy. The renderer reads its label to learn who shared it, and
+   * the element shows nothing of its value.
+   */
+  "$source"?: CellLike<unknown>;
+  /**
+   * The profile to show for the person who shared, drawn only when its own
+   * label says it represents them.
+   */
+  "$profile"?: CellLike<any>;
+  /**
+   * How much room the mark takes: `panel` (the default), `row` for one row of
+   * a list, or `inline` for one line of text.
+   */
+  "density"?: "panel" | "row" | "inline";
+}
+
+interface CFShelfAttributes<T> extends CFHTMLAttributes<T> {
+  /**
+   * How much room the chip takes: `panel` (the default), `row` for one row of
+   * a list, or `inline` for one line of text.
+   */
+  "density"?: "panel" | "row" | "inline";
 }
 
 interface CFCFCRenderBoundaryAttributes<T> extends CFHTMLAttributes<T> {
@@ -5369,6 +5401,10 @@ declare global {
         CFCFCLabelAttributes<CFCFCLabelElement>,
         CFCFCLabelElement
       >;
+      "cf-shelf": CFDOM.DetailedHTMLProps<
+        CFShelfAttributes<CFShelfElement>,
+        CFShelfElement
+      >;
       "cf-cfc-render-boundary": CFDOM.DetailedHTMLProps<
         CFCFCRenderBoundaryAttributes<CFCFCRenderBoundaryElement>,
         CFCFCRenderBoundaryElement
@@ -5460,10 +5496,6 @@ declare global {
       "cf-oauth": CFDOM.DetailedHTMLProps<
         CFOAuthAttributes<CFOAuthElement>,
         CFOAuthElement
-      >;
-      "cf-plaid-link": CFDOM.DetailedHTMLProps<
-        CFPlaidLinkAttributes<CFPlaidLinkElement>,
-        CFPlaidLinkElement
       >;
       "cf-webhook": CFDOM.DetailedHTMLProps<
         CFWebhookAttributes<CFWebhookElement>,
@@ -5580,6 +5612,10 @@ declare global {
       "cf-profile-badge": CFDOM.DetailedHTMLProps<
         CFProfileBadgeAttributes<CFProfileBadgeElement>,
         CFProfileBadgeElement
+      >;
+      "cf-shared-from": CFDOM.DetailedHTMLProps<
+        CFSharedFromAttributes<CFSharedFromElement>,
+        CFSharedFromElement
       >;
       "cf-share-snapshot": CFDOM.DetailedHTMLProps<
         CFShareSnapshotAttributes<CFShareSnapshotElement>,

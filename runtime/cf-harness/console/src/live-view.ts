@@ -1249,6 +1249,8 @@ const REASONS: ReadonlyMap<string, Reason> = new Map(Object.entries(
       "This run may start this kind of helper agent.",
     subagent_profile_not_allowed: () =>
       "This run may not start this kind of helper agent.",
+    subagent_profile_read_only: () =>
+      "This helper agent may only read, and this step would change something.",
     invalid_tool_call: () =>
       "The agent wrote this step in a form that could not be read. The step never ran.",
     cfc_release_allowed: () =>

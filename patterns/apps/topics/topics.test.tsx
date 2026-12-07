@@ -361,6 +361,22 @@ export default pattern(() => {
     profileName: "Grace",
     profileFace: { avatar: "🦊" },
   });
+  // A composer click carries its text, and the draft holds other text: what
+  // a person typed after sending, or nothing yet because the field's write has
+  // not landed. The comment is the click's text, and the draft is left as is.
+  const carriedComments = new Writable<TopicComment[] | Default<[]>>([]);
+  const carriedCommentDraft = new Writable("not what the click sent");
+  const carriedSubmitComment = submitProfileComment({
+    upgrade: {
+      ...profileUpgrade,
+      comments: carriedComments,
+      commentCount: new Writable(0),
+      lastActivityAt: new Writable(0),
+    },
+    comments: carriedComments,
+    commentDraft: carriedCommentDraft,
+    profileName: "Ada",
+  });
   const profileSaveBody = saveProfileBody({
     upgrade: profileUpgrade,
     body: profileBody,
@@ -455,6 +471,12 @@ export default pattern(() => {
   });
   const action_submit_text_comment = action(() => {
     textSubmitComment.send();
+  });
+  const action_submit_carried_comment = action(() => {
+    // The stream is published as `Stream<void>`; a click sends it more.
+    carriedSubmitComment.send(
+      { target: { value: "carried by the click" } } as never,
+    );
   });
   const action_save_profile_body = action(() => {
     profileSaveBody.send();
@@ -638,6 +660,12 @@ export default pattern(() => {
     const author = (textComments.get() ?? [])[0]?.author;
     return author?.name === "Grace" && author.avatar === "🦊" &&
       author.picture === undefined;
+  });
+
+  const assert_carried_comment_submitted = assert(() => {
+    const list = carriedComments.get() ?? [];
+    return list.length === 1 && list[0]?.body === "carried by the click" &&
+      carriedCommentDraft.get() === "not what the click sent";
   });
 
   const assert_profile_body_saved = assert(() =>
@@ -1306,6 +1334,8 @@ export default pattern(() => {
       { assertion: assert_author_carries_face },
       { action: action_submit_text_comment },
       { assertion: assert_text_comment_carries_avatar },
+      { action: action_submit_carried_comment },
+      { assertion: assert_carried_comment_submitted },
       { action: action_save_profile_body },
       { assertion: assert_profile_body_saved },
       { assertion: assert_profile_references_published },

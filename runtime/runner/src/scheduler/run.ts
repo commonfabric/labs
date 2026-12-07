@@ -1625,9 +1625,7 @@ function finalizeReactiveActionCommit(
           ) === instanceRecord);
     const superseded = outcome.error?.supersededOutputs ??
       outcome.ok?.supersededOutputs;
-    let owed: boolean | Promise<boolean> =
-      outcome.error?.readDependencyWithdrawn === true &&
-      outcome.error?.waveWithdrawalCause === "contribution-dropped";
+    let owed: boolean | Promise<boolean> = outcome.error?.rerunOwed === true;
     if (!owed && superseded !== undefined && canRunAgain()) {
       owed = supersededOutputsOwed(state.runtime, superseded);
     }

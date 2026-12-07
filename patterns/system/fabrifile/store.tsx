@@ -20,15 +20,19 @@ import {
   computed,
   currentPrincipal,
   type Default,
+  type DID,
   equals,
   eventKey,
   handler,
   NAME,
   nameBlob,
   pattern,
+  type PerSession,
   type PerSpace,
   principalOf,
+  profileOwnerOf,
   spaceAccess,
+  type SpaceAccessLevel,
   spaceOf,
   VIEWS,
   wish,
@@ -42,6 +46,7 @@ import {
   type AddFileEvent,
   epochNsecFromMsec,
   type FileEntry,
+  type FileEntryRights,
   type FileProfile,
   type FileProfileCell,
   type FileRefusalCode,
@@ -124,16 +129,20 @@ const noProfileReason = (errorCode: WishErrorCode | undefined): string =>
     : "Your profile hasn't loaded yet; try again.";
 
 /**
- * Indicates whether the principal the running event acts for may change the
- * store: anyone but a principal its space admits with less than `WRITE`. A
- * level not known yet is left to the space's own access list, which refuses
- * the write where it does not admit it.
+ * Indicates whether a principal whose access to the store's space is `level`
+ * may change the store: anyone but a principal its space admits with less than
+ * `WRITE`.
  */
-const mayWrite = (entries: EntriesCell): boolean => {
-  const level = spaceAccess(entries);
-  return currentPrincipal() !== undefined && level !== "none" &&
-    level !== "READ";
-};
+const writesAt = (level: SpaceAccessLevel | undefined): boolean =>
+  level !== "none" && level !== "READ";
+
+/**
+ * Indicates whether the principal the running event acts for may change the
+ * store (`writesAt()`). A level not known yet is left to the space's own access
+ * list, which refuses the write where it does not admit it.
+ */
+const mayWrite = (entries: EntriesCell): boolean =>
+  currentPrincipal() !== undefined && writesAt(spaceAccess(entries));
 
 /**
  * Returns the cell of the entry in `entries` that `target` names, or
@@ -169,19 +178,64 @@ const takenIn = (
 };
 
 /**
+ * Indicates whether `principal`, whose access to the store's space is `level`,
+ * may change the entry `entry`: its adder, as its `addedBy` attests, or an
+ * OWNER of the store's space. The handlers ask it of the principal an event
+ * acts for, and the store's `entryRights` of its reader (`entryRightsOf()`),
+ * so what a reader is offered is what a handler admits from them. It reads the
+ * label on the entry's `addedBy` field, and nothing of the profile that field
+ * links.
+ */
+const mayChangeAs = (
+  entry: Cell<StoredEntryValue>,
+  principal: DID | undefined,
+  level: SpaceAccessLevel | undefined,
+): boolean => {
+  if (level === "OWNER") return true;
+  const adder = principalOf(entry.key("addedBy"), "authored-by", {
+    label: "written",
+  });
+  return adder !== undefined && adder === principal;
+};
+
+/**
  * Indicates whether the principal the running event acts for may change the
- * entry `entry`: its adder, as its `addedBy` attests, or an OWNER of the
- * store's space.
+ * entry `entry` (`mayChangeAs()`).
  */
 const mayChange = (
   entries: EntriesCell,
   entry: Cell<StoredEntryValue>,
-): boolean => {
-  if (spaceAccess(entries) === "OWNER") return true;
-  const adder = principalOf(entry.key("addedBy"), "authored-by", {
-    label: "written",
+): boolean => mayChangeAs(entry, currentPrincipal(), spaceAccess(entries));
+
+/**
+ * What the reader whose profile is `myProfile` may do to each entry of
+ * `entries`, in order, by the rule `remove` and `rename` enforce
+ * (`mayChangeAs()`). The reader is their profile's owner (`profileOwnerOf()`),
+ * since only a handler can learn the principal its event acts for. In
+ * `FileStore` that profile is the session's `#profile` wish, which resolves
+ * only to a profile of the principal the session acts for, so the reader is
+ * the principal a handler checks; `FileStoreCore` given another profile
+ * answers for that profile's owner. The room's `messageRights` decides the
+ * same way (`messageRightsOf()` in `../fabrichat/room-records.tsx`). A reader
+ * whose profile is no one's, or is not known yet, may change an entry only as
+ * an OWNER. A reader whose access to the store's space is not known yet may
+ * do nothing: a handler leaves an unknown level to the space's access list,
+ * which a reader can't consult.
+ */
+const entryRightsOf = (
+  entries: Cell<StoredEntry[]>,
+  myProfile: FileProfileCell | undefined,
+): FileEntryRights[] => {
+  const level = spaceAccess(entries);
+  const reader = myProfile?.get() === undefined
+    ? undefined
+    : profileOwnerOf(myProfile.resolveAsCell());
+  const writes = level !== undefined && writesAt(level);
+  return entries.get().map((_, i) => {
+    const entry: Cell<StoredEntryValue> = entries.key(i).resolveAsCell();
+    const may = writes && mayChangeAs(entry, reader, level);
+    return { entry: asFileEntry(entry), canRemove: may, canRename: may };
   });
-  return adder !== undefined && adder === currentPrincipal();
 };
 
 /**
@@ -470,10 +524,20 @@ export const FileStoreCore = pattern<FileStoreCoreInput, FileStoreOutput>(
         entries.get().map((entry, i) => [entry.name, entryAt(entries, i)]),
       )
     );
+    // What the store says about its reader is each session's own, as a
+    // room's answers about its reader are: a session's profile can resolve
+    // later than another session's of the same person. The binding's name is
+    // its cause, the identity of the document that stores it, so renaming it
+    // moves its data. It has no default, so until this session has derived
+    // it, a reader reads it absent.
+    const entryRightsForSession = computed(
+      (): PerSession<FileEntryRights[]> => entryRightsOf(entries, myProfile),
+    );
     const view: FileStoreFiles = {
       entries: entryCells,
       byName,
       requests: computed(() => requests.get()),
+      entryRights: entryRightsForSession,
       add: commitAdd({ entries, requests, myProfile, myProfileErrorCode }),
       remove: commitRemove({ entries, requests }),
       rename: commitRename({ entries, requests }),

@@ -1,7 +1,5 @@
-import {
-  cfcObservationFitsCeiling,
-  type IFCLabel,
-} from "@commonfabric/runner/cfc";
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
 import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
@@ -195,10 +193,13 @@ export const viewImageTool: HarnessToolDefinition<
           ...stdout.segments.map((segment) => segment.label),
         ]),
       };
+      // The run's observation policy admits the caveat kinds it lists beside
+      // the ceiling; the frame keeps them on `sourceLabel`.
       if (
-        !cfcObservationFitsCeiling(
+        !cfcObservationFitsBound(
           sourceLabel.confidentiality ?? [],
           context.cfcReadMaxConfidentiality,
+          context,
         )
       ) return withheld();
       if (exitCode.value !== 0) {
@@ -220,6 +221,20 @@ export const viewImageTool: HarnessToolDefinition<
         context.cfcEnforcementMode !== "observe")
     ) {
       return withheld();
+    } else if (result.exitCode !== 0) {
+      return createStructuredFileToolErrorOutput(context, "view_image", {
+        path: resolvedPath,
+        code: classifyFileToolShellFailure({
+          exitCode: result.exitCode,
+          stdout: "",
+          stderr: result.stderr,
+        }),
+      });
+    } else {
+      // The bytes the sandbox read, not a second read on the host: that one
+      // would follow links, and a session could swap the image for a link to
+      // a name a mount hides in between.
+      observedBase64 = result.stdout.replace(/[\r\n]/g, "");
     }
     try {
       const imageAttachment = await createHarnessImageAttachment({

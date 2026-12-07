@@ -301,7 +301,7 @@ describe("edit-file", () => {
         [{ oldText: "a", newText: "b" }],
       );
       expect(sandbox.shellRequests).toHaveLength(2);
-      expect(sandbox.shellRequests[1]?.stdinText).toBe("b\n");
+      expect(sandbox.shellRequests[1]?.stdin).toBe("b\n");
       expect(expectFileError(output)).toMatchObject({
         code: "permission_denied",
         detail: "Permission denied",

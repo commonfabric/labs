@@ -19,6 +19,7 @@ import {
 } from "@commonfabric/memory/v2/currency-keys";
 import { entityKindOfIdString } from "../entity-kind.ts";
 import type { Runtime } from "../runtime.ts";
+import type { PieceCurrencySnapshot } from "../scheduler/piece-currency.ts";
 import type { MemorySpace, URI } from "../storage/interface.ts";
 import type { HostMemoryServer } from "./host-memory-server.ts";
 import type { ServingLoopStats } from "./stats.ts";
@@ -110,6 +111,34 @@ const RECORDS_PER_REQUEST = 64;
 
 /** Whether `id` has the `scheme:rest` form of a document id. */
 const isDocumentId = (id: string): id is URI => id.includes(":");
+
+/**
+ * What there is to record of `piece` where the scheduler holds no node of
+ * it: a snapshot with no slice and no write, for a piece `facts` says runs
+ * under a program that registers no computation under it, and `undefined`
+ * for any other. The store holds all of such a piece that a start of it
+ * would write, since that is what setup writes; a piece it instantiates is
+ * recorded as a piece of its own, beneath it. Its record names no slice, so
+ * the index holds a `space` slice of it that read the piece's result
+ * document and nothing else, which a change to its pattern pointer marks.
+ * With the record, the index reads the piece's cells as ones setup wrote,
+ * and not as ones a computation may be yet to produce.
+ */
+const computationlessSnapshot = (
+  piece: string,
+  facts: ReturnType<Runtime["runner"]["pieceCurrencyFacts"]>,
+): PieceCurrencySnapshot | undefined =>
+  facts?.computesNothing === true
+    ? {
+      piece,
+      rootScope: "space",
+      under: facts.enclosing,
+      unvouched: [],
+      writes: [],
+      slices: [],
+      readsUnstarted: false,
+    }
+    : undefined;
 
 /** One tenure's records and judgments. */
 export class StoreCurrency {
@@ -468,11 +497,13 @@ export class StoreCurrency {
   }
 
   /**
-   * Snapshots each piece of `runtime` a computation of which changed since
-   * the last snapshot, and each piece a snapshot is owed. The caller has
-   * established that the scheduler is idle and that no effect is
-   * outstanding. `asOf` is the input seq the settle covered and `ownSeqs` the
-   * loop's own derived commits. Returns `undefined` when no piece is due.
+   * Snapshots each piece of `runtime` a computation of which changed, or
+   * whose program was installed, since the last snapshot, and each piece a
+   * snapshot is owed. A piece the scheduler holds no node of is recorded
+   * where its program registers no computation (`computationlessSnapshot()`).
+   * The caller has established that the scheduler is idle and that no effect
+   * is outstanding. `asOf` is the input seq the settle covered and `ownSeqs`
+   * the loop's own derived commits. Returns `undefined` when no piece is due.
    */
   snapshot(
     runtime: Runtime,
@@ -499,7 +530,20 @@ export class StoreCurrency {
       if (this.#foreignReads.delete(piece)) this.#foreignReadsChanged = true;
       this.#readsUnstarted.delete(piece);
       if (!isDocumentId(piece)) continue;
-      const taken = runtime.scheduler.pieceCurrencySnapshot(this.#space, piece);
+      const computing = runtime.scheduler.pieceCurrencySnapshot(
+        this.#space,
+        piece,
+        "store",
+      );
+      const facts = runtime.runner.pieceCurrencyFacts(
+        runtime.getCellFromLink({
+          space: this.#space,
+          id: piece,
+          path: [],
+          scope: computing?.rootScope ?? "space",
+        }),
+      );
+      const taken = computing ?? computationlessSnapshot(piece, facts);
       if (taken === undefined) continue;
       if (taken.readsUnstarted) this.#readsUnstarted.add(piece);
       const foreign = taken.slices.flatMap((slice) =>
@@ -516,14 +560,6 @@ export class StoreCurrency {
         this.#foreignReads.set(piece, foreign);
         this.#foreignReadsChanged = true;
       }
-      const facts = runtime.runner.pieceCurrencyFacts(
-        runtime.getCellFromLink({
-          space: this.#space,
-          id: piece,
-          path: [],
-          scope: taken.rootScope,
-        }),
-      );
       // What keeps the whole piece from being vouched for.
       const reasons: string[] = [...taken.unvouched];
       if (facts === undefined) reasons.push("no-pattern");

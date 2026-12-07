@@ -48,6 +48,10 @@ decision is reversed or superseded).
 ### Agent execution
 
 - [Agent harness](agent-harness/README.md)
+- [Agent browsing with separate WebKit sessions](agent-browsing-sessions.md)
+  (active): read-only and locked-down browser sessions per run, blind actions
+  under checker agents, and the person's data released to a site through
+  declassifiers; the rules and contracts shared by CFS, labs and the Weaver
 
 ### Data, storage, and execution
 

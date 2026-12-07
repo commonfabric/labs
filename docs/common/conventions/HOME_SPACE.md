@@ -271,8 +271,10 @@ A profile space whose genesis reserved no root, which is every profile space
 created before the create passed `root: true`, gets its profile as its root when
 its owner next brings Home up, if Home lists the profile and the space has no
 root or one the repair below replaces. A runtime worker's bring-up of Home repairs each
-profile that Home lists and that the worker's identity owns, once per worker, as
-part of the housekeeping it starts beside the private inbox ensure
+profile that Home lists and that the worker's identity owns, or, for a profile
+whose space owns itself, holds the delegation that space issued, which Home
+records, once per worker, as part of the housekeeping it starts beside the
+private inbox ensure
 (`PiecesController.repairProfileRoots()`). Home opens without waiting for the
 repair, and a failure is logged and tried again at the worker's next bring-up of
 Home. `cf profile repair-root` makes the same repair, run by an operator across a
@@ -372,9 +374,11 @@ sees their own profile.
 The home default pattern holds the user's private inbox in
 `defaultPattern.privateInbox.piece`: a share inbox piece, in a space of its own,
 where other people deliver offers to the user. The user has one inbox, whichever
-side creates it. The host sends Home's `ensurePrivateInbox` stream the first
-time a runtime worker brings up Home, and again at the worker's next bring-up of
-Home if that ensure failed. A worker brings up Home when a client asks it to
+side creates it. The host ensures the inbox the first time a runtime worker
+brings up Home, and again at the worker's next bring-up of Home if that ensure
+failed: it reads Home's holder and the profiles' pointers, and sends Home's
+`ensurePrivateInbox` stream an event unless Home's handling of it would change
+nothing, as [`private-inbox.md`](../../features/private-inbox.md) says. A worker brings up Home when a client asks it to
 ensure Home is running, to create a space, or to run the Home space's root.
 The shell asks for Home's root when it shows Home, and on every page, once per
 runtime, asks for an existing Home to be running once the first piece the page

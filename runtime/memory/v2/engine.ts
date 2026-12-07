@@ -21,6 +21,7 @@ import {
   isObjectNotArray,
   isObjectOrArray,
 } from "@commonfabric/js-values/types";
+import { getLogger } from "@commonfabric/logger";
 import {
   anchorsEnvelopeWith,
   AnchorsLabelError,
@@ -52,6 +53,7 @@ import {
   RowLabelCommitError,
 } from "./sqlite/commit-eval.ts";
 export { RowLabelCommitError } from "./sqlite/commit-eval.ts";
+import type { ConnectionLedger } from "./sqlite/connection-ledger.ts";
 import {
   applyPatchToDocument,
   emptyEntityDocument,
@@ -170,6 +172,8 @@ export {
   ProtocolError,
   resolveScopeKey,
 } from "../v2.ts";
+
+const logger = getLogger("memory.v2.engine");
 
 const DEFAULT_SCOPE: CellScope = "space";
 // The space scope's one shared instance, per the shared vocabulary (the
@@ -1380,6 +1384,29 @@ export type DocumentCacheEntry = {
   weight: number;
 };
 
+/**
+ * One stored revision of a document, as the document cache addresses it: the
+ * key it is cached under, and where it sits in its document's history.
+ */
+export type DocumentRevision = {
+  /** The cache key, from {@link documentCacheKey}. */
+  key: string;
+
+  /** The document this is a revision of: its branch, id and scope key. */
+  address: string;
+
+  /** The commit that wrote the revision. */
+  seq: number;
+
+  /** The revision's operation within that commit. */
+  opIndex: number;
+};
+
+/** A {@link DocumentCacheEntry} the cache holds, with the revision it is. */
+export type CachedDocument = DocumentCacheEntry & {
+  revision: DocumentRevision;
+};
+
 /** One engine's lifetime counters: the document cache's own events, and the
  * replay a rebuild pays where the cache did not shorten it. */
 export type DocumentCacheStats = {
@@ -1394,7 +1421,14 @@ export type DocumentCacheStats = {
 
   /** Reads that decoded or rebuilt the revision. */
   misses: number;
+
+  /** Entries dropped to hold the byte budget or the entry cap, the engine's
+   * own or the coordinator's. */
   evictions: number;
+
+  /** Entries dropped because a newer revision of the same document was
+   * cached; see {@link cacheDocumentForRevision}. */
+  superseded: number;
 
   /** Rebuilds that started from a revision the cache still held, replaying
    * only the rows after it rather than the chain since the base or snapshot.
@@ -1435,6 +1469,13 @@ export type DocumentCacheDiagnostics = DocumentCacheStats & {
 export type Engine = {
   url: URL;
   database: Database;
+
+  /**
+   * Clears the engine's connection from the record
+   * {@link OpenOptions.connectionLedger} names; absent when it names none.
+   */
+  unrecordConnection?: () => void;
+
   snapshotInterval: number;
   snapshotRetention: number;
   operationCheckpointInterval: number;
@@ -1475,12 +1516,28 @@ export type Engine = {
    * a new one. Reconstructed documents go in too, which is the larger saving:
    * a patched revision costs a base document plus every patch over it.
    *
+   * It does not keep a document's history: caching a revision drops every
+   * older revision of the same document, and a read at an older seq adds an
+   * older revision beside the newest only while it fits without evicting
+   * anything, until a newer revision supersedes both (see
+   * {@link cacheDocumentForRevision}). A document that grows with every
+   * commit, such as a board that lists everything on it, would otherwise be
+   * kept once per commit until the budget evicted it.
+   *
    * Insertion order is the eviction order: a lookup that finds an entry
    * re-inserts it, so the least
    * recently read entry goes first, against the byte budget and entry cap
    * below (see DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES for the sizing).
    */
-  documentCache: Map<string, DocumentCacheEntry>;
+  documentCache: Map<string, CachedDocument>;
+
+  /**
+   * The revisions {@link Engine.documentCache} holds, by the document each is
+   * a revision of ({@link DocumentRevision.address}). Every entry the cache
+   * holds is here and nothing else is, so caching a revision finds the older
+   * revisions it supersedes without walking the cache.
+   */
+  documentCacheRevisions: Map<string, Set<DocumentRevision>>;
 
   /** Sum of the live entries' weights. */
   documentCacheBytes: number;
@@ -1514,7 +1571,7 @@ export type Engine = {
    * open, so they reach {@link Engine.documentCache} only once its rows are
    * durable. Absent outside {@link applyCommit}.
    */
-  stagedDocumentCache?: Map<string, DocumentCacheEntry>;
+  stagedDocumentCache?: Map<string, CachedDocument>;
 
   /**
    * What is known of each branch whose row was read outside a transaction,
@@ -1717,6 +1774,15 @@ export type OpenOptions = {
    * all its spaces share. An engine opened without one starts a map of its own.
    */
   executionLeases?: ExecutionLeases;
+
+  /**
+   * The record the engine writes its connection into as it opens, and clears
+   * just before it closes, so that the thread that started this one can close
+   * the connection if this thread ends without closing it
+   * (`sqlite/connection-ledger.ts`). Absent, the connection is recorded
+   * nowhere.
+   */
+  connectionLedger?: ConnectionLedger;
 };
 
 export type InvocationRecord = {
@@ -2040,8 +2106,10 @@ export const DEFAULT_OPERATION_CHECKPOINT_INTERVAL = 100;
  * across spaces (its `documentCacheTotalBudgetBytes`), and a host lowers
  * either through the toolshed's MEMORY_DOCUMENT_CACHE_* variables.
  * `documentCaches` on /api/health/stats shows `evictions` when a space does
- * not fit. Superseded revisions, read once more at most, age out on their
- * own, which is what the old bound existed for.
+ * not fit. The budget is spent on current revisions: a revision leaves the
+ * cache as soon as a newer revision of its document is cached, and is counted
+ * in `superseded` rather than `evictions`, and a read at an older seq is
+ * retained only where it fits without evicting anything.
  */
 export const DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES = 65_536;
@@ -2785,6 +2853,7 @@ export const open = async (
     documentCacheCoordinator,
     commitObserver,
     executionLeases = new ExecutionLeases(),
+    connectionLedger,
   }: OpenOptions,
 ): Promise<Engine> => {
   if (
@@ -2803,18 +2872,26 @@ export const open = async (
   const database = await new Database(inFile ? url : ":memory:", {
     create: true,
   });
-  database.exec(NEW_DB_PRAGMAS);
-  database.exec(PRAGMAS);
-  if (inFile) {
-    prepareSchema(database);
-  } else {
-    memorySchemaTemplate().backup(database);
-    database.exec(SEED_DEFAULT_BRANCH);
+  const unrecord = recordConnection(connectionLedger, database, url);
+  try {
+    database.exec(NEW_DB_PRAGMAS);
+    database.exec(PRAGMAS);
+    if (inFile) {
+      prepareSchema(database);
+    } else {
+      memorySchemaTemplate().backup(database);
+      database.exec(SEED_DEFAULT_BRANCH);
+    }
+  } catch (error) {
+    unrecord?.();
+    database.close();
+    throw error;
   }
   const prepared = preparedOnFirstUse(database);
   return {
     url,
     database,
+    ...(unrecord === undefined ? {} : { unrecordConnection: unrecord }),
     snapshotInterval,
     snapshotRetention,
     operationCheckpointInterval,
@@ -2825,6 +2902,7 @@ export const open = async (
     prepare: prepared,
     executionLeases,
     documentCache: new Map(),
+    documentCacheRevisions: new Map(),
     documentCacheBytes: 0,
     documentCacheBudgetBytes,
     documentCacheMaxEntries,
@@ -2833,6 +2911,7 @@ export const open = async (
       heldHits: 0,
       misses: 0,
       evictions: 0,
+      superseded: 0,
       patchReplays: 0,
       resumes: 0,
     },
@@ -2874,17 +2953,28 @@ export const evictDocumentCacheEntries = (
   return freed;
 };
 
-/** Drop the least recently read entry and return its weight. Every eviction
- * passes here, so the engine's byte count and its coordinator's total move
- * together. */
+/** Drop the least recently read entry and return its weight. */
 const dropOldestDocumentCacheEntry = (engine: Engine): number => {
-  const oldestKey = engine.documentCache.keys().next().value!;
-  const oldest = engine.documentCache.get(oldestKey)!;
-  engine.documentCache.delete(oldestKey);
-  engine.documentCacheBytes -= oldest.weight;
+  const oldest = engine.documentCache.values().next().value!;
+  removeDocumentCacheEntry(engine, oldest);
   engine.documentCacheStats.evictions++;
-  engine.documentCacheCoordinator?.released(oldest.weight);
   return oldest.weight;
+};
+
+/** Removes `entry` from the cache. Every removal but `close()` passes here,
+ * so the engine's byte count, its coordinator's total and
+ * {@link Engine.documentCacheRevisions} move together. */
+const removeDocumentCacheEntry = (
+  engine: Engine,
+  entry: CachedDocument,
+): void => {
+  const { key, address } = entry.revision;
+  engine.documentCache.delete(key);
+  const revisions = engine.documentCacheRevisions.get(address)!;
+  revisions.delete(entry.revision);
+  if (revisions.size === 0) engine.documentCacheRevisions.delete(address);
+  engine.documentCacheBytes -= entry.weight;
+  engine.documentCacheCoordinator?.released(entry.weight);
 };
 
 const utf8Encoder = new TextEncoder();
@@ -2899,9 +2989,35 @@ export const close = (engine: Engine): void => {
   // The cache goes with the engine, and its coordinator stops counting it.
   engine.documentCacheCoordinator?.removed(engine);
   engine.documentCache.clear();
+  engine.documentCacheRevisions.clear();
   engine.documentCacheBytes = 0;
   engine.heldDocuments.clear();
+  // Cleared first: a thread ended between the two then leaks the connection,
+  // where the other order would leave a record of one it had closed.
+  engine.unrecordConnection?.();
   engine.database.close();
+};
+
+/**
+ * Helper for `open()`, which writes `database` into `ledger` and returns the
+ * function that clears it, or logs that the record is full and returns
+ * `undefined`.
+ */
+const recordConnection = (
+  ledger: ConnectionLedger | undefined,
+  database: Database,
+  url: URL,
+): (() => void) | undefined => {
+  if (ledger === undefined) return undefined;
+  const unrecord = ledger.record(database);
+  if (unrecord === undefined) {
+    logger.warn("connection-ledger-full", () => [
+      `the connection ledger has no free slot for ${url.href}, so the ` +
+      "connection is not closed for this thread if it ends without " +
+      "closing it",
+    ]);
+  }
+  return unrecord;
 };
 
 /** The longest name a branch may carry. */
@@ -3420,10 +3536,12 @@ const readStateForScopeKey = (
         // `sqlite` ops are never stored as revisions; unreachable.
         throw new Error(`unexpected stored revision op: ${row.op}`);
     }
-    document = cacheDocumentForRevision(engine, cacheKey, {
-      document,
-      weight,
-    });
+    document = cacheDocumentForRevision(engine, {
+      key: cacheKey,
+      address: revisionKey(resolvedBranch, id, scopeKey),
+      seq: row.seq,
+      opIndex: row.op_index,
+    }, { document, weight });
   }
 
   return {
@@ -3485,32 +3603,39 @@ WHERE branch = :branch AND id >= :lo AND id < :hi AND op != 'delete'
       branch,
       scopeKey: head.scope_key,
     });
-    const value = state?.document?.value as StreamEventsDocValue | undefined;
-    // A sidecar holding no log object (an authored creation may store
-    // `null`) holds no pending events.
-    if (!isObjectOrArray(value)) continue;
-    const eventWatermark = typeof value.eventWatermark === "number"
-      ? value.eventWatermark
-      : 0;
-    // Defensive (M1/m4, review 2026-08-11): admission refuses authored
-    // non-array logs, but a derived writer is trusted — a malformed log
-    // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
-    const storedEntries = Array.isArray(value.entries) ? value.entries : [];
-    const entries = storedEntries.filter((entry) =>
-      isObjectOrArray(entry) &&
-      typeof entry.eventId === "string" &&
-      entry.consequenced !== true &&
-      (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
-    );
-    if (entries.length === 0) continue;
-    pending.push({
-      id: head.id,
-      scopeKey: head.scope_key,
-      entries,
-      eventWatermark,
-    });
+    const undelivered = undeliveredStreamEntries(state?.document?.value);
+    if (undelivered.entries.length === 0) continue;
+    pending.push({ id: head.id, scopeKey: head.scope_key, ...undelivered });
   }
   return pending;
+};
+
+/**
+ * The undelivered entries of the stream sidecar doc value `value`, in the
+ * order the log holds them, with the stream's `eventWatermark`: entries
+ * above the watermark, or seq-less, and not yet consequenced (events.md §4).
+ * A value that holds no log object, as an authored creation storing `null`
+ * does, holds none.
+ */
+export const undeliveredStreamEntries = (
+  value: unknown,
+): { entries: StreamEventEntry[]; eventWatermark: number } => {
+  if (!isObjectOrArray(value)) return { entries: [], eventWatermark: 0 };
+  const log = value as StreamEventsDocValue;
+  const eventWatermark = typeof log.eventWatermark === "number"
+    ? log.eventWatermark
+    : 0;
+  // Defensive (M1/m4, review 2026-08-11): admission refuses authored
+  // non-array logs, but a derived writer is trusted — a malformed log
+  // must SKIP, never TypeError-wedge activate/park/drain/wave-close.
+  const storedEntries = Array.isArray(log.entries) ? log.entries : [];
+  const entries = storedEntries.filter((entry) =>
+    isObjectOrArray(entry) &&
+    typeof entry.eventId === "string" &&
+    entry.consequenced !== true &&
+    (typeof entry.seq === "number" ? entry.seq > eventWatermark : true)
+  );
+  return { entries, eventWatermark };
 };
 
 /** One retirable effects instance (server-execution v2 Phase 4;
@@ -4523,7 +4648,7 @@ const isUnstampedEffectIntent = (
  *   by the WELL-KNOWN doc id (the id is the declaration — a producer
  *   cannot forget it); derived-class only — an authored write carrying
  *   the sentinel (a client authoring into its own instance,
- *   protocol.md §1's accepted intrusion class) is stored as-is.
+ *   protocol.md §1's intrusion class) is stored as-is.
  *
  * - **nonce dedupe on APPEND-shaped patches** — an appended intent whose
  *   nonce already exists in the STORED instance value is dropped from
@@ -4693,7 +4818,7 @@ export const runAtomicCommit = <T>(
   if (previousSync !== undefined) {
     engine.database.exec("PRAGMA synchronous = FULL");
   }
-  const staged = new Map<string, DocumentCacheEntry>();
+  const staged = new Map<string, CachedDocument>();
   engine.stagedDocumentCache = staged;
   // Every commit the operation applied, as the observer will be told of it
   // once the transaction has settled: one that threw is rejected either
@@ -4729,7 +4854,7 @@ export const runAtomicCommit = <T>(
     engine.stagedDocumentCache = undefined;
     for (const [key, entry] of staged) {
       if (!engine.documentCache.has(key)) {
-        cacheDocumentForRevision(engine, key, entry);
+        cacheDocumentForRevision(engine, entry.revision, entry);
       }
     }
     return applied;
@@ -5569,6 +5694,34 @@ LIMIT 1
       holder: options.holder ?? null,
     }) !== undefined;
 
+/** The revisions a handler read must check, newest first. */
+const handlerRevisions = (
+  engine: Engine,
+  options: {
+    id: EntityId;
+    scopeKey: string;
+    afterSeq: number;
+    throughSeq?: number;
+    branch?: BranchName;
+    holder?: string;
+  },
+) =>
+  engine.prepare(`
+SELECT r.seq, r.op, r.data
+FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
+WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
+  AND r.seq > :after_seq AND r.seq <= :through_seq
+  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
+ORDER BY r.seq DESC, r.op_index DESC
+`).all({
+      branch: options.branch ?? DEFAULT_BRANCH,
+      id: options.id,
+      scope_key: options.scopeKey,
+      after_seq: options.afterSeq,
+      through_seq: options.throughSeq ?? Number.MAX_SAFE_INTEGER,
+      holder: options.holder ?? null,
+    }) as Array<{ seq: number; op: string; data: string | null }>;
+
 /**
  * Returns the `seq` of the newest write after `afterSeq` that a read at `path`
  * of this document instance conflicts with, or `null` when none does: the
@@ -5596,20 +5749,7 @@ export const findStaleReadSeq = (
     commutes?: (patch: PatchOp) => boolean;
   },
 ): number | null => {
-  const rows = engine.prepare(`
-SELECT r.seq, r.op, r.data
-FROM revision r JOIN "commit" c ON c.seq = r.commit_seq
-WHERE r.branch = :branch AND r.id = :id AND r.scope_key = :scope_key
-  AND r.seq > :after_seq
-  AND ${NOT_HOLDERS_OWN_DERIVED_COMMIT_SQL}
-ORDER BY r.seq DESC, r.op_index DESC
-`).all({
-      branch: options.branch ?? DEFAULT_BRANCH,
-      id: options.id,
-      scope_key: options.scopeKey,
-      after_seq: options.afterSeq,
-      holder: options.holder ?? null,
-    }) as Array<{ seq: number; op: string; data: string | null }>;
+  const rows = handlerRevisions(engine, options);
   for (const row of rows) {
     if (row.op !== "patch") return row.seq;
     const patches = decodeStoredPatchList(row.data).filter((patch) =>
@@ -5686,51 +5826,108 @@ const sidecarHeldEntryAt = (
 };
 
 /**
- * Like `findStaleReadSeq()`, for a served handler's read, with `holder`'s
- * own derived commits exempt and one write excepted: a tail append to a
- * stream sidecar's entries, for a read of an entry the sidecar held at the
- * read's seq. The append creates only new indices, so it changed nothing
- * that read observed. A read of an index the sidecar did not hold then
- * observed an absence the append may have filled, and is held to it like
- * any other read. A document whose head has not passed the read's seq has
- * no revision after it, and is answered from the head alone; `heads` holds
- * the heads read so far for a caller checking many reads while nothing
- * writes the store under it, so one document's head is read once per pass.
+ * Checks a pass of handler reads against a fixed store view. A document's
+ * reads share its head and the revisions after their basis. Kept entries
+ * and reads of absent stream entries differ only on tail appends, which
+ * are indexed apart. The next pass, including the one inside the wave
+ * transaction, opens its own view.
  */
+export const createHandlerReadCheck = (
+  engine: Engine,
+  holder?: string,
+  branch?: BranchName,
+  heads?: Map<string, number>,
+): (read: WaveHandlerRead) => number | null => {
+  const cachedHeads = heads ?? new Map<string, number>();
+  const scans = new Map<string, {
+    basis: number;
+    index: TouchedPathIndex;
+    tails: TouchedPathIndex;
+    whole: number;
+    rows: ReturnType<typeof handlerRevisions>;
+  }>();
+  return (read) => {
+    const key = JSON.stringify([read.id, read.scopeKey]);
+    // A caller-supplied map uses the document and scope separated by a space.
+    const headKey = heads === undefined ? key : `${read.id} ${read.scopeKey}`;
+    let head = cachedHeads.get(headKey);
+    if (head === undefined) {
+      head = selectDocHead(engine, {
+        branch,
+        id: read.id,
+        scopeKey: read.scopeKey,
+      });
+      cachedHeads.set(headKey, head);
+    }
+    if (head <= read.seq) return null;
+    let scan = scans.get(key);
+    if (scan === undefined) {
+      scan = {
+        basis: head,
+        index: new TouchedPathIndex(),
+        tails: new TouchedPathIndex(),
+        whole: -1,
+        rows: [],
+      };
+      scans.set(key, scan);
+    }
+    const shallow = read.nonRecursive === true;
+    let exemptsTail: boolean | undefined;
+    for (;;) {
+      let newest = Math.max(
+        scan.whole,
+        scan.index.newestMatching(read.path, shallow) ?? -1,
+      );
+      const tail = scan.tails.newestMatching(read.path, shallow);
+      if (tail !== undefined && tail > newest && tail > read.seq) {
+        if (exemptsTail === undefined) {
+          const entry = streamEntryIndexOf(read);
+          exemptsTail = entry !== undefined &&
+            sidecarHeldEntryAt(engine, read, entry, branch);
+        }
+        if (!exemptsTail) newest = tail;
+      }
+      if (newest > read.seq) return newest;
+      // Rows are consumed newest first. An earlier basis opens only the
+      // unscanned interval once the current interval has been exhausted.
+      if (scan.rows.length === 0 && read.seq < scan.basis && scan.whole < 0) {
+        scan.rows = handlerRevisions(engine, {
+          branch,
+          holder,
+          id: read.id,
+          scopeKey: read.scopeKey,
+          afterSeq: read.seq,
+          throughSeq: scan.basis,
+        }).reverse();
+        scan.basis = read.seq;
+      }
+      const row = scan.rows.at(-1);
+      if (row === undefined || row.seq <= read.seq) return null;
+      scan.rows.pop();
+      if (row.op !== "patch") {
+        scan.whole = row.seq;
+        scan.rows = [];
+        continue;
+      }
+      for (const patch of decodeStoredPatchList(row.data)) {
+        const index = isStreamTailAppend(patch) ? scan.tails : scan.index;
+        const changesKeys = patchOpChangesParentKeySet(patch);
+        for (const path of touchedPointerPaths(patch)) {
+          index.add(path, row.seq, changesKeys);
+        }
+      }
+    }
+  };
+};
+
+/** Returns the newest revision that stales one handler read. */
 export const findHandlerStaleReadSeq = (
   engine: Engine,
   read: WaveHandlerRead,
   holder: string | undefined,
   branch?: BranchName,
   heads?: Map<string, number>,
-): number | null => {
-  const key = `${read.id} ${read.scopeKey}`;
-  let head = heads?.get(key);
-  if (head === undefined) {
-    head = selectDocHead(engine, {
-      branch,
-      id: read.id,
-      scopeKey: read.scopeKey,
-    });
-    heads?.set(key, head);
-  }
-  if (head <= read.seq) return null;
-  const entryIndex = streamEntryIndexOf(read);
-  const readHeldEntry = entryIndex !== undefined &&
-    sidecarHeldEntryAt(engine, read, entryIndex, branch);
-  return findStaleReadSeq(engine, {
-    ...(branch === undefined ? {} : { branch }),
-    id: read.id,
-    scopeKey: read.scopeKey,
-    afterSeq: read.seq,
-    path: read.path,
-    ...(read.nonRecursive === undefined
-      ? {}
-      : { nonRecursive: read.nonRecursive }),
-    ...(holder === undefined ? {} : { holder }),
-    commutes: (patch) => readHeldEntry && isStreamTailAppend(patch),
-  });
-};
+): number | null => createHandlerReadCheck(engine, holder, branch, heads)(read);
 
 /**
  * One admitted commit as the serving loop's subscription sees it
@@ -6031,16 +6228,14 @@ export const applyWaveCommit = (
       const staleReads: Array<
         { contribution: number; read: number; seq: number }
       > = [];
-      const readHeads = new Map<string, number>();
+      const checkRead = createHandlerReadCheck(
+        txEngine,
+        applyOptions.holder,
+        applyOptions.commit.branch,
+      );
       for (const { contribution, reads } of waveBasis.handlerReads ?? []) {
         for (const [index, read] of reads.entries()) {
-          const seq = findHandlerStaleReadSeq(
-            txEngine,
-            read,
-            applyOptions.holder,
-            applyOptions.commit.branch,
-            readHeads,
-          );
+          const seq = checkRead(read);
           if (seq !== null) staleReads.push({ contribution, read: index, seq });
         }
       }
@@ -9115,10 +9310,9 @@ const applyCommitTransaction = (
   // rides the consequenced flag alone. The STORED value is the floor,
   // exactly as in the model (`commitWave`'s `let wm =
   // st.eventWatermark`): the recompute never lowers it, so a derived
-  // producer that wrote a too-high watermark is trusted — the accepted
-  // single-deriver threat posture (only the lease holder commits
-  // derived; watermark forgery is protocol.md §1's accepted authored
-  // intrusion, and this is its derived twin).
+  // producer that wrote a too-high watermark is trusted. This is the derived
+  // twin of the watermark forgery that protocol.md §1's threat model records
+  // as an open problem.
   if (commitClass === "derived") {
     maintainStreamEventWatermarks(engine, branch, seq, sessionId, revisions);
   }
@@ -9914,15 +10108,6 @@ type ConflictExclusion = {
   readonly namedLocalSeqs: readonly number[];
 };
 
-/** The patches after one basis, read to the last of them and indexed. */
-type PatchIndexes = {
-  /** Each patch op's leaf paths, tagged with its patch's `seq`. */
-  readonly leaves: TouchedPathIndex;
-
-  /** Each patch op's shape paths, tagged with its patch's `seq`. */
-  readonly shapes: TouchedPathIndex;
-};
-
 /**
  * The row {@link SELECT_SET_DELETE_CONFLICT} returns: the newest `set` or
  * `delete` after a basis, or `null` when there is none, and whether a patch
@@ -9945,7 +10130,7 @@ type DocumentConflicts = {
    * newer than its basis. A read at an earlier basis replaces it with the
    * patches after its own.
    */
-  patches?: { readonly basis: number; readonly indexes: PatchIndexes };
+  patches?: { readonly basis: number; readonly index: TouchedPathIndex };
 };
 
 /**
@@ -9982,19 +10167,6 @@ const conflictScanKey = (
         : [...new Set(exclude.namedLocalSeqs)].sort((a, b) => a - b),
     ])
     : undefined;
-
-/**
- * Helper for `findConflictSeq()`, which returns the newest `seq` among the
- * patches in `indexes` that a read at `readPath` conflicts with, or `null`.
- */
-const newestPatchConflict = (
-  indexes: PatchIndexes,
-  readPath: readonly string[],
-  nonRecursive: boolean,
-): number | null =>
-  (nonRecursive
-    ? indexes.shapes.newestPrefixOf(readPath)
-    : indexes.leaves.newestOverlapping(readPath)) ?? null;
 
 /**
  * Returns the `seq` of the write a read at `readPath` on one document
@@ -10169,14 +10341,11 @@ const findConflictSeqOnBranch = (
   // `applyCommitTransaction()` refuses in any other form.
   const kept = document?.patches;
   if (kept !== undefined && kept.basis <= afterSeq) {
-    const seq = newestPatchConflict(kept.indexes, readPath, nonRecursive);
-    return seq !== null && seq > afterSeq ? seq : null;
+    const seq = kept.index.newestMatching(readPath, nonRecursive);
+    return seq !== undefined && seq > afterSeq ? seq : null;
   }
 
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   let exhausted = false;
   // `using` retains both errors in a `SuppressedError` if the scan and its
   // cleanup fail, rather than replacing the scan error with the cleanup error.
@@ -10204,19 +10373,17 @@ const findConflictSeqOnBranch = (
   ) {
     for (const patch of decodeStoredPatchList(conflict.data)) {
       const leaves = touchedLeafPathsForPatch(patch);
-      for (const path of leaves) indexes.leaves.add(path, conflict.seq);
-      for (const path of touchedPathsForPatch(patch, leaves)) {
-        indexes.shapes.add(path, conflict.seq);
-      }
-      const seq = newestPatchConflict(indexes, readPath, nonRecursive);
-      if (seq !== null) {
+      const changesKeys = patchOpChangesParentKeySet(patch);
+      for (const path of leaves) index.add(path, conflict.seq, changesKeys);
+      const seq = index.newestMatching(readPath, nonRecursive);
+      if (seq !== undefined) {
         return seq;
       }
     }
   }
   exhausted = true;
   if (document !== undefined) {
-    document.patches = { basis: afterSeq, indexes };
+    document.patches = { basis: afterSeq, index };
   }
   return null;
 };
@@ -10418,10 +10585,7 @@ export const revisionsTouchedSince = (
   const rows = engine.prepare(SELECT_REVISIONS_TOUCHED).all(params) as Array<
     { seq: number; op: string; data: string | null }
   >;
-  const indexes: PatchIndexes = {
-    leaves: new TouchedPathIndex(),
-    shapes: new TouchedPathIndex(),
-  };
+  const index = new TouchedPathIndex();
   const roots = new Map<string, number>();
   for (const { seq, op, data } of rows) {
     if (op === "set" || op === "delete") {
@@ -10429,7 +10593,7 @@ export const revisionsTouchedSince = (
     }
     if (op !== "patch") return { whole: true, seq, reason: "unreadable" };
     let patches: PatchOp[];
-    let touched: Array<{ leaves: string[][]; shapes: string[][] }>;
+    let touched: Array<{ leaves: string[][]; changesKeys: boolean }>;
     // A revision whose operations do not decode, or name a kind or a path
     // this build does not read, says nothing of where it wrote, which is an
     // answer here: it touched every path.
@@ -10437,18 +10601,17 @@ export const revisionsTouchedSince = (
       patches = decodeStoredPatchList(data);
       touched = patches.map((patch) => {
         const leaves = touchedLeafPathsForPatch(patch);
-        return { leaves, shapes: touchedPathsForPatch(patch, leaves) };
+        return { leaves, changesKeys: patchOpChangesParentKeySet(patch) };
       });
     } catch {
       return { whole: true, seq, reason: "unreadable" };
     }
-    for (const { leaves, shapes } of touched) {
+    for (const { leaves, changesKeys } of touched) {
       for (const path of leaves) {
-        indexes.leaves.add(path, seq);
+        index.add(path, seq, changesKeys);
         const root = path[0] ?? "";
         if (!roots.has(root)) roots.set(root, seq);
       }
-      for (const path of shapes) indexes.shapes.add(path, seq);
     }
   }
   const before = engine.prepare(SELECT_OP_AT_OR_BELOW).get({
@@ -10463,8 +10626,7 @@ export const revisionsTouchedSince = (
   return {
     whole: false,
     roots,
-    newestMatching: (path, shallow) =>
-      newestPatchConflict(indexes, path, shallow) ?? undefined,
+    newestMatching: (path, shallow) => index.newestMatching(path, shallow),
   };
 };
 
@@ -11520,13 +11682,34 @@ const cachedDocumentForRevision = (
  * content. A read in an arbitrary external transaction can use durable entries
  * but declines to record newly decoded revisions.
  *
+ * Retaining a revision drops every older revision of the same document
+ * (branch, id and scope key) that the cache holds, and counts each in
+ * `superseded`. Every revision the cache holds is durable, since what a
+ * transaction reads is staged until its rows are and discarded if it rolls
+ * back, so a newer revision is never taken back and the older one is never
+ * the document's head again. A conflicting commit is refused before it
+ * writes anything. What reads an older revision once a newer one is cached:
+ *
+ * - The rebuild of a later patched revision resumes from the newest cached
+ *   revision below it, so the one revision it needs is the one being
+ *   retained here.
+ * - A read at an older seq takes the copy a reader still holds
+ *   ({@link Engine.heldDocuments}) and otherwise rebuilds the revision from
+ *   its base or snapshot. What it rebuilds is cached and stays until a newer
+ *   revision of the document is cached again.
+ *
+ * A revision older than one the cache already holds is retained beside it
+ * only if it fits without evicting anything, so a read at an older seq never
+ * displaces a current revision; it drops the revisions older than itself.
+ *
  * Eviction is least-recently-read, against a byte budget and an entry cap
  * (see DEFAULT_DOCUMENT_CACHE_BUDGET_BYTES): a working set that fits stays
  * resident across every walk that reads it, and what ages out is what was
- * not read again — superseded revisions foremost. An entry heavier than the
- * whole budget is served but not retained. The engine's coordinator, if it
- * has one, hears of each insertion and trims across engines then, the one
- * moment its total grows.
+ * not read again. An entry heavier than the whole budget is served but not
+ * retained, and then drops nothing, since the older revision it would have
+ * superseded is still where the next rebuild resumes. The engine's
+ * coordinator, if it has one, hears of each insertion and trims across
+ * engines then, the one moment its total grows.
  *
  * A durable revision's copy is the one {@link Engine.heldDocuments} holds, so
  * a revision decoded again while a reader holds an earlier copy returns that
@@ -11535,11 +11718,11 @@ const cachedDocumentForRevision = (
  */
 const cacheDocumentForRevision = (
   engine: Engine,
-  key: string,
+  revision: DocumentRevision,
   entry: DocumentCacheEntry,
 ): EntityDocument | null => {
   if (engine.stagedDocumentCache !== undefined) {
-    engine.stagedDocumentCache.set(key, entry);
+    engine.stagedDocumentCache.set(revision.key, { ...entry, revision });
     return entry.document;
   }
   if (engine.database.inTransaction) {
@@ -11547,12 +11730,22 @@ const cacheDocumentForRevision = (
   }
   const document = entry.document === null
     ? null
-    : engine.heldDocuments.intern(key, entry.document);
+    : engine.heldDocuments.intern(revision.key, entry.document);
   // A weight of at least one keeps the byte budget a real bound even for
   // rows with no data (a delete).
   const weight = Math.max(entry.weight, 1);
   if (weight > engine.documentCacheBudgetBytes) {
     return document;
+  }
+  let revisions = engine.documentCacheRevisions.get(revision.address);
+  if (revisions !== undefined) {
+    if (
+      !fitsWithoutEviction(engine, weight) &&
+      hasNewerRevision(revisions, revision)
+    ) {
+      return document;
+    }
+    dropSupersededRevisions(engine, revisions, revision);
   }
   while (
     engine.documentCache.size > 0 &&
@@ -11561,10 +11754,62 @@ const cacheDocumentForRevision = (
   ) {
     dropOldestDocumentCacheEntry(engine);
   }
-  engine.documentCache.set(key, { document, weight });
+  // Evicting may have emptied and removed the document's set.
+  revisions = engine.documentCacheRevisions.get(revision.address);
+  if (revisions === undefined) {
+    revisions = new Set();
+    engine.documentCacheRevisions.set(revision.address, revisions);
+  }
+  revisions.add(revision);
+  engine.documentCache.set(revision.key, { document, weight, revision });
   engine.documentCacheBytes += weight;
   engine.documentCacheCoordinator?.admitted(engine, weight);
   return document;
+};
+
+/**
+ * Helper for {@link cacheDocumentForRevision}, which returns whether an entry
+ * of `weight` bytes can be retained without evicting another.
+ */
+const fitsWithoutEviction = (engine: Engine, weight: number): boolean =>
+  engine.documentCache.size < engine.documentCacheMaxEntries &&
+  engine.documentCacheBytes + weight <= engine.documentCacheBudgetBytes;
+
+/** Returns whether revision `a` precedes revision `b` of the same document. */
+const isOlderRevision = (a: DocumentRevision, b: DocumentRevision): boolean =>
+  a.seq < b.seq || (a.seq === b.seq && a.opIndex < b.opIndex);
+
+/**
+ * Helper for {@link cacheDocumentForRevision}, which returns whether
+ * `revisions`, the cached revisions of one document, holds one newer than
+ * `revision`.
+ */
+const hasNewerRevision = (
+  revisions: Set<DocumentRevision>,
+  revision: DocumentRevision,
+): boolean => {
+  for (const cached of revisions) {
+    if (isOlderRevision(revision, cached)) return true;
+  }
+  return false;
+};
+
+/**
+ * Helper for {@link cacheDocumentForRevision}, which removes from the cache
+ * every revision in `revisions`, the cached revisions of one document, that
+ * is older than `newer`.
+ */
+const dropSupersededRevisions = (
+  engine: Engine,
+  revisions: Set<DocumentRevision>,
+  newer: DocumentRevision,
+): void => {
+  for (const older of revisions) {
+    if (isOlderRevision(older, newer)) {
+      removeDocumentCacheEntry(engine, engine.documentCache.get(older.key)!);
+      engine.documentCacheStats.superseded++;
+    }
+  }
 };
 
 const decodeStoredDocument = (data: string | null): EntityDocument =>
