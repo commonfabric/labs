@@ -152,6 +152,66 @@ describe("first-party toolshed HTTP request proofs", () => {
     expect(admits("/api/link-preview/../ai/llm", "GET")).toBe(false);
   });
 
+  it("identifies the POST routes of the OAuth integrations, and not their callbacks", () => {
+    const admits = (path: string, method: string) =>
+      isProtectedToolshedFirstPartyRoute(
+        new URL(path, "http://toolshed.test"),
+        method,
+        { forComponent: true },
+      );
+
+    for (const action of ["login", "refresh", "logout"]) {
+      const path = `/api/integrations/google-oauth/${action}`;
+      expect(admits(path, "POST")).toBe(true);
+      expect(isProtectedToolshedFirstPartyRoute(
+        new URL(path, "http://toolshed.test"),
+        "POST",
+      )).toBe(false);
+    }
+
+    expect(admits("/api/integrations/google-oauth/callback?code=c", "GET"))
+      .toBe(false);
+    expect(admits("/api/integrations/", "POST")).toBe(false);
+    expect(admits("/api/integrations-elsewhere/login", "POST")).toBe(false);
+  });
+
+  it("identifies the webhook routes the runtime signs for a component and not for a pattern", () => {
+    const url = (path: string) => new URL(path, "http://toolshed.test");
+    const signed = [
+      ["/api/webhooks", "POST"],
+      ["/api/webhooks/", "POST"],
+      ["/api/webhooks/wh_1", "DELETE"],
+    ];
+    const unsigned = [
+      ["/api/webhooks", "GET"],
+      ["/api/webhooks", "DELETE"],
+      ["/api/webhooks/", "DELETE"],
+      ["/api/webhooks/wh_1", "POST"],
+    ];
+
+    for (const [path, method] of signed) {
+      expect(
+        isProtectedToolshedFirstPartyRoute(url(path), method, {
+          forComponent: true,
+        }),
+      ).toBe(true);
+      expect(isProtectedToolshedFirstPartyRoute(url(path), method)).toBe(false);
+    }
+    for (const [path, method] of unsigned) {
+      expect(
+        isProtectedToolshedFirstPartyRoute(url(path), method, {
+          forComponent: true,
+        }),
+      ).toBe(false);
+    }
+    expect(
+      isProtectedToolshedFirstPartyRoute(url("/api/link-preview/x"), "GET", {
+        forComponent: true,
+      }),
+    )
+      .toBe(true);
+  });
+
   it("identifies the toolshed API origin", () => {
     const apiBase = new URL("https://toolshed.example/api/");
 

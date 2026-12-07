@@ -1312,27 +1312,45 @@ Where the implementation departs from that text:
 specification", lists those and the departures of the components outside this
 repository.
 
-Outside a run that browses, a harness run's observation policy may admit the
-person's account data from any site beside its read ceiling
-(`clausesOutsideObservationBound` in `runtime/cf-harness/src/cfc-observation-policy.ts`):
-a clause made up of `web-account-data` resources alone, each with that person
-as its subject, where the run is given the person (`--admit-account-data-of`)
-and its ceiling admits that person's own `User` clause. The agent runner gives
-it to a local job whose profile sets `fabric.admitsAccountData`, naming the
-identity the job's ceiling is for. §18.3 lets an observation policy admit
-caveat kinds and says nothing of resources, so this admits more than the pinned
-text: the person's account data reaches a job whose ceiling does not name it.
-The resource stays on the label, a clause naming anything beside the person's
-account data answers to the ceiling, and a run given no person admits none.
-A browsing run labels the account data it reads with the person's `User`
-alternative beside the resource, which that person's ceiling admits without
-this policy; the policy admits clauses stored in the standalone form.
-The deciding site carries a `SPEC-PENDING` marker naming commonfabric/specs#117,
-open and unruled, which adds this case and an observation fit in pseudocode to
-§18.3; specs#113's §13.13.19 has the main agent of a browsing run admit the same
-data at every site. #117 also has a delegated child name only its parent's
-person, which holds here because a child is given its parent's fabric session
-whole. Where the implementation departs from #117: a run with no read ceiling
-admits every clause, the read-failed marker's included, where #117 never
-admits that marker; §18.3 already has every agent-kernel node declare a
-ceiling, and a run given a person must have one.
+## 13. A display region that declares an audience (§8.10.6, pending)
+
+§8.10.6 gives a display sink one audience, the acting user, and a ceiling the
+consumed labels have to fit after exchange-rule evaluation. It has no display
+region that declares an audience of its own and admits only a stored value no
+one outside it can read.
+
+**What the runtime does.** Inside a Shelf (`cf-shelf`, or an element carrying
+`shelfMark`) the render worker fits, before the exchange rules and the ceiling,
+each payload read behind a value against the viewer's `User` atoms:
+`audienceRefusal()` in `runtime/html/src/worker/display-fit.ts`, over the reads
+`collectConsumedLabel()` reports in `payloadReads()`
+(`runtime/runner/src/cfc/prepare.ts`).
+[`cfc-render-boundary-composition.md`](cfc-render-boundary-composition.md),
+"Shelf audience", states the fit, the four kinds of read it leaves out, and
+how it treats a view's own markup.
+
+**Direction.** It refuses more than the pinned text and admits nothing the
+pinned text refuses: the ceiling fit of §8.10.6 runs after it, unchanged, and a
+display with no Shelf decides as before. It reads labels the render already
+reads and persists nothing. The one `SPEC-PENDING` marker, at the fit, stands
+for the whole of the rule: the fit, the reads `payloadReads()` leaves out, and
+the markup admission. Each of those can make a Shelf show more than a stricter
+reading would, and none can make any display show what the ceiling refuses.
+It runs at the `enforce-strict` default, as step 4 of the correspondence
+procedure allows for a fail-closed rule.
+
+**What the fit does not establish.**
+
+- View-shaped content in a document that no stored entry labels is admitted
+  as markup. A pattern that copies an unlabeled value into a view node shows
+  it inside a Shelf, and so does anyone who writes a view node into an
+  unlabeled document a Shelf shows. With `cfcFlowLabels` below `persist`, a
+  computation over labeled data stores no label on the view node it returns,
+  and that copy is admitted too. This is an open problem, and the markup rule
+  is proposed until it is decided.
+- The fit is over the stored value shown. A value made from a private input
+  and a shared one is stored under the private input's clause and fits.
+- The fit is over the display alone: it says nothing of a value's other routes
+  out, which the sink ceilings and the store's read rules decide.
+- The audience is read from the root ceiling. A host that configures no
+  ceiling gets a Shelf that shows only markup.

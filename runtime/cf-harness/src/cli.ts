@@ -106,6 +106,7 @@ import {
   harnessSessionEngineOptions,
   orientContextMessages,
 } from "./session-assembly.ts";
+import { spellsHiddenName } from "./sandbox/hidden-names.ts";
 import { DEFAULT_RUNSC_FABRIC_MOUNT_PATH } from "./sandbox/runsc.ts";
 import {
   describeSandboxRuntimeChoice,
@@ -288,7 +289,6 @@ const CLI_STRING_FLAGS = [
   "fabric-cfc-posture",
   "max-confidentiality",
   "admit-caveat-kinds",
-  "admit-account-data-of",
   "space-db",
   "pattern-index-url",
   "pattern-index-origin",
@@ -822,11 +822,6 @@ Options:
                                 URIs. A host's answer whose every clause the
                                 ceiling or a listed kind admits reaches the
                                 model; needs --max-confidentiality
-  --admit-account-data-of <did> The person whose account data, from any site,
-                                the run observes beside its read ceiling: a
-                                clause of web-account-data resources with this
-                                subject is admitted; needs --max-confidentiality
-                                naming the person as a User principal
   --space-db <path>             The space database the run's per-cell label
                                 snapshot reads. Give it when this run's working
                                 directory shares no ancestor with the server's,
@@ -841,7 +836,7 @@ Options:
                                 under their sharing setting, once they use it
   --no-pattern-index-publish    Read the pattern index without contributing to it: a
                                 pattern the model authors and runs is not published back
-  --host-mount <spec>           Extra host bind mount (repeatable: name=<id>,source=<host>,target=<sandbox>,mode=readonly|writable)
+  --host-mount <spec>           Extra host bind mount (repeatable: name=<id>,source=<host>,target=<sandbox>,mode=readonly|writable, and hide=<name> per name in its root the sandbox does not see)
   --max-model-turns <n>         Maximum model turns before aborting (default 32)
   --print-transcript            Print the final transcript JSON after the response
   --describe-capabilities       Print machine-readable capability JSON and exit
@@ -1321,6 +1316,7 @@ interface CfHarnessAllowedHostRoot {
   sandboxPath: string;
   readOnly: boolean;
   name?: string;
+  hidden?: readonly string[];
 }
 
 const createAllowedHostRoots = (
@@ -1337,6 +1333,7 @@ const createAllowedHostRoots = (
     sandboxPath: mount.sandboxPath,
     readOnly: mount.mode === "readonly",
     name: mount.name,
+    ...(mount.hidden !== undefined ? { hidden: mount.hidden } : {}),
   })),
 ];
 
@@ -1390,6 +1387,15 @@ const resolvePathWithinAllowedHostRoots = (
   }
   if (options.requireWritable && root.readOnly) {
     throw new Error(`${flagName} must be inside a writable host mount`);
+  }
+  const name = relative(root.hostPath, hostPath).split("/")[0];
+  const hidden = root.hidden?.find((hiddenName) =>
+    spellsHiddenName(hiddenName, name)
+  );
+  if (hidden !== undefined) {
+    throw new Error(
+      `${flagName} must not be inside ${hidden}, which host mount ${root.name} hides`,
+    );
   }
   return {
     hostPath,
@@ -2751,7 +2757,15 @@ const appendHostMountInstructions = (
   }
   lines.push("- Additional host mounts are available in the sandbox:");
   for (const mount of hostMounts) {
-    lines.push(`  - ${mount.sandboxPath}: ${mount.mode} (${mount.name})`);
+    lines.push(
+      `  - ${mount.sandboxPath}: ${mount.mode} (${mount.name})${
+        mount.hidden !== undefined
+          ? `; hidden from you: ${
+            mount.hidden.join(", ")
+          } (an empty directory you cannot open, or nothing, in any spelling; do not make one)`
+          : ""
+      }`,
+    );
   }
 };
 

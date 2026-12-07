@@ -115,16 +115,6 @@ export interface HarnessFabricSessionConfig {
    * runtime reads cells under the ceiling alone.
    */
   cfcReadCaveatKinds?: readonly string[];
-
-  /**
-   * The person, as a DID, whose account data on any site the run's
-   * observation policy admits beside the read ceiling: a clause of
-   * `web-account-data` resources whose subject is this DID
-   * (`clausesOutsideObservationBound`). Only with a ceiling that names this
-   * person as a `User` principal. The session's runtime reads cells under the
-   * ceiling alone.
-   */
-  cfcReadAccountDataOf?: string;
 }
 
 /** Where a resolved session's read ceiling came from. */
@@ -728,11 +718,8 @@ export const resolveFabricSessionConfig = (
     options.fabricSession.cfcReadOnExceed,
     options.runManifest?.cfc?.onExceed,
   );
-  const {
-    cfcReadCaveatKinds: _kinds,
-    cfcReadAccountDataOf: _person,
-    ...fabricSession
-  } = options.fabricSession;
+  const { cfcReadCaveatKinds: _kinds, ...fabricSession } =
+    options.fabricSession;
   return {
     ...fabricSession,
     // Snapshots, not references: the session is built lazily on the first

@@ -725,7 +725,20 @@ The current package provides:
   parser leaves of a value starting with `-` written as a separate word;
 - persistent provider configuration and structured config/auth control, with
   durable bounded Codex refresh health;
-- workspace, Fabric, and explicit host mounts with path containment;
+- workspace, Fabric, and explicit host mounts with path containment; a host
+  mount may hide names in its root (`hide=.git`): `runsc` covers each spelling
+  the host's volume reads as one that is a directory (`.GIT` too where the
+  volume ignores case) with an empty read-only `tmpfs`, refuses a container
+  where one is a file or a link or the volume ignores characters in names (HFS+,
+  FAT, exFAT), and leaves an absent one alone rather than create it on the host;
+  no tool resolves a path inside one in any spelling, and no other mount may be
+  inside one or hold one writable without hiding it too. What it leaves open: a
+  job with a writable mount can create an absent hidden name, or a `.git` in any
+  folder below the root; a name the host creates while a session's container
+  runs is not masked in it, and gVisor drops a mask when the host replaces the
+  directory under it; a read-only mount of a folder that holds a hidden name
+  shows it. An embedder that runs git over a writable mount should not trust
+  what the folder's own configuration names;
 - sandboxed shell, file, image, web-fetch, skills, edit/write, and delegation
   tools, over the direct `runsc` driver as a run names it or its platform
   defaults, with named `bash` sessions; see
@@ -1126,12 +1139,7 @@ The current package provides:
   and reply, or a child's return referent (the session runtime's cell and query
   reads stay bounded by the ceiling alone), recorded as `readCaveatKinds` and
   dropped by a meet with a manifest's ceiling or a loom read-ceiling record,
-  neither of which admits a kind; `--admit-account-data-of <did>` has the same
-  policy admit, at those same measurements, a clause of that person's
-  `web-account-data` resources from any site, never another person's and never
-  beside a principal, another person's data, or a caveat, given only with a
-  ceiling the person's `User` clause fits, recorded as `readAccountDataOf` and
-  dropped by the same meets;
+  neither of which admits a kind;
 - an opt-in pattern index (`--pattern-index-url`, or its
   `CF_HARNESS_PATTERN_INDEX_URL` environment fallback), which needs the fabric
   session configuration: index requests are signed with the session identity

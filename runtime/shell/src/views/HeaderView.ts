@@ -33,6 +33,7 @@ import {
   iconHistory,
   iconLink,
   iconLogOut,
+  iconPeople,
   iconStar,
   iconThemeToggle,
 } from "../components/icons.ts";
@@ -563,6 +564,9 @@ export class XHeaderView extends BaseView {
   @property()
   accessor showHistoryView = false;
 
+  @property()
+  accessor showPeopleView = false;
+
   @property({ attribute: false })
   accessor isViewingDefaultPattern = false;
 
@@ -874,6 +878,18 @@ export class XHeaderView extends BaseView {
       type: "set-config",
       key: "showHistoryView",
       value: !this.showHistoryView,
+    });
+    this.menuOpen = false;
+  }
+
+  /** Toggle the people panel visibility via app state command. */
+  #handlePeopleToggleClick(e: Event) {
+    e.preventDefault();
+    e.stopPropagation();
+    this.command({
+      type: "set-config",
+      key: "showPeopleView",
+      value: !this.showPeopleView,
     });
     this.menuOpen = false;
   }
@@ -1289,6 +1305,16 @@ export class XHeaderView extends BaseView {
               >
                 <span class="menu-item-icon">${iconHistory()}</span>
                 <span class="menu-item-label">Toggle history</span>
+              </button>
+
+              <button
+                class="menu-item"
+                role="menuitem"
+                test-id="header-toggle-people"
+                @click="${this.#handlePeopleToggleClick}"
+              >
+                <span class="menu-item-icon">${iconPeople()}</span>
+                <span class="menu-item-label">People</span>
               </button>
 
               <button

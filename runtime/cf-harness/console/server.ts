@@ -1971,7 +1971,7 @@ export class ConsoleServer {
     }
     // Retirement (2026-10-09): The labs console-feedback cleanup PR removes
     // this route after supported Weaver clients use CFS `index.feedback`
-    // from loom #7564.
+    // from cfs #7564.
     if (request.method === "POST" && url.pathname === "/api/index/feedback") {
       return await this.#indexFeedback(request);
     }

@@ -160,13 +160,6 @@ export interface HarnessFabricSessionCfcPosture {
   readCaveatKinds?: readonly string[];
 
   /**
-   * The person, as a DID, whose account data on any site the session's
-   * observation policy admits beside the read ceiling. Absent when it admits
-   * none.
-   */
-  readAccountDataOf?: string;
-
-  /**
    * The session runtime's whole posture, as the shared record every surface
    * publishes (`cfc-posture.ts`). The itemized fields above are the dials an
    * operator or a run manifest sets and where each came from; this is what

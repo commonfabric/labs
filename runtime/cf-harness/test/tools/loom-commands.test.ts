@@ -8,7 +8,10 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { WEB_ACCOUNT_DATA_CLASS } from "../../src/cfc-browsing.ts";
+import {
+  webAccountDataAtom,
+  webAccountDataConfidentiality,
+} from "../../src/cfc-browsing.ts";
 import { createCfHarnessCliCapabilities } from "../../src/cli.ts";
 import {
   HARNESS_COMMAND_ARGS_MAX_BYTES,
@@ -285,7 +288,6 @@ const engineWith = (
   options: {
     ceiling?: readonly unknown[];
     caveatKinds?: readonly string[];
-    accountDataOf?: string;
     cfcEnforcementMode?: CfcEnforcementMode;
     manifest?: () => string;
   } = {},
@@ -313,9 +315,6 @@ const engineWith = (
             .ceiling as HarnessToolContext["cfcReadMaxConfidentiality"],
           ...(options.caveatKinds !== undefined
             ? { cfcReadCaveatKinds: options.caveatKinds }
-            : {}),
-          ...(options.accountDataOf !== undefined
-            ? { cfcReadAccountDataOf: options.accountDataOf }
             : {}),
         },
       }
@@ -2391,32 +2390,33 @@ describe("loom-commands tools", () => {
       }
     });
 
-    it("admits an answer holding the account data of the person the fabric session's policy names, and no one else's", async () => {
+    it("admits an answer holding the person's account data labeled with their principal under a ceiling of that principal, and withholds a bare account-data clause", async () => {
+      // No observation policy: the ceiling `[User(person)]` admits the
+      // clause `anyOf(User(person), web-account-data)` that agent browsing
+      // mints, by clause fit. The resource alone, or another person's account
+      // data, answers to the ceiling.
       const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
       const other = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
-      const answerOf = (subject: string) =>
+      const answerOf = (clause: unknown) =>
         JSON.stringify({
           ok: true,
           detail: "an order confirmation",
-          ifc: {
-            confidentiality: [
-              OWNER,
-              cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, subject, {
-                site: "shop.example",
-              }),
-            ],
-          },
+          ifc: { confidentiality: [clause] },
         });
-      const cases: [string, string | undefined, string][] = [
-        [person, person, "admitted"],
-        [other, person, "withheld"],
-        [person, undefined, "withheld"],
+      const cases: [unknown, string][] = [
+        [
+          webAccountDataConfidentiality(person, "https://shop.example"),
+          "admitted",
+        ],
+        [webAccountDataAtom(person, "https://shop.example"), "withheld"],
+        [
+          webAccountDataConfidentiality(other, "https://shop.example"),
+          "withheld",
+        ],
       ];
-      for (const [subject, accountDataOf, status] of cases) {
-        const { engine } = engineWith(answerOf(subject), {
-          ceiling: [OWNER],
-          caveatKinds: [UNSCREENED],
-          ...(accountDataOf !== undefined ? { accountDataOf } : {}),
+      for (const [clause, status] of cases) {
+        const { engine } = engineWith(answerOf(clause), {
+          ceiling: [cfcAtom.user(person)],
         });
         const { output } = await engine.invokeBuiltinTool(
           "run_command",

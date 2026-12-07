@@ -6,6 +6,7 @@ import {
 import { stampExternalIngest } from "@commonfabric/runner/cfc";
 import { sha256 } from "@commonfabric/content-hash";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
+import { assertWritesConfinedTo } from "@/lib/space-authority.ts";
 
 /**
  * The one durable-write path for the fabric's external-ingest edges. An outside
@@ -70,6 +71,11 @@ const digestOf = (payload: unknown): string =>
  * When `channel` is set, the ExternalIngest mark is minted from that value,
  * unless `wrote` says the mutator left the cell as it was: a transaction that
  * wrote nothing commits nothing, and a mark on it would vouch for nothing.
+ *
+ * The write runs with this server's authority, not the caller's, and a caller
+ * authorized for the space of `cell` is authorized for nothing else. A write
+ * that a link stored in the cell redirects into another space therefore
+ * throws, and commits nothing.
  */
 const durableEdit = async <T, W>(
   cell: Cell<T>,
@@ -84,6 +90,7 @@ const durableEdit = async <T, W>(
   const { ok, error } = await cellRuntime(cell).editWithRetry(
     (tx: IExtendedStorageTransaction): W => {
       const written = mutate(cell.withTx(tx));
+      assertWritesConfinedTo(tx, link.space);
       if (channel !== undefined && wrote(written)) {
         stampExternalIngest(tx, {
           channel: channel.channel,

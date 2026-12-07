@@ -34,6 +34,13 @@ interface FileStoreOutput {
     }
   >;
 
+  /** What this reader may do to each entry, in the order of `entries`. */
+  entryRights?: {
+    entry: Cell<FileEntry>;
+    canRemove: boolean;
+    canRename: boolean;
+  }[];
+
   add: Stream<{
     requestId?: string;
     name: string;
@@ -72,16 +79,19 @@ refuses reads nothing of the store. The bytes are a different matter (see
 ## Views
 
 The store offers its facts and streams as a `[VIEWS]` group, `files`, for hosts
-that draw natively: `entries`, `byName` and `requests`, and every stream below.
-A native client drives the store through that group, and never needs the
-store's view (see [`clients.md`](clients.md)).
+that draw natively: `entries`, `byName`, `requests` and `entryRights`, and every
+stream below. A native client drives the store through that group, and never
+needs the store's view (see [`clients.md`](clients.md)).
 
 ## Scopes
 
 `entries` and `requests` are `PerSpace` in the store's space (see
 [scopes](../scoped-cell-instances.md#summary)), shared by everyone the space
 admits. `byName` is derived from `entries`, and reads nothing that differs
-between readers, so it is the same for every reader too.
+between readers, so it is the same for every reader too. `entryRights` is about
+its reader, so it is `PerSession`, each session's own, as a room's answers about
+its reader are (see [`ChatRoomOutput`](../fabrichat/ChatRoomOutput.md)): a
+session's profile can resolve later than another session's of the same person.
 
 ## Facts
 
@@ -97,6 +107,30 @@ between readers, so it is the same for every reader too.
   person, and a `code` a client can act on, which stays the same whatever the
   reason says. An implementation MAY discard an outcome after a retention period
   it documents.
+- **`entryRights`** says, for each entry in `entries` and in the same order,
+  what the reader may do to it: `entry` links the entry, as `entries` does, and
+  `canRemove` and `canRename` say whether the store would admit the reader's
+  [`remove`](#remove) and [`rename`](#rename) of it. They hold by the rule those
+  streams enforce, decided the same way: for an OWNER of the store's space,
+  every entry; for anyone else the space admits with WRITE, the entries whose
+  `addedBy` label attests them as the adder; for anyone else, none. The reader
+  is the principal whose own profile the store's viewer's profile is
+  (`profileOwnerOf()`), since a stream's actor is known only to the handler that
+  runs it. A store's viewer's profile is the session's own `#profile` wish,
+  which resolves only to a profile of the user the session acts for (see
+  [`shared-profile-space.md`](../shared-profile-space.md)), so the reader is the
+  principal the store's handlers check, and `entryRights` says what the store
+  would admit from them. An implementation that takes its viewer's profile as an
+  input, as `FileStoreCore` does, answers for that profile's owner. A FabriChat
+  room's `messageRights` decides the same way (see
+  [`FabriChatRoom`](../fabrichat/FabriChatRoom.md)). A reader whose profile is
+  no one's, or is not known yet, may change an entry only as an OWNER, and a
+  reader whose access is not known yet may change none. Deciding it reads the
+  label on each entry's `addedBy` field, and nothing of the profile the field
+  links. It is absent until the session has derived it, and from an
+  implementation that doesn't say; a client reading it absent offers a change by
+  its own rule, such as only to the entries the reader added, and leaves the
+  store to refuse the rest.
 
 ## Streams
 

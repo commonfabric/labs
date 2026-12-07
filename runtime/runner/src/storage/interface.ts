@@ -952,7 +952,8 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * documents those watches alone kept loaded. A document is kept while a
    * reader (`addDocumentReader()`) reads it, while its hold token
    * (`holdDocument()`) is reachable, while a sink on the replica names it,
-   * or while a local write to it is pending; a root loaded or read since
+   * while a local write to it is pending, or while its space is open if
+   * `IStorageProvider.syncWhileOpen()` loaded it; a root loaded or read since
    * the previous call began keeps its watch through this one. A later read
    * of a dropped document loads it again. A space whose server does not
    * advertise `watchRemoveV1` keeps every watch. Resolves once every space's
@@ -1266,6 +1267,22 @@ export interface IStorageProvider {
      * keys the arriving doc under that instance. Absent = the manager's
      * own instance, exactly as before. */
     instance?: ScopeKey,
+  ): Promise<Result<Unit, Error>>;
+
+  /**
+   * Like {@link sync}, for a document the runtime watches on its own account
+   * because the space is open. No release pass removes the document's watch
+   * or drops the document, and neither counts as a use of the space unless
+   * a write to the document is pending, so a space nothing else uses is
+   * still released, which ends the watch ("Releasing a space's session" in
+   * `docs/features/document-release.md`). A removal the server pushes for
+   * the document stands, as it does for any document: the document then
+   * stays loaded and unwatched.
+   */
+  syncWhileOpen(
+    uri: URI,
+    selector?: SchemaPathSelector,
+    scope?: CellScope,
   ): Promise<Result<Unit, Error>>;
 
   /**

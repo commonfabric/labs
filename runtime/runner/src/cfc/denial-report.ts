@@ -13,6 +13,9 @@
  * denial's inputs name the confidentiality label of content the viewer was not
  * cleared to see, and a label gives away the thing it protects, so the summary
  * goes to warning level and the inputs only to debug and to a denial listener.
+ * A `render-shelf-audience` denial is the exception: its content is readable
+ * by someone besides the Shelf's viewer, whether or not the viewer is cleared
+ * to see it, and its inputs name that content's label.
  * A `render-remote-load` denial names the prop that was not set and the caveat
  * kinds a remote load admits, and either the label of the prop's own read or
  * `blockedByView`, when the view it is in carries a caveat a remote load does
@@ -43,6 +46,7 @@ export const CFC_DENIAL_CODES = [
   "write-prepare-invalidated",
   "write-prepared-digest-mismatch",
   "render-confidentiality-ceiling",
+  "render-shelf-audience",
   "render-remote-load",
   "render-text-integrity",
   "render-literal-text-integrity",

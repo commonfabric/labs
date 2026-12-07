@@ -559,6 +559,51 @@ describe("deployment-meta", () => {
         expect(warn.calls.length).toBe(failures.length);
       });
 
+      it("returns the API URL with a warning, and the reason, when the deployment publishes a memory URL less protected on its way than its API URL", async () => {
+        using warn = stub(console, "warn");
+        const publishing = () =>
+          Promise.resolve(
+            metaResponse({ memoryUrl: "http://192.0.2.10:8001" }),
+          );
+        const refused = await settingsFrom(publishing);
+        expect(refused.memoryHost).toBe(apiUrl);
+        expect(refused.memoryUrlUnprotected).toBe(
+          "http://192.0.2.10:8001 is plain HTTP on another machine, while " +
+            "https://deployment.example, which names it, is reached under TLS",
+        );
+        expect(refused.requested.length).toBe(1);
+        expect(warn.calls.length).toBe(1);
+        expect(String(warn.calls[0].args[0])).toContain(
+          "http://192.0.2.10:8001",
+        );
+
+        // A published value that is not an origin at all is another matter:
+        // Memory stays on the API URL with its warning, as it always has,
+        // and it is not told as a memory URL less protected than the API.
+        for (const malformed of ["not a URL", "wss://router.example", 7]) {
+          const fellBack = await settingsFrom(() =>
+            Promise.resolve(metaResponse({ memoryUrl: malformed }))
+          );
+          expect(fellBack.memoryHost).toBe(apiUrl);
+          expect("memoryUrlUnprotected" in fellBack).toBe(false);
+        }
+        expect(warn.calls.length).toBe(4);
+
+        // An API URL that is itself plain HTTP on another machine is followed.
+        const followed = await settingsFrom(publishing, {
+          apiUrl: new URL("http://192.0.2.20:8000/"),
+        });
+        expect(followed.memoryHost.href).toBe("http://192.0.2.10:8001/");
+        expect("memoryUrlUnprotected" in followed).toBe(false);
+        // And a memory URL that is followed leaves no reason behind.
+        const routed = await settingsFrom(() =>
+          Promise.resolve(metaResponse({ memoryUrl: router }))
+        );
+        expect(routed.memoryHost.href).toBe(router);
+        expect("memoryUrlUnprotected" in routed).toBe(false);
+        expect(warn.calls.length).toBe(4);
+      });
+
       it("returns the API URL with a warning naming where the redirect ended, and asks once, when a redirect left the API URL's deployment", async () => {
         using warn = stub(console, "warn");
         const cases: { apiUrl?: URL; finalUrl: string; response: Response }[] =
@@ -1590,7 +1635,29 @@ describe("deployment-meta", () => {
         () => Promise.resolve(metaResponse({ memoryUrl: 7 })),
         "expected a string",
       );
+      // An origin reached under TLS that names plain HTTP on another machine.
+      await unread(
+        () =>
+          Promise.resolve(
+            metaResponse({ memoryUrl: "http://192.0.2.10:8001" }),
+          ),
+        "http://192.0.2.10:8001 is plain HTTP on another machine",
+      );
       expect(_warn.calls.length).toBe(0);
+    });
+
+    it("returns the memory URL an origin that is itself plain HTTP on another machine publishes", async () => {
+      expect(
+        await memoryHostForForeignOrigin({
+          apiUrl: new URL("http://192.0.2.20:8000/"),
+          retryDelaysMs: [],
+          boundMs: 5,
+          fetch: () =>
+            Promise.resolve(
+              metaResponse({ memoryUrl: "http://192.0.2.10:8001" }),
+            ),
+        }),
+      ).toEqual({ memoryHost: new URL("http://192.0.2.10:8001/") });
     });
 
     it("returns the memory URL from a later attempt, and logs no posture error, when an attempt fails", async () => {

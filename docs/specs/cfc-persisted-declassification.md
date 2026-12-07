@@ -282,10 +282,20 @@ covers every row and removing the last share empties it. Its schema declares
 `anyOf(User(actor), Space(loom))`, the clauses `shareCopyRetainedClauses` keeps
 from the label the host declares for the rows, and every clause the stored
 schema already declares, since a declared label gains clauses and never loses
-one (§8.12.8). A caveat once declared on a sheet therefore stays on it. The host
+one (§8.12.8). A caveat once declared on a sheet therefore stays on it. The
+schema also declares the sheet `authored-by` the current principal, which the
+runtime resolves at each write to the principal the writing transaction acts
+for ([`current-principal.md`](../features/current-principal.md)); the writer
+refuses a write whose principal is not the one the address was derived for,
+and the stored lock keeps every other writer off the document. So a reader
+can learn whose sheet it is from the label at its root as well as from its
+address, and shows an owner only where the two agree. The claim says that a
+run acting for the owner wrote the sheet, not that the owner wrote the rows
+in it. A sheet stored before the writer
+declared that claim gains it at the owner's next write. The host
 attests the rows' label rather than the runtime reading them labelled, and the
 lock names the snapshot writer rather than the owner; both are recorded as CFC
-debt in the design (commonfabric/loom#11028).
+debt in the design (commonfabric/cfs#11028).
 
 ### 3.2 Sealed custody copies
 

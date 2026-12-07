@@ -63,18 +63,16 @@ import {
 const DEFAULT_CAUSE_PREFIX = "location";
 
 /**
- * Ceiling on a requested ttl. A decade-long token is finite only on paper: the
- * expiry is one of the two things bounding the window between an owner losing
- * their grant and their credential ceasing to work, and a year is long enough
- * for a device that is genuinely in service.
+ * Ceiling on a requested ttl. A decade-long token is finite only on paper, and
+ * a year is long enough for a device that is genuinely in service.
  */
 export const MAX_TTL_DAYS = 365;
 
 /**
  * Every self-serve credential is finite-lived. `ttlDays` is optional on the
- * wire but never absent at rest: an unbounded token means the only bound on a
- * revoked owner's access is somebody noticing, and the mint-time ACL check is
- * a point-in-time claim that nothing else re-verifies.
+ * wire but never absent at rest. Each write checks the minter's grant again,
+ * so the expiry bounds what that check does not: a token that leaked, and a
+ * channel whose minter regains the grant.
  */
 export const DEFAULT_TTL_DAYS = 90;
 
@@ -231,13 +229,22 @@ const conflict = (error: string): ControlResult<never> => ({
   body: { error },
 });
 
-/** `not-owner` is the opaque 403; the operator problems are actionable 409s. */
+/**
+ * `not-owner` is the opaque 403; the operator problems are actionable 409s;
+ * an ACL that could not be read is a storage failure, 502, as any other is.
+ */
 const fromAuthority = (
   authority: Extract<SpaceAuthority, { ok: false }>,
-): ControlResult<never> =>
-  authority.kind === "not-owner"
-    ? { status: 403, body: { error: authority.message } }
-    : { status: 409, body: { error: authority.message } };
+): ControlResult<never> => {
+  switch (authority.kind) {
+    case "not-owner":
+      return { status: 403, body: { error: authority.message } };
+    case "acl-unreadable":
+      return { status: 502, body: { error: "Storage failure" } };
+    default:
+      return { status: 409, body: { error: authority.message } };
+  }
+};
 
 const authorize = async (
   deps: ControlDeps,
@@ -1086,10 +1093,12 @@ export async function processList(
   //
   // With `space`: the caller must currently own it, and then sees EVERY channel
   // targeting it, whoever minted it. That is the case that matters. A channel
-  // minted by someone whose grant has since been removed stays live, and the
-  // owner index would never show it to the person who now owns the space — so
-  // the only party entitled to revoke it could not discover its id. The
-  // resource is the space, not the minting key; list has to agree with that.
+  // the operator provisioned names no owner and writes until it is revoked or
+  // expires, and one minted by someone whose grant has since been removed
+  // stays registered; the owner index would show neither to the person who now
+  // owns the space, so the only party entitled to revoke them could not
+  // discover their ids. The resource is the space, not the minting key; list
+  // has to agree with that.
   const scoped = input.space !== undefined;
   // Shape-checked before it reaches storage, so an arbitrary string never
   // becomes a cell cause. Shares the ownership denial, as mint does.

@@ -90,9 +90,12 @@ export {
 } from "./private-inbox.ts";
 export {
   offerSocialSpace,
+  offerSocialSpaceToProfile,
   profileAddressee,
   type ProfileAddresseeRefusal,
   removeFromSocialSpace,
+  type SocialSpaceKind,
+  socialSpaceOf,
   type SocialSpaceOffer,
   type SocialSpaceOfferDestination,
   type SocialSpaceOfferError,
@@ -121,6 +124,12 @@ export {
   ShareIntake,
   startShareIntakeOf,
 } from "./share-intake.ts";
+export {
+  joinSocialSpaceOf,
+  type RoomAcceptance,
+  type SocialSpaceJoin,
+} from "./join-social-space.ts";
+export { accessRefused } from "./space-access.ts";
 export {
   CHAT_ROOM_SPACE_KIND,
   LOOM_SPACE_KIND,
@@ -157,6 +166,13 @@ export {
   type ResolvedPieceOriginSource,
   resolvePieceOriginSource,
 } from "./piece-origin.ts";
+
+export {
+  assertSourceFileName,
+  type PieceSourceFileChange,
+  type RevisedPieceSource,
+  revisedPieceSourceProgram,
+} from "./source-revision.ts";
 
 export {
   assertPieceInputPath,

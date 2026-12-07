@@ -279,24 +279,33 @@ ledger's changes from `1`. The service sets it, in a system commit of its own
 inside the transaction that makes the change, whenever an operation changes what
 `list` or `receipts` return: a `create` that adds an invitation, a `revoke` that
 withdraws one, a redemption that records a receipt, whether or not it raises the
-redeemer's access, and a preview or redemption that retires an invitation
-because its issuer no longer owns the space, which is refused but still commits.
-Reading the ledger, repeating a `create` or a redemption, a refusal for any
-other reason, and expiry move nothing; expiry because every reader compares
-`expiresAt` with the time itself. The commit is on the space's default branch,
-while the ledger itself belongs to no branch. A client holding a session on the
-space's default branch watches the document to learn of changes it did not make,
-such as another owner's invitation, and reads `list` and `receipts` again when
-it moves; a session on another branch sees the document as it stood when the
-branch was forked, and learns nothing from it. The memory server that ran the
-operation tells its own sessions on the space of the move, and no other process,
-so the guarantee rests on the deployment, not on this build: one that holds a
-space's sessions in one process must route that space's invitation requests,
-over HTTP as well as on a session, to the same process, as it routes Gmail
-ingest. Until it does, a session hears only of the moves its own process made,
-though its server advertises the flag below. The document says only that the
-ledger moved, so every principal that may read the space may read it, and its
-commit names no principal, so the space's history does not name whoever's
+redeemer's access, and the retirement of an invitation whose issuer no longer
+owns the space. The memory server retires an issuer's invitations, with what
+each shows a holder, when a change to the space's access list leaves the issuer
+without `OWNER`, so restoring their ownership later brings none back. The
+retirement is in the transaction of the commit that changes the list, whether a
+session or a served change makes it, so the two land together or not at all. A
+change made through another connection to the store, by a process that did not
+retire, is followed by this server in a transaction of its own; if this server
+stops before it follows, those invitations stand until the access list next
+changes, or until a redemption of one retires it, which is refused but still
+commits, and a change that restores the issuer first leaves them standing.
+Reading the ledger, a preview, repeating a `create` or a redemption, a refusal
+for any other reason, and expiry move nothing; expiry because every reader
+compares `expiresAt` with the time itself. The commit is on the space's default
+branch, while the ledger itself belongs to no branch. A client holding a session
+on the space's default branch watches the document to learn of changes it did
+not make, such as another owner's invitation, and reads `list` and `receipts`
+again when it moves; a session on another branch sees the document as it stood
+when the branch was forked, and learns nothing from it. The memory server that
+ran the operation tells its own sessions on the space of the move, and no other
+process, so the guarantee rests on the deployment, not on this build: one that
+holds a space's sessions in one process must route that space's invitation
+requests, over HTTP as well as on a session, to the same process, as it routes
+Gmail ingest. Until it does, a session hears only of the moves its own process
+made, though its server advertises the flag below. The document says only that
+the ledger moved, so every principal that may read the space may read it, and
+its commit names no principal, so the space's history does not name whoever's
 operation moved it. Only the service writes it: the store refuses it in an
 authored or derived commit, the server's direct write path (`writeDocument`)
 refuses it too, and a branch restore leaves it as it is. A memory server whose

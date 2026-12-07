@@ -19,10 +19,12 @@ space. `invitation.tsx` remains an independent invitation entry for pieces that
 use it. **Ask for recommendations** makes the invitation and its sharing
 controls available. The native sharing dialog previews the exact shelf snapshot
 and its destination. Confirming publishes that copy to the invitation's shared
-library slot; the personal shelf remains a separate `PerUser` value. Grant each
-visitor WRITE in the space's Access panel so their private state and agent
-requests can run. Because WRITE covers the whole space, use disposable demo
-data. Another member with WRITE can replace the published library slot directly.
+library slot; the personal shelf remains a separate `PerUser` value, and its
+books and authors are shown on a `cf-shelf`, which renders only what its viewer
+alone can read. Grant each visitor WRITE in the space's Access panel so their
+private state and agent requests can run. Because WRITE covers the whole space,
+use disposable demo data. Another member with WRITE can replace the published
+library slot directly.
 
 The invitation shows a few favorite authors and a collapsed list of the
 originator's books. The visitor's agent proposes books from that visitor's Loom

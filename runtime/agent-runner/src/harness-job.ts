@@ -130,13 +130,6 @@ export interface HarnessJobFabric {
    */
   caveatKinds?: readonly string[];
 
-  /**
-   * The person, as a DID, whose account data on any site the run's
-   * observation policy admits beside that ceiling, which names them as a
-   * `User` principal.
-   */
-  accountDataOf?: string;
-
   /** Input cells the model holds as handles: name to rendered reference. */
   inputs: Readonly<Record<string, string>>;
 
@@ -478,9 +471,6 @@ const argvOf = (
       JSON.stringify(spec.fabric.maxConfidentiality),
       ...(spec.fabric.caveatKinds !== undefined
         ? ["--admit-caveat-kinds", JSON.stringify(spec.fabric.caveatKinds)]
-        : []),
-      ...(spec.fabric.accountDataOf !== undefined
-        ? ["--admit-account-data-of", spec.fabric.accountDataOf]
         : []),
       ...(Object.keys(spec.fabric.foreignSpaces ?? {}).length > 0
         ? [

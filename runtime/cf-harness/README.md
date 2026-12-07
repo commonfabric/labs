@@ -2679,18 +2679,14 @@ clause that also offers a principal answers to the ceiling alone, and one
 bearing the read-failed marker stays withheld. The caveat stays on the label:
 admission is not discharge.
 
-The policy may also admit one person's account data from any site:
-`--admit-account-data-of <did>`, given only with a `--max-confidentiality` that
-person's own `User` clause fits, so the run is one that reads for them. A clause
-made up of `web-account-data` resources alone, each with that person as its
-subject and whatever site its scope names, is admitted beside the ceiling. That
-is what a session of agent browsing labels the person's state on a site once the
-session may hold it (`webAccountDataAtom`). A clause of another person's account
-data, or one that offers the person's account data beside a principal, another
-person's data or a caveat, answers to the ceiling alone, and the resource stays
-on the label. A read ceiling's clauses are matched atom for atom
-(`atomsOutsideCeiling`), so a ceiling cannot name "account data at any site";
-the observation policy is where that admission lives.
+The policy admits no account data. A session of agent browsing labels the
+person's state on a site
+`anyOf(User(<person>), web-account-data{<person>,
+<site>})`, so a ceiling that
+names that person as a `User` principal admits it by its `User` alternative. A
+clause of the `web-account-data{<person>, <site>}` resource alone has no such
+alternative and answers to the ceiling like any other clause, so that ceiling
+withholds it.
 
 The harness's other measurements against the ceiling apply the same policy: a
 browser host's page, a frame `view_image` loads, an image review's parent
@@ -2700,11 +2696,10 @@ frame's `sourceLabel`, the referent's label joined into the browser session's).
 The policy changes nothing the session's runtime reads, since cells and queries
 are bounded by the ceiling alone. A run manifest's ceiling and a loom
 read-ceiling record admit nothing beside their clauses, so meeting either leaves
-no kind and no account data admitted. The kinds are recorded in
-`fabricSessionCfc` as `readCaveatKinds` and the person as `readAccountDataOf`; a
-resume under other kinds or another person, or none, is refused like one under
-another ceiling, and a delegated child runs under its parent's policy. What a
-tool call may do does not depend on the policy: its effect and the task's
+no kind admitted. The kinds are recorded in `fabricSessionCfc` as
+`readCaveatKinds`; a resume under other kinds, or none, is refused like one
+under another ceiling, and a delegated child runs under its parent's policy.
+What a tool call may do does not depend on the policy: its effect and the task's
 prompt-slot binding decide that, so writes, external deliveries and unknown
 effects still need a direct command under the enforce modes.
 
@@ -3539,23 +3534,43 @@ avoidable compiler errors; they do not establish UI behavior or live-data
 correctness. An implementation kit without its required example is incomplete;
 factual orientation and answers may be complete without code.
 
-For an existing piece, `read_piece_source` returns its current source and
-revision, plus an opaque `inputRef` to its bound arguments. The author wires
-that reference into `run_pattern` to check the inputs the piece actually uses.
-`revise_piece` applies a compatible revision in place; a successful receipt
-establishes the source update, not the behavior the user asked for.
+For an existing piece, `read_piece_source` returns its whole current source tree
+— the entry, every module it reaches, and its text data files — with the
+revision it is at, plus an opaque `inputRef` to its bound arguments. The author
+wires that reference into `run_pattern` to check the inputs the piece actually
+uses. `revise_piece` applies a compatible revision in place; a successful
+receipt establishes the source update, not the behavior the user asked for.
+
+A revision names the files it changes. Every other code module stays as it is
+while something the entry reaches imports it, and every other data file as
+described below. `files` gives each its complete `contents` or `edits`, the
+exact replacements `edit_file` applies; `sourceText` is shorthand for the
+entry's contents. The program written is the current tree with those files
+written into it, assembled from the entry by `harness.resolve`, as
+`cf piece setsrc` assembles a directory (`revisedPieceSourceProgram` in
+`@commonfabric/piece/ops`). So a module nothing imports any more is left out,
+and reported in `droppedFiles`; a file the revision writes that nothing imports
+is refused, since writing it would change nothing; and a data file the source
+reads is attached because the source reads it. A data file the source cannot
+name, which `setsrc` takes as a `--datafile`, is carried over. The entry keeps
+its name, the piece keeps the export it runs, and its source roots stay roots. A
+revision of a source with a module it does not replace — whether it names them
+in `files` or gives `sourceText` on a piece of several modules — states the
+revision it was written against as `expectedRevisionId`, since a change applied
+to a tree that has since moved would combine with another writer's newer
+modules; the `revisionId` it returns is the one the next revision names.
+`run_pattern` takes a single file, so a revision to a piece of several modules
+cannot be tried as a copy before it is applied.
 
 A binary media file in a piece's source, an image, a font or a sound, is stored
 as a base64 `data:` URL, and neither tool passes one through the model. The read
 leaves each out of `files` and lists it under `omittedFiles` by name, media type
-and size in bytes, with the reason. A revision sends only its `sourceText`, and
-`revise_piece` carries every data file, binary or text, over from the current
-source unchanged, at its own path; code modules other than the entry are not
-carried. It writes `sourceText` as `main.tsx` in the directory of the entry it
-replaces, so a path the source reads relative to itself names the file it named
-before. The read refuses a source whose binary file does not hold a `data:` URL
-of its media type, as `cf piece getsrc` does, and both tools refuse a piece
-whose authored source the space does not hold.
+and size in bytes, with the reason. A revision cannot write one, and since its
+caller could never restore one either, it keeps each as the source holds it,
+whether or not the revised source still reads it. The read refuses a source
+whose binary file does not hold a `data:` URL of its media type, as
+`cf piece getsrc` does, and both tools refuse a piece whose authored source the
+space does not hold.
 
 For a classifier or filter change, the child is instructed to evaluate the old
 and new predicates over the same bounded sample before applying the revision.

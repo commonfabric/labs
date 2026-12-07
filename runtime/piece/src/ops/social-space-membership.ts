@@ -3,17 +3,20 @@
  * the space, one person at a time: offering the space to one of a person's
  * profiles, and removing a principal from the space. An offer grants the
  * profile's principal access, adds the profile to the space's roster through
- * the root's `addParticipant`, and delivers the offer to the profile's private
- * inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
+ * the root's `addParticipant` when the root has one, and delivers the offer to
+ * the profile's private inbox, where the recipient's share intake (`share-intake.ts`) takes it up.
  * A removal takes the principal's entry out of the space's access list. An
  * invitation addressed to a profile names the addressee
  * {@link profileAddressee} reads from the profile's label.
  *
- * Both acts refuse the acting principal's own Home space, and a space that is
- * not a social space, as the share intake reads one, since a runtime acting as
- * a person holds `OWNER` in spaces that are theirs alone (Home, their
- * profiles, their private inbox), where a grant would expose them. Nothing
- * here is reachable from pattern code. `docs/features/private-inbox.md`
+ * Both acts refuse the acting principal's own Home space, and a space that
+ * declares a kind that is not social, since a runtime acting as a person holds
+ * `OWNER` in spaces that are theirs alone (Home, their profiles, their
+ * private inbox), where a grant would expose them. An offer also vets the
+ * space as the share intake vets an offered one, root included; a removal,
+ * which can only narrow who reaches the space, does not, so that no state of
+ * a root keeps an owner from taking someone's access away. Nothing here is
+ * reachable from pattern code. `docs/features/private-inbox.md`
  * describes the whole arrangement.
  */
 
@@ -33,9 +36,10 @@ import {
 } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { callVerb } from "../verb-call.ts";
+import { callVerb, type VerbCall } from "../verb-call.ts";
 import { profileInboxOf } from "./private-inbox.ts";
 import { representedPrincipalsOf } from "./profile-space-root.ts";
+import { ADMITTED_SPACE_KINDS } from "./share-intake.ts";
 import { accessRefused } from "./space-access.ts";
 import {
   CHAT_ROOM_SPACE_KIND,
@@ -133,9 +137,13 @@ export interface SocialSpaceOfferDestination {
  *   level, or after the change does not grant it, or the acting principal
  *   holds no `OWNER` there, whether or not the list needed a change; an
  *   observe-only offer that finds the level not held is no failure;
- * - `roster`: the root's `addParticipant` was not sent, or its handling
- *   failed;
- * - `deliver`: the inbox's `receive` was not sent, or its handling failed;
+ * - `roster`: the root could not be read, or its `addParticipant` was not
+ *   sent, its handling failed, or its outcome was withheld from this
+ *   runtime, so that whether it committed is not known, though `listed`
+ *   reads `false`. A root that has no `addParticipant` at all is no failure:
+ *   the offer goes on to delivery with `listed: false`;
+ * - `deliver`: the inbox's `receive` was not sent, or its handling failed; a
+ *   handling whose outcome is withheld goes on to the confirmation below;
  * - `unconfirmed`: `receive` was handled, and the inbox's offers hold no row
  *   for the offer as sent.
  */
@@ -154,14 +162,18 @@ export type SocialSpaceOfferError =
  * What came of an offer: whether the principal holds the level, whether the
  * profile was added to the roster, whether the offer was delivered and found
  * in the inbox, the inbox it was sent to, and, when a step failed, which, and
- * what went wrong there. An offer with no `error` did all three, except an
- * observe-only one that found the level not held, which did none of them.
+ * what went wrong there. An offer with no `error` was granted and delivered,
+ * and listed unless its root has no `addParticipant`; an observe-only one
+ * that found the level not held did none of the three.
  */
 export interface SocialSpaceOfferOutcome {
   /** Whether the principal's own entry grants at least the level. */
   granted: boolean;
 
-  /** Whether the root's `addParticipant` handled the profile. */
+  /**
+   * Whether the root's `addParticipant` handling of the profile settled here,
+   * with an outcome this runtime was told.
+   */
   listed: boolean;
 
   /** Whether the inbox's offers hold the offer as sent. */
@@ -202,7 +214,9 @@ export interface SocialSpaceOfferOutcome {
  *    the principal's own entry does not hold the level, a decision made after
  *    the profile and inbox steps above, whose errors come first;
  * 5. adds the profile to the roster, through the space root's
- *    `addParticipant`, started in `runtime` when it is not running;
+ *    `addParticipant`, started in `runtime` when it is not running, or, when
+ *    the root has no `addParticipant`, as a Loom made before the roster was
+ *    added has none, leaves it unlisted and goes on;
  * 6. sends the offer to the inbox's `receive`, naming the space's social
  *    kind, the one it declares or `loom` for a Loom space declaring none,
  *    this runtime's host, the acting principal as its sender, and as
@@ -289,16 +303,23 @@ export async function offerSocialSpace(
       : { ...outcome, error: "grant" };
   }
 
-  const listing = await callVerb(
-    runtime,
-    root.getAsNormalizedFullLink(),
-    "addParticipant",
-    { profile: profile.getAsLink() },
-  );
-  if (listing.status !== "settled") {
-    return { ...outcome, error: "roster", detail: listing.message };
+  try {
+    await root.sync();
+  } catch (error) {
+    return { ...outcome, error: "roster", detail: describeFailure(error) };
   }
-  outcome.listed = true;
+  if (root.key("addParticipant").getRaw() !== undefined) {
+    const listing = await callVerb(
+      runtime,
+      root.getAsNormalizedFullLink(),
+      "addParticipant",
+      { profile: profile.getAsLink() },
+    );
+    if (listing.status !== "settled") {
+      return { ...outcome, error: "roster", detail: listing.message };
+    }
+    outcome.listed = true;
+  }
 
   const host = normalizeSpaceHost(new URL(runtime.apiUrl).origin).origin;
   const sent = {
@@ -318,7 +339,7 @@ export async function offerSocialSpace(
     "receive",
     sent,
   );
-  if (delivery.status !== "settled") {
+  if (!deliveredOrWithheld(delivery)) {
     return { ...outcome, error: "deliver", detail: delivery.message };
   }
   if (!await holdsOffer(inbox, sent)) {
@@ -345,16 +366,21 @@ export type SocialSpaceRemoval =
 
 /**
  * Removes `principal`'s entry from the access list of `space`, as an `OWNER`
- * of the space, the principal `runtime` acts as. The space and the principal
- * are refused as {@link offerSocialSpace} refuses them, and the change is
- * made through `ACLManager.change()`, which holds it to the rules a handler's
- * `revokeSpaceAccess()` is held to. The roster is left as it is: a profile it
+ * of the space, the principal `runtime` acts as. It is refused for a
+ * principal `accessChangeRefusal()` refuses (`home-space`,
+ * `principal-invalid`, `space-entry`, `actor-entry`), for a space this
+ * runtime is refused (`recipient-access-refused`), and for one declaring a
+ * kind the share intake does not admit (`space-not-social`), read from the
+ * space's genesis commit alone. Nothing of the space's root is read, so a
+ * social space whose root fails the checks an offer makes can still have
+ * someone removed. The change is made through `ACLManager.change()`, which holds it to
+ * the rules a handler's `revokeSpaceAccess()` is held to, `not-owner` and
+ * `no-concrete-owner` among them. The roster is left as it is: a profile it
  * lists whose principal holds no access is no member.
  *
  * @throws When `runtime` acts for no principal of its own, as a serving
- *   runtime does; when reading what vetting needs fails other than by a
- *   refusal of access; when the host cannot tell the space's kind; or when
- *   the change fails other than by a refusal.
+ *   runtime does; when reading the space's kind fails other than by a
+ *   refusal of access; or when the change fails other than by a refusal.
  */
 export async function removeFromSocialSpace(
   runtime: Runtime,
@@ -362,8 +388,8 @@ export async function removeFromSocialSpace(
   principal: DID,
 ): Promise<SocialSpaceRemoval> {
   const actor = actingPrincipalOf(runtime);
-  const vetted = await vetSocialSpace(runtime, space, actor, principal);
-  if (!("root" in vetted)) return { refused: vetted.refusal };
+  const refusal = await removalRefusal(runtime, space, actor, principal);
+  if (refusal !== undefined) return { refused: refusal };
   let removed = false;
   try {
     await new ACLManager(runtime, space).change(actor, (current) => {
@@ -409,6 +435,49 @@ export async function profileAddressee(
     refused: ProfileAddresseeRefusal;
   }
 > {
+  const found = await profileIn(runtime, space);
+  return "refused" in found ? found : { addressee: found.addressee };
+}
+
+/**
+ * Like {@link offerSocialSpace}, except that the destination is named by
+ * `profile`, the space whose root is the profile: the offer is for the one
+ * principal {@link profileAddressee} reads for it, through that profile, and
+ * names it. A space that names no addressee is refused as
+ * {@link profileAddressee} refuses it, changing nothing.
+ *
+ * @throws What {@link offerSocialSpace} and {@link profileAddressee} throw.
+ */
+export async function offerSocialSpaceToProfile(
+  runtime: Runtime,
+  space: DID,
+  offer: SocialSpaceOffer,
+  profile: DID,
+): Promise<
+  SocialSpaceOfferOutcome | { refused: ProfileAddresseeRefusal }
+> {
+  const found = await profileIn(runtime, profile);
+  if ("refused" in found) return found;
+  return await offerSocialSpace(runtime, space, offer, {
+    principal: found.principal,
+    profile: found.root,
+  });
+}
+
+/**
+ * Helper for {@link profileAddressee} and {@link offerSocialSpaceToProfile},
+ * which returns the root of `space`, when it is a profile, with the principal
+ * it represents and the addressee {@link profileAddressee} names for it, or
+ * why it names none.
+ */
+async function profileIn(
+  runtime: Runtime,
+  space: DID,
+): Promise<
+  { addressee: InviteAddressee; principal: DID; root: Cell<unknown> } | {
+    refused: ProfileAddresseeRefusal;
+  }
+> {
   const slot = runtime.getSpaceCell(space).key("defaultPattern");
   await slot.sync();
   if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
@@ -422,7 +491,8 @@ export async function profileAddressee(
   const represented = await representedPrincipalsOf(runtime, root);
   if (accessRefused(runtime, space)) return { refused: "profile-unavailable" };
   if (represented?.length !== 1) return { refused: "not-a-profile" };
-  return { addressee: { principal: represented[0], profile: space } };
+  const principal = represented[0];
+  return { addressee: { principal, profile: space }, principal, root };
 }
 
 /**
@@ -442,13 +512,35 @@ function actingPrincipalOf(runtime: Runtime): DID {
 }
 
 /**
- * Helper for {@link offerSocialSpace} and {@link removeFromSocialSpace},
- * which returns the root of `space` and the kind it declares, the kind an
- * offer of it names, when `actor` may change `principal`'s entry there and the
- * space is a social space, or the reason it may not, as
- * {@link SocialSpaceRefusal} lists them. The space is vetted as a
- * `fabrichat-room`, and, when it declares another kind or none, as a `loom`,
- * whose contract admits a space declaring none.
+ * Helper for {@link removeFromSocialSpace}, which returns why `actor` may not
+ * remove `principal`'s entry from the access list of `space`, before the list
+ * itself is read, or `undefined` when nothing but the list can refuse it.
+ */
+async function removalRefusal(
+  runtime: Runtime,
+  space: DID,
+  actor: DID,
+  principal: DID,
+): Promise<SocialSpaceRefusal | undefined> {
+  const refusal = accessChangeRefusal(space, principal, actor);
+  if (refusal !== undefined) return refusal;
+  let declared;
+  try {
+    declared = await runtime.spaceKind(space);
+  } catch (error) {
+    if (accessRefused(runtime, space)) return "recipient-access-refused";
+    throw error;
+  }
+  if (accessRefused(runtime, space)) return "recipient-access-refused";
+  return declared === undefined || ADMITTED_SPACE_KINDS.has(declared)
+    ? undefined
+    : "space-not-social";
+}
+
+/**
+ * Helper for {@link offerSocialSpace}, which returns what
+ * {@link socialSpaceOf} returns for `space`, once the access-list entry of
+ * `principal` is one `actor` may change there.
  */
 async function vetSocialSpace(
   runtime: Runtime,
@@ -456,10 +548,42 @@ async function vetSocialSpace(
   actor: DID,
   principal: DID,
 ): Promise<
-  { root: Cell<unknown>; kind: string } | { refusal: SocialSpaceRefusal }
+  { root: Cell<unknown>; kind: SocialSpaceKind } | {
+    refusal: SocialSpaceRefusal;
+  }
 > {
   const refusal = accessChangeRefusal(space, principal, actor);
   if (refusal !== undefined) return { refusal };
+  return await socialSpaceOf(runtime, space, actor);
+}
+
+/** The kinds of social space, the kinds the share intake admits. */
+export type SocialSpaceKind =
+  | typeof CHAT_ROOM_SPACE_KIND
+  | typeof LOOM_SPACE_KIND;
+
+/**
+ * Returns the root of `space` and the kind it declares, the kind an offer of
+ * it names, when the space is a social space as `actor` reads it, or the
+ * reason it is not one. The space is vetted as a `fabrichat-room`, and, when
+ * it declares another kind or none, as a `loom`, whose contract admits a
+ * space declaring none. The refusals are the space's own among those
+ * {@link SocialSpaceRefusal} lists: `space-not-social`, and a refusal
+ * `vetSpace()` gives the space as a space of its kind, such as
+ * `recipient-access-refused` for an `actor` who cannot write there.
+ *
+ * @throws When reading what vetting needs fails other than by a refusal of
+ *   access, or when the host cannot tell the space's kind.
+ */
+export async function socialSpaceOf(
+  runtime: Runtime,
+  space: DID,
+  actor: DID,
+): Promise<
+  { root: Cell<unknown>; kind: SocialSpaceKind } | {
+    refusal: "space-not-social" | SpaceRefusal;
+  }
+> {
   const room = await vetSpace(runtime, space, actor, CHAT_ROOM_SPACE_KIND);
   if (isCell(room)) return { root: room, kind: CHAT_ROOM_SPACE_KIND };
   if (room !== "space-kind-mismatch" && room !== "space-kind-undeclared") {
@@ -473,6 +597,19 @@ async function vetSocialSpace(
     (room === "space-kind-undeclared" &&
       (loom === "space-root-missing" || loom === "space-root-mismatch"));
   return { refusal: notSocial ? "space-not-social" : loom };
+}
+
+/**
+ * Whether `call`, the call of an inbox's `receive`, may have delivered the
+ * offer: it settled, or it was handled with its outcome withheld from this
+ * runtime, as the handling of a handler that reads data the space does not
+ * admit is. A withheld handling may or may not have committed, so the
+ * delivery is then confirmed, as any is, by reading the inbox's offers.
+ */
+function deliveredOrWithheld(
+  call: VerbCall,
+): call is Extract<VerbCall, { status: "settled" | "withheld" }> {
+  return call.status === "settled" || call.status === "withheld";
 }
 
 /** The order of the access levels, by what each lets its holder do. */

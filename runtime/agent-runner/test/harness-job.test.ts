@@ -12,7 +12,6 @@ import { materializeImageAttachmentContentPart } from "@commonfabric/cf-harness/
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { FileHarnessProviderSettingsStore } from "@commonfabric/cf-harness/auth/provider-settings";
 import { HarnessControlError } from "@commonfabric/cf-harness/control-errors";
-import { cfcAtom } from "@commonfabric/api/cfc";
 import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
 import { renderCellReference } from "@commonfabric/runner/shared";
 import {
@@ -971,33 +970,6 @@ describe("runHarnessJob()", () => {
       );
       expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
         "cfcReadCaveatKinds",
-      );
-    });
-
-    it("configures the account data the spec's fabric part admits beside a ceiling for that person", async () => {
-      const person = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
-      const fabric = {
-        host: "https://toolshed.example",
-        space: SPACE,
-        identityKeyPath: join(runRoot, "unused.key"),
-        maxConfidentiality: [cfcAtom.user(person)],
-        inputs: {},
-      };
-      const admitting = await runScripted(
-        plainSpec({ fabric: { ...fabric, accountDataOf: person } }),
-        answering("Titan"),
-      );
-      expect(admitting.seen.loopOptions?.fabricSession).toMatchObject({
-        cfcReadMaxConfidentiality: [cfcAtom.user(person)],
-        cfcReadAccountDataOf: person,
-      });
-
-      const plain = await runScripted(
-        plainSpec({ fabric }),
-        answering("Titan"),
-      );
-      expect(plain.seen.loopOptions?.fabricSession).not.toHaveProperty(
-        "cfcReadAccountDataOf",
       );
     });
 

@@ -5,13 +5,8 @@
 
 import { resolve } from "@std/path";
 
-import { cfcAtom } from "@commonfabric/api/cfc";
-
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import {
-  type CfcConfClause,
-  cfcObservationFitsCeiling,
-} from "@commonfabric/runner/cfc";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
 
 import type { HarnessFabricSessionConfig } from "./config.ts";
 import { readCeilingFromInput } from "./contracts/run-manifest.ts";
@@ -28,7 +23,6 @@ export const HARNESS_FABRIC_SESSION_OPTION_NAMES = [
   "fabric-cfc-posture",
   "max-confidentiality",
   "admit-caveat-kinds",
-  "admit-account-data-of",
 ] as const;
 
 /**
@@ -162,30 +156,6 @@ export const resolveHarnessFabricSessionConfig = (
     }
     if (parsedKinds.length > 0) caveatKinds = [...new Set(parsedKinds)];
   }
-  const accountDataOf = typeof args["admit-account-data-of"] === "string"
-    ? args["admit-account-data-of"].trim()
-    : undefined;
-  if (accountDataOf !== undefined) {
-    if (!accountDataOf.startsWith("did:")) {
-      throw new Error(
-        "--admit-account-data-of must name a person by DID",
-      );
-    }
-    // The person whose account data the run observes is one the ceiling is
-    // for: their own clause fits it. So the admission never reaches the
-    // account data of a person the run may not read for.
-    if (
-      maxConfidentiality === undefined ||
-      !cfcObservationFitsCeiling(
-        [cfcAtom.user(accountDataOf)],
-        maxConfidentiality,
-      )
-    ) {
-      throw new Error(
-        "--admit-account-data-of needs --max-confidentiality naming that person as a User principal: their account data is admitted beside a read ceiling for them",
-      );
-    }
-  }
   let fabricSession: HarnessFabricSessionConfig | undefined;
   if (
     fabricApiUrl !== undefined || fabricIdentity !== undefined ||
@@ -226,9 +196,6 @@ export const resolveHarnessFabricSessionConfig = (
         ? { cfcReadMaxConfidentiality: maxConfidentiality }
         : {}),
       ...(caveatKinds !== undefined ? { cfcReadCaveatKinds: caveatKinds } : {}),
-      ...(accountDataOf !== undefined
-        ? { cfcReadAccountDataOf: accountDataOf }
-        : {}),
     };
   } else if (
     fabricCfcEnforcementMode !== undefined ||

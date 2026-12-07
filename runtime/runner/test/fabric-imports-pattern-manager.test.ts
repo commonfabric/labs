@@ -273,4 +273,43 @@ describe("PatternManager fabric imports", () => {
       await runtime.dispose();
     }
   });
+
+  it("returns only the importer's own files as its source program, not those of the pattern it imports", async () => {
+    // Both programs name their entry `/main.tsx`. The imported pattern's
+    // source is its own space's to govern, and the importer's program reaches
+    // it through its `cf:` specifier, so it is no file of the importer's.
+
+    const runtime = newRuntime();
+    try {
+      const engine = runtime.harness as Engine;
+      const dependency = await engine.compileToRecordGraph(
+        dependencyProgram(40),
+      );
+      const depTx = runtime.edit();
+      writeSourceDocs(
+        runtime,
+        space,
+        dependency.modules,
+        dependency.entryIdentity,
+        depTx,
+      );
+      await depTx.commit().settled;
+      const program = importerProgram(`cf:pattern:${dependency.entryIdentity}`);
+      const importer = await runtime.patternManager.compilePattern(program, {
+        space,
+      });
+      const importerIdentity = runtime.patternManager.getArtifactEntryRef(
+        importer,
+      )!.identity;
+      await runtime.patternManager.flushCompileCacheWrites();
+
+      const source = await runtime.patternManager
+        .getPatternSourceProgramByIdentity(importerIdentity, space);
+
+      expect(source?.main).toBe("/main.tsx");
+      expect(source?.files).toEqual(program.files);
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

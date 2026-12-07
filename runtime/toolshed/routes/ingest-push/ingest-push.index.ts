@@ -4,7 +4,7 @@
  * not configured.
  */
 
-import { runtime } from "@/index.ts";
+import { deploymentSpaceAuthority } from "@/lib/deployment-space-authority.ts";
 import { ingestServiceSpace } from "@/routes/ingest/service-space.ts";
 import { createIngestPushRouter } from "./ingest-push.handlers.ts";
 import {
@@ -15,7 +15,9 @@ import {
 } from "./gmail-push.config.ts";
 
 export default createIngestPushRouter({
-  runtime: () => runtime,
+  // Looked up on each request: the server's entry point, which that module
+  // imports, loads this module while that one is still loading.
+  authority: () => deploymentSpaceAuthority(),
   serviceSpace: ingestServiceSpace,
   keys: googleSigningKeys,
   audience: gmailPushAudience,

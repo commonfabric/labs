@@ -5,8 +5,8 @@
  */
 
 import { bodyLimit } from "@hono/hono/body-limit";
-import type { Runtime } from "@commonfabric/runner";
 import { createRouter } from "@/lib/create-app.ts";
+import type { SpaceAuthorityDeps } from "@/lib/space-authority.ts";
 import type { AppRouteHandler } from "@/lib/types.ts";
 import { type GmailPushDeps, processGmailPush } from "./gmail-push.utils.ts";
 import * as routes from "./ingest-push.routes.ts";
@@ -14,12 +14,13 @@ import { ingestGate } from "./gate.ts";
 
 /** What the push handlers reach outside the request. */
 export interface IngestPushHandlerDeps
-  extends Omit<GmailPushDeps, "runtime" | "logger"> {
+  extends Omit<GmailPushDeps, "authority" | "logger"> {
   /**
-   * The runtime that holds the registry and the channels' cells. A function,
-   * because the server assigns its runtime after the module graph loads.
+   * What a check of a channel's owner reads, the runtime that holds the
+   * registry and the channels' cells among it. A function, because the server
+   * assigns its runtime after the module graph loads.
    */
-  runtime: () => Runtime;
+  authority: () => SpaceAuthorityDeps;
 }
 
 /** The push route handlers, over `deps`. */
@@ -35,7 +36,7 @@ export function createIngestPushHandlers(deps: IngestPushHandlerDeps) {
       return c.json({ error: "Not found" }, 404);
     }
     const result = await processGmailPush(
-      { ...deps, runtime: deps.runtime(), logger: c.get("logger") },
+      { ...deps, authority: deps.authority(), logger: c.get("logger") },
       c.req.header("Authorization"),
       await c.req.text(),
     );

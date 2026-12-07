@@ -21,6 +21,7 @@ import {
   shellDeployment,
 } from "./lib/env.ts";
 import { setupHostToggles } from "./lib/host-toggles.ts";
+import { consumeJoinLink } from "./lib/join-link.ts";
 import { handleLoomPairingLink } from "./lib/loom-pairing-login.ts";
 import { consumeLoomPairingFragment } from "./lib/loom-pairing.ts";
 
@@ -41,6 +42,7 @@ await bootShell<KeyStore, XRootView>({
   handleDeviceLink,
   consumeLoomPairingFragment,
   handleLoomPairingLink,
+  consumeJoinLink,
   window: globalThis,
   navigator,
   environment: { ENVIRONMENT, API_URL, COMMIT_SHA },

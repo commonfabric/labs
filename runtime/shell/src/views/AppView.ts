@@ -1345,6 +1345,7 @@ export class XAppView extends BaseView {
             .isViewingDefaultPattern="${isViewingDefaultPattern}"
             .showDebuggerView="${config.showDebuggerView ?? false}"
             .showHistoryView="${config.showHistoryView ?? false}"
+            .showPeopleView="${config.showPeopleView ?? false}"
           ></x-header-view>
         `}
         <div class="content-area">

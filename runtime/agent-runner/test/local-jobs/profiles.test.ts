@@ -222,19 +222,15 @@ describe("local-jobs/profiles", () => {
       ).toEqual(CARRY);
     });
 
-    it("reads a fabric session whose observation policy admits the person's account data", async () => {
-      const admitting = {
-        ...CARRY,
-        fabric: { ...CARRY.fabric, admitsAccountData: true },
-      };
-      expect((await read({ carry: admitting })).get("carry")).toEqual(
-        admitting,
-      );
+    it("returns the profile without the field for a fabric session that still sets admitsAccountData", async () => {
+      // A host file written for a runner that read the field still reads:
+      // the person's own account data is labeled with their principal and
+      // fits the ceiling with no grant, so the field has nothing to set.
       expect(
         (await read({
           carry: {
             ...CARRY,
-            fabric: { ...CARRY.fabric, admitsAccountData: false },
+            fabric: { ...CARRY.fabric, admitsAccountData: true },
           },
         })).get("carry"),
       ).toEqual(CARRY);
@@ -390,11 +386,6 @@ describe("local-jobs/profiles", () => {
         "a grant of unscreened data that is not true or false",
         { ...CARRY, fabric: { ...CARRY.fabric, admitsUnscreened: "yes" } },
         "`fabric.admitsUnscreened`",
-      ],
-      [
-        "a grant of account data that is not true or false",
-        { ...CARRY, fabric: { ...CARRY.fabric, admitsAccountData: "yes" } },
-        "`fabric.admitsAccountData`",
       ],
       [
         "a pattern index that is not a URL",

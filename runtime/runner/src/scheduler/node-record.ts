@@ -224,7 +224,9 @@ export class NodeRegistry {
    * The pieces a node of which joined or left the active set, had its
    * status written, or gained a demand root, since `takeChangedPieces()` last
    * ran: each one named by the `pieceRootId` of the node's action, or, for a
-   * node that names none, each piece that answers for it. `undefined` until
+   * node that names none, each piece that answers for it. A piece whose
+   * program was installed since then is among them too
+   * (`notePieceInstalled()`), whether or not it has a node. `undefined` until
    * `trackChangedPieces()` asks for the record, so a runtime nothing reads it
    * from keeps none.
    */
@@ -409,12 +411,23 @@ export class NodeRegistry {
   }
 
   /**
+   * Records that the program of the piece whose result document is `piece`
+   * was installed: the piece started, or took on another pattern. A piece
+   * whose program registers no computation has no node to change, so this is
+   * what puts it among the pieces `takeChangedPieces()` returns.
+   */
+  notePieceInstalled(piece: string): void {
+    this.#changedPieces?.add(piece);
+  }
+
+  /**
    * The pieces a node of which joined or left the active set, or had its
    * status written, since this was last called, each named by the
-   * `pieceRootId` of the node's action. A node that names no piece counts
-   * for each piece `setAnsweredFor()` said answers for it. A run writes its
-   * node's status as it starts, so every piece a run touched is among them.
-   * Empty unless `trackChangedPieces()` was called.
+   * `pieceRootId` of the node's action, and the pieces whose program was
+   * installed since then (`notePieceInstalled()`). A node that names no piece
+   * counts for each piece `setAnsweredFor()` said answers for it. A run writes
+   * its node's status as it starts, so every piece a run touched is among
+   * them. Empty unless `trackChangedPieces()` was called.
    */
   takeChangedPieces(): string[] {
     const changed = this.#changedPieces;

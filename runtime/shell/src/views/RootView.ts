@@ -248,6 +248,13 @@ export class XRootView extends BaseView implements ShellApp {
   @property()
   accessor keyStore: KeyStore | undefined = undefined;
 
+  /**
+   * The invitation link the page was opened on, which the shell offers its
+   * user to join with until they join or decline.
+   */
+  @property({ attribute: false })
+  accessor joinLink: string | undefined = undefined;
+
   /** The client of the runtime this element created. */
   @state()
   private accessor runtime: RuntimeClient | undefined = undefined;
@@ -804,6 +811,8 @@ export class XRootView extends BaseView implements ShellApp {
         return this.restoreHistory();
       case "restore-pattern":
         return this.restorePattern(command);
+      case "close-join":
+        return this.closeJoin();
     }
     throw new Error(
       debugStr`Received a non-command: $quote,long${command}`,
@@ -841,6 +850,16 @@ export class XRootView extends BaseView implements ShellApp {
     const next = clone(this.app);
     next.identity = identity;
     await this.#commit(next, "set-identity");
+  }
+
+  /**
+   * Puts away the invitation the page was opened on, which the user has
+   * joined with or declined, and resolves once the render it triggers has
+   * landed.
+   */
+  closeJoin(): Promise<void> {
+    this.joinLink = undefined;
+    return this.updateComplete.then(() => undefined);
   }
 
   setConfig(key: AppStateConfigKey, value: boolean): Promise<void> {
@@ -1143,6 +1162,24 @@ export class XRootView extends BaseView implements ShellApp {
               .patternRestore="${this._patternRestore}"
               .changes="${this._historyChanges}"
             ></x-history-view>
+          `
+          : undefined}
+        ${this.app.identity !== undefined && this.joinLink !== undefined
+          ? html`
+            <x-join-view
+              .rt="${this.#rt.value}"
+              .link="${this.joinLink}"
+            ></x-join-view>
+          `
+          : undefined}
+        ${this.app.identity !== undefined &&
+            this.app.config.showPeopleView === true
+          ? html`
+            <x-people-view
+              .rt="${this.#rt.value}"
+              .space="${this.space}"
+              .principal="${this.app.identity.did()}"
+            ></x-people-view>
           `
           : undefined}
         ${this._clientUpdateRequired === undefined ? undefined : html`

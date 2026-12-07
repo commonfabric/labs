@@ -273,6 +273,8 @@ describe("deployment", () => {
         const page of [
           pageWithContent("not json"),
           pageWith({ memoryUrl: "https://router.test/api", experimental: {} }),
+          // Plain HTTP on another machine, named by a page served under TLS.
+          pageWith({ memoryUrl: "http://192.0.2.10:8001", experimental: {} }),
         ]
       ) {
         const fetched: string[] = [];

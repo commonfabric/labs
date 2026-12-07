@@ -2782,17 +2782,16 @@ the unscreened prompt-injection caveat (`prompt-injection-risk-unscreened`) or
 the prompt-influence caveat (`prompt-influence`), from any source. That is how
 its jobs see the owner's data that came in unscreened, such as a Loom command's
 answer labeled the owner's and unscreened, and what a web page showed, which
-carries both. A profile whose `fabric` sets `admitsAccountData: true` admits,
-beside the ceiling, the person's own account data from any site: a clause of
-`web-account-data` resources whose subject is the person, as agent browsing
-labels what a signed-in session shows. The person is the identity the ceiling is
-for, and a job whose `context` names another person (`context.person`, or its
-`directCommand`'s) is admitted no account data. Clauses of other caveat kinds,
-of another person's account data and of other principals stay outside the run,
-and every label stays on what the job observes. The jobs' acts are gated as any
-job's are: writes, external deliveries and unknown effects need a direct command
-under the enforce modes. A job that browses in its host's sessions keeps no
-fabric session, so neither grant reaches its agents.
+carries both. What agent browsing reads from a signed-in session is labeled
+`anyOf(User(<person>), web-account-data{<person>, <site>})`, so the person's own
+account data fits the identity's ceiling through its `User` alternative and
+needs no grant. A clause with no alternative that the ceiling or an admitted
+caveat kind covers stays outside the run, such as one made up of other
+principals or of caveats of other kinds, and every label stays on what the job
+observes. The jobs' acts are gated as any job's are: writes, external deliveries
+and unknown effects need a direct command under the enforce modes. A job that
+browses in its host's sessions keeps no fabric session, so the grant does not
+reach its agents.
 
 A local job profile can set `taskDelivery: "file"` for jobs that consume a
 structured task in the workspace. On the opening run, the runner writes the
@@ -2801,15 +2800,23 @@ location in the task's prompt slot. The workspace must have that name free.
 Follow-up messages arrive inline in the same conversation and workspace.
 
 A profile may grant `hostMounts`, a list of
-`{name, hostPath, sandboxPath, mode}` objects. Each names an existing host
-directory mounted into the job's sandbox, with `mode: "readonly"` or
-`"writable"`. Names start with an alphanumeric character and contain only
-alphanumerics, dots, underscores, or dashes; names must be unique. Host paths
-resolve relative to the profile file's directory and must name existing non-root
-directories. Sandbox paths must be absolute and non-root. The runner uses
-cf-harness's mount validation when reading the profile file, so an invalid grant
-refuses startup. Fields must fit the harness's comma-separated grammar: no
-commas or surrounding whitespace.
+`{name, hostPath, sandboxPath, mode, hidden?}` objects. Each names an existing
+host directory mounted into the job's sandbox, with `mode: "readonly"` or
+`"writable"`. `hidden` lists names in the directory's root the sandbox does not
+see, such as `.git`, each made of at most 255 ASCII letters, digits, dots,
+underscores or dashes. Where one is a directory on the host, every spelling the
+host's volume reads as it (`.GIT` on a volume that ignores case) is covered by
+an empty read-only one. Where it is a file or a link, or the volume ignores some
+characters in names, as HFS+ ignores zero-width ones and FAT a trailing dot,
+every container is refused, so the job fails at its first command. A name that
+does not exist is left alone, so a writable mount lets a job create it. A
+narrowed request keeps a selected mount's hidden names. Mount names start with
+an alphanumeric character and contain only alphanumerics, dots, underscores, or
+dashes; names must be unique. Host paths resolve relative to the profile file's
+directory and must name existing non-root directories. Sandbox paths must be
+absolute and non-root. The runner uses cf-harness's mount validation when
+reading the profile file, so an invalid grant refuses startup. Fields must fit
+the harness's comma-separated grammar: no commas or surrounding whitespace.
 
 A request may narrow that grant with `hostMounts: [{name, mode?}]`, selecting
 only profile mounts and optionally lowering `writable` to `readonly`. An omitted

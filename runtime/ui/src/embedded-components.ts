@@ -85,6 +85,8 @@ import "./v2/components/cf-secret-viewer/index.ts";
 import "./v2/components/cf-select/index.ts";
 import "./v2/components/cf-separator/index.ts";
 import "./v2/components/cf-share-snapshot/index.ts";
+import "./v2/components/cf-shared-from/index.ts";
+import "./v2/components/cf-shelf/index.ts";
 import "./v2/components/cf-skeleton/index.ts";
 import "./v2/components/cf-slider/index.ts";
 import "./v2/components/cf-space-create/index.ts";

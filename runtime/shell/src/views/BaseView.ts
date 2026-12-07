@@ -27,6 +27,8 @@ export type Command =
   | { type: "close-history" }
   // Restores the viewed space to the state the open fork holds.
   | { type: "restore-history" }
+  // Puts away the invitation the page was opened on, joined or declined.
+  | { type: "close-join" }
   // Restores a piece's pattern code to an earlier source revision, keeping
   // the piece's data. `confirmationToken` is the one a warning that the
   // source does not fit the data came with, and confirms the restore.

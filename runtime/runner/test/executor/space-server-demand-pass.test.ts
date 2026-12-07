@@ -22,7 +22,10 @@ import {
 import { clock } from "@commonfabric/test-support/fake-clock";
 
 import { namesInstancesByDefault } from "../../src/builder/instance-name.ts";
-import { SpaceServer } from "../../src/executor/space-server.ts";
+import {
+  demandersOfRoots,
+  SpaceServer,
+} from "../../src/executor/space-server.ts";
 import { emptyServingLoopStats } from "../../src/executor/stats.ts";
 import { Runtime } from "../../src/runtime.ts";
 import { EmulatedStorageManager } from "../../src/storage/v2-emulate.ts";
@@ -36,7 +39,9 @@ const service = await Identity.fromPassphrase("demand pass service");
 const aliceSigner = await Identity.fromPassphrase("demand pass alice");
 const alice = aliceSigner.did();
 const bob = (await Identity.fromPassphrase("demand pass bob")).did();
+const carol = (await Identity.fromPassphrase("demand pass carol")).did();
 const space = owner.did();
+const otherSpace = (await Identity.fromPassphrase("demand pass other")).did();
 
 /** Drains transport and scheduler work with positive-delay timers fixed. */
 async function settle<T>(work: Promise<T>): Promise<T> {
@@ -639,6 +644,127 @@ describe("SpaceServer", () => {
         );
         expect(fixture.stats.demand.demandedInstances).toBe(1);
         expect(fixture.stats.demand.demandedRows).toBe(0);
+      });
+
+      it("supplies runs the demanders a recomputation over the demand registry returns, after every change of demand", async () => {
+        // Each check asks the run supply before recomputing, so the supply
+        // has answered for every root here before the change that follows,
+        // and an answer that change left standing fails the next check. The
+        // first passes each make one kind of change to the registry: a pair
+        // entering a key, a pair leaving one, and a key retiring.
+
+        const roots = [
+          ["computed:a"],
+          ["computed:b"],
+          ["computed:b", "computed:a"],
+          ["computed:c"],
+          ["computed:warm"],
+        ];
+        const s1 = { principal: alice, sessionId: "s1" };
+        const s2 = { principal: bob, sessionId: "s2" };
+        const s3 = { principal: alice, sessionId: "s3" };
+        const s4 = { principal: bob, sessionId: "s4" };
+        const origin = { principal: carol, sessionId: "origin" };
+        const alices = share("s1", [
+          row("computed:a", "s1", alice),
+          sessionRow("computed:a", "s1", alice),
+        ]);
+        const alicesSecond = share("s3", [
+          row("computed:a", "s3", alice),
+          row("computed:warm", "s3", alice),
+        ]);
+        const bobs = share("s2", [
+          row("computed:a", "s2", bob),
+          row("computed:b", "s2", bob),
+        ]);
+        const bobsWithoutB = share("s2", [row("computed:a", "s2", bob)]);
+        // A row carried here for Carol's session of another space.
+        const carried = share(`carried\0${space}\0${otherSpace}\0origin`, [{
+          ...row("computed:b", "origin", carol),
+          origin: { space: otherSpace, sessionId: "origin" },
+        }]);
+        const fixture = await openFixture([alices, bobs]);
+        const { demandersByKey, keysByRootId, keysByResolvedRoot } =
+          fixture.serving.accessForTestingOnly;
+        const scheduler = fixture.runtime.scheduler;
+        /**
+         * Returns what the run supply returns for each of `roots`, once it
+         * has checked that against a recomputation over the registry.
+         */
+        const check = () => {
+          const supplied = roots.map((ids) =>
+            fixture.runtime.serverRunDemandersFor(ids)
+          );
+          expect(supplied).toEqual(roots.map((ids) =>
+            demandersOfRoots(
+              ids,
+              [keysByRootId, keysByResolvedRoot],
+              demandersByKey,
+              scheduler.transientEventDemandersFor(ids),
+            )
+          ));
+          return supplied;
+        };
+
+        expect(check()[0]).toEqual([s1, s2]);
+
+        // A pair enters a key that another pair already demands.
+        await fixture.pass([alices, bobs, carried]);
+        expect(check()[1]).toEqual([s2, origin]);
+
+        // That pair leaves the key, which another pair still demands.
+        await fixture.pass([alices, bobs]);
+        expect(check()[1]).toEqual([s2]);
+
+        // The key's last pair leaves it, and the key retires.
+        await fixture.pass([alices, bobsWithoutB]);
+        expect(check()[1]).toEqual([]);
+
+        // Alice's session leaves, retiring the key of its own instance of
+        // `computed:a` while Bob's session still demands that document, and
+        // returns.
+        await fixture.pass([bobsWithoutB]);
+        expect(check()[0]).toEqual([s2]);
+
+        await fixture.pass([alices, bobsWithoutB]);
+        expect(check()[0]).toEqual([s2, s1]);
+
+        // A warm key, which no pair demands until Alice's second session
+        // does, and which stays once that session leaves.
+        fixture.serving.enqueueCommit({
+          space,
+          seq: Engine.serverSeq(fixture.engine),
+          class: "authored",
+          sessionId: "warm-issuer",
+          writes: [{ id: "computed:warm", scopeKey: "space" }],
+          warm: true,
+        });
+        await fixture.pass();
+        expect(check()[4]).toEqual([]);
+
+        await fixture.pass([alices, bobs, alicesSecond, carried]);
+        expect(check()[2]).toEqual([s2, origin, s1, s3]);
+        expect(check()[4]).toEqual([s3]);
+
+        await fixture.pass([alices, carried]);
+        expect(check()[2]).toEqual([origin, s1]);
+        expect(check()[4]).toEqual([]);
+
+        await fixture.passThrowingOn("computed:c", [
+          alices,
+          carried,
+          share("s4", [row("computed:c", "s4", bob)]),
+        ]);
+        check();
+
+        await fixture.pass();
+        expect(check()[3]).toEqual([s4]);
+
+        // A park clears the registry before its first wait and detaches the
+        // run supply after it, so a run in between is supplied no demander.
+        const parking = fixture.serving.park("test");
+        expect(check()).toEqual(roots.map(() => []));
+        await settle(parking);
       });
     });
   });

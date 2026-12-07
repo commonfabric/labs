@@ -12,7 +12,10 @@ import {
   cfcObservationFitsBound,
   clausesOutsideObservationBound,
 } from "../src/cfc-observation-policy.ts";
-import { WEB_ACCOUNT_DATA_CLASS } from "../src/cfc-browsing.ts";
+import {
+  webAccountDataAtom,
+  webAccountDataConfidentiality,
+} from "../src/cfc-browsing.ts";
 
 const OWNER = "https://cfc.test/atom/owner";
 const OTHER = "https://cfc.test/atom/other";
@@ -22,9 +25,6 @@ const unscreened = cfcAtom.caveat(UNSCREENED, source);
 const influence = cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, source);
 const PERSON = "did:key:z6MkPersonWhoseAccountDataTheRunReads";
 const SOMEONE = "did:key:z6MkSomeoneElseWhoBrowsedSignedIn";
-const accountData = (person: string, site: string) =>
-  cfcAtom.resource(WEB_ACCOUNT_DATA_CLASS, person, { site });
-const own = { cfcReadAccountDataOf: PERSON };
 
 describe("clausesOutsideObservationBound()", () => {
   it("admits a caveat of an admitted kind from any source, beside the ceiling", () => {
@@ -89,51 +89,24 @@ describe("clausesOutsideObservationBound()", () => {
       .toEqual([unscreened]);
   });
 
-  it("admits the person's own account data from any site, beside the ceiling", () => {
-    const mail = accountData(PERSON, "mail.example");
-    const either = {
-      anyOf: [mail, accountData(PERSON, "shop.example")],
-    };
+  it("leaves nothing outside for the person's account data labeled with their principal, under a ceiling of that principal and no policy", () => {
+    const mine = webAccountDataConfidentiality(PERSON, "https://mail.example");
     expect(
-      clausesOutsideObservationBound([OWNER, mail, either], [OWNER], own),
+      clausesOutsideObservationBound([mine], [cfcAtom.user(PERSON)]),
     ).toEqual([]);
   });
 
-  it("leaves outside another person's account data, and the person's with no grant", () => {
-    const theirs = accountData(SOMEONE, "mail.example");
-    const mine = accountData(PERSON, "mail.example");
+  it("leaves outside a bare account-data clause under a ceiling of its person, whatever the caveat kinds", () => {
+    const bare = webAccountDataAtom(PERSON, "https://mail.example");
+    const theirs = webAccountDataConfidentiality(
+      SOMEONE,
+      "https://mail.example",
+    );
     expect(
-      clausesOutsideObservationBound([OWNER, theirs, mine], [OWNER], own),
-    ).toEqual([theirs]);
-    expect(clausesOutsideObservationBound([mine], [OWNER])).toEqual([mine]);
-    expect(
-      clausesOutsideObservationBound([mine], [OWNER], {
+      clausesOutsideObservationBound([bare, theirs], [cfcAtom.user(PERSON)], {
         cfcReadCaveatKinds: [UNSCREENED],
       }),
-    ).toEqual([mine]);
-  });
-
-  it("leaves outside a clause that offers the person's account data beside another principal or another person's", () => {
-    const mine = accountData(PERSON, "mail.example");
-    const withUser = { anyOf: [mine, cfcAtom.user(SOMEONE)] };
-    const withTheirs = { anyOf: [mine, accountData(SOMEONE, "mail.example")] };
-    const withCaveat = { anyOf: [mine, unscreened] };
-    expect(
-      clausesOutsideObservationBound(
-        [withUser, withTheirs, withCaveat],
-        [OWNER],
-        { ...own, cfcReadCaveatKinds: [UNSCREENED] },
-      ),
-    ).toEqual([withUser, withTheirs, withCaveat]);
-  });
-
-  it("never admits account data in a clause that bears the read-failed marker", () => {
-    const marked = {
-      anyOf: [CFC_LABEL_READ_FAILED_ATOM, accountData(PERSON, "mail.example")],
-    };
-    expect(clausesOutsideObservationBound([marked], [OWNER], own)).toEqual([
-      marked,
-    ]);
+    ).toEqual([bare, theirs]);
   });
 
   it("leaves nothing outside where there is no ceiling", () => {
@@ -178,13 +151,5 @@ describe("cfcObservationFitsBound()", () => {
         cfcReadCaveatKinds: [UNSCREENED],
       }),
     ).toBe(false);
-  });
-
-  it("fits the person's own account data under a grant of it, and another's under none", () => {
-    const mine = accountData(PERSON, "mail.example");
-    const theirs = accountData(SOMEONE, "mail.example");
-    expect(cfcObservationFitsBound([OWNER, mine], [OWNER], own)).toBe(true);
-    expect(cfcObservationFitsBound([OWNER, theirs], [OWNER], own)).toBe(false);
-    expect(cfcObservationFitsBound([OWNER, mine], [OWNER])).toBe(false);
   });
 });
