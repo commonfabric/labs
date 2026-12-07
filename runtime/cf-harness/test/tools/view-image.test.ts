@@ -271,6 +271,33 @@ describe("view-image", () => {
       .toMatchObject({ bytes: signature.byteLength, mediaType: "image/png" });
   });
 
+  it("reports a failure, under the read's label, where the sandbox released only the start of the image", async () => {
+    await Deno.writeFile(join(workspace, "pixel.png"), ONE_PIXEL_PNG);
+    const FIXTURE = { confidentiality: ["fixture"] };
+    const observed = observedImageRead(ONE_PIXEL_PNG, FIXTURE);
+    if (observed.cfcResult?.stdout.policy !== "observed") {
+      throw new Error("expected an observed read");
+    }
+    const sandbox = new ScriptedSandbox([{
+      ...observed,
+      cfcResult: {
+        ...observed.cfcResult,
+        stdout: { ...observed.cfcResult.stdout, truncated: true },
+      },
+    }]);
+
+    const output = await view("pixel.png", { sandbox });
+
+    expect(output).toMatchObject({
+      error: {
+        code: "unknown",
+        detail: "The sandbox released only part of the image.",
+      },
+      outcomeLabel: FIXTURE,
+    });
+    expect(output).not.toHaveProperty("imageAttachment");
+  });
+
   it("reports file status, labeled where the status is", async () => {
     for (
       const { label, outcome } of [

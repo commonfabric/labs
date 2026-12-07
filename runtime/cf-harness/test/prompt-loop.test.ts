@@ -12979,6 +12979,48 @@ describe("CfHarnessPromptLoop sandboxed writes' exit status", () => {
   });
 });
 
+describe("CfHarnessPromptLoop.runPrompt()", () => {
+  it("puts the system prompt, then each system prompt layer, then each context message before the prompt", async () => {
+    const requests: HarnessTranscriptMessage[][] = [];
+    await new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-prompt-layers",
+        model: "gpt-test",
+      }),
+      modelClient: {
+        providerId: "openai-compatible-gateway",
+        complete(request) {
+          requests.push([...request.transcript]);
+          return Promise.resolve({
+            assistant: { role: "assistant", content: "Done." },
+          });
+        },
+      },
+    }).runPrompt({
+      prompt: "Do it.",
+      systemPrompt: "base",
+      systemPromptLayers: ["layer one", "layer two"],
+      contextMessages: ["context"],
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    const sent = requests[0]!.map(({ role, content }) => ({ role, content }));
+    const layers = sent.filter(({ content }) =>
+      ["base", "layer one", "layer two", "context", "Do it."].includes(
+        String(content),
+      )
+    );
+    expect(layers).toEqual([
+      { role: "system", content: "base" },
+      { role: "system", content: "layer one" },
+      { role: "system", content: "layer two" },
+      { role: "user", content: "context" },
+      { role: "user", content: "Do it." },
+    ]);
+  });
+});
+
 test("delegate_task refuses images for a subagent profile other than image-review", async () => {
   const loop = new CfHarnessPromptLoop({
     engine: new CfHarnessEngine({
