@@ -896,7 +896,9 @@ I/O in flight, so a wait on a reply reads as an idle loop, and logical time
 jumps to the earliest pending production timer. While a socket is opening, or
 its `hello` is unanswered, that timer is the transport's bound on a silent
 socket (`MEMORY_SOCKET_SILENCE_MS`), and the jump dials a second socket beside
-one that was about to answer, then abandons both. The silent-backstop guard
+one that was about to answer. The two race, and nothing is discarded, until
+logical time reaches the separate bound at which the transport abandons both
+(`MEMORY_SOCKET_ABANDON_MS`). The silent-backstop guard
 described below fails a suite in which that happens and names this remedy.
 Over an authenticated
 connection that timer is the memory client's lease renewal, 58 minutes out.

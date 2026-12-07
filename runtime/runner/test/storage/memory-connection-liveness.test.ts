@@ -574,6 +574,47 @@ describe("memory connection liveness", () => {
         }
       });
 
+      it("receives from the second socket, and reports no loss, when the first closes before the second has opened", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses, received } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[0].fail(new Error("connection reset"));
+          sockets.dials[0].close();
+          const next = transport.send("next");
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+          sockets.dials[1].receive("hello.ok");
+          await next;
+          await clock.settle();
+
+          expect(sockets.dials[1].sent).toEqual(["hello", "next"]);
+          expect(received).toEqual(["hello.ok"]);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
+      it("receives from the second socket, and reports no loss, when the first closes after the second was sent what it was", async () => {
+        const sockets = drivableSockets();
+        const { transport, losses, received } = await unanswered(sockets);
+        try {
+          await clock.tick(MEMORY_SOCKET_SILENCE_MS);
+          sockets.dials[1].openConnection();
+          await sockets.dials[1].whenSent(1);
+          sockets.dials[0].close();
+          sockets.dials[1].receive("hello.ok");
+          await clock.settle();
+
+          expect(sockets.dials[1].sent).toEqual(["hello"]);
+          expect(received).toEqual(["hello.ok"]);
+          expect(losses).toEqual([]);
+        } finally {
+          await transport.close();
+        }
+      });
+
       it("reports the loss, and closes both sockets, at `MEMORY_SOCKET_ABANDON_MS` from the first write", async () => {
         const sockets = drivableSockets();
         const { transport, losses } = await unanswered(sockets);
