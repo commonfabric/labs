@@ -19,7 +19,7 @@ import type {
   CfcEnforcementMode,
   CfcSandboxResult,
 } from "@commonfabric/runner/cfc";
-import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
+import { CFC_CONCEPT_KIND, type CfcAtom, cfcAtom } from "@commonfabric/api/cfc";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import { describe, it, test } from "@commonfabric/test-support/test";
 
@@ -86,6 +86,7 @@ import {
   type HarnessRunState,
 } from "../src/run-state.ts";
 import { SandboxPathEscapeError } from "../src/sandbox/errors.ts";
+import { cfcResultFromRunscSidecar } from "../src/sandbox/runsc-cfc-result.ts";
 import { ProcessTimeoutError } from "../src/sandbox/process-runner.ts";
 import type {
   ProcessRunner,
@@ -12655,6 +12656,171 @@ describe("CfHarnessPromptLoop model-facing output bounds", () => {
       stderr: { policy: "denied" },
     });
     expect(JSON.stringify(second)).not.toContain("hidden");
+  });
+});
+
+describe("CfHarnessPromptLoop sandbox output disposition", () => {
+  const admitted = cfcAtom.resource("File", "admitted-notes");
+  const excluded = cfcAtom.resource("File", "excluded-notes");
+
+  /** A command result as runsc reports it, its taint carrying `atom`. */
+  const runscResult = (stdout: string, atom: CfcAtom) => {
+    const command = { stdout, stderr: "", exitCode: 0 };
+    return {
+      ...command,
+      cfcResult: cfcResultFromRunscSidecar(
+        {
+          version: 1,
+          containerId: "c1",
+          waitStatus: 0,
+          cfcTaint: {
+            string: "{conf: File(notes), integ: ∅}",
+            xattrJSON: { confidentiality: [atom] },
+          },
+        },
+        "c1",
+        command,
+      ),
+    };
+  };
+
+  /**
+   * The tool messages and model-context labels of a run whose read ceiling
+   * admits `admitted` alone, calling `toolId` twice: first on output labeled
+   * `admitted`, then on output labeled `excluded`.
+   */
+  const runUnderCeiling = async (
+    toolId: "bash" | "read_file",
+    input: Record<string, unknown>,
+  ) => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime([
+          runscResult("admitted text\n", admitted),
+          runscResult("excluded text\n", excluded),
+        ]),
+        runId: `run-sandbox-disposition-${toolId}`,
+        model: "gpt-test",
+        cfcEnforcementMode: "enforce-strict",
+        fabricSession: {
+          apiUrl: "https://toolshed.example/",
+          identityKeyPath: "/keys/agent.pkcs8",
+          space: "my-space",
+          cfcReadMaxConfidentiality: [admitted],
+        },
+      }),
+      allowedToolIds: [toolId],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([[toolId, input]]),
+        toolCallsTurn([[toolId, input]]),
+      ]),
+    });
+    const result = await loop.runPrompt({
+      prompt: "Look.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+    return {
+      messages: result.transcript.filter((message) => message.role === "tool")
+        .map((message) => JSON.parse(message.content)),
+      labels: (result.runState.cfcModelContext?.observations ?? []).map((
+        observation,
+      ) => observation.label),
+    };
+  };
+
+  it("shows bash output its label fits under that label, and withholds output it does not fit", async () => {
+    const { messages: [shown, withheld], labels } = await runUnderCeiling(
+      "bash",
+      { command: "cat notes" },
+    );
+
+    expect(shown.stdout).toBe("admitted text\n");
+    expect(shown.exitCode).toBe(0);
+    expect(shown.cfc).toMatchObject({
+      stdout: { policy: "observed", label: { confidentiality: [admitted] } },
+      exitCode: { policy: "observed" },
+    });
+    expect(withheld.stdout).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "needs-opaque-pass-through",
+    });
+    expect(withheld.exitCode).toMatchObject({
+      type: "cf-harness.observation-denied",
+    });
+    expect(withheld.cfc).toMatchObject({
+      stdout: { policy: "opaque" },
+      stderr: { policy: "opaque" },
+      exitCode: { policy: "opaque" },
+    });
+    expect(JSON.stringify(withheld)).not.toContain("excluded text");
+    expect(withheld.cfc.stdout.byteLength).toBeUndefined();
+    // The call's diagnostics name its wait status, which a withheld exit
+    // status must not reveal.
+    expect(JSON.stringify(withheld)).not.toContain("waitStatus");
+    expect(withheld.cfc.diagnostics).toBeUndefined();
+    expect(labels.length).toBeGreaterThan(0);
+    for (const label of labels) {
+      expect(label).toEqual({ confidentiality: [admitted] });
+    }
+  });
+
+  it("shows bash output whose caveat the run's observation policy admits, and withholds it under a policy that admits none", async () => {
+    const caveat = cfcAtom.caveat(
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      excluded,
+    );
+    const stdoutUnder = async (cfcReadCaveatKinds: string[]) => {
+      const loop = new CfHarnessPromptLoop({
+        engine: new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime([
+            runscResult("caveated text\n", caveat),
+          ]),
+          model: "gpt-test",
+          cfcEnforcementMode: "enforce-strict",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: [admitted],
+            cfcReadCaveatKinds,
+          },
+        }),
+        allowedToolIds: ["bash"],
+        modelClient: scriptedModelClient([
+          toolCallsTurn([["bash", { command: "cat page" }]]),
+        ]),
+      });
+      const result = await loop.runPrompt({
+        prompt: "Look.",
+        promptSlotBinding: directPromptSlotBinding,
+      });
+      return toolMessageContent(result.transcript, "call-1").stdout;
+    };
+
+    expect(
+      await stdoutUnder([CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened]),
+    ).toBe("caveated text\n");
+    expect(await stdoutUnder([])).toMatchObject({
+      type: "cf-harness.observation-denied",
+    });
+  });
+
+  it("shows read_file content its label fits under that label, and withholds content it does not fit", async () => {
+    const { messages: [shown, withheld], labels } = await runUnderCeiling(
+      "read_file",
+      { path: "/workspace/notes.md" },
+    );
+
+    expect(shown.content).toBe("admitted text\n");
+    expect(shown.cfc).toMatchObject({
+      stdout: { policy: "observed", label: { confidentiality: [admitted] } },
+    });
+    expect(withheld.content).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "needs-opaque-pass-through",
+    });
+    expect(JSON.stringify(withheld)).not.toContain("excluded text");
+    expect(labels).toEqual([{ confidentiality: [admitted] }]);
   });
 });
 

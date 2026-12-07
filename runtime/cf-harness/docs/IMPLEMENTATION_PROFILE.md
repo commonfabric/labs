@@ -81,13 +81,17 @@ The four §18.2.7 obligations that are this package's:
   optional expiry. No revocation or tombstoning exists and handle metadata is
   unlabeled.
 - **How stdout/stderr are prevented from bypassing the trusted runtime.** Raw
-  streams return with the CFC result `runsc` reports for the call and are
-  withheld from model context when that result reports tainted output. The
-  driver carries the invocation context and the result on descriptors it opens
-  itself, so there is no registration to check: an enforcing run with no CFC
-  policy fails at startup rather than degrading silently, and a call that names
-  a sandbox session is refused in an enforcing mode, because a session's result
-  cannot vouch for everything that reaches the call's output.
+  streams return with the CFC result `runsc` reports for the call, which gives
+  each stream and the exit status the label of the call's final taint. Each
+  reaches the model only where that label fits the run's read ceiling and
+  observation policy (`disposeCfcSandboxResult`, §18.3); otherwise the model
+  gets an opaque handle. A taint the harness cannot read as a label withholds
+  all three, and a malformed one denies them. The driver carries the invocation
+  context and the result on descriptors it opens itself, so there is no
+  registration to check: an enforcing run with no CFC policy fails at startup
+  rather than degrading silently, and a call that names a sandbox session is
+  refused in an enforcing mode, because a session's result cannot vouch for
+  everything that reaches the call's output.
 
 The obligation-by-obligation working, with the code each answer rests on, is in
 [`docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md`](../../../docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md).

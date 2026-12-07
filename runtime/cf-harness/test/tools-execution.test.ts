@@ -543,6 +543,53 @@ test("bash tool updates currentDir in enforce mode from observed CFC stdout", as
   assertEquals(output.stdout, `raw public\n${cwdMarker}/workspace/repo`);
 });
 
+test("bash tool takes currentDir in enforce mode only from stdout whose label fits the read ceiling", async () => {
+  const caveat = {
+    type: CFC_ATOM_TYPE.Caveat,
+    kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    source: { type: CFC_ATOM_TYPE.Resource, class: "WebPage" },
+  };
+  const cwdAfter = async (
+    ceiling: string[],
+    label: CfcSandboxResult["stdout"]["label"] = {
+      confidentiality: ["public"],
+    },
+    cfcReadCaveatKinds: string[] = [],
+  ) => {
+    const outputId = createToolOutputId("run-1", "bash", 1);
+    const cwdMarker = `__CF_HARNESS_CWD__${outputId}__`;
+    const context = Object.assign(
+      createContext(
+        new FakeSandboxRuntime([{
+          stdout: `${cwdMarker}/workspace/repo`,
+          stderr: "",
+          exitCode: 0,
+          cfcResult: observedCfcResult(`${cwdMarker}/workspace/repo`, {
+            stdoutLabel: label,
+          }),
+        }]),
+        "/workspace",
+        new FakeProcessRunner(),
+        "enforce-explicit",
+      ),
+      { cfcReadMaxConfidentiality: ceiling, cfcReadCaveatKinds },
+    );
+    const output = await bashTool.invoke(context, { command: "cd repo" });
+    assertEquals(context.currentDir, output.cwd);
+    return output.cwd;
+  };
+
+  assertEquals(await cwdAfter(["public"]), "/workspace/repo");
+  assertEquals(await cwdAfter(["other"]), "/workspace");
+  // The run's observation policy admits a caveat of a kind it lists.
+  const caveated = { confidentiality: [caveat] };
+  assertEquals(
+    await cwdAfter(["other"], caveated, [caveat.kind]),
+    "/workspace/repo",
+  );
+  assertEquals(await cwdAfter(["other"], caveated), "/workspace");
+});
+
 const BROWSER_LEASE = {
   type: "cf-harness.chat.browser-access-lease",
   leaseId: "lease-1",
