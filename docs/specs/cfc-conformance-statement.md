@@ -1382,15 +1382,36 @@ the pinned text does not hold the ruling. The implementation follows it
   `--web-fetch-record`. A host is to attach both to a stored copy only when
   the copy's bytes have that digest and the record is of the same run (WF4);
   CFS's storing service is to do so, and does not yet.
+- Evidence whose source is a web page counts only where it carries a `valueRef`
+  naming the value being released (§8.10.5). `evaluateExchangeRules` in
+  `runtime/runner/src/cfc/exchange-eval.ts` takes the integrity its guards match
+  through `dropUnboundWebPageEvidence`, which keeps an atom whose `source` is a
+  web page only when its `valueRef` equals `cfcValueRef` of the evaluation's
+  `currentValue`, the value's tagged content hash. Atoms about any other source
+  are kept as they are. So evidence for one value of an origin, or of a site in
+  a browser session, discharges nothing on another value from it. The pseudocode
+  drops only atoms with a `kind`, after normalizing legacy aliases; the runtime
+  normalizes none. The two decide alike for every atom §15 defines: of those
+  whose `source` §15 lets be a web page, the only one with no `kind` is the
+  alias `PromptInjectionScreened`, which normalizing gives one. The store keeps
+  an evidence atom's `source` in full when it persists a label across spaces, so
+  evidence about a web page stays recognizable there.
 
 Where this departs from specs#120, in which direction:
 
-- §8.10.5 now requires evidence whose source is a web page to carry a
-  `valueRef` matching the current value, and to authorize nothing otherwise.
-  The standard profile's discharge rules (`runtime/runner/src/cfc/standard-profile.ts`)
-  match disclosure, disclaimer and assessment evidence on its source and sink
-  alone, so evidence for one value of an origin, or of a site in a browser
-  session, would discharge the caveats of every value from it: an under-taint.
+- No evaluation the runtime makes names a current value. The commit
+  boundary's gates evaluate each location an access consumed and then the
+  join of them, reading labels and not values, and the display boundary, the
+  schema sanitizer and the custody seal evaluate a label without its value.
+  So evidence about a web page discharges nothing at any of them, even when
+  it names the value being released: an over-taint. Nothing in the runtime
+  mints such evidence yet.
+- §8.10.5's `verifyPromptCaveatProfile` drops unbound web-page evidence from
+  the boundary's integrity only, and its `evaluateExchangeRules` (§4.4.5)
+  also matches the label's own integrity unfiltered. The runtime drops it
+  from both, as the section's prose says ("Evidence whose source is a web
+  page and which carries no `valueRef` authorizes nothing"): an over-taint
+  against the pseudocode.
 - `NetworkProvenance` carries no `codeHash`, which the ruling makes optional.
 
 Where this departs from the pinned text, which predates the ruling:
@@ -1399,7 +1420,7 @@ Where this departs from the pinned text, which predates the ruling:
   `Origin{uri, fetchedAt}`; no `web_fetch` result carries it: an under-taint.
 - §5.6.1 gives the caveats only to free-form text, sourced to a reference;
   every `web_fetch` result carries them, sourced to a web page: an over-taint
-  in what is labeled, and an under-taint in how narrowly evidence binds.
+  in what is labeled. Evidence about the page binds to one value, as above.
 - §15 lists two shapes of `ExternalIngest`; `kind: "url-fetch"` is a third.
   It is stored nowhere here, so it grants nothing.
 - The address a model asks for is itself a channel out of the run, as it is
