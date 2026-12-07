@@ -2132,9 +2132,13 @@ export const commitDeleteReaction = handler<
     if (isDeleted(named.current) || list === undefined) {
       throw new Error(DELETED);
     }
-    const removed = ((event?.reaction ?? reaction) ??
-      ownReactionWith(list, emoji))?.resolveAsCell();
-    if (removed === undefined) throw new Error("This names no reaction.");
+    const given = event?.reaction ?? reaction;
+    const removed = (given ?? ownReactionWith(list, emoji))?.resolveAsCell();
+    if (removed === undefined) {
+      // The sender's reaction with the emoji is no longer there.
+      if (given === undefined && emoji !== undefined) return;
+      throw new Error("This names no reaction.");
+    }
     const record = removed.get();
     // One no longer there, which reads as none, removes nothing.
     if (record === undefined) return;

@@ -645,6 +645,7 @@ export const FabriChatMessageRow = pattern<
     room: messages,
     message,
     editing: editingForUser,
+    openEditor,
   });
   const deleteMessage = commitDelete({
     myProfile,
