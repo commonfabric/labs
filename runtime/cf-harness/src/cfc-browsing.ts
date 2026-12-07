@@ -68,7 +68,7 @@ export interface BrowsingTask {
 const NO_SITE = "null";
 
 /** The caveat kinds every page carries, for each of its sites. */
-const PAGE_CAVEAT_KINDS = [
+export const PAGE_CAVEAT_KINDS = [
   CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
   CFC_CONCEPT_KIND.PromptInfluence,
 ] as const;

@@ -91,6 +91,13 @@ export interface LocalJobProfile extends HarnessModelLimits {
   loomRetrievalConfig?: string;
 
   /**
+   * A host directory in which each job records the pictures `web_fetch`
+   * receives to save, as `<job id>.jsonl`. The harness refuses one in the
+   * job's workspace or any of its mounts.
+   */
+  webFetchRecords?: string;
+
+  /**
    * The host's command endpoint behind `list_commands` and `run_command`,
    * when a tool needs it. Every job's requests carry its own id.
    */
@@ -327,6 +334,7 @@ const profileOf = async (
     taskRole,
     retry,
     loomRetrievalConfig,
+    webFetchRecords,
     commands,
     model,
     modelProvider,
@@ -385,6 +393,12 @@ const profileOf = async (
       !isAbsolute(loomRetrievalConfig))
   ) {
     fail("`loomRetrievalConfig` must be an absolute path");
+  }
+  if (
+    webFetchRecords !== undefined &&
+    (typeof webFetchRecords !== "string" || !isAbsolute(webFetchRecords))
+  ) {
+    fail("`webFetchRecords` must be an absolute path");
   }
   if (
     commands !== undefined &&
@@ -553,6 +567,9 @@ const profileOf = async (
     retry: "never",
     ...(loomRetrievalConfig !== undefined
       ? { loomRetrievalConfig: loomRetrievalConfig as string }
+      : {}),
+    ...(webFetchRecords !== undefined
+      ? { webFetchRecords: webFetchRecords as string }
       : {}),
     ...(commands !== undefined
       ? {

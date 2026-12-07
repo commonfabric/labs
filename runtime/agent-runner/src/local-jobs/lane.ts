@@ -448,6 +448,9 @@ export const localJobSpecOf = async (
     ...(profile.commands !== undefined
       ? { commands: { ...profile.commands, runId: job.id } }
       : {}),
+    ...(profile.webFetchRecords !== undefined
+      ? { webFetchRecordPath: join(profile.webFetchRecords, `${job.id}.jsonl`) }
+      : {}),
     hostMounts: profile.hostMounts,
     fabric: fabric && {
       host: fabric.host,

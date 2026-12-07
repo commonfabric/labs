@@ -695,6 +695,22 @@ describe("local-jobs/lane", () => {
       expect("modelProvider" in plain).toBe(false);
     });
 
+    it("names a record file for the job's saved pictures, by its id, in the directory the profile names", async () => {
+      const job = { id: "job-7", request: REQUEST } as LocalJob;
+
+      expect(
+        await localJobSpecOf(job, {
+          ...ASK,
+          webFetchRecords: "/instance/web-fetch-records",
+        }, {}),
+      ).toMatchObject({
+        webFetchRecordPath: "/instance/web-fetch-records/job-7.jsonl",
+      });
+      expect("webFetchRecordPath" in await localJobSpecOf(job, ASK, {})).toBe(
+        false,
+      );
+    });
+
     it("takes the runner's retrieval file and model where the profile names none, and the profile's over the runner's", async () => {
       const runner = {
         loomRetrievalConfigPath: "/runner/retrieval.json",
