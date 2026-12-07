@@ -46,9 +46,24 @@ Either way, the factory has no more than six of its sockets to a host opening
 at a time (`MEMORY_DIALS_PER_HOST`): a dial, the first or a reconnect, waits
 until one of those has opened, closed or failed. With a connection per space
 the factory would otherwise hand the platform's WebSocket a dial for every
-space at once. A handshake that never answers keeps its place until its
-transport closes, since nothing times one out, so six such handshakes in
-flight hold up every later dial to their host.
+space at once.
+
+A socket that goes silent raises no event, so the transport bounds the two
+waits of a fresh socket that nothing else ends (`MEMORY_SOCKET_SILENCE_MS`, 20
+seconds): from its dial to its opening, and from the first frame written to
+it, the client's `hello`, to the first frame it delivers. Time a dial spends
+waiting its turn does not count. When either wait runs out, the transport
+abandons the socket as it does one that failed: the dial gives up its place,
+and the memory client dials again after its reconnect backoff. Nothing but the
+`hello` has reached such a socket, so abandoning one that would have answered
+costs a repeated handshake. Six sockets that never open therefore hold up
+later dials to their host for that long, not for good.
+
+Two silences stay unbounded. A session's restore after `hello.ok` waits for
+its answer however long that takes. And a socket that completed its handshake
+and whose peer then goes away without closing it reads as open until a write
+on it fails; only the Deno socket backend detects that sooner, through TCP
+keepalive.
 
 Per space, a connection of its own costs a TCP and TLS handshake, a `hello`
 exchange, a compression channel, and a toolshed socket, and a client with
@@ -60,10 +75,13 @@ dialed again after the memory client's reconnect backoff, up to five handshakes
 in all (`MEMORY_FIRST_HANDSHAKE_ATTEMPTS`), so a refused dial or a brief loss
 of the network still gets its session mounted. Each of those dials takes its
 turn among the host's dials like any other, and a failed one gives up its place
-as its socket closes or fails. When all five fail, the factory's
+as its socket closes or fails, or as the transport abandons it for staying
+silent. When all five fail, the factory's
 create fails with an error naming the address, the attempts and the last
 failure, and the space's session error reports it from then on: loads of the
-space fail with it rather than wait for a session nothing is opening.
+space fail with it rather than wait for a session nothing is opening. Against
+a host that refuses, the five take under half a second; against one that
+neither refuses nor answers, five times the silence bound.
 
 ## 2. Goals and non-goals
 

@@ -736,6 +736,21 @@ or `close` event. The client never polls to discover whether a connection
 attempt has succeeded; it awaits the transport event. On the success path
 there is no timer standing in for a missing event.
 
+The attempt has a second exception, for the outcome that has no event. A
+socket whose peer or network path has gone silent raises neither `open` nor
+`error` nor `close`: a dial can stay connecting, and an opened socket can
+leave the `hello` unanswered, for as long as the process lives. Everything
+waiting on that connection then waits with it, and the dial keeps its place
+among the six a host may have opening. So the transport bounds those two
+waits with `MEMORY_SOCKET_SILENCE_MS`, and abandons a socket that outlasts
+either as it would one that failed, which hands the attempt back to the loop
+above. This is a bound of the tolerable kind
+[waiting-in-tests.md](waiting-in-tests.md#wall-clock-time-is-not-a-measure-of-progress)
+describes: nothing but the `hello` has been written to the socket, so firing
+on a socket that was about to answer, as after a laptop's sleep, costs one
+repeated handshake and drops nothing. It does not reach a socket that has
+completed its handshake.
+
 The delay is only the pause between one failed attempt and the next, and that
 pause cannot be replaced by awaiting an event, because there is no event to
 await. A server that is down or restarting is, from the client's point of

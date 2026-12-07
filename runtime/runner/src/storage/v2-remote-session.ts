@@ -406,7 +406,9 @@ function frameSize(frame: unknown): number {
  * up to a fifth longer, so the five span under half a second: long enough to
  * ride out a host refusing a burst of dials or a brief loss of the network,
  * and short enough that a host which is down fails its caller promptly, with
- * an error naming the host, the attempts and the last failure.
+ * an error naming the host, the attempts and the last failure. A host that
+ * neither refuses nor answers ends each handshake only at
+ * `MEMORY_SOCKET_SILENCE_MS`, so the five then span that many times as long.
  */
 export const MEMORY_FIRST_HANDSHAKE_ATTEMPTS = 5;
 

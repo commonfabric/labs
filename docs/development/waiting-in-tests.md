@@ -893,7 +893,10 @@ works that retry loop through in full.
 A suite whose round trips cross a real socket, such as a standalone memory
 server reached over a websocket, calls `useRealClock()` too. The pump cannot see
 I/O in flight, so a wait on a reply reads as an idle loop, and logical time
-jumps to the earliest pending production timer. Over an authenticated
+jumps to the earliest pending production timer. While a socket is opening, or
+its `hello` is unanswered, that timer is the transport's bound on a silent
+socket (`MEMORY_SOCKET_SILENCE_MS`), and the jump abandons a socket that was
+about to answer. Over an authenticated
 connection that timer is the memory client's lease renewal, 58 minutes out.
 The server reads the same clock and gives a challenge five minutes, so a
 `connection.auth` in flight across the jump answers a challenge that has
