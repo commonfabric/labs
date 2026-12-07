@@ -139,8 +139,6 @@ interface Gone {
 interface Heap {
   rect: Rect;
   world: HeapWorld;
-  /** The size planned for its balls when it was last sized. */
-  planned: number;
 }
 
 /**
@@ -229,9 +227,10 @@ export class RunnersView {
    * ended, and every other that has gone simply going. Shown `afresh`, as
    * when the page opens, the board starts again: nothing
    * leaves, pools are set out in order, and queues drop into their heaps from
-   * just above. Shown to `regrow`, the board lets its balls grow again, and
+   * just above. Shown to `regrow`, the board lets its circles grow again, and
    * forgets the pools and boxes it was keeping empty, as it otherwise does
-   * only once keeping them would make the balls smaller. While the system
+   * only once keeping them would make the balls smaller; a queue's heap still
+   * sizes its balls as `HeapWorld.plan()` says. While the system
    * asks for less motion, the board changes without moving anything.
    */
   show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
@@ -301,18 +300,13 @@ export class RunnersView {
       const planned = heapDiameter(area.jobs.length, area.rect.width, area.rect.height, layout.size);
       let heap = this.#heaps.get(area.pool);
       if (heap === undefined) {
-        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned), planned };
+        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned) };
         this.#heaps.set(area.pool, heap);
       }
       heap.rect = area.rect;
       heap.world.resize(area.rect.width, area.rect.height);
       const world = heap.world;
       const fresh = area.jobs.filter((id) => !world.has(id));
-      // A heap's balls are as much smaller than planned as the heap last had
-      // to make them to fit, so that they do not grow only to shrink again.
-      const fitted = Math.floor(planned * world.targetDiameter / heap.planned * 2) / 2;
-      world.setDiameter(Math.min(planned, Math.max(1, fitted)), animate);
-      heap.planned = planned;
       // Those just queued are set out in rows, a pile as wide as the heap, the
       // oldest at the bottom, nearest the heap. Shown afresh, the pile is just
       // above the heap, and drops into it. Otherwise it is centered far off to
@@ -345,6 +339,7 @@ export class RunnersView {
           bottom - planned / 2 - row * planned * 1.2,
         );
       });
+      world.plan(planned, animate, now);
       // While the system asks for less motion, each heap is shown at rest.
       if (still) heap.world.settle();
     }
