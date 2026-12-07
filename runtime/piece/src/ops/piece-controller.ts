@@ -55,6 +55,7 @@ import {
   parseFabricRef,
   parseLinkOrThrow,
   type Pattern,
+  PATTERN_KEY_MOVE_COUNT,
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
   PIECE_RELEASE_OVERTAKEN,
@@ -111,7 +112,7 @@ import { isCfcMigrationRejection } from "./cfc-migration-rejection.ts";
 import { assertPieceInputPath } from "./piece-input-path.ts";
 import {
   acceptEnteredOrigin,
-  advertisedSystemRelease,
+  advertisedSystemOffer,
   classifyOrigin,
   PieceOriginError,
   qualifyFabricOrigin,
@@ -510,7 +511,7 @@ export interface PreparedPieceSourceChange {
   /**
    * When the deployment serving a `system:` origin released `candidate`, where
    * its patterns route states one beside the candidate's identity
-   * (`advertisedSystemRelease`). The revision that adopts the candidate
+   * (`advertisedSystemOffer`). The revision that adopts the candidate
    * records it.
    */
   releasedAt?: number;
@@ -4907,6 +4908,8 @@ export class PieceController<T = unknown> {
         : {},
     );
     let program: RuntimeProgram;
+    // The move counts the origin stated beside the program's files.
+    let sourceMoves: { moves?: number; unreadableMoves?: string } = {};
     let origin: string | null;
     let operation: PieceSourceTransition["operation"];
     let selectedRevisionId: string | undefined;
@@ -4969,6 +4972,10 @@ export class PieceController<T = unknown> {
           { self: { space: this.#pieces.getSpace(), pieceId: this.id } },
         );
         program = resolved.program;
+        sourceMoves = {
+          moves: resolved.moves,
+          unreadableMoves: resolved.unreadableMoves,
+        };
       } catch (error) {
         // Only for `adopt`: the other two are being pointed at an origin the
         // piece does not follow yet, and an outcome recorded against one
@@ -4997,16 +5004,29 @@ export class PieceController<T = unknown> {
       const error = new Error("the candidate source has no pattern identity");
       throw origin === null ? error : originFailure(error);
     }
-    // Only an origin says when what it serves was released; a restore
-    // adopts retained source, which no deployment is serving.
-    const releasedAt = origin === null
-      ? undefined
-      : await advertisedSystemRelease(
-        this.#pieces.runtime,
-        this.#pieces.getSpace(),
-        origin,
-        candidateRef.identity,
-      );
+    // Only an origin says when what it serves was released, and how many
+    // pattern moves it knows; a restore adopts retained source, which no
+    // deployment is serving.
+    const offer = origin === null ? undefined : await advertisedSystemOffer(
+      this.#pieces.runtime,
+      this.#pieces.getSpace(),
+      origin,
+      candidateRef.identity,
+    );
+    // A move count that does not read, beside the program's files or beside
+    // the identity, is the origin's failure, as an origin that cannot be
+    // reached is.
+    const unreadableMoves = sourceMoves.unreadableMoves ?? offer?.unreadable;
+    if (unreadableMoves !== undefined) {
+      if (action.kind === "adopt") {
+        await this.#recordReconciliation(expected, origin!, {
+          outcome: "unreachable",
+          detail: unreadableMoves,
+        });
+      }
+      throw new PieceOriginError(unreadableMoves);
+    }
+    const releasedAt = offer?.releasedAt;
     if (
       action.kind === "adopt" &&
       candidateRef.identity === previousRef.identity &&
@@ -5027,6 +5047,35 @@ export class PieceController<T = unknown> {
           : { confirmed: { identity: candidateRef.identity, releasedAt } }),
       });
       return { status: "current" };
+    }
+    // A runtime whose table of moved pattern keys holds fewer moves than the
+    // origin's cannot match a module of the release to the one it succeeds
+    // across a move it lacks, and a module it leaves unmatched loses its
+    // predecessor's authority for good (`PATTERN_KEY_MOVE_COUNT`). The
+    // origin's count is the most it stated, beside the program's files or
+    // beside the identity: a later answer about the program, from a host
+    // that failed or was rolled back, cannot lower the count of the
+    // deployment that served it. Only a change of identity records
+    // succession.
+    const statedMoves = Math.max(
+      sourceMoves.moves ?? 0,
+      offer?.moves ?? 0,
+    );
+    if (
+      candidateRef.identity !== previousRef.identity &&
+      statedMoves > PATTERN_KEY_MOVE_COUNT
+    ) {
+      const detail = `the origin knows ${statedMoves} pattern moves and ` +
+        `this runtime ${PATTERN_KEY_MOVE_COUNT}; a runtime that knows them ` +
+        "has to adopt its release";
+      if (action.kind === "adopt") {
+        await this.#recordReconciliation(expected, origin!, {
+          outcome: "unapplied",
+          offered: candidateRef,
+          detail,
+        });
+      }
+      throw new PieceOriginError(detail);
     }
     const prepared: PreparedPieceSourceChange = {
       action,
