@@ -23,8 +23,10 @@ the callback. This plan is that fix, for both ways a navigation is enacted:
 - **In process.** With server execution off, and in its optimistic client
   half, the worker enacts a navigation through `navigateCallback` in a
   post-commit flush (`legacyNavigate`, `optimisticNavigate`).
-- **From a served intent.** Server execution is on by default
-  (`SERVER_EXECUTION_DEFAULT_ENABLED`). The served run writes a navigate
+- **From a served intent.** Server execution is on by default in deployed
+  topologies (`SERVER_EXECUTION_DEFAULT_ENABLED`, read by the
+  `productionServer` and `remoteClient` presets and the browser shell); a
+  bare `Runtime` and the test and `localDev` presets stay off. The served run writes a navigate
   intent to the session's effects instance, and the client's effects channel
   enacts it (`effects-channel.ts`). An intent enacts there instead of in
   process whenever the click cascades through a second handler (the
@@ -118,17 +120,21 @@ changes its input. That navigation is not a consequence of A's click, so it
 carries no token and goes to the owner.
 
 `NavigateCallback` becomes
-`(target: Cell, origin: { raisedBy?: RaisingToken; rootEventId?: string }) => void`.
+`(target: Cell, origin: { raisedBy?: RaisingToken; rootEvent?: RootEventRef }) => void`.
 `legacyNavigate` and `optimisticNavigate` pass the action's token as
-`raisedBy`. The effects channel passes `rootEventId` for a served intent
+`raisedBy`. The effects channel passes `rootEvent` for a served intent
 (§3). Callbacks that ignore the second argument keep working.
 
-### 3. Served intents: the root event id
+### 3. Served intents: the root event
 
 A served intent is written to shared storage, where an in-process token
-cannot go, so the intent carries plain data instead: the **root event id**.
-This is the `eventId` of the client-fired event at the root of the cascade
-that produced the navigation.
+cannot go, so the intent carries plain data instead: the **root event**.
+This names the client-fired event at the root of the cascade that produced
+the navigation. An `eventId` is unique only among one stream's entries
+(`events.md` §4), so the root event is the pair of the stream's address
+(space and document) and the `eventId`, a `RootEventRef`, and the worker's
+table is keyed by that pair. Two streams that hold equal ids cannot
+overwrite each other's entry.
 
 Being accepted into a serving wave does not make an intent final: settlement
 can still withdraw it. The worker's record for the root event therefore has
@@ -137,24 +143,25 @@ is accepted (open question 1).
 
 - **Minting it.** Under server execution every client-fired root event
   already has a durable `eventId`, minted by the client's runtime when it
-  appends the event (`cell.ts`). The worker records `root event id → client`
-  for each one it appends on a client's behalf, from the token on that send.
+  appends the event (`cell.ts`). The worker records `(stream, eventId) →
+  client` for each one it appends on a client's behalf, from the token on
+  that send.
 - **Inheriting it.** A cascade already inherits its root actor
   (`firedAt.user`, `firedAt.session`) hop by hop (`events.md` §2). The root
-  event id is inherited with it: a served hop's run context carries the root
-  event id of the event it is handling, and an event it emits carries the
-  same one.
+  event is inherited with it: a served hop's run context carries the root
+  event of the event it is handling, and an event it emits carries the same
+  one.
 - **Writing it.** `servedNavigate` writes it into the intent entry as
-  `rootEventId`. This is an added optional field, and a client that does not
+  `rootEvent`. This is an added optional field, and a client that does not
   know it ignores it.
-- **Enacting it.** The effects channel passes `{ rootEventId }` in the
+- **Enacting it.** The effects channel passes `{ rootEvent }` in the
   callback's origin. The worker's callback looks it up and routes by the
-  rule above. The table maps the id to the client's token, so an id whose
-  client has departed resolves to a departed entry and is dropped. Only an
-  id it has no record of goes to the owner.
+  rule above. The table maps the pair to the client's token, so a root event
+  whose client has departed resolves to a departed entry and is dropped.
+  Only a root event it has no record of goes to the owner.
 
 The intent is only enacted by a client of the same session, and every
-document attached to one worker is that session, so the id reveals nothing
+document attached to one worker is that session, so the field reveals nothing
 that session did not mint itself.
 
 This changes the server-execution specification: the intent shape in
@@ -179,18 +186,21 @@ changes in either one.
 A host that today listens only in the owning document has to listen in each
 attached document. That is the host's own change. `host-embedding.md` says it.
 
-## Cases that still go to the owner
+## Cases that still go to the owner, or are refused
 
 These have no raising client. Each one is listed here so that nobody reads it
-as a bug in this plan.
+as a bug in this plan. With server execution off they go to the owner, as
+today. With it on, `navigateTo` needs a firing event's context
+(`builtins.md` §4), so the served arm refuses them and the optimistic arm
+skips them; nothing reaches any document, and this plan does not change
+that.
 
 - A navigation from a reactive `navigateTo` that no handler-result pattern
   holds, such as one driven by a `$value` write or one inside a piece that a
   click created.
 - A navigation from an LLM tool call, which runs outside any handler frame
   (`llm-dialog.ts`).
-- A navigation from a timer or any other sessionless chain. Under server
-  execution these are refused already.
+- A navigation from a timer or any other sessionless chain.
 
 ## Approaches ruled out
 
@@ -204,7 +214,7 @@ as a bug in this plan.
 - **Route by mount.** A mount can be gone while its document is still there.
   Routing by mount drops navigations the document would have taken, and adds
   a field no receiver uses yet.
-- **The root event id alone, for both paths.** With server execution off, a
+- **The root event alone, for both paths.** With server execution off, a
   send mints no durable event id. The in-process token is needed there, and
   the token is also what fills the worker's root-event table.
 
@@ -242,14 +252,14 @@ In `runner`:
 
 ## Stages
 
-- [ ] 1. Specification change for the root event id, with the
+- [ ] 1. Specification change for the root event, with the
       specification's owner.
 - [ ] 2. `RaisingToken`, `StreamSendOptions.raisedBy`, carrying it on the
       queued event at every rebuild site, and inheriting it through the
       frame, with the runner tests.
 - [ ] 3. Capturing it onto handler-result builtins only, and the callback's
       second argument.
-- [ ] 4. Inheriting the root event id along the served cascade, the intent
+- [ ] 4. Inheriting the root event along the served cascade, the intent
       field, and passing it through the effects channel.
 - [ ] 5. The processor's token map and root-event table, given to the
       reconciler, `handleCellSend` and `handleCellSendReviewed`, and the
