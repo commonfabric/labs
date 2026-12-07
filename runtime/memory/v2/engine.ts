@@ -10681,11 +10681,15 @@ LIMIT :revisions
 `;
 
 /**
- * The bytes of patch data of the revisions {@link revisionsTouchedSince} is
- * asked about, read once their count is within its bound.
+ * The size of each patch of the revisions {@link revisionsTouchedSince} is
+ * asked about, read once their count is within its bound: the byte length of
+ * a patch held as text, and the id of the value object that holds any other.
  */
-const SELECT_REVISIONS_TOUCHED_BYTES = `
-SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS bytes
+const SELECT_REVISIONS_TOUCHED_PATCH_SIZES = `
+SELECT
+  CASE WHEN typeof(data) = 'integer' THEN data END AS vid,
+  CASE WHEN typeof(data) = 'integer' THEN 0
+    ELSE COALESCE(length(CAST(data AS BLOB)), 0) END AS bytes
 FROM revision
 WHERE branch = :branch
   AND id = :id
@@ -10694,6 +10698,24 @@ WHERE branch = :branch
   AND seq <= :through_seq
   AND op = 'patch'
 `;
+
+/**
+ * Helper for {@link revisionsTouchedSince}, which returns the bytes of patch
+ * data one row of `SELECT_REVISIONS_TOUCHED_PATCH_SIZES` stands for. A value
+ * object the store does not hold counts as none: reading its revision's
+ * operations fails in turn, and that function reports the revision.
+ */
+const touchedPatchBytes = (
+  engine: Engine,
+  size: { vid: number | null; bytes: number },
+): number => {
+  if (size.vid === null) return size.bytes;
+  try {
+    return engine.values.rowByteLength(size.vid);
+  } catch {
+    return 0;
+  }
+};
 
 /** The revisions {@link revisionsTouchedSince} reads, newest first. */
 const SELECT_REVISIONS_TOUCHED = `
@@ -10759,9 +10781,14 @@ export const revisionsTouchedSince = (
   if (seqs.length > options.limit.revisions) {
     return { whole: true, seq: newest, reason: "revisions" };
   }
-  const { bytes } = engine.prepare(SELECT_REVISIONS_TOUCHED_BYTES).get(
-    params,
-  ) as { bytes: number };
+  let bytes = 0;
+  for (
+    const size of engine.prepare(SELECT_REVISIONS_TOUCHED_PATCH_SIZES).all(
+      params,
+    ) as Array<{ vid: number | null; bytes: number }>
+  ) {
+    bytes += touchedPatchBytes(engine, size);
+  }
   if (bytes > options.limit.bytes) {
     return { whole: true, seq: newest, reason: "revisions" };
   }

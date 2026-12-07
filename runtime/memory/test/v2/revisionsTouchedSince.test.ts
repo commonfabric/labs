@@ -176,6 +176,49 @@ describe("revisionsTouchedSince()", () => {
     ).toEqual({ whole: true, seq: newest, reason: "revisions" });
   });
 
+  it("reads a patch the store holds as a value object, and counts its whole size against the bound on bytes", () => {
+    const created = commit({
+      op: "set",
+      id: "of:doc",
+      value: { value: { a: "" } },
+    });
+    const replaced = patch({
+      op: "replace",
+      path: "/value/a",
+      value: "x".repeat(512),
+    });
+    expect(
+      engine.database.prepare(
+        `SELECT typeof(data) AS stored FROM revision WHERE seq = ?`,
+      ).all<{ stored: string }>(replaced),
+    ).toEqual([{ stored: "integer" }]);
+
+    expect(paths(created).newestMatching(["value", "a"], false)).toBe(
+      replaced,
+    );
+    expect(
+      revisionsTouchedSince(engine, {
+        id: "of:doc",
+        scopeKey: "space",
+        afterSeq: created,
+        limit: { revisions: LIMIT.revisions, bytes: 256 },
+      }),
+    ).toEqual({ whole: true, seq: replaced, reason: "revisions" });
+  });
+
+  it("returns that every path was touched by a revision that names a value object the store does not hold", () => {
+    const created = commit({ op: "set", id: "of:doc", value: { value: 0 } });
+    const dangling = patch({ op: "replace", path: "/value", value: 1 });
+    engine.prepare(`UPDATE revision SET data = 4000000000 WHERE seq = :seq`)
+      .run({ seq: dangling });
+
+    expect(touched(created)).toEqual({
+      whole: true,
+      seq: dangling,
+      reason: "unreadable",
+    });
+  });
+
   it("returns that every path was touched by a revision whose operations it cannot read, or of a kind it does not read", () => {
     const created = commit({ op: "set", id: "of:doc", value: { value: 0 } });
     const undecodable = patch({ op: "replace", path: "/value", value: 1 });
