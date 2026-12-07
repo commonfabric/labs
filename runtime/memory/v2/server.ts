@@ -5534,12 +5534,12 @@ export class Server {
    * transaction, which decides `commit`, writing a deletion tombstone to
    * `space`'s ACL document, against INV-15: `null` to admit it, or the
    * refusal. After INV-12's shape clauses, it is refused unless its deletion
-   * tombstone names `committer` and nothing else, the space is not a Home
-   * (its stored list granting its own DID OWNER while it declares no kind),
-   * and the stored list is valid with one entry, at OWNER, naming
-   * `committer` or the principal its capability resolves to through a proof
-   * chain. A service DID's implicit OWNER does not count: the stored list
-   * has to name the principal.
+   * tombstone names `committer` and nothing else, the committer of a Home
+   * (a space whose stored list grants its own DID OWNER while it declares no
+   * kind) is the Home's own DID acting as itself, and the stored list is
+   * valid with one entry, at OWNER, naming `committer` or the principal its
+   * capability resolves to through a proof chain. A service DID's implicit
+   * OWNER does not count: the stored list has to name the principal.
    */
   #deletionCommitRefusal(
     engine: Engine.Engine,
@@ -5561,8 +5561,11 @@ export class Server {
           "else",
       );
     }
-    if (this.#isHome(engine, space)) {
-      return toError("AuthorizationError", "A Home space cannot be deleted");
+    if (this.#isHome(engine, space) && committer.principal !== space) {
+      return toError(
+        "AuthorizationError",
+        "A Home space is deleted only by its own identity",
+      );
     }
     const state = this.#aclState(engine, space);
     const entries = state.kind === "valid" ? Object.entries(state.acl) : [];

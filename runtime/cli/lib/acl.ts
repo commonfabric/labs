@@ -154,14 +154,17 @@ export async function leaveAcl(
 /**
  * Deletes the space `config` names, as the identity it names, which has to be
  * the space's sole member: the one principal its access list names, at
- * OWNER. Deletion ends the space for everyone and for good (INV-15), so it
- * runs only when `confirm` is the space's own DID, which a mistyped space
- * name never resolves to. The memory server decides it again, and revokes
- * every session on the space, this connection's included.
+ * OWNER, or, for a space that owns itself, the space, which the identity acts
+ * for through a delegation chain it holds. Deletion ends the space for
+ * everyone and for good (INV-15), so it runs only when `confirm` is the
+ * space's own DID, which a mistyped space name never resolves to. The memory
+ * server decides it again, and revokes every session on the space, this
+ * connection's included.
  *
- * @throws Error when `confirm` is not the space's DID, when the space has no
- *   access list, when the list names anyone besides the identity (each named,
- *   with what removes it), or when the memory server refuses the deletion.
+ * @throws Error when `confirm` is not the space's DID, when the space is the
+ *   identity's Home space, when the space has no access list, when the list
+ *   names anyone besides the identity (each named, with what removes it), or
+ *   when the memory server refuses the deletion.
  */
 export async function deleteSpace(
   config: SpaceConfig,
@@ -175,6 +178,14 @@ export async function deleteSpace(
         throw new Error(
           `--confirm ${confirm} is not the DID of the space ${config.space}, ` +
             `which is ${space}; nothing was deleted.`,
+        );
+      }
+      if (space === me) {
+        throw new Error(
+          `${space} is the identity's Home space, which records the spaces ` +
+            `the identity owns. \`${
+              cliText("cf id retire")
+            }\` deletes it after them; nothing was deleted.`,
         );
       }
       await acl.get();

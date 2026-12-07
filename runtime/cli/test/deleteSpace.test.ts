@@ -41,6 +41,50 @@ describe("deleteSpace()", () => {
     await storageManager.close();
   });
 
+  it("refuses the identity's Home space, naming `cf id retire`", async () => {
+    const me = await Identity.fromPassphrase("cli delete-space tests");
+    const home = me.did();
+    const homePieces = new PiecesController(
+      createSession({ identity: me, spaceDid: home }),
+      runtime,
+    );
+
+    await expect(
+      deleteSpace(
+        { apiUrl: "https://toolshed.test", space: home, identity: "/k" },
+        home,
+        { loadPieces: () => Promise.resolve(homePieces) },
+      ),
+    ).rejects.toThrow(
+      `${home} is the identity's Home space, which records the spaces the ` +
+        "identity owns. `cf id retire` deletes it after them; nothing was " +
+        "deleted.",
+    );
+  });
+
+  it("deletes a space that owns itself through the delegation its key issued to the identity", async () => {
+    const { space: profile } = await runtime.createSelfOwnedSpace({
+      spaceKind: "profile",
+    });
+    const me = await Identity.fromPassphrase("cli delete-space tests");
+    const profilePieces = new PiecesController(
+      createSession({ identity: me, spaceDid: profile }),
+      runtime,
+    );
+
+    await captureStderr(() =>
+      deleteSpace(
+        { apiUrl: "https://toolshed.test", space: profile, identity: "/k" },
+        profile,
+        { loadPieces: () => Promise.resolve(profilePieces) },
+      )
+    );
+
+    expect(await new ACLManager(runtime, profile).getStored()).toEqual({
+      deleted: { by: me.did() },
+    });
+  });
+
   it("throws the deletion's own failure, naming no write, for a space with no access list", async () => {
     let failure: unknown;
     const stderr = await captureStderr(async () => {

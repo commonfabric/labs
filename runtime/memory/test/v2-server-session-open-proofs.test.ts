@@ -661,7 +661,7 @@ describe("v2-server-session-open-proofs", () => {
       }
     });
 
-    it("refuses the deletion through a chain of a self-owned space that declares no kind, a Home", async () => {
+    it("refuses the deletion through a chain of a self-owned space that declares no kind, a Home, which only its own identity deletes", async () => {
       const server = createServer("memory://proofs-delete-home", {
         mode: "enforce",
         delegations: true,
@@ -683,8 +683,12 @@ describe("v2-server-session-open-proofs", () => {
           )).error,
         ).toEqual({
           name: "AuthorizationError",
-          message: "A Home space cannot be deleted",
+          message: "A Home space is deleted only by its own identity",
         });
+        expect(
+          (await server.readDocument(space.did(), `of:${space.did()}`))
+            ?.value,
+        ).toEqual({ [space.did()]: "OWNER" });
       } finally {
         await server.close();
       }

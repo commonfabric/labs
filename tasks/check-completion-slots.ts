@@ -240,6 +240,11 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "space delete:confirm",
     "the space's DID, typed out on purpose: offering one would undo the check",
   ],
+  [
+    "id retire:confirm",
+    "the identity's DID, typed out on purpose: offering one would undo the " +
+    "check",
+  ],
   ["limit", "a row count"],
   ["depth", "a graph depth"],
   ["seq", "a revision sequence number"],
