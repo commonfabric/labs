@@ -1,4 +1,5 @@
 import type { JSONSchema } from "@commonfabric/api";
+import type { CfcSandboxResult, IFCLabel } from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { HarnessToolContext } from "./types.ts";
@@ -9,6 +10,7 @@ export const STRUCTURED_FILE_TOOL_ERROR_CODES = [
   "not_a_file",
   "permission_denied",
   "path_outside_workspace",
+  "withheld",
   "unknown",
 ] as const;
 
@@ -29,6 +31,15 @@ export interface StructuredFileToolErrorOutput {
   path: string;
   ok: false;
   error: StructuredFileToolError;
+
+  /**
+   * The confidentiality of the sandboxed outcome this error reports, which
+   * the run's model context takes on with it.
+   */
+  outcomeLabel?: IFCLabel;
+
+  /** The sandbox's own result behind a withheld outcome, for a reader of the run. */
+  cfcResult?: CfcSandboxResult;
 }
 
 export const structuredFileToolErrorSchema = {
@@ -58,6 +69,8 @@ export const structuredFileToolErrorOutputSchema = {
     path: { type: "string" },
     ok: { type: "boolean", const: false },
     error: structuredFileToolErrorSchema,
+    outcomeLabel: { type: "object" },
+    cfcResult: { type: "object" },
   },
   required: ["outputId", "path", "ok", "error"],
   additionalProperties: false,
@@ -92,6 +105,8 @@ const messageForFileToolError = (
       return `permission denied: ${path}`;
     case "path_outside_workspace":
       return `path outside workspace: ${path}`;
+    case "withheld":
+      return `outcome withheld for ${path}`;
     case "unknown":
       return detail !== undefined && detail !== ""
         ? `file tool failed for ${path}: ${detail}`
@@ -108,6 +123,8 @@ export const createStructuredFileToolErrorOutput = (
     code: StructuredFileToolErrorCode;
     detail?: string;
     exitCode?: number;
+    outcomeLabel?: IFCLabel;
+    cfcResult?: CfcSandboxResult;
   },
 ): StructuredFileToolErrorOutput => ({
   outputId: options.outputId ?? context.nextOutputId(toolId),
@@ -127,16 +144,22 @@ export const createStructuredFileToolErrorOutput = (
       : {}),
     ...(options.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
   },
+  ...(options.outcomeLabel !== undefined
+    ? { outcomeLabel: options.outcomeLabel }
+    : {}),
+  ...(options.cfcResult !== undefined ? { cfcResult: options.cfcResult } : {}),
 });
 
 export const detailFromShellFailure = (
-  result: { stdout: string; stderr: string; exitCode: number },
+  result: { stdout: string; stderr: string; exitCode: number | null },
 ): string =>
   result.stderr.trim() || result.stdout.trim() ||
-  `shell exited with code ${result.exitCode}`;
+  (result.exitCode === null
+    ? "shell ended without an exit status"
+    : `shell exited with code ${result.exitCode}`);
 
 export const classifyFileToolShellFailure = (
-  result: { stdout: string; stderr: string; exitCode: number },
+  result: { stdout: string; stderr: string; exitCode: number | null },
 ): StructuredFileToolErrorCode => {
   const combined = `${result.stderr}\n${result.stdout}`.toLowerCase();
   if (

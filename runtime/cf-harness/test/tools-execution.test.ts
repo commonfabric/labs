@@ -2413,15 +2413,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
     throw new Error("expected successful edit_file output");
   }
   assertEquals(output.outputId, "run-1:edit_file:1");
-  assertEquals(output.cfcResult?.stdout.label, {
-    confidentiality: ["did:key:file-secret", "did:key:verified-file"],
-  });
-  assertEquals(output.cfcResult?.stdout.policy, "observed");
-  if (output.cfcResult?.stdout.policy !== "observed") {
-    throw new Error("expected observed CFC stdout");
-  }
+  expect(output.outcomeLabel?.confidentiality).toEqual(
+    expect.arrayContaining(["did:key:file-secret", "did:key:verified-file"]),
+  );
   assertEquals(
-    output.cfcResult.stdout.segments.map((segment) => segment.text).join(""),
+    output.diff,
     [
       "--- /workspace/notes/secret.txt",
       "+++ /workspace/notes/secret.txt",
@@ -2443,36 +2439,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
         },
         {
           path: ["stdin"],
-          label: { confidentiality: ["did:key:file-secret"] },
+          label: { confidentiality: ["did:key:file-secret", "public"] },
         },
       ],
     },
   );
-});
-
-test("edit_file omits CFC result when either internal read is unmediated", async () => {
-  const original = "alpha\nbeta\n";
-  const edited = "alpha\nBETA\n";
-  const sandbox = new FakeSandboxRuntime([
-    { stdout: original, stderr: "", exitCode: 0 },
-    { stdout: "", stderr: "", exitCode: 0 },
-    {
-      stdout: edited,
-      stderr: "",
-      exitCode: 0,
-      cfcResult: observedCfcResult(edited),
-    },
-  ]);
-
-  const output = await editFileTool.invoke(createContext(sandbox), {
-    path: "notes/secret.txt",
-    edits: [{ oldText: "beta\n", newText: "BETA\n" }],
-  });
-
-  if ("ok" in output) {
-    throw new Error("expected successful edit_file output");
-  }
-  assertEquals("cfcResult" in output, false);
 });
 
 test("edit_file returns separate hunks for distant edits", async () => {
@@ -2990,7 +2961,7 @@ test("view_image tool shows a frame whose caveat only the run's observation poli
   ]);
   expect(withheld).toMatchObject({
     ok: false,
-    error: { code: "permission_denied" },
+    error: { code: "withheld" },
   });
 });
 

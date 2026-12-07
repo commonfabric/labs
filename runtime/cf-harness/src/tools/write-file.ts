@@ -1,13 +1,12 @@
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import type { CfcLabelView } from "@commonfabric/runner/cfc";
+import type { CfcLabelView, IFCLabel } from "@commonfabric/runner/cfc";
+import { isObjectOrArray } from "@commonfabric/js-values/types";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 import {
-  classifyFileToolShellFailure,
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
-  detailFromShellFailure,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
 } from "./file-errors.ts";
@@ -15,6 +14,10 @@ import {
   isResolvedPathInsideArtifactRoot,
   RESERVED_ARTIFACT_PATH_DETAIL,
 } from "./reserved-artifacts.ts";
+import {
+  createSandboxStepErrorOutput,
+  releasedExitStatus,
+} from "./sandbox-exit-status.ts";
 
 export type WriteFileMode = "replace" | "append";
 
@@ -32,6 +35,12 @@ export interface WriteFileToolSuccessOutput {
   outputId: string;
   path: string;
   mode: WriteFileMode;
+
+  /**
+   * The confidentiality of the write's success, which the run's model
+   * context takes on with it.
+   */
+  outcomeLabel?: IFCLabel;
 }
 
 export type WriteFileToolOutput =
@@ -42,6 +51,15 @@ export const WRITE_FILE_MODES: readonly WriteFileMode[] = [
   "replace",
   "append",
 ];
+
+export const isWriteFileToolSuccessOutput = (
+  output: unknown,
+): output is WriteFileToolSuccessOutput =>
+  isObjectOrArray(output) &&
+  "outputId" in output &&
+  typeof output.outputId === "string" &&
+  "mode" in output &&
+  WRITE_FILE_MODES.some((mode) => mode === output.mode);
 
 export const writeFileToolDescriptor: HarnessToolDescriptor = {
   toolId: "write_file",
@@ -71,6 +89,7 @@ export const writeFileToolDescriptor: HarnessToolDescriptor = {
         outputId: { type: "string" },
         path: { type: "string" },
         mode: { type: "string", enum: [...WRITE_FILE_MODES] },
+        outcomeLabel: { type: "object" },
       },
       required: ["outputId", "path", "mode"],
       additionalProperties: false,
@@ -155,19 +174,21 @@ export const writeFileTool: HarnessToolDefinition<
         cfcInputLabelPaths: [["args"], ["stdin"]],
       }),
     });
-    if (result.exitCode !== 0) {
-      return createStructuredFileToolErrorOutput(context, "write_file", {
+    const status = releasedExitStatus(context, result);
+    if (status === undefined || status.exitCode !== 0) {
+      return createSandboxStepErrorOutput(context, "write_file", {
         outputId,
         path: resolvedPath,
-        code: classifyFileToolShellFailure(result),
-        detail: detailFromShellFailure(result),
-        exitCode: result.exitCode,
+        result,
+        status,
+        outcomeLabel: status?.label,
       });
     }
     return {
       outputId,
       path: resolvedPath,
       mode,
+      ...(status.label !== undefined ? { outcomeLabel: status.label } : {}),
     };
   },
 };

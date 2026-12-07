@@ -1,6 +1,4 @@
 import type { IFCLabel } from "@commonfabric/runner/cfc";
-import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
-import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import type { JSONSchema } from "@commonfabric/api";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -15,6 +13,7 @@ import {
   classifyFileToolShellFailure,
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
+  type StructuredFileToolErrorCode,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
 } from "./file-errors.ts";
@@ -22,6 +21,7 @@ import {
   isResolvedPathInsideArtifactRoot,
   RESERVED_ARTIFACT_PATH_DETAIL,
 } from "./reserved-artifacts.ts";
+import { releasedExitStatus } from "./sandbox-exit-status.ts";
 
 export interface ViewImageToolInput {
   path: string;
@@ -169,73 +169,46 @@ export const viewImageTool: HarnessToolDefinition<
         cfcModelContextInputLabelPaths: [["args"]],
       }),
     });
-    const withheld = () =>
-      createStructuredFileToolErrorOutput(context, "view_image", {
-        path: resolvedPath,
-        code: "permission_denied",
-        detail: "The sandbox did not release a complete image for this run.",
-      });
-    let observedBase64: string | undefined;
-    let sourceLabel: IFCLabel | undefined;
-    if (result.cfcResult !== undefined) {
-      const { stdout, exitCode } = result.cfcResult;
-      if (
-        stdout.policy !== "observed" || stdout.truncated ||
-        exitCode.policy !== "observed" || exitCode.value === null
-      ) return withheld();
-      // Keep the stream's integrity evidence with its pixels. Confidentiality
-      // also covers the status and every segment used to assemble the frame.
-      sourceLabel = {
-        ...stdout.label,
-        ...mergeConfidentialityOnlyLabels([
-          stdout.label,
-          exitCode.label,
-          ...stdout.segments.map((segment) => segment.label),
-        ]),
-      };
-      // The run's observation policy admits the caveat kinds it lists beside
-      // the ceiling; the frame keeps them on `sourceLabel`.
-      if (
-        !cfcObservationFitsBound(
-          sourceLabel.confidentiality ?? [],
-          context.cfcReadMaxConfidentiality,
-          context,
-        )
-      ) return withheld();
-      if (exitCode.value !== 0) {
-        if (sourceLabel.confidentiality?.length) return withheld();
-        return createStructuredFileToolErrorOutput(context, "view_image", {
-          path: resolvedPath,
-          code: classifyFileToolShellFailure({
-            exitCode: exitCode.value,
-            stdout: "",
-            stderr: "",
-          }),
-        });
-      }
-      observedBase64 = stdout.segments.map((segment) => segment.text).join("")
-        .replace(/[\r\n]/g, "");
-    } else if (
-      context.cfcReadMaxConfidentiality !== undefined ||
-      (context.cfcEnforcementMode !== "disabled" &&
-        context.cfcEnforcementMode !== "observe")
-    ) {
-      return withheld();
-    } else if (result.exitCode !== 0) {
+    const status = releasedExitStatus(context, result, { stdout: true });
+    if (status === undefined) {
+      // Keeps the raw exit status and the sandbox's CFC result for a reader
+      // of the run.
       return createStructuredFileToolErrorOutput(context, "view_image", {
         path: resolvedPath,
-        code: classifyFileToolShellFailure({
-          exitCode: result.exitCode,
-          stdout: "",
-          stderr: result.stderr,
-        }),
+        code: "withheld",
+        detail: "The sandbox did not release a complete image for this run.",
+        exitCode: result.exitCode,
+        cfcResult: result.cfcResult,
       });
-    } else {
-      // The bytes the sandbox read, not a second read on the host: that one
-      // would follow links, and a session could swap the image for a link to
-      // a name a mount hides in between.
-      observedBase64 = result.stdout.replace(/[\r\n]/g, "");
     }
+    const failure = (code: StructuredFileToolErrorCode, detail?: string) =>
+      createStructuredFileToolErrorOutput(context, "view_image", {
+        path: resolvedPath,
+        code,
+        detail,
+        outcomeLabel: status.label,
+      });
+    if (status.exitCode !== 0) {
+      return failure(
+        classifyFileToolShellFailure({
+          exitCode: status.exitCode,
+          stderr: status.stderr,
+          stdout: "",
+        }),
+      );
+    }
+    if (status.stdoutTruncated) {
+      return failure("unknown", "The sandbox released only part of the image.");
+    }
+    // The bytes the sandbox read, not a second read on the host: that one
+    // would follow links, and a session could swap the image for a link to a
+    // name a mount hides in between.
+    const observedBase64 = status.stdout.replace(/[\r\n]/g, "");
+    // Keep the stream's integrity evidence with its pixels. Confidentiality
+    // also covers the status and every segment used to assemble the frame.
+    const sourceLabel: IFCLabel | undefined = result.cfcResult === undefined
+      ? undefined
+      : { ...result.cfcResult.stdout.label, ...status.label };
     try {
       const imageAttachment = await createHarnessImageAttachment({
         workspaceHostPath: hostRootPath,
@@ -256,18 +229,16 @@ export const viewImageTool: HarnessToolDefinition<
     } catch (error) {
       const detail = describeFailure(error);
       if (sourceLabel !== undefined) {
-        if (sourceLabel.confidentiality?.length) return withheld();
+        // Other failures may quote the released bytes, so they say nothing.
         const problem = [
           "path is empty",
           "path is too large",
           "not a supported image type",
         ].find((reason) => detail.includes(reason));
-        if (problem === undefined) return withheld();
-        return createStructuredFileToolErrorOutput(context, "view_image", {
-          path: resolvedPath,
-          code: "unknown",
-          detail: problem,
-        });
+        return failure(
+          "unknown",
+          problem ?? "The image could not be prepared.",
+        );
       }
       return createStructuredFileToolErrorOutput(context, "view_image", {
         path: resolvedPath,

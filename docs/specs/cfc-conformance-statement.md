@@ -1375,7 +1375,11 @@ the pinned text does not hold the ruling. The implementation follows it
   workspace through the sandbox, with the same caveats as the label of the
   bytes written and of the file's name, and the run's model-context label on
   both (WF2). The sandbox keeps those labels only where it runs under a CFC
-  policy.
+  policy. Whether the save succeeded reaches the model only where the sandbox
+  released the write's exit status (§18.2.4), and enters the run's model
+  context under that status's label; otherwise the result is `withheld`, which
+  still carries the caveats, since it tells the model the page served a
+  picture.
 - The run writes the URL-fetch `ExternalIngest` (WF3) and the
   `NetworkProvenance` of the address that answered last, with the file's label
   joined to all its model had read, to the record a host asks for with

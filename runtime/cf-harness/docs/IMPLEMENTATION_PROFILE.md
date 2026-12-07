@@ -190,6 +190,31 @@ dependency readiness.
   the full artifact's JSON pointer without copying the withheld value. The
   console may join those records for retrospective display; resume and replay
   continue to read only the model-facing transcript.
+- Sandboxed steps: `write_file`, `edit_file`, `view_image`, and a `web_fetch`
+  call that saves a picture decide what the model sees from what the sandbox
+  released (`src/tools/sandbox-exit-status.ts`), not from the raw result, as CFC
+  §18.2.4 and AH-CFC-6 require. Under a CFC result, a step's exit status is
+  released only where the sandbox observed it under a label the run's read
+  ceiling and observation policy admit; a step the sandbox observed ending with
+  no exit status is a released failure. Where the tool goes on to use what a
+  successful step printed, as `edit_file`'s reads and `view_image`'s read do,
+  that output must be observed on the same terms too, and the tool works on the
+  text the sandbox released; where the sandbox released only the start of it,
+  the tool reports a failure that says so. A failure's error output is released
+  only where the sandbox observed it too, the joined label still fits, and the
+  tool shows it. With no CFC result, the raw exit status is released only to a
+  run in `disabled` or `observe` mode with no read ceiling. A result that
+  reveals an outcome, success or failure, carries the label of everything that
+  outcome depends on as `outcomeLabel`; the prompt loop adds that label to the
+  run's model context (AH-CFC-7) and keeps the field out of the model-facing
+  output. Where a step's outcome was not released, the tool runs no later step
+  and returns a `withheld` result. That result keeps the raw exit status and the
+  sandbox's CFC result in its tool-output artifact, and carries the label of
+  whatever the model can infer from being told it, such as an earlier step's
+  outcome or a web page's caveats. The prompt loop shows it to the model as a
+  typed denial whose handle names that artifact, and records a denied policy
+  event (§18.2.4.2, AH-CFC-11); it never reads as a failure, and the run's
+  failure records do not count it as one.
 
 ## Parent and child surfaces
 

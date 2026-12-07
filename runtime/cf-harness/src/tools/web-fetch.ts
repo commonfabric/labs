@@ -6,7 +6,7 @@ import type {
   CfcNetworkProvenanceAtom,
   CfcUrlFetchExternalIngestAtom,
 } from "@commonfabric/api/cfc";
-import type { IFCLabel } from "@commonfabric/runner/cfc";
+import type { CfcSandboxResult, IFCLabel } from "@commonfabric/runner/cfc";
 import {
   webFetchCaveatLabel,
   webFetchPictureIngest,
@@ -21,6 +21,7 @@ import {
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
 import type { ToolOutputId } from "../contracts/tool-result.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
+import { releasedExitStatus } from "./sandbox-exit-status.ts";
 import {
   interfaceNetworks,
   isOpenInternetAddress,
@@ -95,6 +96,12 @@ export interface WebFetchToolFileOutput {
   path: string;
   redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
+
+  /**
+   * The confidentiality of the write's success, which the run's model
+   * context takes on with it.
+   */
+  outcomeLabel?: IFCLabel;
 }
 
 /**
@@ -127,6 +134,7 @@ export type WebFetchErrorCode =
   | "not_admitted"
   | "too_large"
   | "write_failed"
+  | "withheld"
   | "fetch_failed"
   | "timeout";
 
@@ -141,6 +149,18 @@ export interface WebFetchToolErrorOutput {
   contentType?: string;
   redirects?: readonly WebFetchRedirect[];
   fetchedAt: string;
+
+  /**
+   * The confidentiality of a write's failed or withheld outcome, which the
+   * run's model context takes on with it.
+   */
+  outcomeLabel?: IFCLabel;
+
+  /** The raw exit status behind a withheld write, for a reader of the run. */
+  exitCode?: number;
+
+  /** The sandbox's own result behind a withheld write, likewise. */
+  cfcResult?: CfcSandboxResult;
 }
 
 export type WebFetchToolOutput =
@@ -378,6 +398,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
         path: { type: "string" },
         redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
+        outcomeLabel: { type: "object" },
       },
       required: [
         "type",
@@ -408,6 +429,7 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
             "not_admitted",
             "too_large",
             "write_failed",
+            "withheld",
             "fetch_failed",
             "timeout",
           ],
@@ -418,6 +440,9 @@ export const webFetchToolDescriptor: HarnessToolDescriptor = {
         contentType: { type: "string" },
         redirects: REDIRECTS_SCHEMA,
         fetchedAt: { type: "string" },
+        outcomeLabel: { type: "object" },
+        exitCode: { type: "integer" },
+        cfcResult: { type: "object" },
       },
       required: ["type", "outputId", "url", "code", "message", "fetchedAt"],
       additionalProperties: false,
@@ -686,6 +711,15 @@ export const isWebFetchToolSuccessOutput = (
   isObjectOrArray(output) &&
   "type" in output &&
   output.type === "cf-harness.web-fetch-result" &&
+  "outputId" in output &&
+  typeof output.outputId === "string";
+
+export const isWebFetchToolFileOutput = (
+  output: unknown,
+): output is WebFetchToolFileOutput =>
+  isObjectOrArray(output) &&
+  "type" in output &&
+  output.type === "cf-harness.web-fetch-file" &&
   "outputId" in output &&
   typeof output.outputId === "string";
 
@@ -1679,13 +1713,38 @@ const savePicture = async (
       cfcPromptSlotInputLabelPaths: [["args"]],
     }),
   });
-  if (written.exitCode !== 0) {
-    return error({
-      code: "write_failed",
-      message: "web_fetch could not save the picture",
-    });
+  // The result shows no error output, so none of it is released.
+  const status = releasedExitStatus(context, written, { stderr: false });
+  if (status === undefined) {
+    // That the fetch reached the save says what the page served, so the
+    // withheld result carries the page's caveats.
+    return {
+      ...error({
+        code: "withheld",
+        message:
+          "the sandbox did not release whether web_fetch saved the picture",
+      }),
+      outcomeLabel: label,
+      exitCode: written.exitCode,
+      ...(written.cfcResult !== undefined
+        ? { cfcResult: written.cfcResult }
+        : {}),
+    };
   }
-  return picture;
+  const outcomeLabel = status.label;
+  if (status.exitCode !== 0) {
+    return {
+      ...error({
+        code: "write_failed",
+        message: "web_fetch could not save the picture",
+      }),
+      ...(outcomeLabel !== undefined ? { outcomeLabel } : {}),
+    };
+  }
+  return {
+    ...picture,
+    ...(outcomeLabel !== undefined ? { outcomeLabel } : {}),
+  };
 };
 
 export const webFetchTool = createWebFetchTool();

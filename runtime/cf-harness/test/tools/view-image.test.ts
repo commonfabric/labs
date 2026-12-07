@@ -204,7 +204,7 @@ describe("view-image", () => {
         },
       }]);
       expect(errorOf(await view("pixel.png", { sandbox })).code).toBe(
-        "permission_denied",
+        "withheld",
       );
     }
   });
@@ -218,27 +218,30 @@ describe("view-image", () => {
     });
   });
 
-  it("withholds a labeled read that fails validation, where a public one reports why", async () => {
+  it("reports why a read fails validation, labeled where the read is", async () => {
     await Deno.writeFile(join(workspace, "empty.png"), new Uint8Array());
-    for (
-      const { label, expected } of [
-        { label: {}, expected: { code: "unknown", detail: "path is empty" } },
-        {
-          label: { confidentiality: ["fixture"] },
-          expected: { code: "permission_denied" },
-        },
-      ]
-    ) {
-      const sandbox = new ScriptedSandbox([
-        observedImageRead(new Uint8Array(), label),
-      ]);
-      expect(errorOf(await view("empty.png", { sandbox }))).toMatchObject(
-        expected,
-      );
-    }
+    const FIXTURE = { confidentiality: ["fixture"] };
+
+    const labeled = await view("empty.png", {
+      sandbox: new ScriptedSandbox([
+        observedImageRead(new Uint8Array(), FIXTURE),
+      ]),
+    });
+    expect(labeled).toMatchObject({
+      error: { code: "unknown", detail: "path is empty" },
+      outcomeLabel: FIXTURE,
+    });
+
+    const unlabeled = await view("empty.png", {
+      sandbox: new ScriptedSandbox([observedImageRead(new Uint8Array())]),
+    });
+    expect(unlabeled).toMatchObject({
+      error: { code: "unknown", detail: "path is empty" },
+    });
+    expect(unlabeled).not.toHaveProperty("outcomeLabel");
   });
 
-  it("withholds a public read whose released text is not canonical base64, and attaches the canonical spelling", async () => {
+  it("reports a failure, without its detail, for a public read whose released text is not canonical base64, and attaches the canonical spelling", async () => {
     await Deno.writeFile(join(workspace, "pixel.png"), ONE_PIXEL_PNG);
     const signature = ONE_PIXEL_PNG.subarray(0, 8);
     const read = (text: string) => {
@@ -260,18 +263,21 @@ describe("view-image", () => {
     };
     expect(
       errorOf(await view("pixel.png", { sandbox: read("iVBORw0KGgp=") })),
-    ).toMatchObject({ code: "permission_denied" });
+    ).toMatchObject({
+      code: "unknown",
+      detail: "The image could not be prepared.",
+    });
     expect(await view("pixel.png", { sandbox: read("iVBORw0KGgo=") }))
       .toMatchObject({ bytes: signature.byteLength, mediaType: "image/png" });
   });
 
-  it("reports public file status and withholds a labeled error", async () => {
+  it("reports file status, labeled where the status is", async () => {
     for (
-      const { label, expected } of [
-        { label: {}, expected: "file_not_found" },
+      const { label, outcome } of [
+        { label: {}, outcome: {} },
         {
           label: { confidentiality: ["fixture"] },
-          expected: "permission_denied",
+          outcome: { outcomeLabel: { confidentiality: ["fixture"] } },
         },
       ]
     ) {
@@ -284,9 +290,14 @@ describe("view-image", () => {
           exitCode: { policy: "observed", label, value: 10 },
         },
       }]);
-      expect(errorOf(await view("missing.png", { sandbox })).code).toBe(
-        expected,
-      );
+      const output = await view("missing.png", { sandbox });
+      expect(output).toMatchObject({
+        error: { code: "file_not_found" },
+        ...outcome,
+      });
+      if (!("outcomeLabel" in outcome)) {
+        expect(output).not.toHaveProperty("outcomeLabel");
+      }
     }
   });
 
@@ -307,7 +318,7 @@ describe("view-image", () => {
         cfcEnforcementMode: "enforce-strict",
         cfcReadMaxConfidentiality: [],
       }, { path: "pixel.png" });
-      expect(errorOf(result).code).toBe("permission_denied");
+      expect(errorOf(result).code).toBe("withheld");
     }
   });
 
