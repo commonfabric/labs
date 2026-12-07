@@ -895,8 +895,10 @@ server reached over a websocket, calls `useRealClock()` too. The pump cannot see
 I/O in flight, so a wait on a reply reads as an idle loop, and logical time
 jumps to the earliest pending production timer. While a socket is opening, or
 its `hello` is unanswered, that timer is the transport's bound on a silent
-socket (`MEMORY_SOCKET_SILENCE_MS`), and the jump abandons a socket that was
-about to answer. Over an authenticated
+socket (`MEMORY_SOCKET_SILENCE_MS`), and the jump dials a second socket beside
+one that was about to answer, then abandons both. The silent-backstop guard
+described below fails a suite in which that happens and names this remedy.
+Over an authenticated
 connection that timer is the memory client's lease renewal, 58 minutes out.
 The server reads the same clock and gives a challenge five minutes, so a
 `connection.auth` in flight across the jump answers a challenge that has
@@ -942,7 +944,17 @@ commit's rejection returns after `CONFLICT_READ_REPAIR_TIMEOUT_MS` when the
 caught-up frame its retry is gated on never arrives. A test that trips the
 guard is either withholding that frame — a manual fan-out it never flushed — or
 has found a regression in the caught-up path. Either way the remedy is the
-event, never a wider backstop. `test/silent-backstop-guard.test.ts` holds the
+event, never a wider backstop.
+
+The guard also lists the memory transport's bound on a silent socket,
+`MEMORY_SOCKET_SILENCE_MS` in `src/storage/v2-remote-session.ts`, which logs
+a counted warning as it dials a second socket. A suite that trips it either
+crosses a real socket on the fake clock, and its file needs `useRealClock()`,
+or drives a socket by hand and never opened it or never answered its first
+frame. A transport a test leaves open with such a socket trips the guard in
+whichever suite the clock next advances in, so a test closes its transports.
+A file whose subject is the bound itself, and which fires it by moving the
+clock, calls `expectSilentBackstop()` from the guard's module as it loads. `test/silent-backstop-guard.test.ts` holds the
 guard to this by running a test built to ride the backstop under the package
 preload and expecting the guard to fail it.
 

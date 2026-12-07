@@ -158,9 +158,10 @@ export type MemoryConnectionSizes = {
   socketsOpen: number;
 
   /**
-   * Transports whose socket has yet to open. A transport counted in neither
-   * this nor `socketsOpen` holds no socket: its dial is waiting its turn, or
-   * its client is between reconnect attempts.
+   * Sockets that have yet to open. A transport that dialed a second socket
+   * beside a silent one counts each that is still opening. A transport with
+   * no socket here or in `socketsOpen` holds none: its dial is waiting its
+   * turn, or its client is between reconnect attempts.
    */
   socketsConnecting: number;
 

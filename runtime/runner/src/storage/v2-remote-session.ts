@@ -1021,7 +1021,10 @@ export class WebSocketTransport implements MemoryClient.Transport {
       const error = MemoryClient.connectionError(
         `Memory websocket ${failure} within ${MEMORY_SOCKET_ABANDON_MS} ms`,
       );
-      logger.warn("socket-abandoned", () => [error.message, this.#address.href]);
+      logger.warn(
+        "socket-abandoned",
+        () => [error.message, this.#address.href],
+      );
       dial.reject(error);
       const socket = this.#detachSocket(error);
       this.#closeReceiver(error);

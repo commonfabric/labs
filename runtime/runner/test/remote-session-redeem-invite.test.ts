@@ -25,9 +25,9 @@ import {
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 
 // This file runs on the real clock because it uses real WebSockets.
-// Auto-advance treats a handshake in flight as idle time and jumps past
-// `MEMORY_SOCKET_SILENCE_MS`, so the transport abandons a socket that was
-// about to open. The tests wait on round trips.
+// Auto-advance treats a handshake in flight as idle time and jumps past the
+// transport's bounds on a silent socket, so the transport abandons a socket
+// that was about to open. The tests wait on round trips.
 useRealClock();
 
 const INVITE_HOST = "https://invites.example";
