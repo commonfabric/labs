@@ -584,6 +584,7 @@ export type CfcDisclosureRenderedAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.DisclosureRendered;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly sink: string;
   readonly renderRef: CfcAtom;
   readonly snapshotDigest: string;
@@ -595,6 +596,7 @@ export type CfcDisclosureAcknowledgedAtom = CfcAtomObject & {
   readonly user: string;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly renderRef: CfcAtom;
   readonly snapshotDigest: string;
   readonly sink?: string;
@@ -605,6 +607,7 @@ export type CfcDisclaimerAttachedAtom = CfcAtomObject & {
   readonly sink: string;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly disclaimerDigest: string;
   readonly formatter?: CfcAtom;
 };
@@ -618,6 +621,7 @@ export type CfcCaveatAssessmentAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.CaveatAssessment;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly assessor: CfcAtom;
   readonly evidenceDigest: string;
   readonly result: "supported" | "rejected";
@@ -894,6 +898,7 @@ export const cfcAtom = {
   disclosureRendered(fields: {
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     sink: string;
     renderRef: CfcAtom;
     snapshotDigest: string;
@@ -906,6 +911,7 @@ export const cfcAtom = {
     user: string;
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     renderRef: CfcAtom;
     snapshotDigest: string;
     sink?: string;
@@ -920,6 +926,7 @@ export const cfcAtom = {
     sink: string;
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     disclaimerDigest: string;
     formatter?: CfcAtom;
   }): CfcDisclaimerAttachedAtom {
@@ -929,6 +936,7 @@ export const cfcAtom = {
   caveatAssessment(fields: {
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     assessor: CfcAtom;
     evidenceDigest: string;
     result: "supported" | "rejected";

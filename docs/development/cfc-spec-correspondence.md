@@ -697,10 +697,14 @@ sandbox runs under a CFC policy the file carries those caveats and the run's
 model-context label. The `kind: "url-fetch"` variant of `ExternalIngest` and
 `NetworkProvenance` are declared in `base/api/cfc.ts`; the runtime mints them
 only into the record a host asks for with `--web-fetch-record`, and stores
-them nowhere. One rule of specs#120 is not implemented: §8.10.5's
-requirement that evidence about a web-page source carry a matching
-`valueRef`. The conformance statement's §14 records it, and the departures
-from the pinned text.
+them nowhere. §8.10.5's requirement that evidence about a web-page source
+carry a `valueRef` naming the current value is decided by
+`dropUnboundWebPageEvidence` in `runtime/runner/src/cfc/exchange-eval.ts`,
+which the exchange evaluator applies to the integrity its guards match. It
+refuses more than the pin, which lacks the rule, and carries the same marker
+until the regeneration. §8.10.5 is not a critical section, so the manifest
+takes no row for it. The conformance statement's §14 records the departures
+from the ruling and from the pinned text.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
