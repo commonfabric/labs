@@ -5401,7 +5401,7 @@ describe("v2-server-acl", () => {
         });
       });
 
-      it(`refuses the deletion of a Home, a space whose list grants its own DID OWNER and that declares no kind, in \`${mode}\` mode`, async () => {
+      it(`admits the deletion of a Home, a space whose list grants its own DID OWNER and that declares no kind, by its own identity, in \`${mode}\` mode`, async () => {
         await withSpace(`home-${mode}`, mode, async ({ server, space }) => {
           const alice = await connect(server);
           const opened = await openSession(alice, space, ALICE);
@@ -5414,14 +5414,13 @@ describe("v2-server-acl", () => {
           const home = await connect(server);
           const homeOpened = await openSession(home, space, space);
           expectExists(homeOpened.ok);
-          expect(
+          expectExists(
             (await writeAcl(home, space, homeOpened.ok.sessionId, {
               deleted: { by: space },
-            })).error,
-          ).toEqual({
-            name: "AuthorizationError",
-            message: "A Home space cannot be deleted",
-          });
+            })).ok,
+          );
+          expect((await server.readDocument(space, `of:${space}`))?.value)
+            .toEqual({ deleted: { by: space } });
         });
       });
     }
@@ -5442,6 +5441,67 @@ describe("v2-server-acl", () => {
             name: "AuthorizationError",
             message: `Only the sole member of ${space} may delete it`,
           });
+        },
+      );
+    });
+
+    it("refuses a Home's own identity's deletion while the Home's list names another member", async () => {
+      await withSpace(
+        "home-members-delete",
+        "enforce",
+        async ({ server, space }) => {
+          const alice = await connect(server);
+          const opened = await openSession(alice, space, ALICE);
+          expectExists(opened.ok);
+          expectExists(
+            (await writeAcl(alice, space, opened.ok.sessionId, {
+              [space]: "OWNER",
+              [BOB]: "READ",
+            })).ok,
+          );
+          const home = await connect(server);
+          const homeOpened = await openSession(home, space, space);
+          expectExists(homeOpened.ok);
+          expect(
+            (await writeAcl(home, space, homeOpened.ok.sessionId, {
+              deleted: { by: space },
+            })).error,
+          ).toEqual({
+            name: "AuthorizationError",
+            message: `Only the sole member of ${space} may delete it`,
+          });
+          expect((await server.readDocument(space, `of:${space}`))?.value)
+            .toEqual({ [space]: "OWNER", [BOB]: "READ" });
+        },
+      );
+    });
+
+    it("refuses a service identity's deletion of a Home, which only its own identity deletes", async () => {
+      await withSpace(
+        "service-delete-home",
+        "enforce",
+        async ({ server, space }) => {
+          const alice = await connect(server);
+          const opened = await openSession(alice, space, ALICE);
+          expectExists(opened.ok);
+          expectExists(
+            (await writeAcl(alice, space, opened.ok.sessionId, {
+              [space]: "OWNER",
+            })).ok,
+          );
+          const service = await connect(server);
+          const serviceOpened = await openSession(service, space, SERVICE);
+          expectExists(serviceOpened.ok);
+          expect(
+            (await writeAcl(service, space, serviceOpened.ok.sessionId, {
+              deleted: { by: SERVICE },
+            })).error,
+          ).toEqual({
+            name: "AuthorizationError",
+            message: "A Home space is deleted only by its own identity",
+          });
+          expect(await server.readDocument(space, `of:${space}`))
+            .toMatchObject({ value: { [space]: "OWNER" } });
         },
       );
     });
