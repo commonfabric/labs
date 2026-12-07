@@ -414,6 +414,12 @@ export type BridgeRequests = {
        * replaced it.
        */
       heapSizeLimit: number;
+
+      /**
+       * Whether the worker holds a connection to the teardown watch the init
+       * named, without which the pool never hears the worker's thread end.
+       */
+      teardownHeld: boolean;
     };
   };
 

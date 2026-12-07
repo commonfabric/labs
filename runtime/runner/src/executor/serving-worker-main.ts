@@ -234,6 +234,7 @@ export function serveFromPort(
     return {
       lifetimeLock: await holdWorkerLifetimeLock(),
       heapSizeLimit: getHeapStatistics().heap_size_limit,
+      teardownHeld: connectionLedger !== undefined,
     };
   });
   endpoint.notify("worker.ready", null);

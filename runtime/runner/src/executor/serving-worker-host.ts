@@ -1314,8 +1314,10 @@ export class ServingWorkerPool {
       };
     }
     started.ready = started.bridge.init(init).then((
-      { lifetimeLock, heapSizeLimit },
+      { lifetimeLock, heapSizeLimit, teardownHeld },
     ) => {
+      // A worker that could not connect to the watch never will.
+      if (!teardownHeld) started.forgetTeardown?.();
       // The worker's answer and its error event can reach this thread in one
       // turn, and the error's handler then runs ahead of this continuation:
       // a worker that failed that way counts toward the backoff, and is not

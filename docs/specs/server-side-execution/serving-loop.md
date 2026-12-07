@@ -1038,6 +1038,10 @@ the lease:
   closes what the ledger still names. A thread that stalls for good is never
   torn down, and its connections stay open with it; so are those of a thread
   torn down only after the pool has closed, since closing stops the watch.
+  Nor does the pool close the connections of a worker that could not connect
+  to the watch, a connection the ledger had no free slot for, or any
+  connection at all where the libsqlite3 file `@db/sqlite` loaded cannot be
+  bound again; each of these logs a warning.
 - Each lease a kill releases counts in `lease.lost` (§7), summed across every
   worker killed. A commit the killed worker left in flight reaches
   admission naming a holder the map no longer holds, and is refused.
