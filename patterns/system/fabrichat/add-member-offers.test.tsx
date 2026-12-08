@@ -317,6 +317,17 @@ const askOf = (root: unknown): string =>
     ),
   );
 
+/** Whether the room's open picker says it has no one to offer. */
+const noPeopleOf = (root: unknown): string =>
+  String(
+    readValue(
+      (propValue(
+        findNodeById(root, "fabrichat-add-member-no-people"),
+        "style",
+      ) as { display?: unknown })?.display,
+    ),
+  );
+
 /** What the room shows the session about its latest add. */
 const shownOf = (root: unknown): string =>
   textContent(findNodeById(root, "fabrichat-add-member-outcome")).trim();
@@ -568,6 +579,14 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         assertion: assert(() =>
           pickerOf(legacy[UI]) === "block:1" && askOf(legacy[UI]) === "none" &&
           pickerOf(unmanaged[UI]) === "none:0"
+        ),
+      },
+      // A reader with no manager is told there is no one to offer; one whose
+      // manager lists someone is not.
+      {
+        assertion: assert(() =>
+          noPeopleOf(unmanaged[UI]) === "block" &&
+          noPeopleOf(legacy[UI]) === "none" && noPeopleOf(room[UI]) === "none"
         ),
       },
       // Closing the picker takes it out of the room again.

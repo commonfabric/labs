@@ -61,7 +61,11 @@ rendering reads none of those four values. The user's wish holds one answer
 for all of a person's sessions, so a session that acts as a profile the
 person's other sessions do not act as shares their answer: where the room is
 served, the wish answers once for the user, and where each client runs it, the
-answer is the one written last.
+answer is the one written last. Where a host gives two sessions of one
+person different preferred profile spaces and each client runs the room, the
+two sessions write the user's answer back and forth, and a send from one of
+them can fail with a `CommitConvergenceError` and be lost. The shell sets no
+preferred profile space, so it does not produce this.
 
 What the rendering derives of its reader is stored for each user, in `PerUser`
 values: whether its composers are disabled,
@@ -69,7 +73,9 @@ whether its retitle and add controls show, and one small record of the reader,
 their principal, whether they can send, and whether they hold OWNER. Each
 message row decides its own edit, delete, and obliterate controls from that
 record and its message, in one `PerUser` value of the row, beside one value it
-derives from the message alone, which every reader shares. A page load is a new
+derives from the message alone, which every reader shares. For each emoji its
+message holds reactions with, the row derives one more `PerUser` value, which
+says whether the reader is among the emoji's reactors. A page load is a new
 session, so a value stored for each session is derived again by every load, and
 a runtime that serves the room derives it for every load. Stored for each user,
 it is derived once for that user, and a later load of theirs derives none of it
@@ -101,6 +107,10 @@ for the session, and **Done adding from your chats** closes it. The manager
 lists its people for each session that asks, so what the picker derives is the
 session's own: a reader who leaves it open has the room derive it again on
 every load until they close it, and a reader who hasn't opened it holds none.
+The control that opens the picker shows to every reader who can add, whether
+or not they have a manager, since it reads nothing of the manager. An open
+picker with no one to offer and no manager to ask says that there is no one
+from the reader's chats to add.
 
 The main composer and each thread hold independent drafts, each with the exact
 text and the identity of its latest edit. Each thread composer owns a draft cell,

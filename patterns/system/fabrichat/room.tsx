@@ -845,6 +845,14 @@ const PeoplePicker = pattern<PeoplePickerInput, { [UI]: VNode }>(
         ? "block"
         : "none"
     );
+    // A reader with no manager, or with one that can't be asked and lists
+    // no one, has no one to offer and no control to ask with, so the picker
+    // says so.
+    const noPeopleDisplay = computed((): ChatDisplay =>
+      manager?.askedPeople === undefined && candidatesForSession.length === 0
+        ? "block"
+        : "none"
+    );
 
     return {
       [UI]: (
@@ -897,6 +905,15 @@ const PeoplePicker = pattern<PeoplePickerInput, { [UI]: VNode }>(
                 </cf-hstack>
               ))}
             </cf-vstack>
+          </div>
+          <div
+            id="fabrichat-add-member-no-people"
+            hidden
+            style={{ display: noPeopleDisplay }}
+          >
+            <cf-text variant="caption">
+              There is no one from your chats to add.
+            </cf-text>
           </div>
           <div id="fabrichat-add-member-close-people">
             <cf-button size="sm" variant="ghost" onClick={close}>
