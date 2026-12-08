@@ -184,6 +184,40 @@ describe("store", () => {
       expect(published.entries[entry]).toEqual(["id-1", "id-2"]);
     });
 
+    it("returns the membership it recorded for an admitter", async () => {
+      const store = new PatternIndexStore(join(dir, "store"));
+      const root = await Identity.fromPassphrase("store admitter root");
+      await store.recordMembership({
+        handle: "p-2",
+        role: "admitter",
+        root: root.did(),
+      });
+      expect(await store.membership()).toEqual({
+        handle: "p-2",
+        role: "admitter",
+        root: root.did(),
+      });
+    });
+
+    it("throws for a membership record with a role the index does not give", async () => {
+      const store = new PatternIndexStore(join(dir, "store"));
+      const root = await Identity.fromPassphrase("store owner root");
+      await store.recordMembership({
+        handle: "p-3",
+        role: "user",
+        root: root.did(),
+      });
+      const file = join(store.dir, "membership.json");
+      const record = JSON.parse(await Deno.readTextFile(file));
+      await Deno.writeTextFile(
+        file,
+        JSON.stringify({ ...record, role: "owner" }),
+      );
+      await expect(store.membership()).rejects.toThrow(
+        "not a pattern index membership record",
+      );
+    });
+
     it("throws for a membership record of another shape", async () => {
       const store = new PatternIndexStore(join(dir, "store"));
       await Deno.mkdir(store.dir, { mode: 0o700 });

@@ -99,6 +99,9 @@ describe("pattern-index", () => {
         expect(() =>
           rethrowAsNotMember(new PatternIndexError("whoami", status))
         ).toThrow("does not know this identity as a member");
+        expect(() =>
+          rethrowAsNotMember(new PatternIndexError("sharing", status))
+        ).toThrow("its member's role may not do this");
       }
     });
 
@@ -297,7 +300,7 @@ describe("pattern-index", () => {
       },
     });
 
-    it("admits the DID and prints the handle it was given", async () => {
+    it("admits the DID, asking for no role, and prints the handle it was given", async () => {
       const newcomer = await Identity.generate();
       const bodies: unknown[] = [];
       await admit(options(), newcomer.did(), admitting(bodies));
@@ -305,8 +308,32 @@ describe("pattern-index", () => {
       expect(bodies).toEqual([expect.objectContaining({
         did: newcomer.did(),
       })]);
+      expect(bodies[0]).not.toHaveProperty("role");
       expect(rendered[0].value).toBe(
         `Admitted ${newcomer.did()} as p-9 (user).`,
+      );
+    });
+
+    it("sends --role admitter and prints the role the index gave", async () => {
+      const newcomer = await Identity.generate();
+      const bodies: unknown[] = [];
+      await admit(options({ role: "admitter" }), newcomer.did(), {
+        ...deps,
+        fetchFn: async (input, init) => {
+          if (String(input).endsWith("/admitKey")) {
+            bodies.push(JSON.parse(String(init?.body)));
+            return Response.json({ handle: "p-10", role: "admitter" });
+          }
+          return await index.fetchFn(input, init);
+        },
+      });
+
+      expect(bodies).toEqual([expect.objectContaining({
+        did: newcomer.did(),
+        role: "admitter",
+      })]);
+      expect(rendered[0].value).toBe(
+        `Admitted ${newcomer.did()} as p-10 (admitter).`,
       );
     });
 

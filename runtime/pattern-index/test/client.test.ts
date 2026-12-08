@@ -959,6 +959,11 @@ describe("PatternIndexClient", () => {
         call: (c) => c.admitKey({ did: "did:key:z6Mk" }),
         body: { did: "did:key:z6Mk" },
       },
+      {
+        fn: "admitKey",
+        call: (c) => c.admitKey({ did: "did:key:z6Mk", role: "admitter" }),
+        body: { did: "did:key:z6Mk", role: "admitter" },
+      },
       { fn: "whoami", call: (c) => c.whoami(), body: {} },
       { fn: "listEmailAccess", call: (c) => c.listEmailAccess(), body: {} },
       {
@@ -1032,6 +1037,17 @@ describe("PatternIndexClient", () => {
       eventType: "viewed_in_loom",
     });
     expect(requests[0].url).toBe("https://index.test/api/recordEvent");
+  });
+  it("types an admission's role so that it cannot name admin", async () => {
+    const { client, requests } = createClient([
+      jsonResponse({ error: "bad role" }, 400),
+    ]);
+    await expect(client.admitKey({
+      did: "did:key:z6Mk",
+      // @ts-expect-error: no call makes an admin
+      role: "admin",
+    })).rejects.toBeInstanceOf(PatternIndexError);
+    expect(requests[0].url).toBe("https://index.test/api/admitKey");
   });
   it("sends its delegation chain inside every signed call, and none when it has none", async () => {
     const { fetchFn, requests } = recordingFetch([
