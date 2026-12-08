@@ -241,13 +241,14 @@ run.
 
 - `ci: full` runs every test, as `main` does: around sixty lanes of half an hour
   each, roughly fifty times the runner time of an unlabelled run
-  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It
-  holds forty of the organization's sixty shared runners for an hour or more,
-  delaying every other pull request. Use it only when a change can break tests
-  far from the files it edits (the runtime's core, the test harness, the CI
-  workflow, a dependency upgrade) and `deno task test-gap` cannot cover that
-  reach. Never use it on a change that fixes a flaky test: under this label,
-  flaky tests do not fail the pull request.
+  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It runs
+  up to forty lanes at once on the organization's sixty shared runners, keeping
+  them busy for an hour or more and delaying every other pull request. Use it
+  only when a change can break tests far from the files it edits (the runtime's
+  core, the test harness, the CI workflow, a dependency upgrade) and
+  `deno task test-gap` cannot cover that reach. Never use it on a change that
+  fixes a flaky test: under this label, flaky tests do not fail the pull
+  request.
 - `ci: <n>x`, such as `ci: 2x`, multiplies by n the time spent on the extra
   tests a pull request runs beyond those its change makes mandatory. Use
   `ci: 2x` or `ci: 3x` for a risky change that does not need everything; past
