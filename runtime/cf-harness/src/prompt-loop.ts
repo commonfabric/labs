@@ -444,6 +444,8 @@ export interface RunHarnessPromptOptions {
    */
   systemPromptLayers?: readonly string[];
   contextMessages?: readonly string[];
+  /** Context for this task alone, replaced when another turn continues the run. */
+  turnContextMessage?: string;
   imageAttachments?: readonly HarnessImageAttachment[];
   maxModelTurns?: number;
   model?: string;
@@ -4006,6 +4008,13 @@ export class CfHarnessPromptLoop {
         ...(options.contextMessages ?? []).map((
           content,
         ) => ({ role: "user", content } as const)),
+        ...(options.turnContextMessage === undefined ? [] : [
+          {
+            role: "user",
+            content: options.turnContextMessage,
+            turnLocal: true,
+          } satisfies HarnessTranscriptMessage,
+        ]),
         {
           role: "user",
           content: options.prompt,

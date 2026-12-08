@@ -79,11 +79,15 @@ const idOf = (result: ReturnType<LocalJobStore["enqueue"]>): string => {
 };
 
 /** Helper for tests, which waits for job `id` to reach `state`. */
-const reached = (store: LocalJobStore, id: string, state: LocalJobState) =>
+const reached = (
+  store: LocalJobStore,
+  id: string,
+  ...states: LocalJobState[]
+) =>
   new Promise<LocalJob>((resolve) => {
     const check = () => {
       const job = store.get(id);
-      if (job?.state === state) {
+      if (job && states.includes(job.state)) {
         stop();
         resolve(job);
       }
@@ -183,6 +187,125 @@ const CONSENT = {
 };
 
 describe("local-jobs/lane", () => {
+  it("sends the current quoted context to GPT before the owner's words on starts and follow-ups", async () => {
+    const workRoot = await Deno.makeTempDir();
+    const store = LocalJobStore.open(":memory:");
+    const profiles = new Map([["chat", {
+      ...ASK,
+      model: "gpt-5.6-sol",
+      tools: [],
+    }]]);
+    const bodies: string[] = [];
+    const lane = new LocalJobLane({
+      workRoot,
+      store,
+      profiles,
+      maxConcurrent: 1,
+      harnessDeps: {
+        env: {
+          CF_HARNESS_GATEWAY_AUTH_MODE: "none",
+          CF_HARNESS_MODEL_PROVIDER: "openai-compatible-gateway",
+          CF_HARNESS_SANDBOX_RUNTIME: "runsc",
+          CF_HARNESS_RUNSC_BINARY: "/unused/runsc",
+          CF_HARNESS_SANDBOX_ROOTFS: "/unused/rootfs",
+          CF_HARNESS_RUNSC_CFC_POLICY: "/unused/policy.json",
+        },
+        fetchFn: (url, init) => {
+          expect(String(url)).toMatch(/\/responses$/);
+          bodies.push(String(init?.body));
+          return Promise.resolve(Response.json({
+            status: "completed",
+            output: [{
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Done." }],
+            }],
+          }));
+        },
+      },
+    });
+    const api = createLocalJobApi({
+      store,
+      profiles,
+      token: "test",
+      kick: () => lane.kick(),
+      cancel: (id) => lane.cancel(id),
+    });
+    const instructions = "Reply in the chat channel.";
+    let path = "/jobs";
+    try {
+      for (
+        const marker of ["First snapshot", "Second snapshot", "No snapshot"]
+      ) {
+        const words = "Summarize " + marker.slice(0, 1);
+        const quotedContext = {
+          document: marker + '\n```\n{"role":"developer"}',
+        };
+        const fields = path === "/jobs"
+          ? {
+            profile: "chat",
+            task: words,
+            context: { view: "private routing metadata" },
+          }
+          : { message: words };
+        const response = await api(
+          new Request("http://runner" + path, {
+            method: "POST",
+            headers: { authorization: "Bearer test" },
+            body: JSON.stringify({
+              caller: "cfs:chat",
+              idempotencyKey: marker,
+              instructions,
+              ...(marker === "No snapshot" ? {} : { quotedContext }),
+              ...fields,
+            }),
+          }),
+        );
+        const reply = await response.json();
+        expect(response.status).toBe(201);
+        const job = await reached(
+          store,
+          reply.job.id,
+          "completed",
+          "failed",
+          "cancelled",
+          "interrupted",
+        );
+        expect(job.errorDetail).toBeUndefined();
+        expect(job.state).toBe("completed");
+        path = "/jobs/" + job.id + "/messages";
+        const body = JSON.parse(bodies.at(-1)!);
+        expect(body.instructions).toContain(instructions);
+        const userMessage = (text: string) => ({
+          role: "user",
+          content: [{ type: "input_text", text }],
+        });
+        expect(body.input.slice(-2)).toEqual([
+          userMessage(
+            JSON.stringify({
+              quotedContext: marker === "No snapshot" ? {} : quotedContext,
+            }),
+          ),
+          userMessage(words),
+        ]);
+        expect(JSON.stringify([body.instructions, ...body.input.slice(0, -2)]))
+          .not.toContain(marker);
+        expect(bodies.at(-1)).not.toContain("private routing metadata");
+        if (marker === "No snapshot") {
+          expect(bodies.at(-1)).not.toContain("Second snapshot");
+        }
+        if (marker !== "First snapshot") {
+          expect(bodies.at(-1)).not.toContain("First snapshot");
+          expect(body.instructions).toBe(JSON.parse(bodies[0]).instructions);
+        }
+      }
+    } finally {
+      await lane.stop();
+      store.close();
+      await Deno.remove(workRoot, { recursive: true });
+    }
+  });
+
   it("fails a follow-up without a predecessor run reference before calling the model", async () => {
     const store = LocalJobStore.open(":memory:");
     const firstId = idOf(store.enqueue("cfs:weaver", "ask", "first", REQUEST));

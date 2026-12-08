@@ -484,6 +484,9 @@ export interface RunCfHarnessCliDependencies
    */
   browsing?: MainBrowsingInputs;
 
+  /** A host snapshot, delivered as quoted JSON beside the current user task. */
+  quotedContext?: Record<string, unknown>;
+
   fetchFn?: HarnessFetch;
   structuredHostFailures?: boolean;
 
@@ -3769,6 +3772,9 @@ export const runCfHarnessCli = async (
   argv: readonly string[],
   deps: RunCfHarnessCliDependencies = {},
 ): Promise<number> => {
+  const quotedContext = deps.quotedContext === undefined
+    ? undefined
+    : JSON.stringify({ quotedContext: deps.quotedContext });
   setCurrentProvenance(deps.provenance);
   setProvenanceCommand(cfHarnessCliCommandName(argv));
   const io = deps.io ?? defaultCliIo();
@@ -4171,6 +4177,7 @@ export const runCfHarnessCli = async (
                   `fabric grants: unavailable (${describeFailure(error)})\n`,
                 ),
             });
+            if (quotedContext !== undefined) messages.push(quotedContext);
             return { messages, runState: continuedEngine.getRunState() };
           },
         });
@@ -4400,6 +4407,7 @@ export const runCfHarnessCli = async (
           buildStructuredResultSchemaPrompt(effectiveStructuredResult),
         ].flatMap((layer) => layer === undefined ? [] : [layer]),
         contextMessages: orientContextMessages(contextMessages, shape),
+        turnContextMessage: quotedContext,
         model: parsed.model,
         maxModelTurns: parsed.maxModelTurns,
         promptSlotBinding,
