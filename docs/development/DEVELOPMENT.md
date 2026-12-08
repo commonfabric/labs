@@ -507,7 +507,10 @@ come up.
 - Code should never change the behavior of other code, e.g. dynamically
   replacing a method implementation or using reflection or monkey-patching
   APIs. What code appears to do should match what it does: looking at a
-  method's definition should safely tell you what that method does.
+  method's definition should safely tell you what that method does. A new
+  test does not replace a method by assignment either; an existing test that
+  does is moved to a seam, as "Making a private member reachable from a test"
+  describes.
 - When writing code for macOS or iOS applications that are intended for App
   Store distribution, never use private APIs. Local tools and tests may.
 - When you see violations of these principles in code unrelated to your change,
