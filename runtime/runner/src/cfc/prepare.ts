@@ -16361,10 +16361,10 @@ export function* prepareBoundaryCommitSteps(
     // later version than the stored one, which is how a store migrates; a
     // stored envelope of a later version is left alone, so writers on
     // different settings sharing a document do not rewrite it at each other
-    // (SC-11). And an
-    // envelope that does not say where its stamps sit is rewritten once
-    // this one can say it, which is how a stamp at a reference slot comes
-    // to count as an input witness (`CfcStampPlacement`).
+    // (SC-11). And an envelope that does not say where its stamps sit is
+    // rewritten once this one can say it, which is how a stamp at a
+    // reference slot comes to count as an input witness
+    // (`CfcStampPlacement`).
     const migrates = existing !== undefined &&
       (existing.version < metadata.version ||
         (existing.stampPlacement !== "committed" &&
