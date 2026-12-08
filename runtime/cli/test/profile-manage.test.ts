@@ -910,7 +910,7 @@ describe("profile management", () => {
       });
       await rewriteEnvelope(
         await nameDocument(ada),
-        (cfc) => ({ ...cfc, version: 3 }),
+        (cfc) => ({ ...cfc, version: 4 }),
       );
 
       await expect(attestProfileName(target, { loadPieces })).rejects.toThrow(
