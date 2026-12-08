@@ -19,13 +19,9 @@
  */
 
 import type { FabricValue } from "@commonfabric/api";
-import {
-  hashStringOf,
-  taggedHashStringOf,
-  valueEqual,
-} from "@commonfabric/data-model";
+import { taggedHashStringOf, valueEqual } from "@commonfabric/data-model";
 import { atomPropagationClass } from "./cfc-atom-classes.ts";
-import { labelTableOf } from "./cfc-label-table.ts";
+import { labelTreeOf } from "./cfc-label-tree.ts";
 import { readConsumesEntry } from "./cfc-observation-classes.ts";
 import { broaderEntriesForReader } from "./cfc-scoped-instance-labels.ts";
 import {
@@ -38,6 +34,7 @@ import {
   storedCfcEnvelopeDefect,
   storedCfcEnvelopeEntries,
   type StoredCfcLabelEntry,
+  storedCfcLabelHash,
   type StoredInlineCfcLabel,
 } from "./cfc-stored-envelope.ts";
 
@@ -103,12 +100,14 @@ const DEFECT_MESSAGES: {
   "schema": (holder) => `the CFC envelope of ${holder} names no schema`,
   "label-map": (holder) =>
     `the CFC envelope of ${holder} holds no label map the engine reads`,
-  "table-path": (holder) =>
-    `a path in the label table of the CFC envelope of ${holder} does not resolve`,
-  "table-entry": (holder) =>
-    `a row in the label table of the CFC envelope of ${holder} does not resolve`,
+  "tree-node": (holder) =>
+    `a node in the label tree of the CFC envelope of ${holder} holds a member the engine does not read`,
+  "tree-row": (holder) =>
+    `a row in the label tree of the CFC envelope of ${holder} names a label the tree does not hold`,
   "entry-path": (holder) =>
     `a label entry in the CFC envelope of ${holder} has no path`,
+  "label-name": (holder) =>
+    `a label in the CFC envelope of ${holder} is held under a name that is not a start of its content hash`,
   "entry-label": (holder) =>
     `a label in the CFC envelope of ${holder} is not one the engine reads`,
   "version-1-reference": (holder) =>
@@ -508,16 +507,26 @@ const labeledAnchorsEnvelope = (
   // A spread copies own enumerable members only, and the check that found
   // `stored` readable also reads members a class defines, so the members it
   // requires are copied by name. A version-3 envelope keeps its version, so
-  // its entries are written back as the table of the new list.
+  // its entries are written back as the tree of the new list, in which a
+  // label the stored tree holds keeps its name.
   return {
     ...stored,
     version: stored.version,
     schemaHash: stored.schemaHash,
-    labelMap: stored.version === 3 ? labelTableOf(entries, hashStringOf) : {
-      ...stored.labelMap,
-      version: stored.labelMap.version,
-      entries,
-    },
+    labelMap: stored.version === 3
+      ? labelTreeOf(
+        entries,
+        // Every label here has a content hash: one the stored tree holds
+        // was found to be named by its hash when the envelope was read,
+        // and one written above is inline.
+        (label) => storedCfcLabelHash(label) as string,
+        stored.labelMap.labels,
+      )
+      : {
+        ...stored.labelMap,
+        version: stored.labelMap.version,
+        entries,
+      },
   };
 };
 

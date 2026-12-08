@@ -14,6 +14,8 @@
 
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
+import { labelTreeOf } from "@commonfabric/memory/v2/cfc-label-tree";
+import { storedCfcLabelHash } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 import { openSpace, type SpaceDb } from "../db.ts";
 import { buildAllDetails, type EntityDetail } from "../detail.ts";
@@ -195,22 +197,30 @@ describe("detail", () => {
           },
         }),
       );
+      const plain: Record<string, unknown> = { confidentiality: ["plain"] };
+      const signed: Record<string, unknown> = {
+        integrity: [{ type: "a/b/Signed", symbol: "sig" }],
+      };
       rev.run(
-        "of:tabled",
+        "of:tree",
         JSON.stringify({
           value: { a: 1, b: 2 },
           cfc: {
             version: 3,
             schemaHash: "fid1:schema",
-            labelMap: {
-              version: 2,
-              labels: [
-                { confidentiality: ["plain"] },
-                { integrity: [{ type: "a/b/Signed", symbol: "sig" }] },
+            labelMap: labelTreeOf(
+              [
+                { path: ["a", "deep"], origin: "declared", label: plain },
+                {
+                  path: ["b"],
+                  origin: "derived",
+                  observes: "value",
+                  label: signed,
+                },
+                { path: ["b"], origin: "declared", label: plain },
               ],
-              paths: [[-1, "a"], [0, "deep"], [-1, "b"]],
-              entries: [[1, 8, 0], [2, 25, 1], [2, 8, 0]],
-            },
+              (label) => storedCfcLabelHash(label)!,
+            ),
           },
         }),
       );
@@ -240,8 +250,8 @@ describe("detail", () => {
       expect(entry.integrity).toEqual(["Signed:sig"]);
     });
 
-    it("renders the rows of a version-3 label table as the entries they stand for", () => {
-      const cfc = details.get("of:tabled")!.cfc!;
+    it("renders the rows of a version-3 label tree as the entries they stand for, by path, then origin", () => {
+      const cfc = details.get("of:tree")!.cfc!;
       expect(cfc.schemaHash).toBe("fid1:schema");
       expect(cfc.entries.map((entry) => [
         entry.path,
@@ -249,8 +259,8 @@ describe("detail", () => {
         entry.integrity,
       ])).toEqual([
         ["a/deep", ["plain"], []],
-        ["b", [], ["Signed:sig"]],
         ["b", ["plain"], []],
+        ["b", [], ["Signed:sig"]],
       ]);
     });
 

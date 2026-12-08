@@ -15,7 +15,7 @@
 import { isDeepFrozen } from "@commonfabric/data-model";
 import type { CfcAtom } from "@commonfabric/api/cfc";
 import type { URI } from "@commonfabric/memory/interface";
-import { labelTableEntries } from "@commonfabric/memory/v2/cfc-label-table";
+import { labelTreeEntries } from "@commonfabric/memory/v2/cfc-label-tree";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 import {
   broaderCellScopes,
@@ -50,6 +50,7 @@ import {
 import { isLabelMetadataTemplateEntry } from "./label-metadata-population.ts";
 import { confidentialityOnly, type IFCLabel } from "./label-view-core.ts";
 import type {
+  CfcLabelReference,
   CfcMetadata,
   LabelMapEntry,
   LabelObservationClass,
@@ -187,8 +188,9 @@ export const cfcMetadataPresent = (value: unknown): boolean =>
  * one in, and entries that each have a path of strings and a label, inline
  * or, in an envelope of version 2 or 3, by reference, with any
  * label-metadata template among them keyed and classed as one. A version-3
- * envelope holds its entries as the rows of a table, each of which has to
- * name a path and a label the table holds.
+ * envelope holds its entries as the rows of a tree, each of which has to
+ * name a label the tree holds, and holds each label under a name that has
+ * to be a start of the label's content hash.
  *
  * The narrowing is to `StoredCfcMetadata`, more than the check establishes:
  * it finds each label's `confidentiality` and `integrity` members to be
@@ -302,11 +304,11 @@ const decodeLabelMap = (
  */
 export type CfcLabelDocumentReader = (id: URI) => unknown;
 
-// The entries a version-3 table stands for, by the identity of the stored
+// The entries a version-3 tree stands for, by the identity of the stored
 // `labelMap`, so a reader that asks where policy applies on every write does
-// not read the table's rows again each time. Only a frozen table is kept,
+// not read the tree's rows again each time. Only a frozen tree is kept,
 // since nothing else fixes what it holds.
-const storedTableEntries = new WeakMap<
+const storedTreeEntries = new WeakMap<
   object,
   readonly StoredLabelMapEntry[]
 >();
@@ -314,18 +316,21 @@ const storedTableEntries = new WeakMap<
 /**
  * The entries a stored envelope holds, in stored order and with each label
  * as it is stored, inline or as a reference: the list of a version-1 or
- * version-2 label map, or the entries the rows of a version-3 table stand
+ * version-2 label map, or the entries the rows of a version-3 tree stand
  * for. `stored` is an envelope a reader has already found well formed.
  */
 export const storedCfcMetadataEntries = (
   stored: StoredCfcMetadata,
 ): readonly StoredLabelMapEntry[] => {
   if (stored.version !== 3) return stored.labelMap.entries;
-  let entries = storedTableEntries.get(stored.labelMap);
+  let entries = storedTreeEntries.get(stored.labelMap);
   if (entries === undefined) {
-    entries = labelTableEntries(stored.labelMap, stored.labelMap.labels);
+    entries = labelTreeEntries<
+      Pick<LabelMapEntry, "origin" | "observes">,
+      IFCLabel | CfcLabelReference
+    >(stored.labelMap, stored.labelMap.labels);
     if (isDeepFrozen(stored.labelMap)) {
-      storedTableEntries.set(stored.labelMap, entries);
+      storedTreeEntries.set(stored.labelMap, entries);
     }
   }
   return entries;
@@ -400,7 +405,7 @@ const resolveStoredLabel = (
  * every label inline already. A version-2 envelope resolves each referenced
  * label through `read`, throwing {@link UnresolvableCfcLabelDocumentError}
  * for a reference nothing can back — fail closed, never a partially
- * resolved envelope. A version-3 envelope resolves each label of its table
+ * resolved envelope. A version-3 envelope resolves each label of its tree
  * the same way, once for every row that names it, and its rows are read as
  * the entries they stand for, so the entries that share a label share the
  * resolved label and those that share a path share its array. The decoded
@@ -434,12 +439,14 @@ export const resolveStoredCfcMetadata = (
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);
     } else {
+      const labels: Record<string, IFCLabel> = {};
+      for (const [name, label] of Object.entries(stored.labelMap.labels)) {
+        labels[name] = resolveStoredLabel({ label }, read);
+      }
       labelMap = decodeLabelMap(
-        labelTableEntries(
+        labelTreeEntries<Pick<LabelMapEntry, "origin" | "observes">, IFCLabel>(
           stored.labelMap,
-          stored.labelMap.labels.map((label) =>
-            resolveStoredLabel({ label }, read)
-          ),
+          labels,
         ),
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);

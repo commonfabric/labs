@@ -14,26 +14,31 @@
  * readable envelope, resolving the label documents it names, and caching
  * what was found stay with each reader.
  *
- * Every check is of shape alone. A label's `confidentiality` and
+ * Every check but one is of shape alone. A label's `confidentiality` and
  * `integrity` members are checked to be arrays, and the clauses and atoms
  * they hold are not checked at all; an entry's `origin` and `observes` are
- * read only where a rule below names them.
+ * read only where a rule below names them. The one check of content is of
+ * the name a version-3 envelope holds a label under, which has to be a
+ * start of the label's content hash ({@link storedCfcLabelHash}).
  */
 
+import type { FabricValue } from "@commonfabric/api";
+import { hashStringOf, valueEqualByWalk } from "@commonfabric/data-model";
 import { isObjectNotArray, isPlainObject } from "@commonfabric/js-values/types";
 import {
-  labelTableDefect,
-  labelTableEntries,
-  type LabelTableEntryMembers,
-  labelTableRowMembers,
-  type StoredCfcLabelTable,
-} from "./cfc-label-table.ts";
+  labelTreeDefect,
+  labelTreeEntries,
+  type LabelTreeEntryMembers,
+  labelTreeRowsWhere,
+  misnamedLabelIn,
+  type StoredCfcLabelTree,
+} from "./cfc-label-tree.ts";
 
 /**
  * A stored envelope's `version`. Version 1 holds every label inline;
  * version 2 may hold a label as a reference to a content-addressed label
  * document (`docs/specs/content-addressed-cfc-labels.md`). Version 3 holds
- * its label map in the table form (`cfc-label-table.ts`), whose labels are
+ * its label map in the tree form (`cfc-label-tree.ts`), whose labels are
  * inline or by reference as version 2's are.
  */
 export type StoredCfcEnvelopeVersion = 1 | 2 | 3;
@@ -186,7 +191,7 @@ export type StoredCfcLabelEntry<
 /**
  * A stored envelope a reader can produce labels from, with stored values of
  * type `Leaf`, discriminated by version: a version-1 envelope holds every
- * label inline, and a version-3 envelope holds its label map as a table,
+ * label inline, and a version-3 envelope holds its label map as a tree,
  * which {@link storedCfcEnvelopeEntries} reads as entries. A member beyond
  * these does not make an envelope unreadable: the version is how the format
  * announces that it carries something a reader cannot read, and the spec
@@ -216,8 +221,7 @@ export type StoredCfcEnvelope<Leaf = unknown> =
   | {
     readonly version: 3;
     readonly schemaHash: string;
-    readonly labelMap: StoredCfcLabelTable<
-      LabelTableEntryMembers<Leaf>,
+    readonly labelMap: StoredCfcLabelTree<
       StoredInlineCfcLabel<Leaf> | StoredCfcLabelReference
     >;
   };
@@ -231,14 +235,17 @@ export type StoredCfcEnvelope<Leaf = unknown> =
  *   derived against (spec §4.6.4).
  * - `label-map`: it holds no `labelMap` in the form its version holds one
  *   in: for versions 1 and 2 a map of version 1 with an array of entries,
- *   and for version 3 a table (`cfc-label-table.ts`).
- * - `table-path`: a version-3 table holds a path node that is not a parent
- *   and a segment, or whose parent is not an earlier node.
- * - `table-entry`: a version-3 table holds a row that names a path or a
- *   label the table does not hold, or whose kind no reader reads.
+ *   and for version 3 a tree (`cfc-label-tree.ts`).
+ * - `tree-node`: a version-3 tree holds a node with a member that is
+ *   neither a child node nor a row a reader reads.
+ * - `tree-row`: a version-3 tree holds a row that does not name labels the
+ *   tree holds.
  * - `entry-path`: an entry is not a record with a `path` of strings.
- * - `entry-label`: a label, of an entry or of a slot of a version-3 table,
- *   is neither inline nor a reference.
+ * - `entry-label`: a label, of an entry or under a name of a version-3
+ *   tree, is neither inline nor a reference.
+ * - `label-name`: a version-3 tree holds a label under a name that is not a
+ *   start of the label's content hash, so the name does not say which label
+ *   a row means.
  * - `version-1-reference`: a version-1 envelope holds a label by reference,
  *   a spelling version 1 does not define, so reading it as a label would
  *   drop the policy it names.
@@ -251,10 +258,11 @@ export type StoredCfcEnvelopeDefect =
   | "version"
   | "schema"
   | "label-map"
-  | "table-path"
-  | "table-entry"
+  | "tree-node"
+  | "tree-row"
   | "entry-path"
   | "entry-label"
+  | "label-name"
   | "version-1-reference"
   | "template-keying";
 
@@ -263,8 +271,8 @@ export type StoredCfcEnvelopeDefect =
  * a reader can produce labels from. The rules are checked in the order
  * {@link StoredCfcEnvelopeDefect} lists them, and entries in the order the
  * envelope holds them, each entry against every entry rule before the next
- * entry is checked. A version-3 table is checked as a whole first
- * ({@link storedCfcLabelTableDefect}), and then the entries its rows stand
+ * entry is checked. A version-3 tree is checked as a whole first
+ * ({@link storedCfcLabelTreeDefect}), and then the entries its rows stand
  * for against the template rule.
  *
  * Whether the reserved member holds an envelope at all is the caller's to
@@ -280,18 +288,18 @@ export const storedCfcEnvelopeDefect = (
   if (typeof value.schemaHash !== "string") return "schema";
   const labelMap = value.labelMap;
   if (version === 3) {
-    const defect = storedCfcLabelTableDefect(labelMap);
+    const defect = storedCfcLabelTreeDefect(labelMap);
     if (defect !== undefined) return defect;
-    const table = labelMap as StoredCfcLabelTable;
     // Few documents hold a template, and the rule reads an entry's path, so
-    // the rows are read as entries only where one of them is a template.
-    const holdsTemplate = table.entries.some((row) =>
-      isLabelMetadataTemplateEntry(labelTableRowMembers(row))
-    );
-    if (!holdsTemplate) return undefined;
-    const misKeyed = labelTableEntries(table, table.labels).some((entry) =>
-      isLabelMetadataTemplateEntry(entry) &&
-      !isWellFormedLabelMetadataTemplateEntry(entry)
+    // a path is built for the rows that are templates and for no other.
+    const misKeyed = labelTreeRowsWhere<LabelTreeEntryMembers>(
+      labelMap as StoredCfcLabelTree,
+      isLabelMetadataTemplateEntry,
+    ).some(({ path, members }) =>
+      !isWellFormedLabelMetadataTemplateEntry({
+        path,
+        observes: members.observes,
+      })
     );
     return misKeyed ? "template-keying" : undefined;
   }
@@ -309,27 +317,119 @@ export const storedCfcEnvelopeDefect = (
 };
 
 /**
- * The first rule `labelMap` breaks as the label map of a version-3
- * envelope, or `undefined` for a table whose every row names a path and a
- * label it holds and whose every label slot holds a label, inline or by
- * reference. A slot no row names is held to the same rule. The entries the
- * rows stand for are not checked against the template rule here.
- *
- * The store holds a commit to this as well: a version-3 map it cannot
- * resolve within the document is one no reader can produce labels from.
+ * The content hash of a label as an envelope holds it, which is what a
+ * version-3 tree names the label by: for an inline label the hash of the
+ * label, and for a reference the hash its `cid:` document is addressed by,
+ * each without the tag that names the hash algorithm. A label document's
+ * content is the label, so a label has one hash whichever way an envelope
+ * holds it. `undefined` for a reference that names no hash: one outside the
+ * `cid:` namespace, or with nothing after the tag.
  */
-export const storedCfcLabelTableDefect = (
+export const storedCfcLabelHash = (
+  label: StoredInlineCfcLabel | StoredCfcLabelReference,
+): string | undefined => {
+  if (!isCfcLabelReference(label)) return hashStringOf(label as FabricValue);
+  const tagged = parseCfcLabelReference(label);
+  if (tagged === undefined) return undefined;
+  const hash = tagged.slice(tagged.lastIndexOf(":") + 1);
+  return hash.length > 0 ? hash : undefined;
+};
+
+/**
+ * The first rule `labelMap` breaks as the label map of a version-3
+ * envelope, or `undefined` for a tree whose every row names labels it
+ * holds, and which holds under each name a label, inline or by reference,
+ * that the name is a start of the content hash of. A label no row names is
+ * held to the same rules. The entries the rows stand for are not checked
+ * against the template rule here.
+ *
+ * The store holds a commit to this as well: a version-3 map that fails it
+ * is one no reader can produce labels from.
+ */
+export const storedCfcLabelTreeDefect = (
   labelMap: unknown,
 ): StoredCfcEnvelopeDefect | undefined => {
-  const defect = labelTableDefect(labelMap);
+  const defect = labelTreeDefect(labelMap);
   if (defect !== undefined) return defect;
-  const { labels } = labelMap as StoredCfcLabelTable;
-  return labels.every((label) =>
-      isCfcLabelReference(label) || isInlineCfcLabelShape(label)
-    )
-    ? undefined
-    : "entry-label";
+  const { labels } = labelMap as StoredCfcLabelTree;
+  for (const label of Object.values(labels)) {
+    if (!isCfcLabelReference(label) && !isInlineCfcLabelShape(label)) {
+      return "entry-label";
+    }
+  }
+  // Every value of `labels` was found above to be a label, inline or a
+  // reference, which is what the hash is taken of.
+  const misnamed = misnamedLabelIn(
+    labels as {
+      readonly [name: string]: StoredInlineCfcLabel | StoredCfcLabelReference;
+    },
+    storedCfcLabelHash,
+  );
+  return misnamed === undefined ? undefined : "label-name";
 };
+
+/**
+ * The first name, in the order the label map of `proposed` holds them,
+ * under which that map holds a label other than the one the label map of
+ * `stored` holds under it, or `undefined` where every name the two maps
+ * share holds one label in both. `stored` and `proposed` are the values of
+ * a document's `cfc` member before and after a commit, and a name is
+ * shared only where both are version-3 envelopes holding `labels`.
+ *
+ * A row holds a name and nothing else of its label, so a name that came to
+ * hold another label would change every row that holds it, including a row
+ * written by someone who read the name as the first label. The store
+ * refuses a commit that does so. A label is the same label where its
+ * content hash is, so one that moves between inline and a reference keeps
+ * its name.
+ */
+export const reboundCfcLabelName = (
+  stored: unknown,
+  proposed: unknown,
+): string | undefined => {
+  const before = treeLabelsOf(stored);
+  const after = treeLabelsOf(proposed);
+  if (before === undefined || after === undefined) return undefined;
+  for (const name of Object.keys(after)) {
+    if (!Object.hasOwn(before, name)) continue;
+    // Two values that hold the same members are one label, and the walk
+    // that finds them so costs less than a hash of each.
+    if (
+      valueEqualByWalk(after[name] as FabricValue, before[name] as FabricValue)
+    ) {
+      continue;
+    }
+    const hashBefore = labelHashOf(before[name]);
+    if (hashBefore === undefined || labelHashOf(after[name]) !== hashBefore) {
+      return name;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Helper for {@link reboundCfcLabelName}, which returns the `labels` of the
+ * label map a version-3 envelope holds, or `undefined` for any other value.
+ */
+const treeLabelsOf = (
+  cfc: unknown,
+): Readonly<Record<string, unknown>> | undefined => {
+  if (!isObjectNotArray(cfc) || cfc.version !== 3) return undefined;
+  const labelMap = cfc.labelMap;
+  return isObjectNotArray(labelMap) && isPlainObject(labelMap.labels)
+    ? labelMap.labels
+    : undefined;
+};
+
+/**
+ * Helper for {@link reboundCfcLabelName}, which returns the content hash of
+ * `value` where it is a label an envelope holds, inline or by reference,
+ * and `undefined` for any other value.
+ */
+const labelHashOf = (value: unknown): string | undefined =>
+  isCfcLabelReference(value) || isInlineCfcLabelShape(value)
+    ? storedCfcLabelHash(value)
+    : undefined;
 
 /**
  * Helper for {@link storedCfcEnvelopeDefect}, which returns the first entry
@@ -372,13 +472,16 @@ export const isReadableStoredCfcEnvelope = (
 /**
  * The label-map entries of a readable envelope, in the order it stores
  * them, whichever form its label map takes: the list a version-1 or
- * version-2 map holds, or the entries the rows of a version-3 table stand
- * for, each holding its label as the table stores it. The entries of a
- * table are built on each call.
+ * version-2 map holds, or the entries the rows of a version-3 tree stand
+ * for, each holding its label as the tree stores it. The entries of a tree
+ * are built on each call.
  */
 export const storedCfcEnvelopeEntries = <Leaf>(
   envelope: StoredCfcEnvelope<Leaf>,
 ): readonly StoredCfcLabelEntry<Leaf>[] =>
   envelope.version === 3
-    ? labelTableEntries(envelope.labelMap, envelope.labelMap.labels)
+    ? labelTreeEntries<
+      LabelTreeEntryMembers<Leaf>,
+      StoredInlineCfcLabel<Leaf> | StoredCfcLabelReference
+    >(envelope.labelMap, envelope.labelMap.labels)
     : envelope.labelMap.entries;

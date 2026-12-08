@@ -8,7 +8,7 @@
  */
 
 import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
-import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { isObjectNotArray, isPlainObject } from "@commonfabric/js-values/types";
 import {
   isCfcLabelDocumentContent as isStoredLabelDocumentContent,
   isCfcLabelReference,
@@ -208,10 +208,10 @@ export const referencedCfcLabelDocumentHashes = (
 /**
  * The label document hashes the value at a document's reserved `cfc`
  * member references, for a value of any shape: those of the entries of a
- * version-2 envelope with an entries array, those of the label slots of a
- * version-3 envelope with a `labels` array, and none for any other value,
- * since no other version defines the reference. Each is
- * {@link referencedCfcLabelDocumentHashes} over whatever the array holds.
+ * version-2 envelope with an entries array, those of the labels a
+ * version-3 envelope holds in the `labels` of its tree, and none for any
+ * other value, since no other version defines the reference. Each is
+ * {@link referencedCfcLabelDocumentHashes} over whatever is held there.
  * This is the one scan every delivery seam — traversal, direct loads,
  * arrival hydration — applies, so they agree on which documents an envelope
  * is owed.
@@ -221,9 +221,9 @@ export const cfcEnvelopeLabelDocumentHashes = (cfc: unknown): string[] => {
   const labelMap = cfc.labelMap;
   if (!isObjectNotArray(labelMap)) return [];
   if (cfc.version === 3) {
-    return Array.isArray(labelMap.labels)
+    return isPlainObject(labelMap.labels)
       ? referencedCfcLabelDocumentHashes(
-        labelMap.labels.map((label: unknown) => ({ label })),
+        Object.values(labelMap.labels).map((label) => ({ label })),
       )
       : [];
   }

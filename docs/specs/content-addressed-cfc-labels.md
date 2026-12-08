@@ -11,9 +11,9 @@ document that any number of entries, maps, and tables share.
 Implemented. The `cfcContentAddressedLabels` runtime flag is on by default,
 so a `Runtime` writes version 2. Readers interpret every envelope version;
 the flag decides only which spelling the persist path writes. Version 3
-holds the label map as a table
-([the table form](cfc-stored-envelope.md#the-table-form)) and holds each
-label of that table inline or by reference under the rules below.
+holds the label map as a tree
+([the tree form](cfc-stored-envelope.md#the-tree-form)) and holds each
+label of that tree inline or by reference under the rules below.
 
 ## Last Updated
 
@@ -191,7 +191,7 @@ registry, which holds only content verified at registration, so a
 registered copy is the stored document; the registry shares the schema
 registry's lease-scoped retention. A reference that neither the space nor
 the registry can back throws `UnresolvableCfcLabelDocumentError`. A
-version-3 envelope holds its references in the `labels` of its table, and
+version-3 envelope holds its references in the `labels` of its tree, and
 each is resolved the same way, once for every row that names it.
 
 Resolved metadata is memoized by the identity of the stored `labelMap`
@@ -221,7 +221,7 @@ hash to its id, is refused with a protocol error, exactly as a dangling
 the schema reference: from a non-`cid:` set's `cfc` member, and from the
 post-patch document of any non-`cid:` patch that can reach it. A `cid:`
 document's own `cfc` member is not a metadata position, as for the schema
-reference. The references of a version-3 envelope are those of its table's
+reference. The references of a version-3 envelope are those of its tree's
 `labels`, whether or not a row names the label.
 
 ### Availability wherever the entity is
@@ -310,7 +310,7 @@ other.
 
 The map-level reference (option (m)) as a later envelope version whose
 `labelMap` is `{ "$ref": "cid:…" }` naming a document that holds the map.
-Version 3's table states each label and each path prefix once inside the
+Version 3's tree states each label and each path prefix once inside the
 document, which removes most of what a map held by reference would share.
 Measure the residual envelope bytes with version 3 written and the
 revision-row multiplier before deciding; the commit boundary, traversal,

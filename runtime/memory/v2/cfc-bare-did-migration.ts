@@ -60,7 +60,19 @@ import {
   type PatchOperation,
   scopeOfScopeKey,
 } from "../v2.ts";
+import {
+  labelTreeEntries,
+  type LabelTreeEntryMembers,
+  labelTreeOf,
+  type StoredCfcLabelTree,
+} from "./cfc-label-tree.ts";
 import { type CfcConfClause, isOrClause } from "./cfc-release-authority.ts";
+import {
+  storedCfcLabelHash,
+  type StoredCfcLabelReference,
+  storedCfcLabelTreeDefect,
+  type StoredInlineCfcLabel,
+} from "./cfc-stored-envelope.ts";
 import { resolveStoredLabel } from "./cfc-stored-label-map.ts";
 import * as Engine from "./engine.ts";
 
@@ -152,16 +164,22 @@ const respellBareDidLabel = (
     : undefined;
 };
 
+/** A label as a version-3 tree holds one, inline or by reference. */
+type StoredLabel = StoredInlineCfcLabel | StoredCfcLabelReference;
+
 /**
  * The `cfc` member of a stored document with every label-map entry's label
  * respelled, or `undefined` when no entry needs it. Every origin is
  * respelled alike, and only the entry's `label` changes. An entry holding its
  * label by `cid:` reference, whose label document needs respelling, gets the
  * respelled label inline, which every envelope version allows; the label
- * document stays as it is. A version-3 envelope holds its labels in the
- * `labels` of its table, so each slot there is respelled, once for every
- * row that names it. `resolveLabel` returns the content of the label
- * document a `cid:` reference names.
+ * document stays as it is. A version-3 envelope holds each label once,
+ * under a name that is a start of its content hash, and a respelled label
+ * has other content. So its tree is written again from its entries: a
+ * respelled label gets the name of what it now holds, and a label that
+ * needs no respelling keeps the name it has. A version-3 envelope whose
+ * tree no reader can produce labels from is left as it is. `resolveLabel`
+ * returns the content of the label document a `cid:` reference names.
  */
 export const respellBareDidEnvelope = (
   cfc: unknown,
@@ -170,19 +188,31 @@ export const respellBareDidEnvelope = (
   if (!isObjectNotArray(cfc)) return undefined;
   const labelMap = cfc.labelMap;
   if (cfc.version === 3) {
-    if (!isObjectNotArray(labelMap) || !Array.isArray(labelMap.labels)) {
-      return undefined;
-    }
+    if (storedCfcLabelTreeDefect(labelMap) !== undefined) return undefined;
+    const tree = labelMap as StoredCfcLabelTree<StoredLabel>;
     let changed = false;
-    const labels = labelMap.labels.map((label: unknown) => {
-      const respelled = respellBareDidLabel(
-        resolveStoredLabel(label, resolveLabel),
-      );
-      if (respelled === undefined) return label;
-      changed = true;
-      return respelled;
-    });
-    return changed ? { ...cfc, labelMap: { ...labelMap, labels } } : undefined;
+    const respelled: Record<string, StoredLabel> = {};
+    for (const [name, label] of Object.entries(tree.labels)) {
+      const next = respellBareDidLabel(resolveStoredLabel(label, resolveLabel));
+      if (next !== undefined) changed = true;
+      // A respelled label is the label it was read from with other clauses.
+      respelled[name] = next as StoredInlineCfcLabel | undefined ?? label;
+    }
+    if (!changed) return undefined;
+    return {
+      ...cfc,
+      labelMap: {
+        ...tree,
+        ...labelTreeOf(
+          labelTreeEntries<LabelTreeEntryMembers, StoredLabel>(tree, respelled),
+          // Every label here has a content hash: one the tree holds was
+          // found above to be named by its hash, and a respelled one is
+          // inline.
+          (label) => storedCfcLabelHash(label) as string,
+          tree.labels,
+        ),
+      },
+    };
   }
   if (!isObjectNotArray(labelMap) || !Array.isArray(labelMap.entries)) {
     return undefined;

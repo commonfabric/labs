@@ -2,7 +2,8 @@ import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
-import { taggedHashStringOf } from "@commonfabric/data-model";
+import type { FabricValue } from "@commonfabric/api";
+import { hashStringOf, taggedHashStringOf } from "@commonfabric/data-model";
 import { internSchemaAsTaggedHashString } from "@commonfabric/data-model-schema";
 import {
   afterEach,
@@ -373,60 +374,129 @@ describe("cfc-bare-did-migration", () => {
         .toBeUndefined();
     });
 
-    it("returns a version-3 envelope with each label of its table respelled, a label held by reference inline, and its rows as they were", () => {
-      const table = {
-        version: 2,
-        labels: [
-          { confidentiality: [OWNER] },
-          { $ref: "cid:held" },
-          { confidentiality: [user(OTHER)], integrity: ["kept"] },
-          "not a label",
-        ],
-        paths: [[-1, "a"]],
-        entries: [[-1, 9, 0], [0, 25, 1], [0, 24, 0], [0, 8, 2]],
-      };
+    describe("of a version-3 envelope", () => {
+      // A reference of these tests names no document a store holds, so its
+      // hash is made up, and its name is the start of that.
+      const held = { $ref: "cid:fid1:heldheldheld" };
+      const HELD = "heldheld";
+      const nameOf = (label: Record<string, unknown>): string =>
+        hashStringOf(label as FabricValue).slice(0, 8);
+      const treeEnvelope = (
+        labels: Record<string, unknown>,
+        rows: Record<string, unknown>,
+      ) => ({ version: 3, schemaHash, labelMap: { version: 2, labels, rows } });
 
-      const respelled = respellBareDidEnvelope(
-        { version: 3, schemaHash, labelMap: table },
-        (ref) => ref === "cid:held" ? { confidentiality: [OTHER] } : undefined,
-      );
+      it("returns the envelope with a respelled label under the name of what it now holds, a label held by reference inline, and every other label under the name it had", () => {
+        const bare = { confidentiality: [OWNER] };
+        const kept = { confidentiality: [user(OTHER)], integrity: ["kept"] };
+        const respelledBare = { confidentiality: [user(OWNER)] };
+        const respelledHeld = { confidentiality: [user(OTHER)] };
 
-      expect(respelled).toEqual({
-        version: 3,
-        schemaHash,
-        labelMap: {
-          ...table,
-          labels: [
-            { confidentiality: [user(OWNER)] },
-            { confidentiality: [user(OTHER)] },
-            table.labels[2],
-            "not a label",
-          ],
-        },
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [HELD]: held, [nameOf(kept)]: kept },
+            {
+              k9: nameOf(bare),
+              ".a": { k25: HELD, k24: nameOf(bare), k8: nameOf(kept) },
+            },
+          ),
+          (ref) => ref === held.$ref ? { confidentiality: [OTHER] } : undefined,
+        );
+
+        expect(respelled).toEqual(treeEnvelope(
+          {
+            [nameOf(respelledBare)]: respelledBare,
+            [nameOf(kept)]: kept,
+            [nameOf(respelledHeld)]: respelledHeld,
+          },
+          {
+            k9: nameOf(respelledBare),
+            ".a": {
+              k25: nameOf(respelledHeld),
+              k24: nameOf(respelledBare),
+              k8: nameOf(kept),
+            },
+          },
+        ));
       });
-    });
 
-    it("returns undefined for a version-3 envelope whose table holds no label to respell, or no `labels`", () => {
-      const labelMap = {
-        version: 2,
-        labels: [{ confidentiality: [user(OWNER)] }, { $ref: "cid:gone" }],
-        paths: [],
-        entries: [[-1, 9, 0], [-1, 25, 1]],
-      };
+      it("returns the envelope holding one label where two labels respell to the same one", () => {
+        const bare = { confidentiality: [OWNER] };
+        const spelled = { confidentiality: [user(OWNER)] };
 
-      expect(
-        respellBareDidEnvelope(
-          { version: 3, schemaHash, labelMap },
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [nameOf(spelled)]: spelled },
+            { ".a": { k9: nameOf(bare) }, ".b": { k9: nameOf(spelled) } },
+          ),
           () => undefined,
-        ),
-      ).toBeUndefined();
-      expect(
-        respellBareDidEnvelope({
-          version: 3,
-          schemaHash,
-          labelMap: { version: 1, entries: [entry([], "declared", [OWNER])] },
-        }, () => undefined),
-      ).toBeUndefined();
+        );
+
+        expect(respelled).toEqual(treeEnvelope(
+          { [nameOf(spelled)]: spelled },
+          { ".a": { k9: nameOf(spelled) }, ".b": { k9: nameOf(spelled) } },
+        ));
+      });
+
+      it("returns the envelope with a label the stored tree holds under a longer name still under it", () => {
+        const bare = { confidentiality: [OWNER] };
+        const kept = { confidentiality: [user(OTHER)] };
+        const longName = hashStringOf(kept).slice(0, 16);
+
+        const respelled = respellBareDidEnvelope(
+          treeEnvelope(
+            { [nameOf(bare)]: bare, [longName]: kept },
+            { ".a": { k9: nameOf(bare), k25: longName } },
+          ),
+          () => undefined,
+        ) as { labelMap: { labels: Record<string, unknown> } };
+
+        expect(Object.keys(respelled.labelMap.labels).sort()).toEqual(
+          [nameOf({ confidentiality: [user(OWNER)] }), longName].sort(),
+        );
+      });
+
+      it("returns `undefined` for an envelope whose tree holds no label to respell", () => {
+        const spelled = { confidentiality: [user(OWNER)] };
+        const gone = { $ref: "cid:fid1:gonegonegone" };
+
+        expect(
+          respellBareDidEnvelope(
+            treeEnvelope(
+              { [nameOf(spelled)]: spelled, gonegone: gone },
+              { k9: nameOf(spelled), k25: "gonegone" },
+            ),
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it("returns `undefined` for an envelope whose tree no reader can produce labels from", () => {
+        const bare = { confidentiality: [OWNER] };
+        const name = nameOf(bare);
+
+        for (
+          const labelMap of [
+            { version: 1, entries: [entry([], "declared", [OWNER])] },
+            { version: 2, labels: [bare], paths: [], entries: [[-1, 9, 0]] },
+            { version: 2, labels: { [name]: bare }, rows: { k9: "missing" } },
+            { version: 2, labels: { [name]: bare }, rows: { a: { k9: name } } },
+            { version: 2, labels: { bare }, rows: { k9: "bare" } },
+            {
+              version: 2,
+              labels: { [name]: bare, other: "not a label" },
+              rows: { k9: name },
+            },
+          ]
+        ) {
+          expect(
+            respellBareDidEnvelope(
+              { version: 3, schemaHash, labelMap },
+              () => undefined,
+            ),
+          ).toBeUndefined();
+        }
+      });
     });
   });
 

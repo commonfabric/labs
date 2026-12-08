@@ -275,7 +275,7 @@ special: it uses a compact metadata object, and traversal converts its
 `schemaHash` into a CID sigil link before loading the referenced document, and
 does the same for every label document the envelope references by
 `{ "$ref": "cid:…" }`, from the entries of a version-2 envelope or the
-label table of a version-3 one
+`labels` of a version-3 one
 ([content-addressed-cfc-labels.md](../content-addressed-cfc-labels.md)). Each
 synthesized link MUST declare
 [space scope](../content-addressed-schemas.md#schema-documents) even when the

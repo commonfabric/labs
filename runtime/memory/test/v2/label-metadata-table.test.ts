@@ -265,33 +265,43 @@ describe("label-metadata-table", () => {
     }
   });
 
-  it("returns a version-3 label table as it is, alone and beside a list map it compresses", () => {
-    // The rows of a table are arrays of numbers that index the document's
-    // own `labels` and `paths`, which no dictionary of a message stands for.
+  it("returns a version-3 label tree as it is, alone and beside a list map it compresses", () => {
+    // The rows of a tree hold names of the document's own `labels`, which no
+    // dictionary of a message stands for.
 
-    const table = {
+    const claim = { integrity: [{ type: "claim", name: "repeated-claim" }] };
+    const tree = {
       cfc: {
         version: 3,
         labelMap: {
           version: 2,
-          labels: [{ integrity: [{ type: "claim", name: "repeated-claim" }] }],
-          paths: [[-1, "secret"], [0, "long-enough-to-compress"]],
-          entries: Array.from({ length: 40 }, () => [1, 9, 0]),
+          labels: { claim },
+          rows: {
+            ".secret": Object.fromEntries(
+              Array.from(
+                { length: 40 },
+                (_, index) => [`.long-enough-to-compress-${index}`, {
+                  k9: "claim",
+                }],
+              ),
+            ),
+          },
         },
       },
     };
+
     for (const endpoint of endpoints) {
-      const alone = endpoint.wrap([table]);
+      const alone = endpoint.wrap([tree]);
       expect(endpoint.compress(alone)).toBe(alone);
       expect(endpoint.has(alone)).toBe(false);
       expect(endpoint.expand(alone)).toBe(alone);
 
-      const source = endpoint.wrap([compressibleDocument(), table]);
+      const source = endpoint.wrap([compressibleDocument(), tree]);
       const before = canonical(source);
       const compressed = endpoint.compress(source);
       expect(endpoint.has(compressed)).toBe(true);
       expect(canonical(compressed)).toContain(
-        canonical(table.cfc.labelMap).slice("fvj1:".length),
+        canonical(tree.cfc.labelMap).slice("fvj1:".length),
       );
       expect(canonical(endpoint.expand(compressed))).toBe(before);
       expect(canonical(source)).toBe(before);
