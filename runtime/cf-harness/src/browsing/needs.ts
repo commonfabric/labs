@@ -42,6 +42,7 @@ import {
 } from "../cfc-browsing.ts";
 import { isHttpsSite } from "../contracts/browser-host.ts";
 import { RELEASE_DECIDED, type ReleaseDecided } from "./declassifiers.ts";
+import { type NeedPattern, parseNeedPattern } from "./need-pattern.ts";
 import { isTypedDate } from "./typed-answer.ts";
 
 /** Where a need's value goes: every site the task visits, or one site. */
@@ -82,7 +83,7 @@ export type NeedSchema =
     type: "string";
     maxLength: number;
     minLength?: number;
-    pattern?: RegExp;
+    pattern?: NeedPattern;
   }
   | {
     type: "object";
@@ -175,6 +176,18 @@ export type NeedReleased = {
 /** What a need's basis is, when it has one. */
 export type NeedBasis = "uninfluenced" | NeedConsented;
 
+/** A level that asks for a date's month, and one that asks for its year. */
+const MONTH_LEVEL = /^(?:the\s+)?month$/i;
+const YEAR_LEVEL = /^(?:the\s+)?year$/i;
+
+/** The part of a date that `level` asks for, where code has a rule for it. */
+const dateLevelOf = (level: string): "month" | "year" | undefined =>
+  MONTH_LEVEL.test(level.trim())
+    ? "month"
+    : YEAR_LEVEL.test(level.trim())
+    ? "year"
+    : undefined;
+
 /** The annotations a schema may carry, which decide nothing. */
 const ANNOTATIONS: ReadonlySet<string> = new Set(["description", "title"]);
 
@@ -215,6 +228,16 @@ export const parseNeed = (input: unknown): NeedParse => {
   const parsed = parseNeedSchema(input.schema);
   if (parsed.error !== undefined) {
     return { error: `schema: ${parsed.error}` };
+  }
+  const part = dateLevelOf(String(level));
+  if (part !== undefined && parsed.schema.type === "date") {
+    // Code reduces a date to its month or year, which is no whole date, so
+    // no value could be released under this schema.
+    return {
+      error: `schema: a date at the level of its ${part} is a string of ${
+        part === "month" ? "the form YYYY-MM" : "four digits"
+      }, with a maxLength and a pattern, and not a string of format date`,
+    };
   }
   return {
     need: {
@@ -309,16 +332,14 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
       if (maxLength.value === undefined) {
         return { error: "every string states a maxLength" };
       }
-      let pattern: RegExp | undefined;
+      let pattern: NeedPattern | undefined;
       if (input.pattern !== undefined) {
         if (typeof input.pattern !== "string") {
-          return { error: "a pattern is a regular expression, as a string" };
+          return { error: "a pattern is a string" };
         }
-        try {
-          pattern = new RegExp(input.pattern, "u");
-        } catch {
-          return { error: "the pattern is not a regular expression" };
-        }
+        const read = parseNeedPattern(input.pattern);
+        if (read.error !== undefined) return { error: read.error };
+        pattern = read.pattern;
       }
       return refuse(["type", "maxLength", "minLength", "pattern"]) ?? {
         schema: {
@@ -351,14 +372,17 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
       ) {
         return { error: "required lists properties the object names" };
       }
-      const parsed: Record<string, NeedSchema> = {};
+      // A property may have any name, `__proto__` included, so each is made
+      // the record's own, which an assignment would not do.
+      const entries: [string, NeedSchema][] = [];
       for (const name of names) {
         const property = parseNeedSchema(properties[name]);
         if (property.error !== undefined) {
           return { error: `property ${name}: ${property.error}` };
         }
-        parsed[name] = property.schema;
+        entries.push([name, property.schema]);
       }
+      const parsed = Object.fromEntries(entries);
       return refuse(
         ["type", "properties", "required", "additionalProperties"],
       ) ?? {
@@ -505,7 +529,7 @@ export const validateNeedValue = (
       if (extra !== undefined) {
         return { error: `${where} has no property ${extra}` };
       }
-      const value: Record<string, unknown> = {};
+      const entries: [string, unknown][] = [];
       for (const name of names) {
         if (!Object.hasOwn(candidate, name)) {
           if (schema.required.includes(name)) {
@@ -519,9 +543,9 @@ export const validateNeedValue = (
           `${where}'s property ${name}`,
         );
         if (property.error !== undefined) return property;
-        value[name] = property.value;
+        entries.push([name, property.value]);
       }
-      return { value };
+      return { value: Object.fromEntries(entries) };
     }
     case "array": {
       if (
@@ -588,10 +612,6 @@ export const needSchemaHoldsString = (schema: NeedSchema): boolean =>
     Object.values(schema.properties).some(needSchemaHoldsString)) ||
   (schema.type === "array" && needSchemaHoldsString(schema.items));
 
-/** A level that asks for a date's month, and one that asks for its year. */
-const MONTH_LEVEL = /^(?:the\s+)?month$/i;
-const YEAR_LEVEL = /^(?:the\s+)?year$/i;
-
 /**
  * `candidate` at the need's `level`, with the evidence of that
  * (CFC §13.13.19.13, BD32). Where code has a rule for the candidate's form
@@ -608,12 +628,9 @@ export const generalizeToLevel = (
   author: string,
   source: unknown,
 ): { value: unknown; evidence: Generalized } => {
-  const reduced = isTypedDate(candidate)
-    ? MONTH_LEVEL.test(level.trim())
-      ? candidate.slice(0, 7)
-      : YEAR_LEVEL.test(level.trim())
-      ? candidate.slice(0, 4)
-      : undefined
+  const part = isTypedDate(candidate) ? dateLevelOf(level) : undefined;
+  const reduced = isTypedDate(candidate) && part !== undefined
+    ? candidate.slice(0, part === "month" ? 7 : 4)
     : undefined;
   const value = reduced ?? candidate;
   return {
@@ -649,7 +666,6 @@ export const needConsented = (
 /** What a release to the task decides from. */
 export interface TaskRelease {
   need: Need;
-  schema: NeedSchema;
 
   /** The value at the need's level, and the evidence of that. */
   value: unknown;
@@ -687,14 +703,29 @@ export const releaseNeedToTask = (
     integrity: [NeedReleased, Generalized, ...NeedConsented[]];
   }
   | undefined => {
-  const { need, task, basis, generalized } = release;
+  const { need, task, basis, generalized, released } = release;
   if (
     need.to !== "task" || basis === undefined ||
-    release.released >= MAX_TASK_RELEASES
+    !Number.isInteger(released) || released < 0 ||
+    released >= MAX_TASK_RELEASES
   ) {
     return undefined;
   }
-  const checked = validateNeedValue(release.schema, release.value);
+  // An assessment is a basis only for the need it judged, under the consent
+  // it judged it against.
+  if (
+    basis !== "uninfluenced" &&
+    (basis.intentId !== release.intentId ||
+      digestOfValue(basis.need) !== digestOfValue(need))
+  ) {
+    return undefined;
+  }
+  // The schema is the need's own, read again here, so that no other schema
+  // can stand in for it.
+  const schema = parseNeedSchema(need.schema).schema;
+  const checked = schema === undefined
+    ? { error: "no schema" }
+    : validateNeedValue(schema, release.value);
   if (checked.error !== undefined) {
     return undefined;
   }
@@ -733,7 +764,6 @@ export const releaseNeedToTask = (
 /** What a release to one site decides from. */
 export interface SiteRelease {
   need: Need;
-  schema: NeedSchema;
   value: unknown;
   generalized: Generalized;
   confidentiality: readonly CfcConfClause[];
@@ -764,7 +794,10 @@ export const releaseNeedToSite = (
     return undefined;
   }
   const { site } = need.to;
-  const checked = validateNeedValue(release.schema, release.value);
+  const schema = parseNeedSchema(need.schema).schema;
+  const checked = schema === undefined
+    ? { error: "no schema" }
+    : validateNeedValue(schema, release.value);
   if (checked.error !== undefined) {
     return undefined;
   }
