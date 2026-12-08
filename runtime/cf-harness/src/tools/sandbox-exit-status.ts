@@ -1,5 +1,5 @@
 import type { CfcStreamObservation, IFCLabel } from "@commonfabric/runner/cfc";
-import { cfcObservationFitsBound } from "../cfc-observation-policy.ts";
+import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
 import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import type { SandboxCommandResult } from "../sandbox/types.ts";
 import type { HarnessToolContext } from "./types.ts";
@@ -52,7 +52,7 @@ const sandboxMediationRequired = (
 
 type ObservedStream = Extract<CfcStreamObservation, { policy: "observed" }>;
 
-/** `stream` where the sandbox released it, else `undefined`. */
+/** `stream` where it is observed, else `undefined`. */
 const observedStream = (stream: CfcStreamObservation) =>
   stream.policy === "observed" ? stream : undefined;
 
@@ -97,35 +97,26 @@ export const releasedExitStatus = (
       raw: true,
     };
   }
-  const { exitCode, stderr } = cfcResult;
+  const { exitCode, ...streams } = disposeCfcSandboxResult(
+    cfcResult,
+    context.cfcReadMaxConfidentiality,
+    context,
+  );
   if (exitCode.policy !== "observed") return undefined;
   const printed = options.stdout === true && exitCode.value === 0;
-  const stdout = printed ? observedStream(cfcResult.stdout) : undefined;
+  const stdout = printed ? observedStream(streams.stdout) : undefined;
   if (printed && stdout === undefined) return undefined;
-  const fits = (label: IFCLabel | undefined) =>
-    cfcObservationFitsBound(
-      label?.confidentiality ?? [],
-      context.cfcReadMaxConfidentiality,
-      context,
-    );
   const label = mergeConfidentialityOnlyLabels([
     exitCode.label,
     ...streamLabels(stdout),
   ]);
-  if (!fits(label)) {
-    return undefined;
-  }
-  const failure = exitCode.value !== 0 && options.stderr !== false &&
-      stderr.policy === "observed"
-    ? stderr
+  const failure = exitCode.value !== 0 && options.stderr !== false
+    ? observedStream(streams.stderr)
     : undefined;
-  const failureLabel = mergeConfidentialityOnlyLabels([
-    label,
-    ...streamLabels(failure),
-  ]);
-  const released = failure !== undefined && fits(failureLabel)
-    ? { stderr: streamText(failure), label: failureLabel }
-    : { stderr: "", label };
+  const released = failure === undefined ? { stderr: "", label } : {
+    stderr: streamText(failure),
+    label: mergeConfidentialityOnlyLabels([label, ...streamLabels(failure)]),
+  };
   return {
     exitCode: exitCode.value,
     stdout: stdout === undefined ? "" : streamText(stdout),

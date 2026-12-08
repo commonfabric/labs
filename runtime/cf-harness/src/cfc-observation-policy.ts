@@ -3,7 +3,10 @@ import {
   atomsOutsideCeiling,
   type CfcConfClause,
   type CfcObservationMaxConfidentiality,
+  type CfcSandboxResult,
+  type CfcStreamObservation,
   clauseAlternatives,
+  type IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { clauseBearsReadFailedMarker } from "@commonfabric/runner/cfc/observation";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -69,3 +72,44 @@ export const cfcObservationFitsBound = (
 ): boolean =>
   clausesOutsideObservationBound(confidentiality, ceiling, policy)
     .length === 0;
+
+/**
+ * `result` as a run under `ceiling` and `policy` observes it. CFC §18.3: the
+ * disposition of a tool output "as `observed` or `opaque` MUST be determined by
+ * sink fit against that node's ceiling and observation policy". A channel the
+ * sandbox reports as observed stays observed where its label, and the label of
+ * each of its segments, fits that bound ({@link cfcObservationFitsBound}). It
+ * becomes opaque otherwise, keeping its label and nothing of its content, not
+ * even its length. An opaque or denied channel stays as it is.
+ */
+export const disposeCfcSandboxResult = (
+  result: CfcSandboxResult,
+  ceiling: CfcObservationMaxConfidentiality,
+  policy?: CfcObservationPolicy,
+): CfcSandboxResult => {
+  const fits = (labels: readonly IFCLabel[]): boolean =>
+    labels.every((label) =>
+      cfcObservationFitsBound(label.confidentiality ?? [], ceiling, policy)
+    );
+  const stream = (observation: CfcStreamObservation): CfcStreamObservation =>
+    observation.policy !== "observed" ||
+      fits([
+        observation.label,
+        ...observation.segments.map((segment) => segment.label),
+      ])
+      ? observation
+      : {
+        channel: observation.channel,
+        policy: "opaque",
+        label: observation.label,
+      };
+  const { exitCode } = result;
+  return {
+    ...result,
+    stdout: stream(result.stdout),
+    stderr: stream(result.stderr),
+    exitCode: exitCode.policy !== "observed" || fits([exitCode.label])
+      ? exitCode
+      : { policy: "opaque", label: exitCode.label },
+  };
+};

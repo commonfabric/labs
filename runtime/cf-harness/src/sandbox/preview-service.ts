@@ -2,6 +2,7 @@
  * Exchanges bounded frames with one offline service. A completed frame becomes
  * observable only after the native control channel certifies this guest.
  */
+import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
 import { cfcResultFromRunscSidecar } from "./runsc-cfc-result.ts";
 
 const limit = 64 * 1024 * 1024;
@@ -14,14 +15,18 @@ export function publicServiceObservation(json: string, id: string): boolean {
       sandboxId !== id || observation?.tracked !== true ||
       observation.public !== true
     ) return false;
-    return cfcResultFromRunscSidecar(
-      {
-        version: 1,
-        containerId: sandboxId,
-        cfcTaint: observation.label,
-      },
-      id,
-      { stdout: "", stderr: "", exitCode: 0 },
+    // The empty ceiling: observable only where nothing in it is confidential.
+    return disposeCfcSandboxResult(
+      cfcResultFromRunscSidecar(
+        {
+          version: 1,
+          containerId: sandboxId,
+          cfcTaint: observation.label,
+        },
+        id,
+        { stdout: "", stderr: "", exitCode: 0 },
+      ),
+      [],
     ).stdout.policy === "observed";
   } catch {
     return false;

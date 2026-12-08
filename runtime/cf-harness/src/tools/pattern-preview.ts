@@ -3,7 +3,7 @@
  * through an enforcing shell read. Only certified, requested artifacts return.
  */
 import type { ToolOutputId } from "../contracts/tool-result.ts";
-import type { IFCLabel } from "@commonfabric/runner/cfc";
+import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
 export interface PatternPreviewInput {
@@ -13,9 +13,6 @@ export interface PatternPreviewOutput {
   outputId: string;
   text: string;
 }
-
-const publicLabel = (label: IFCLabel) =>
-  !label.confidentiality?.length && !label.integrity?.length;
 
 /** Only the enforcing author sandbox may supply a request or receive certified artifacts. */
 async function transfer(
@@ -41,20 +38,18 @@ async function transfer(
       cfcModelContextInputLabelPaths: [["stdin"]],
     }),
   });
-  const cfc = result.cfcResult;
+  if (!result.cfcResult) throw new Error("withheld");
+  // The empty ceiling: only what nothing confidential covers comes back.
+  const { stdout, stderr, exitCode } = disposeCfcSandboxResult(
+    result.cfcResult,
+    [],
+  );
   if (
-    !cfc || cfc.exitCode.policy !== "observed" || cfc.exitCode.value !== 0 ||
-    !publicLabel(cfc.exitCode.label)
+    exitCode.policy !== "observed" || exitCode.value !== 0 ||
+    stderr.policy !== "observed" || stderr.truncated ||
+    stdout.policy !== "observed" || stdout.truncated
   ) throw new Error("withheld");
-  for (const stream of [cfc.stdout, cfc.stderr]) {
-    if (
-      stream.policy !== "observed" || stream.truncated ||
-      !publicLabel(stream.label) ||
-      stream.segments.some((s) => !publicLabel(s.label))
-    ) throw new Error("withheld");
-  }
-  if (cfc.stdout.policy !== "observed") throw new Error("withheld");
-  return cfc.stdout.segments.map((s) => s.text).join("").trimEnd();
+  return stdout.segments.map((s) => s.text).join("").trimEnd();
 }
 
 export const patternPreviewTool: HarnessToolDefinition<

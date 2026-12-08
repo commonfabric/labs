@@ -21,7 +21,8 @@ import {
 } from "../sandbox/types.ts";
 import { SandboxPathEscapeError } from "../sandbox/errors.ts";
 import { escapeForOperatorLog } from "../operator-log.ts";
-import type { HarnessToolDefinition } from "./types.ts";
+import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
+import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
 // Two RECOVERABLE tool errors the model itself can fix: it passed a `cwd`
 // outside the sandbox, or its command overran the time budget. Bash surfaces
@@ -89,12 +90,24 @@ export interface BashToolOutput {
 
 const CWD_MARKER_PREFIX = "__CF_HARNESS_CWD__";
 
+/**
+ * The text of `cfcResult`'s stdout where its label fits the read ceiling and
+ * observation policy of `context`, else `undefined`.
+ */
 const observedCfcStdout = (
   cfcResult: CfcSandboxResult | undefined,
-): string | undefined =>
-  cfcResult?.stdout.policy === "observed"
-    ? cfcResult.stdout.segments.map((segment) => segment.text).join("")
+  context: HarnessToolContext,
+): string | undefined => {
+  if (cfcResult === undefined) return undefined;
+  const { stdout } = disposeCfcSandboxResult(
+    cfcResult,
+    context.cfcReadMaxConfidentiality,
+    context,
+  );
+  return stdout.policy === "observed"
+    ? stdout.segments.map((segment) => segment.text).join("")
     : undefined;
+};
 
 const bashInputSchema = {
   type: "object",
@@ -417,7 +430,7 @@ export const bashTool: HarnessToolDefinition<BashToolInput, BashToolOutput> = {
       context.cfcEnforcementMode === "observe";
     const cwdSourceStdout = mayTrustCwdMarker
       ? result.stdout
-      : observedCfcStdout(result.cfcResult);
+      : observedCfcStdout(result.cfcResult, context);
     const parsedCwd = cwdSourceStdout !== undefined
       ? extractFinalWorkingDirectory(cwdSourceStdout, cwdMarker)
       : undefined;
