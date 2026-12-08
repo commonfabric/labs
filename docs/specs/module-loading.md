@@ -758,6 +758,10 @@ identity scan read, and its record surface (`importSpecs`, `exportNames`,
 `starTargetSpecs`). The entry for a program's entry module also lists, in
 order, the identity of every module that compile emitted (`programModules`),
 the helper module the compile injects included, which no identity edge reaches.
+A module that the compile of a program importing it put first, as a dependency,
+gains that list when a compile of its own program puts it. In the directory a
+serving host shares, that is the one case in which a module's file is written
+again.
 
 Two flows that compile a `system:` source into a space use it to avoid loading
 the compiler stack: creating a space's root from a source without source roots,
