@@ -7,7 +7,6 @@
 import {
   action,
   assert,
-  computed,
   multiUserTest,
   pattern,
   type Stream,
@@ -51,19 +50,12 @@ interface Setup {
 
 const sendGesture = { surface: "ChatSendSurface", action: "ChatSend" };
 const reactGesture = { surface: "ChatReactSurface", action: "ChatReact" };
-const unreactGesture = { surface: "ChatReactSurface", action: "ChatUnreact" };
 const typed = (text: string) => ({ type: "click", target: { value: text } });
 
 /** A message of the room's records, as an event names it. */
 function messageOf(cell: unknown): Writable<MessageRecord>;
 function messageOf(cell: unknown): unknown {
   return cell;
-}
-
-/** The stream a rendered control sends its click to. */
-function streamOf(value: unknown): Stream<{ type?: string }>;
-function streamOf(value: unknown): unknown {
-  return value;
 }
 
 const displayOf = (node: unknown): unknown =>
@@ -120,19 +112,6 @@ export const setup = pattern<Record<string, never>, Setup>(() => {
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const messages = setup.records.messages;
   const shared = setup.shared;
-  const unreact = computed(() =>
-    streamOf(propValue(
-      findNodeByProp(
-        innermostNode(shared[UI], (node) =>
-          hasText(node, "B1") &&
-          findNodeByProp(node, "aria-label", "Remove my reaction") !==
-            undefined),
-        "aria-label",
-        "Remove my reaction",
-      ),
-      "onClick",
-    ))
-  );
   return {
     [TESTS]: [
       { action: setup.aliceP.initialize, trustedUi: profileGesture },
@@ -185,16 +164,17 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
           editorDisplay(shared[UI], "A1") === "block"
         ),
       },
-      // Alice's unreact by emoji, as the rendered control is bound.
-      { action: unreact, event: {}, trustedUi: unreactGesture },
+      // Alice clicks the rendered control that removes her reaction.
+      { press: shared[UI], control: "✕", within: "B1" },
       {
         assertion: assert(() => reactionCount(messages) === 1),
       },
       {
         assertion: assert(() => removalDisplay(shared[UI], "B1") === "none"),
       },
-      // A second unreact by emoji removes nothing of Bob's.
-      { action: unreact, event: {}, trustedUi: unreactGesture },
+      // A second click, which finds no reaction of hers, removes nothing of
+      // Bob's.
+      { press: shared[UI], control: "✕", within: "B1" },
       {
         assertion: assert(() => reactionCount(messages) === 1),
       },
