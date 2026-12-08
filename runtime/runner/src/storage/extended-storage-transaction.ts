@@ -219,6 +219,7 @@ import {
   type Unit,
   type WriteError,
   type WriterError,
+  type WrittenDocument,
 } from "./interface.ts";
 import { validateLocalReadBasis } from "./local-read-policy.ts";
 import type { MergeableOpDelta } from "./mergeable-ops.ts";
@@ -4414,6 +4415,14 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
       this.getWriteDetails(target.space);
   }
 
+  getWrittenDocument(target: {
+    space: MemorySpace;
+    id: URI;
+    scope?: CellScope;
+  }): WrittenDocument | undefined {
+    return this.tx.getWrittenDocument?.(target);
+  }
+
   status(): StorageTransactionStatus {
     if (this.#statusOverride !== undefined) {
       return this.#statusOverride;
@@ -5792,6 +5801,14 @@ export class TransactionWrapper implements IExtendedStorageTransaction {
   }): Iterable<TransactionWriteDetail> {
     return this.#wrapped.getWriteDetailsForTarget?.(target) ??
       this.getWriteDetails(target.space);
+  }
+
+  getWrittenDocument(target: {
+    space: MemorySpace;
+    id: URI;
+    scope?: CellScope;
+  }): WrittenDocument | undefined {
+    return this.#wrapped.getWrittenDocument?.(target);
   }
 
   status(): StorageTransactionStatus {

@@ -680,6 +680,9 @@ claim on its container. A mergeable op is authorized by that claim the same way 
 whole-value `set` is: the authorization runs over the transaction's write log and
 the schema write-policy inputs, and the mergeable ops record those inputs exactly
 as `set` does, so migrating the list would not weaken the owner-write protection.
+A claim on the list's elements rather than its container is where the two
+differ: an append is held to it for the elements it adds, and a whole-value
+`set` of the list for every element the list holds.
 A test in `runtime/runner/test/profile-owner-cfc.test.ts` confirms this — an
 authorized writer's `addUnique` and `removeByValue` on an owner-protected list
 commit, and an unauthorized writer's are rejected. The list is left unmigrated

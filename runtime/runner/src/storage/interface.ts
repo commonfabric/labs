@@ -2353,6 +2353,22 @@ export interface IStorageTransaction {
   }): Iterable<TransactionWriteDetail>;
 
   /**
+   * Optional: the document at `target` as this transaction found it and as
+   * its writes leave it, or `undefined` for a document it has not written.
+   *
+   * A write detail describes one address, so the two documents are what
+   * says which positions a transaction that wrote several addresses changed.
+   * The answer is the transaction's own record of its writes: it is not a
+   * read, and adds nothing to what the transaction read. A caller must not
+   * change either document.
+   */
+  getWrittenDocument?(target: {
+    space: MemorySpace;
+    id: URI;
+    scope?: CellScope;
+  }): WrittenDocument | undefined;
+
+  /**
    * Retains the exact-instance commit basis of an elided write when its target
    * has pending state. The dependency adds neither a scheduling subscription
    * nor CFC value taint. Transactions without optimistic pending layers may
@@ -4700,6 +4716,15 @@ export interface TransactionReactivityLog {
   shallowReads: IMemorySpaceAddress[];
   writes: IMemorySpaceAddress[];
   attemptedWrites?: IMemorySpaceAddress[];
+}
+
+/** A document before a transaction's writes to it, and after them. */
+export interface WrittenDocument {
+  /** The document as the transaction found it. */
+  readonly before: FabricValue | undefined;
+
+  /** The document as the transaction's writes leave it. */
+  readonly after: FabricValue | undefined;
 }
 
 export interface TransactionWriteDetail {

@@ -1772,6 +1772,206 @@ const writeDetailsOf = (
   tx.getWriteDetailsForTarget?.(target) ?? tx.getWriteDetails?.(target.space) ??
     [];
 
+/** What a write detail wrote of its document's payload, and where. */
+type PayloadWrite = {
+  /** Payload path the detail wrote at; `[]` is the whole payload. */
+  path: string[];
+
+  /** Payload the detail left at `path`. */
+  value: FabricValue | undefined;
+
+  /** Payload `path` held when the detail's address was first written. */
+  previousValue: FabricValue | undefined;
+};
+
+/**
+ * The payload write `detail` records, or `undefined` for a detail at one of
+ * the document's own members, such as `cfc` or `source`, which writes no
+ * payload.
+ *
+ * A detail at the document root is a write of the whole payload. It carries
+ * the document itself, whose `value` member is the payload: the first write
+ * to a document that does not exist is recorded there, whatever path the
+ * write named, and so is a write of the whole document. A detail at
+ * `["value", ...path]` is a write at `path`.
+ */
+const payloadWriteOf = (
+  detail: TransactionWriteDetail,
+): PayloadWrite | undefined => {
+  const path = detail.address.path;
+  if (path.length === 0) {
+    const payload = (document: FabricValue | undefined) =>
+      isObjectOrArray(document)
+        ? (document as { value?: FabricValue }).value
+        : undefined;
+    return {
+      path: [],
+      value: payload(detail.value),
+      previousValue: payload(detail.previousValue),
+    };
+  }
+  if (path[0] !== "value") return undefined;
+  return {
+    path: path.slice(1).map(String),
+    value: detail.value,
+    previousValue: detail.previousValue,
+  };
+};
+
+/** The payload of a document before a transaction's writes and after them. */
+type PayloadChange = {
+  /** The payload as the transaction found it. */
+  before: FabricValue | undefined;
+
+  /** The payload the transaction's writes leave. */
+  after: FabricValue | undefined;
+};
+
+/** What a transaction did to the payload of one document. */
+type PayloadState = {
+  /** The payload writes, in the order their addresses were first written. */
+  writes: readonly PayloadWrite[];
+
+  /** Whether one of the writes is at `path` or above it. */
+  wroteAtOrAbove(path: readonly string[]): boolean;
+
+  /** Whether one of the writes is at `path` or beneath it. */
+  wroteAtOrBeneath(path: readonly string[]): boolean;
+
+  /**
+   * The payload before the transaction and after it, or `undefined` for a
+   * transaction that does not offer the documents it wrote.
+   */
+  change(): PayloadChange | undefined;
+};
+
+/** The paths of a document's payload writes, as a tree of their segments. */
+type WrittenPathNode = {
+  /** Whether a write is at this node's path. */
+  written: boolean;
+
+  /** The nodes one segment further, by segment. */
+  children: Map<string, WrittenPathNode>;
+};
+
+/** The payload states a transaction's documents had at one length of its log. */
+const payloadStates = new WeakMap<
+  IExtendedStorageTransaction,
+  { attempts: number; byDocument: Map<string, PayloadState> }
+>();
+
+/**
+ * What `tx` did to the payload of `target`'s document: its payload writes,
+ * and the payload it found and the one it leaves.
+ *
+ * A write detail keeps what its address held when the transaction first wrote
+ * there and what its last write there left, for that one address. Neither is
+ * what the document held before the transaction or holds after it once the
+ * transaction has written more than one address, so those two are taken from
+ * the transaction's own record of the document and not from any detail.
+ *
+ * The answer is kept for as long as the transaction's log of write attempts
+ * has the length it had, and is not kept for a transaction with no such log.
+ */
+const payloadStateOf = (
+  tx: IExtendedStorageTransaction,
+  target: {
+    space: MemorySpace;
+    id: URI;
+    scope: ReturnType<typeof normalizeCellScope>;
+  },
+): PayloadState => {
+  const attempts = getTransactionWriteAttempts(tx)?.length;
+  let kept = attempts === undefined ? undefined : payloadStates.get(tx);
+  if (attempts !== undefined && kept?.attempts !== attempts) {
+    kept = { attempts, byDocument: new Map() };
+    payloadStates.set(tx, kept);
+  }
+  const key = cfcDocumentKey(target);
+  const known = kept?.byDocument.get(key);
+  if (known !== undefined) return known;
+
+  const writes: PayloadWrite[] = [];
+  for (const detail of writeDetailsOf(tx, target)) {
+    if (detail.address.id !== target.id) continue;
+    if (normalizeCellScope(detail.address.scope) !== target.scope) continue;
+    const write = payloadWriteOf(detail);
+    if (write !== undefined) writes.push(write);
+  }
+  const payload = (document: FabricValue | undefined) =>
+    isObjectOrArray(document)
+      ? (document as { value?: FabricValue }).value
+      : undefined;
+  // A transaction that writes each member of a list by its own address has
+  // as many writes as members, and each member's decision asks which writes
+  // lie on its path, so the paths are indexed once.
+  const written: WrittenPathNode = { written: false, children: new Map() };
+  for (const { path } of writes) {
+    let node = written;
+    for (const segment of path) {
+      let child = node.children.get(segment);
+      if (child === undefined) {
+        child = { written: false, children: new Map() };
+        node.children.set(segment, child);
+      }
+      node = child;
+    }
+    node.written = true;
+  }
+  let change: { payloads: PayloadChange | undefined } | undefined;
+  const state: PayloadState = {
+    writes,
+    wroteAtOrAbove: (path) => {
+      let node: WrittenPathNode | undefined = written;
+      for (const segment of path) {
+        if (node.written) return true;
+        node = node.children.get(segment);
+        if (node === undefined) return false;
+      }
+      return node.written;
+    },
+    wroteAtOrBeneath: (path) => {
+      let node: WrittenPathNode | undefined = written;
+      for (const segment of path) {
+        node = node.children.get(segment);
+        if (node === undefined) return false;
+      }
+      return true;
+    },
+    change: () => {
+      if (change === undefined) {
+        const written = tx.getWrittenDocument?.(target);
+        change = {
+          payloads: written === undefined ? undefined : {
+            before: payload(written.before),
+            after: payload(written.after),
+          },
+        };
+      }
+      return change.payloads;
+    },
+  };
+  kept?.byDocument.set(key, state);
+  return state;
+};
+
+/**
+ * Whether one of `writes`, at or above `path`, found a value at `path`. A
+ * write keeps what its address held when the transaction first wrote there,
+ * so this holds for a value stored before the transaction and for one the
+ * transaction wrote and then wrote over.
+ */
+const someWriteReplacedValueAt = (
+  writes: readonly PayloadWrite[],
+  path: readonly string[],
+): boolean =>
+  writes.some((write) =>
+    concretePathHasPrefix(path, write.path) &&
+    write.previousValue !== undefined &&
+    getValueAtPath(write.previousValue, path.slice(write.path.length)) !==
+      undefined
+  );
+
 /**
  * The write details of `tx` covering the logical `path` of `target`'s
  * document, in the order their paths were first written.
@@ -7600,19 +7800,22 @@ export const writeDetailValueForTarget = (
   },
   key: "value" | "previousValue",
 ): FabricValue => {
-  const writeDetails = writeDetailsOf(tx, target);
   const targetPath = target.path.map((entry) => String(entry));
-  let matchingWrite:
-    | {
-      address: {
-        id: URI;
-        type?: MediaType;
-        path: readonly string[];
-      };
-      value?: FabricValue;
-      previousValue?: FabricValue;
-    }
-    | undefined;
+  // A write detail holds the value of one address, and the value at a path
+  // can rest on the details of several, so both values are read off the
+  // transaction's record of the document where it offers one. A transaction
+  // that offers none is reconstructed from the details below.
+  const state = payloadStateOf(tx, target);
+  const change = state.change();
+  if (change !== undefined) {
+    return state.wroteAtOrAbove(targetPath)
+      ? getValueAtPath(
+        key === "value" ? change.after : change.before,
+        targetPath,
+      )
+      : undefined;
+  }
+  let matchingWrite: PayloadWrite | undefined;
   let matchingWritePath: string[] | undefined;
   // Deeper ("descendant") writes under the target path are overlaid onto the
   // base value below, so a value recorded granularly (an envelope plus
@@ -7620,13 +7823,12 @@ export const writeDetailValueForTarget = (
   // field-by-field) reconstructs the same as one recorded coarsely (a single
   // whole-object write). Reconstruction must not depend on write granularity.
   const descendants: { rel: string[]; value: FabricValue | undefined }[] = [];
-  for (const write of writeDetails) {
-    if (write.address.id !== target.id) continue;
-    if (normalizeCellScope(write.address.scope) !== target.scope) continue;
-    if (write.address.path[0] !== "value") {
-      continue;
-    }
-    const writePath = write.address.path.slice(1).map((entry) => String(entry));
+  for (const detail of writeDetailsOf(tx, target)) {
+    if (detail.address.id !== target.id) continue;
+    if (normalizeCellScope(detail.address.scope) !== target.scope) continue;
+    const write = payloadWriteOf(detail);
+    if (write === undefined) continue;
+    const writePath = write.path;
     if (writePath.length > targetPath.length) {
       // Descendant write: when `targetPath` is a prefix, keep it to overlay
       // onto the base value (composing granular field-writes).
@@ -8001,6 +8203,7 @@ const writeInstallsInitialSchemaDefault = (
   // `FabricValue` -- though the runtime value is one (a native
   // `Uint8Array`/`Date` default interns to a `FabricPrimitive`).
   return previousWriteValueForTarget(tx, pathTarget) === undefined &&
+    !someWriteReplacedValueAt(payloadStateOf(tx, target).writes, path) &&
     valueEqual(
       writeValueForTarget(tx, pathTarget),
       schema.default,
@@ -8033,61 +8236,210 @@ const linkedWriteValueForPolicy = (
   });
 };
 
-// The values at a pattern path of `value` that differ from those at the same
-// positions of `previousValue`.
-//
-// A path segment never addresses anything inside a `FabricSpecialObject`, so
-// the descent stops at one rather than resolving the segment against its class
-// surface. That covers a `FabricInstance` as well: the descent runs over
-// ordinary stored values, a `FabricError` among them.
-//
-// TODO(danfuzz): stopping is an incomplete answer for an instance. No key of
-// its codec contents is reachable by property name, so a pattern path into one
-// resolves to no values and the policy condition it feeds is never evaluated
-// for that content. Fails open.
-const changedValuesAtPatternPath = (
+/**
+ * The members of `held` that a path can name: those of a list or a record,
+ * and none of a link, which holds no position beneath it (the link test comes
+ * first because the legacy representation writes a link as a record), nor of
+ * a `FabricSpecialObject`.
+ */
+const positionMembers = (
+  held: unknown,
+): Record<string, unknown> | undefined =>
+  !isPrimitiveCellLink(held) && isKeyableObjectOrArray(held)
+    ? held as Record<string, unknown>
+    : undefined;
+
+/**
+ * What `held`, the members `positionMembers()` returned, holds at `key`. A
+ * list holds its members at its indices and nothing else a path names: its
+ * `length` is its own property and not a member.
+ */
+const memberAt = (
+  held: Record<string, unknown> | undefined,
+  key: string,
+): unknown =>
+  held !== undefined && Object.hasOwn(held, key) &&
+    (!Array.isArray(held) || isArrayIndexPropertyName(key))
+    ? held[key]
+    : undefined;
+
+/**
+ * Whether `engages` holds for some position `path` names, from `depth` on, at
+ * which `value` and `previousValue` differ. It is called with what the
+ * position holds and what it held. A `*` segment names every member of a list
+ * and every entry of a record, on either side: a member that is gone is a
+ * position that holds `undefined`, as is every position beneath a container
+ * replaced with something that holds no members. Where the members are the
+ * positions, a member there on one side only differs even where it holds
+ * `undefined`.
+ *
+ * A path does not descend through a link: the reference is the value at that
+ * slot, so a link holds none of the positions beneath it. The link test comes
+ * first because the legacy representation writes a link as a record, which
+ * the container question reads as keyable.
+ *
+ * A path segment never addresses anything inside a `FabricSpecialObject`, so
+ * the descent stops at one and does not resolve the segment against its class
+ * surface. That covers a `FabricInstance` as well: the descent runs over
+ * ordinary stored values, a `FabricError` among them.
+ */
+const somePositionChanged = (
   value: unknown,
   previousValue: unknown,
   path: readonly string[],
-): unknown[] => {
-  if (path.length === 0) {
-    return fabricAwareEqual(value, previousValue) ? [] : [value];
+  depth: number,
+  engages: (value: unknown, previousValue: unknown) => boolean,
+): boolean => {
+  // TODO(danfuzz): stopping is an incomplete answer for an instance. No key
+  // of its codec contents is reachable by property name, so a pattern path
+  // into one resolves to no values and the policy condition it feeds is never
+  // evaluated for that content. Fails open.
+  if (value === previousValue) return false;
+  if (depth === path.length) {
+    return !fabricAwareEqual(value, previousValue) &&
+      engages(value, previousValue);
   }
 
-  const [head, ...rest] = path;
-  if (head === "*") {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-    const previousArray = Array.isArray(previousValue) ? previousValue : [];
-    return value.flatMap((item, index) =>
-      index in value
-        ? changedValuesAtPatternPath(item, previousArray[index], rest)
-        : []
+  const current = positionMembers(value);
+  const previous = positionMembers(previousValue);
+  if (current === undefined && previous === undefined) return false;
+  const beneath = (key: string): boolean =>
+    somePositionChanged(
+      memberAt(current, key),
+      memberAt(previous, key),
+      path,
+      depth + 1,
+      engages,
     );
+
+  const head = path[depth];
+  if (head !== "*") return beneath(head);
+  // A key names a member of a list only as an index in its one written
+  // form, a non-negative integer below the length: `00`, `-1`, `0.5` and the
+  // empty key name none, though each reads as a number.
+  //
+  // A member that is there on one side only was added or removed, whatever
+  // it holds: one that holds `undefined` reads as one that is not there, so
+  // where the members are the positions themselves, its presence is the
+  // change, and it engages an entry whatever branch the entry is in.
+  const present = (held: Record<string, unknown> | undefined, key: string) =>
+    held !== undefined &&
+    (Array.isArray(held)
+      ? isArrayIndexPropertyName(key) && Number(key) < held.length
+      : Object.hasOwn(held, key));
+  const member = (key: string): boolean => {
+    const now = present(current, key);
+    if (
+      depth + 1 === path.length && now !== present(previous, key) &&
+      memberAt(now ? current : previous, key) === undefined
+    ) {
+      return true;
+    }
+    return beneath(key);
+  };
+  const isList = (held: Record<string, unknown> | undefined) =>
+    held === undefined || Array.isArray(held);
+  if (isList(current) && isList(previous)) {
+    const length = Math.max(
+      (current as unknown[] | undefined)?.length ?? 0,
+      (previous as unknown[] | undefined)?.length ?? 0,
+    );
+    for (let index = 0; index < length; index++) {
+      if (member(String(index))) return true;
+    }
+    return false;
+  }
+  // Where a list is on one side and a record on the other, the list's
+  // members are still every index below its length: its own keys leave out
+  // a hole.
+  const keys = (held: Record<string, unknown> | undefined): string[] =>
+    held === undefined
+      ? []
+      : Array.isArray(held)
+      ? Array.from(held, (_, index) => String(index))
+      : Object.keys(held);
+  for (const key of keys(current)) {
+    if (member(key)) return true;
+  }
+  for (const key of keys(previous)) {
+    if (!present(current, key) && member(key)) return true;
+  }
+  return false;
+};
+
+/**
+ * Whether an attempt at `attempt` engages a position `path` names, from
+ * `depth` on, where the document holds `value` at the first `depth` segments
+ * of the attempt after the transaction and held `previousValue` there before
+ * it. The attempt is above the positions, or at or beneath a member whose own
+ * key is `*`, so its segments name the way down as far as they go, and a `*`
+ * of `path` past them names every member of a list and every entry of a
+ * record, on either side.
+ *
+ * An attempt at a position, or beneath it, engages the position. An attempt
+ * above it engages it where it holds a value on either side, whether or not
+ * the transaction leaves it as it found it (§8.10.2.1: "A no-op attempted
+ * write (attempted but value unchanged) still participates in write-side
+ * verification"); a position that holds nothing on both sides is not
+ * written, and neither is one `restated` names, which the caller decides by
+ * what it changes. Either way an entry inside a union branch is engaged only
+ * by a value of its branch (`engages`). `position` is the way down to
+ * `depth`, as the concrete keys walked.
+ *
+ * The members of each value are those `positionMembers()` and `memberAt()`
+ * give.
+ */
+const attemptEngagesPosition = (
+  value: unknown,
+  previousValue: unknown,
+  path: readonly string[],
+  attempt: readonly string[],
+  depth: number,
+  position: readonly string[],
+  engages: (value: unknown, previousValue: unknown) => boolean,
+  conditional: boolean,
+  restated: (position: readonly string[]) => boolean,
+): boolean => {
+  if (depth === path.length) {
+    if (attempt.length >= path.length) {
+      return !conditional || engages(value, previousValue);
+    }
+    return (value !== undefined || previousValue !== undefined) &&
+      !restated(position) && engages(value, previousValue);
   }
 
-  // A pattern path does not descend through a link: the reference is the value
-  // at that slot, and what it points at is resolved elsewhere. Under the
-  // legacy representation a link is written as a record, which the container
-  // question reads as keyable, so this test is what stops the descent there.
-  // Under `modernCellRep` a link is a `FabricLink`, which that question stops
-  // at on its own.
-  if (isPrimitiveCellLink(value) || !isKeyableObjectOrArray(value)) {
-    return [];
+  const current = positionMembers(value);
+  const previous = positionMembers(previousValue);
+  if (current === undefined && previous === undefined) return false;
+  const beneath = (key: string): boolean =>
+    attemptEngagesPosition(
+      memberAt(current, key),
+      memberAt(previous, key),
+      path,
+      attempt,
+      depth + 1,
+      [...position, key],
+      engages,
+      conditional,
+      restated,
+    );
+
+  if (depth < attempt.length) return beneath(attempt[depth]);
+  const head = path[depth];
+  if (head !== "*") return beneath(head);
+  const visited = new Set<string>();
+  for (const held of [current, previous]) {
+    if (held === undefined) continue;
+    const keys = Array.isArray(held)
+      ? Array.from(held, (_, index) => String(index))
+      : Object.keys(held);
+    for (const key of keys) {
+      if (visited.has(key)) continue;
+      visited.add(key);
+      if (beneath(key)) return true;
+    }
   }
-  const previousChild = !isPrimitiveCellLink(previousValue) &&
-      isKeyableObjectOrArray(previousValue)
-    ? (previousValue as Record<string, unknown>)[head]
-    : undefined;
-  if (!(head in value)) {
-    return [];
-  }
-  return changedValuesAtPatternPath(
-    (value as Record<string, unknown>)[head],
-    previousChild,
-    rest,
-  );
+  return false;
 };
 
 const concretePathHasPrefix = (
@@ -8346,34 +8698,42 @@ const ifcEntryAppliesToAttemptedWrite = (
   const matchesValue = (value: unknown): boolean =>
     !conditional ||
     wildcardPolicyMatchesValue(tx, target, schema, value, root);
+  // An entry inside a union branch governs a position that holds a value of
+  // its branch, and one that held such a value before the transaction: a
+  // write that puts a value of another branch there changes the governed
+  // value as much as one that takes it away.
+  const engages = (value: unknown, previousValue: unknown): boolean =>
+    !conditional ||
+    (value !== undefined && matchesValue(value)) ||
+    (previousValue !== undefined && matchesValue(previousValue));
+  const state = payloadStateOf(tx, target);
+  const overlaps = (position: readonly string[]): boolean =>
+    state.wroteAtOrAbove(position) || state.wroteAtOrBeneath(position);
+  // Whether a position that now holds `value` held, before the transaction,
+  // another value the entry's branch governs. A transaction that does not
+  // offer the document it found is taken to have found one.
+  const heldEngages = (position: readonly string[], value: unknown) => {
+    if (!conditional || !overlaps(position)) return false;
+    const change = state.change();
+    if (change === undefined) return true;
+    const held = getValueAtPath(change.before, position);
+    return held !== undefined && !fabricAwareEqual(held, value) &&
+      matchesValue(held);
+  };
   const wildcardIndex = path.indexOf("*");
   if (wildcardIndex === -1) {
-    const writes = writeDetailsOf(tx, target);
     // Owner adoption changes policy while retaining the stored bytes. It is
     // still a policy attempt and must pass every ordinary requirement gate.
+    //
+    // A write at the path, beneath it, or above it touches it, and a write
+    // of the whole document is above every path.
     let touched = writePolicyInputsForDocument(tx, target).some((input) =>
       input.kind === "owner-adoption" && tx.isRuntimeWritePolicyInput(input) &&
       input.target.space === target.space && input.target.id === target.id &&
       normalizeCellScope(input.target.scope) === target.scope &&
       arraysEqual(input.target.path, path)
-    );
-    let detailedTarget = false;
-    for (const write of writes) {
-      if (write.address.id !== target.id) continue;
-      if (normalizeCellScope(write.address.scope) !== target.scope) continue;
-      if (write.address.path[0] !== "value") continue;
-      detailedTarget = true;
-      const writePath = write.address.path.slice(1).map((entry) =>
-        String(entry)
-      );
-      if (
-        concretePathHasPrefix(path, writePath) ||
-        concretePathHasPrefix(writePath, path)
-      ) {
-        touched = true;
-        break;
-      }
-    }
+    ) || overlaps(path);
+    const detailedTarget = state.writes.length > 0;
     if (!touched) {
       // The reactivity log's `writes` are derived from the same changes as
       // the write details, and list every ancestor whose shallow structure a
@@ -8390,16 +8750,26 @@ const ifcEntryAppliesToAttemptedWrite = (
         write: IMemorySpaceAddress,
         ancestorTouches: boolean,
       ): boolean => {
-        if (write.space !== target.space) return false;
-        if (write.id !== target.id) return false;
-        if (normalizeCellScope(write.scope) !== target.scope) return false;
+        if (write.space !== target.space) {
+          return false;
+        }
+        if (write.id !== target.id) {
+          return false;
+        }
+        if (normalizeCellScope(write.scope) !== target.scope) {
+          return false;
+        }
         // The reactivity log records the journal's document-rooted paths.
         const writePath = canonicalizeDocumentPath(toDocumentPath(write.path));
-        if (writePath === undefined) return false;
+        if (writePath === undefined) {
+          return false;
+        }
         return concretePathHasPrefix(writePath, path) ||
           (ancestorTouches && concretePathHasPrefix(path, writePath));
       };
-      touched = log.writes.some((write) => reaches(write, !detailedTarget)) ||
+      touched = log.writes.some((write) =>
+        reaches(write, !detailedTarget)
+      ) ||
         (log.attemptedWrites ?? []).some((write) => reaches(write, true));
     }
     if (!touched) {
@@ -8408,75 +8778,174 @@ const ifcEntryAppliesToAttemptedWrite = (
     const pathTarget = { ...target, path };
     const value = effectiveValueForTarget(tx, pathTarget);
     if (path.length === 0) {
-      return value === undefined ||
-        matchesValue(value);
+      return value === undefined || matchesValue(value) ||
+        heldEngages(path, value);
     }
     if (value === undefined) {
-      return previousWriteValueForTarget(tx, pathTarget) !== undefined;
+      // A path left empty was written where a write took a value away.
+      return someWriteReplacedValueAt(state.writes, path);
     }
-    return value !== undefined &&
-      matchesValue(value);
+    return matchesValue(value) || heldEngages(path, value);
   }
 
   // Only a write of the payload names a path of the value. A write to a
   // metadata field such as `result` names none, so a wildcard never takes it
-  // for an item.
+  // for an item. A write beneath a member the pattern names is a write of
+  // that member.
   const log = tx.getReactivityLog();
-  const exactAttemptedPaths = [
-    ...log.writes,
-    ...(log.attemptedWrites ?? []),
-  ].flatMap((write) => {
-    if (
-      write.space !== target.space ||
-      write.id !== target.id ||
-      normalizeCellScope(write.scope) !== target.scope
-    ) {
-      return [];
-    }
-    // The reactivity log records the journal's document-rooted paths.
-    const writePath = canonicalizeDocumentPath(toDocumentPath(write.path));
-    return writePath !== undefined && pathPatternMatches(path, writePath) &&
-        !writePath.includes("*")
-      ? [writePath]
-      : [];
-  });
-  if (exactAttemptedPaths.length > 0) {
-    return exactAttemptedPaths.some((writePath) =>
-      matchesValue(effectiveValueForTarget(tx, { ...target, path: writePath }))
-    );
-  }
-
-  const writes = writeDetailsOf(tx, target);
-  const prefix = path.slice(0, wildcardIndex);
-  for (const write of writes) {
-    if (write.address.id !== target.id) continue;
-    if (normalizeCellScope(write.address.scope) !== target.scope) continue;
-    if (write.address.path[0] !== "value") continue;
-    const writePath = write.address.path.slice(1).map((entry) => String(entry));
-    if (pathPatternMatches(path, writePath)) {
-      return !fabricAwareEqual(write.value, write.previousValue) &&
-        matchesValue(write.value);
-    }
-    if (concretePathHasPrefix(prefix, writePath)) {
-      const relativePrefix = prefix.slice(writePath.length);
-      const value = getValueAtPath(write.value, relativePrefix);
-      const previousValue = write.previousValue === undefined
-        ? undefined
-        : getValueAtPath(write.previousValue, relativePrefix);
-      const matches = changedValuesAtPatternPath(
-        value,
-        previousValue,
-        path.slice(wildcardIndex),
-      );
+  const logged = (
+    writes: readonly IMemorySpaceAddress[],
+  ): (readonly string[])[] =>
+    writes.flatMap((write) => {
       if (
-        matches.some((match) => matchesValue(match))
+        write.space !== target.space ||
+        write.id !== target.id ||
+        normalizeCellScope(write.scope) !== target.scope
       ) {
-        return true;
+        return [];
       }
+      // The reactivity log records the journal's document-rooted paths.
+      const writePath = canonicalizeDocumentPath(toDocumentPath(write.path));
+      return writePath === undefined ? [] : [writePath];
+    });
+  // The attempts a writer marked, each with a read of the address it
+  // attempts, whether or not the write changes what is there.
+  const marked = logged(log.attemptedWrites ?? []);
+  const loggedPaths = [
+    ...logged(log.writes),
+    ...marked,
+    ...state.writes.map((write) => write.path),
+  ];
+  // The log and the details name a member once for each write at or beneath
+  // it, and each member is decided once.
+  const attemptedMembers = new Map<string, readonly string[]>();
+  for (const writePath of loggedPaths) {
+    if (writePath.length < path.length) continue;
+    const member = writePath.slice(0, path.length);
+    if (pathPatternMatches(path, member) && !member.includes("*")) {
+      attemptedMembers.set(JSON.stringify(member), member);
+    }
+  }
+  if (
+    attemptedMembers.values().some((member) => {
+      const value = effectiveValueForTarget(tx, { ...target, path: member });
+      return matchesValue(value) || heldEngages(member, value);
+    })
+  ) {
+    return true;
+  }
+
+  const aboveMembers = (written: readonly string[]): boolean =>
+    written.length < path.length &&
+    pathPatternMatches(path.slice(0, written.length), written);
+  // A member whose own key is `*` is not among the members read off the log
+  // above, since its path reads as the pattern does, so a write at or
+  // beneath it is decided below.
+  const atStarMember = (written: readonly string[]): boolean => {
+    const member = written.slice(0, path.length);
+    return member.length === path.length && member.includes("*") &&
+      pathPatternMatches(path, member);
+  };
+
+  // An attempt a writer marked above the members, a write of the list or of
+  // the whole document among them, attempts each member beneath it that
+  // holds a value on either side, changed or not; one at or beneath a member
+  // whose own key is `*` attempts that member. The payloads the transaction
+  // found and leaves decide which members hold a value. Where it wrote
+  // nothing in the document, or does not offer the two, the value at each
+  // attempted address is read where the writer read it, and taken to be what
+  // the address held before as well: a member the transaction took away was
+  // taken away by a write, which the rule for writes below holds to the
+  // requirement.
+  const markedAttempts = marked.filter((written) =>
+    aboveMembers(written) || atStarMember(written)
+  );
+  if (markedAttempts.length > 0) {
+    // TODO(berni): pending https://github.com/commonfabric/specs/pull/67,
+    // with no marker of its own while the marker budget is taken. §8.15.4
+    // permits a restatement only where the complete stored label envelope is
+    // unchanged, and holds the members of a re-staged list slot to every
+    // attempt above them; this admits a release that appends a writer to
+    // their policy, as the replay waiver does not for a re-staged concrete
+    // slot. Decide the two alike, or drop this, when the specs ruling lands.
+    //
+    // A setup's re-staging of the argument slots the runtime records as
+    // carried over from the stored argument is the runtime's own
+    // restatement, which holds the members of such a slot, as a raw write
+    // does, only where it changes them: that is the rule below for writes.
+    const replayedSlots = writePolicyInputsForDocument(tx, target).flatMap((
+      input,
+    ) =>
+      input.kind === "initialization" && input.mode === "replay" &&
+        tx.isRuntimeWritePolicyInput(input) &&
+        sameDocument(input.target, target)
+        ? [canonicalizeLogicalPath(input.target.path)]
+        : []
+    );
+    const restated = (position: readonly string[]) =>
+      replayedSlots.some((slot) => concretePathHasPrefix(position, slot));
+    const change = state.change();
+    if (
+      markedAttempts.some((attempt) => {
+        if (change !== undefined) {
+          return attemptEngagesPosition(
+            change.after,
+            change.before,
+            path,
+            attempt,
+            0,
+            [],
+            engages,
+            conditional,
+            restated,
+          );
+        }
+        const depth = Math.min(attempt.length, path.length);
+        const value = tx.readValueOrThrow(
+          { ...target, path: attempt.slice(0, depth) },
+          { meta: INTERNAL_VERIFIER_META },
+        );
+        return attemptEngagesPosition(
+          value,
+          value,
+          path,
+          attempt,
+          depth,
+          attempt.slice(0, depth),
+          engages,
+          conditional,
+          restated,
+        );
+      })
+    ) {
+      return true;
     }
   }
 
-  return false;
+  // A write the storage layer applied above the members, the whole document
+  // included, writes each member the transaction leaves other than it found
+  // it: changed, added or removed. For the runtime's own raw write
+  // (`setRaw()`, a transaction's direct write), which marks no attempt, those
+  // are all the members it writes. They are read off the payload before the
+  // transaction and the payload after it, since a write detail describes one
+  // address and not the document. A transaction that does not offer the two
+  // is taken to have written each member.
+  if (
+    state.writes.some((write) =>
+      aboveMembers(write.path) || atStarMember(write.path)
+    )
+  ) {
+    const change = state.change();
+    return change === undefined ||
+      somePositionChanged(change.after, change.before, path, 0, engages);
+  }
+
+  // For a transaction that offers no write details the log is all there is,
+  // and a write it lists above the members is taken to have written each of
+  // them.
+  return tx.getWriteDetailsForTarget === undefined &&
+    tx.getWriteDetails === undefined &&
+    loggedPaths.some(aboveMembers);
 };
 
 // Epic D4 — per-write read-prefix provenance

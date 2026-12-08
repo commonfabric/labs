@@ -316,13 +316,28 @@ conformance checklist asks for, and this is the record it asks for. §4.6.3's
 existence channel is the neighboring disclosure, carried as SC-4 in
 [`cfc-spec-changes.md`](./cfc-spec-changes.md).
 
+## An append's read of its array
+
+One destination read of the diff carries no attempted-write marker: an
+append's (`push()`, `pushAll()`, `addUnique()`) read of the array it appends
+to. The append attempts the elements it adds, at positions the runtime
+chooses, and no element the array already holds, so its read of the array is
+not an attempt there; commit preparation would otherwise hold the append to
+every requirement on the array's existing elements. It carries
+`mergeableOpRead` in place of the marker, which keeps it out of the commit's
+conflict set, as the append's own read of the array is kept out, and it is
+still a read in the reactivity log. An append that adds nothing to an array
+it finds stored writes nothing, so it records no write policy for the array
+either.
+
 ## What this does not change
 
 Beyond the flow join and the per-write input gate, the marker changes nothing
 about either read. What each read is recorded as follows from the rest of its
 metadata, which this marker sits beside rather than replaces.
 
-The diff's destination read carries `markReadAsAttemptedWrite`, so:
+Every other destination read of the diff carries `markReadAsAttemptedWrite`,
+so:
 
 - it is still recorded in `attemptedWrites`, which is what gives the label
   machinery a record of the paths a transaction meant to write before a
