@@ -7,6 +7,7 @@ import {
 } from "@std/assert";
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 
 import {
   assertRunscCfcPolicyForMode,
@@ -815,9 +816,10 @@ test("a session is refused in an enforcing mode, before anything runs", async ()
 
 test("an observing session call carries its own CFC context in and result out", async () => {
   const runner = new FakeRunscRunner();
+  const alice = { type: CFC_ATOM_TYPE.User, subject: "did:key:alice" };
   runner.resultTaint = {
     string: "{conf: User(did:key:alice), integ: ∅}",
-    xattrJSON: { confidentiality: [{ subject: "did:key:alice" }] },
+    xattrJSON: { confidentiality: [alice] },
   };
   const runtime = new RunscSandboxRuntime(config(), runner);
   const result = await runtime.runShell({
@@ -840,11 +842,9 @@ test("an observing session call carries its own CFC context in and result out", 
     JSON.parse(runner.execContexts[0]).cfcEnforcementMode,
     "observe",
   );
-  // And the exec's own result decided the verdict: confidential, so opaque.
-  assertEquals(result.cfcResult?.stdout.policy, "opaque");
-  assertEquals(result.cfcResult?.stdout.label, {
-    confidentiality: [{ subject: "did:key:alice" }],
-  });
+  // And the exec's own result carries the label the output is reported under.
+  assertEquals(result.cfcResult?.stdout.policy, "observed");
+  assertEquals(result.cfcResult?.stdout.label, { confidentiality: [alice] });
   // The session container itself was started with no context: nothing seeds
   // the container's own labels, each call brings its own.
   assert(!runner.spawns[0].args.includes("--cfc-invocation-context-fd"));

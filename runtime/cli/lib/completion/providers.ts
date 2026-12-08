@@ -1086,6 +1086,13 @@ const OPTION_VALUE_PROVIDERS: Readonly<Record<string, OptionProvider>> = {
     ["index join"],
     () => Promise.resolve(directive({ kind: "files", glob: "*.json" })),
   ),
+  // `cf index admit --role`: the roles an admission can give.
+  role: onlyOn(["index admit"], async () => {
+    const { PATTERN_INDEX_ADMIT_ROLES } = await import(
+      "@commonfabric/pattern-index/roles"
+    );
+    return values(PATTERN_INDEX_ADMIT_ROLES.map((value) => ({ value })));
+  }),
   // `cf index email-queue --status`: the index's three queue states.
   status: onlyOn(
     ["index email-queue"],

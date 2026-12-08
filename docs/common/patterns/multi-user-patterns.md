@@ -17,6 +17,15 @@ If a value should be visible to everyone in the same space, make it
 sessions, make it `PerUser<T>`. If opening the same piece in a new tab should
 start with a fresh value, make it `PerSession<T>`.
 
+A page load is a new session, so everything derived from a `PerSession<T>`
+value is derived and committed again by each load, and a runtime that serves
+the pattern starts it for each load. Selection and modal state that feeds
+derivations which scale with the data, such as one per row of a list, costs
+that much on every load. Where such state may follow the user across tabs,
+make it `PerUser<T>`: it is derived once for the user, and a later load reads
+it as stored. The FabriChat room keeps its open thread, open editor and drafts
+this way (`patterns/system/fabrichat/room.tsx`).
+
 Scopes are data-addressing boundaries, not authorization boundaries. Use CFC/IFC
 policy for enforcement, trusted writes, and role-protected operations.
 

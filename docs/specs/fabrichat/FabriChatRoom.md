@@ -45,17 +45,41 @@ the messages' authors, keyed by profile cell. A room with `about`, which only a
 manager creates, is its space's root, and reads only its own roster: its
 `#default` is itself. `roster` is a link to the roster the room stores.
 `messages` (its `count`, `oldestAt`, `newestAt`, `latest`, and `threads`) is
-computed from the messages when it's read, and isn't stored. The reader's
-profile is what the room's `#profile` wish finds, in a `PerSession` instance,
-so each session holds its own. `canSend`, `canAdd`, `viewer`, and
+computed from the messages when it's read, and isn't stored.
+
+The room finds its reader's profile with two `#profile` wishes. One is the
+user's, which every session of the user shares, and the other is declared
+`PerSession`, so each session holds its own. `canSend`, `canAdd`, `viewer`, and
 `messageRights` are computed for each session, in a `PerSession` instance of
-each: `canSend` from the reader's access and profile, `canAdd` from their
-access, `viewer` from their profile and access, and `messageRights` from those
-and the messages, for every message at once. So are the values the room's
-rendering derives from them: whether its composers are disabled, and, in one
-record for all the message rows, keyed by message, which of each row's edit,
-delete, and obliterate controls show and whether its editor does. A row reads
-its own entry.
+each, from the profile the session's own wish finds: `canSend` from the
+reader's access and profile, `canAdd` from their access, `viewer` from their
+profile and access, and `messageRights` from those and the messages, for every
+message at once.
+
+The room's rendering and its handlers read the user's profile, and the
+rendering reads none of those four values. The user's wish holds one answer
+for all of a person's sessions, so a session that acts as a profile the
+person's other sessions do not act as shares their answer: where the room is
+served, the wish answers once for the user, and where each client runs it, the
+answer is the one written last. Where a host gives two sessions of one
+person different preferred profile spaces and each client runs the room, the
+two sessions write the user's answer back and forth, and a send from one of
+them can fail with a `CommitConvergenceError` and be lost. The shell sets no
+preferred profile space, so it does not produce this.
+
+What the rendering derives of its reader is stored for each user, in `PerUser`
+values: whether its composers are disabled,
+whether its retitle and add controls show, and one small record of the reader,
+their principal, whether they can send, and whether they hold OWNER. Each
+message row decides its own edit, delete, and obliterate controls from that
+record and its message, in one `PerUser` value of the row, beside one value it
+derives from the message alone, which every reader shares. For each emoji its
+message holds reactions with, the row derives one more `PerUser` value, which
+says whether the reader is among the emoji's reactors. A page load is a new
+session, so a value stored for each session is derived again by every load, and
+a runtime that serves the room derives it for every load. Stored for each user,
+it is derived once for that user, and a later load of theirs derives none of it
+again.
 
 `members` is computed by `memberSet()`, in the shared social-space code
 (`patterns/system/social-space/member-set.ts`), from the space's access list,
@@ -67,10 +91,26 @@ derived under their own access, which every session of theirs shares.
 
 The contract's derived `PerUser` value is `members`.
 
-The room's `[UI]` keeps its composer's state, the drafts, the reply and the
-attachments being composed, in `PerSession` values of its own, so two
-placements of the same room open in one session show the same composer state,
-as one conversation shown twice should.
+The room's `[UI]` keeps what its reader has open, the drafts, the reply and
+the attachments being composed, the open thread, and each row's open editor
+and reaction picker, in `PerUser` values of its own. So they follow a person
+across their sessions and tabs: a draft typed in one tab is the draft in
+another, and a thread open in one is open in the next page load. The main
+composer's draft is a cell no derivation reads, so typing changes nothing the
+room derives. A reader has one editor open at a time: opening the editor of
+one message closes the one open on another.
+
+The add control's picker of people is a pattern of its own, which the room
+instantiates only while its reader has it open. The **Add people from your
+chats** control opens it for the user and asks their manager for its people
+for the session, and **Done adding from your chats** closes it. The manager
+lists its people for each session that asks, so what the picker derives is the
+session's own: a reader who leaves it open has the room derive it again on
+every load until they close it, and a reader who hasn't opened it holds none.
+The control that opens the picker shows to every reader who can add, whether
+or not they have a manager, since it reads nothing of the manager. An open
+picker with no one to offer and no manager to ask says that there is no one
+from the reader's chats to add.
 
 The main composer and each thread hold independent drafts, each with the exact
 text and the identity of its latest edit. Each thread composer owns a draft cell,
@@ -106,8 +146,8 @@ entry its request added, as
 the store's `remove`, under the request id `<add's request id>-remove`, and
 only for an entry the outcome of its own `add` names. A file the store has
 added is removed as it is taken out. A file still being added leaves the list
-and the send at once, and is kept in the composer's session state until the
-store answers: nothing in a pattern runs when an outcome lands, so the
+and the send at once, and is kept in the composer's state for the user until
+the store answers: nothing in a pattern runs when an outcome lands, so the
 composer sends its `remove` at the first run of one of its own handlers, an
 attach, a take-out or a send, that finds the `add` done, and drops it once the
 `add` is refused. A `remove` refused as `not-found` counts as done. Any other
@@ -117,7 +157,7 @@ entry stays. Attaching the same file again is a new `add`. The composer
 removes nothing when its room leaves the client, as when the person forgets
 it, since nothing it can observe marks that: a file in a draft left that way,
 and one taken out while being added with no later run of the composer's
-handlers in its session, keeps its entry. That is acceptable, because the
+handlers for that user, keeps its entry. That is acceptable, because the
 store is meant to be reachable and managed directly, through its own view
 ([`FileStoreView`](../fabrifile/FileStoreView.md)), where such an entry can be
 removed like any other; the composer's removal keeps the common case tidy, and
@@ -128,12 +168,12 @@ offering file storage does ([`FileStoreView`](../fabrifile/FileStoreView.md)).
 Beside the attach control, such a room offers a **Files** control once it names
 a store (`fileStore`). A room that names none offers none, and so does a room
 that isn't its space's root, whose files are its root's to show. Pressing it
-opens the files for that session alone, which it keeps in a `PerSession` value
-of its own, and the room then instantiates `FileStoreView` on the store, under
-the composer. Pressing it again, as **Hide files**, closes them. The view is mapped from a list of the
-session's own that holds the store only while its files are open, so a session
-that hasn't opened them holds no view, and nothing reads the store's entries
-for it. What the view offers each viewer is the view's own decision.
+opens the files for that user alone, which it keeps in a `PerUser` value of
+its own, and the room then instantiates `FileStoreView` on the store, under
+the composer. Pressing it again, as **Hide files**, closes them. The view is
+mapped from a list of the user's own that holds the store only while their
+files are open, so a reader who hasn't opened them holds no view, and nothing
+reads the store's entries for them. What the view offers each viewer is the view's own decision.
 
 ## Writers
 

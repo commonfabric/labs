@@ -116,7 +116,14 @@ cell a new name. The FabriChat manager is the worked case: its rooms, people and
 found rooms are derived per user in documents named for it
 (`patterns/system/fabrichat/manager.tsx`), and
 `patterns/integration/fabrichat-manager-sessions-multi-runtime.test.ts` pins
-that a later session's session-scoped writes do not grow with the rooms.
+that a later session's session-scoped writes do not grow with the rooms. The
+FabriChat room is the worked case for a rendering: what its reader has open, and
+what each message row derives of its reader, is stored per user
+(`patterns/system/fabrichat/room.tsx`,
+`patterns/system/fabrichat/message-row.tsx`), so a returning reader's load
+derives none of it again, and
+`patterns/integration/fabrichat-room-sessions-multi-runtime.test.ts` pins that a
+later session's session-scoped writes do not grow with the messages.
 
 `PerAny<T>` is rare. Use it only when an inner value must override an outer
 scope declaration and may validly come from any concrete scope:
@@ -207,10 +214,11 @@ list a computed of that scope, such as `computed((): PerSession<Item[]> => …)`
 `map` stores its result, and the instances it starts, at the scope of the list
 it maps, so each session holds its own rows and no viewer's choice replaces
 another's. A `display` prop stays the tool for a part of one row that differs by
-viewer. The worked case is `threadMessages` in
-`patterns/system/fabrichat/room.tsx`: mapping the open thread's messages in
-place of every message took a load of a thirty-message room from sixty row
-instances to thirty, and its first run from committing two row trees to one.
+viewer. The worked case is `threadMessagesForUser` in
+`patterns/system/fabrichat/room.tsx`, a `PerUser` list of the open thread's
+messages: mapping it in place of every message took a load of a thirty-message
+room from sixty row instances to thirty, and its first run from committing two
+row trees to one.
 
 A mapped child that derives its own facts from the list it is an element of
 reads the whole list once per element. A row usually holds the list cell

@@ -294,6 +294,50 @@ currency. The existing overlay and retirement rules below still apply.
   arrived and the run came again. — decided by @danfuzz, 2026-11-19;
   @seefeldb, who made the 2026-08-21 ruling, is informed.
 
+  **A served run that read a document in transit keeps a result its
+  node already holds (RULED 2026-12-06, owner: "let's try it, avoid extra
+  complexity due to it").** The clause above covers a run that was
+  refused, or whose argument did not resolve. A read that can be answered
+  without the document, one whose schema declares a default or allows the
+  value to be missing, returns the default or nothing, and the run goes
+  on to derive a result from that: a list with the entry left out, a
+  fallback label. On a serving runtime such a run is disposed of by the
+  same test and the same mechanism: where a document the run read as
+  absent is still in transit, as defined above, and the node's output
+  already holds a value, the run writes nothing and the output keeps
+  that value. Only a space-scoped document counts for such a run: a
+  user or session instance it read as absent is one the serving loop has
+  not produced, and that absence is knowledge, as clause 1 above rules.
+  Nor is a run held that wrote anything before its result, as a
+  computation that writes its value into a document it makes does: its
+  other writes would commit beside a result that was not written, so the
+  run commits whole, result included.
+  The run runs again once the loads of those documents have
+  settled, and a document whose load failed, or settled without
+  delivering it, is no longer in transit for that computation, so the
+  next run commits what it derives from the document's absence and later
+  runs are not held for it. Once a run has kept its result, the currency
+  index is told the run is not clean, for a node and for a fanned-out
+  instance, until a run of it commits a result, so no record vouches for
+  the kept value as current; a later run that is withdrawn leaves that
+  standing.
+
+  A kept output does not follow its other inputs: a run that one of them
+  starts before the load has settled reads the same absence and keeps
+  the value again. The output follows them once the load delivers the
+  document, finds it absent, or fails, and its slice is not clean for the
+  whole of that time. A load that never settles holds the output
+  indefinitely.
+
+  A served run whose output holds nothing yet commits what it derived
+  from the absence, and commits again when the document arrives. Holding
+  that run would leave its output absent, and the computations that read
+  the output would derive and commit their own results from that absence.
+  A run that throws is not covered either: its error is reported and its
+  output cleared as for any other throw. A client's run whose argument
+  resolved commits what it derived. Pinned in
+  `runtime/runner/test/served-run-loading-read.test.ts`.
+
   **The serving-side re-trigger, explicit (RULED 2026-08-21 — the
   option-3 ruling on the demand-closure fork):**
 

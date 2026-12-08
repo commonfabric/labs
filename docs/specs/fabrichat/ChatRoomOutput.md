@@ -321,15 +321,19 @@ and the difference matters to a client:
   link to someone else passes none of these: they read their own.
 - **`PerSession`**: one instance per session. That is `canSend`, `canAdd`,
   `viewer`, and `messageRights`, which each session derives from the reader's
-  own access and profile, and the room's `#profile` wish, which finds that
-  profile. A session's wish can find no profile, or fail, where another
-  session's of the same person finds one, as one whose home hasn't loaded yet
-  or that acts as another profile can, so each session reads its own answer:
-  one that found no profile can't tell another, which did, that it can't send.
-  Each is a small document per session per room, and a message row reads which
-  of its controls show from one record the room keeps for all its rows per
-  session. A placement's `#profile` wish and its `canSend` are per session in
-  the same way.
+  own access and profile, and the `#profile` wish of the room's that finds
+  that profile for the session. A session's wish can find no profile, or fail,
+  where another session's of the same person finds one, as one whose home
+  hasn't loaded yet or that acts as another profile can, so each session reads
+  its own answer: one that found no profile can't tell another, which did,
+  that it can't send. Each is a small document per session per room, derived
+  when a client reads it. The room's own rendering reads none of them: what it
+  shows its reader is derived for each user, from a second `#profile` wish
+  that is the user's (see [`FabriChatRoom.md`](FabriChatRoom.md)), so a
+  client that draws the room itself and reads these values has the room
+  derive them for each of its sessions, and one that shows the room's
+  rendering does not. A placement's `#profile` wish and its `canSend` are per
+  session in the same way.
 
 Some values are derived when they're read, and stored nowhere, so reading them
 needs no instance of anything: `participants`, and everything in `messages`.
@@ -659,9 +663,9 @@ with them.
   that is not a principal's DID, a `profile` that attests no principal or
   names someone other than `target.value`, a sender without OWNER, a room that
   shares an existing space, and anything the space's access list refuses. The
-  rendering tells the session what came of its add, and how the person was
-  told of the room once that is decided, and shows a direct room no add
-  control.
+  rendering tells the reader what came of their latest add, and how the
+  person was told of the room once that is decided, and shows a direct room
+  no add control.
 - **Outcome:** recorded in `addRequests`: `done`, or `refused` with a `reason`
   for a person to read. A direct room's refusal also carries the `code`
   `direct-room`, which stays the same whatever the `reason` says; the others
@@ -750,7 +754,7 @@ gesture of its own, records its outcome, and is in `[VIEWS]`.
   click carries none, and is given one of its own.
 - `root: Cell<ChatMessage>` — The root of the thread retitled: a message of the
   room in no thread. It needn't hold a reply yet. The rendered control names
-  the session's open thread, and its click carries none.
+  the user's open thread, and its click carries none.
 - `title: string` — The new title, exactly as the person saw it when they set
   it. It must have some text in it: a string, not empty or only whitespace.
 

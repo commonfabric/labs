@@ -674,6 +674,46 @@ describe("cli", () => {
       fn: "admitKey",
       body: { did: admitted.did() },
     });
+    expect(calls[0].body).not.toHaveProperty("role");
+  });
+
+  it("answers admit with an admitter when asked for one, sending the role", async () => {
+    const admitted = await Identity.fromPassphrase("cli admitted admitter");
+    reply = () => Response.json({ handle: "p-10", role: "admitter" });
+
+    const output = await callHelper(directory, baseUrl, {
+      op: "admit",
+      did: admitted.did(),
+      role: "admitter",
+    });
+
+    expect(JSON.parse(output.stdout)).toEqual({
+      ok: true,
+      value: { handle: "p-10", role: "admitter" },
+    });
+    expect(calls[0]).toMatchObject({
+      fn: "admitKey",
+      body: { did: admitted.did(), role: "admitter" },
+    });
+  });
+
+  it("returns 400 for an admit asking for a role other than user or admitter, calling nothing", async () => {
+    const admitted = await Identity.fromPassphrase("cli admitted admin");
+
+    for (const role of ["admin", 5]) {
+      const output = await callHelper(directory, baseUrl, {
+        op: "admit",
+        did: admitted.did(),
+        role,
+      });
+
+      expect(JSON.parse(output.stdout)).toEqual({
+        ok: false,
+        status: 400,
+        error: 'role must be "user" or "admitter"',
+      });
+    }
+    expect(calls).toEqual([]);
   });
 
   it("returns the index's status for a refused invite, never the code", async () => {

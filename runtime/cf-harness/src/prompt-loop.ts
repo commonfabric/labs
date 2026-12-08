@@ -17,7 +17,10 @@ import {
 } from "@commonfabric/js-values/types";
 import { isAbsolute, relative } from "@std/path";
 
-import { cfcObservationFitsBound } from "./cfc-observation-policy.ts";
+import {
+  cfcObservationFitsBound,
+  disposeCfcSandboxResult,
+} from "./cfc-observation-policy.ts";
 import { isDigestBoundPromptSlot } from "./run-continuation.ts";
 import { PIECE_TARGETING_GUIDANCE } from "./piece-targeting.ts";
 import {
@@ -447,6 +450,8 @@ export interface RunHarnessPromptOptions {
    */
   systemPromptLayers?: readonly string[];
   contextMessages?: readonly string[];
+  /** Context for this task alone, replaced when another turn continues the run. */
+  turnContextMessage?: string;
   imageAttachments?: readonly HarnessImageAttachment[];
   maxModelTurns?: number;
   model?: string;
@@ -2867,14 +2872,15 @@ const summarizeExitCodeObservation = (
   }
 };
 
+/**
+ * What the model is told of `result`. Its diagnostics stay on the tool-output
+ * artifact: they describe the whole call, a withheld exit status included.
+ */
 const summarizeCfcSandboxResult = (result: CfcSandboxResult) => ({
   version: result.version,
   stdout: summarizeStreamObservation(result.stdout),
   stderr: summarizeStreamObservation(result.stderr),
   exitCode: summarizeExitCodeObservation(result.exitCode),
-  ...(result.diagnostics !== undefined
-    ? { diagnostics: result.diagnostics }
-    : {}),
 });
 
 const modelContextObservationForStream = (
@@ -4004,6 +4010,13 @@ export class CfHarnessPromptLoop {
         ...(options.contextMessages ?? []).map((
           content,
         ) => ({ role: "user", content } as const)),
+        ...(options.turnContextMessage === undefined ? [] : [
+          {
+            role: "user",
+            content: options.turnContextMessage,
+            turnLocal: true,
+          } satisfies HarnessTranscriptMessage,
+        ]),
         {
           role: "user",
           content: options.prompt,
@@ -5946,7 +5959,7 @@ export class CfHarnessPromptLoop {
     const writePolicyEvent = recordPolicyEvent ??
       ((event) => this.engine.recordPolicyEvent(event));
     const mode = this.engine.getRunState().cfcEnforcementMode;
-    const cfcResult = cfcResultFromOutput(output);
+    const fabricSession = this.engine.config.fabricSession;
     if (
       sandboxedOutcomeOf(toolId, output)?.rawOutcome === true &&
       unclearedObservationDisposition(mode) === "expose-with-warning"
@@ -6108,7 +6121,6 @@ export class CfHarnessPromptLoop {
       // read ceiling and observation policy admit them.
       const fetched = output as WebFetchToolOutput;
       const label = webFetchCaveatLabel(webFetchOutputUrls(fetched));
-      const fabricSession = this.engine.config.fabricSession;
       if (
         !cfcObservationFitsBound(
           label.confidentiality ?? [],
@@ -6445,6 +6457,14 @@ export class CfHarnessPromptLoop {
         ),
       };
     }
+    // The sandbox reports each channel under its label; what this run may
+    // observe of it is a fit against this run's own bound.
+    const sandboxResult = cfcResultFromOutput(output);
+    const cfcResult = sandboxResult && disposeCfcSandboxResult(
+      sandboxResult,
+      fabricSession?.cfcReadMaxConfidentiality,
+      fabricSession,
+    );
     if (cfcResult === undefined) {
       const detail =
         `${toolId} output did not include trusted CFC mediation metadata`;

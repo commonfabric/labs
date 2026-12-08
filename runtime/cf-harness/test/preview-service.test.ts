@@ -1,6 +1,7 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { expect } from "@std/expect";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import {
   PreviewService,
   publicServiceObservation,
@@ -28,6 +29,17 @@ test("pattern preview requires a public lifetime observation for exactly its gue
   assertEquals(
     sample(true, true, { xattrJSON: { confidentiality: ["fixture"] } }),
     false,
+  );
+  // A label the harness reads is public only where nothing in it is
+  // confidential; integrity claims do not make it less so.
+  const fixture = { type: CFC_ATOM_TYPE.Resource, class: "Fixture" };
+  assertEquals(
+    sample(true, true, { xattrJSON: { confidentiality: [fixture] } }),
+    false,
+  );
+  assertEquals(
+    sample(true, true, { xattrJSON: { integrity: [fixture] } }),
+    true,
   );
   assertEquals(sample(true, true, {}), false);
   assertEquals(publicServiceObservation("partial", "job"), false);

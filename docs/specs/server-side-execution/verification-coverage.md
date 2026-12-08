@@ -10740,6 +10740,30 @@ supply; OW29/OW32/OW34 closed):
   `runtime/runner/test/scheduler/supersededOutputsOwed.test.ts` (the
   verdict, and the wait for the commit that decides it).
 
+- **A served run that read a document in transit keeps a result its node
+  already holds (RULED 2026-12-06; speculation.md §2, serving-loop.md
+  §3d).** Impl-gate: pinned in
+  `runtime/runner/test/served-run-loading-read.test.ts` — a served
+  computation whose output holds a value keeps it while a linked document
+  is in transit and commits the document's result once it arrives (the
+  test counts three runs where a client takes two; the third is a known
+  cost of the settled load starting a run whatever it found, not a
+  required count); a computation that reads that output commits nothing in
+  between; a load that finds the document absent, and one that fails, are
+  each followed by one run that commits what it derives from the absence,
+  and after the failed load each change of another input is followed in
+  one run; a run that wrote a document besides its result commits
+  whole; the piece's currency snapshot reports `not-clean` while the run
+  waits, and does for a fanned-out instance whose run kept its result,
+  through a withdrawn run after it, until a run of it commits; a served computation whose output holds nothing commits what it
+  derives, and a labeled document such a run makes carries the label
+  coverage of a run that found the document loaded; and a client's
+  computation commits what it derived. That an absent user or session
+  instance holds no such run is pinned in
+  `runtime/runner/test/demand-root-chain.test.ts` and
+  `runtime/runner/test/executor-dprime-w0.test.ts` ("P-arrival"), whose
+  run counts and re-arms change when it does.
+
 ## 4. Standing rule
 
 A ruling batch that adds a BINDING sentence adds its coverage row

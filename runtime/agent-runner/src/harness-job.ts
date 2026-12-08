@@ -145,6 +145,9 @@ export interface HarnessJobSpec extends HarnessModelLimits {
   /** The submitted task text. */
   task: string;
 
+  /** Data for the current turn, quoted separately from the task and instructions. */
+  quotedContext?: Record<string, unknown>;
+
   /** Gives the opening task to the model by file. Follow-ups keep their message inline. */
   taskDelivery?: "file";
 
@@ -700,6 +703,7 @@ export const runHarnessJob = async (
   const deps: RunCfHarnessCliDependencies = {
     ...options.harnessDeps,
     ...SANDBOX_SELECTION,
+    quotedContext: spec.quotedContext,
     controlSignal: options.signal,
     reportProgress: spec.progress === true ? options.onProgress : undefined,
     env,

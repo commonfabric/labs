@@ -10,6 +10,7 @@
     "./membership": "./src/membership.ts",
     "./privacy": "./src/privacy.ts",
     "./publish": "./src/publish.ts",
+    "./roles": "./src/roles.ts",
     "./standalone": "./src/standalone.ts",
     "./store": "./src/store.ts",
     "./access": "./src/access.ts",

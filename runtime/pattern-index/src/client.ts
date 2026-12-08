@@ -20,6 +20,7 @@ import {
 } from "@commonfabric/js-values/types";
 import { MAX_PROOF_CHAIN_LENGTH } from "@commonfabric/memory/v2/session-open-auth";
 import type { PatternIndexFetch } from "./http-fetch.ts";
+import type { PatternIndexAdmitRole, PatternIndexRole } from "./roles.ts";
 import { encodeHex } from "@std/encoding/hex";
 import { sha256 } from "@commonfabric/content-hash";
 
@@ -1224,7 +1225,7 @@ export interface PatternIndexRedeemInviteRequest {
  */
 export interface PatternIndexMember {
   handle: string;
-  role: "admin" | "user";
+  role: PatternIndexRole;
 
   /**
    * The member's own keys: its root, linked keys (one per further key the
@@ -1264,9 +1265,14 @@ export type PatternIndexRevokeResponse =
   | { revoked: string }
   | { removed: true };
 
-/** An admin admits a key as a new member, invited by that admin. */
+/**
+ * An admin or an admitter admits a key as a new member, invited by the
+ * caller. `role` is the new member's, `user` when absent; only an admin may
+ * make an `admitter`.
+ */
 export interface PatternIndexAdmitKeyRequest {
   did: string;
+  role?: PatternIndexAdmitRole;
 }
 
 /** Where an address outside the always-allowed domain stands. */
@@ -1881,7 +1887,7 @@ export class PatternIndexClient {
     return this.#call("revoke", { ...request });
   }
 
-  /** Admits a key as a new member. Admin only. */
+  /** Admits a key as a new member. Admins and admitters only. */
   admitKey(request: PatternIndexAdmitKeyRequest): Promise<PatternIndexMember> {
     return this.#call("admitKey", { ...request });
   }

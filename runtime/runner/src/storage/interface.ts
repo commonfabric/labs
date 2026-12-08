@@ -1986,6 +1986,15 @@ export interface IStorageTransaction {
   unproducedScopedInstance?: UnproducedScopedInstance;
 
   /**
+   * Whether the run this transaction carries wrote no result because a
+   * document it read is still in transit to this replica and its output
+   * already holds a value (`speculation.md` §2, "transit, not knowledge").
+   * Set by the runner, and read by the reactive action's commit, which
+   * records that the output is not known to be current.
+   */
+  keptResultInTransit?: boolean;
+
+  /**
    * The scope INSTANCE identity this transaction's scoped reads and writes
    * resolve against when it is NOT the storage manager's own session
    * (server-execution v2 stage A — OW17's tx→replica identity seam,
