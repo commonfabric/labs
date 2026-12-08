@@ -2329,8 +2329,8 @@ or dropped meanwhile; that refusal is retried like a stale read.
   it read is still in transit (speculation.md §2, "A served run that read
   a document in transit keeps a result its node already holds"), is not
   withdrawn: it wrote nothing, and its tx commits. The runner marks that
-  tx, and the currency index (§3b) is told the run is not clean until the
-  node, or the fanned-out instance, runs again.
+  tx, and the currency index (§3b) is told the run is not clean until a run of the
+  node, or the fanned-out instance, commits a result.
 - On a client (OFF arm, and speculation in the ON arm) seal == commit /
   overlay-apply as today — one abstraction, two destinations. Anchor:
   `runtime/runner/src/storage/extended-storage-transaction.ts`.

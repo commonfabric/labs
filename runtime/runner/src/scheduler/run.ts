@@ -1579,8 +1579,13 @@ function finalizeReactiveActionCommit(
   // A run that was not withdrawn also wakes whoever watches the documents it
   // writes (`Scheduler.watchProducedDocument()`): one that left its instance
   // absent commits no write there to wake them otherwise.
-  if (owner !== undefined) {
-    owner.keptResultInTransit = args.tx.tx.keptResultInTransit === true;
+  // A run that kept its result leaves an output not known to be current, and
+  // so does a withdrawn run after it. Only a run that committed a result
+  // ends that.
+  if (args.tx.tx.keptResultInTransit === true) {
+    if (owner !== undefined) owner.keptResultInTransit = true;
+  } else if (refused === undefined && unproduced === undefined) {
+    if (owner !== undefined) owner.keptResultInTransit = false;
   }
   if (refused === undefined && unproduced === undefined) {
     if (owner !== undefined) owner.produced = true;

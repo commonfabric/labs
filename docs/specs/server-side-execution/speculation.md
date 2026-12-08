@@ -308,14 +308,26 @@ currency. The existing overlay and retirement rules below still apply.
   that value. Only a space-scoped document counts for such a run: a
   user or session instance it read as absent is one the serving loop has
   not produced, and that absence is knowledge, as clause 1 above rules.
+  Nor is a run held that wrote anything before its result, as a
+  computation that writes its value into a document it makes does: its
+  other writes would commit beside a result that was not written, so the
+  run commits whole, result included.
   The run runs again once the loads of those documents have
   settled, and a document whose load failed, or settled without
   delivering it, is no longer in transit for that computation, so the
   next run commits what it derives from the document's absence and later
-  runs are not held for it. While a run that kept its result waits, the
-  currency index is told the run is not clean, for a node and for a
-  fanned-out instance, so no record vouches for the kept value as
-  current.
+  runs are not held for it. Once a run has kept its result, the currency
+  index is told the run is not clean, for a node and for a fanned-out
+  instance, until a run of it commits a result, so no record vouches for
+  the kept value as current; a later run that is withdrawn leaves that
+  standing.
+
+  A kept output does not follow its other inputs: a run that one of them
+  starts before the load has settled reads the same absence and keeps
+  the value again. The output follows them once the load delivers the
+  document, finds it absent, or fails, and its slice is not clean for the
+  whole of that time. A load that never settles holds the output
+  indefinitely.
 
   A served run whose output holds nothing yet commits what it derived
   from the absence, and commits again when the document arrives. Holding

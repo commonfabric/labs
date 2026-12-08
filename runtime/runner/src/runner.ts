@@ -15524,24 +15524,30 @@ export class Runner {
    * (`#settledTransitLoads`), so the run after that clears the result, or
    * commits what it derives, instead of asking for the load again. A run
    * that keeps its result marks `tx` (`keptResultInTransit`), which tells
-   * the currency index that the output is not known to be current. With
-   * `spaceScopedOnly`, only a space-scoped document counts.
+   * the currency index that the output is not known to be current. For
+   * a run whose argument `resolved`, whose body therefore ran, only a
+   * space-scoped document counts, and a run that wrote anything keeps
+   * nothing: what it wrote would commit beside a result that was not
+   * written, so it commits whole, result included.
    */
   #keepsResultInTransit(
     action: Action,
     tx: IExtendedStorageTransaction,
     writes: readonly NormalizedFullLink[],
     links?: readonly NormalizedFullLink[],
-    spaceScopedOnly = false,
+    resolved = false,
   ): boolean {
     const identity = tx.tx.scopeKeyIdentity;
     const keyIdentity = identity ?? this.#runtime.scopeKeyIdentity;
     const settled = this.#settledTransitLoads.get(action);
     const absences = this.#transitAbsences(tx, links).filter((absence) =>
       !settled?.has(entityKey(absence, keyIdentity)) &&
-      (!spaceScopedOnly || normalizeCellScope(absence.scope) === "space")
+      (!resolved || normalizeCellScope(absence.scope) === "space")
     );
-    if (absences.length === 0 || !this.#holdsResult(tx, writes)) return false;
+    if (
+      absences.length === 0 || (resolved && tx.hasWrites()) ||
+      !this.#holdsResult(tx, writes)
+    ) return false;
     // Each load is asked for here, under the run's own scope identity, so
     // that an absence no read has asked the store about yet settles too.
     const settle = (absence: UnexaminedAbsence) => {

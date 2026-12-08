@@ -55,8 +55,8 @@ export interface SchedulerNode {
   /** Whether the latest run of this registration kept the result it already
    * held because a document it read was still in transit
    * (`IStorageTransaction.keptResultInTransit`). It runs again once the loads
-   * settle. Until then its output is not known to be current, so the
-   * currency index is told the run is not clean. */
+   * settle. Until a run of it commits a result its output is not known to
+   * be current, so the currency index is told the run is not clean. */
   keptResultInTransit?: boolean;
   /** The latest sealed run that can still owe dependency-withdrawal recovery. */
   pendingWaveRun?: object;

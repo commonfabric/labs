@@ -67,6 +67,23 @@ const DEPENDENT = patternOf(
 );
 
 /**
+ * A piece whose one computation writes its value into a document it makes,
+ * and returns that document as its result.
+ */
+const MAKES = [
+  "import { Cell, lift, pattern, Writable } from 'commonfabric';",
+  "type Holder = { target?: { name: string } };",
+  "const make = lift<{ holder: Holder }, Writable<string>>(",
+  "  (input) => Cell.for<string>('made').set(",
+  "    'out:' + (input.holder?.target?.name ?? 'none')));",
+  "export default pattern<{ holder: Holder }, { out: string }>(({ holder }) => {",
+  "  const made = make({ holder });",
+  "  const out: Writable<string> = made as never;",
+  "  return { out };",
+  "});",
+].join("\n");
+
+/**
  * A piece that makes, from what `holder` links to, a document whose content
  * carries a confidentiality label, and renders it beside the label.
  */
@@ -360,6 +377,26 @@ describe("served-run-loading-read", () => {
       cancel();
     });
 
+    it("commits, as a client's does, when it wrote a document besides its result", async () => {
+      const { runtime, result, cancel, point } = await standUp(MAKES, true);
+      const piece = result.getAsNormalizedFullLink().id;
+      expect(result.key("out").get()).toBe("out:abc");
+
+      // The run wrote the document it makes, so it kept nothing: its whole
+      // transaction commits, and no run is waiting for the load.
+      await point(({ input }) => ({ target: input }));
+      expect(result.key("out").get()).toBe("out:none");
+      expect(
+        runtime.scheduler.pieceCurrencySnapshot(space, piece)!.slices.flatMap(
+          (slice) => slice.unvouched,
+        ),
+      ).not.toContain("not-clean");
+
+      await releaseInput(runtime);
+      expect(result.key("out").get()).toBe("out:def");
+      cancel();
+    });
+
     it("is not clean for the currency index while it waits for the load", async () => {
       const { runtime, result, cancel, point } = await standUp(NAME, true);
       const piece = result.getAsNormalizedFullLink().id;
@@ -459,7 +496,7 @@ describe("served-run-loading-read", () => {
   });
 
   describe("a fanned-out served run", () => {
-    it("is not clean for the currency index, for the instance whose run kept its result, until that instance runs again", async () => {
+    it("is not clean for the currency index, for the instance whose run kept its result, until a run of that instance commits", async () => {
       const runtime = open(true);
       const demander = runtime.scopeKeyIdentity;
       stub(runtime, "serverRunDemandersFor", () => [demander]);
@@ -471,13 +508,22 @@ describe("served-run-loading-read", () => {
         "user",
       );
       const output = runtime.getCell<string>(space, "fanned-out-output");
-      let keeps = false;
+      let does: "writes" | "keeps" | "is withdrawn" = "writes";
       // Reads a user-scoped document, which narrows the run to one instance
       // for each demander.
       const writer = (tx: IExtendedStorageTransaction) => {
         upstream.withTx(tx).get();
-        if (keeps) tx.tx.keptResultInTransit = true;
-        else output.withTx(tx).set("written");
+        if (does === "keeps") tx.tx.keptResultInTransit = true;
+        else if (does === "writes") output.withTx(tx).set("written");
+        else {
+          // What link resolution records for a read of an instance the
+          // serving loop has not produced, which withdraws the run.
+          tx.tx.unproducedScopedInstance = {
+            space,
+            id: upstream.getAsNormalizedFullLink().id,
+            scope: "user",
+          };
+        }
       };
       Object.assign(writer, {
         schedulerObservationIdentity: {
@@ -498,12 +544,18 @@ describe("served-run-loading-read", () => {
           .slices.flatMap((slice) => slice.unvouched);
       expect(unvouched()).not.toContain("not-clean");
 
-      keeps = true;
+      does = "keeps";
       runtime.scheduler.invalidateAction(writer);
       await runtime.idle();
       expect(unvouched()).toContain("not-clean");
 
-      keeps = false;
+      // A withdrawn run leaves the output the kept value.
+      does = "is withdrawn";
+      runtime.scheduler.invalidateAction(writer);
+      await runtime.idle();
+      expect(unvouched()).toContain("not-clean");
+
+      does = "writes";
       runtime.scheduler.invalidateAction(writer);
       await runtime.idle();
       expect(unvouched()).not.toContain("not-clean");
