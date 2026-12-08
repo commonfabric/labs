@@ -680,6 +680,19 @@ ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
 conformance statement's §12 records the gap until specs#113 merges and a
 reconciled pin addresses it.
 
+The rules for releasing what a task needs
+(`runtime/cf-harness/src/browsing/needs.ts`) implement
+[specs#125](https://github.com/commonfabric/specs/pull/125), §13.13.19.13,
+which merged after the snapshot's pin. Its deciding sites carry the
+`SPEC-PENDING` marker until the snapshot is regenerated at a commit that holds
+the ruling. The module checks a need's schema, validates a value against it,
+says which parts of a value are held by reference, brings a value to the
+need's level with `Generalized` evidence, and applies R-need and R-declassify
+for a stated need by the rule on the person's `User` atom (§13.13.19.8). Each
+function refuses unless every condition the section names holds, so each is
+fail-closed at the strict default. No tool calls the module yet, so no run
+releases anything by it.
+
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
 `runtime/cf-harness/src/tools/web-fetch.ts`, the `web_fetch` observation in

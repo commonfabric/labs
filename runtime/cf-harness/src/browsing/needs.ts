@@ -1,0 +1,819 @@
+/**
+ * Stated needs: how a task gets something of the person's that its prompt
+ * names and does not contain (CFC §13.13.19.13).
+ *
+ * An agent states a need in its own words: what, at what precision, in what
+ * form, for what, and to where. Nothing here lists what may be needed, and no
+ * need is refused for what it asks for. What code decides is the part that is
+ * cheap to decide:
+ *
+ * - The form. A need states a schema, and a value is released only when it
+ *   validates against it. A schema admits no property or item it does not
+ *   name, and every string in it states a maximum length.
+ * - How each part travels. A boolean, a number, a date and one of a listed
+ *   set of strings are read. Any other string is held by an opaque reference.
+ * - The precision. A value is reduced to the need's level where code has a
+ *   rule for its form, and every released value carries evidence of who
+ *   brought it to that level.
+ * - The basis. A need for the task rests on a stating agent whose context
+ *   holds nothing that someone else wrote, or on the consent checker's
+ *   assessment.
+ * - The count. A run releases fewer than eight values to the task.
+ *
+ * Which value a need names, and whether a need suits the task, are judged by
+ * models; `state_need` puts those judgments around the rules here.
+ */
+
+import { encodeHex } from "@std/encoding/hex";
+import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import {
+  type CfcConfClause,
+  clauseAlternatives,
+  clausesEqual,
+} from "@commonfabric/runner/cfc";
+import { sha256 } from "@commonfabric/content-hash";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+import {
+  browserTaskAtom,
+  type BrowsingTask,
+  releasedToSiteAtom,
+} from "../cfc-browsing.ts";
+import { isHttpsSite } from "../contracts/browser-host.ts";
+import { RELEASE_DECIDED, type ReleaseDecided } from "./declassifiers.ts";
+import { isTypedDate } from "./typed-answer.ts";
+
+/** Where a need's value goes: every site the task visits, or one site. */
+export type NeedDestination = "task" | { site: string };
+
+/** A need, as its stating agent wrote it. */
+export interface Need {
+  /** What is needed, such as "the place where the person works". */
+  what: string;
+
+  /** The precision the task needs, such as "postal code". */
+  level: string;
+
+  /** The form of the value, as JSON Schema, which code checks. */
+  schema: unknown;
+
+  /** What the task uses it for. */
+  why: string;
+  to: NeedDestination;
+
+  /** A reference to a value the run's starter already holds. */
+  from?: string;
+
+  /** A site whose signed-in session shows the value. */
+  at?: { site: string };
+}
+
+/** The form of a need's value, as code reads its schema. */
+export type NeedSchema =
+  | { type: "boolean" }
+  | { type: "number"; whole: boolean; minimum?: number; maximum?: number }
+  | { type: "date" }
+  | { type: "enum"; values: readonly string[] }
+  | {
+    type: "string";
+    maxLength: number;
+    minLength?: number;
+    pattern?: RegExp;
+  }
+  | {
+    type: "object";
+    properties: Readonly<Record<string, NeedSchema>>;
+    required: readonly string[];
+  }
+  | {
+    type: "array";
+    items: NeedSchema;
+    minItems?: number;
+    maxItems?: number;
+  };
+
+/** A parsed need with its schema, or why the input states none. */
+export type NeedParse =
+  | { need: Need; schema: NeedSchema; error?: undefined }
+  | { need?: undefined; schema?: undefined; error: string };
+
+/** A parsed schema, or why code cannot check values against the input. */
+export type NeedSchemaParse =
+  | { schema: NeedSchema; error?: undefined }
+  | { schema?: undefined; error: string };
+
+/** The atom type of the evidence that a value was brought to a level. */
+export const GENERALIZED = "https://commonfabric.org/cfc/atom/Generalized";
+
+/** The atom type of the evidence that a value was released to a task. */
+export const NEED_RELEASED =
+  "https://commonfabric.org/cfc/atom/browser/NeedReleased";
+
+/** The atom type of the consent checker's assessment of a need. */
+export const NEED_CONSENTED =
+  "https://commonfabric.org/cfc/atom/browser/NeedConsented";
+
+/** The declassifier that releases a stated need's value to one site. */
+export const STATED_NEED = "stated-need";
+
+/**
+ * How many values a run releases to its task at most. The count stands in for
+ * a tally of what each audience has received, and has no other reason.
+ */
+export const MAX_TASK_RELEASES = 8;
+
+/**
+ * The evidence that a value is at a need's level (CFC §13.13.19.13, BD32):
+ * by a rule in code, or as the model or agent that `by` names wrote it. Where
+ * nothing was reduced, the digests are equal.
+ */
+export interface Generalized {
+  type: typeof GENERALIZED;
+  level: string;
+  by: "code" | string;
+
+  /** SHA-256, as hex, of what the value came from, as canonical JSON. */
+  inputDigest: string;
+
+  /** SHA-256, as hex, of the value, as canonical JSON. */
+  valueDigest: string;
+}
+
+/** The consent checker's verdict that a need meets the criterion. */
+export interface NeedConsented {
+  type: typeof NEED_CONSENTED;
+  need: Need;
+
+  /** The consent the need was judged against. */
+  intentId: string;
+
+  /** The consent checker's run. */
+  assessor: string;
+}
+
+/** The evidence that a need's value was released to a task. */
+export interface NeedReleased {
+  type: typeof NEED_RELEASED;
+  need: Need;
+  browsingScope: string;
+
+  /** The consent the run holds. */
+  intentId: string;
+
+  /**
+   * `uninfluenced`, or the digest of the {@link NeedConsented} the release
+   * rests on.
+   */
+  basis: "uninfluenced" | string;
+  valueDigest: string;
+}
+
+/** What a need's basis is, when it has one. */
+export type NeedBasis = "uninfluenced" | NeedConsented;
+
+/** The annotations a schema may carry, which decide nothing. */
+const ANNOTATIONS: ReadonlySet<string> = new Set(["description", "title"]);
+
+/**
+ * Reads `input` as a need. Only its shape is checked: each of `what`,
+ * `level` and `why` is words, `to` is `"task"` or names an `https` site, and
+ * the schema is one code can check ({@link parseNeedSchema}).
+ */
+export const parseNeed = (input: unknown): NeedParse => {
+  if (!isObjectNotArray(input)) {
+    return { error: "a need is an object" };
+  }
+  const { what, level, why, to, from, at } = input;
+  for (const [name, text] of Object.entries({ what, level, why })) {
+    if (typeof text !== "string" || text.trim() === "") {
+      return { error: `a need states its ${name} in words` };
+    }
+  }
+  const siteOf = (named: unknown): string | undefined =>
+    isObjectNotArray(named) && typeof named.site === "string" &&
+      isHttpsSite(named.site) && Object.keys(named).length === 1
+      ? named.site
+      : undefined;
+  const site = siteOf(to);
+  if (to !== "task" && site === undefined) {
+    return { error: 'a need goes to "task" or to one https site' };
+  }
+  if (from !== undefined && (typeof from !== "string" || from === "")) {
+    return { error: "from is a reference to a value" };
+  }
+  const readAt = at === undefined ? undefined : siteOf(at);
+  if (at !== undefined && readAt === undefined) {
+    return { error: "at names one https site" };
+  }
+  if (from !== undefined && at !== undefined) {
+    return { error: "a need gives from or at, not both" };
+  }
+  const parsed = parseNeedSchema(input.schema);
+  if (parsed.error !== undefined) {
+    return { error: `schema: ${parsed.error}` };
+  }
+  return {
+    need: {
+      what: String(what),
+      level: String(level),
+      schema: input.schema,
+      why: String(why),
+      to: site === undefined ? "task" : { site },
+      ...(typeof from === "string" ? { from } : {}),
+      ...(readAt !== undefined ? { at: { site: readAt } } : {}),
+    },
+    schema: parsed.schema,
+  };
+};
+
+/**
+ * Reads `input`, JSON Schema as a stating agent wrote it, into the form code
+ * validates against, or says why it cannot. Code requires two things of a
+ * schema: an object names every property it admits (`additionalProperties:
+ * false`) and a list gives the schema of its items, and every string states
+ * a `maxLength`, unless it is a date (`format: "date"`) or one of an `enum`.
+ * A keyword that code does not validate is refused by name, since a value
+ * could then pass without meeting it. What the schema describes is refused
+ * for nothing.
+ */
+export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
+  if (!isObjectNotArray(input)) {
+    return { error: "a schema is an object with a type" };
+  }
+  const unknownKeyword = (known: readonly string[]): string | undefined =>
+    Object.keys(input).find((key) =>
+      !known.includes(key) && !ANNOTATIONS.has(key)
+    );
+  const refuse = (known: readonly string[]): NeedSchemaParse | undefined => {
+    const keyword = unknownKeyword(known);
+    return keyword === undefined
+      ? undefined
+      : { error: `code does not check the keyword ${keyword} here` };
+  };
+  const bound = (
+    name: string,
+    whole: boolean,
+  ): { value?: number; error?: string } => {
+    const value = input[name];
+    if (value === undefined) return {};
+    return typeof value === "number" && Number.isFinite(value) &&
+        (!whole || (Number.isInteger(value) && value >= 0))
+      ? { value }
+      : {
+        error: `${name} is a ${whole ? "whole number, 0 or more" : "number"}`,
+      };
+  };
+  if (Array.isArray(input.enum)) {
+    const values = input.enum;
+    if (
+      values.length === 0 ||
+      !values.every((value) => typeof value === "string") ||
+      (input.type !== undefined && input.type !== "string")
+    ) {
+      return { error: "an enum lists one or more strings" };
+    }
+    return refuse(["type", "enum"]) ?? {
+      schema: { type: "enum", values: [...new Set<string>(values)] },
+    };
+  }
+  switch (input.type) {
+    case "boolean":
+      return refuse(["type"]) ?? { schema: { type: "boolean" } };
+    case "number":
+    case "integer": {
+      const minimum = bound("minimum", false);
+      const maximum = bound("maximum", false);
+      const error = minimum.error ?? maximum.error;
+      if (error !== undefined) return { error };
+      return refuse(["type", "minimum", "maximum"]) ?? {
+        schema: {
+          type: "number",
+          whole: input.type === "integer",
+          ...(minimum.value !== undefined ? { minimum: minimum.value } : {}),
+          ...(maximum.value !== undefined ? { maximum: maximum.value } : {}),
+        },
+      };
+    }
+    case "string": {
+      if (input.format === "date") {
+        return refuse(["type", "format"]) ?? { schema: { type: "date" } };
+      }
+      const maxLength = bound("maxLength", true);
+      const minLength = bound("minLength", true);
+      const error = maxLength.error ?? minLength.error;
+      if (error !== undefined) return { error };
+      if (maxLength.value === undefined) {
+        return { error: "every string states a maxLength" };
+      }
+      let pattern: RegExp | undefined;
+      if (input.pattern !== undefined) {
+        if (typeof input.pattern !== "string") {
+          return { error: "a pattern is a regular expression, as a string" };
+        }
+        try {
+          pattern = new RegExp(input.pattern, "u");
+        } catch {
+          return { error: "the pattern is not a regular expression" };
+        }
+      }
+      return refuse(["type", "maxLength", "minLength", "pattern"]) ?? {
+        schema: {
+          type: "string",
+          maxLength: maxLength.value,
+          ...(minLength.value !== undefined
+            ? { minLength: minLength.value }
+            : {}),
+          ...(pattern !== undefined ? { pattern } : {}),
+        },
+      };
+    }
+    case "object": {
+      const { properties, required = [] } = input;
+      if (input.additionalProperties !== false) {
+        return {
+          error:
+            "an object admits only the properties it names: set additionalProperties to false",
+        };
+      }
+      if (!isObjectNotArray(properties)) {
+        return { error: "an object names its properties" };
+      }
+      const names = Object.keys(properties);
+      if (
+        !Array.isArray(required) ||
+        !required.every((name) =>
+          typeof name === "string" && names.includes(name)
+        )
+      ) {
+        return { error: "required lists properties the object names" };
+      }
+      const parsed: Record<string, NeedSchema> = {};
+      for (const name of names) {
+        const property = parseNeedSchema(properties[name]);
+        if (property.error !== undefined) {
+          return { error: `property ${name}: ${property.error}` };
+        }
+        parsed[name] = property.schema;
+      }
+      return refuse(
+        ["type", "properties", "required", "additionalProperties"],
+      ) ?? {
+        schema: {
+          type: "object",
+          properties: parsed,
+          required: required.map(String),
+        },
+      };
+    }
+    case "array": {
+      const items = parseNeedSchema(input.items);
+      if (items.error !== undefined) {
+        return { error: `a list's items: ${items.error}` };
+      }
+      const minItems = bound("minItems", true);
+      const maxItems = bound("maxItems", true);
+      const error = minItems.error ?? maxItems.error;
+      if (error !== undefined) return { error };
+      return refuse(["type", "items", "minItems", "maxItems"]) ?? {
+        schema: {
+          type: "array",
+          items: items.schema,
+          ...(minItems.value !== undefined ? { minItems: minItems.value } : {}),
+          ...(maxItems.value !== undefined ? { maxItems: maxItems.value } : {}),
+        },
+      };
+    }
+    default:
+      return {
+        error:
+          "a schema's type is boolean, number, integer, string, object or array, or it gives an enum",
+      };
+  }
+};
+
+/** A value that validated, rebuilt from what its schema names. */
+export type NeedValueCheck =
+  | { value: unknown; error?: undefined }
+  | { value?: undefined; error: string };
+
+/**
+ * Validates `candidate` against `schema`, and returns the value rebuilt from
+ * the parts the schema names, or says where it does not match. Only the
+ * rebuilt value is ever released, so nothing of a candidate that the schema
+ * does not name goes anywhere.
+ */
+export const validateNeedValue = (
+  schema: NeedSchema,
+  candidate: unknown,
+  where = "the value",
+): NeedValueCheck => {
+  switch (schema.type) {
+    case "boolean":
+      return typeof candidate === "boolean"
+        ? { value: candidate }
+        : { error: `${where} is true or false` };
+    case "number":
+      return typeof candidate === "number" && Number.isFinite(candidate) &&
+          (!schema.whole || Number.isInteger(candidate)) &&
+          (schema.minimum === undefined || candidate >= schema.minimum) &&
+          (schema.maximum === undefined || candidate <= schema.maximum)
+        ? { value: candidate }
+        : { error: `${where} is a number the schema admits` };
+    case "date":
+      return isTypedDate(candidate)
+        ? { value: candidate }
+        : { error: `${where} is a calendar date as YYYY-MM-DD` };
+    case "enum":
+      return typeof candidate === "string" && schema.values.includes(candidate)
+        ? { value: candidate }
+        : { error: `${where} is one of the schema's enum` };
+    case "string": {
+      if (typeof candidate !== "string") {
+        return { error: `${where} is a string` };
+      }
+      // A length is counted in code points, as JSON Schema counts it.
+      const length = [...candidate].length;
+      return length <= schema.maxLength &&
+          length >= (schema.minLength ?? 0) &&
+          (schema.pattern === undefined || schema.pattern.test(candidate))
+        ? { value: candidate }
+        : { error: `${where} is a string the schema admits` };
+    }
+    case "object": {
+      if (!isObjectNotArray(candidate)) {
+        return { error: `${where} is an object` };
+      }
+      const names = Object.keys(schema.properties);
+      const extra = Object.keys(candidate).find((name) =>
+        !names.includes(name)
+      );
+      if (extra !== undefined) {
+        return { error: `${where} has no property ${extra}` };
+      }
+      const value: Record<string, unknown> = {};
+      for (const name of names) {
+        if (!Object.hasOwn(candidate, name)) {
+          if (schema.required.includes(name)) {
+            return { error: `${where} needs its property ${name}` };
+          }
+          continue;
+        }
+        const property = validateNeedValue(
+          schema.properties[name],
+          candidate[name],
+          `${where}'s property ${name}`,
+        );
+        if (property.error !== undefined) return property;
+        value[name] = property.value;
+      }
+      return { value };
+    }
+    case "array": {
+      if (
+        !Array.isArray(candidate) ||
+        candidate.length < (schema.minItems ?? 0) ||
+        (schema.maxItems !== undefined && candidate.length > schema.maxItems)
+      ) {
+        return { error: `${where} is a list the schema admits` };
+      }
+      const value: unknown[] = [];
+      for (const [index, entry] of candidate.entries()) {
+        const item = validateNeedValue(
+          schema.items,
+          entry,
+          `${where}'s entry ${index}`,
+        );
+        if (item.error !== undefined) return item;
+        value.push(item.value);
+      }
+      return { value };
+    }
+  }
+};
+
+/**
+ * `value`, which validated against `schema`, as its stating agent holds it:
+ * each closed form as it is, and each other string replaced by the token
+ * `mint` gives for it, an opaque reference.
+ */
+export const heldNeedValue = (
+  schema: NeedSchema,
+  value: unknown,
+  mint: (text: string) => string,
+): unknown => {
+  switch (schema.type) {
+    case "string":
+      return mint(String(value));
+    case "object": {
+      const record = isObjectNotArray(value) ? value : {};
+      return Object.fromEntries(
+        Object.keys(schema.properties).filter((name) =>
+          Object.hasOwn(record, name)
+        ).map((name) => [
+          name,
+          heldNeedValue(schema.properties[name], record[name], mint),
+        ]),
+      );
+    }
+    case "array":
+      return (Array.isArray(value) ? value : []).map((entry) =>
+        heldNeedValue(schema.items, entry, mint)
+      );
+    default:
+      return value;
+  }
+};
+
+/** Whether a value of `schema` holds a string that travels by reference. */
+export const needSchemaHoldsString = (schema: NeedSchema): boolean =>
+  schema.type === "string" ||
+  (schema.type === "object" &&
+    Object.values(schema.properties).some(needSchemaHoldsString)) ||
+  (schema.type === "array" && needSchemaHoldsString(schema.items));
+
+/** A level that asks for a date's month, and one that asks for its year. */
+const MONTH_LEVEL = /^(?:the\s+)?month$/i;
+const YEAR_LEVEL = /^(?:the\s+)?year$/i;
+
+/**
+ * `candidate` at the need's `level`, with the evidence of that
+ * (CFC §13.13.19.13, BD32). Where code has a rule for the candidate's form
+ * and the level, code reduces it: a calendar date to its month or its year.
+ * The rules are a way to reduce, and no list of what may be released. Any
+ * other candidate is kept as `author`, the model or agent that supplied it,
+ * wrote it, and the evidence names that author with `source`, what it wrote
+ * the value from.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+export const generalizeToLevel = (
+  candidate: unknown,
+  level: string,
+  author: string,
+  source: unknown,
+): { value: unknown; evidence: Generalized } => {
+  const reduced = isTypedDate(candidate)
+    ? MONTH_LEVEL.test(level.trim())
+      ? candidate.slice(0, 7)
+      : YEAR_LEVEL.test(level.trim())
+      ? candidate.slice(0, 4)
+      : undefined
+    : undefined;
+  const value = reduced ?? candidate;
+  return {
+    value,
+    evidence: {
+      type: GENERALIZED,
+      level,
+      by: reduced === undefined ? author : "code",
+      inputDigest: digestOfValue(reduced === undefined ? source : candidate),
+      valueDigest: digestOfValue(value),
+    },
+  };
+};
+
+/**
+ * The basis a need has from its stating agent's context alone, labeled `pc`:
+ * `uninfluenced` when no clause of it holds a caveat, so that nothing someone
+ * else wrote had a part in the need, its wording or its schema. Otherwise the
+ * consent checker's assessment is the only basis.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+export const needBasisOf = (
+  pc: readonly CfcConfClause[],
+): "uninfluenced" | undefined => holdsCaveat(pc) ? undefined : "uninfluenced";
+
+/** The consent checker's assessment of `need`, by the run `assessor`. */
+export const needConsented = (
+  need: Need,
+  intentId: string,
+  assessor: string,
+): NeedConsented => ({ type: NEED_CONSENTED, need, intentId, assessor });
+
+/** What a release to the task decides from. */
+export interface TaskRelease {
+  need: Need;
+  schema: NeedSchema;
+
+  /** The value at the need's level, and the evidence of that. */
+  value: unknown;
+  generalized: Generalized;
+
+  /** The label of what the value came from. */
+  confidentiality: readonly CfcConfClause[];
+  task: BrowsingTask;
+
+  /** The consent the run holds. */
+  intentId: string;
+  basis: NeedBasis | undefined;
+
+  /** How many values the run has released to the task. */
+  released: number;
+}
+
+/**
+ * R-need (CFC §13.13.19.13): the release of a need's value to the task, or
+ * `undefined` when it is not released. The value's label gains the task's
+ * `browser-task` beside the person in each clause that names them, and keeps
+ * every caveat; the evidence holds the need, its basis and the value's
+ * digest. All of these must hold: the need goes to the task, it has a basis,
+ * the run has released fewer than {@link MAX_TASK_RELEASES} values, the value
+ * validates against the schema and is the one its `Generalized` evidence is
+ * bound to, and every clause of its label is the person's to add to.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+export const releaseNeedToTask = (
+  release: TaskRelease,
+):
+  | {
+    value: unknown;
+    confidentiality: CfcConfClause[];
+    integrity: [NeedReleased, Generalized, ...NeedConsented[]];
+  }
+  | undefined => {
+  const { need, task, basis, generalized } = release;
+  if (
+    need.to !== "task" || basis === undefined ||
+    release.released >= MAX_TASK_RELEASES
+  ) {
+    return undefined;
+  }
+  const checked = validateNeedValue(release.schema, release.value);
+  if (checked.error !== undefined) {
+    return undefined;
+  }
+  const valueDigest = digestOfValue(checked.value);
+  if (
+    generalized.valueDigest !== valueDigest || generalized.level !== need.level
+  ) {
+    return undefined;
+  }
+  const confidentiality = personRelease(
+    release.confidentiality,
+    task.person,
+    browserTaskAtom(task),
+  );
+  if (confidentiality === undefined) {
+    return undefined;
+  }
+  return {
+    value: checked.value,
+    confidentiality,
+    integrity: [
+      {
+        type: NEED_RELEASED,
+        need,
+        browsingScope: task.browsingScope,
+        intentId: release.intentId,
+        basis: basis === "uninfluenced" ? basis : digestOfValue(basis),
+        valueDigest,
+      },
+      generalized,
+      ...(basis === "uninfluenced" ? [] : [basis]),
+    ],
+  };
+};
+
+/** What a release to one site decides from. */
+export interface SiteRelease {
+  need: Need;
+  schema: NeedSchema;
+  value: unknown;
+  generalized: Generalized;
+  confidentiality: readonly CfcConfClause[];
+  person: string;
+  intentId: string;
+}
+
+/**
+ * R-declassify for a stated need (CFC §13.13.19.13): the release of a need's
+ * value to the one `https` site the need names, or `undefined` when it is not
+ * released. The label gains that site's `released-to-site`, as a hit that the
+ * `called-for` declassifier releases does, and the value then reaches the
+ * site only in an assessed action on a locked-down session bound to it.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+export const releaseNeedToSite = (
+  release: SiteRelease,
+):
+  | {
+    value: unknown;
+    site: string;
+    confidentiality: CfcConfClause[];
+    integrity: [ReleaseDecided, Generalized];
+  }
+  | undefined => {
+  const { need, generalized } = release;
+  if (need.to === "task" || !isHttpsSite(need.to.site)) {
+    return undefined;
+  }
+  const { site } = need.to;
+  const checked = validateNeedValue(release.schema, release.value);
+  if (checked.error !== undefined) {
+    return undefined;
+  }
+  const valueDigest = digestOfValue(checked.value);
+  if (
+    generalized.valueDigest !== valueDigest || generalized.level !== need.level
+  ) {
+    return undefined;
+  }
+  const confidentiality = personRelease(
+    release.confidentiality,
+    release.person,
+    releasedToSiteAtom(release.person, site),
+  );
+  if (confidentiality === undefined) {
+    return undefined;
+  }
+  return {
+    value: checked.value,
+    site,
+    confidentiality,
+    integrity: [
+      {
+        type: RELEASE_DECIDED,
+        declassifier: STATED_NEED,
+        site,
+        valueDigest,
+        intentId: release.intentId,
+      },
+      generalized,
+    ],
+  };
+};
+
+/**
+ * What a release in `person`'s name makes of `confidentiality`, by the exchange
+ * rule on their `User` atom (CFC §13.13.19.8): R-declassify, which adds a
+ * site's `released-to-site`, and R-need, which adds a browsing scope's
+ * `browser-task`. A clause made up of caveats alone is kept as it is. A clause
+ * that has the person among its alternatives gains `alternative`, unless it
+ * holds it. Any other clause is not the person's to add to, and nothing is
+ * released (`undefined`); neither is a label none of whose clauses names the
+ * person. `person` is the run's, compared exactly, and is never learned from
+ * the label.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
+export const personRelease = (
+  confidentiality: readonly CfcConfClause[],
+  person: string,
+  alternative: CfcConfClause,
+): CfcConfClause[] | undefined => {
+  const released: CfcConfClause[] = [];
+  let persons = false;
+  for (const clause of confidentiality) {
+    const alternatives = clauseAlternatives(clause);
+    if (alternatives.length > 0 && alternatives.every(isCaveat)) {
+      released.push(clause);
+      continue;
+    }
+    if (
+      !alternatives.some((atom) =>
+        isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.User &&
+        atom.subject === person
+      )
+    ) {
+      return undefined;
+    }
+    persons = true;
+    released.push(
+      alternatives.some((atom) => clausesEqual(atom, alternative))
+        ? clause
+        : { anyOf: [...alternatives, alternative] },
+    );
+  }
+  return persons ? released : undefined;
+};
+
+/**
+ * Helper for {@link needBasisOf}: whether `confidentiality` holds a caveat in
+ * any clause, so that something someone other than the person wrote had a
+ * part in what it labels.
+ */
+const holdsCaveat = (confidentiality: readonly CfcConfClause[]): boolean =>
+  confidentiality.some((clause) => clauseAlternatives(clause).some(isCaveat));
+
+/** Whether `atom` is a caveat, of whatever kind. */
+const isCaveat = (atom: unknown): boolean =>
+  isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Caveat;
+
+/**
+ * SHA-256, as hex, of `value` as canonical JSON: keys in order, and nothing
+ * for a property that holds `undefined`.
+ */
+export const digestOfValue = (value: unknown): string =>
+  encodeHex(sha256(new TextEncoder().encode(JSON.stringify(canonical(value)))));
+
+/** Helper for {@link digestOfValue}, which orders the keys of every object. */
+const canonical = (value: unknown): unknown =>
+  Array.isArray(value)
+    ? value.map(canonical)
+    : isObjectNotArray(value)
+    ? Object.fromEntries(
+      Object.keys(value).filter((key) => value[key] !== undefined).sort().map((
+        key,
+      ) => [key, canonical(value[key])]),
+    )
+    : value instanceof RegExp
+    ? value.source
+    : value;
