@@ -116,7 +116,7 @@ const INPUT_SCHEMA: JSONSchema = {
     schema: {
       type: "object",
       description:
-        'The form of the value, as JSON Schema, as narrow as serves the task: boolean, number or integer, {"type":"string","format":"date"}, {"enum":[...]}, a string with a maxLength (and a pattern if you can give one), an object with its properties and additionalProperties false, or an array with its items. Every string needs a maxLength.',
+        'The form of the value, as JSON Schema, as narrow as serves the task: boolean, number or integer, {"type":"string","format":"date"}, {"enum":[...]}, a string with a maxLength (and a pattern if you can give one), an object with its properties and additionalProperties false, or an array with its items. Every string needs a maxLength. A pattern is at most 1000 characters, and an array of strings with a pattern needs a maxItems.',
     },
     why: {
       type: "string",

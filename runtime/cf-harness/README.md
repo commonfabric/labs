@@ -4147,7 +4147,9 @@ applies them in this order:
    property and item is named. It refuses any other keyword by name. A string's
    `pattern` is a sequence of characters, classes and counts, with no group or
    alternative, so that code checks it without backtracking
-   (`src/browsing/need-pattern.ts`).
+   (`src/browsing/need-pattern.ts`). A pattern is at most 1000 characters, a
+   list of strings with a pattern states a `maxItems`, and a schema whose
+   patterns would cost more than a fixed amount of work to check is refused.
 2. **A basis, for a need to the task.** The need is `uninfluenced` when the
    label of the main agent's context holds no caveat. Otherwise the consent
    checker is asked whether the person's request covers the need, and its `true`
@@ -4166,10 +4168,15 @@ applies them in this order:
    asked did not answer, is `failed` too, whether the search had no hits or the
    finder found nothing in them: the value may be in that source. A source did
    not answer when its `source_status` row says it raised, ran out of time, had
-   no store to read, warned that it could not answer, or had no provider; a row
-   with a note, another warning or hits has answered, and a `skipped:` row for a
-   source left out of the search was not asked. CFS, the command host, searches
-   only the person's own connector sources for a browsing run
+   no store to read, warned that it could not answer, or had no provider. That
+   it had no store may be the reason in its status or one of the row's `notes`
+   (`no_instance_state_dir`, `no_db_path`, `no_file_cabinet`, `no_channel`,
+   `no_configured_connection`). A row with hits has answered whatever its
+   status, and so has a row with any other note or warning. A `skipped:` row for
+   a source left out of the search was not asked. A status the tool does not
+   recognise reads as an answer, so a reason CFS adds later leaves `none` where
+   `failed` is due. CFS, the command host, searches only the person's own
+   connector sources for a browsing run
    (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
    all the same: where one is someone else's too, its clauses stay on the error,
    and the main agent that reads it can then send nothing to a site.

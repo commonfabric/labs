@@ -322,6 +322,18 @@ describe("parseNeedSchema()", () => {
         },
       }).error,
     ).toContain("pattern");
+    // A list of objects counts every patterned string of each.
+    const pair = {
+      type: "object",
+      additionalProperties: false,
+      properties: { from: zip, to: zip },
+    };
+    expect(
+      parseNeedSchema({ type: "array", items: pair, maxItems: 10 }).schema,
+    ).toBeDefined();
+    expect(
+      parseNeedSchema({ type: "array", items: pair, maxItems: 100_000 }).error,
+    ).toContain("maxItems");
     // A list of strings with no pattern needs no count.
     expect(
       parseNeedSchema({

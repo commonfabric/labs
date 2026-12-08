@@ -107,7 +107,7 @@ const answeringWith = (
   hits: unknown[],
   statuses: readonly (
     | string
-    | { status: string; notes: readonly string[] }
+    | { status: string; notes?: readonly string[]; hits?: number }
   )[],
 ): CommandHost =>
   startCommandHost({
@@ -121,7 +121,7 @@ const answeringWith = (
               `source.${index}`,
               typeof row === "string"
                 ? { status: row, hits: 0 }
-                : { ...row, hits: 0 },
+                : { hits: 0, ...row },
             ]),
           ),
         },
@@ -139,6 +139,10 @@ const ANSWERED = [
   "skipped:filtered_out",
   "skipped:not_searchable",
   "skipped:scaffold",
+  // A connector's row carries the worst status of its collections, so one
+  // with hits has answered whatever its status.
+  { status: "hard_error:PermissionError", hits: 2 },
+  { status: "timeout:15s", hits: 1 },
 ] as const;
 
 /** A row of a source that was asked and did not answer, in each form. */
@@ -147,8 +151,13 @@ const UNANSWERED = [
   "timeout:15s",
   "warning:auth_expired",
   "warning:store_busy:locked",
+  "warning:timeout",
+  "warning:collection_mismatch",
   "warning:index_unavailable",
   "note:no_db_path",
+  "note:no_file_cabinet",
+  "note:no_channel",
+  { status: "ok", notes: ["no_configured_connection"] },
   { status: "ok", notes: ["no_instance_state_dir"] },
   "skipped:provider_error:boom",
   "skipped:no_provider",
@@ -474,7 +483,20 @@ describe("state_need", () => {
     await using answered = answeringWith([], ANSWERED);
     await using full = answering([card()]);
     await using fullAnswered = answeringWith([card()], ANSWERED);
+    // A row the tool cannot read, and a status it does not know, read as
+    // answers: they refuse nothing.
+    await using unknown = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [],
+            source_status: { a: "down", b: { status: "later:unknown" } },
+          },
+        }),
+    });
     const outcomes = [
+      await state(unknown.url, OFFICE),
       await state(empty.url, OFFICE),
       await state(answered.url, OFFICE),
       await state(fullAnswered.url, OFFICE, { found: { found: false } }),
@@ -520,6 +542,8 @@ describe("state_need", () => {
         await state(hitless.url, OFFICE),
         // The value may be in the source that did not answer.
         await state(full.url, OFFICE, { found: { found: false } }),
+        // A finder that answered nothing of the form found nothing.
+        await state(full.url, OFFICE, { found: undefined }),
       ];
 
       for (const { output } of outcomes) {
