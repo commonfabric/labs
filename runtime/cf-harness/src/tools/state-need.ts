@@ -197,9 +197,22 @@ export const stateNeedTool: HarnessToolDefinition<
     // A need for the task that has no basis is refused before anything is
     // searched, so the refusal tells only of the need and of what its agent
     // had read.
+    const record = (
+      outcome: "released" | "none" | "refused",
+      evidence?: unknown[],
+    ) =>
+      sessions.receipt({
+        type: "need",
+        at: new Date().toISOString(),
+        run: context.runId,
+        need,
+        outcome,
+        ...(evidence !== undefined ? { evidence } : {}),
+      });
     let basis: NeedBasis | undefined;
     if (site === null) {
       if (sessions.releasedToTask >= MAX_TASK_RELEASES) {
+        await record("refused");
         return fail(
           "refused",
           `this run has released ${MAX_TASK_RELEASES} values to its task, and releases no more`,
@@ -213,6 +226,7 @@ export const stateNeedTool: HarnessToolDefinition<
           question: needConsentQuestion(consent, need),
         }, context.signal);
         if (verdict.status !== "answered" || verdict.value !== true) {
+          await record("refused");
           return fail(
             "refused",
             "you hold what pages or other people wrote, and the consent checker did not find this need within what the person asked for",
@@ -243,15 +257,6 @@ export const stateNeedTool: HarnessToolDefinition<
         },
       };
     };
-    const record = (outcome: "released" | "none", evidence?: unknown[]) =>
-      sessions.receipt({
-        type: "need",
-        at: new Date().toISOString(),
-        run: context.runId,
-        need,
-        outcome,
-        ...(evidence !== undefined ? { evidence } : {}),
-      });
     const answer = await runLoomCommand(config, {
       command: LOOM_SEARCH_COMMAND,
       args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },

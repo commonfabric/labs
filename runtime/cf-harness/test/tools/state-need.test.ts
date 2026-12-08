@@ -18,6 +18,7 @@ import {
   type BrowsingAgentSpec,
   type BrowsingConsent,
   needConsentQuestion,
+  receiptQuestionOf,
 } from "../../src/browsing/agents.ts";
 import { RELEASE_DECIDED } from "../../src/browsing/declassifiers.ts";
 import {
@@ -326,6 +327,12 @@ describe("state_need", () => {
     expect(asked[0].question).toContain("every website the task visits");
     expect(commandHost.requests).toEqual([]);
     expect(sessions.releasedToTask).toBe(0);
+    // The record of the run shows the need that was refused.
+    expect(receipts.at(-1)).toMatchObject({
+      type: "need",
+      need: { what: OFFICE.what },
+      outcome: "refused",
+    });
   });
 
   it("shows the consent checker the person's standing grants beside their requests", () => {
@@ -341,6 +348,38 @@ describe("state_need", () => {
 
     expect(question).toContain("keep my dentist appointments booked");
     expect(question).not.toContain("The person's requests");
+    // A bare yes covers no need, as it covers no action.
+    expect(needConsentQuestion(CONSENT, need)).toContain(
+      'such as "yes" or "go ahead", covers nothing',
+    );
+  });
+
+  it("keeps out of a subagent's receipt a question that quotes the person's data or a released value", () => {
+    const need = parseNeed(OFFICE).need;
+    if (need === undefined) throw new Error("no need");
+    const schema = { type: "boolean" } as const;
+    const task = browserTaskAtom(sessions.task);
+    const quoted = 'Which dentists are near v1: "94110"?';
+
+    expect(receiptQuestionOf({ role: "research", question: quoted, schema }))
+      .toBe(quoted);
+    expect(
+      receiptQuestionOf({
+        role: "research",
+        question: quoted,
+        schema,
+        shown: [{ anyOf: [OWNER, task] }],
+      }),
+    ).not.toContain("94110");
+    expect(
+      receiptQuestionOf({
+        role: "reader",
+        session: "s1",
+        question: quoted,
+        schema,
+        shown: [{ anyOf: [OWNER, releasedToSiteAtom(PERSON, CLINIC)] }],
+      }),
+    ).not.toContain("94110");
   });
 
   it("releases on the consent checker's assessment, and records it as the basis", async () => {
@@ -448,6 +487,7 @@ describe("state_need", () => {
 
     expect(output).toMatchObject({ status: "error", code: "refused" });
     expect(asked).toEqual([]);
+    expect(receipts.at(-1)).toMatchObject({ type: "need", outcome: "refused" });
     expect(commandHost.requests).toHaveLength(searches);
   });
 

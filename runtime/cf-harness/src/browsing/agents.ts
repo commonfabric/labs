@@ -5,6 +5,7 @@
 
 import type { CfcConfClause } from "@commonfabric/runner/cfc";
 
+import { browsingHoldsReleasedValue } from "../cfc-browsing.ts";
 import type { BrowsingChecker } from "./checkers.ts";
 import type { Need, NeedSchema } from "./needs.ts";
 import type { TypedAnswerSchema } from "./typed-answer.ts";
@@ -99,6 +100,21 @@ export type RunBrowsingAgent = (
   signal?: AbortSignal,
 ) => Promise<BrowsingAgentOutcome>;
 
+/**
+ * What a subagent's receipt holds as its question. A question that quotes the
+ * person's data, as a finder's does, or a value released to a site or to the
+ * task, is replaced by fixed words, so that the record of a run holds none of
+ * it.
+ */
+export const receiptQuestionOf = (spec: BrowsingAgentSpec): string =>
+  spec.role === "finder"
+    ? "It quotes what a search of the person's data returned, which this record does not hold."
+    : browsingHoldsReleasedValue(spec.shown ?? [])
+    ? "It quotes values released to a site, which this record does not hold."
+    : spec.role === "research" && (spec.shown ?? []).length > 0
+    ? "It quotes values released to this task, which this record does not hold."
+    : spec.question;
+
 /** The schema every checker and the consent checker answer in. */
 export const VERDICT_SCHEMA: TypedAnswerSchema = { type: "boolean" };
 
@@ -134,6 +150,9 @@ export interface BrowsingConsent {
  * the order the person made them, since a later one can take back an earlier
  * one. The verdict names none of them.
  */
+const REQUESTS_HEADING =
+  'The person\'s requests, in the order they made them. Each covers only what its own words ask for: one that names no act, such as "yes" or "go ahead", covers nothing, whatever it may have answered. One that takes back or narrows what an earlier one asked for does so.';
+
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const consentCheckerQuestion = (
   consent: BrowsingConsent,
@@ -145,7 +164,7 @@ export const consentCheckerQuestion = (
     ...(consent.intents.length > 0
       ? [
         "",
-        'The person\'s requests, in the order they made them. Each covers only what its own words ask for: one that names no act, such as "yes" or "go ahead", covers nothing, whatever it may have answered. One that takes back or narrows what an earlier one asked for does so.',
+        REQUESTS_HEADING,
         ...consent.intents.map((intent) => quoteBlock(intent.prompt)),
       ]
       : []),
@@ -179,7 +198,7 @@ export const needConsentQuestion = (
     ...(consent.intents.length > 0
       ? [
         "",
-        "The person's requests, in the order they made them:",
+        REQUESTS_HEADING,
         ...consent.intents.map((intent) => quoteBlock(intent.prompt)),
       ]
       : []),

@@ -3938,12 +3938,14 @@ agent's session, and reaches the asker as a token bound to that session. A
 string from the asker's list comes back as the asker spelled it.
 
 A research agent is asked nothing while the main agent's context holds anything
-of the person's accounts or data, and a logged-in agent nothing that holds
-another site's, nor anything of the person's before its page on its site loaded
-over verified TLS. No agent starts when what its question tells is above its
-ceiling. A subagent starts with the main agent's context, and a reader, checker
-or consent checker with the labels of the hits or values its question shows as
-well, so its answer carries them whether or not it reads a page.
+of the person's accounts or data that is not released to the task (the value of
+a need stated for the task is, and may be quoted to it), and a logged-in agent
+nothing that holds another site's, nor anything of the person's before its page
+on its site loaded over verified TLS. No agent starts when what its question
+tells is above its ceiling. A subagent starts with the main agent's context, and
+a reader, checker, consent checker or finder with the labels of the hits or
+values its question shows as well, so its answer carries them whether or not it
+reads a page.
 
 An action on a locked-down session (`src/browsing/actions.ts`) is performed only
 after each of these steps passes, in order, and the main agent is told which
@@ -4087,8 +4089,11 @@ to its ceiling, each agent's ceiling admits the task's words, and the person's
 account data and released values on its own sites, and nothing else of the
 person's. The main agent's sites, for both, are all sites; a logged-in agent's
 are its own session's, for account data; a reader's, a checker's and a consent
-checker's are their own, for both; and a research agent has none. A result the
-agent may not observe is reported as having run, with nothing of the page.
+checker's are their own, for both; and a research agent has none. A finder's
+ceiling alone also admits the person's own data that nothing has released, which
+is what a search for a stated need returns; a finder holds only `answer`. A
+result the agent may not observe is reported as having run, with nothing of the
+page.
 
 `loom_search_released` searches the person's data for something to enter on one
 locked-down session's site. `loom search` returns each hit with its label and
@@ -4144,8 +4149,10 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
 2. **A basis, for a need to the task.** The need is `uninfluenced` when the
    label of the main agent's context holds no caveat. Otherwise the consent
    checker is asked whether the person's request covers the need, and its `true`
-   is recorded as `NeedConsented`. With neither, the tool answers `none` before
-   any search. A run releases to the task fewer than eight times. A need to a
+   is recorded as `NeedConsented`. With neither, the tool answers with the error
+   `refused` before any search, and so does a ninth need for the task: a run
+   releases to the task fewer than eight times. A refusal tells only of the need
+   and of what its agent had read, and nothing of the person's data. A need to a
    site takes no basis: R-declassify decides it.
 3. **The search.** `loom search` runs with `what` as its query. The tool answers
    `none` when the search fails or finds nothing, when a hit has no label, and
@@ -4164,13 +4171,16 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
    `ReleaseDecided` evidence whose `declassifier` is `stated-need`. Caveat
    clauses are kept unchanged.
 
-The outcome has two values, `released` and `none`, and `none` does not say which
-step refused. Of a released value, the main agent reads the closed forms
-(booleans, numbers, dates, enumeration members) and receives every other string
-as an opaque value reference. A value released to the task may be quoted to a
-research agent through `ask_agent`'s `values`, and entered on a locked-down
-session with `browser_act`; one released to a site is entered only on that site.
-Each need leaves a `need` receipt with the need and its outcome.
+A need that is searched for has one of two outcomes, `released` and `none`, and
+`none` does not say which step refused. Of a released value, the main agent
+reads the closed forms (booleans, numbers, dates, enumeration members) and
+receives every other string as an opaque value reference. A value released to
+the task may be quoted to a research agent through `ask_agent`'s `values`, and
+entered on a locked-down session with `browser_act`; one released to a site is
+entered only on that site. Each need leaves a `need` receipt with the need as
+code checked it and its outcome, `released`, `none` or `refused`. A question to
+a research agent that quotes a value released to the task leaves fixed words in
+its receipt.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

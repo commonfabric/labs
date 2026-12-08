@@ -98,9 +98,12 @@ export interface BrowsingUrlRef {
 }
 
 /**
- * A hit of the person's data that `loom search` released to one site: text
- * to enter into a page there, when the hit has one, and what the hit holds,
- * which a reader agent on that site may read.
+ * A value of the person's data that was released. A hit that `loom search`
+ * released to one site holds text to enter into a page there, when the hit
+ * has one, and what the hit holds, which a reader agent on that site may
+ * read. The value of a stated need is released to one site in the same way,
+ * or to the run's task, and is then entered on any site of the task and
+ * quoted to a research agent.
  */
 export interface BrowsingValueRef {
   kind: "value";

@@ -334,7 +334,8 @@ export const browsingCeilingOf = (
  * `confidentiality`. A clause that page caveats alone make up answers to the
  * agent's observation policy rather than to its ceiling. Every other clause
  * needs an alternative that is `task` itself, or its person's account data or
- * a value released to them at a site of the ceiling's.
+ * a value released to them at a site of the ceiling's, or, for a ceiling with
+ * `person`, the finder's, the person's own `User` atom.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const browsingCeilingAdmits = (

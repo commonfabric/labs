@@ -225,12 +225,12 @@ import type { BrowsingSessions } from "./browsing/sessions.ts";
 import {
   browsingCeilingOf,
   browsingHoldsMaterialRisk,
-  browsingHoldsReleasedValue,
 } from "./cfc-browsing.ts";
 import { webFetchCaveatLabel } from "./cfc-web-fetch.ts";
 import {
   type BrowsingAgentOutcome,
   type BrowsingAgentSpec,
+  receiptQuestionOf,
   VERDICT_SCHEMA,
 } from "./browsing/agents.ts";
 import { PIECE_OUTPUT_GUIDANCE } from "./piece-output.ts";
@@ -7468,11 +7468,7 @@ export class CfHarnessPromptLoop {
         ? { session: spec.session }
         : {}),
       // What the question quotes of the person's data stays in the run.
-      question: spec.role === "finder"
-        ? "It quotes what a search of the person's data returned, which this record does not hold."
-        : browsingHoldsReleasedValue(spec.shown ?? [])
-        ? "It quotes values released to a site, which this record does not hold."
-        : spec.question,
+      question: receiptQuestionOf(spec),
       schema: spec.role === "finder" ? spec.need.schema : schema,
     });
     const childLoop = new CfHarnessPromptLoop({

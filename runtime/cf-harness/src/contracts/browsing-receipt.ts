@@ -132,9 +132,17 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
 export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
   type: "need";
 
-  /** The need, as its stating agent wrote it, schema included. */
+  /**
+   * The need as code checked it: the agent's words, and its schema with only
+   * what code validates.
+   */
   need: unknown;
-  outcome: "released" | "none";
+
+  /**
+   * `refused` is a need that had no basis, or that came after the run's last
+   * release to its task: nothing was searched for it.
+   */
+  outcome: "released" | "none" | "refused";
 
   /**
    * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with

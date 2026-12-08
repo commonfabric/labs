@@ -859,8 +859,10 @@ Labs and CFS agree on this shape:
     `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
     the `handoff` operation does. `handoff` says how the person ended a hand-off,
     or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
-  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none", evidence? }`,
-    one for each need the main agent states with `state_need`. `evidence` holds
+  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none" | "refused", evidence? }`,
+    one for each need the main agent states with `state_need`, as code checked
+    it. `refused` is a need with no basis, or one after the run's last release
+    to its task: nothing was searched for it. `evidence` holds
     the atoms of the release, which carry a digest of the value and never the
     value. A finder's `subagent` receipt holds fixed words in place of its
     question, which quotes the person's data.

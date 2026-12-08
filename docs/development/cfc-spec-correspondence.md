@@ -694,18 +694,21 @@ the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
 `need-pattern.ts` in time linear in the string. The `state_need` tool
-(`runtime/cf-harness/src/tools/state-need.ts`) is the module's only caller. The
-ceiling of its finder subagent (`browsingCeilingOf("finder")` in
-`cfc-browsing.ts`) admits the person's `User` atom, which the section requires
-of the agent that reads what search returns; that agent holds only `answer`. The
-tool admits more than the snapshot's pin at the strict default, with no
-default-off dial, so it does not satisfy step 4 above: a browsing run with a
-command host may release the person's data to its task or to one site. The
-ruling it follows has merged (specs#125, `603cc13a`), and the direction recorded
-above for the browsing rules, to put nothing behind experimental flags, is taken
-to cover it. That does not make the snapshot current: the conformance
-statement's §12 records the gap until the snapshot is regenerated at a commit
-that holds the section.
+(`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
+release functions; `answer` and the prompt loop use the module's schema helpers
+for the finder. The ceiling of its finder subagent
+(`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
+atom, which the section requires of the agent that reads what search returns;
+that agent holds only `answer`. That admission carries no `SPEC-PENDING` marker
+of its own, because the budget of forty markers is full; the markers named above
+are those of `needs.ts`. The tool admits more than the snapshot's pin at the
+strict default, with no default-off dial, so it does not satisfy step 4 above: a
+browsing run with a command host may release the person's data to its task or to
+one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
+direction recorded above for the browsing rules, to put nothing behind
+experimental flags, is taken to cover it. That does not make the snapshot
+current: the conformance statement's §12 records the gap until the snapshot is
+regenerated at a commit that holds the section.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
