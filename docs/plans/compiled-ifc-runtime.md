@@ -1,0 +1,619 @@
+# Compiled IFC-Relational Runtime Proposal
+
+This document proposes a clean-sheet, performance-first runtime and compiler
+architecture for Common Fabric. It keeps the system's core goals intact —
+Contextual Flow Control (CFC), multiplayer by default, composable agent-authored
+patterns, and verifiable execution — while reversing the 2024 architectural bet
+that made all four run as dynamic, interpreted layers over unstructured
+JavaScript and JSON.
+
+**Status.** Architectural proposal. No deployment is scheduled until the Phase 0
+vertical benchmark validates the projected latency, memory, and CFC conformance
+properties on representative Topics and Lunch Poll workloads.
+
+## Why the current runtime is slow
+
+Two years ago, the pragmatic bet was that language models could only reliably
+generate ordinary TypeScript and JSX. Accepting arbitrary JavaScript forced five
+interlocking design choices across the runtime:
+
+1. **Dynamic schema traversal on every read, write, and watch.** TypeScript
+   types lower through 25 AST stages into large JSON Schemas that are
+   interpreted dynamically on every `cell.get()`, write diff, server watch
+   refresh (`GraphQueryWalk`), and UI render.
+2. **Forensics-based CFC over an unstructured shared heap.** Because arbitrary
+   JavaScript can alias mutable state across closures and dynamic paths, the
+   runtime runs SES `lockdown()`, re-parses emitted CommonJS bytes on load,
+   tracks every read through `Proxy` wrappers and rebased `CfcLabelView`s, and
+   reconstructs flow soundness at commit time by walking the transaction journal
+   and canonical activity digest (`runtime/runner/src/cfc/prepare.ts`,
+   ~14.9k LOC).
+3. **Document-per-cell JSON storage and sub-piece-per-item collections.**
+   Iterating a list with `.map()` instantiates a full sub-piece per element
+   (result doc, argument doc, internal manifest, reciprocal links, scheduler
+   nodes). Appending to a board re-walks every element against its element
+   schema.
+4. **VDOM persisted as transactional cells.** UI trees serialize through
+   storage, spawn a `cell.sink()` scheduler effect per dynamic node, prop, and
+   child, and cross worker↔main-thread IPC in dozens of fine-grained calls.
+5. **JSON text codec, `deepFreeze`, and canonical SHA-256 churn.** Values cross
+   between mutable JS, frozen snapshots, JSON text codecs, SQLite patch logs
+   replayed from periodic snapshots, whole-document wire pushes, and canonical
+   SHA-256 hashing across every boundary.
+
+### Measured baselines
+
+Live microbenchmarks on an Apple M5 Max (`Deno 2.9.8`, revision `31b1d04166`)
+and archived end-to-end profiles illustrate the compounding cost across those
+five choices:
+
+| Workload | Source | Measured Cost | Primary Mechanism |
+| --- | --- | --- | --- |
+| Handler dispatch (`plainWalk`, 1,184 rows) | `runtime/runner/test/handler-dispatch-cost.bench.ts` | **294.3 ms** (p75 268 ms) | User JS takes **0.207 ms**; the remaining 294 ms re-walks the same 1,184 rows 4–5× against JSON Schema (~1,400× overhead). |
+| Handler dispatch (`scalarKey`, 1 scalar) | Same | **14.4–18.4 ms** | Fixed per-event dispatch floor burns nearly a 60 fps frame for one read. |
+| 100× `cell.set()` + commit | `runtime/runner/test/scheduler.bench.ts` | **27.8 ms** (278 µs/write) | `100 raw tx.write + commit` takes **15.8 ms** (158 µs/write). |
+| Eager linked read (2,000 rows, 2 hops/row) | `runtime/runner/test/eager-link-read.bench.ts` | **67.4 ms** (max 127.7 ms) | ~34 µs/row across link resolution, label checks, and schema traversal. |
+| 100× `cell.get()` (complex schema / array key) | `runtime/runner/test/cell-read-path.bench.ts` | **11.0–33.3 ms** | 110–333 µs per read. |
+| CFC `prepare` (800 reads, 200 writes, 1k entities) | `runtime/runner/test/cfc-prepare-ladder.bench.ts` | **18.0 ms** (4.3 ms flow, 10.2 ms digest) | Un-interned JSON atom comparisons, `hashStringOf` inside sorts, full activity digest. |
+| Memory-v2 `trackGraph` cold (1,000 linked docs) | `runtime/memory/test/v2-query-coverage.bench.ts` | **25.6 ms** | 3,001 schema traversals + 1,000 snapshot/patch reconstructions. |
+| Worker VDOM mount+unmount @128 children | `runtime/html/bench/worker-reconciler-mount.bench.ts` | **82.8 ms** (max 200 ms) | ~650 µs/child; single-child live update @32 children is **5.9 ms**. |
+| ESM body verification (450 KB pattern) | `runtime/runner/test/esm-verifier.bench.ts` | **71.0–83.7 ms** | Re-parsing emitted CommonJS on cold module load. |
+| SES Compartment eval / fresh callback | `runtime/runner/test/ses-boundary.bench.ts` | **15.6 ms** / **37.0 ms** | Shared creator cache callback is still **336.5 µs**. |
+| Note create+remove @0 → @128 notes | `runtime/runner/test/default-app-note-create.bench.ts` | **25.9 ms → 79.7 ms** | Headless, no browser, no network; linear in collection size. |
+| Seed 30 / 60 / 100 Topics | [BENCHMARKS.md](../development/BENCHMARKS.md) (M3 Max) | **33 s / 143 s / 274 s**; **0.95 / 1.6 / 2.6 GB** | **~26 MB/topic** peak RSS; 1,000 topics OOMs CI runners. |
+| 217-topic CLI `cell get index` | [CLI topics board cost](../history/development/performance/2026-09-cf-cli-topics-board-cost.md) | **3.5–5.1 s** warm, **24.7 MB** inbound | 20,039 docs transferred to print **58 KB** (57 KB/topic doc, 66% metadata). |
+| Weaver 93-space `cell:getCfcLabel` | [Weaver root label reads](../history/development/performance/2026-10-18-weaver-family-root-label-reads.md) | **6.3 s p50 / 301 s max** | Actual handler time is **3 ms**; 99.8% queues behind 5–76 s synchronous stalls. |
+| Cold board reactivation after 30 s idle park | [Server-execution benchmarks](../history/development/performance/2026-09-25-server-execution-topics-lunch-benchmarks.md) | **21.9–22.8 s** | Dropping space discards runtime state; cold re-hydration re-walks everything. |
+
+Across [Topics](../history/development/performance/2026-08-topics-create-off-screen.md),
+[FabriChat](../history/development/performance/2026-10-fabrichat-room-load.md),
+[Lunch Poll](../history/development/performance/2026-10-21-served-vote-work-census.md),
+and [default-app](../history/development/performance/default-app-note-create.md),
+**pattern code accounts for 0.07%–2.8% of CPU**. The remaining 97%–99.9% is
+structural runtime tax across ~121k LOC in 14 core hot-path files.
+
+## Non-negotiable goals
+
+Any redesign preserves every core guarantee of Common Fabric:
+
+1. **Full Contextual Flow Control (Layers 1–3).** As specified in
+   `commonfabric/specs` under `cfc/`: Conjunctive Normal Form (CNF)
+   confidentiality (`Clause[]` of `Atom | { anyOf: Atom[] }`), concrete
+   integrity with propagation classes (`value-bound`, `hereditary`,
+   `provenance`) and per-principal trust closure (`Concept(uri)`), PC taint
+   including trigger reads, generic exchange rules (value-intrinsic,
+   boundary-scoped, grant-guarded) evaluated to a fail-closed fueled fixpoint,
+   the three-component store monotonicity model (`declared`, `derived` with
+   freeze-at-creation `shape`, and `link-carried`), write authority, trusted
+   rendered-text integrity, label-metadata confidentiality, existence/shape
+   confidentiality, post-commit send outbox with create-only egress records,
+   and prompt-injection containment on LLM and tool exits.
+2. **Multiplayer by default.** Real-time social spaces, row-level clearance and
+   dynamic ACLs, ephemeral per-session UI state, optimistic local
+   responsiveness, and zero multi-client conflict storms.
+3. **Verifiable execution and append-only log.** Deterministic replay,
+   cryptographically committed receipts (`codeCID`, input/output commitments,
+   label commitments, policy hash), authorization at commit time, and a small
+   trusted computing base (TCB) suitable for confidential hardware attestation
+   ([Verifiable execution](../specs/verifiable-execution/README.md)).
+4. **Open-ended composability.** Independently agent-authored patterns compose
+   across spaces and trust boundaries without trusting authors, and upgrade
+   against contract baselines.
+
+## Architecture overview
+
+Now that agents write all patterns — and perform better in strict,
+compiler-checked languages with fast, local diagnostics — we invert the
+compiler/runtime boundary: a **tailor-made Rust compiler** lowers a strict,
+familiar surface language into a **Typed IFC-SSA IR** checked by a linear-time
+verifier and executed by a **~25k–30k LOC Rust + WebAssembly runtime**.
+
+```mermaid
+flowchart LR
+    subgraph Authoring["1. Agent Authoring and Compilation (<10ms)"]
+        Src["Fabric-TS Pattern (Aspects + Views + Actions + UI)"]
+        Comp["Rust Compiler: Type + Static IFC Checker"]
+        IR["Compact Typed IFC-SSA IR + Manifest"]
+        Src --> Comp --> IR
+    end
+
+    subgraph TCB["2. Minimal Rust Enclave / Node TCB (~25k-30k LOC)"]
+        Ver["Linear-Time IR and IFC Verifier (<1ms)"]
+        Wasm["Deterministic Wasm / Cranelift Sandbox (~5us)"]
+        IFC["Interned Layer-1/2 CFC Engine (u32 Atom/Clause/LabelId)"]
+        IVM["Incremental Dataflow Engine (DBSP Z-Sets + Label Buckets)"]
+        Store["ECS / Columnar Binary Store (Materialized)"]
+        Log["BLAKE3 Append-Only MMR Log + Receipts"]
+        Out["Post-Commit Outbox (LLM / Fetch / Cross-Space)"]
+
+        IR --> Ver --> Wasm
+        Wasm <--> IFC
+        Wasm --> IVM
+        IVM <--> Store
+        Store --> Log
+        Log --> Out
+    end
+
+    subgraph Client["3. Browser / Native Client (120 fps)"]
+        Proto["Binary Delta Stream (WebTransport / WS)"]
+        LocalWasm["Same Wasm Action (Optimistic Intent Ring)"]
+        Gate["TCB Display-Fit Gate (O(1) LabelId Cache) + Trusted Surfaces"]
+        DOM["Compiled Fine-Grained DOM Slots"]
+
+        IVM --> Proto --> Gate --> DOM
+        DOM --> LocalWasm --> Proto
+    end
+```
+
+---
+
+## Pillar 1: Purpose-built typed-IFC language, linear-time verifier, and Wasm execution
+
+### The language boundary: what "arbitrary JS" excludes vs. what `Fabric-TS` includes
+
+The CFC specification (`cfc/08-09-runtime-label-propagation.md` §8.9.1.2)
+already identifies the structural escape from dynamic journal forensics: code
+executing inside a **runtime-owned non-interfering IR with explicit inputs and
+no shared mutable heap** achieves exact per-element provenance by construction.
+
+To preserve LLM pretraining fluency, the surface language (`Fabric-TS`) uses
+familiar TypeScript, SQL, and JSX syntax while dropping the specific dynamic
+JavaScript semantics that force SES, V8, Proxies, and runtime JSON Schema
+traversal:
+
+**Excluded dynamic JavaScript semantics:**
+- **Shared mutable aliasing and opaque closures:** multiple mutable references
+  to nested containers, or closures capturing mutable state across calls.
+- **Dynamic reflection and untyped escape hatches:** `any`, `as unknown as`,
+  dynamic property lookup on records (`obj[k]`), prototype chains, `Proxy`,
+  `Reflect`, `eval`/`Function`, getters/setters, monkey-patching.
+- **Ambient host authority and covert channels:** `Date.now()`, `Math.random()`,
+  timers, `Promise`/microtask racing, `SharedArrayBuffer`, ambient `fetch`/DOM.
+- **Imperative cross-collection scans:** opaque `for` loops reading arbitrary
+  external cells that defeat incremental maintenance.
+- **Arbitrary npm dependency trees inside the pattern TCB:** bespoke
+  visualizations, editors, and games stay in `cf-iframe` behind a cleared,
+  typed data channel.
+
+**Included in `Fabric-TS` (four explicit syntactic worlds):**
+
+| World | Constructs | Compilation and Runtime Property |
+| --- | --- | --- |
+| **Types** | Primitives (`bool`, `i64`, `f64`, `string`, `bytes`, `Timestamp`, `Decimal`), fixed-layout structs, discriminated unions (`Result`/`Option`/tagged ADTs), value-typed `List<T>` and sorted `Map<K, V>`, 24-byte `Ref<Aspect>`, `Opaque<T>` (syntactic `passThrough`), `CrdtText` (built-in collaborative rope), and CFC qualifiers (`Confidential`, `RequiredIntegrity`). | Fixed binary field offsets; zero runtime JSON Schema walking or `$ref`/`anyOf` resolution. |
+| **Pure logic (`fn`, row expressions)** | Arithmetic, booleans, strings, exhaustive `match`/`switch`, `if`/`else`, value-semantic local `let` bindings (no shared mutable aliasing), pure helper calls, bounded/fuel-metered loops, and `map`/`filter`/`fold` over local value lists. | Static IFC tracks dataflow and PC taint exactly through branches and calls; compiles to native Wasm/Cranelift. |
+| **Safe host builtins** | Linear-time regex (RE2 / Rust `regex`, guaranteed `O(n)`), Markdown/JSON/CSV parsers returning typed ADTs, calendar/date math against explicit `tx.clock`, crypto/hashing, CRDT text ops. | Native speed, deterministic, no catastrophic backtracking. |
+| **Relational views (`view`)** | `from`, `join`, `leftJoin`, `with` (aspect composition), `where`, `groupBy`, `aggregate` (`count`, `sum`, `min`, `max`, `collect`), `orderBy`, `limit`, `union`, `distinct`, `withClearance`. | Compiles directly to `O(\|\Delta\|)` DBSP incremental operators carrying per-row `LabelId`s. |
+| **State transitions (`action`)** | Explicit typed inputs, explicit `reads`/`writes` Aspect sets, deterministic mutations (`insert`/`update`/`delete`/`link`/`annotate`), optional `emit` to post-commit outbox sinks (`llm`, `fetch`, cross-space streams). | Atomic binary delta; static capability and write-authority verification; zero ambient I/O. |
+| **UI (`ui`)** | Static HTML/component skeletons, reactive slots (`{expr}`, `@if`, `@for ... key`), action bindings, `<TrustedSurface>` wrappers. | Compiles to fine-grained DOM bindings + `O(1)` TCB display-fit checks. |
+
+### Hybrid static + dynamic IFC and proof-carrying IR
+
+- **Proved statically at compile time (zero runtime cost):** least-privilege
+  field capabilities (`readonly`/`writeonly`), write authority
+  (`writeAuthorizedBy` interned `(module_id, symbol_id)`), static label flow
+  and branch PC taint (`pc ⊔ ℓ_val ⊑ ℓ_out`), syntactic `Opaque<T>`
+  `passThrough` preservation (preserving all integrity classes including
+  `provenance` without runtime hashing), and static sink integrity floors
+  (rejecting LLM-tainted routing strings at compile time).
+- **Emitted as surgical dynamic checks (only where inherently runtime):**
+  row-derived labels, cross-space `Ref` dereferences, `Space(X)` ACL
+  membership, revocable `policyState` grants, `Expires(t)`, and per-principal
+  `Concept(uri)` trust closures. SSA values carry a compile-time `DynLabel` bit
+  so statically-checked values pay zero runtime label overhead.
+- **Linear-time IR verifier + Wasm execution:** The Rust compiler emits compact
+  binary Typed IFC-SSA IR in <10 ms. The runtime's ~1,500-LOC Rust verifier
+  checks types, memory bounds, fuel bounds, capabilities, and IFC constraints
+  in a single linear pass (<1 ms vs. 71–84 ms for JS `esm-verifier`), then
+  lowers to Cranelift/Wasmtime (~5 µs CoW instantiation vs. 37 ms SES
+  `Compartment`). Wasm's linear memory, deterministic floats, zero ambient
+  imports, and instruction-level fuel metering replace SES `lockdown()` and
+  close timer/shared-memory covert channels structurally.
+
+---
+
+## Pillar 2: ECS / columnar binary store and interned integer CFC labels
+
+### ECS aspects replacing document-per-cell JSON
+
+Instead of storing every item and every `.map()` result as an independent
+multi-document sub-piece with 57 KB of JSON metadata (~26 MB/topic in RAM),
+state is modeled as an **Entity-Component-System (ECS) relational store**:
+
+- **Entities** are lightweight 128-bit IDs (`(space_idx: u32, entity_id: u128)`).
+- **Aspects (tables)** are typed, fixed-layout binary tables keyed by
+  `EntityId` (or composite keys) stored **materialized** in memory-mapped
+  B-tree / columnar pages (e.g., `redb` / LMDB / page store). Reading 2,000
+  rows is a contiguous memory scan rather than replaying JSON patches from a
+  revision log.
+- **Typed references (`Ref`)** are 24-byte values
+  `(space_idx: u32, aspect_idx: u32, entity_id: u128, link_label: LabelId)`,
+  preserving CFC's "carry the reference, not the bytes" invariant natively.
+
+### Validating ECS aspects on backlinks, membership sets, and annotations
+
+Two core collaboration patterns that arrays and single-document pieces model
+poorly become native primitives under ECS Aspects + DBSP:
+
+#### 1. Backlinks and membership-statement sets (vs. arrays)
+
+Storing a board's items in a parent array (`board.topics: Topic[]`) creates one
+contended parent document, requires write authority on the parent, forces `O(N)`
+array re-walks on append, and makes backlinks require full-board scans.
+
+Instead, **membership and citations are independent statement aspects**:
+
+```text
+aspect InBoard {
+  key board_id: EntityId;
+  key topic_id: EntityId;
+  added_by: Principal;
+  added_at: Timestamp;
+  index by_topic(topic_id);
+}
+
+aspect Cites {
+  key src_id: EntityId;
+  key dst_id: EntityId;
+  excerpt?: string;
+  index by_dst(dst_id);
+}
+```
+
+- **Zero write contention and `O(1)` incremental updates:** Alice adding Topic A
+  and Bob adding Topic B write disjoint keys `(board, A)` and `(board, B)`.
+  Inserting `Cites(A, B)` emits one delta into `by_dst`, updating only `B`'s
+  backlinks in ~5 µs.
+- **Independent authorship and per-edge CFC labels:** Each statement carries
+  its own 12-byte `(declared, derived, shape)` `LabelId` triple and its own
+  write authority. Alice can add a private bookmark or cite a public topic from
+  a private note without needing write authority on the target topic.
+- **Existence-confidential backlinks (Invariant 14):** If Alice's private note
+  `A` (`Confidential(Alice)`) cites public topic `B`, `Cites(A, B)` carries
+  `shape_label = Alice`. Tier-2 clearance shows the backlink to Alice and
+  withholds both the row and its count contribution from Bob.
+- **Cross-space membership:** `topic_id` or `dst_id` can be a 24-byte
+  cross-space `Ref`, letting personal statements in a Home Space reference
+  entities in a social space cleanly.
+
+#### 2. Annotations (writing separately, reading combined)
+
+A connector writes a high-integrity `Email` aspect (`ConnectorObserved`), an AI
+triage agent writes `TriageAnnotation` (`Caveat(prompt-influence)`), and a
+household member writes `NoteAnnotation` (`Space(Household)`).
+
+- **Writing separately:** Each annotation lives in its own Aspect table keyed
+  by `(target: EntityId)` (1:1) or `(target: EntityId, annot_id: AnnotationId)`
+  (1:N), optionally in a different space. The AI agent never needs write
+  authority on `Email`, and `Email`'s integrity is never contaminated at
+  storage time by `prompt-influence`.
+- **Reading combined ergonomically:** `Fabric-TS` provides first-class aspect
+  composition (`with`) that compiles to incremental DBSP `LeftJoin`s:
+
+```text
+view InboxItem = from e: Email
+  with triage?: TriageAnnotation
+  with notes: NoteAnnotation[]
+  with backlinks: Cites.by_dst
+  select {
+    id: e.id,
+    subject: e.subject,          // retains Email's LabelId (ConnectorObserved)
+    priority: triage?.priority,  // retains Triage's LabelId (prompt-influence)
+    notes,                       // each note retains its own LabelId & clearance
+    backlinkCount: backlinks.count,
+  };
+```
+
+- **Field-level CFC separation:** Combining aspects in a view preserves separate
+  per-field `LabelId`s, so displaying an AI priority badge next to an email
+  never taints the email's sender or routing fields.
+- **Open-ended discovery ("show all annotations on entity E"):** Aspects can
+  declare conformance to a shared **Trait Aspect** (e.g.,
+  `aspect SnoozeAnnotation implements EntityBadge { label: string, color: string }`).
+  A compact per-space `(entity_id -> SmallVec<AspectId>)` index lets a view
+  query `from b: any EntityBadge where b.target == e.id`, incrementally unioning
+  any pattern's annotations implementing that trait under Tier-2 viewer
+  clearance.
+
+### Interned (hash-consed) Layer-1 and Layer-2 CFC engine
+
+Every immutable CFC atom, CNF clause, and label is hash-consed to a dense `u32`
+ID (with `LabelId(0)` denoting public/unlabeled):
+
+```rust
+struct AtomEntry {
+  hash: [u8; 32],           // BLAKE3 canonical hash, computed once at intern
+  kind: AtomKind,           // User, Space, Origin, Policy, Caveat, Expires...
+  prop_class: PropClass,    // 2 bits: ValueBound | Hereditary | Provenance
+  flags: u16,               // IS_EXPIRES, IS_CAVEAT, IS_READ_FAILED, IS_SYSTEM_MINTED
+  expires_ts: i64,          // Pre-parsed timestamp (0 if not Expires)
+  payload: InternedPayload, // Compact typed fields (no JSON AST)
+}
+
+struct ClauseEntry {
+  atoms: SmallVec<[AtomId; 2]>, // Sorted by AtomEntry.hash, deduplicated once
+  hash: [u8; 32],
+  flags: u16,
+}
+
+struct LabelEntry {
+  conf: SmallVec<[ClauseId; 4]>, // CNF clauses, sorted + absorbed once
+  integ: SmallVec<[AtomId; 4]>,  // Concrete integrity atoms, sorted once
+  hereditary_mask: u64,          // Fast bitmask of hereditary integrity
+  hash: [u8; 32],
+}
+```
+
+| CFC Operation | Current Runtime (JSON + `deepEqual` + SHA-256) | Interned `u32` Engine |
+| --- | --- | --- |
+| Unlabeled fast-path check (§18.6.1) | Scan spaces, `fabricAwareEqual`, allocate Sets/Maps | `label_id == 0` (~0.3 ns, 0 allocs) |
+| Per-row 3-component label storage | ~38 KB JSON metadata / label maps | **12 bytes** `(declared, derived, shape)` |
+| Confidentiality join (`L1 ⊔ L2`) | Clone arrays, `deepEqual`, `hashStringOf` in `.sort()` | Memoized `(L1, L2) -> L3` (~5 ns on >99.9% hit) |
+| Integrity meet (`I1 ⊓ I2`) | Clone scopes, `cfcCommitmentNormalForm`, hash | Filter `Hereditary` bits, sorted `u32` intersect (~15 ns) |
+| Subsumption / ceiling / monotonicity | Nested loops + `deepEqual` + `JSON.stringify` path sets | Cached `(L1, L2) -> bool` (~5 ns) |
+| Exchange-rule fixpoint | Un-indexed loops over JSON rules × clauses | Pre-compiled `AtomKind`-indexed matcher cached by `(label_id, principal_epoch, policy_epoch, grant_epoch)` |
+
+Per-topic resident memory drops from **~26 MB** to **~1–4 KB** (~6,000×–10,000×
+reduction), placing a 10,000-topic board inside ~30–50 MB of RAM.
+
+---
+
+## Pillar 3: Compiled incremental view maintenance (DBSP) with label-bucketed clearance
+
+Every `view` compiles into a **DBSP / Z-set incremental dataflow graph** whose
+tuples carry CFC labels as first-class fields:
+
+`Tuple = (weight: i32, key: KeyBytes, value: RowBytes, val_label: LabelId, shape_label: LabelId)`
+
+- Every operator (`filter`, `map`, `join`, `leftJoin`, `groupBy`, `aggregate`,
+  `orderBy + limit`) processes only the changed delta `O(|Δ|)` rather than the
+  full collection `O(|Table|)`.
+- Joins mechanically propagate join-key labels into output `shape_label`
+  (`a.shape ⊔ b.shape ⊔ a.key_label ⊔ b.key_label`), enforcing label-metadata
+  and existence confidentiality (Invariants 12 and 14) by construction.
+
+### Two-tier label-bucketed clearance for multiplayer
+
+To avoid running `U` copies of a view for `U` connected users (the Lunch Poll
+per-viewer fan-out and FabriChat per-session row bottlenecks) while preserving
+strict row-level clearance:
+
+```mermaid
+flowchart LR
+    Delta["Commit Delta (+1 row, LabelId=42)"]
+    T1["Tier 1: Space-Wide IVM (Run ONCE per space)"]
+    Bucket["Pre-Aggregated by (group_key, LabelId) (~10-50 distinct LabelIds)"]
+    ACL["Reactive ACL and Grants Table (Delta on revoke)"]
+
+    Alice["Tier 2: Alice Clearance (cached permits(Alice, LabelId))"]
+    Bob["Tier 2: Bob Clearance (cached permits(Bob, LabelId))"]
+
+    Delta --> T1 --> Bucket
+    Bucket --> Alice
+    Bucket --> Bob
+    ACL --> Alice
+    ACL --> Bob
+```
+
+1. **Tier 1 (space-wide, runs once):** Indexing, joins, and pre-aggregations
+   run once per space, grouping aggregates by `(group_key, LabelId)`.
+2. **Tier 2 (per-principal projection, `O(distinct_labels)`):** A 10,000-row
+   table typically holds only ~10–100 distinct `LabelId`s. Clearance
+   `permits(principal, label_id)` evaluates once per `(principal_epoch, label_id)`
+   and folds only the cleared label buckets.
+3. **Reactive revocation:** `Space(X)` ACLs and `policyState` grants are
+   themselves reactive tables feeding Tier 2. Revoking a role or grant emits a
+   single delta that bumps `principal_epoch` and retracts only the affected
+   label buckets from live subscriptions.
+
+---
+
+## Pillar 4: Compiled client-side UI, optional precomputation, and server-verifiable trusted surfaces
+
+### Decoupling UI from transactional storage
+
+Persisting VDOM as mutable database cells is what couples rendering into SQLite
+revisions, schema traversal, `cell.sink()` scheduler effects, and per-child
+worker IPC. Instead:
+
+1. **Zero VDOM in transactional storage.** The database and verifiable log store
+   only typed aspects, references, labels, and intents. UI templates are
+   immutable compiled artifacts cached by content hash.
+2. **Compiled fine-grained DOM slots.** Each `ui` template compiles to a static
+   DOM clone (`cloneNode(true)`) plus direct slot bindings (`TextSlot`,
+   `AttrSlot`, `KeyedListSlot`) driven by local view deltas. Mutations within an
+   animation frame write into one linear-memory typed-array command buffer and
+   flush once per frame.
+3. **Zero-overhead `CfcTrustedRenderProfile` (§18.4).** At every text/prop slot,
+   the client TCB checks `render_cache[(viewer_epoch, label_id)]` in ~5 ns and
+   verifies ambient text-integrity constraints against `LabelEntry.integ`
+   synchronously (no async `cell:getCfcLabel` IPC queues).
+4. **Local ephemeral session state.** Active tabs, scroll offsets, and unsent
+   drafts live in local client memory, eliminating per-session head-row write
+   amplification and server worker CPU spent on per-session rows.
+
+### Optional precomputed UI cache for fast cold load
+
+Separating VDOM from *transactional cells* does not preclude precomputation.
+Because a `ui` template is a pure deterministic function
+`Render(template_cid, view_state_at_seq, viewer_clearance)`, the server or edge
+can optionally maintain an **ephemeral, discardable precomputed SSR/binary UI
+snapshot** for hot views. On cold load, the client receives one compressed frame
+containing pre-rendered HTML for instant first paint plus packed initial view
+state and the compiled Wasm template to take over incremental `O(|Δ|)` updates.
+
+### Server-side reachability verification for trusted UI actions
+
+Trusted UI actions (such as `cfc-authorized-save` or confirming a sensitive
+release) face two distinct adversaries: (1) an untrusted pattern running inside
+an honest client, and (2) a compromised client fabricating an action claim.
+
+Because `ui` templates are deterministic compiled projections over `seq`-versioned
+space state, the server can **independently verify trusted-surface reachability
+without storing VDOM**:
+
+When the user activates `<TrustedSurface id="confirm-save">` at revision
+`seq = 1042`, the client submits:
+
+```text
+TrustedActionIntent {
+  seq: 1042,
+  template_cid: Hash,
+  surface_id: "confirm-save",
+  surface_key: EntityId,             // item/row context inside @for
+  displayed_snapshot_digest: Blake3, // hash of reviewed text/props shown
+  action_id: ActionId,
+  action_args: PackedBytes,
+  gesture_sig: Sig,                  // session key, or WebAuthn/SPC for high stakes
+}
+```
+
+Before executing the action, the authoritative server TCB performs **targeted
+single-surface evaluation** (~10 µs — evaluating only the clicked
+`<TrustedSurface>` subtree for `surface_key` against state at `seq = 1042` and
+the viewer's clearance):
+
+1. **Template attestation:** `template_cid` matches the reviewed module named
+   by `writeAuthorizedBy` / surface policy.
+2. **Reachability proof:** Evaluating branch guards (`@if`, `@for` membership,
+   viewer clearance) at `seq = 1042` proves the surface was mounted and
+   reachable — not hidden in a dead branch or bypassed by a rogue client.
+3. **What-You-See-Is-What-You-Commit binding:** Recomputing
+   `BLAKE3(reviewed_text_and_props)` from authoritative state at `seq = 1042`
+   equals `displayed_snapshot_digest`, and the surface's compiled event binding
+   produces the exact `(action_id, action_args)`.
+4. **Freshness:** `seq = 1042` sits within the allowed staleness window and any
+   single-use grant/nonce is unconsumed.
+
+**Honest trust boundary:**
+- **Proved without trusting the client:** Neither a malicious pattern nor a
+  compromised client can invoke a trusted surface with arguments or displayed
+  text that were unreachable at `seq`, and `(seq, template_cid, surface_id,
+  displayed_snapshot_digest)` commit directly into the verifiable log receipt
+  for third-party replay.
+- **Where client trust still enters — and how to close it:** A compromised
+  client viewing a legitimately reachable button at `seq = 1042` could still
+  synthesize a click without human intent. For high-stakes actions
+  (declassification grants, space admin changes, financial egress), binding
+  `gesture_sig` to a hardware-backed **WebAuthn / Secure Payment Confirmation**
+  assertion signing `displayed_snapshot_digest` closes even a compromised
+  browser tab, while everyday interactions remain 120 fps with zero VDOM
+  persistence.
+
+---
+
+## Pillar 5: Binary delta multiplayer, server-authoritative intents, and multi-core execution
+
+1. **Named binary view delta streams:** Clients subscribe to named compiled
+   views (with window/pagination parameters) rather than ad-hoc JSON Schema
+   graph walks. The server pushes compact binary row deltas
+   `(+entity_id, packed_row, label_id)` or `(~entity_id, field_mask, bytes)`
+   over WebTransport / WebSocket, shrinking a 217-topic board survey from
+   **24.7 MB** to **~40 KB** (~600× less bandwidth).
+2. **Typed intent commits with lightweight local optimism:** Clients submit
+   signed typed intents (`ActionId + packed args + UCAN`) rather than OCC
+   mutations over derived documents, eliminating multi-client write storms and
+   remote-echo loops. The client executes the same tiny Wasm action into an
+   ephemeral **optimistic intent ring** over its local view for 0 ms perceived
+   latency and pops it when the server's `seq` delta arrives — eliminating
+   whole-document speculation overlays and ~1 s/vote producer currency proofs.
+3. **First-class collaborative text:** Rich/collaborative text uses a native
+   CRDT column type (`CrdtText`) compiled to Wasm on both client and server
+   rather than JSON array patches.
+4. **Multi-core space sharding and millisecond cold activation:** Each space
+   runs as an independent actor across an N-core Rust thread pool (no
+   single-threaded event loop where session flushes starve incoming frames).
+   Because a space's materialized snapshot and pre-compiled Wasm fit in
+   megabytes, cold activation takes **~5–20 ms** (vs. **22 s** today), allowing
+   aggressive LRU eviction of idle spaces without cold-start cliffs
+   ([serving-worker-heap.md](serving-worker-heap.md)).
+
+---
+
+## Pillar 6: BLAKE3 verifiable log, cheap receipts, and minimal enclave TCB
+
+1. **BLAKE3 over canonical binary:** Fixed-layout binary rows, deltas, and
+   interned labels already have one canonical byte representation — replacing
+   canonicalized JSON + SHA-256 (10–29% of CPU and 160 MB of worker heap) with
+   SIMD BLAKE3 (~5–10 GB/s, zero key sorting, zero tree allocations).
+2. **Append-only BLAKE3 MMR log and ~30 µs receipts:** Every committed intent
+   appends one record to a per-space BLAKE3 Merkle Mountain Range log carrying
+   `seq`, `prev_mmr_root`, `actor_did`, `ucan_invocation_cid`, `module_ir_cid`,
+   `policy_snapshot_cid`, `input_state_root`, `output_delta_hash`,
+   `output_label_root`, `egress_commitments`, and `node_sig` (bound to the
+   enclave attestation key). Generating a full `SignedReceipt`
+   ([04-receipts.md](../specs/verifiable-execution/04-receipts.md)) costs
+   ~30 µs and supports deterministic replay and light-client proofs.
+3. **Post-commit outbox (§8.10.7):** External sinks (`fetch`, `llm`,
+   cross-space sends) commit first, re-verify destination/grant bindings at
+   flush, write a create-only permanent egress record, and commit its digest
+   into the log.
+4. **Enclave-grade TCB (~25k–30k LOC Rust):** Replacing Deno + V8 + TypeScript
+   compiler + SES + 120k+ LOC runtime TS with a single static Rust binary
+   (IR verifier ~2k LOC, Wasmtime/Cranelift sandbox, interned Layer-1/2 CFC
+   engine ~3k LOC differential-tested directly against `commonfabric/specs`
+   under `cfc/formal/`, DBSP + ECS binary store ~12k LOC, BLAKE3 MMR log +
+   UCAN + transport + outbox ~8k LOC) makes reproducible enclave builds (TDX /
+   SEV-SNP / Nitro) practical and auditable.
+
+---
+
+## Projected performance budget
+
+| Metric / Benchmark | Current (Measured) | Target | Improvement | Primary Enabler |
+| --- | --- | --- | --- | --- |
+| Handler dispatch (`plainWalk`, 1,184 rows) | **294.3 ms** (0.21 ms JS) | **0.1–0.3 ms** | ~1,000× | Binary scan + static IFC + Wasm |
+| Fixed handler dispatch floor (`scalarKey`) | **14.4 ms** | **<0.05 ms** | ~300× | Compiled action, no schema walk |
+| 100 cell writes + commit | **27.8 ms** | **<0.1 ms** | ~300× | Binary delta + materialized store + BLAKE3 |
+| 2,000-row linked read (`eager-link-read`) | **67.4 ms** | **<0.15 ms** | ~450× | 24-byte `Ref` + columnar scan + `u32` labels |
+| CFC commit prepare (800 R / 200 W) | **18.0 ms** (Loom: **1,079 ms**) | **<0.03 ms** | ~600–30,000× | Static IFC + interned `LabelId` |
+| Pattern verify + load (450 KB module) | **78 ms verify + 15–37 ms SES** | **<1 ms + 5 µs** | ~100× | Linear-time IR verifier + Wasm CoW |
+| UI mount @128 children | **82.8 ms** | **<0.5 ms** | ~160× | Compiled DOM slots + `O(1)` display gate |
+| UI single-child update @32 children | **5.9 ms** | **<0.05 ms** | ~120× | Direct slot binding + 1 frame flush |
+| Seed 100 Topics (time / RAM) | **274 s / 2.6 GB** (26 MB/topic) | **<0.2 s / ~2 MB** | >1,000× | ECS tables + DBSP `O(\|\Delta\|)` join + `u32` labels |
+| 10,000-Topic board | **OOM (~260 GB) / hours** | **<2 s seed, <50 ms load, ~60 MB** | Unlocks scale | Columnar store + `orderBy/limit` IVM |
+| 217-topic CLI survey wire payload | **24.7 MB** (20,039 docs) | **~40 KB** | ~600× | Named binary view delta stream |
+| Cold space reactivation after park | **21.9–22.8 s** | **<20 ms** | ~1,000× | Memory-mapped snapshot + Wasm cache |
+| CLI `cf` startup | **2.6–4.0 s** (817–1,464 modules) | **<15 ms** | ~200× | Native Rust CLI binary |
+
+---
+
+## Staged validation and rollout plan
+
+This proposal can be de-risked incrementally before committing the full product:
+
+1. **Phase 0 — Vertical proof benchmark (2–3 weeks).** Build a standalone Rust
+   prototype of Pillar 2 (ECS binary store + interned `u32` Layer-1/2 CFC
+   engine) and Pillar 3 (DBSP incremental joins/aggregates + Tier-1/Tier-2
+   label-bucketed clearance). Benchmark the 100 / 1,000 / 10,000-Topic Board
+   (with `InBoard`, `Cites` backlinks, and separate `Annotation` aspects) and
+   1,184-vote Lunch Poll workloads head-to-head against the current runtime,
+   and differential-test Layer-1/2 CFC behavior against `commonfabric/specs`
+   under `cfc/`.
+2. **Phase 1 — `Fabric-TS` compiler and linear-time IR verifier.** Implement the
+   Rust parser, static IFC checker, Typed IFC-SSA IR verifier, and
+   Wasm/Cranelift codegen. Compile `counter`, `lunch-poll`, and `topics`
+   (including backlinks, annotations, and `<TrustedSurface>`), and measure
+   agent authoring success rates against the compiler's diagnostics.
+3. **Phase 2 — Client compiled UI, binary sync, and trusted-surface
+   verification.** Build the Wasm client runner, binary view-delta transport,
+   optimistic intent ring, compiled DOM slot renderer with `O(1)` display-fit
+   gates, optional ephemeral SSR snapshot cache, and ~10 µs on-demand server
+   `<TrustedSurface>` verification. Run `topic-board-navigation` and
+   `topic-board-scale` (100 / 1,000 / 10,000) head-to-head.
+4. **Phase 3 — Verifiable log, receipts, and enclave attestation.** Wire the
+   BLAKE3 MMR append-only log, Ed25519 receipts, UCAN commit-time verification,
+   post-commit outbox ledger, WebAuthn/SPC step-up for high-stakes trusted
+   surfaces, and reproducible confidential-VM builds.
+
+## Open questions for Phase 0–1
+
+- **Cross-space aspect annotations and ACL churn:** Specify exact caching and
+  invalidation semantics when an annotation aspect in Space A references an
+  entity in Space B whose ACL or existence label mutates.
+- **IR format and formal correspondence:** Decide whether the Layer-1/2 Rust
+  evaluator is extracted from or differential-tested against the Lean model in
+  `commonfabric/specs` under `cfc/formal/`, and pin the Typed IFC-SSA IR wire
+  format without version numbers (additive self-describing descriptors).
+- **Schema evolution on ECS aspects:** Define declarative, verifiable column
+  migrations and contract-baseline compatibility checks analogous to
+  `deno task pattern-compat`.

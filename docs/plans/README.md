@@ -330,6 +330,16 @@ a record: archive it to `docs/history/plans/` following the procedure in
   factory's request. It carries the shape of program that has no home without
   one, the two routes a design could take and what each gives up, and the
   provider-side stack left standing in the meantime.
+- [Compiled IFC-Relational Runtime Proposal](compiled-ifc-runtime.md) proposes
+  a clean-sheet, performance-first runtime and compiler architecture targeting
+  Contextual Flow Control, multiplayer, and verifiable execution: a strict
+  typed-IFC surface language (`Fabric-TS`) compiled to linear-time verifiable
+  IR and WebAssembly, an ECS/columnar binary store with interned integer CFC
+  labels supporting membership-statement backlinks and separate annotations,
+  DBSP incremental views with two-tier label-bucketed clearance, compiled
+  client-side UI with ephemeral SSR caching and on-demand server
+  `<TrustedSurface>` reachability verification, binary delta sync, and a
+  BLAKE3 verifiable log inside a ~25k–30k LOC Rust enclave TCB.
 
 ## Concepts not planned for deployment
 
