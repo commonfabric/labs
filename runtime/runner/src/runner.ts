@@ -87,6 +87,7 @@ import {
   type NodeFactory,
   type Pattern,
   UI,
+  type UnsafeBinding,
 } from "./builder/types.ts";
 import {
   type AddCancel,
@@ -97,8 +98,11 @@ import {
 } from "./cancel.ts";
 import {
   type Cell,
+  cellBinding,
   cellRuntime,
+  cellScopeKeyIdentity,
   cellTx,
+  cellUsesLocalReads,
   createCell,
   internCellLinkSchema,
   isCell,
@@ -248,6 +252,7 @@ import {
 } from "./schema-view.ts";
 import { rendererVDOMSchema } from "./schemas.ts";
 import { combineOptionalSchema } from "./traverse.ts";
+import { retainTransaction } from "./transaction-hold.ts";
 import { flattenBuilderArtifacts } from "./storage-preflight.ts";
 import {
   setCfcImplementationIdentity,
@@ -3952,8 +3957,13 @@ export class Runner {
       staged = new Map();
       this.#stagedSessionPatternPointers.set(tx.tx, staged);
       const writes = staged;
+      // A cell bound to `tx` finds the staged pointer through `tx`, which the
+      // cell keeps until the pointer is published or dropped, after the
+      // commit.
+      const releaseTransaction = retainTransaction(tx);
       this.#afterAcceptedCommit(tx, (accepted) => {
         this.#stagedSessionPatternPointers.delete(tx.tx);
+        releaseTransaction();
         if (!accepted) return;
         for (const [key, write] of writes) {
           if (write.pointer === undefined) {
@@ -9177,7 +9187,7 @@ export class Runner {
   /** Key a named execution family by its complete resolution identity. */
   #getFamilyKey(
     cell: Cell<any>,
-    identity = cellTx(cell)?.tx.scopeKeyIdentity,
+    identity = cellScopeKeyIdentity(cell),
   ): string {
     const key = this.#getDocKey(cell);
     if (identity === undefined) return key;
@@ -9398,7 +9408,7 @@ export class Runner {
     argumentLink: NormalizedFullLink,
     resultCell: Cell<any>,
   ): boolean {
-    const readTx = this.#familyReadTx(cellTx(resultCell)?.tx.scopeKeyIdentity);
+    const readTx = this.#familyReadTx(cellScopeKeyIdentity(resultCell));
     const present = (link: NormalizedFullLink): boolean =>
       this.#documentPresent(readTx, link);
     if (!present(argumentLink)) return true;
@@ -9782,7 +9792,7 @@ export class Runner {
     initializeDefaults = true,
   ): Promise<void> {
     const sourceIdentity = toName.identity ??
-      cellTx(resultCell)?.tx.scopeKeyIdentity;
+      cellScopeKeyIdentity(resultCell);
     const identity = sourceIdentity === undefined
       ? undefined
       : { ...sourceIdentity };
@@ -11028,7 +11038,7 @@ export class Runner {
       resultCell,
       presyncPattern,
       inputs,
-      identity ?? cellTx(resultCell)?.tx.scopeKeyIdentity,
+      identity ?? cellScopeKeyIdentity(resultCell),
     );
 
     const transition = options?.pieceSourceTransition;
@@ -11344,7 +11354,7 @@ export class Runner {
       return this.#getDocKey(cell);
     }
     const { space, id, scope } = cell.getAsNormalizedFullLink();
-    const identity = cellTx(cell)?.tx.scopeKeyIdentity ??
+    const identity = cellScopeKeyIdentity(cell) ??
       this.#runtime.scopeKeyIdentity;
     return `${space}/${resolveScopeKey(scope, identity)}/${id}`;
   }
@@ -11619,7 +11629,7 @@ export class Runner {
       const candidateArgument = this.#runtime.getCellFromLink(
         candidateLink,
         undefined,
-        cellTx(candidate),
+        cellBinding(candidate),
       );
       return valueEqualByWalk(
         candidateArgument.getRawUntyped(),
@@ -11773,7 +11783,7 @@ export class Runner {
     } = {},
   ): Promise<boolean> {
     const sourceIdentity = options.identity ??
-      cellTx(resultCell)?.tx.scopeKeyIdentity;
+      cellScopeKeyIdentity(resultCell);
     const identity = sourceIdentity === undefined
       ? undefined
       : { ...sourceIdentity };
@@ -12160,7 +12170,7 @@ export class Runner {
     resultCell: Cell<any>,
     pattern: Pattern,
     inputs?: any,
-    identity = cellTx(resultCell)?.tx.scopeKeyIdentity,
+    identity = cellScopeKeyIdentity(resultCell),
     preparedInstances?: ResumePatternInstance[],
   ): Promise<boolean> {
     const capturedIdentity = identity === undefined
@@ -14017,7 +14027,7 @@ export class Runner {
             inputs: binding.inputs,
             outputs: binding.outputs,
             writes: findAllWriteRedirectCells(binding.outputs, resultCell, {
-              followRedirectChains: !usesLocalReads(cellTx(resultCell)),
+              followRedirectChains: !cellUsesLocalReads(resultCell),
             }),
             inputsCell: binding.inputsCell.withTx(tx),
           };
@@ -14443,7 +14453,7 @@ export class Runner {
           const redirectLinks = findAllWriteRedirectCells(
             currentValue,
             resultCell,
-            { followRedirectChains: !usesLocalReads(cellTx(resultCell)) },
+            { followRedirectChains: !cellUsesLocalReads(resultCell) },
           );
           for (const link of redirectLinks) links.push(link);
         }
@@ -14855,14 +14865,18 @@ export class Runner {
     implementationIdentity?: ImplementationIdentity,
     eventKey?: string,
   ): Frame {
+    // `materialize()` reads through the binding's transaction, which the
+    // frame releases once it commits (`transaction-hold.ts`), so that the
+    // closure keeps none of its own.
+    const binding: UnsafeBinding = {
+      pattern,
+      materialize: (path: readonly PropertyKey[]) =>
+        resultCell.getAsQueryResult(path, binding.tx),
+      space: resultCell.space,
+      tx,
+    };
     return pushFrameFromCause(cause, {
-      unsafe_binding: {
-        pattern,
-        materialize: (path: readonly PropertyKey[]) =>
-          resultCell.getAsQueryResult(path, tx),
-        space: resultCell.space,
-        tx,
-      },
+      unsafe_binding: binding,
       inHandler,
       frameKind: inHandler ? "handler" : "lift",
       // Freeze the handler's ambient clock to the dispatching event's instant
@@ -16161,7 +16175,7 @@ export class Runner {
     // dispatching the event. Steady-state this is ~free: covered selectors
     // resolve without a server round trip.
     const presyncInputs =
-      !usesLocalReads(cellTx(resultCell)) && module.argumentSchema !== undefined
+      !cellUsesLocalReads(resultCell) && module.argumentSchema !== undefined
         ? async (
           event: any,
           identity: ScopeKeyIdentity | undefined,
@@ -16713,7 +16727,7 @@ export class Runner {
       tx,
       inputs,
       resultCell,
-      { followRedirectChains: !usesLocalReads(cellTx(resultCell)) },
+      { followRedirectChains: !cellUsesLocalReads(resultCell) },
     );
     const { fn, name } = this.#resolveJavaScriptFunction(module);
     const context: JavaScriptNodeContext = {

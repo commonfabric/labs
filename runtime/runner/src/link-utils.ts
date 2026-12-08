@@ -52,8 +52,8 @@ import type {
 } from "./builder/types.ts";
 import {
   type Cell,
+  cellBinding,
   cellRuntime,
-  cellTx,
   isAnyCell,
   isCell,
   type MemorySpace,
@@ -1233,7 +1233,7 @@ export function ownerStreamSchema(
   const owner = cellRuntime(cell).getCellFromLink(
     { ...ownerLink, path: [], schema: undefined },
     undefined,
-    cellTx(cell),
+    cellBinding(cell),
   );
   const manifest = owner.getMetaRaw("internal", META_READ_OPTIONS);
   if (!Array.isArray(manifest)) return undefined;
