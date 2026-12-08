@@ -276,9 +276,9 @@ const readStoredEnvelope = (
  * that each label the stored tree holds keeps its name and no name of the
  * stored tree is given to another label.
  *
- * It throws for no stored value, as {@link readStoredCfcMetadata} does for
- * one it cannot interpret: a writer that replaces an envelope nothing reads
- * has no stored name to keep.
+ * It returns `undefined` for a stored value it cannot interpret, where
+ * {@link readStoredCfcMetadata} throws: a writer that replaces an envelope
+ * no reader reads has no stored name to keep.
  */
 export const readStoredTreeLabels = (
   tx: IExtendedStorageTransaction,
@@ -295,11 +295,10 @@ export const readStoredTreeLabels = (
     path: ["cfc"],
   }, policy);
   if (!isObjectNotArray(value)) return undefined;
-  let stored = interpretedEnvelopes.get(value);
-  if (stored === undefined && isCfcMetadata(value)) {
-    stored = value;
-    if (isDeepFrozen(value)) interpretedEnvelopes.set(value, value);
-  }
+  // The persist that calls this has read the same envelope, so the check of
+  // a stored one is found done.
+  const stored = interpretedEnvelopes.get(value) ??
+    (isCfcMetadata(value) ? value : undefined);
   return stored?.version === 3 ? stored.labelMap.labels : undefined;
 };
 
