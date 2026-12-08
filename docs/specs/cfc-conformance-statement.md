@@ -1297,6 +1297,14 @@ Where the implementation departs from that text:
   neither the harness nor the host refuses one entered into a card form's
   fields. This admits more than the head. It is an open problem, which adding
   the refusal resolves.
+- `state_need` releases what a task needs of the person's data by §13.13.19.13
+  of [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
+  after the snapshot's pin. It admits more than the pin at the strict default,
+  with no default-off dial: a browsing run with a command host may release a
+  value to its task, on the stating agent's uninfluenced context or the consent
+  checker's assessment, or to one site. The section lists as not bounded what a
+  misled agent and checker release; the code adds no bound of its own. The gap
+  closes when the snapshot is regenerated at a commit that holds the section.
 - The sources a search reads are the command host's to keep to the person's own.
   A hit with a clause that is neither the person's nor a caveat joins that clause
   to the label of the answer, which no agent's ceiling may then admit.
