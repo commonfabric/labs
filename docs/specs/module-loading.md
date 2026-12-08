@@ -742,6 +742,41 @@ skipped on a read only for a full hit whose bodies came from an integrity-gated
 load (`trustedBodies`); a miss or partial hit always re-verifies (see the threat
 model).
 
+### The module byte cache, and a root built from it
+
+A runtime may also hold a module byte cache (`ModuleByteCache` in
+`runtime/runner/src/runtime.ts`): compiled modules keyed by `runtimeVersion` and
+identity, outside any space. The test harnesses, a `cf` run, and a toolshed's
+serving host install one; the serving host's is a directory every toolshed
+process on the host shares. A compile that finds every module of its program
+there skips the transform-and-emit step, as it does on a hit in the space's
+compiled set.
+
+An entry holds, beside the emitted body, what rebuilding the module needs: its
+stored name, whether it is a data file, its identity edges, the import list its
+identity scan read, and its record surface (`importSpecs`, `exportNames`,
+`starTargetSpecs`). The entry for a program's entry module also lists, in
+order, the identity of every module that compile emitted (`programModules`),
+the helper module the compile injects included, which no identity edge reaches.
+
+When a runtime that holds such a cache creates a space's root from a `system:`
+source without source roots, it asks the patterns route for the entry's identity
+(`?identity`) and builds the root pattern from the cached modules of that
+program ([`compilePatternFromModuleByteCache`][c19]) instead of resolving and
+compiling it, so it does not load the compiler stack. It reads every module's
+source as the resolve would, the modules named with `/` through the program's
+resolver and the injected helper from the runtime's own types, and recomputes
+each identity from those bytes and the cached import lists
+([`verifySourceDocs`][c14]). Every identity must equal the one the cache holds
+the module under, every data file must carry the name its reader gives it, and
+every module the entry does not reach must be one the runtime supplies. The
+program it builds holds the authored modules in the order the compile emitted
+them, which is the order the resolve finds them in, with the data files last in
+the order their readers declare them. It evaluates the modules and saves them
+into the space as a compile that found them all in the cache does. Where any
+check fails, or the cache lacks the program or a field, the runtime resolves and
+compiles the program.
+
 ### Module update delegation (`piece setsrc`, and a `system:` release)
 
 `piece setsrc` is the temporary authority handoff while pattern files remain
@@ -1205,6 +1240,7 @@ index's restart-stable `action` column,
 [c16]: ../../runtime/runner/src/harness/authored-debug-source.ts
 [c17]: ../../runtime/runner/src/harness/declared-data-files.ts
 [c18]: ../../runtime/runner/src/harness/module-compile.ts
+[c19]: ../../runtime/runner/src/pattern-manager.ts
 
 - Compile and evaluate entry points: [`Engine.compileToRecordGraph`][c1],
   [`Engine.compileResolvedToRecordGraph`][c1],

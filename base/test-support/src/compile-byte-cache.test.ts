@@ -153,6 +153,35 @@ describe("ProcessModuleByteCache", () => {
     expect(b.getCompleteSet(RT, ["x", "y"])?.size).toBe(2);
   });
 
+  it("round-trips a module's description through putAll and snapshot/restore", () => {
+    const description = {
+      filename: "/entry.tsx",
+      imports: [{ specifier: "./part.ts", targetIdentity: "part" }],
+      sourceImports: ["commonfabric", "./part.ts"],
+      exportNames: ["default"],
+      starTargetSpecs: [],
+      programModules: ["entry", "part", "helper"],
+    };
+    const a = new ProcessModuleByteCache();
+    a.putAll(
+      RT,
+      [
+        { identity: "entry", js: "JS_ENTRY", source: "unkept", ...description },
+        { identity: "data", js: "DATA", filename: "/data.txt", isData: true },
+      ] as Parameters<ProcessModuleByteCache["putAll"]>[1],
+    );
+
+    const b = new ProcessModuleByteCache();
+    b.restore(JSON.parse(JSON.stringify(a.snapshot())));
+
+    expect(b.get(RT, "entry")).toEqual({ js: "JS_ENTRY", ...description });
+    expect(b.get(RT, "data")).toEqual({
+      js: "DATA",
+      filename: "/data.txt",
+      isData: true,
+    });
+  });
+
   it("put replaces an existing artifact for the same key", () => {
     const cache = new ProcessModuleByteCache();
     cache.restore([{ key: `${RT}\0id`, js: "OLD" }]);
@@ -162,6 +191,18 @@ describe("ProcessModuleByteCache", () => {
     expect(cache.get(RT, "id")).toEqual({
       js: "NEW",
       patternCoverageSpans: [SPAN],
+    });
+  });
+
+  it("put keeps the program list of an entry it replaces with one listing none", () => {
+    const cache = new ProcessModuleByteCache();
+    cache.put(RT, "entry", { js: "OLD", programModules: ["entry", "child"] });
+
+    cache.put(RT, "entry", { js: "NEW" });
+
+    expect(cache.get(RT, "entry")).toEqual({
+      js: "NEW",
+      programModules: ["entry", "child"],
     });
   });
 
@@ -193,6 +234,14 @@ describe("ProcessModuleByteCache", () => {
       { key: `${RT}\0badmanifests`, js: "NO", policyManifests: "bad" },
       { key: `${RT}\0badimports`, js: "NO", importSpecs: "commonfabric" },
       { key: `${RT}\0badimportspec`, js: "NO", importSpecs: ["ok", 7] },
+      { key: `${RT}\0badfilename`, js: "NO", filename: 7 },
+      { key: `${RT}\0baddata`, js: "NO", isData: "yes" },
+      { key: `${RT}\0badedges`, js: "NO", imports: [{ specifier: "./a" }] },
+      { key: `${RT}\0badedgelist`, js: "NO", imports: "./a" },
+      { key: `${RT}\0badsourceimports`, js: "NO", sourceImports: [7] },
+      { key: `${RT}\0badexports`, js: "NO", exportNames: "default" },
+      { key: `${RT}\0badstars`, js: "NO", starTargetSpecs: [null] },
+      { key: `${RT}\0badprogram`, js: "NO", programModules: {} },
       null,
       "garbage",
     ] as unknown[]);

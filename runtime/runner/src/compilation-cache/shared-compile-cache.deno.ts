@@ -7,11 +7,14 @@
  *
  * The directory holds two trees. `modules/<version>/<identity>.json` is one
  * module as `ProcessModuleByteCache.serialized()` writes it, under the hashes
- * of its compiled-set runtime version and its content identity. The version
- * covers the compiler and transformer build, so a release never reads the
- * bytes another release compiled. Each file is written whole to a temporary
- * name and renamed into place, so a reader sees all of an entry or none of it
- * while the host runs. The rename is not synced, so a host that loses power
+ * of its compiled-set runtime version, with {@link MODULE_FILE_FORMAT}, and of
+ * its content identity. The version covers the compiler and transformer build,
+ * so a release never reads the bytes another release compiled. A file is
+ * written once and never rewritten, so it keeps the format it was written in,
+ * and the format is part of the tree's name so that a runtime reads only files
+ * of the format it writes. Each file is written whole to a temporary name and
+ * renamed into place, so a reader sees all of an entry or none of it while the
+ * host runs. The rename is not synced, so a host that loses power
  * can leave a file cut short: a file that does not hold its module is removed
  * and counts as a miss, and the compile that follows writes it again.
  * `claims/<key>.lock` is the file a compile of one set of modules locks while
@@ -44,6 +47,13 @@ import {
 import type { ModuleByteCache } from "../runtime.ts";
 
 const logger = getLogger("shared-compile-cache");
+
+/**
+ * The format of the module files: which fields of a `CompiledModuleArtifact`
+ * a file can hold. It is part of the name of the tree that holds them, so a
+ * change to it moves every runtime version to a tree of its own.
+ */
+const MODULE_FILE_FORMAT = 2;
 
 /**
  * How long a version tree or a claim file stays once nothing uses it: a week,
@@ -221,7 +231,11 @@ export class DiskModuleByteCache implements ModuleByteCache {
 
   /** The tree that holds `runtimeVersion`'s modules. */
   #versionDir(runtimeVersion: string): string {
-    return join(this.#dir, "modules", hashStringOf(runtimeVersion));
+    return join(
+      this.#dir,
+      "modules",
+      hashStringOf([runtimeVersion, MODULE_FILE_FORMAT]),
+    );
   }
 }
 

@@ -509,6 +509,49 @@ describe("space-root ensure core", () => {
       expect(await rootState(second)).toEqual(compiled);
     });
 
+    it("creates the root the compile creates for a program that reads data files", async () => {
+      const dataPath = (name: string) => `/api/patterns/system/home/${name}`;
+      files.set(
+        HOME_PATH,
+        [
+          "import { computed, dataFile, pattern } from 'commonfabric';",
+          "import { marker } from './part.ts';",
+          "const B = dataFile('./b.txt');",
+          "const A = dataFile('./a.txt');",
+          "const Root = pattern<",
+          "  Record<string, never>,",
+          "  { marker: string; a: string; b: string }",
+          ">(() => ({ marker: computed(() => marker), a: A, b: B }));",
+          "export default Root;",
+          "",
+        ].join("\n"),
+      );
+      files.set(
+        HOME_PART_PATH,
+        "import { dataFile } from 'commonfabric';\n" +
+          "export const marker = dataFile('./c.txt');\n",
+      );
+      files.set(dataPath("a.txt"), "alpha\n");
+      files.set(dataPath("b.txt"), "beta\n");
+      files.set(dataPath("c.txt"), "gamma\n");
+
+      runtime = runtimeOver(storageManager);
+      await createCountingDemands(runtime);
+      const compiled = await rootState(runtime);
+      advertised.set(HOME_PATH, compiled.ref.identity);
+      second = runtimeOver(secondStorage);
+      expect(await createCountingDemands(second)).toBe(0);
+
+      // The program holds its data files in the order the sources declare
+      // them, which is not the order of their names.
+      expect(compiled.program?.dataFiles).toEqual([
+        dataPath("b.txt"),
+        dataPath("a.txt"),
+        dataPath("c.txt"),
+      ]);
+      expect(await rootState(second)).toEqual(compiled);
+    });
+
     it("compiles a source that changed after the route computed its identity", async () => {
       runtime = runtimeOver(storageManager);
       await createCountingDemands(runtime);

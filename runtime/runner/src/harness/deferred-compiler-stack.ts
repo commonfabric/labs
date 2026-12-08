@@ -32,11 +32,13 @@ export class CompilerStackLoadError extends Error {
 const demandObservers = new Set<() => void>();
 
 /**
- * Calls `observer` on every later {@link ensureCompilerStack} call, until the
- * returned function is called. The load is memoized for the life of the
- * process, so once any test has compiled, whether the stack is loaded says
- * nothing about a later flow; observing the calls is how a test pins a flow
- * as one that never asks for the compiler.
+ * Calls `observer` on every later {@link ensureCompilerStack} and
+ * {@link compilerStack} call, until the returned function is called. The load
+ * is memoized for the life of the process, so once any test has compiled,
+ * whether the stack is loaded says nothing about a later flow; observing the
+ * calls is how a test pins a flow as one that never asks for the compiler.
+ * The accessor counts as well, since in a process that has not loaded the
+ * stack a flow reaching it throws.
  */
 export function observeCompilerStackDemandsForTestingOnly(
   observer: () => void,
@@ -73,6 +75,7 @@ export function compilerStackLoaded(): boolean {
  * here rather than silently re-eagering the compiler into the boot path.
  */
 export function compilerStack(): CompilerStack {
+  for (const observer of demandObservers) observer();
   if (loaded === undefined) {
     throw new Error(
       "compiler stack not loaded — this flow must `await ensureCompilerStack()` before parsing/compiling",
