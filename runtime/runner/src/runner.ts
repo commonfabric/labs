@@ -15511,8 +15511,9 @@ export class Runner {
   }
 
   /**
-   * Whether a run of `action` through `tx`, disposed of as one whose input
-   * did not resolve, keeps the result it already holds: whether `tx` read as
+   * Whether a run of `action` through `tx`, one disposed of as a run whose
+   * input did not resolve or a served run whose argument resolved, keeps the
+   * result it already holds: whether `tx` read as
    * absent a document still in transit to this replica, one of `links` when
    * given (`#transitAbsences()`), and one of `writes`, the documents the node
    * writes, already holds a value. When it does, `action` runs again once the
@@ -15520,22 +15521,33 @@ export class Runner {
    * document that arrives absent changes no value the run's reads could see.
    * A document whose load failed, or settled without delivering it, as one
    * in a space that refuses this replica does, is no longer in transit
-   * (`#settledTransitLoads`), so the run after that clears the result
-   * instead of asking for the load again.
+   * (`#settledTransitLoads`), so the run after that clears the result, or
+   * commits what it derives, instead of asking for the load again. A run
+   * that keeps its result marks `tx` (`keptResultInTransit`), which tells
+   * the currency index that the output is not known to be current. For
+   * a run whose argument `resolved`, whose body therefore ran, only a
+   * space-scoped document counts, and a run that wrote anything keeps
+   * nothing: what it wrote would commit beside a result that was not
+   * written, so it commits whole, result included.
    */
   #keepsResultInTransit(
     action: Action,
     tx: IExtendedStorageTransaction,
     writes: readonly NormalizedFullLink[],
     links?: readonly NormalizedFullLink[],
+    resolved = false,
   ): boolean {
     const identity = tx.tx.scopeKeyIdentity;
     const keyIdentity = identity ?? this.#runtime.scopeKeyIdentity;
     const settled = this.#settledTransitLoads.get(action);
     const absences = this.#transitAbsences(tx, links).filter((absence) =>
-      !settled?.has(entityKey(absence, keyIdentity))
+      !settled?.has(entityKey(absence, keyIdentity)) &&
+      (!resolved || normalizeCellScope(absence.scope) === "space")
     );
-    if (absences.length === 0 || !this.#holdsResult(tx, writes)) return false;
+    if (
+      absences.length === 0 || (resolved && tx.hasWrites()) ||
+      !this.#holdsResult(tx, writes)
+    ) return false;
     // Each load is asked for here, under the run's own scope identity, so
     // that an absence no read has asked the store about yet settles too.
     const settle = (absence: UnexaminedAbsence) => {
@@ -15571,6 +15583,7 @@ export class Runner {
     void Promise.all(loads).then(() =>
       this.#runtime.scheduler.invalidateAction(action)
     );
+    tx.tx.keptResultInTransit = true;
     return true;
   }
 
@@ -16443,8 +16456,21 @@ export class Runner {
               result = undefined;
               keepsResult = isUnresolvedInputError(refusal) &&
                 this.#keepsResultInTransit(action, tx, writes, [refusal.link]);
-            } else if (!isValidArgument) {
-              keepsResult = this.#keepsResultInTransit(action, tx, writes);
+            } else if (!isValidArgument || this.#runtime.servingPosture) {
+              // A served run whose argument resolved keeps its result the
+              // same way when a document it read is still in transit: what
+              // it derived from that absence is not a value to store over one
+              // derived from the document. Only a space-scoped document
+              // counts there: a user or session instance the run read as
+              // absent is one the serving loop has not produced, and that
+              // absence is the instance's state (`speculation.md` §2).
+              keepsResult = this.#keepsResultInTransit(
+                action,
+                tx,
+                writes,
+                undefined,
+                isValidArgument,
+              );
             }
             if (frame.pendingSpaceNames && frame.pendingSpaceNames.size > 0) {
               return this.#resolvePendingSpaceNamesAndRetry(frame, tx);

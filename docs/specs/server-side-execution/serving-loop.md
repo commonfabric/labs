@@ -2325,6 +2325,12 @@ or dropped meanwhile; that refusal is retried like a stale read.
   not reported: the throw came from the same absence its writes did. A
   throw from the run once the instance is produced is reported as any
   other.
+- A run that kept the result its output already held, because a document
+  it read is still in transit (speculation.md §2, "A served run that read
+  a document in transit keeps a result its node already holds"), is not
+  withdrawn: it wrote nothing, and its tx commits. The runner marks that
+  tx, and the currency index (§3b) is told the run is not clean until a run of the
+  node, or the fanned-out instance, commits a result.
 - On a client (OFF arm, and speculation in the ON arm) seal == commit /
   overlay-apply as today — one abstraction, two destinations. Anchor:
   `runtime/runner/src/storage/extended-storage-transaction.ts`.
