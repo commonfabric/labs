@@ -572,13 +572,17 @@ setup re-stages are held only where the setup changes them, though the setup
 writes the argument through `Cell.set()`, whose attempt above them holds them
 otherwise (§8.10.2.1). A release that appends a writer to the policy of such
 members is therefore adopted, where one that appends a writer to the policy
-of a re-staged concrete slot is not, which keeps the outcomes the runtime had
-before attempts above list members held them. It admits more than the pin at
-strict, with no default-off dial and no `SPEC-PENDING` marker of its own,
-since the budget of forty is taken, so it does not satisfy step 4 above. Berni
-directed landing it with that change; whether the members and the slot are
-to be decided alike is open with specs#67. The conformance statement's §15
-records it.
+of a re-staged concrete slot is not. This admits nothing the runtime did not
+admit before the change that holds attempts above list members to every member:
+before it, no attempt above list members held an unchanged member, so these
+releases were adopted, and they still are. It is a narrower exemption from that
+new rule, not a new admission. Against the pin it admits more, with no dial:
+the dial step 4 asks for would default to this same behavior, the runtime's
+current one. It has no `SPEC-PENDING` marker of its own, since the budget of
+forty is taken; its comment in `ifcEntryAppliesToAttemptedWrite` names
+specs#67. Berni directed landing it with that change; whether the members and
+the slot are to be decided alike is open with specs#67. The conformance
+statement's §15 records it.
 
 The resolution that certifies a new JavaScript action node's static read set
 (`#collectStaticReadTargetsWithCompleteness` in `runner.ts`) implements

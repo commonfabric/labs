@@ -682,7 +682,8 @@ the schema write-policy inputs, and the mergeable ops record those inputs exactl
 as `set` does, so migrating the list would not weaken the owner-write protection.
 A claim on the list's elements rather than its container is where the two
 differ: an append is held to it for the elements it adds, and a whole-value
-`set` of the list for every element the list holds.
+`set` of the list for every element the list holds before or after the
+write, unchanged elements included.
 A test in `runtime/runner/test/profile-owner-cfc.test.ts` confirms this — an
 authorized writer's `addUnique` and `removeByValue` on an owner-protected list
 commit, and an unauthorized writer's are rejected. The list is left unmigrated
