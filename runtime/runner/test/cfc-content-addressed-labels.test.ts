@@ -1791,11 +1791,11 @@ describe("CFC content-addressed labels", () => {
           });
         });
 
-        it("are 16 characters for a label whose first 8 the stored envelope gives to a label the write leaves out", async () => {
+        it("are 16 characters for a label whose first 8 the stored envelope gives to a label no row names", async () => {
           // The stored tree holds the first twin under a name no row holds,
-          // which a reader reads past. The store refuses a commit that puts
-          // another label under a name the stored map holds, so the second
-          // twin takes the longer name.
+          // which a reader reads past and a write of rows leaves in place.
+          // The store refuses a commit that puts another label under a name
+          // the stored map holds, so the second twin takes the longer name.
 
           await withRuntime(async (runtime) => {
             const first = await writeLabeled(runtime, "tree-rebinds", {
@@ -1830,6 +1830,7 @@ describe("CFC content-addressed labels", () => {
 
             expect(second.labels).toEqual({
               ...first.labels,
+              [nameOf(labelOf(TWIN))]: labelOf(TWIN),
               [labelHash(labelOf(OTHER_TWIN)).slice(0, 16)]: labelOf(
                 OTHER_TWIN,
               ),

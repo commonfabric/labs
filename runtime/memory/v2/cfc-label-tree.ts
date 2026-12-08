@@ -712,3 +712,102 @@ export const labelTreeOf = <Members, Label>(
     rows: rows as StoredLabelTreeNode,
   };
 };
+
+/**
+ * The member writes that take one tree to another, with every path given
+ * beneath the member of the label map it is in.
+ *
+ * - `labels`: the labels to add, by name.
+ * - `rows`: the rows to write, each at the path of its member beneath
+ *   `rows`, with what the row holds afterwards, or with no `row` where the
+ *   member is removed.
+ * - `nodes`: the nodes to remove with everything beneath them, each at the
+ *   path of its member beneath `rows`.
+ */
+export type LabelTreeWrites<Label = unknown> = {
+  readonly labels: { readonly [name: string]: Label };
+  readonly rows: readonly {
+    readonly path: readonly string[];
+    readonly row?: StoredLabelTreeRow;
+  }[];
+  readonly nodes: readonly (readonly string[])[];
+};
+
+/**
+ * The member writes that take the tree `from` to the rows of the tree `to`,
+ * for a writer that changes a stored tree in place where {@link labelTreeOf}
+ * alone would have it store the whole of `to`.
+ *
+ * Both trees are ones {@link labelTreeDefect} finds no defect in, and `to`
+ * is built with the labels of `from` held, so a name both hold names one
+ * label.
+ *
+ * A row is written by its own member wherever it is: one beneath a node
+ * `from` lacks is not written as part of that node, so two writers that add
+ * rows beneath one new node write different members. A node of `from` that
+ * `to` lacks is removed whole, since no row is left beneath it.
+ *
+ * A label is added and never removed. A label of `from` that no row of `to`
+ * names stays in the written tree, where a reader reads past it: removing it
+ * could leave a row that another writer adds at the same time naming
+ * nothing. So the tree these writes leave holds the rows of `to`, and the
+ * labels of both trees.
+ */
+export const labelTreeWrites = <Label>(
+  from: StoredCfcLabelTree<Label>,
+  to: StoredCfcLabelTree<Label>,
+): LabelTreeWrites<Label> => {
+  const rows: { path: readonly string[]; row?: StoredLabelTreeRow }[] = [];
+  const nodes: (readonly string[])[] = [];
+  const walk = (
+    path: readonly string[],
+    before: StoredLabelTreeNode | undefined,
+    after: StoredLabelTreeNode,
+  ): void => {
+    for (const [member, value] of Object.entries(after)) {
+      const held = before !== undefined && Object.hasOwn(before, member)
+        ? before[member]
+        : undefined;
+      if (member.charCodeAt(0) === CHILD) {
+        walk(
+          [...path, member],
+          held as StoredLabelTreeNode | undefined,
+          value as StoredLabelTreeNode,
+        );
+        continue;
+      }
+      const row = value as StoredLabelTreeRow;
+      if (held !== undefined && isSameRow(held as StoredLabelTreeRow, row)) {
+        continue;
+      }
+      rows.push({ path: [...path, member], row });
+    }
+    if (before === undefined) return;
+    for (const member of Object.keys(before)) {
+      if (Object.hasOwn(after, member)) continue;
+      if (member.charCodeAt(0) === CHILD) {
+        nodes.push([...path, member]);
+      } else {
+        rows.push({ path: [...path, member] });
+      }
+    }
+  };
+  walk([], from.rows, to.rows);
+  return {
+    // A name is a member whatever it spells: built from pairs, the record
+    // holds each as its own member.
+    labels: Object.fromEntries(
+      Object.entries(to.labels).filter(([name]) =>
+        !Object.hasOwn(from.labels, name)
+      ),
+    ),
+    rows,
+    nodes,
+  };
+};
+
+/** Helper for {@link labelTreeWrites}, which compares what two rows hold. */
+const isSameRow = (a: StoredLabelTreeRow, b: StoredLabelTreeRow): boolean => {
+  if (typeof a === "string" || typeof b === "string") return a === b;
+  return a.length === b.length && a.every((name, index) => name === b[index]);
+};

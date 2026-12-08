@@ -49,6 +49,7 @@ import {
   toDocumentPath,
   type ValuePath,
 } from "@commonfabric/memory/v2";
+import { labelTreeWrites } from "@commonfabric/memory/v2/cfc-label-tree";
 import {
   type CfcConfClause,
   clauseAlternatives,
@@ -92,9 +93,10 @@ import {
 import { storedLabelMapEntries, storedLabelTree } from "./label-documents.ts";
 import {
   readStoredCfcMetadata,
-  readStoredTreeLabels,
+  readStoredTreeEnvelope,
   StoredCfcMetadataError,
   type StoredCfcTarget,
+  type StoredTreeEnvelope,
 } from "./metadata.ts";
 import {
   assertStoredPrincipalConfidentialityBound,
@@ -135,6 +137,7 @@ import {
   isReadMarkedAsAttemptedWrite,
   isSchedulerDependencyRead,
   isWriteDestinationRead,
+  labelMemberWriteRead,
   stableInternalVerifierRead,
 } from "../storage/reactivity-log.ts";
 import {
@@ -16667,18 +16670,27 @@ export const writeStoredCfcEnvelope = (
   } else if (
     metadata.version === 3 && tx.getCfcState().labelTableEnvelopes
   ) {
+    // Read as the persist read the envelope it derived these labels
+    // against, so the names kept are the ones that envelope holds.
+    const stored = readStoredTreeEnvelope(tx, target, {
+      meta: INTERNAL_VERIFIER_META,
+    });
     storedEnvelope = {
       version: 3,
       schemaHash: metadata.schemaHash,
-      // Read as the persist read the envelope it derived these labels
-      // against, so the names kept are the ones that envelope holds.
-      labelMap: storedLabelTree(
-        storedEntries,
-        stage,
-        readStoredTreeLabels(tx, target, { meta: INTERNAL_VERIFIER_META }),
-      ),
+      labelMap: storedLabelTree(storedEntries, stage, stored?.labelMap.labels),
       ...stampPlacement,
     };
+    // A stored tree is changed in place, by the members that differ. A
+    // transaction that has written this envelope already writes it whole:
+    // the envelope read above need not hold that write (a verifier read is
+    // served from the durable document in some transactions), so what
+    // differs from it is not what differs from the envelope the transaction
+    // leaves.
+    if (stored !== undefined && !writesStoredEnvelope(tx, target)) {
+      writeStoredTreeMembers(tx, target, stored, storedEnvelope);
+      return;
+    }
   } else {
     storedEnvelope = {
       version: 2,
@@ -16700,6 +16712,98 @@ export const writeStoredCfcEnvelope = (
     // user-surface reads/writes plus explicit policy inputs, not by recursive
     // attempted-target tracking of this internal metadata update.
   }, storedEnvelope);
+};
+
+/**
+ * Helper for {@link writeStoredCfcEnvelope}, which says whether `tx` holds a
+ * write at or beneath the `["cfc"]` member of `target`.
+ */
+const writesStoredEnvelope = (
+  tx: IExtendedStorageTransaction,
+  target: {
+    space: MemorySpace;
+    id: URI;
+    scope: ReturnType<typeof normalizeCellScope>;
+  },
+): boolean => {
+  for (const write of writeDetailsOf(tx, target)) {
+    if (
+      write.address.id === target.id &&
+      normalizeCellScope(write.address.scope) === target.scope &&
+      write.address.path[0] === "cfc"
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Helper for {@link writeStoredCfcEnvelope}, which takes the version-3
+ * envelope `stored` that `target` holds to `next` by writing the members
+ * that differ: `schemaHash` and `stampPlacement` where they changed, and of
+ * the label map the labels, rows and nodes {@link labelTreeWrites} names
+ * (`docs/specs/cfc-stored-envelope.md`, "Changing a tree in place"). Every
+ * row the two envelopes share is left as the store holds it, whatever
+ * another writer has made of it since.
+ *
+ * Before it writes a row or removes a node it reads that member with
+ * {@link labelMemberWriteRead}. The commit carries those reads, so the store
+ * refuses it where another writer changed one of those members, or anything
+ * above or beneath one, first, and the persist runs again on the tree that
+ * writer left. A label is added without a read: two writers that add one
+ * label add the same content under the same name.
+ */
+const writeStoredTreeMembers = (
+  tx: IExtendedStorageTransaction,
+  target: {
+    space: MemorySpace;
+    id: URI;
+    scope: ReturnType<typeof normalizeCellScope>;
+  },
+  stored: StoredTreeEnvelope,
+  next: StoredTreeEnvelope,
+): void => {
+  const at = (...path: string[]) => ({
+    space: target.space,
+    id: target.id,
+    scope: target.scope,
+    type: "application/json" as const,
+    path: ["cfc", ...path],
+  });
+  const read = (...path: string[]): void => {
+    tx.readOrThrow(at("labelMap", ...path), { meta: labelMemberWriteRead });
+  };
+  if (stored.schemaHash !== next.schemaHash) {
+    tx.writeOrThrow(at("schemaHash"), next.schemaHash);
+  }
+  if (stored.stampPlacement !== next.stampPlacement) {
+    if (next.stampPlacement === undefined) {
+      tx.writeOrThrow(at("stampPlacement"), undefined, { delete: true });
+    } else {
+      tx.writeOrThrow(at("stampPlacement"), next.stampPlacement);
+    }
+  }
+  const writes = labelTreeWrites(stored.labelMap, next.labelMap);
+  for (const [name, label] of Object.entries(writes.labels)) {
+    tx.writeOrThrow(at("labelMap", "labels", name), label as FabricValue);
+  }
+  for (const path of writes.nodes) {
+    read("rows", ...path);
+    tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
+      delete: true,
+    });
+  }
+  for (const { path, row } of writes.rows) {
+    read("rows", ...path);
+    if (row === undefined) {
+      tx.writeOrThrow(at("labelMap", "rows", ...path), undefined, {
+        delete: true,
+      });
+    } else {
+      tx.writeOrThrow(at("labelMap", "rows", ...path), row as FabricValue);
+    }
+  }
 };
 
 /**
