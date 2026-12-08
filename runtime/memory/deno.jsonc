@@ -29,6 +29,7 @@
     "./v2/cfc-release-authority": "./v2/cfc-release-authority.ts",
     "./v2/cfc-scoped-instance-labels": "./v2/cfc-scoped-instance-labels.ts",
     "./v2/cfc-stored-envelope": "./v2/cfc-stored-envelope.ts",
+    "./v2/shared-label-values": "./v2/shared-label-values.ts",
     "./interface": "./interface.ts",
     "./v2": "./v2.ts",
     "./v2/patch": "./v2/patch.ts",

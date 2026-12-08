@@ -24,6 +24,7 @@ import {
   isKnownCfcEnvelopeVersion,
   isReadableStoredCfcEnvelope,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
+import { sharedPaths } from "@commonfabric/memory/v2/shared-label-values";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   isObjectNotArray,
@@ -45,6 +46,7 @@ import {
   lookupCfcLabelDocument,
   parseCfcLabelReference,
   registerCfcLabelDocument,
+  sharedInlineCfcLabel,
 } from "./label-documents.ts";
 import { isLabelMetadataTemplateEntry } from "./label-metadata-population.ts";
 import { confidentialityOnly, type IFCLabel } from "./label-view-core.ts";
@@ -301,8 +303,9 @@ export type CfcLabelDocumentReader = (id: URI) => unknown;
 
 /**
  * Helper for {@link resolveStoredCfcMetadata}, which produces the label a
- * stored entry holds: the entry's own label when inline, else the content
- * of the label document it references. The document is read through
+ * stored entry holds: the realm's shared copy of the entry's own label when
+ * inline, else the content of the label document it references, which the
+ * registry shares. The document is read through
  * `read`, its content verified against its id, and the verified label
  * registered so the realm resolves it without the read; a document `read`
  * does not supply resolves through the registry, whose entries were
@@ -313,7 +316,9 @@ const resolveStoredLabel = (
   entry: StoredLabelMapEntry,
   read: CfcLabelDocumentReader,
 ): IFCLabel => {
-  if (!isCfcLabelReference(entry.label)) return entry.label;
+  if (!isCfcLabelReference(entry.label)) {
+    return sharedInlineCfcLabel(entry.label);
+  }
   const hash = parseCfcLabelReference(entry.label);
   if (hash === undefined) {
     throw new UnresolvableCfcLabelDocumentError(
@@ -372,6 +377,13 @@ const resolveStoredLabel = (
  * label map is memoized by the stored `labelMap`'s identity, so a document
  * read many times in a session resolves once.
  *
+ * The entries a version-2 envelope resolves to hold one object for each
+ * distinct label, shared with every envelope the realm has resolved, and one
+ * array for each distinct path, shared within the envelope. So what is keyed
+ * by a label or a path, here or in a consumer, holds one entry for each and
+ * not one for every label-map entry. An envelope that is not frozen shares
+ * nothing: its entries hold the labels and paths it stores.
+ *
  * The result is built from the members this reader validated and from
  * nothing else, so a member a stored envelope carries beside them, such as
  * a `documentEntries` of its own, is never read as part of the resolved one.
@@ -391,9 +403,11 @@ export const resolveStoredCfcMetadata = (
         decodedLabelMaps.set(stored.labelMap, labelMap);
       }
     } else {
+      const sharePath = sharedPaths<readonly string[]>();
       labelMap = decodeLabelMap(
         stored.labelMap.entries.map((entry) => ({
           ...entry,
+          path: sharePath(entry.path),
           label: resolveStoredLabel(entry, read),
         })),
       );
