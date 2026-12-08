@@ -25,6 +25,7 @@
  */
 
 import { encodeHex } from "@std/encoding/hex";
+import type { JSONSchema } from "@commonfabric/api";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import {
   type CfcConfClause,
@@ -46,8 +47,11 @@ import { isTypedDate } from "./typed-answer.ts";
 /** Where a need's value goes: every site the task visits, or one site. */
 export type NeedDestination = "task" | { site: string };
 
-/** A need, as its stating agent wrote it. */
-export interface Need {
+/**
+ * A need, as its stating agent wrote it. Its schema is kept as code read it:
+ * the keywords code checks, and no annotation.
+ */
+export type Need = {
   /** What is needed, such as "the place where the person works". */
   what: string;
 
@@ -55,7 +59,7 @@ export interface Need {
   level: string;
 
   /** The form of the value, as JSON Schema, which code checks. */
-  schema: unknown;
+  schema: JSONSchema;
 
   /** What the task uses it for. */
   why: string;
@@ -66,7 +70,7 @@ export interface Need {
 
   /** A site whose signed-in session shows the value. */
   at?: { site: string };
-}
+};
 
 /** The form of a need's value, as code reads its schema. */
 export type NeedSchema =
@@ -127,7 +131,7 @@ export const MAX_TASK_RELEASES = 8;
  * by a rule in code, or as the model or agent that `by` names wrote it. Where
  * nothing was reduced, the digests are equal.
  */
-export interface Generalized {
+export type Generalized = {
   type: typeof GENERALIZED;
   level: string;
   by: "code" | string;
@@ -137,10 +141,10 @@ export interface Generalized {
 
   /** SHA-256, as hex, of the value, as canonical JSON. */
   valueDigest: string;
-}
+};
 
 /** The consent checker's verdict that a need meets the criterion. */
-export interface NeedConsented {
+export type NeedConsented = {
   type: typeof NEED_CONSENTED;
   need: Need;
 
@@ -149,10 +153,10 @@ export interface NeedConsented {
 
   /** The consent checker's run. */
   assessor: string;
-}
+};
 
 /** The evidence that a need's value was released to a task. */
-export interface NeedReleased {
+export type NeedReleased = {
   type: typeof NEED_RELEASED;
   need: Need;
   browsingScope: string;
@@ -166,7 +170,7 @@ export interface NeedReleased {
    */
   basis: "uninfluenced" | string;
   valueDigest: string;
-}
+};
 
 /** What a need's basis is, when it has one. */
 export type NeedBasis = "uninfluenced" | NeedConsented;
@@ -216,7 +220,7 @@ export const parseNeed = (input: unknown): NeedParse => {
     need: {
       what: String(what),
       level: String(level),
-      schema: input.schema,
+      schema: needJsonSchema(parsed.schema),
       why: String(why),
       to: site === undefined ? "task" : { site },
       ...(typeof from === "string" ? { from } : {}),
@@ -391,6 +395,54 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
   }
 };
 
+/** `schema` as JSON Schema, with only what code checks. */
+export const needJsonSchema = (schema: NeedSchema): JSONSchema => {
+  switch (schema.type) {
+    case "boolean":
+      return { type: "boolean" };
+    case "number":
+      return {
+        type: schema.whole ? "integer" : "number",
+        ...(schema.minimum !== undefined ? { minimum: schema.minimum } : {}),
+        ...(schema.maximum !== undefined ? { maximum: schema.maximum } : {}),
+      };
+    case "date":
+      return { type: "string", format: "date" };
+    case "enum":
+      return { type: "string", enum: [...schema.values] };
+    case "string":
+      return {
+        type: "string",
+        maxLength: schema.maxLength,
+        ...(schema.minLength !== undefined
+          ? { minLength: schema.minLength }
+          : {}),
+        ...(schema.pattern !== undefined
+          ? { pattern: schema.pattern.source }
+          : {}),
+      };
+    case "object":
+      return {
+        type: "object",
+        properties: Object.fromEntries(
+          Object.entries(schema.properties).map(([name, property]) => [
+            name,
+            needJsonSchema(property),
+          ]),
+        ),
+        required: [...schema.required],
+        additionalProperties: false,
+      };
+    case "array":
+      return {
+        type: "array",
+        items: needJsonSchema(schema.items),
+        ...(schema.minItems !== undefined ? { minItems: schema.minItems } : {}),
+        ...(schema.maxItems !== undefined ? { maxItems: schema.maxItems } : {}),
+      };
+  }
+};
+
 /** A value that validated, rebuilt from what its schema names. */
 export type NeedValueCheck =
   | { value: unknown; error?: undefined }
@@ -418,7 +470,7 @@ export const validateNeedValue = (
           (schema.minimum === undefined || candidate >= schema.minimum) &&
           (schema.maximum === undefined || candidate <= schema.maximum)
         ? { value: candidate }
-        : { error: `${where} is a number the schema admits` };
+        : { error: `${where} must be a number the schema admits` };
     case "date":
       return isTypedDate(candidate)
         ? { value: candidate }
@@ -426,7 +478,7 @@ export const validateNeedValue = (
     case "enum":
       return typeof candidate === "string" && schema.values.includes(candidate)
         ? { value: candidate }
-        : { error: `${where} is one of the schema's enum` };
+        : { error: `${where} must be one of the schema's enum` };
     case "string": {
       if (typeof candidate !== "string") {
         return { error: `${where} is a string` };
@@ -437,7 +489,10 @@ export const validateNeedValue = (
           length >= (schema.minLength ?? 0) &&
           (schema.pattern === undefined || schema.pattern.test(candidate))
         ? { value: candidate }
-        : { error: `${where} is a string the schema admits` };
+        : {
+          error:
+            `${where} must be a string of the length and pattern the schema gives`,
+        };
     }
     case "object": {
       if (!isObjectNotArray(candidate)) {
@@ -474,7 +529,9 @@ export const validateNeedValue = (
         candidate.length < (schema.minItems ?? 0) ||
         (schema.maxItems !== undefined && candidate.length > schema.maxItems)
       ) {
-        return { error: `${where} is a list the schema admits` };
+        return {
+          error: `${where} must be a list of the length the schema gives`,
+        };
       }
       const value: unknown[] = [];
       for (const [index, entry] of candidate.entries()) {
