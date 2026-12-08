@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import { hashStringOf } from "@commonfabric/data-model";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import type { URI } from "@commonfabric/memory/interface";
@@ -1027,7 +1028,7 @@ describe("CFC content-addressed labels", () => {
       labelMap: labelTableOf<
         Pick<LabelMapEntry, "origin" | "observes">,
         IFCLabel | CfcLabelReference
-      >(storedCfcMetadataEntries(stored), (label) => JSON.stringify(label)),
+      >(storedCfcMetadataEntries(stored), hashStringOf),
       ...(stored.stampPlacement === undefined
         ? {}
         : { stampPlacement: stored.stampPlacement }),
