@@ -302,17 +302,34 @@ const decodeLabelMap = (
  */
 export type CfcLabelDocumentReader = (id: URI) => unknown;
 
+// The entries a version-3 table stands for, by the identity of the stored
+// `labelMap`, so a reader that asks where policy applies on every write does
+// not read the table's rows again each time. Only a frozen table is kept,
+// since nothing else fixes what it holds.
+const storedTableEntries = new WeakMap<
+  object,
+  readonly StoredLabelMapEntry[]
+>();
+
 /**
  * The entries a stored envelope holds, in stored order and with each label
- * as it is stored: the list of a version-1 or version-2 label map, or the
- * entries the rows of a version-3 table stand for.
+ * as it is stored, inline or as a reference: the list of a version-1 or
+ * version-2 label map, or the entries the rows of a version-3 table stand
+ * for. `stored` is an envelope a reader has already found well formed.
  */
-const storedLabelMapEntries = (
+export const storedCfcMetadataEntries = (
   stored: StoredCfcMetadata,
-): readonly StoredLabelMapEntry[] =>
-  stored.version === 3
-    ? labelTableEntries(stored.labelMap, stored.labelMap.labels)
-    : stored.labelMap.entries;
+): readonly StoredLabelMapEntry[] => {
+  if (stored.version !== 3) return stored.labelMap.entries;
+  let entries = storedTableEntries.get(stored.labelMap);
+  if (entries === undefined) {
+    entries = labelTableEntries(stored.labelMap, stored.labelMap.labels);
+    if (isDeepFrozen(stored.labelMap)) {
+      storedTableEntries.set(stored.labelMap, entries);
+    }
+  }
+  return entries;
+};
 
 /**
  * Helper for {@link resolveStoredCfcMetadata}, which produces the label a
@@ -456,7 +473,7 @@ const readStoredCfcLabelPaths = (
   const stored = readStoredEnvelope(tx, target, DEPENDENT_READ);
   return stored === undefined
     ? undefined
-    : storedLabelMapEntries(stored).filter((entry) =>
+    : storedCfcMetadataEntries(stored).filter((entry) =>
       !isLabelMetadataTemplateEntry(entry)
     );
 };

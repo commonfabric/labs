@@ -169,6 +169,13 @@ const REFERENCED_ENTITY = entity("referenced-entity");
 const VIA_MISSING = entity("via-missing");
 
 /**
+ * A version-3 envelope, whose label map is a table: a label held by
+ * reference to {@link LABEL_DOCUMENT} and one held inline, two paths, and a
+ * row per entry naming its path and its label by their positions.
+ */
+const TABLE = entity("table");
+
+/**
  * A document whose one label mixes clauses the reader can report with ones it
  * cannot: a number, and a record carrying no `type`.
  */
@@ -234,6 +241,29 @@ const documents: Record<string, unknown> = {
   },
   [VIA_MISSING]: {
     value: { via: link(REFERENCED_MISSING) },
+  },
+  [TABLE]: {
+    value: { secret: "held in a table", note: "beside it" },
+    cfc: {
+      version: 3,
+      schemaHash: SCHEMA_HASH,
+      labelMap: {
+        version: 2,
+        labels: [
+          { $ref: LABEL_DOCUMENT },
+          { confidentiality: ["demo-secret"] },
+        ],
+        paths: [[-1, "secret"], [-1, "note"]],
+        entries: [
+          // A number spells an origin and a class the format lists:
+          // `declared` alone, and `derived` observing `value`.
+          [0, 8, 0],
+          [1, 25, 1],
+          // A record spells the ones it does not list.
+          [1, { origin: "derived", observes: "members" }, 0],
+        ],
+      },
+    },
   },
   [REFERENCED_ENTITY]: {
     value: { secret: "held by a reference to an entity" },
@@ -725,6 +755,34 @@ describe("space-labels", () => {
         integrity: [],
         origin: "declared",
       }]);
+      expect(read.unreadPaths).toBeUndefined();
+    });
+
+    it("returns the entries the rows of a version-3 label table stand for", () => {
+      const read = reader.read({ id: TABLE, scope: "space" });
+      expect(read.schemaHash).toBe(SCHEMA_HASH);
+      expect(read.entries).toEqual([
+        {
+          path: ["secret"],
+          confidentiality: [{ type: "shared-secret", name: "shared-secret" }],
+          integrity: [],
+          origin: "declared",
+        },
+        {
+          path: ["note"],
+          confidentiality: [{ type: "demo-secret", name: "demo-secret" }],
+          integrity: [],
+          origin: "derived",
+          observes: "value",
+        },
+        {
+          path: ["note"],
+          confidentiality: [{ type: "shared-secret", name: "shared-secret" }],
+          integrity: [],
+          origin: "derived",
+          observes: "members",
+        },
+      ]);
       expect(read.unreadPaths).toBeUndefined();
     });
 

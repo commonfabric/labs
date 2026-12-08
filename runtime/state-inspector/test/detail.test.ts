@@ -195,6 +195,25 @@ describe("detail", () => {
           },
         }),
       );
+      rev.run(
+        "of:tabled",
+        JSON.stringify({
+          value: { a: 1, b: 2 },
+          cfc: {
+            version: 3,
+            schemaHash: "fid1:schema",
+            labelMap: {
+              version: 2,
+              labels: [
+                { confidentiality: ["plain"] },
+                { integrity: [{ type: "a/b/Signed", symbol: "sig" }] },
+              ],
+              paths: [[-1, "a"], [0, "deep"], [-1, "b"]],
+              entries: [[1, 8, 0], [2, 25, 1], [2, 8, 0]],
+            },
+          },
+        }),
+      );
       rev.run("of:odd", JSON.stringify({ unexpected: 1 }));
       db.close();
       space = openSpace(path);
@@ -219,6 +238,20 @@ describe("detail", () => {
         "7",
       ]);
       expect(entry.integrity).toEqual(["Signed:sig"]);
+    });
+
+    it("renders the rows of a version-3 label table as the entries they stand for", () => {
+      const cfc = details.get("of:tabled")!.cfc!;
+      expect(cfc.schemaHash).toBe("fid1:schema");
+      expect(cfc.entries.map((entry) => [
+        entry.path,
+        entry.confidentiality,
+        entry.integrity,
+      ])).toEqual([
+        ["a/deep", ["plain"], []],
+        ["b", [], ["Signed:sig"]],
+        ["b", ["plain"], []],
+      ]);
     });
 
     it("gives an entity of no recognized kind the generic role", () => {
