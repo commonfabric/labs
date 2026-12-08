@@ -1128,6 +1128,17 @@ export const DEFAULT_CFC_CONTENT_ADDRESSED_LABELS: CfcContentAddressedLabels =
   false;
 
 /**
+ * Whether the envelope persist path stores version-3 envelopes, whose label
+ * map is a table (`docs/specs/cfc-stored-envelope.md`, "The table form"),
+ * where it would store version 2 (the `cfcLabelTableEnvelopes` experimental
+ * flag). It has no effect on a transaction that stores version 1. Reading
+ * resolves every version to the same entries.
+ */
+export type CfcLabelTableEnvelopes = boolean;
+
+export const DEFAULT_CFC_LABEL_TABLE_ENVELOPES: CfcLabelTableEnvelopes = false;
+
+/**
  * Whether commit preparation stores a reclassified value's creator-releasable
  * `User` clauses as that clause or the declared policy (the
  * `cfcPatternReclassification` experimental flag, which a `Runtime` turns on
@@ -1220,6 +1231,7 @@ export type CfcTxState = {
   triggerReadGating: CfcTriggerReadGating;
   decomposedEnvelopes: CfcDecomposedEnvelopes;
   contentAddressedLabels: CfcContentAddressedLabels;
+  labelTableEnvelopes: CfcLabelTableEnvelopes;
   policyEvaluationMode: CfcPolicyEvaluationMode;
   labelMetadataProtectionMode: CfcLabelMetadataProtectionMode;
   declaredMonotonicityMode: CfcDeclaredMonotonicityMode;

@@ -22,6 +22,7 @@ export function applyLocalExperimentalDefaults(
   experimental.cfcCommittedSubjectCandidates ??= true;
   experimental.pieceCreatorRecord ??= true;
   experimental.cfcPatternReclassification ??= true;
+  experimental.cfcLabelTableEnvelopes ??= false;
   // TODO(danfuzz): Turn this on once every deployment's posture names
   // instances. Until then a runtime with it on is refused each unmarked space
   // of a deployment whose posture names none (INV-16).

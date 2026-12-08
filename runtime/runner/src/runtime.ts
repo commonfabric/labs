@@ -509,6 +509,18 @@ export interface ExperimentalOptions {
   cfcPatternReclassification?: boolean | undefined;
 
   /**
+   * Store a document's CFC envelope in version 3, whose label map is a table
+   * holding each label and each path prefix once
+   * (`docs/specs/cfc-stored-envelope.md`, "The table form"), wherever the
+   * persist path would store version 2. A stored envelope of an earlier
+   * version is rewritten in version 3 on its document's next persist.
+   * Defaults to off; off, the persist path writes versions 1 and 2 and
+   * leaves a stored version 3 as it is while its labels are unchanged. Every
+   * build reading a space has to read version 3 before one turns this on.
+   */
+  cfcLabelTableEnvelopes?: boolean | undefined;
+
+  /**
    * Compile a pattern factory call bound to a `const` as a named sub-pattern
    * instance, whose identity is the binding's name rather than its position
    * among its parent's anonymous roots
@@ -1437,6 +1449,7 @@ const externalObservationPosture = (
   state.triggerReadGating,
   state.decomposedEnvelopes,
   state.contentAddressedLabels,
+  state.labelTableEnvelopes,
   state.policyEvaluationMode,
   state.labelMetadataProtectionMode,
   state.declaredMonotonicityMode,
@@ -3075,6 +3088,9 @@ export class Runtime {
     wrapped.setCfcTriggerReadGating(this.cfcTriggerReadGating);
     wrapped.setCfcDecomposedEnvelopes(this.cfcDecomposedEnvelopes);
     wrapped.setCfcContentAddressedLabels(this.cfcContentAddressedLabels);
+    wrapped.setCfcLabelTableEnvelopes(
+      this.experimental.cfcLabelTableEnvelopes === true,
+    );
     wrapped.setCfcPolicyEvaluationMode(this.cfcPolicyEvaluation);
     wrapped.setCfcLabelMetadataProtectionMode(this.cfcLabelMetadataProtection);
     wrapped.setCfcDeclaredMonotonicityMode(this.cfcDeclaredMonotonicity);

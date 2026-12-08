@@ -79,6 +79,7 @@ import {
   type CfcGrantWriteInput,
   type CfcLabelMetadataObservation,
   type CfcLabelMetadataProtectionMode,
+  type CfcLabelTableEnvelopes,
   type CfcMetadata,
   type CfcPatternReclassification,
   type CfcPolicyEvaluationMode,
@@ -99,6 +100,7 @@ import {
   DEFAULT_CFC_ENFORCEMENT_MODE,
   DEFAULT_CFC_FLOW_LABELS_MODE,
   DEFAULT_CFC_LABEL_METADATA_PROTECTION_MODE,
+  DEFAULT_CFC_LABEL_TABLE_ENVELOPES,
   DEFAULT_CFC_PATTERN_RECLASSIFICATION,
   DEFAULT_CFC_POLICY_EVALUATION_MODE,
   DEFAULT_CFC_TRIGGER_READ_GATING,
@@ -772,6 +774,7 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     triggerReadGating: DEFAULT_CFC_TRIGGER_READ_GATING,
     decomposedEnvelopes: DEFAULT_CFC_DECOMPOSED_ENVELOPES,
     contentAddressedLabels: DEFAULT_CFC_CONTENT_ADDRESSED_LABELS,
+    labelTableEnvelopes: DEFAULT_CFC_LABEL_TABLE_ENVELOPES,
     policyEvaluationMode: DEFAULT_CFC_POLICY_EVALUATION_MODE,
     labelMetadataProtectionMode: DEFAULT_CFC_LABEL_METADATA_PROTECTION_MODE,
     declaredMonotonicityMode: DEFAULT_CFC_DECLARED_MONOTONICITY_MODE,
@@ -1377,6 +1380,13 @@ export class ExtendedStorageTransaction implements IExtendedStorageTransaction {
     // read when the transaction prepares; a change after that reaches the
     // next transaction, not the envelope this one already staged.
     this.#cfcState.contentAddressedLabels = enabled;
+  }
+
+  setCfcLabelTableEnvelopes(enabled: CfcLabelTableEnvelopes): void {
+    // A spelling dial like the two above: version 3 resolves to the entries
+    // version 2 holds, so nothing is pinned or invalidated, and the value is
+    // read when the transaction prepares.
+    this.#cfcState.labelTableEnvelopes = enabled;
   }
 
   setCfcPatternReclassification(enabled: CfcPatternReclassification): void {
@@ -5337,6 +5347,10 @@ export class TransactionWrapper implements IExtendedStorageTransaction {
 
   setCfcContentAddressedLabels(enabled: CfcContentAddressedLabels): void {
     this.#wrapped.setCfcContentAddressedLabels(enabled);
+  }
+
+  setCfcLabelTableEnvelopes(enabled: CfcLabelTableEnvelopes): void {
+    this.#wrapped.setCfcLabelTableEnvelopes(enabled);
   }
 
   setCfcPatternReclassification(enabled: CfcPatternReclassification): void {

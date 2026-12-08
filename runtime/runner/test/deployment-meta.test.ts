@@ -1485,6 +1485,7 @@ describe("deployment-meta", () => {
         "pieceCreatorRecord",
         "cfcCommittedSubjectCandidates",
         "cfcPatternReclassification",
+        "cfcLabelTableEnvelopes",
         "sharedMemoryConnection",
         "instanceNames",
       ]);

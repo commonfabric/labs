@@ -7,8 +7,16 @@
  * storage; resolution through a transaction is `metadata.ts`.
  */
 
-import { deepFreeze, taggedHashStringOf } from "@commonfabric/data-model";
+import {
+  deepFreeze,
+  hashStringOf,
+  taggedHashStringOf,
+} from "@commonfabric/data-model";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import {
+  labelTableOf,
+  type StoredCfcLabelTable,
+} from "@commonfabric/memory/v2/cfc-label-table";
 import {
   isCfcLabelDocumentContent as isStoredLabelDocumentContent,
   isCfcLabelReference,
@@ -156,33 +164,77 @@ export const lookupCfcLabelDocument = (hash: string): IFCLabel | undefined =>
   labelsByHash.get(hash);
 
 /**
+ * Helper for the stored forms below, which returns what an envelope of
+ * version 2 or 3 stores for `label`: its canonical content, inline when it
+ * fits under the limit and otherwise as a reference to the document `stage`
+ * installs for it. `stage` returns the staged document's id (`cid:<hash>`),
+ * and the content is registered under that hash so the label resolves in
+ * this session before the commit lands.
+ */
+const storedLabelOf = (
+  label: IFCLabel,
+  stage: (content: IFCLabel) => string,
+): IFCLabel | CfcLabelReference => {
+  const content = cfcLabelDocumentContent(label);
+  if (!cfcLabelTakesReference(content)) return content;
+  const id = stage(content);
+  const reference: CfcLabelReference = { $ref: id };
+  const hash = parseCfcLabelReference(reference);
+  if (hash === undefined) {
+    throw new Error(
+      `staged label document id \`${id}\` is outside the cid: namespace`,
+    );
+  }
+  registerCfcLabelDocument(hash, content);
+  return reference;
+};
+
+/**
  * The version-2 stored form of resolved entries: each label's canonical
  * content, held inline when it fits under the limit and otherwise replaced
- * by a reference to the document `stage` installs for it. `stage` returns
- * the staged document's id (`cid:<hash>`), and the content is registered
- * under that hash so the label resolves in this session before the commit
- * lands. Entries keep their `path`, `origin`, and `observes` inline.
+ * by a reference to the document `stage` installs for it, as
+ * {@link storedLabelOf} decides. Entries keep their `path`, `origin`, and
+ * `observes` inline.
  */
 export const storedLabelMapEntries = (
   entries: readonly LabelMapEntry[],
   stage: (content: IFCLabel) => string,
 ): StoredLabelMapEntry[] =>
-  entries.map((entry) => {
-    const content = cfcLabelDocumentContent(entry.label);
-    if (!cfcLabelTakesReference(content)) {
-      return { ...entry, label: content };
-    }
-    const id = stage(content);
-    const reference: CfcLabelReference = { $ref: id };
-    const hash = parseCfcLabelReference(reference);
-    if (hash === undefined) {
-      throw new Error(
-        `staged label document id \`${id}\` is outside the cid: namespace`,
-      );
-    }
-    registerCfcLabelDocument(hash, content);
-    return { ...entry, label: reference };
-  });
+  entries.map((entry) => ({
+    ...entry,
+    label: storedLabelOf(entry.label, stage),
+  }));
+
+/**
+ * The version-3 stored form of resolved entries: the table of the entries
+ * {@link storedLabelMapEntries} gives, which holds each stored label and
+ * each path prefix once (`docs/specs/cfc-stored-envelope.md`, "The table
+ * form"). It decodes to those entries, in their order.
+ *
+ * Labels that are one object are canonicalized, measured and staged once.
+ * Two stored labels share a slot where they are the same reference, or
+ * inline labels of the same content hash.
+ */
+export const storedLabelTable = (
+  entries: readonly LabelMapEntry[],
+  stage: (content: IFCLabel) => string,
+): StoredCfcLabelTable<
+  Pick<LabelMapEntry, "origin" | "observes">,
+  IFCLabel | CfcLabelReference
+> => {
+  const stored = new Map<IFCLabel, IFCLabel | CfcLabelReference>();
+  return labelTableOf(
+    entries.map((entry) => {
+      let label = stored.get(entry.label);
+      if (label === undefined) {
+        label = storedLabelOf(entry.label, stage);
+        stored.set(entry.label, label);
+      }
+      return { ...entry, label };
+    }),
+    (label) => isCfcLabelReference(label) ? label.$ref : hashStringOf(label),
+  );
+};
 
 /**
  * The label document hashes a stored envelope's entries reference, in

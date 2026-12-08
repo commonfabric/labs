@@ -20,6 +20,7 @@ import {
   referencedCfcLabelDocumentHashes,
   registerCfcLabelDocument,
   storedLabelMapEntries,
+  storedLabelTable,
 } from "../src/cfc/label-documents.ts";
 import { cfcLabelViewForDereference } from "../src/cfc/label-view-state.ts";
 import type { IFCLabel } from "../src/cfc/label-view-core.ts";
@@ -181,14 +182,16 @@ const replicaOf = (runtime: Runtime): Replica =>
 
 /**
  * One declared-schema write to `name` in a transaction whose envelope
- * version the caller chooses; resolves with the staged `cid:` ids, whether
- * the envelope was written, and the stored envelope after the commit.
+ * version the caller chooses, version 3 with `labelTable` and otherwise
+ * version 1 or 2; resolves with the staged `cid:` ids, whether the envelope
+ * was written, and the stored envelope after the commit.
  */
 const declaredWrite = async (
   runtime: Runtime,
   name: string,
   value: { secret: string; note: string },
   contentAddressed: boolean,
+  labelTable = false,
 ): Promise<{
   id: string;
   cidWrites: string[];
@@ -197,6 +200,7 @@ const declaredWrite = async (
 }> => {
   const tx = runtime.edit();
   tx.setCfcContentAddressedLabels(contentAddressed);
+  tx.setCfcLabelTableEnvelopes(labelTable);
   const cell = runtime.getCell(space, name, DECLARED_SCHEMA, tx);
   cell.set(value);
   tx.prepareCfc();
@@ -1234,6 +1238,231 @@ describe("CFC content-addressed labels", () => {
           expect(cfcMetadataPresent(cfc)).toBe(true);
         });
       }
+    });
+
+    describe("storedLabelTable()", () => {
+      /** Stages nothing, recording the content it is handed. */
+      const stagerOf = () => {
+        const staged: IFCLabel[] = [];
+        const stage = (content: IFCLabel): string => {
+          staged.push(content);
+          return `cid:${cfcLabelDocumentHash(content)}`;
+        };
+        return { stage, staged };
+      };
+
+      it("returns a table of the entries `storedLabelMapEntries()` returns", () => {
+        const { stored } = storedForm(FIXTURE_METADATA);
+        const table = storedLabelTable(FIXTURE_ENTRIES, stagerOf().stage);
+
+        expect(
+          storedCfcMetadataEntries({
+            version: 3,
+            schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
+            labelMap: table,
+          }),
+        ).toEqual(storedCfcMetadataEntries(stored));
+        expect(table).toEqual(
+          tableForm(stored).labelMap as typeof table,
+        );
+      });
+
+      it("stages a label above the inline limit once for the entries that hold the same object", () => {
+        const { stage, staged } = stagerOf();
+        const table = storedLabelTable(FIXTURE_ENTRIES, stage);
+
+        // Eight entries hold six labels, two of them twice.
+        expect(staged).toHaveLength(FIXTURE_LABELS.length);
+        expect(table.labels).toHaveLength(FIXTURE_LABELS.length);
+        expect(table.entries).toHaveLength(FIXTURE_ENTRIES.length);
+      });
+
+      it("holds labels of the same content in one slot", () => {
+        const short = (): IFCLabel => ({ confidentiality: ["short"] });
+        const long = (): IFCLabel => ({ confidentiality: [...LONG_ATOMS] });
+        const table = storedLabelTable([
+          { path: ["a"], label: short() },
+          { path: ["b"], label: long() },
+          { path: ["c"], label: short() },
+          { path: ["d"], label: long() },
+          { path: ["e"], label: { confidentiality: ["other"] } },
+        ], stagerOf().stage);
+
+        expect(table.labels).toEqual([
+          { confidentiality: ["short"] },
+          {
+            $ref: `cid:${
+              cfcLabelDocumentHash({ confidentiality: LONG_ATOMS })
+            }`,
+          },
+          { confidentiality: ["other"] },
+        ]);
+        expect(table.entries.map((row) => row[2])).toEqual([0, 1, 0, 1, 2]);
+      });
+    });
+
+    describe("written by the persist path", () => {
+      const VALUE = { secret: "classified", note: "n" };
+      const LONG_LABEL_DOCUMENT = `cid:${
+        cfcLabelDocumentHash({ confidentiality: LONG_ATOMS })
+      }`;
+
+      it("stores version 3, which holds the entries a version-2 write stores", async () => {
+        await withRuntime(async (runtime) => {
+          const list = await declaredWrite(runtime, "list-form", VALUE, true);
+          const table = await declaredWrite(
+            runtime,
+            "table-form",
+            VALUE,
+            true,
+            true,
+          );
+
+          expect(list.stored?.version).toBe(2);
+          expect(table.stored?.version).toBe(3);
+          expect(table.envelopeWritten).toBe(true);
+          expect(storedCfcMetadataEntries(table.stored!)).toEqual(
+            storedCfcMetadataEntries(list.stored!),
+          );
+          // The label above the inline limit is a reference in both, to the
+          // document the first write staged.
+          const references = storedCfcMetadataEntries(table.stored!)
+            .map((entry) => entry.label)
+            .filter(isCfcLabelReference);
+          expect(references.length).toBeGreaterThan(0);
+          for (const reference of references) {
+            expect(list.cidWrites).toContain(reference.$ref);
+          }
+
+          await runtime.storageManager.synced();
+          const tx = runtime.edit();
+          const resolved = readStoredCfcMetadata(tx, { space, id: table.id });
+          expect(resolved?.version).toBe(3);
+          expect(resolved?.labelMap).toEqual(
+            readStoredCfcMetadata(tx, { space, id: list.id })?.labelMap,
+          );
+          tx.abort();
+        });
+      });
+
+      it("stages the label document a version-3 envelope references", async () => {
+        await withRuntime(async (runtime) => {
+          const table = await declaredWrite(
+            runtime,
+            "table-stages",
+            VALUE,
+            true,
+            true,
+          );
+
+          expect(table.cidWrites).toContain(LONG_LABEL_DOCUMENT);
+        });
+      });
+
+      it("stores version 1 where content-addressed labels are off", async () => {
+        await withRuntime(async (runtime) => {
+          const written = await declaredWrite(
+            runtime,
+            "table-off",
+            VALUE,
+            false,
+            true,
+          );
+
+          expect(written.stored?.version).toBe(1);
+          expect(written.cidWrites).not.toContain(LONG_LABEL_DOCUMENT);
+        });
+      });
+
+      it("rewrites a stored version-2 envelope in version 3 on the next persist of the same labels", async () => {
+        await withRuntime(async (runtime) => {
+          const first = await declaredWrite(runtime, "migrates", VALUE, true);
+          expect(first.stored?.version).toBe(2);
+          await runtime.storageManager.synced();
+
+          const second = await declaredWrite(
+            runtime,
+            "migrates",
+            { ...VALUE, secret: "updated" },
+            true,
+            true,
+          );
+
+          expect(second.envelopeWritten).toBe(true);
+          expect(second.stored?.version).toBe(3);
+          expect(storedCfcMetadataEntries(second.stored!)).toEqual(
+            storedCfcMetadataEntries(first.stored!),
+          );
+        });
+      });
+
+      it("writes no envelope over a stored version 3 that holds the same labels", async () => {
+        await withRuntime(async (runtime) => {
+          const first = await declaredWrite(
+            runtime,
+            "table-kept",
+            VALUE,
+            true,
+            true,
+          );
+          await runtime.storageManager.synced();
+
+          const second = await declaredWrite(
+            runtime,
+            "table-kept",
+            { ...VALUE, secret: "updated" },
+            true,
+            true,
+          );
+
+          expect(second.envelopeWritten).toBe(false);
+          expect(second.cidWrites).toEqual([]);
+          expect(second.stored).toEqual(first.stored);
+        });
+      });
+
+      it("stores version 3 in a transaction of a runtime whose `cfcLabelTableEnvelopes` flag is on", async () => {
+        const runtime = new Runtime({
+          apiUrl: new URL(import.meta.url),
+          storageManager: StorageManager.emulate({ as: signer }),
+          cfcContentAddressedLabels: true,
+          experimental: { cfcLabelTableEnvelopes: true },
+        });
+        try {
+          const tx = runtime.edit();
+          const cell = runtime.getCell(space, "flag-on", DECLARED_SCHEMA, tx);
+          cell.set(VALUE);
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+
+          expect(
+            replicaOf(runtime).getDocument(cell.getAsNormalizedFullLink().id)
+              ?.cfc?.version,
+          ).toBe(3);
+        } finally {
+          await runtime.dispose();
+        }
+      });
+
+      it("stores version 2 in a transaction of a runtime that leaves the flag unset", async () => {
+        await withRuntime(async (runtime) => {
+          const tx = runtime.edit();
+          const cell = runtime.getCell(
+            space,
+            "flag-unset",
+            DECLARED_SCHEMA,
+            tx,
+          );
+          cell.set(VALUE);
+          tx.prepareCfc();
+          expect((await tx.commit().settled).ok).toBeDefined();
+
+          expect(
+            replicaOf(runtime).getDocument(cell.getAsNormalizedFullLink().id)
+              ?.cfc?.version,
+          ).toBe(2);
+        });
+      });
     });
 
     describe("in a store", () => {
