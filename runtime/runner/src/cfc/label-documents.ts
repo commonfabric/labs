@@ -9,6 +9,7 @@
 
 import {
   deepFreeze,
+  fabricAwareEqual,
   hashStringOf,
   taggedHashStringOf,
 } from "@commonfabric/data-model";
@@ -94,7 +95,14 @@ export const cfcLabelDocumentHash = (content: IFCLabel): string =>
  * which is what makes the stored form canonical.
  */
 export const cfcLabelTakesReference = (content: IFCLabel): boolean =>
-  utf8.encode(JSON.stringify(content)).length > CFC_LABEL_INLINE_LIMIT;
+  labelJsonTakesReference(JSON.stringify(content));
+
+/**
+ * Helper for {@link cfcLabelTakesReference}, which decides from `json`, the
+ * JSON of a label's canonical content, for a caller that has it already.
+ */
+const labelJsonTakesReference = (json: string): boolean =>
+  utf8.encode(json).length > CFC_LABEL_INLINE_LIMIT;
 
 /** Thrown when a label document's content does not hash to its claimed id. */
 export class CfcLabelDocumentHashMismatchError extends Error {
@@ -165,18 +173,19 @@ export const lookupCfcLabelDocument = (hash: string): IFCLabel | undefined =>
 
 /**
  * Helper for the stored forms below, which returns what an envelope of
- * version 2 or 3 stores for `label`: its canonical content, inline when it
- * fits under the limit and otherwise as a reference to the document `stage`
- * installs for it. `stage` returns the staged document's id (`cid:<hash>`),
- * and the content is registered under that hash so the label resolves in
- * this session before the commit lands.
+ * version 2 or 3 stores for a label of the canonical content `content`,
+ * whose JSON is `json`: the content, inline when it fits under the limit
+ * and otherwise as a reference to the document `stage` installs for it.
+ * `stage` returns the staged document's id (`cid:<hash>`), and the content
+ * is registered under that hash so the label resolves in this session
+ * before the commit lands.
  */
-const storedLabelOf = (
-  label: IFCLabel,
+const storedLabelContent = (
+  content: IFCLabel,
+  json: string,
   stage: (content: IFCLabel) => string,
 ): IFCLabel | CfcLabelReference => {
-  const content = cfcLabelDocumentContent(label);
-  if (!cfcLabelTakesReference(content)) return content;
+  if (!labelJsonTakesReference(json)) return content;
   const id = stage(content);
   const reference: CfcLabelReference = { $ref: id };
   const hash = parseCfcLabelReference(reference);
@@ -193,17 +202,20 @@ const storedLabelOf = (
  * The version-2 stored form of resolved entries: each label's canonical
  * content, held inline when it fits under the limit and otherwise replaced
  * by a reference to the document `stage` installs for it, as
- * {@link storedLabelOf} decides. Entries keep their `path`, `origin`, and
- * `observes` inline.
+ * {@link storedLabelContent} decides. Entries keep their `path`, `origin`,
+ * and `observes` inline.
  */
 export const storedLabelMapEntries = (
   entries: readonly LabelMapEntry[],
   stage: (content: IFCLabel) => string,
 ): StoredLabelMapEntry[] =>
-  entries.map((entry) => ({
-    ...entry,
-    label: storedLabelOf(entry.label, stage),
-  }));
+  entries.map((entry) => {
+    const content = cfcLabelDocumentContent(entry.label);
+    return {
+      ...entry,
+      label: storedLabelContent(content, JSON.stringify(content), stage),
+    };
+  });
 
 /**
  * The version-3 stored form of resolved entries: the table of the entries
@@ -211,9 +223,10 @@ export const storedLabelMapEntries = (
  * each path prefix once (`docs/specs/cfc-stored-envelope.md`, "The table
  * form"). It decodes to those entries, in their order.
  *
- * Labels that are one object are canonicalized, measured and staged once.
- * Two stored labels share a slot where they are the same reference, or
- * inline labels of the same content hash.
+ * A label is measured and staged once for the entries that hold one label
+ * object, and once for the labels whose canonical content is equal. Two
+ * stored labels share a slot where they are references to one document, or
+ * inline labels of one content hash.
  */
 export const storedLabelTable = (
   entries: readonly LabelMapEntry[],
@@ -222,16 +235,35 @@ export const storedLabelTable = (
   Pick<LabelMapEntry, "origin" | "observes">,
   IFCLabel | CfcLabelReference
 > => {
-  const stored = new Map<IFCLabel, IFCLabel | CfcLabelReference>();
+  type Stored = IFCLabel | CfcLabelReference;
+  const storedByLabel = new Map<IFCLabel, Stored>();
+  // The JSON of a content, which the inline limit is measured on anyway,
+  // finds the contents it could equal, and the comparison settles it: two
+  // contents that share their JSON without being equal keep a stored label
+  // each.
+  const storedByJson = new Map<
+    string,
+    { content: IFCLabel; stored: Stored }[]
+  >();
+  const storedLabelOf = (label: IFCLabel): Stored => {
+    const known = storedByLabel.get(label);
+    if (known !== undefined) return known;
+    const content = cfcLabelDocumentContent(label);
+    const json = JSON.stringify(content);
+    let candidates = storedByJson.get(json);
+    if (candidates === undefined) storedByJson.set(json, candidates = []);
+    let match = candidates.find((candidate) =>
+      fabricAwareEqual(candidate.content, content)
+    );
+    if (match === undefined) {
+      match = { content, stored: storedLabelContent(content, json, stage) };
+      candidates.push(match);
+    }
+    storedByLabel.set(label, match.stored);
+    return match.stored;
+  };
   return labelTableOf(
-    entries.map((entry) => {
-      let label = stored.get(entry.label);
-      if (label === undefined) {
-        label = storedLabelOf(entry.label, stage);
-        stored.set(entry.label, label);
-      }
-      return { ...entry, label };
-    }),
+    entries.map((entry) => ({ ...entry, label: storedLabelOf(entry.label) })),
     (label) => isCfcLabelReference(label) ? label.$ref : hashStringOf(label),
   );
 };

@@ -1277,16 +1277,19 @@ describe("CFC content-addressed labels", () => {
         expect(table.entries).toHaveLength(FIXTURE_ENTRIES.length);
       });
 
-      it("holds labels of the same content in one slot", () => {
+      it("holds labels of the same content in one slot, and stages one of them", () => {
         const short = (): IFCLabel => ({ confidentiality: ["short"] });
         const long = (): IFCLabel => ({ confidentiality: [...LONG_ATOMS] });
+        const { stage, staged } = stagerOf();
         const table = storedLabelTable([
           { path: ["a"], label: short() },
           { path: ["b"], label: long() },
           { path: ["c"], label: short() },
           { path: ["d"], label: long() },
           { path: ["e"], label: { confidentiality: ["other"] } },
-        ], stagerOf().stage);
+        ], stage);
+
+        expect(staged).toEqual([{ confidentiality: LONG_ATOMS }]);
 
         expect(table.labels).toEqual([
           { confidentiality: ["short"] },

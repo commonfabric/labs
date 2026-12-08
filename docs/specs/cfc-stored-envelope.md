@@ -240,10 +240,9 @@ The runtime's persist path writes version 3 where the
 With the flag on it also rewrites a stored envelope of an earlier version
 in version 3 on the document's next persist, though its labels are
 unchanged, so a store moves to the table form one document at a time. The
-table it writes holds a stored label once for the entries that hold one
-label object, for inline labels of one content hash, and for references to
-one label document; a path prefix once; and both in the order the entries
-first reach them.
+table it writes holds a stored label once for the entries whose labels have
+equal canonical content, and a path prefix once, both in the order the
+entries first reach them.
 
 With the flag off, which is the default, the persist path writes versions 1
 and 2. It leaves a stored version-3 envelope as it is when a write derives
