@@ -17,7 +17,10 @@ import {
 } from "@commonfabric/js-values/types";
 import { isAbsolute, relative } from "@std/path";
 
-import { cfcObservationFitsBound } from "./cfc-observation-policy.ts";
+import {
+  cfcObservationFitsBound,
+  disposeCfcSandboxResult,
+} from "./cfc-observation-policy.ts";
 import { isDigestBoundPromptSlot } from "./run-continuation.ts";
 import { PIECE_TARGETING_GUIDANCE } from "./piece-targeting.ts";
 import {
@@ -283,12 +286,10 @@ import {
 } from "./pattern-authoring.ts";
 import { projectHarnessResearchKitForModel } from "./research/model-projection.ts";
 import { isBrowserScreenshotOutput } from "./tools/browser.ts";
-import {
-  type EditFileToolSuccessOutput,
-  isEditFileToolSuccessOutput,
-} from "./tools/edit-file.ts";
+import { isEditFileToolSuccessOutput } from "./tools/edit-file.ts";
 import {
   isStructuredFileToolErrorOutput,
+  type SandboxedOutcome,
   type StructuredFileToolErrorOutput,
 } from "./tools/file-errors.ts";
 import {
@@ -328,7 +329,10 @@ import {
   extractFinalWorkingDirectory,
 } from "./tools/shell-cwd.ts";
 import { isViewImageToolSuccessOutput } from "./tools/view-image.ts";
+import { isWriteFileToolSuccessOutput } from "./tools/write-file.ts";
 import {
+  isWebFetchToolErrorOutput,
+  isWebFetchToolFileOutput,
   toModelFacingWebFetchOutput,
   webFetchOutputUrls,
   type WebFetchToolOutput,
@@ -2360,13 +2364,6 @@ const REDACTED_READ_FILE_ERROR_DETAIL =
   "Filesystem status details were redacted by CFC policy.";
 const READ_FILE_STATUS_OBSERVATION_DETAIL =
   "read_file failure may reveal filesystem path/status observations";
-const REDACTED_EDIT_FILE_ERROR_PATH = "[redacted]";
-const REDACTED_EDIT_FILE_ERROR_MESSAGE =
-  "edit_file failed: edit status not observable under CFC policy";
-const REDACTED_EDIT_FILE_ERROR_DETAIL =
-  "Edit failure details were redacted by CFC policy.";
-const EDIT_FILE_STATUS_OBSERVATION_DETAIL =
-  "edit_file failure may reveal file content, digest, path, or status observations";
 
 interface InvokedToolCallMessages {
   reviewFrame?: { outputId: string; attachment: HarnessImageAttachment };
@@ -2435,13 +2432,16 @@ const researchModelContextObservation = (
 
 /**
  * The fields a tool result keeps on its artifact and does not put in front of
- * the model: the sandbox's own CFC result, and the complete private transcript
- * and source reads behind a `research` kit. Both exist for a reader of the run,
- * and both would cost the model context it asked a tool to save it.
+ * the model: the sandbox's own CFC result, the label of a sandboxed write's
+ * outcome, and the complete private transcript and source reads behind a
+ * `research` kit. All exist for a reader of the run, and all would cost the
+ * model context it asked a tool to save it.
  */
 const stripInternalToolFields = (output: object): ReadonlyRecord => {
   const {
     cfcResult: _cfcResult,
+    outcomeLabel: _outcomeLabel,
+    rawOutcome: _rawOutcome,
     researchRecord: _researchRecord,
     ...publicOutput
   } = output as
@@ -2449,6 +2449,69 @@ const stripInternalToolFields = (output: object): ReadonlyRecord => {
     & Record<string, unknown>;
   return publicOutput;
 };
+
+/**
+ * The tools that report a sandboxed step's outcome as the sandbox released
+ * it, with `outcomeLabel`, or withhold it.
+ */
+const SANDBOXED_STEP_TOOL_IDS: ReadonlySet<string> = new Set([
+  "edit_file",
+  "view_image",
+  "web_fetch",
+  "write_file",
+]);
+
+/** What `output` says about the sandboxed outcome it reveals, if anything. */
+const sandboxedOutcomeOf = (
+  toolId: string,
+  output: unknown,
+): SandboxedOutcome | undefined =>
+  SANDBOXED_STEP_TOOL_IDS.has(toolId) &&
+    (isStructuredFileToolErrorOutput(output) ||
+      isWriteFileToolSuccessOutput(output) ||
+      isEditFileToolSuccessOutput(output) ||
+      isViewImageToolSuccessOutput(output) ||
+      isWebFetchToolFileOutput(output) ||
+      isWebFetchToolErrorOutput(output))
+    ? output
+    : undefined;
+
+/**
+ * The observation a sandboxed step's outcome makes, where `output`'s tool
+ * released that outcome under a label. Whatever the model is then shown of
+ * `output`, even a denial in its place, tells it the outcome.
+ */
+const outcomeObservations = (
+  output: unknown,
+  resultRef: ToolResultRef,
+  toolCallId: string,
+): HarnessCfcModelContextObservationInput[] => {
+  const label = sandboxedOutcomeOf(resultRef.toolId, output)?.outcomeLabel;
+  return label === undefined ? [] : [{
+    toolCallId,
+    toolId: resultRef.toolId,
+    outputId: resultRef.outputId,
+    channels: ["output"],
+    label,
+  }];
+};
+
+/**
+ * The detail of a tool result that withholds whether a sandboxed step
+ * succeeded, or `undefined` for any other result.
+ */
+const withheldOutcomeDetail = (
+  toolId: BuiltinToolId,
+  output: unknown,
+): string | undefined =>
+  !SANDBOXED_STEP_TOOL_IDS.has(toolId)
+    ? undefined
+    : isStructuredFileToolErrorOutput(output) &&
+        output.error.code === "withheld"
+    ? output.error.detail ?? output.error.message
+    : isWebFetchToolErrorOutput(output) && output.code === "withheld"
+    ? output.message
+    : undefined;
 
 const omissionRules = (
   ...records: Array<HarnessTranscriptOmissionRuleRecord | undefined>
@@ -2474,19 +2537,13 @@ const deniedObservationPointers = (
   result: CfcSandboxResult,
 ): string[] => {
   const streamPointer = (channel: "stdout" | "stderr"): string =>
-    toolId === "read_file"
-      ? "/content"
-      : toolId === "edit_file"
-      ? "/diff"
-      : `/${channel}`;
+    toolId === "read_file" ? "/content" : `/${channel}`;
   return [
     ...(result.stdout.policy === "observed" ? [] : [streamPointer("stdout")]),
-    ...(result.stderr.policy === "observed" || toolId === "read_file" ||
-        toolId === "edit_file"
+    ...(result.stderr.policy === "observed" || toolId === "read_file"
       ? []
       : [streamPointer("stderr")]),
-    ...(result.exitCode.policy === "observed" || toolId === "read_file" ||
-        toolId === "edit_file"
+    ...(result.exitCode.policy === "observed" || toolId === "read_file"
       ? []
       : ["/exitCode"]),
   ];
@@ -2503,11 +2560,12 @@ type UnclearedObservationDisposition =
  * clear, under `mode`.
  *
  * Three cases reach here and they share one answer: an output whose trusted
- * mediation metadata is absent, and the `read_file` and `edit_file` status
- * errors, whose text is a covert channel the boundary will not release. Each
- * asks the same question — this observation has not been cleared, may the
- * model see it? — so each takes the same answer rather than three ladders
- * kept in step by hand.
+ * mediation metadata is absent, a sandboxed step's outcome its tool released
+ * with no CFC result behind it, and a `read_file` status error, whose text is
+ * a covert channel the boundary will not release. Each asks the same
+ * question — this observation has not been cleared, may the model see it? —
+ * so each takes the same answer rather than three ladders kept in step by
+ * hand.
  *
  * Derived from the published descriptor rather than from the mode, so the
  * behavior a run takes is the behavior its artifacts say it takes. Deriving it
@@ -2540,8 +2598,7 @@ const unclearedObservationDisposition = (
 type SandboxMediatedToolOutput =
   | { toolId: "bash"; output: ReadonlyRecord }
   | { toolId: "run_skill_script"; output: RunSkillScriptToolOutput }
-  | { toolId: "read_file"; output: ReadFileToolSuccessOutput }
-  | { toolId: "edit_file"; output: EditFileToolSuccessOutput };
+  | { toolId: "read_file"; output: ReadFileToolSuccessOutput };
 
 /**
  * `output` tagged with its tool when what it shows the model came through the
@@ -2563,9 +2620,6 @@ const sandboxMediatedToolOutput = (
     return { toolId, output };
   }
   if (toolId === "read_file" && isReadFileToolSuccessOutput(output)) {
-    return { toolId, output };
-  }
-  if (toolId === "edit_file" && isEditFileToolSuccessOutput(output)) {
     return { toolId, output };
   }
   return undefined;
@@ -2595,21 +2649,6 @@ const redactReadFileStatusObservationError = (
     message: REDACTED_READ_FILE_ERROR_MESSAGE,
     path: REDACTED_READ_FILE_ERROR_PATH,
     detail: REDACTED_READ_FILE_ERROR_DETAIL,
-  },
-});
-
-const redactEditFileStatusObservationError = (
-  resultRef: ToolResultRef,
-): unknown => ({
-  outputId: resultRef.outputId,
-  path: REDACTED_EDIT_FILE_ERROR_PATH,
-  ok: false,
-  error: {
-    type: "cf-harness.structured-file-tool-error",
-    code: "unknown",
-    message: REDACTED_EDIT_FILE_ERROR_MESSAGE,
-    path: REDACTED_EDIT_FILE_ERROR_PATH,
-    detail: REDACTED_EDIT_FILE_ERROR_DETAIL,
   },
 });
 
@@ -2831,14 +2870,15 @@ const summarizeExitCodeObservation = (
   }
 };
 
+/**
+ * What the model is told of `result`. Its diagnostics stay on the tool-output
+ * artifact: they describe the whole call, a withheld exit status included.
+ */
 const summarizeCfcSandboxResult = (result: CfcSandboxResult) => ({
   version: result.version,
   stdout: summarizeStreamObservation(result.stdout),
   stderr: summarizeStreamObservation(result.stderr),
   exitCode: summarizeExitCodeObservation(result.exitCode),
-  ...(result.diagnostics !== undefined
-    ? { diagnostics: result.diagnostics }
-    : {}),
 });
 
 const modelContextObservationForStream = (
@@ -3118,46 +3158,6 @@ const renderMediatedReadFileOutput = (
         "observation-denied",
         resultRef,
         deniedObservationPointers("read_file", cfcResult),
-      ),
-    ),
-  };
-};
-
-const renderMediatedEditFileOutput = (
-  output: EditFileToolSuccessOutput,
-  cfcResult: CfcSandboxResult,
-  resultRef: ToolResultRef,
-  toolCallId: string,
-): ModelFacingToolOutputResult => {
-  const renderedDiff = renderStreamObservation(cfcResult.stdout, resultRef);
-  const observation = modelContextObservationForStream(
-    cfcResult.stdout,
-    resultRef,
-    toolCallId,
-  );
-  const publicOutput = stripInternalToolFields(output);
-  return {
-    output: {
-      ...publicOutput,
-      diff: renderedDiff,
-      cfc: summarizeCfcSandboxResult(cfcResult),
-    },
-    ...(observation !== undefined
-      ? { cfcModelContextObservations: [observation] }
-      : {}),
-    omissionRules: omissionRules(
-      createHarnessTranscriptOmissionRuleRecord(
-        "model-context-truncation",
-        resultRef,
-        modelContextTruncationPointers([{
-          observation: cfcResult.stdout,
-          jsonPointer: "/diff",
-        }]),
-      ),
-      createHarnessTranscriptOmissionRuleRecord(
-        "observation-denied",
-        resultRef,
-        deniedObservationPointers("edit_file", cfcResult),
       ),
     ),
   };
@@ -5822,6 +5822,7 @@ export class CfHarnessPromptLoop {
     const facingObservations = [
       ...(facing.cfcModelContextObservations ?? []),
       ...(result.cfcModelContextObservations ?? []),
+      ...outcomeObservations(result.output, result.resultRef, toolCall.id),
     ];
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
     // The main agent of a run with browser sessions observes no text a page
@@ -5950,7 +5951,47 @@ export class CfHarnessPromptLoop {
     const writePolicyEvent = recordPolicyEvent ??
       ((event) => this.engine.recordPolicyEvent(event));
     const mode = this.engine.getRunState().cfcEnforcementMode;
-    const cfcResult = cfcResultFromOutput(output);
+    const fabricSession = this.engine.config.fabricSession;
+    if (
+      sandboxedOutcomeOf(toolId, output)?.rawOutcome === true &&
+      unclearedObservationDisposition(mode) === "expose-with-warning"
+    ) {
+      await writePolicyEvent({
+        severity: "warning",
+        mode,
+        toolId,
+        toolCallId,
+        detail:
+          `${toolId} output did not include trusted CFC mediation metadata; raw output was exposed because CFC is in observe mode`,
+      });
+    }
+    const withheldDetail = withheldOutcomeDetail(toolId, output);
+    if (withheldDetail !== undefined) {
+      // A tool that could not learn whether its sandboxed step succeeded
+      // says so through the typed denial, never as a failure.
+      const denial = makeObservationDenied("not-observable", {
+        detail: withheldDetail,
+        handle: createOutputHandle(resultRef, "output"),
+      });
+      await writePolicyEvent({
+        severity: "denied",
+        mode,
+        toolId,
+        toolCallId,
+        detail: withheldDetail,
+        observationDenied: denial,
+      });
+      return {
+        output: denial,
+        omissionRules: omissionRules(
+          createHarnessTranscriptOmissionRuleRecord(
+            "observation-denied",
+            resultRef,
+            [""],
+          ),
+        ),
+      };
+    }
     if (toolId === "browser") {
       // What a host shows is the web's: text and pixels a page wrote, which
       // may carry instructions. It enters the model's context under the
@@ -6065,45 +6106,6 @@ export class CfHarnessPromptLoop {
         ),
       };
     }
-    if (toolId === "edit_file" && isStructuredFileToolErrorOutput(output)) {
-      const disposition = unclearedObservationDisposition(mode);
-      if (disposition !== "deny") {
-        if (disposition === "expose-with-warning") {
-          await writePolicyEvent({
-            severity: "warning",
-            mode,
-            toolId,
-            toolCallId,
-            detail:
-              `${EDIT_FILE_STATUS_OBSERVATION_DETAIL}; raw error was exposed because CFC is in observe mode`,
-          });
-        }
-        return { output: stripInternalToolFields(output) };
-      }
-      const denial = makeObservationDenied("not-observable", {
-        detail: EDIT_FILE_STATUS_OBSERVATION_DETAIL,
-        handle: createOutputHandle(resultRef, "error"),
-      });
-      await writePolicyEvent({
-        severity: "denied",
-        mode,
-        toolId,
-        toolCallId,
-        detail:
-          `${EDIT_FILE_STATUS_OBSERVATION_DETAIL}; raw error details were redacted`,
-        observationDenied: denial,
-      });
-      return {
-        output: redactEditFileStatusObservationError(resultRef),
-        omissionRules: omissionRules(
-          createHarnessTranscriptOmissionRuleRecord(
-            "observation-denied",
-            resultRef,
-            ["/path", "/error"],
-          ),
-        ),
-      };
-    }
     if (toolId === "web_fetch") {
       // SPEC-PENDING https://github.com/commonfabric/specs/pull/120
       // Whatever a fetch returns enters the model's context under the
@@ -6111,7 +6113,6 @@ export class CfHarnessPromptLoop {
       // read ceiling and observation policy admit them.
       const fetched = output as WebFetchToolOutput;
       const label = webFetchCaveatLabel(webFetchOutputUrls(fetched));
-      const fabricSession = this.engine.config.fabricSession;
       if (
         !cfcObservationFitsBound(
           label.confidentiality ?? [],
@@ -6145,7 +6146,7 @@ export class CfHarnessPromptLoop {
         };
       }
       return {
-        output: toModelFacingWebFetchOutput(fetched),
+        output: stripInternalToolFields(toModelFacingWebFetchOutput(fetched)),
         cfcModelContextObservations: [{
           toolCallId,
           toolId,
@@ -6448,6 +6449,14 @@ export class CfHarnessPromptLoop {
         ),
       };
     }
+    // The sandbox reports each channel under its label; what this run may
+    // observe of it is a fit against this run's own bound.
+    const sandboxResult = cfcResultFromOutput(output);
+    const cfcResult = sandboxResult && disposeCfcSandboxResult(
+      sandboxResult,
+      fabricSession?.cfcReadMaxConfidentiality,
+      fabricSession,
+    );
     if (cfcResult === undefined) {
       const detail =
         `${toolId} output did not include trusted CFC mediation metadata`;
@@ -6524,13 +6533,6 @@ export class CfHarnessPromptLoop {
         );
       case "read_file":
         return renderMediatedReadFileOutput(
-          mediated.output,
-          cfcResult,
-          resultRef,
-          toolCallId,
-        );
-      case "edit_file":
-        return renderMediatedEditFileOutput(
           mediated.output,
           cfcResult,
           resultRef,

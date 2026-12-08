@@ -543,6 +543,53 @@ test("bash tool updates currentDir in enforce mode from observed CFC stdout", as
   assertEquals(output.stdout, `raw public\n${cwdMarker}/workspace/repo`);
 });
 
+test("bash tool takes currentDir in enforce mode only from stdout whose label fits the read ceiling", async () => {
+  const caveat = {
+    type: CFC_ATOM_TYPE.Caveat,
+    kind: CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+    source: { type: CFC_ATOM_TYPE.Resource, class: "WebPage" },
+  };
+  const cwdAfter = async (
+    ceiling: string[],
+    label: CfcSandboxResult["stdout"]["label"] = {
+      confidentiality: ["public"],
+    },
+    cfcReadCaveatKinds: string[] = [],
+  ) => {
+    const outputId = createToolOutputId("run-1", "bash", 1);
+    const cwdMarker = `__CF_HARNESS_CWD__${outputId}__`;
+    const context = Object.assign(
+      createContext(
+        new FakeSandboxRuntime([{
+          stdout: `${cwdMarker}/workspace/repo`,
+          stderr: "",
+          exitCode: 0,
+          cfcResult: observedCfcResult(`${cwdMarker}/workspace/repo`, {
+            stdoutLabel: label,
+          }),
+        }]),
+        "/workspace",
+        new FakeProcessRunner(),
+        "enforce-explicit",
+      ),
+      { cfcReadMaxConfidentiality: ceiling, cfcReadCaveatKinds },
+    );
+    const output = await bashTool.invoke(context, { command: "cd repo" });
+    assertEquals(context.currentDir, output.cwd);
+    return output.cwd;
+  };
+
+  assertEquals(await cwdAfter(["public"]), "/workspace/repo");
+  assertEquals(await cwdAfter(["other"]), "/workspace");
+  // The run's observation policy admits a caveat of a kind it lists.
+  const caveated = { confidentiality: [caveat] };
+  assertEquals(
+    await cwdAfter(["other"], caveated, [caveat.kind]),
+    "/workspace/repo",
+  );
+  assertEquals(await cwdAfter(["other"], caveated), "/workspace");
+});
+
 const BROWSER_LEASE = {
   type: "cf-harness.chat.browser-access-lease",
   leaseId: "lease-1",
@@ -2332,6 +2379,7 @@ test("edit_file applies exact replacements and returns a unified diff", async ()
   assertEquals(output, {
     outputId: "run-1:edit_file:1",
     path: "/workspace/notes/log.txt",
+    rawOutcome: true,
     editsApplied: 1,
     replacements: 1,
     oldDigest: await digestText(original),
@@ -2422,15 +2470,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
     throw new Error("expected successful edit_file output");
   }
   assertEquals(output.outputId, "run-1:edit_file:1");
-  assertEquals(output.cfcResult?.stdout.label, {
-    confidentiality: ["did:key:file-secret", "did:key:verified-file"],
-  });
-  assertEquals(output.cfcResult?.stdout.policy, "observed");
-  if (output.cfcResult?.stdout.policy !== "observed") {
-    throw new Error("expected observed CFC stdout");
-  }
+  expect(output.outcomeLabel?.confidentiality).toEqual(
+    expect.arrayContaining(["did:key:file-secret", "did:key:verified-file"]),
+  );
   assertEquals(
-    output.cfcResult.stdout.segments.map((segment) => segment.text).join(""),
+    output.diff,
     [
       "--- /workspace/notes/secret.txt",
       "+++ /workspace/notes/secret.txt",
@@ -2452,36 +2496,11 @@ test("edit_file labels write stdin with internal read CFC labels", async () => {
         },
         {
           path: ["stdin"],
-          label: { confidentiality: ["did:key:file-secret"] },
+          label: { confidentiality: ["did:key:file-secret", "public"] },
         },
       ],
     },
   );
-});
-
-test("edit_file omits CFC result when either internal read is unmediated", async () => {
-  const original = "alpha\nbeta\n";
-  const edited = "alpha\nBETA\n";
-  const sandbox = new FakeSandboxRuntime([
-    { stdout: original, stderr: "", exitCode: 0 },
-    { stdout: "", stderr: "", exitCode: 0 },
-    {
-      stdout: edited,
-      stderr: "",
-      exitCode: 0,
-      cfcResult: observedCfcResult(edited),
-    },
-  ]);
-
-  const output = await editFileTool.invoke(createContext(sandbox), {
-    path: "notes/secret.txt",
-    edits: [{ oldText: "beta\n", newText: "BETA\n" }],
-  });
-
-  if ("ok" in output) {
-    throw new Error("expected successful edit_file output");
-  }
-  assertEquals("cfcResult" in output, false);
 });
 
 test("edit_file returns separate hunks for distant edits", async () => {
@@ -2632,6 +2651,7 @@ test("write_file tool supports append mode and passes content over stdin", async
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     mode: "append",
+    rawOutcome: true,
   });
   assertEquals(stripCfcInvocationContexts(sandbox.calls)[0], {
     type: "runShell",
@@ -2792,6 +2812,7 @@ test("write_file tool returns a recoverable permission_denied result", async () 
     outputId: "run-1:write_file:1",
     path: "/workspace/notes/log.txt",
     ok: false,
+    rawOutcome: true,
     error: {
       type: "cf-harness.structured-file-tool-error",
       code: "permission_denied",
@@ -2999,7 +3020,7 @@ test("view_image tool shows a frame whose caveat only the run's observation poli
   ]);
   expect(withheld).toMatchObject({
     ok: false,
-    error: { code: "permission_denied" },
+    error: { code: "withheld" },
   });
 });
 

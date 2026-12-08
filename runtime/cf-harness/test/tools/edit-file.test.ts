@@ -1,11 +1,5 @@
 import { expect } from "@std/expect";
 
-import type {
-  CfcSandboxDiagnostic,
-  CfcSandboxExitCodeObservation,
-  CfcSandboxResult,
-  CfcStreamObservation,
-} from "@commonfabric/runner/cfc";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -17,20 +11,14 @@ import {
 } from "../../src/tools/edit-file.ts";
 import type { StructuredFileToolErrorOutput } from "../../src/tools/file-errors.ts";
 import type { SandboxCommandResult } from "../../src/sandbox/types.ts";
+import { WITHHELD_EXIT_STATUS_DETAIL } from "../../src/tools/sandbox-exit-status.ts";
+import { mediatedResult } from "../support/mediated-result.ts";
 import {
   createToolsSmallContext,
   ScriptedSandbox,
 } from "../support/tools-small-context.ts";
 
-const PUBLIC = { confidentiality: ["public"] };
-const SECRET = { confidentiality: ["secret"] };
-
-const ok = (stdout: string, cfcResult?: CfcSandboxResult) => ({
-  stdout,
-  stderr: "",
-  exitCode: 0,
-  ...(cfcResult !== undefined ? { cfcResult } : {}),
-});
+const ok = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 
 const sha256 = async (text: string): Promise<string> => {
   const digest = await crypto.subtle.digest(
@@ -65,10 +53,9 @@ const successfulEdit = async (
   oldContent: string,
   newContent: string,
   edits: EditFileTextEdit[],
-  cfc: { read?: CfcSandboxResult; verify?: CfcSandboxResult } = {},
 ): Promise<EditFileToolSuccessOutput> => {
   const { output } = await runEdit(
-    [ok(oldContent, cfc.read), ok(""), ok(newContent, cfc.verify)],
+    [ok(oldContent), ok(""), ok(newContent)],
     edits,
   );
   if (!isEditFileToolSuccessOutput(output)) {
@@ -87,37 +74,6 @@ const expectFileError = (
   }
   return output.error;
 };
-
-const cfcResult = (
-  stdout: CfcStreamObservation,
-  options: {
-    exitCode?: CfcSandboxExitCodeObservation;
-    diagnostics?: CfcSandboxDiagnostic[];
-  } = {},
-): CfcSandboxResult => ({
-  version: 1,
-  stdout,
-  stderr: {
-    channel: "stderr",
-    policy: "observed",
-    label: PUBLIC,
-    segments: [],
-  },
-  exitCode: options.exitCode ?? { policy: "observed", label: PUBLIC, value: 0 },
-  ...(options.diagnostics !== undefined
-    ? { diagnostics: options.diagnostics }
-    : {}),
-});
-
-const observedStdout = (
-  text: string,
-  label = PUBLIC,
-): CfcStreamObservation => ({
-  channel: "stdout",
-  policy: "observed",
-  label,
-  segments: [{ text, label }],
-});
 
 describe("edit-file", () => {
   describe("edit validation", () => {
@@ -338,152 +294,175 @@ describe("edit-file", () => {
     });
   });
 
-  describe("CFC result", () => {
+  describe("exit status", () => {
     const edit = [{ oldText: "a", newText: "b" }];
+    const READ = { confidentiality: ["read-secret"] };
+    const WRITE = { confidentiality: ["write-secret"] };
+    const VERIFY = { confidentiality: ["verify-secret"] };
+    const read = (label = READ) => mediatedResult(0, { label, stdout: "a\n" });
+    const written = (label = WRITE) => mediatedResult(0, { label });
+    const verified = (label = VERIFY) =>
+      mediatedResult(0, { label, stdout: "b\n" });
 
-    it("returns an observed diff carrying the labels of both reads", async () => {
-      const output = await successfulEdit("a\n", "b\n", edit, {
-        read: cfcResult(observedStdout("a\n", SECRET)),
-        verify: cfcResult(observedStdout("b\n")),
-      });
-      expect(output.cfcResult?.stdout).toMatchObject({
-        policy: "observed",
-        segments: [{ text: output.diff }],
-      });
-      expect(output.cfcResult?.stdout.label.confidentiality).toEqual(
-        expect.arrayContaining(["secret"]),
-      );
-      expect(output.cfcResult?.exitCode).toMatchObject({
-        policy: "observed",
-        value: 0,
-      });
-      expect(output.cfcResult?.diagnostics).toBeUndefined();
-    });
-
-    // Distinct atoms for each read, so that a label holding both shows the
-    // two were joined. Neither is the `public` atom the stderr and exit status
-    // carry.
-    const READ_SECRET = { confidentiality: ["read-secret"] };
-    const VERIFY_SECRET = { confidentiality: ["verify-secret"] };
-
-    it("returns a denied diff labeled with both reads when either read was denied", async () => {
+    it("withholds the outcome at the first step whose exit status the sandbox did not release, running no later step", async () => {
+      const unreleased = mediatedResult(0, { stdout: "a\n", released: false });
       for (
-        const cfc of [
-          {
-            read: cfcResult({
-              channel: "stdout",
-              policy: "denied",
-              label: READ_SECRET,
-            }),
-            verify: cfcResult(observedStdout("b\n", VERIFY_SECRET)),
-          },
-          {
-            read: cfcResult(observedStdout("a\n", READ_SECRET)),
-            verify: cfcResult({
-              channel: "stdout",
-              policy: "denied",
-              label: VERIFY_SECRET,
-            }),
-          },
-        ]
+        const [results, detail] of [
+          [[unreleased], WITHHELD_EXIT_STATUS_DETAIL],
+          [
+            [read(), unreleased],
+            "The sandbox did not release whether the edit was written.",
+          ],
+          [
+            [read(), written(), unreleased],
+            "The edit was written; the sandbox did not release whether reading it back succeeded.",
+          ],
+        ] as const
       ) {
-        const output = await successfulEdit("a\n", "b\n", edit, cfc);
-        expect(output.cfcResult?.stdout).toMatchObject({
-          policy: "denied",
-          reason:
-            "edit_file diff includes content that was not released by CFC policy",
+        const { output, sandbox } = await runEdit([...results], edit);
+        expect(expectFileError(output)).toMatchObject({
+          code: "withheld",
+          detail,
         });
-        const confidentiality = output.cfcResult?.stdout.label.confidentiality;
-        expect(confidentiality).toEqual(
-          expect.arrayContaining(["read-secret", "verify-secret"]),
-        );
-        expect(confidentiality).not.toContain("public");
+        expect(sandbox.shellRequests).toHaveLength(results.length);
       }
     });
 
-    it("returns an opaque diff labeled with both reads when either read was opaque", async () => {
+    it("reports a failed read whose output the sandbox did not release", async () => {
+      const { output } = await runEdit([
+        mediatedResult(10, {
+          label: READ,
+          stderr: "file not found: /workspace/notes.txt",
+          stdoutReleased: false,
+        }),
+      ], edit);
+
+      expect(output).toMatchObject({
+        error: { code: "file_not_found", exitCode: 10 },
+        outcomeLabel: READ,
+      });
+    });
+
+    it("withholds the outcome where the sandbox did not release what a read printed, running no later step", async () => {
+      const unprinted = (text: string) =>
+        mediatedResult(0, { stdout: text, stdoutReleased: false });
       for (
-        const cfc of [
-          {
-            read: cfcResult({
-              channel: "stdout",
-              policy: "opaque",
-              label: READ_SECRET,
-              byteLength: 2,
-            }),
-            verify: cfcResult({
-              channel: "stdout",
-              policy: "opaque",
-              label: VERIFY_SECRET,
-              byteLength: 3,
-            }),
-          },
-          {
-            read: cfcResult(observedStdout("a\n", READ_SECRET)),
-            verify: cfcResult({
-              channel: "stdout",
-              policy: "opaque",
-              label: VERIFY_SECRET,
-            }),
-          },
-        ]
+        const [results, steps] of [
+          [[unprinted("a\n")], 1],
+          [[read(), written(), unprinted("b\n")], 3],
+        ] as const
       ) {
-        const output = await successfulEdit("a\n", "b\n", edit, cfc);
-        expect(output.cfcResult?.stdout.policy).toBe("opaque");
-        const confidentiality = output.cfcResult?.stdout.label.confidentiality;
-        expect(confidentiality).toEqual(
-          expect.arrayContaining(["read-secret", "verify-secret"]),
-        );
-        expect(confidentiality).not.toContain("public");
+        const { output, sandbox } = await runEdit([...results], edit);
+        expect(output).toMatchObject({ error: { code: "withheld" } });
+        expect(JSON.stringify(output)).not.toContain("sha256:");
+        expect(sandbox.shellRequests).toHaveLength(steps);
       }
     });
 
-    it("returns a denied or opaque exit status when either read's exit status was", async () => {
-      const denied = await successfulEdit("a\n", "b\n", edit, {
-        read: cfcResult(observedStdout("a\n"), {
-          exitCode: { policy: "denied", label: SECRET },
-        }),
-        verify: cfcResult(observedStdout("b\n")),
-      });
-      expect(denied.cfcResult?.exitCode).toMatchObject({
-        policy: "denied",
-        reason: "edit_file exit status was not released by CFC policy",
-      });
-
-      const opaque = await successfulEdit("a\n", "b\n", edit, {
-        read: cfcResult(observedStdout("a\n")),
-        verify: cfcResult(observedStdout("b\n"), {
-          exitCode: { policy: "opaque", label: SECRET },
-        }),
-      });
-      expect(opaque.cfcResult?.exitCode?.policy).toBe("opaque");
+    it("fails, under the read's label, where the sandbox released only the start of a read, running no later step", async () => {
+      for (
+        const [results, detail] of [
+          [
+            [mediatedResult(0, {
+              label: READ,
+              stdout: "a\n",
+              stdoutTruncated: true,
+            })],
+            "The sandbox released only part of the file.",
+          ],
+          [
+            [
+              read(),
+              written(),
+              mediatedResult(0, {
+                label: VERIFY,
+                stdout: "b\n",
+                stdoutTruncated: true,
+              }),
+            ],
+            "The edit was written; the sandbox released only part of the file to verify it.",
+          ],
+        ] as const
+      ) {
+        const { output, sandbox } = await runEdit([...results], edit);
+        expect(output).toMatchObject({ error: { code: "unknown", detail } });
+        expect(output).toHaveProperty("outcomeLabel.confidentiality");
+        expect(sandbox.shellRequests).toHaveLength(results.length);
+      }
     });
 
-    it("returns the diagnostics of both reads in order", async () => {
-      const diagnostic = (code: string): CfcSandboxDiagnostic => ({
-        level: "warning",
-        code,
-        message: code,
-      });
-      const output = await successfulEdit("a\n", "b\n", edit, {
-        read: cfcResult(observedStdout("a\n"), {
-          diagnostics: [diagnostic("read")],
-        }),
-        verify: cfcResult(observedStdout("b\n")),
-      });
-      expect(output.cfcResult?.diagnostics?.map((entry) => entry.code))
-        .toEqual(["read"]);
+    it("reports a step the sandbox saw end without an exit status as a failure", async () => {
+      const { output } = await runEdit([
+        read(),
+        mediatedResult(null, { label: WRITE }),
+      ], edit);
 
-      const both = await successfulEdit("a\n", "b\n", edit, {
-        read: cfcResult(observedStdout("a\n"), {
-          diagnostics: [diagnostic("read")],
-        }),
-        verify: cfcResult(observedStdout("b\n"), {
-          diagnostics: [diagnostic("verify")],
-        }),
+      expect(output).toMatchObject({
+        error: {
+          code: "unknown",
+          detail: "shell ended without an exit status",
+        },
+        outcomeLabel: { confidentiality: ["read-secret", "write-secret"] },
       });
-      expect(both.cfcResult?.diagnostics?.map((entry) => entry.code))
-        .toEqual(["read", "verify"]);
+    });
+
+    it("labels a success with every step's exit status and what the reads printed", async () => {
+      const printed = { confidentiality: ["printed-secret"] };
+      const { output } = await runEdit([
+        mediatedResult(0, { label: READ, stdout: "a\n", stdoutLabel: printed }),
+        written(),
+        verified(),
+      ], edit);
+      if (!isEditFileToolSuccessOutput(output)) {
+        throw new Error(`expected a successful edit, got ${output.error.code}`);
+      }
+
+      expect(output.outcomeLabel?.confidentiality).toEqual([
+        "read-secret",
+        "printed-secret",
+        "write-secret",
+        "verify-secret",
+      ]);
+    });
+
+    it("labels a failure with the exit statuses of the steps that ran, and no later one", async () => {
+      const { output } = await runEdit([
+        read(),
+        mediatedResult(13, { label: WRITE, stderr: "Permission denied" }),
+        verified(),
+      ], edit);
+
+      expect(output).toMatchObject({
+        error: { code: "permission_denied", exitCode: 13 },
+        outcomeLabel: { confidentiality: ["read-secret", "write-secret"] },
+      });
+    });
+
+    it("labels an edit conflict with the content it depends on", async () => {
+      const CONTENT = { confidentiality: ["content-secret"] };
+      const contentRead = (text: string) =>
+        mediatedResult(0, { stdout: text, stdoutLabel: CONTENT });
+
+      const missing = await runEdit([contentRead("z\n")], edit);
+      expect(missing.output).toMatchObject({
+        error: { code: "edit_conflict" },
+        outcomeLabel: CONTENT,
+      });
+
+      const overwritten = await runEdit(
+        [read(), written(), contentRead("someone else\n")],
+        edit,
+      );
+      expect(overwritten.output).toMatchObject({
+        error: { code: "edit_conflict" },
+        outcomeLabel: {
+          confidentiality: [
+            "read-secret",
+            "write-secret",
+            "content-secret",
+          ],
+        },
+      });
     });
   });
 });

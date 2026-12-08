@@ -670,8 +670,8 @@
     // The state of this repository the map describes. Bump both when the
     // map is re-verified; the stamp is drawn in the canvas's top-left corner.
     const SNAPSHOT = {
-      date: "2026-12-03",
-      sha: "6313793386",
+      date: "2026-12-07",
+      sha: "da13ce2303",
     };
     const W = 2760, H = 1840;
     const bands = [
@@ -2146,7 +2146,7 @@
       },
       g_obs: {
         body:
-          `<p>Where CFC is wired, sandbox output crosses back with a trusted result that marks it <code>observed</code>, <code>opaque</code> or <code>denied</code> from runsc's xattr taint. The result arrives on a descriptor the driver opens for the call, and a result whose structured label is empty beside a non-blank label string that is not runsc's spelling of the empty label is withheld. The harness renders the verdict and never decides.</p><p>The pattern preview buffers each complete reply before sampling the identified guest through the native state channel. Only a tracked, public lifetime observation for that guest permits release. The enforcing author sandbox transfers the requested screenshots and receipt.</p>`,
+          `<p>Where CFC is wired, sandbox output crosses back with a trusted result that gives stdout, stderr and the exit status the label of runsc's final xattr taint. The result arrives on a descriptor the driver opens for the call. A taint whose label the harness cannot read, or whose label string disagrees with it, is withheld, and a taint not in runsc's shape at all is denied. The harness decides what the run sees by fit (<code>disposeCfcSandboxResult</code>, CFC §18.3): each channel reaches the model only where its label fits the run's read ceiling and observation policy, and its label then joins the run's model context. The outcome of <code>write_file</code>, <code>edit_file</code>, <code>view_image</code> and a <code>web_fetch</code> picture save is released on the same terms, and a withheld outcome is shown as a typed denial.</p><p>The pattern preview buffers each complete reply before sampling the identified guest through the native state channel. Only a tracked, public lifetime observation for that guest permits release. The enforcing author sandbox transfers the requested screenshots and receipt.</p>`,
         why:
           "The sandbox's taint store and the runner's label store are two different systems that do not yet speak.",
         close: [
@@ -2280,7 +2280,7 @@
         plan:
           "Real CFC-result evidence for every exposed observation so the product adapters leave observe mode (deviation 2), and one label vocabulary across runsc taint and runner labels.",
         body:
-          `<p>A value written into the workspace mount is a file. Files carry runsc taint, not fabric labels, and the two stores do not talk. <b>What holds:</b> the write floor and the direct-command authority ladder on <code>write_file</code>; the trusted result's opaque/denied verdicts on reads.</p>`,
+          `<p>A value written into the workspace mount is a file. Files carry runsc taint, not fabric labels, and the two stores do not talk. <b>What holds:</b> the write floor and the direct-command authority ladder on <code>write_file</code>; the trusted result's opaque/denied verdicts on reads, and on whether a write succeeded.</p>`,
         where: ["docker", "mount", "g_obs"],
       },
       t6: {

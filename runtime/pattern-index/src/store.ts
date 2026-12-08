@@ -27,13 +27,14 @@ import {
   toUnpaddedBase64url,
 } from "@commonfabric/bytes/base64url";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { isPatternIndexRole, type PatternIndexRole } from "./roles.ts";
 
 /** What the store records about the person's membership on one index. */
 export interface IndexMembershipRecord {
   /** The member's pseudonym on the index. */
   handle: string;
 
-  role: "admin" | "user";
+  role: PatternIndexRole;
 
   /** The root key's DID: the key the invite was redeemed with. */
   root: DIDKey;
@@ -418,7 +419,7 @@ export class PatternIndexStore {
     if (
       !isObjectNotArray(parsed) || parsed.format !== MEMBERSHIP_FORMAT ||
       typeof parsed.handle !== "string" ||
-      (parsed.role !== "admin" && parsed.role !== "user") ||
+      !isPatternIndexRole(parsed.role) ||
       typeof parsed.root !== "string" || !isCanonicalEd25519DID(parsed.root) ||
       !isObjectNotArray(parsed.chains)
     ) {

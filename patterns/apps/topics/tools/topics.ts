@@ -73,8 +73,8 @@ import {
 /** The board this client addresses unless the environment names another. */
 const DEFAULT_BOARD = {
   apiUrl: "https://estuary.saga-castor.ts.net",
-  space: "did:key:z6MknaHtzD7bZjEfbF4nAbzQBQcERadRVt91eYRtyjaTKbYK",
-  board: "of:fid1:rMKK3pYbF5IWa7KQL5oe-nd7WyFceQhXjOl2lyWwPVo",
+  space: "did:key:z6Mkky5eGsGLSjX6Pjc6hnX9yHsisYupwLX4Gh98KoaMKptK",
+  board: "of:fid1:_J-gfw4TTpzgbtQPhQLPqmKAiVqbyuQ2Gl93CwaM9gE",
 };
 
 /** The checkout's `cf` launcher, which writes run. */
