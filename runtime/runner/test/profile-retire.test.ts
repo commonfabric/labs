@@ -242,7 +242,7 @@ describe("profile-retire", () => {
       {
         value: { name: "Unreadable" },
         cfc: {
-          version: 3,
+          version: 4,
           schemaHash: SEED_ENVELOPE_SCHEMA_HASH,
           labelMap: { version: 1, entries: [] },
         },
