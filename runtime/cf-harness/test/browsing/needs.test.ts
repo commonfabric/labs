@@ -104,6 +104,23 @@ describe("parseNeed()", () => {
       .toContain("schema: every string states a maxLength");
   });
 
+  it("refuses a whole date for a need at the level of a month or a year, which code reduces to less", () => {
+    const date = { type: "string", format: "date" };
+    expect(parseNeed({ ...OFFICE, level: "month", schema: date }).error)
+      .toContain("YYYY-MM");
+    expect(parseNeed({ ...OFFICE, level: "the year", schema: date }).error)
+      .toContain("four digits");
+    expect(parseNeed({ ...OFFICE, level: "the day", schema: date }).error)
+      .toBeUndefined();
+    expect(
+      parseNeed({
+        ...OFFICE,
+        level: "month",
+        schema: { type: "string", maxLength: 7, pattern: "^\\d{4}-\\d{2}$" },
+      }).error,
+    ).toBeUndefined();
+  });
+
   it("keeps of a schema what code checks, and no annotation", () => {
     expect(
       parseNeed({
@@ -266,6 +283,10 @@ describe("parseNeedSchema()", () => {
     expect(
       parseNeedSchema({ type: "string", maxLength: 5, pattern: "(" }).error,
     ).toContain("pattern");
+    expect(
+      parseNeedSchema({ type: "string", maxLength: 100, pattern: "^(a+)+$" })
+        .error,
+    ).toContain("no group");
     expect(parseNeedSchema({ enum: [1, 2] }).error).toBeDefined();
     expect(parseNeedSchema({ type: "null" }).error).toBeDefined();
   });
@@ -327,6 +348,17 @@ describe("validateNeedValue()", () => {
       "property from",
     );
     expect(validateNeedValue(trip, "2027-01-31").error).toBeDefined();
+  });
+
+  it("keeps a property whatever its name, and requires it", () => {
+    const named = schemaOf(JSON.parse(
+      '{"type":"object","properties":{"__proto__":{"type":"boolean"}},"required":["__proto__"],"additionalProperties":false}',
+    ));
+    expect(validateNeedValue(named, {}).error).toContain("__proto__");
+    const checked = validateNeedValue(named, JSON.parse('{"__proto__":true}'));
+    expect(JSON.stringify(checked.value)).toBe('{"__proto__":true}');
+    expect(validateNeedValue(named, JSON.parse('{"__proto__":"yes"}')).error)
+      .toBeDefined();
     const dates = schemaOf({
       type: "array",
       items: { type: "string", format: "date" },
@@ -462,7 +494,6 @@ describe("releaseNeedToTask()", () => {
     );
     return {
       need: OFFICE,
-      schema: schemaOf(POSTAL_CODE),
       value,
       generalized: evidence,
       confidentiality: [OWNER],
@@ -516,6 +547,20 @@ describe("releaseNeedToTask()", () => {
     expect(released?.integrity.at(-1)).toEqual(consented);
   });
 
+  it("takes an assessment as a basis only for the need it judged, under the consent it judged it against", () => {
+    const precise = { ...OFFICE, level: "street address" };
+    expect(
+      releaseNeedToTask(release({
+        basis: needConsented(precise, "intent-1", "run-checker"),
+      })),
+    ).toBeUndefined();
+    expect(
+      releaseNeedToTask(release({
+        basis: needConsented(OFFICE, "intent-0", "run-checker"),
+      })),
+    ).toBeUndefined();
+  });
+
   it("releases nothing without a basis", () => {
     expect(releaseNeedToTask(release({ basis: undefined }))).toBeUndefined();
   });
@@ -525,6 +570,9 @@ describe("releaseNeedToTask()", () => {
       .toBeDefined();
     expect(releaseNeedToTask(release({ released: MAX_TASK_RELEASES })))
       .toBeUndefined();
+    for (const released of [NaN, -1, 0.5]) {
+      expect(releaseNeedToTask(release({ released }))).toBeUndefined();
+    }
   });
 
   it("releases nothing that does not validate against the need's schema", () => {
@@ -590,7 +638,6 @@ describe("releaseNeedToSite()", () => {
   );
   const release = {
     need: NUMBER,
-    schema: schemaOf(NUMBER.schema),
     value,
     generalized: evidence,
     confidentiality: [OWNER, CONNECTOR_CAVEAT] as CfcConfClause[],
