@@ -704,9 +704,10 @@ release functions; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
 atom, which the section requires of the agent that reads what search returns;
-that agent holds only `answer`. The command host has no search of the person's
-own sources alone (§13.13.19.8), so the tool refuses a need whose search read a
-hit that is not the person's alone, and the refusal keeps that hit's clauses.
+that agent holds only `answer`. CFS searches only the person's own connector
+sources for a browsing run (§13.13.19.8). The tool does not rest on that: it
+refuses a need whose search answered with a hit that is not the person's alone,
+and the refusal keeps that hit's clauses.
 The count of releases to the task, the released values and their references are
 held in memory by the run's `BrowsingSessions`; a run resumed in a new process
 starts a new count, so the limit of eight holds for each process of a run and

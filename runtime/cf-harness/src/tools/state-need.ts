@@ -329,9 +329,10 @@ export const stateNeedTool: HarnessToolDefinition<
       await record("none");
       return none();
     }
-    // The command host has no search of the person's own sources alone, so a
-    // hit that is someone else's too is found here, and the answer keeps its
-    // clauses: no finder reads it, and nothing is released.
+    // The command host searches only the person's own sources for a browsing
+    // run. The harness does not rest on that: a hit that is someone else's
+    // too is refused here, and the answer keeps its clauses, so no finder
+    // reads it and nothing is released.
     if (personRelease(searched, person, alternative) === undefined) {
       return unsearched(
         "refused",

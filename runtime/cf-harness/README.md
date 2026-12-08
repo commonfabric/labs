@@ -4160,9 +4160,10 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
    did not complete, and `refused` when the command host refused it or had no
    source to search, when a hit has no label, and when a clause of the hits'
    joined label is neither a caveat nor one that holds the person's `User` atom.
-   The command host cannot search the person's own sources alone, so a hit that
-   is someone else's too is found only here, and its clauses stay on the error;
-   the main agent that reads it can then send nothing to a site.
+   CFS searches only the person's own connector sources for a browsing run
+   (`releasable_sources`). The tool checks each hit's label all the same: where
+   one is someone else's too, its clauses stay on the error, and the main agent
+   that reads it can then send nothing to a site.
 4. **The finder.** A subagent with the `finder` role, which holds only `answer`,
    reads the hits and answers `{ found, value? }` under the need's schema. Its
    ceiling admits the person's own data, and it reaches no site and no other
