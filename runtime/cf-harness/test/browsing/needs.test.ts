@@ -615,6 +615,18 @@ describe("releaseNeedToTask()", () => {
     ).toEqual([{ anyOf: [OWNER, OTHER, browserTaskAtom(TASK)] }]);
   });
 
+  it("releases nothing for a need that names where its value is, with from or at, and releases the same need without them", () => {
+    expect(releaseNeedToTask(release({ need: { ...OFFICE } }))).toBeDefined();
+    expect(
+      releaseNeedToTask(
+        release({ need: { ...OFFICE, at: { site: CLINIC } } }),
+      ),
+    ).toBeUndefined();
+    expect(
+      releaseNeedToTask(release({ need: { ...OFFICE, from: "ref-1" } })),
+    ).toBeUndefined();
+  });
+
   it("releases nothing to the task for a need that names a site", () => {
     expect(
       releaseNeedToTask(release({ need: { ...OFFICE, to: { site: CLINIC } } })),
@@ -664,6 +676,21 @@ describe("releaseNeedToSite()", () => {
         evidence,
       ],
     });
+  });
+
+  it("releases nothing to a site for a need that names where its value is, with from or at", () => {
+    expect(
+      releaseNeedToSite({
+        ...release,
+        need: { ...release.need, at: { site: CLINIC } },
+      }),
+    ).toBeUndefined();
+    expect(
+      releaseNeedToSite({
+        ...release,
+        need: { ...release.need, from: "ref-1" },
+      }),
+    ).toBeUndefined();
   });
 
   it("releases nothing for a need for the task, a value outside the schema, or a label that is not the person's to add to", () => {

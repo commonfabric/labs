@@ -693,13 +693,24 @@ the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
-`need-pattern.ts` in time linear in the string. The `state_need` tool
+`need-pattern.ts` in time linear in the string. Two parts are stricter than the
+section. `needBasisOf()` gives no basis to a context that holds any caveat,
+where the section exempts the caveats of text that R-prompt covers; such a need
+goes to the consent checker. Both release functions refuse a need that gives
+`from` or `at`, since the rules for a value the starter holds (BD33) and for one
+read at a site (BD36) are not built. The `state_need` tool
 (`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
 release functions; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
 atom, which the section requires of the agent that reads what search returns;
-that agent holds only `answer`. That admission carries no `SPEC-PENDING` marker
+that agent holds only `answer`. The command host has no search of the person's
+own sources alone (§13.13.19.8), so the tool refuses a need whose search read a
+hit that is not the person's alone, and the refusal keeps that hit's clauses.
+The count of releases to the task, the released values and their references are
+held in memory by the run's `BrowsingSessions`; a run resumed in a new process
+starts a new count, so the limit of eight holds for each process of a run and
+not across a resumption. That admission carries no `SPEC-PENDING` marker
 of its own, because the budget of forty markers is full; the markers named above
 are those of `needs.ts`. The tool admits more than the snapshot's pin at the
 strict default, with no default-off dial, so it does not satisfy step 4 above: a
