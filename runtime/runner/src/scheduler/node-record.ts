@@ -52,19 +52,12 @@ export interface SchedulerNode {
    * for a read it could not take as state: its output, absent or not, is what
    * it produced. */
   produced?: boolean;
-  /** Whether the latest run of this registration was withdrawn for reading a
-   * document still loading, and runs again once the loads settle. What the
-   * registration's output holds is then not known to be current, so the
+  /** Whether the latest run of this registration kept the result it already
+   * held because a document it read was still in transit
+   * (`IStorageTransaction.keptResultInTransit`). It runs again once the loads
+   * settle. Until then its output is not known to be current, so the
    * currency index is told the run is not clean. */
-  awaitsLoads?: boolean;
-  /** The keys (`entityKey()`) of the documents a run of this registration
-   * was withdrawn for while they loaded whose load then settled leaving the
-   * replica no basis for the document: a load that failed, or one from a
-   * space that refuses this replica. A read of such a document can ask for
-   * its load again, so the next run is not withdrawn for it, commits what it
-   * derives from the document's absence, and empties the list. A load that
-   * delivered its document, or confirmed it absent, is not listed. */
-  loadsSettledWithoutBasis?: Set<string>;
+  keptResultInTransit?: boolean;
   /** The latest sealed run that can still owe dependency-withdrawal recovery. */
   pendingWaveRun?: object;
 
@@ -350,8 +343,7 @@ export class NodeRegistry {
     record.registrationToken = {};
     delete record.hasCommittedResult;
     delete record.produced;
-    delete record.awaitsLoads;
-    delete record.loadsSettledWithoutBasis;
+    delete record.keptResultInTransit;
     delete record.gate.retryOwed;
     delete record.pendingWaveRun;
     record.adoptedViewIdentity = undefined;

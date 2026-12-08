@@ -1,10 +1,11 @@
 /**
- * A served computation that reads, through a link, a document whose load is
- * still in flight reads the schema's default, or nothing, in place of what
- * the document holds. Its run is withdrawn: it commits nothing, so the result
- * it holds stays as it is, and it runs again once the load settles, whether
- * the load delivers the document, finds it absent, or fails. A client's
- * computation is not withdrawn.
+ * A served computation that reads, through a link, a document still in
+ * transit to the serving replica derives the schema's default, or nothing,
+ * in place of what the document holds. When its output already holds a
+ * value, the run writes nothing, so the value stays, and it runs again once
+ * the load settles, whether the load delivers the document, finds it absent,
+ * or fails. A run whose output holds nothing yet commits what it derived, and
+ * so does a client's.
  */
 
 import { expect } from "@std/expect";
@@ -19,10 +20,11 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import { stub } from "@std/testing/mock";
+
 import { toMemorySpaceAddress } from "../src/link-utils.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
-import { internalVerifierRead } from "../src/storage/reactivity-log.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
 
@@ -34,35 +36,64 @@ const space = owner.did() as MemorySpace;
 const inputSpace = inputSigner.did() as MemorySpace;
 
 /**
- * A piece whose one computation is `body`, an expression over `holder`, a
- * document in the piece's space that links to others.
+ * A piece over `holder`, a document in the piece's space that links to
+ * others, whose computations are `lines`. Its result is `out`.
  */
-const patternOf = (body: string) =>
+const patternOf = (...lines: string[]) =>
   [
     "import { computed, pattern, Writable } from 'commonfabric';",
     "type Named = { name: string };",
-    "type Holder = Writable<{ target?: Named }>;",
+    "type Holder = Writable<{ target?: Named; prefix?: string }>;",
     "export default pattern<{ holder: Holder }, { out: string }>(",
     "  ({ holder }) => {",
-    `    const out = computed(() => ${body});`,
+    ...lines,
     "    return { out };",
     "  },",
     ");",
   ].join("\n");
 
-/** Names the document `holder` links to, or `none` where it reads nothing. */
-const NAME = "'out:' + (holder.get().target?.name ?? 'none')";
+/** Names the document `holder` links to, or `none` where it reads nothing,
+ * after `holder`'s prefix. */
+const NAME = patternOf(
+  "const out = computed(() => (holder.get().prefix ?? 'out') + ':' +",
+  "  (holder.get().target?.name ?? 'none'));",
+);
 
-/** Names the document `holder` links to, and throws where it reads nothing. */
-const THROWING = "'out:' + (holder.get().target?.name ?? " +
-  "(() => { throw new Error('no name'); })())";
+/** The same value as {@link NAME} without the prefix, derived in two steps:
+ * `out` reads what a first computation read of the document. */
+const DEPENDENT = patternOf(
+  "const name = computed(() => holder.get().target?.name);",
+  "const out = computed(() => 'out:' + (name ?? 'none'));",
+);
+
+/**
+ * A piece that makes, from what `holder` links to, a document whose content
+ * carries a confidentiality label, and renders it beside the label.
+ */
+const LABELED = [
+  "import { Cell, type Confidential, lift, pattern, UI, type VNode, Writable } from 'commonfabric';",
+  "const ATOM = { type: 'https://commonfabric.org/cfc/atom/Resource', class: 'SourceProvenance', subject: 'did:example:labeled' } as const;",
+  "type L = readonly [typeof ATOM];",
+  "type Holder = { target?: { name: string } };",
+  "const make = lift<{ id: string; holder: Holder }, Writable<Confidential<string, L>>>(",
+  "  (input) => Cell.for<Confidential<string, L>>(input.id).set(",
+  "    ('made:' + (input.holder?.target?.name ?? 'none')) as Confidential<string, L>));",
+  "function Card({ value, shown }: { value: Writable<string>; shown: string }) {",
+  "  return (<cf-card><cf-heading level={3}>Labeled Card</cf-heading>",
+  "    <div>{shown}</div><cf-cfc-label $value={value} /></cf-card>);",
+  "}",
+  "export default pattern<{ holder: Holder }, { [UI]: VNode }>(({ holder }) => {",
+  "  const made = make({ id: 'labeled-doc', holder });",
+  "  const value: Writable<string> = made as never;",
+  "  return { [UI]: (<div>{Card({ value, shown: 'content' })}</div>) };",
+  "});",
+].join("\n");
 
 describe("served-run-loading-read", () => {
   let server: MemoryV2Server.Server;
   let opened: { runtime: Runtime; storage: EmulatedStorageManager }[];
   let inputSpaceHeld: PromiseWithResolvers<void> | undefined;
   let inputSpaceFails: boolean;
-  let errors: unknown[];
 
   /**
    * A runtime of its own over the shared server, acting as `owner`: one that
@@ -77,21 +108,18 @@ describe("served-run-loading-read", () => {
       apiUrl: new URL(import.meta.url),
       storageManager: storage,
       servingPosture: serving,
-      errorHandlers: [(error) => errors.push(error)],
     });
     runtime.scheduler.setActionRunTraceEnabled(true);
     opened.push({ runtime, storage });
     return runtime;
   };
 
-  beforeEach(() => {
-    opened = [];
-    errors = [];
-    inputSpaceHeld = undefined;
-    inputSpaceFails = false;
-    server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
-    // A session on the input space opens only once the test lets it, so a
-    // document there that a run reaches through a link stays loading.
+  /**
+   * Has a session on the input space open only once the test lets it, so that
+   * a document there that a run reaches through a link stays in transit, and
+   * fail to open when the test says so.
+   */
+  const holdInputSpace = (): void => {
     const openSession = server.openSession.bind(server);
     server.openSession = async (message, connection) => {
       if (message.space === inputSpace) {
@@ -100,6 +128,14 @@ describe("served-run-loading-read", () => {
       }
       return openSession(message, connection);
     };
+  };
+
+  beforeEach(() => {
+    opened = [];
+    inputSpaceHeld = undefined;
+    inputSpaceFails = false;
+    server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
+    holdInputSpace();
   });
 
   afterEach(async () => {
@@ -123,44 +159,54 @@ describe("served-run-loading-read", () => {
     ).filter((value): value is string => typeof value === "string");
   };
 
-  /** How many times `runtime` has run the piece's computation. */
+  /** How many times `runtime` has run one of the piece's computations. */
   const outRuns = (runtime: Runtime): number =>
     runtime.scheduler.getActionRunTrace().filter((entry) =>
       entry.actionType === "computation"
     ).length;
 
   /**
-   * Writes, from a client, a document named `abc` in the piece's space and
-   * one named `def` in the input space, and a holder that links to the first
-   * under `target`. Has the client run the piece whose
-   * computation is `body` over the holder, store its result and stop it, and
-   * starts the piece on a runtime that serves when `serving` is set. Returns that runtime, its result cell, what a
-   * subscription to `out` has seen, the id of the document `out` is stored
-   * in, and `point()`, which holds the input space and then has the runtime
-   * write `links` into the holder and settle, with the input space still out
-   * of reach.
+   * Writes, from `client`, a document named `abc` in the piece's space and
+   * one named `def` in the input space, and a holder that links, under
+   * `target`, to the second when `toInput` is set and to the first otherwise.
    */
-  const standUp = async (body: string, serving: boolean) => {
-    const client = open(false);
-    const compiled = await client.patternManager.compilePattern({
-      main: "/main.tsx",
-      files: [{ name: "/main.tsx", contents: patternOf(body) }],
-    }, { space });
+  const seed = async (client: Runtime, toInput: boolean): Promise<void> => {
     const local = client.getCell<{ name: string }>(space, "local");
-    const holder = client.getCell<Record<string, unknown>>(space, "holder");
+    const input = client.getCell<{ name: string }>(inputSpace, "input");
     {
       const tx = client.edit();
-      client.getCell<{ name: string }>(inputSpace, "input").withTx(tx).set({
-        name: "def",
-      });
+      input.withTx(tx).set({ name: "def" });
       expect((await tx.commit().settled).error).toBeUndefined();
     }
     {
       const tx = client.edit();
       local.withTx(tx).set({ name: "abc" });
-      holder.withTx(tx).set({ target: local });
+      client.getCell<Record<string, unknown>>(space, "holder").withTx(tx).set({
+        target: toInput ? input : local,
+      });
       expect((await tx.commit().settled).error).toBeUndefined();
     }
+    await client.storageManager.synced();
+  };
+
+  /**
+   * Seeds the documents (`seed()`) with the holder linking to the local one.
+   * Has a client run the piece `source` over the holder, store its result,
+   * `out:abc`, and stop it, and starts the piece on a runtime that serves
+   * when `serving` is set. Returns that runtime, its result cell, what a
+   * subscription to `out` has seen, the id of the document `out` is stored
+   * in, and `point()`, which holds the input space and then has the runtime
+   * write `links` into the holder and settle, with the input space still out
+   * of reach.
+   */
+  const standUp = async (source: string, serving: boolean) => {
+    const client = open(false);
+    const compiled = await client.patternManager.compilePattern({
+      main: "/main.tsx",
+      files: [{ name: "/main.tsx", contents: source }],
+    }, { space });
+    await seed(client, false);
+    const holder = client.getCell<Record<string, unknown>>(space, "holder");
     // The client runs the piece and stops it, so the runtime under test
     // starts a piece whose result is stored.
     const stored = client.getCell<Record<string, unknown>>(
@@ -201,8 +247,9 @@ describe("served-run-loading-read", () => {
         input: unknown;
         missing: unknown;
       }) => Record<string, unknown>,
+      hold = true,
     ): Promise<void> => {
-      inputSpaceHeld = Promise.withResolvers<void>();
+      if (hold) inputSpaceHeld = Promise.withResolvers<void>();
       const tx = runtime.edit();
       runtime.getCell<Record<string, unknown>>(space, "holder").withTx(tx).set(
         links({
@@ -225,8 +272,8 @@ describe("served-run-loading-read", () => {
     await runtime.idle();
   };
 
-  describe("a served computation", () => {
-    it("keeps the result it holds while a document it reads through a link is loading, and commits the document's result once it arrives", async () => {
+  describe("a served computation whose output holds a value", () => {
+    it("keeps the value while a document it reads through a link is in transit, and commits the document's result once it arrives, in one run more than a client takes", async () => {
       const { runtime, result, seen, cancel, outId, point } = await standUp(
         NAME,
         true,
@@ -238,6 +285,25 @@ describe("served-run-loading-read", () => {
       expect(outRuns(runtime)).toBe(runsBefore + 1);
       expect(result.key("out").get()).toBe("out:abc");
       expect(await storedValues(outId)).toEqual(["out:abc"]);
+
+      await releaseInput(runtime);
+      expect(result.key("out").get()).toBe("out:def");
+      expect(await storedValues(outId)).toEqual(["out:abc", "out:def"]);
+      expect(seen).toEqual(["out:abc", "out:def"]);
+      // The run that kept the value, the run the document's arrival starts,
+      // and the run the settled load starts (`#keepsResultInTransit()`).
+      expect(outRuns(runtime)).toBe(runsBefore + 3);
+      cancel();
+    });
+
+    it("leaves a computation that reads its output nothing derived from the absence to commit", async () => {
+      const { runtime, result, seen, cancel, outId, point } = await standUp(
+        DEPENDENT,
+        true,
+      );
+
+      await point(({ input }) => ({ target: input }));
+      expect(result.key("out").get()).toBe("out:abc");
 
       await releaseInput(runtime);
       expect(result.key("out").get()).toBe("out:def");
@@ -262,7 +328,7 @@ describe("served-run-loading-read", () => {
       cancel();
     });
 
-    it("commits what it derives from the document's absence once the load fails, and is withdrawn for the document once", async () => {
+    it("commits what it derives from the document's absence once the load fails, and follows each later change of another input in one run", async () => {
       const { runtime, result, cancel, outId, point } = await standUp(
         NAME,
         true,
@@ -277,23 +343,20 @@ describe("served-run-loading-read", () => {
       await releaseInput(runtime);
       expect(outRuns(runtime)).toBe(runsBefore + 2);
       expect(result.key("out").get()).toBe("out:none");
-      expect(await storedValues(outId)).toEqual(["out:abc", "out:none"]);
-      cancel();
-    });
 
-    it("reports nothing a run threw while the document was loading", async () => {
-      const { runtime, result, cancel, point } = await standUp(
-        THROWING,
-        true,
-      );
-
-      await point(({ input }) => ({ target: input }));
-      expect(result.key("out").get()).toBe("out:abc");
-      expect(errors).toEqual([]);
-
-      await releaseInput(runtime);
-      expect(result.key("out").get()).toBe("out:def");
-      expect(errors).toEqual([]);
+      await point(({ input }) => ({ target: input, prefix: "first" }), false);
+      expect(result.key("out").get()).toBe("first:none");
+      expect(outRuns(runtime)).toBe(runsBefore + 3);
+      await point(({ input }) => ({ target: input, prefix: "second" }), false);
+      expect(result.key("out").get()).toBe("second:none");
+      expect(outRuns(runtime)).toBe(runsBefore + 4);
+      await runtime.storageManager.synced();
+      expect(await storedValues(outId)).toEqual([
+        "out:abc",
+        "out:none",
+        "first:none",
+        "second:none",
+      ]);
       cancel();
     });
 
@@ -315,137 +378,136 @@ describe("served-run-loading-read", () => {
     });
   });
 
-  describe("a served run that reads a linked document by address, as `profileOwnerOf()` does", () => {
+  describe("a served computation whose output holds nothing yet", () => {
     /**
-     * Subscribes, on a serving runtime, an action that asks for the load of
-     * the input space's document `id`, reads its `name` by address, and
-     * writes the names it read, none where the document reads as absent, to
-     * `live`, which holds `initial` when given. The input space is held from
-     * before the action's first run. The action is annotated as a JavaScript
-     * derivation's, or as `moduleType` names. Returns the runtime, `live`, and how
-     * many times the action has run.
+     * Seeds the documents with the holder linking to the input space's, and
+     * has a serving runtime run the piece `source` for the first time while
+     * the input space is held when `held` is set, and after loading the
+     * linked document otherwise. Returns the runtime and its result cell.
      */
-    const subscribeReader = async (
-      id: string,
-      initial?: string[],
-      moduleType = "javascript",
-    ) => {
+    const firstRun = async (source: string, held: boolean) => {
       const client = open(false);
-      {
-        const tx = client.edit();
-        client.getCell<{ name: string }>(inputSpace, "input").withTx(tx).set({
-          name: "def",
-        });
-        expect((await tx.commit().settled).error).toBeUndefined();
-      }
+      const compiled = await client.patternManager.compilePattern({
+        main: "/main.tsx",
+        files: [{ name: "/main.tsx", contents: source }],
+      }, { space });
+      await seed(client, true);
+
       const runtime = open(true);
-      const live = runtime.getCell<string[]>(space, "live");
-      if (initial !== undefined) {
-        const tx = runtime.edit();
-        live.withTx(tx).set(initial);
-        expect((await tx.commit().settled).error).toBeUndefined();
-      }
-      inputSpaceHeld = Promise.withResolvers<void>();
-      const target = runtime.getCell(inputSpace, id).getAsNormalizedFullLink();
-      let runs = 0;
-      const reader = (tx: IExtendedStorageTransaction) => {
-        runs += 1;
-        runtime.ensureLinkedDocLoaded(
-          { ...target, path: [], schema: { type: "unknown" } },
-          space,
-          tx.tx.scopeKeyIdentity,
-        );
-        const name = tx.readValueOrThrow(
-          { ...target, path: ["name"] },
-          { meta: internalVerifierRead },
-        );
-        live.withTx(tx).set(typeof name === "string" ? [name] : []);
-      };
-      // The annotation a JavaScript derivation's action carries, or a
-      // builtin's when the case names another type.
-      Object.assign(reader, { module: { type: moduleType } });
-      runtime.scheduler.subscribe(reader, {
-        reads: [],
-        shallowReads: [],
-        writes: [toMemorySpaceAddress(live.getAsNormalizedFullLink())],
-      }, { isEffect: true });
-      await runtime.idle();
-      return { runtime, live, runs: () => runs };
+      if (held) inputSpaceHeld = Promise.withResolvers<void>();
+      else await runtime.getCell(inputSpace, "input").sync();
+      const holder = runtime.getCell<Record<string, unknown>>(space, "holder");
+      await holder.sync();
+      const result = runtime.getCell<Record<string, unknown>>(
+        space,
+        "result",
+        compiled.resultSchema,
+      );
+      const tx = runtime.edit();
+      runtime.run(tx, compiled, { holder }, result);
+      expect((await tx.commit().settled).error).toBeUndefined();
+      return { runtime, result };
     };
 
-    it("keeps the list it holds while the document is loading, and writes the document's once it arrives", async () => {
-      const { runtime, live, runs } = await subscribeReader("input", ["abc"]);
-      expect(runs()).toBe(1);
-      expect(live.get()).toEqual(["abc"]);
+    it("commits what it derives from the absence, and the document's result once it arrives", async () => {
+      const { runtime, result } = await firstRun(NAME, true);
+      const cancel = result.key("out").sink(() => {});
+      await runtime.idle();
+      expect(result.key("out").get()).toBe("out:none");
 
       await releaseInput(runtime);
-      expect(runs()).toBe(2);
-      expect(live.get()).toEqual(["def"]);
+      expect(result.key("out").get()).toBe("out:def");
+      cancel();
     });
 
-    it("writes nothing on its first run while the document is loading, and writes the document's list once it arrives", async () => {
-      const { runtime, live, runs } = await subscribeReader("input");
-      expect(runs()).toBe(1);
-      expect(live.get()).toBeUndefined();
-
-      await releaseInput(runtime);
-      expect(runs()).toBe(2);
-      expect(live.get()).toEqual(["def"]);
-    });
-
-    it("writes an empty list once the load finds the document absent", async () => {
-      const { runtime, live, runs } = await subscribeReader("never-written", [
-        "abc",
-      ]);
-      expect(live.get()).toEqual(["abc"]);
-
-      await releaseInput(runtime);
-      expect(runs()).toBe(2);
-      expect(live.get()).toEqual([]);
-    });
-
-    it("writes what it derives while the document is loading when it is not a JavaScript derivation", async () => {
-      const { live, runs } = await subscribeReader("input", ["abc"], "raw");
-      expect(runs()).toBe(1);
-      expect(live.get()).toEqual([]);
-    });
-
-    it("commits a run that writes the document it read while the document was loading", async () => {
-      const runtime = open(true);
-      inputSpaceHeld = Promise.withResolvers<void>();
-      const target = runtime.getCell<{ name: string }>(inputSpace, "made");
-      const link = target.getAsNormalizedFullLink();
-      const maker = (tx: IExtendedStorageTransaction) => {
-        runtime.ensureLinkedDocLoaded(
-          { ...link, path: [], schema: { type: "unknown" } },
-          space,
-          tx.tx.scopeKeyIdentity,
+    it("leaves a labeled document it makes the label coverage a run that found the linked document loaded leaves it", async () => {
+      // How many label paths the stored revisions of the rendered card carry.
+      const labelPaths = async (held: boolean): Promise<number> => {
+        const { runtime, result } = await firstRun(LABELED, held);
+        const cancel = result.key("$UI").sink(() => {});
+        await runtime.idle();
+        if (held) await releaseInput(runtime);
+        await runtime.storageManager.synced();
+        await runtime.idle();
+        cancel();
+        const engine = await server.engineForSpace(space);
+        const rows = engine.database.prepare(
+          `SELECT data FROM revision WHERE id IN (
+             SELECT id FROM revision
+             WHERE data LIKE '%Labeled Card%' AND id LIKE 'computed:%'
+           ) ORDER BY seq, op_index`,
+        ).all() as Array<{ data: string }>;
+        return rows.reduce(
+          (count, row) =>
+            count + [...row.data.matchAll(/"origin":"[a-z-]+","path":\[/g)]
+              .length,
+          0,
         );
-        if (target.withTx(tx).get() === undefined) {
-          target.withTx(tx).set({ name: "made" });
-        }
       };
-      Object.assign(maker, { module: { type: "javascript" } });
-      runtime.scheduler.subscribe(maker, {
+      const loaded = await labelPaths(false);
+      expect(loaded).toBeGreaterThan(0);
+      // A server of its own, so that the second piece starts from nothing.
+      for (const { runtime, storage } of opened.splice(0)) {
+        await runtime.dispose();
+        await storage.close();
+      }
+      await server.close();
+      server = newSharedServer({ subscriptionRefreshDelayMs: 0 });
+      holdInputSpace();
+      expect(await labelPaths(true)).toBe(loaded);
+    });
+  });
+
+  describe("a fanned-out served run", () => {
+    it("is not clean for the currency index, for the instance whose run kept its result, until that instance runs again", async () => {
+      const runtime = open(true);
+      const demander = runtime.scopeKeyIdentity;
+      stub(runtime, "serverRunDemandersFor", () => [demander]);
+      const upstream = runtime.getCell<string>(
+        space,
+        "fanned-out-upstream",
+        undefined,
+        undefined,
+        "user",
+      );
+      const output = runtime.getCell<string>(space, "fanned-out-output");
+      let keeps = false;
+      // Reads a user-scoped document, which narrows the run to one instance
+      // for each demander.
+      const writer = (tx: IExtendedStorageTransaction) => {
+        upstream.withTx(tx).get();
+        if (keeps) tx.tx.keptResultInTransit = true;
+        else output.withTx(tx).set("written");
+      };
+      Object.assign(writer, {
+        schedulerObservationIdentity: {
+          pieceId: "fanned-out-root",
+          pieceRootId: "fanned-out-root",
+        },
+      });
+      runtime.scheduler.subscribe(writer, {
         reads: [],
         shallowReads: [],
-        writes: [toMemorySpaceAddress(link)],
-      }, { isEffect: true });
+        writes: [toMemorySpaceAddress(output.getAsNormalizedFullLink())],
+      });
+      const cancel = output.sink(() => {});
+      await runtime.scheduler.run(writer);
       await runtime.idle();
+      const unvouched = () =>
+        runtime.scheduler.pieceCurrencySnapshot(space, "fanned-out-root")!
+          .slices.flatMap((slice) => slice.unvouched);
+      expect(unvouched()).not.toContain("not-clean");
 
-      // The replica holds the write of a run that committed; a withdrawn
-      // run's transaction is aborted, and leaves none.
-      expect(target.get()).toEqual({ name: "made" });
-    });
+      keeps = true;
+      runtime.scheduler.invalidateAction(writer);
+      await runtime.idle();
+      expect(unvouched()).toContain("not-clean");
 
-    it("writes an empty list once the load fails, and is withdrawn for the document once", async () => {
-      const { runtime, live, runs } = await subscribeReader("input", ["abc"]);
-      expect(live.get()).toEqual(["abc"]);
-
-      inputSpaceFails = true;
-      await releaseInput(runtime);
-      expect(runs()).toBe(2);
-      expect(live.get()).toEqual([]);
+      keeps = false;
+      runtime.scheduler.invalidateAction(writer);
+      await runtime.idle();
+      expect(unvouched()).not.toContain("not-clean");
+      cancel();
     });
   });
 

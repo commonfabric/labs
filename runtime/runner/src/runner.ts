@@ -15571,6 +15571,7 @@ export class Runner {
     void Promise.all(loads).then(() =>
       this.#runtime.scheduler.invalidateAction(action)
     );
+    tx.tx.keptResultInTransit = true;
     return true;
   }
 
@@ -16443,7 +16444,11 @@ export class Runner {
               result = undefined;
               keepsResult = isUnresolvedInputError(refusal) &&
                 this.#keepsResultInTransit(action, tx, writes, [refusal.link]);
-            } else if (!isValidArgument) {
+            } else if (!isValidArgument || this.#runtime.servingPosture) {
+              // A served run whose argument resolved keeps its result the
+              // same way when a document it read is still in transit: what
+              // it derived from that absence is not a value to store over one
+              // derived from the document.
               keepsResult = this.#keepsResultInTransit(action, tx, writes);
             }
             if (frame.pendingSpaceNames && frame.pendingSpaceNames.size > 0) {
