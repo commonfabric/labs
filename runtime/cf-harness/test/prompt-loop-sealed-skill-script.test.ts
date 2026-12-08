@@ -241,6 +241,11 @@ const runscEngineOptions = (
   sandboxRunscBinary: "/opt/runsc",
   sandboxRootfs: "/images/kitchensink",
   sandboxCfcPolicy: "/policy.json",
+  // The VM's network, as the macOS `runsc` gives a run granted the internet,
+  // so that a sealed script's network differs.
+  sandboxRunscNetworkMode: "sandbox",
+  sandboxRunscInternet: true,
+  sandboxPlatform: "darwin",
   cfcEnforcementMode,
   processRunner: runner,
 });

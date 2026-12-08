@@ -1354,3 +1354,78 @@ procedure allows for a fail-closed rule.
   out, which the sink ceilings and the store's read rules decide.
 - The audience is read from the root ceiling. A host that configures no
   ceiling gets a Shelf that shows only markup.
+
+## 14. Web fetches in runs that do not browse (§13.14, after the pin)
+
+The harness's `web_fetch` tool fetches one public HTTP(S) address on the host,
+with no cookies or credentials, refusing local, private and reserved addresses
+at every redirect. commonfabric/specs#120 ruled on it (§13.14, rows WF1 to
+WF5, and §4.1.2, §5.6, §8.10.5, §15 and §18.3.4) after the snapshot's pin, so
+the pinned text does not hold the ruling. The implementation follows it
+(`runtime/cf-harness/src/cfc-web-fetch.ts`):
+
+- Every result the model is shown, whether text, a saved picture or an error,
+  enters the run's model context with `Caveat(prompt-injection-risk-unscreened)`
+  and `Caveat(prompt-influence)`, each sourced to the web page at every origin
+  the fetch asked, and with no `Origin` clause (WF1). Where the run's read
+  ceiling and observation policy do not admit those caveats, the tool fetches
+  nothing, and a result whose label they do not admit is withheld.
+- A call with `savePicture: true` is a write, refused to a read-only subagent
+  profile such as `web_fetch`. It saves a PNG, JPEG, GIF or WebP reply in the
+  workspace through the sandbox, with the same caveats as the label of the
+  bytes written and of the file's name, and the run's model-context label on
+  both (WF2). The sandbox keeps those labels only where it runs under a CFC
+  policy. Whether the save succeeded reaches the model only where the sandbox
+  released the write's exit status (§18.2.4), and enters the run's model
+  context under that status's label; otherwise the result is `withheld`, which
+  still carries the caveats, since it tells the model the page served a
+  picture.
+- The run writes the URL-fetch `ExternalIngest` (WF3) and the
+  `NetworkProvenance` of the address that answered last, with the file's label
+  joined to all its model had read, to the record a host asks for with
+  `--web-fetch-record`. A host is to attach both to a stored copy only when
+  the copy's bytes have that digest and the record is of the same run (WF4);
+  CFS's storing service is to do so, and does not yet.
+- Evidence whose source is a web page counts only where it carries a `valueRef`
+  naming the value being released (§8.10.5). `evaluateExchangeRules` in
+  `runtime/runner/src/cfc/exchange-eval.ts` takes the integrity its guards match
+  through `dropUnboundWebPageEvidence`, which keeps an atom whose `source` is a
+  web page only when its `valueRef` equals `cfcValueRef` of the evaluation's
+  `currentValue`, the value's tagged content hash. Atoms about any other source
+  are kept as they are. So evidence for one value of an origin, or of a site in
+  a browser session, discharges nothing on another value from it. The pseudocode
+  drops only atoms with a `kind`, after normalizing legacy aliases; the runtime
+  normalizes none. The two decide alike for every atom §15 defines: of those
+  whose `source` §15 lets be a web page, the only one with no `kind` is the
+  alias `PromptInjectionScreened`, which normalizing gives one. The store keeps
+  an evidence atom's `source` in full when it persists a label across spaces, so
+  evidence about a web page stays recognizable there.
+
+Where this departs from specs#120, in which direction:
+
+- No evaluation the runtime makes names a current value. The commit
+  boundary's gates evaluate each location an access consumed and then the
+  join of them, reading labels and not values, and the display boundary, the
+  schema sanitizer and the custody seal evaluate a label without its value.
+  So evidence about a web page discharges nothing at any of them, even when
+  it names the value being released: an over-taint. Nothing in the runtime
+  mints such evidence yet.
+- §8.10.5's `verifyPromptCaveatProfile` drops unbound web-page evidence from
+  the boundary's integrity only, and its `evaluateExchangeRules` (§4.4.5)
+  also matches the label's own integrity unfiltered. The runtime drops it
+  from both, as the section's prose says ("Evidence whose source is a web
+  page and which carries no `valueRef` authorizes nothing"): an over-taint
+  against the pseudocode.
+- `NetworkProvenance` carries no `codeHash`, which the ruling makes optional.
+
+Where this departs from the pinned text, which predates the ruling:
+
+- §5.6.1 and the ruled D1 of `13-11-decisions.md` give every fetched value
+  `Origin{uri, fetchedAt}`; no `web_fetch` result carries it: an under-taint.
+- §5.6.1 gives the caveats only to free-form text, sourced to a reference;
+  every `web_fetch` result carries them, sourced to a web page: an over-taint
+  in what is labeled. Evidence about the page binds to one value, as above.
+- §15 lists two shapes of `ExternalIngest`; `kind: "url-fetch"` is a third.
+  It is stored nowhere here, so it grants nothing.
+- The address a model asks for is itself a channel out of the run, as it is
+  for every `web_fetch`; specs#120 records it as an open problem (§14.3.11).

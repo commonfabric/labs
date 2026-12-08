@@ -53,11 +53,13 @@
 # store on an Apple-silicon Mac, the runsc-cfc store on Linux), network
 # (GitHub + skills.sh), a running toolshed, and the pinned Deno on PATH. The
 # run takes the platform's default sandbox runtime unless the environment names
-# one in CF_HARNESS_SANDBOX_RUNTIME. On Linux the default network also needs
-# pasta and setpriv on PATH, unshare too for root, and for a user that is not
-# root a host that allows unprivileged user namespaces; each refusal names what
-# is missing, or the `sysctl -w` that allows them. CF_HARNESS_DOCKER_NETWORK_MODE
-# set to none or host needs none of them.
+# one in CF_HARNESS_SANDBOX_RUNTIME. On Linux a user that is not root needs a
+# host that allows unprivileged user namespaces, for the default's rootless
+# runsc and for pasta's network, and a sandbox that forwards
+# host ports (CFC_VM_FORWARD_PORTS) or names the bridge network
+# (CF_HARNESS_DOCKER_NETWORK_MODE) also needs pasta and setpriv on PATH, and
+# unshare too for root; each refusal names what is missing, or the `sysctl -w`
+# that allows them.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # runtime/cf-harness

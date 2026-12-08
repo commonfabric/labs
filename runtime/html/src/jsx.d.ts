@@ -3373,6 +3373,10 @@ interface CFSubmitInputAttributes<T> extends CFHTMLAttributes<T> {
   "placeholder"?: string;
   "buttonText"?: string;
   "inputId"?: string;
+  /** Whether the field is a `<textarea>` rather than a single-line `<input>`. */
+  "multiline"?: boolean;
+  /** Visible lines of a multiline field. */
+  "rows"?: number;
   "disabled"?: boolean | CellLike<boolean>;
   /** Shared editable draft; its caller clears it after accepting a submit. */
   "$draft"?: CellLike<{ value: string; revision: string } | undefined>;

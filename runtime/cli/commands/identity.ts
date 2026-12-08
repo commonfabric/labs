@@ -2,6 +2,7 @@ import { Command } from "@cliffy/command";
 import { cliText } from "../lib/cli-name.ts";
 import { render } from "../lib/render.ts";
 import { pairWithService } from "../lib/pairing.ts";
+import { buildRetireIdentityCommand } from "./piece.ts";
 import {
   getDidFromFile,
   pkcs8FromEntropy,
@@ -55,6 +56,8 @@ export const identity = new Command()
         : `${keypath} already holds ${paired.did}; nothing changed`,
     );
   })
+  /* id retire */
+  .command("retire", buildRetireIdentityCommand())
   /* id derive */
   .command(
     "derive",

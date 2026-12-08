@@ -716,30 +716,45 @@ const runscResolvedValues = (
         ? fromStore
         : "harness default",
     },
-    ...hostPortsRow(selection.sandboxRunscForwardedHostPorts),
+    networkRow(selection),
   ];
 };
 
 /**
- * Helper for `runscResolvedValues()`, which returns the `host ports` row for
- * the ports a run under pasta forwards: no row for a run that reaches every
- * port of the host's loopback, and for an empty list the network that asked
- * for it.
+ * Helper for `runscResolvedValues()`, which returns the `network` row: what
+ * a sandbox reaches outside itself, and what named it.
  */
-const hostPortsRow = (ports: readonly number[] | undefined) =>
-  ports === undefined ? [] : [
-    ports.length > 0
-      ? {
-        name: "host ports",
-        value: `${ports.join(", ")}, and no other port of the host's loopback`,
-        source: inherited(FORWARD_PORTS_ENV),
-      }
-      : {
-        name: "host ports",
-        value: "none of the host's loopback",
-        source: inherited(SANDBOX_NETWORK_MODE_ENV),
-      },
+const networkRow = (selection: ConsoleLaunchSandbox["selection"]) => {
+  const mode = selection.sandboxRunscNetworkMode;
+  const ports = selection.sandboxRunscForwardedHostPorts;
+  const internet = selection.sandboxRunscInternet === true;
+  const value = mode === "host"
+    ? "the host's own network"
+    : mode !== "sandbox"
+    ? "nothing outside the sandbox"
+    : ports === undefined
+    // runsc's own `sandbox` network, which is the VM's on macOS.
+    ? "the VM's network: the internet, and every host port forwarded into the VM"
+    : `${
+      [
+        ...(ports.length > 0 ? [`host ports ${ports.join(", ")}`] : []),
+        ...(internet ? ["the internet"] : []),
+      ].join(" and ")
+    }, and nothing else`;
+  const namedBy = [
+    ...((mode !== undefined && mode !== "sandbox") || internet
+      ? [SANDBOX_NETWORK_MODE_ENV]
+      : []),
+    ...(ports !== undefined && ports.length > 0 ? [FORWARD_PORTS_ENV] : []),
   ];
+  return {
+    name: "network",
+    value,
+    source: namedBy.length > 0
+      ? inherited(namedBy.join("` and `"))
+      : "harness default",
+  };
+};
 
 /** The lines the launcher prints before the server binds. */
 export const consoleLaunchReport = (

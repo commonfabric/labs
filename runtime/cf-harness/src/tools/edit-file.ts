@@ -1,21 +1,21 @@
 import type { JSONSchema } from "@commonfabric/api";
 import type {
   CfcLabelView,
-  CfcSandboxExitCodeObservation,
   CfcSandboxResult,
-  CfcStreamObservation,
   IFCLabel,
 } from "@commonfabric/runner/cfc";
 import { mergeCfcLabelViews } from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
+import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import type { HarnessToolDescriptor } from "../contracts/tool-descriptor.ts";
+import type { SandboxCommandResult } from "../sandbox/types.ts";
 import type { HarnessToolDefinition } from "./types.ts";
 import {
-  classifyFileToolShellFailure,
   classifyPathResolutionError,
   createStructuredFileToolErrorOutput,
-  detailFromShellFailure,
+  type SandboxedOutcome,
+  sandboxedOutcome,
   type StructuredFileToolErrorOutput,
   structuredFileToolErrorOutputSchema,
 } from "./file-errors.ts";
@@ -23,6 +23,11 @@ import {
   isResolvedPathInsideArtifactRoot,
   RESERVED_ARTIFACT_PATH_DETAIL,
 } from "./reserved-artifacts.ts";
+import {
+  createSandboxStepErrorOutput,
+  type ReleasedExitStatus,
+  releasedExitStatus,
+} from "./sandbox-exit-status.ts";
 
 export interface EditFileTextEdit {
   oldText: string;
@@ -40,7 +45,7 @@ export interface EditFileToolInput {
   cfcInputLabels?: CfcLabelView;
 }
 
-export interface EditFileToolSuccessOutput {
+export interface EditFileToolSuccessOutput extends SandboxedOutcome {
   outputId: string;
   path: string;
   editsApplied: number;
@@ -50,7 +55,6 @@ export interface EditFileToolSuccessOutput {
   oldSizeBytes: number;
   newSizeBytes: number;
   diff: string;
-  cfcResult?: CfcSandboxResult;
 }
 
 export type EditFileToolOutput =
@@ -482,122 +486,22 @@ const filterCfcInputLabels = (
   ]);
 };
 
-const cfcLabelViewForReadStdout = (
-  cfcResult: CfcSandboxResult | undefined,
-): CfcLabelView | undefined =>
-  cfcResult === undefined ? undefined : {
-    version: 1,
-    entries: [{ path: ["stdin"], label: cfcResult.stdout.label }],
-  };
-
-const mergeCfcLabels = (
-  labels: Array<IFCLabel | undefined>,
-): IFCLabel => {
-  const view = mergeCfcLabelViews(
-    labels.map((label) =>
-      label === undefined
-        ? undefined
-        : { version: 1, entries: [{ path: [], label }] }
-    ),
-  );
-  return view?.entries[0]?.label ?? {};
-};
-
-const observedStream = (
-  channel: "stdout" | "stderr",
-  label: IFCLabel,
-  text = "",
-): CfcStreamObservation => ({
-  channel,
-  policy: "observed",
-  label,
-  segments: [{ text, label }],
-});
-
-const diffObservationForEditOutput = (
-  path: string,
-  read: CfcStreamObservation,
-  verify: CfcStreamObservation,
-): CfcStreamObservation => {
-  const label = mergeCfcLabels([read.label, verify.label]);
-  if (read.policy === "denied" || verify.policy === "denied") {
-    return {
-      channel: "stdout",
-      policy: "denied",
-      label,
-      reason:
-        "edit_file diff includes content that was not released by CFC policy",
-    };
-  }
-  if (read.policy === "opaque" || verify.policy === "opaque") {
-    return {
-      channel: "stdout",
-      policy: "opaque",
-      label,
-      byteLength: (read.policy === "opaque" ? read.byteLength ?? 0 : 0) +
-        (verify.policy === "opaque" ? verify.byteLength ?? 0 : 0),
-      truncated: read.truncated === true || verify.truncated === true,
-    };
-  }
-  const text = (
-    observation: Extract<CfcStreamObservation, { policy: "observed" }>,
-  ) => observation.segments.map((segment) => segment.text).join("");
-  return observedStream(
-    "stdout",
-    label,
-    createUnifiedDiff(path, text(read), text(verify)),
-  );
-};
-
-const cfcResultForEditOutput = (
-  path: string,
+/**
+ * The label of everything `readResult` released: its output, each segment of
+ * it, and its exit status. The edited content derives from all of them.
+ */
+const cfcLabelViewForRead = (
   readResult: CfcSandboxResult | undefined,
-  verifyResult: CfcSandboxResult | undefined,
-): CfcSandboxResult | undefined => {
-  if (readResult === undefined || verifyResult === undefined) {
-    return undefined;
-  }
-  const stdout = diffObservationForEditOutput(
-    path,
-    readResult.stdout,
-    verifyResult.stdout,
+): CfcLabelView | undefined =>
+  readResult === undefined ? undefined : mergeCfcLabelViews(
+    [
+      readResult.stdout.label,
+      ...(readResult.stdout.policy === "observed"
+        ? readResult.stdout.segments.map((segment) => segment.label)
+        : []),
+      readResult.exitCode.label,
+    ].map((label) => ({ version: 1, entries: [{ path: ["stdin"], label }] })),
   );
-  const stderrLabel = mergeCfcLabels([
-    readResult.stderr.label,
-    verifyResult.stderr.label,
-  ]);
-  const exitCodeLabel = mergeCfcLabels([
-    readResult.exitCode.label,
-    verifyResult.exitCode.label,
-  ]);
-  const exitCode: CfcSandboxExitCodeObservation =
-    readResult.exitCode.policy === "denied" ||
-      verifyResult.exitCode.policy === "denied"
-      ? {
-        policy: "denied",
-        label: exitCodeLabel,
-        reason: "edit_file exit status was not released by CFC policy",
-      }
-      : readResult.exitCode.policy === "opaque" ||
-          verifyResult.exitCode.policy === "opaque"
-      ? { policy: "opaque", label: exitCodeLabel }
-      : { policy: "observed", label: exitCodeLabel, value: 0 };
-  return {
-    version: 1,
-    stdout,
-    stderr: observedStream("stderr", stderrLabel),
-    exitCode,
-    ...(readResult.diagnostics !== undefined ||
-        verifyResult.diagnostics !== undefined
-      ? {
-        diagnostics: [
-          ...(readResult.diagnostics ?? []),
-          ...(verifyResult.diagnostics ?? []),
-        ],
-      }
-      : {}),
-  };
-};
 
 const READ_FILE_COMMAND = [
   "set -eu",
@@ -669,7 +573,8 @@ export const editFileToolDescriptor: HarnessToolDescriptor = {
         oldSizeBytes: { type: "integer", minimum: 0 },
         newSizeBytes: { type: "integer", minimum: 0 },
         diff: { type: "string" },
-        cfcResult: { type: "object" },
+        outcomeLabel: { type: "object" },
+        rawOutcome: { type: "boolean", const: true },
       },
       required: [
         "outputId",
@@ -713,6 +618,51 @@ export const editFileTool: HarnessToolDefinition<
     }
 
     const outputId = context.nextOutputId("edit_file");
+    // The confidentiality of what the result reveals: every step's exit
+    // status, and the content the reads printed, which the edit, its
+    // conflicts and its digests derive from.
+    const revealed: Array<IFCLabel | undefined> = [];
+    let raw = false;
+    const outcome = () =>
+      sandboxedOutcome(mergeConfidentialityOnlyLabels(revealed), raw);
+    const released = (
+      result: SandboxCommandResult,
+      options: { stdout?: boolean } = {},
+    ) => {
+      const status = releasedExitStatus(context, result, options);
+      revealed.push(status?.label);
+      raw ||= status?.raw === true;
+      return status;
+    };
+    const stepError = (
+      result: SandboxCommandResult,
+      status: ReleasedExitStatus | undefined,
+      withheldDetail?: string,
+    ) =>
+      createSandboxStepErrorOutput(context, "edit_file", {
+        outputId,
+        path: resolvedPath,
+        result,
+        status,
+        outcome: outcome(),
+        withheldDetail,
+      });
+    const truncated = (detail: string) =>
+      createStructuredFileToolErrorOutput(context, "edit_file", {
+        outputId,
+        path: resolvedPath,
+        code: "unknown",
+        detail,
+        outcome: outcome(),
+      });
+    const conflict = (detail: string) =>
+      createStructuredFileToolErrorOutput(context, "edit_file", {
+        outputId,
+        path: resolvedPath,
+        code: "edit_conflict",
+        detail,
+        outcome: outcome(),
+      });
     const pathInputLabels = filterCfcInputLabels(input.cfcInputLabels, [
       "args",
     ]);
@@ -734,53 +684,43 @@ export const editFileTool: HarnessToolDefinition<
         cfcInputLabelPaths: [["args"]],
       }),
     });
-    if (readResult.exitCode !== 0) {
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: classifyFileToolShellFailure(readResult),
-        detail: detailFromShellFailure(readResult),
-        exitCode: readResult.exitCode,
-      });
+    const readStatus = released(readResult, { stdout: true });
+    if (readStatus === undefined || readStatus.exitCode !== 0) {
+      return stepError(readResult, readStatus);
+    }
+    if (readStatus.stdoutTruncated) {
+      return truncated("The sandbox released only part of the file.");
     }
 
-    const oldSummary = await summarizeText(readResult.stdout);
+    const oldContent = readStatus.stdout;
+    const oldSummary = await summarizeText(oldContent);
     if (
       input.expectedDigest !== undefined &&
       input.expectedDigest !== oldSummary.digest
     ) {
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: "edit_conflict",
-        detail:
-          `expected digest ${input.expectedDigest} but current digest is ${oldSummary.digest}`,
-      });
+      return conflict(
+        `expected digest ${input.expectedDigest} but current digest is ${oldSummary.digest}`,
+      );
     }
 
     let edited: ApplyEditsResult;
     try {
-      edited = applyEdits(readResult.stdout, input.edits);
+      edited = applyEdits(oldContent, input.edits);
     } catch (error) {
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: "edit_conflict",
-        detail: describeFailure(error),
-      });
+      return conflict(describeFailure(error));
     }
 
     const newSummary = await summarizeText(edited.content);
     const writeArgs = [resolvedPath];
     const writeInputLabels = mergeCfcLabelViews([
       input.cfcInputLabels,
-      cfcLabelViewForReadStdout(readResult.cfcResult),
+      cfcLabelViewForRead(readResult.cfcResult),
     ]);
     const writeResult = await context.sandbox.runShell({
       command: WRITE_FILE_COMMAND,
       args: writeArgs,
       cwd: context.currentDir,
-      stdinText: edited.content,
+      stdin: edited.content,
       cfcInvocationContext: await context.createCfcInvocationContext({
         toolId: "edit_file",
         toolOutputId: outputId,
@@ -788,21 +728,20 @@ export const editFileTool: HarnessToolDefinition<
         cwd: context.currentDir,
         command: WRITE_FILE_COMMAND,
         args: writeArgs,
-        stdinText: edited.content,
+        stdin: edited.content,
         ...(writeInputLabels !== undefined
           ? { cfcInputLabels: writeInputLabels }
           : {}),
         cfcInputLabelPaths: [["args"], ["stdin"]],
       }),
     });
-    if (writeResult.exitCode !== 0) {
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: classifyFileToolShellFailure(writeResult),
-        detail: detailFromShellFailure(writeResult),
-        exitCode: writeResult.exitCode,
-      });
+    const writeStatus = released(writeResult);
+    if (writeStatus === undefined || writeStatus.exitCode !== 0) {
+      return stepError(
+        writeResult,
+        writeStatus,
+        "The sandbox did not release whether the edit was written.",
+      );
     }
 
     const verifyResult = await context.sandbox.runShell({
@@ -822,24 +761,24 @@ export const editFileTool: HarnessToolDefinition<
         cfcInputLabelPaths: [["args"]],
       }),
     });
-    if (verifyResult.exitCode !== 0) {
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: classifyFileToolShellFailure(verifyResult),
-        detail: detailFromShellFailure(verifyResult),
-        exitCode: verifyResult.exitCode,
-      });
+    const verifyStatus = released(verifyResult, { stdout: true });
+    if (verifyStatus === undefined || verifyStatus.exitCode !== 0) {
+      return stepError(
+        verifyResult,
+        verifyStatus,
+        "The edit was written; the sandbox did not release whether reading it back succeeded.",
+      );
     }
-    if (verifyResult.stdout !== edited.content) {
-      const observedSummary = await summarizeText(verifyResult.stdout);
-      return createStructuredFileToolErrorOutput(context, "edit_file", {
-        outputId,
-        path: resolvedPath,
-        code: "edit_conflict",
-        detail:
-          `post-write verification failed: expected ${newSummary.digest} but observed ${observedSummary.digest}`,
-      });
+    if (verifyStatus.stdoutTruncated) {
+      return truncated(
+        "The edit was written; the sandbox released only part of the file to verify it.",
+      );
+    }
+    if (verifyStatus.stdout !== edited.content) {
+      const observedSummary = await summarizeText(verifyStatus.stdout);
+      return conflict(
+        `post-write verification failed: expected ${newSummary.digest} but observed ${observedSummary.digest}`,
+      );
     }
 
     return {
@@ -851,15 +790,8 @@ export const editFileTool: HarnessToolDefinition<
       newDigest: newSummary.digest,
       oldSizeBytes: oldSummary.bytes,
       newSizeBytes: newSummary.bytes,
-      diff: createUnifiedDiff(resolvedPath, readResult.stdout, edited.content),
-      ...(() => {
-        const cfcResult = cfcResultForEditOutput(
-          resolvedPath,
-          readResult.cfcResult,
-          verifyResult.cfcResult,
-        );
-        return cfcResult !== undefined ? { cfcResult } : {};
-      })(),
+      diff: createUnifiedDiff(resolvedPath, oldContent, edited.content),
+      ...outcome(),
     };
   },
 };

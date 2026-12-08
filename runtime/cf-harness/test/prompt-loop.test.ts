@@ -15,7 +15,10 @@ import { join } from "@std/path";
 import { normalize } from "@std/path/posix";
 
 import { CFC_ENFORCEMENT_MODES } from "@commonfabric/runner/cfc";
-import type { CfcSandboxResult } from "@commonfabric/runner/cfc";
+import type {
+  CfcEnforcementMode,
+  CfcSandboxResult,
+} from "@commonfabric/runner/cfc";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 import { describe, it, test } from "@commonfabric/test-support/test";
@@ -99,6 +102,8 @@ import type {
 import { discoverHarnessSkills } from "../src/skills/registry.ts";
 import { persistHarnessRunSkillRegistry } from "../src/skills/run-registry.ts";
 import { createPatternSkillsFixture } from "./support/pattern-skills-fixture.ts";
+import { mediatedResult } from "./support/mediated-result.ts";
+import { WITHHELD_EXIT_STATUS_DETAIL } from "../src/tools/sandbox-exit-status.ts";
 import {
   chatViewOfRequest,
   responsesBodyFromChatFixture,
@@ -205,7 +210,7 @@ class FakeRunSandboxRuntime extends FakeSandboxRuntime {
       command: request.argv.join(" "),
       cwd: request.cwd,
       env: request.env,
-      stdinText: request.stdinText,
+      stdin: request.stdin,
       timeoutMs: request.timeoutMs,
       cfcInvocationContext: request.cfcInvocationContext,
     });
@@ -6926,7 +6931,7 @@ test("CfHarnessPromptLoop activates browser subagent skills and host skill scrip
         CF_HARNESS_SKILL_SCRIPT_EXECUTION_TARGET: "host",
         AGENT_BROWSER_CDP: "http://127.0.0.1:9222",
       },
-      stdinText: scriptSource,
+      stdin: scriptSource,
       timeoutMs: 60000,
     });
     const delegateToolMessage = result.transcript.at(-2);
@@ -10297,6 +10302,7 @@ test("CfHarnessPromptLoop carries observed CFC labels into edit_file write input
           stdout: "",
           stderr: "",
           exitCode: 0,
+          cfcResult: observedCfcResult(""),
         },
         {
           stdout: "alpha\nraw-BETA\n",
@@ -10345,8 +10351,8 @@ test("CfHarnessPromptLoop carries observed CFC labels into edit_file write input
                   arguments: JSON.stringify({
                     path: "notes/secret.txt",
                     edits: [{
-                      oldText: "raw-beta\n",
-                      newText: "raw-BETA\n",
+                      oldText: "released-beta\n",
+                      newText: "released-BETA\n",
                     }],
                   }),
                 },
@@ -10446,10 +10452,16 @@ test("CfHarnessPromptLoop carries observed CFC labels into edit_file write input
     unknown
   >;
   assertEquals("cfcResult" in modelFacingEditOutput, false);
-  assertEquals(
-    (modelFacingEditOutput.cfc as { stdout?: { label?: unknown } }).stdout
-      ?.label,
-    { confidentiality: [editSourceLabel, editVerifiedLabel] },
+  expect(result.runState.cfcModelContext?.observations).toContainEqual(
+    expect.objectContaining({
+      toolId: "edit_file",
+      label: {
+        confidentiality: expect.arrayContaining([
+          editSourceLabel,
+          editVerifiedLabel,
+        ]),
+      },
+    }),
   );
   assertStringIncludes(String(modelFacingEditOutput.diff), "-released-beta");
   assertStringIncludes(String(modelFacingEditOutput.diff), "+released-BETA");
@@ -10459,32 +10471,33 @@ test("CfHarnessPromptLoop carries observed CFC labels into edit_file write input
 
 test("CfHarnessPromptLoop denies edit_file success when an internal read lacks CFC metadata", async () => {
   const fetchCalls: RequestInit[] = [];
+  const sandbox = new FakeSandboxRuntime([
+    {
+      stdout: "alpha\nraw-beta\n",
+      stderr: "",
+      exitCode: 0,
+    },
+    {
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    },
+    {
+      stdout: "alpha\nraw-BETA\n",
+      stderr: "",
+      exitCode: 0,
+      cfcResult: observedCfcResult("alpha\nreleased-BETA\n"),
+    },
+  ]);
   const loop = new CfHarnessPromptLoop({
     apiKey: "test-key",
     engine: new CfHarnessEngine({
-      sandboxRuntime: new FakeSandboxRuntime([
-        {
-          stdout: "alpha\nraw-beta\n",
-          stderr: "",
-          exitCode: 0,
-        },
-        {
-          stdout: "",
-          stderr: "",
-          exitCode: 0,
-        },
-        {
-          stdout: "alpha\nraw-BETA\n",
-          stderr: "",
-          exitCode: 0,
-          cfcResult: observedCfcResult("alpha\nreleased-BETA\n"),
-        },
-      ]),
+      sandboxRuntime: sandbox,
       runId: "run-edit-file-missing-cfc-result",
       model: "gpt-5.4",
-      // An enforcing run denies the edit_file result whose internal read
-      // carried no mediation metadata. The assertions read that denial and
-      // its handle.
+      // An enforcing run withholds the outcome of an edit_file whose internal
+      // read carried no mediation metadata. The assertions read that denial
+      // and its handle.
       cfcEnforcementMode: "enforce-explicit",
     }),
     fetchFn: (_input, init) => {
@@ -10550,6 +10563,9 @@ test("CfHarnessPromptLoop denies edit_file success when an internal read lacks C
     String(modelFacingEditOutput.handle?.handleId),
     "run-edit-file-missing-cfc-result:edit_file:1",
   );
+  // The edit stopped at the read whose outcome was withheld.
+  expect(sandbox.shellRequests.some((request) => request.stdin !== undefined))
+    .toBe(false);
   assertEquals(editToolMessage.content.includes("raw-beta"), false);
   assertEquals(editToolMessage.content.includes("raw-BETA"), false);
   assertEquals(
@@ -10560,7 +10576,7 @@ test("CfHarnessPromptLoop denies edit_file success when an internal read lacks C
   );
 });
 
-test("CfHarnessPromptLoop redacts recoverable edit_file errors in enforce mode", async () => {
+test("CfHarnessPromptLoop shows an edit_file conflict over released content in enforce mode, and nothing the sandbox did not release", async () => {
   const fetchCalls: RequestInit[] = [];
   const loop = new CfHarnessPromptLoop({
     apiKey: "test-key",
@@ -10575,9 +10591,8 @@ test("CfHarnessPromptLoop redacts recoverable edit_file errors in enforce mode",
       ]),
       runId: "run-edit-file-error-redaction",
       model: "gpt-5.4",
-      // An enforcing run redacts the recoverable edit_file error, and the
-      // assertions compare the model-facing path and error against
-      // `[redacted]`.
+      // The edit runs on the text the sandbox released, never on the raw
+      // output, so its conflict is shown in an enforcing run with its label.
       cfcEnforcementMode: "enforce-explicit",
     }),
     fetchFn: (_input, init) => {
@@ -10634,32 +10649,23 @@ test("CfHarnessPromptLoop redacts recoverable edit_file errors in enforce mode",
   if (editToolMessage?.role !== "tool") {
     throw new Error("expected edit_file tool message");
   }
-  const modelFacingEditOutput = JSON.parse(editToolMessage.content) as {
-    outputId?: string;
-    path?: string;
-    ok?: boolean;
-    error?: { code?: string; path?: string; message?: string };
-  };
-  assertEquals(
-    modelFacingEditOutput.outputId,
-    "run-edit-file-error-redaction:edit_file:1",
-  );
-  assertEquals(modelFacingEditOutput.path, "[redacted]");
-  assertEquals(modelFacingEditOutput.ok, false);
-  assertEquals(modelFacingEditOutput.error?.code, "unknown");
-  assertEquals(modelFacingEditOutput.error?.path, "[redacted]");
-  assertStringIncludes(
-    String(modelFacingEditOutput.error?.message),
-    "edit_file failed",
-  );
-  assertEquals(editToolMessage.content.includes("notes/secret.txt"), false);
-  assertEquals(editToolMessage.content.includes("missing-secret"), false);
+  expect(JSON.parse(editToolMessage.content)).toMatchObject({
+    outputId: "run-edit-file-error-redaction:edit_file:1",
+    ok: false,
+    error: { code: "edit_conflict", detail: "edit 1 oldText was not found" },
+  });
   assertEquals(editToolMessage.content.includes("secret-token"), false);
+  expect(result.runState.cfcModelContext?.observations).toContainEqual(
+    expect.objectContaining({
+      toolId: "edit_file",
+      label: { confidentiality: ["public"] },
+    }),
+  );
   assertEquals(
     result.runState.policyEvents.some((event) =>
       event.severity === "denied" && event.toolId === "edit_file"
     ),
-    true,
+    false,
   );
 });
 
@@ -12681,6 +12687,366 @@ describe("CfHarnessPromptLoop web_fetch results", () => {
     expect(result.runState.toolOutputs.map((ref) => ref.toolId)).toEqual([
       "web_fetch",
     ]);
+  });
+
+  it("adds both prompt caveats, sourced to the fetched address's origin, to the model's context", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-caveats",
+        model: "gpt-test",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      code: "blocked_url",
+    });
+    const page = cfcAtom.resource("WebPage", "http://localhost:8080");
+    expect(result.runState.cfcModelContext?.observations).toMatchObject([{
+      toolId: "web_fetch",
+      outputId: "run-web-fetch-caveats:web_fetch:1",
+      channels: ["output"],
+      label: {
+        confidentiality: [
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+        ],
+      },
+    }]);
+  });
+
+  it("withholds a result whose caveats the run's read ceiling does not admit, and passes one its observation policy admits", async () => {
+    const resultUnder = async (cfcReadCaveatKinds?: string[]) => {
+      const loop = new CfHarnessPromptLoop({
+        engine: new CfHarnessEngine({
+          sandboxRuntime: new FakeSandboxRuntime(),
+          runId: "run-web-fetch-ceiling",
+          model: "gpt-test",
+          fabricSession: {
+            apiUrl: "https://toolshed.example/",
+            identityKeyPath: "/keys/agent.pkcs8",
+            space: "my-space",
+            cfcReadMaxConfidentiality: ["did:key:zOwner"],
+            ...(cfcReadCaveatKinds !== undefined ? { cfcReadCaveatKinds } : {}),
+          },
+        }),
+        allowedToolIds: ["web_fetch"],
+        modelClient: scriptedModelClient([
+          toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+          toolCallsTurn([["finish_task", {
+            outcome: "completed",
+            message: "Done.",
+          }]]),
+        ]),
+      });
+      const result = await loop.runPrompt({
+        prompt: "Fetch it.",
+        promptSlotBinding: directPromptSlotBinding,
+      });
+      return {
+        content: toolMessageContent(result.transcript, "call-1"),
+        observations: result.runState.cfcModelContext?.observations ?? [],
+      };
+    };
+
+    const withheld = await resultUnder();
+    expect(withheld.content).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-observable",
+    });
+    expect(JSON.stringify(withheld.content)).not.toContain("localhost");
+    expect(withheld.observations).toEqual([]);
+
+    const admitted = await resultUnder([
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      CFC_CONCEPT_KIND.PromptInfluence,
+    ]);
+    expect(admitted.content).toMatchObject({ code: "blocked_url" });
+    expect(admitted.observations).toHaveLength(1);
+  });
+
+  it("refuses to save a picture without a direct command under enforce-explicit, and fetches text", async () => {
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-context",
+        model: "gpt-test",
+        cfcEnforcementMode: "enforce-explicit",
+      }),
+      allowedToolIds: ["web_fetch"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([
+          ["web_fetch", {
+            url: "https://images.example/harbor.png",
+            savePicture: true,
+          }],
+          ["web_fetch", { url: "http://localhost:8080/page" }],
+        ]),
+      ]),
+    });
+
+    const result = await loop.runPrompt({
+      prompt: "Fetch it.",
+      promptSlotBinding: contextPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+    });
+    expect(toolMessageContent(result.transcript, "call-2")).toMatchObject({
+      code: "blocked_url",
+    });
+  });
+
+  it("refuses a web_fetch subagent's call to save a picture, as its profile only reads, and lets it read", async () => {
+    const childTranscripts: HarnessTranscriptMessage[][] = [];
+    const turns: HarnessAssistantTranscriptMessage[] = [
+      toolCallsTurn([["delegate_task", {
+        profile: "web_fetch",
+        goal: "Save the harbor picture.",
+      }]]),
+      toolCallsTurn([
+        ["web_fetch", { url: "http://localhost:8080/harbor.png" }],
+        ["web_fetch", {
+          url: "https://images.example/harbor.png",
+          savePicture: true,
+        }],
+      ]),
+      { role: "assistant", content: "Could not save it." },
+      { role: "assistant", content: "Done." },
+    ];
+    const loop = new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-web-fetch-child",
+        model: "gpt-test",
+        cfcEnforcementMode: "disabled",
+      }),
+      allowedSubagentProfiles: ["web_fetch"],
+      modelClient: {
+        providerId: "openai-compatible-gateway",
+        complete(request) {
+          if (request.runId !== "run-web-fetch-child") {
+            childTranscripts.push([...request.transcript]);
+          }
+          return Promise.resolve({
+            assistant: turns.shift() ?? { role: "assistant", content: "Done." },
+          });
+        },
+      },
+    });
+
+    await loop.runPrompt({
+      prompt: "Save it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    expect(toolMessageContent(childTranscripts.at(-1)!, "call-1"))
+      .toMatchObject({ code: "blocked_url" });
+    const answer = toolMessageContent(childTranscripts.at(-1)!, "call-2");
+    expect(answer).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-authorized",
+      detail:
+        "web_fetch would write here, and this subagent's profile only reads",
+    });
+  });
+});
+
+describe("CfHarnessPromptLoop sandboxed writes' exit status", () => {
+  const SECRET = { confidentiality: ["secret"] };
+
+  /** The tool message and model context of a run making `calls`. */
+  const runCalls = async (
+    shellResults: SandboxCommandResult[],
+    calls: readonly (readonly [string, Record<string, unknown>])[],
+    cfcEnforcementMode: CfcEnforcementMode = "observe",
+  ) => {
+    const runId = "run-write-status";
+    const result = await new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(shellResults),
+        runId,
+        model: "gpt-test",
+        cfcEnforcementMode,
+      }),
+      modelClient: scriptedModelClient([toolCallsTurn(calls)]),
+    }).runPrompt({
+      prompt: "Write it.",
+      promptSlotBinding: directPromptSlotBinding,
+    });
+    return {
+      content: toolMessageContent(result.transcript, "call-1"),
+      observations: result.runState.cfcModelContext?.observations ?? [],
+      policyEvents: result.runState.policyEvents,
+    };
+  };
+
+  const WRITE = [["write_file", {
+    path: "notes.txt",
+    content: "hello\n",
+  }]] as const;
+  const EDIT = [["edit_file", {
+    path: "notes.txt",
+    edits: [{ oldText: "a", newText: "b" }],
+  }]] as const;
+
+  it("adds the label of a write_file outcome the sandbox released to the model's context, and nothing for one it withheld", async () => {
+    const released = await runCalls(
+      [mediatedResult(0, { label: SECRET })],
+      WRITE,
+    );
+    expect(released.content).toEqual({
+      outputId: "run-write-status:write_file:1",
+      path: "/workspace/notes.txt",
+      mode: "replace",
+    });
+    expect(released.observations).toMatchObject([{
+      toolId: "write_file",
+      channels: ["output"],
+      label: SECRET,
+    }]);
+
+    const withheld = await runCalls(
+      [mediatedResult(0, { label: SECRET, released: false })],
+      WRITE,
+    );
+    expect(withheld.content).toMatchObject({
+      type: "cf-harness.observation-denied",
+      reason: "not-observable",
+      detail: WITHHELD_EXIT_STATUS_DETAIL,
+    });
+    expect(withheld.policyEvents).toContainEqual(expect.objectContaining({
+      severity: "denied",
+      toolId: "write_file",
+      detail: WITHHELD_EXIT_STATUS_DETAIL,
+    }));
+    expect(withheld.observations).toEqual([]);
+  });
+
+  it("adds the labels of every step of a successful edit to the model's context", async () => {
+    const { observations } = await runCalls([
+      mediatedResult(0, {
+        label: { confidentiality: ["read"] },
+        stdout: "a\n",
+      }),
+      mediatedResult(0, { label: { confidentiality: ["write"] } }),
+      mediatedResult(0, { stdout: "b\n" }),
+    ], EDIT);
+
+    expect(observations).toContainEqual(expect.objectContaining({
+      toolId: "edit_file",
+      channels: ["output"],
+      label: { confidentiality: ["read", "write"] },
+    }));
+  });
+
+  it("adds the label of a failed edit to the model's context and shows its released detail in an enforcing run", async () => {
+    const { content, observations } = await runCalls(
+      [
+        mediatedResult(0, {
+          label: { confidentiality: ["read"] },
+          stdout: "a\n",
+        }),
+        mediatedResult(13, {
+          label: { confidentiality: ["write"] },
+          stderr: "Permission denied",
+        }),
+      ],
+      EDIT,
+      "enforce-strict",
+    );
+
+    expect(content).toMatchObject({
+      path: "/workspace/notes.txt",
+      error: { code: "permission_denied", detail: "Permission denied" },
+    });
+    expect(observations).toMatchObject([{
+      toolId: "edit_file",
+      channels: ["output"],
+      label: { confidentiality: ["read", "write"] },
+    }]);
+  });
+});
+
+describe("CfHarnessPromptLoop.runPrompt()", () => {
+  it("puts the system prompt, then each system prompt layer, then each context message before the prompt", async () => {
+    const requests: HarnessTranscriptMessage[][] = [];
+    await new CfHarnessPromptLoop({
+      engine: new CfHarnessEngine({
+        sandboxRuntime: new FakeSandboxRuntime(),
+        runId: "run-prompt-layers",
+        model: "gpt-test",
+      }),
+      modelClient: {
+        providerId: "openai-compatible-gateway",
+        complete(request) {
+          requests.push([...request.transcript]);
+          return Promise.resolve({
+            assistant: { role: "assistant", content: "Done." },
+          });
+        },
+      },
+    }).runPrompt({
+      prompt: "Do it.",
+      systemPrompt: "base",
+      systemPromptLayers: ["layer one", "layer two"],
+      contextMessages: ["context"],
+      promptSlotBinding: directPromptSlotBinding,
+    });
+
+    const sent = requests[0]!.map(({ role, content }) => ({ role, content }));
+    const layers = sent.filter(({ content }) =>
+      ["base", "layer one", "layer two", "context", "Do it."].includes(
+        String(content),
+      )
+    );
+    expect(layers).toEqual([
+      { role: "system", content: "base" },
+      { role: "system", content: "layer one" },
+      { role: "system", content: "layer two" },
+      { role: "user", content: "context" },
+      { role: "user", content: "Do it." },
+    ]);
+  });
+});
+
+test("delegate_task refuses images for a subagent profile other than image-review", async () => {
+  const loop = new CfHarnessPromptLoop({
+    engine: new CfHarnessEngine({
+      sandboxRuntime: new FakeSandboxRuntime(),
+      runId: "run-images-to-default",
+      model: "gpt-test",
+    }),
+    allowedSubagentProfiles: ["default"],
+    modelClient: scriptedModelClient([
+      toolCallsTurn([["delegate_task", {
+        profile: "default",
+        goal: "Describe the picture.",
+        imageOutputIds: ["run-images-to-default:view_image:1"],
+      }]]),
+    ]),
+  });
+
+  const result = await loop.runPrompt({
+    prompt: "Describe it.",
+    promptSlotBinding: directPromptSlotBinding,
+  });
+
+  expect(toolMessageContent(result.transcript, "call-1")).toMatchObject({
+    reason: "invalid-argument",
+    field: "imageOutputIds",
+    expected: "images are accepted only for image-review",
   });
 });
 

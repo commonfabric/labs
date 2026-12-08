@@ -336,7 +336,7 @@ test("TOOLSHED_RELEASED_AT is an RFC 3339 date-time, or nothing", () => {
       value === undefined ? {} : { TOOLSHED_RELEASED_AT: value },
     );
 
-  // Unset or empty: the patterns route advertises identities alone.
+  // Unset or empty: the patterns route states no release time.
   assertEquals(parse(undefined).data?.TOOLSHED_RELEASED_AT, undefined);
   assertEquals(parse("").data?.TOOLSHED_RELEASED_AT, undefined);
   // Read as milliseconds since the epoch, whatever offset it is written in.

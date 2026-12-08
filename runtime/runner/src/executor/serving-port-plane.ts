@@ -11,6 +11,7 @@
 
 import type { CellScope } from "@commonfabric/api";
 import type { FabricValue } from "@commonfabric/data-model";
+import type { ConnectionLedger } from "@commonfabric/memory/sqlite/connection-ledger";
 import { encodeMemoryBoundary } from "@commonfabric/memory/v2";
 import type {
   SessionReadCeiling,
@@ -533,6 +534,7 @@ class PlaneMemoryServer implements HostMemoryServer {
       excludePrincipal?: string;
       epoch: string;
       running?: readonly string[];
+      scoped?: readonly string[];
     },
   ): ReturnType<HostMemoryServer["judgeCurrencyRoots"]> {
     return this.#endpoint.request("server.judgeCurrencyRoots", {
@@ -543,6 +545,7 @@ class PlaneMemoryServer implements HostMemoryServer {
       running: options.running === undefined ? undefined : [
         ...options.running,
       ],
+      scoped: options.scoped === undefined ? undefined : [...options.scoped],
     });
   }
 
@@ -672,6 +675,7 @@ export class ServingPlane {
     (space) => this.#viewInterests.forget(space),
   );
   readonly #engines = new Map<string, Promise<Engine.Engine>>();
+  readonly #connectionLedger: ConnectionLedger | undefined;
   readonly #transports = new Map<
     number,
     MemoryClient.QueuedFrameTransport
@@ -686,8 +690,16 @@ export class ServingPlane {
   /** Rejects once `stopCompiling()` is called; never resolves. */
   readonly #compilerStopped = Promise.withResolvers<never>();
 
-  constructor(endpoint: ServingPlaneEndpoint) {
+  /**
+   * A plane over `endpoint`, whose engines record their connections in
+   * `connectionLedger` when one is given (`ServingWorkerInit.connectionLedger`).
+   */
+  constructor(
+    endpoint: ServingPlaneEndpoint,
+    connectionLedger?: ConnectionLedger,
+  ) {
     this.#endpoint = endpoint;
+    this.#connectionLedger = connectionLedger;
     // A plane that stops compiling with no compile awaited rejects nothing
     // anyone handles.
     this.#compilerStopped.promise.catch(() => {});
@@ -911,7 +923,12 @@ export class ServingPlane {
     if (opening === undefined) {
       opening = (async () => {
         const { url } = await this.#endpoint.request("space.open", { space });
-        return await Engine.open({ url: new URL(url) });
+        return await Engine.open({
+          url: new URL(url),
+          ...(this.#connectionLedger === undefined
+            ? {}
+            : { connectionLedger: this.#connectionLedger }),
+        });
       })();
       this.#engines.set(space, opening);
       opening.catch(() => {

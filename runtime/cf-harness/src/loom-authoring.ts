@@ -226,7 +226,7 @@ export const executeLoomAuthoringCommand = async (
       args: argv,
       env,
       clearEnv: true,
-      stdinText: JSON.stringify(args),
+      stdin: JSON.stringify(args),
     });
     const body: unknown = JSON.parse(response.stdout);
     if (

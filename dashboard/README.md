@@ -895,7 +895,12 @@ are piled up out of sight far to the left of the heap, fall onto a slope at 45
 degrees that leads down to the heap's top left corner, and roll into the heap
 one after another. When a job leaves the queue, the balls above it fall into its
 place. The heap's balls are as big as lets them all fit, and half a pixel
-smaller again while any sticks out of the top. When a job starts running, its
+smaller again while any sticks out of the top. The heap remembers how big it has
+had to make its balls to fit each number of them, until its box changes size,
+and makes them no bigger than that while it holds as many or more, so that they
+do not grow only to shrink again. Its balls grow at most once an hour. A queue
+that empties takes its heap with it, so the next job queued starts a new heap
+of balls of the planned size. When a job starts running, its
 ball is drawn to its runner's place by a pull that comes on over a quarter of a
 second, so that a ball still falling goes on falling a moment and then curves
 round. When a job ends, its ball gains an outline and a mark: a green ✓ if it

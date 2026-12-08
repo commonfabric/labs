@@ -129,8 +129,8 @@ agent's tool calls:
 
 ```bash
 export CF_API_URL='https://estuary.saga-castor.ts.net'
-export CF_SPACE='did:key:z6MknaHtzD7bZjEfbF4nAbzQBQcERadRVt91eYRtyjaTKbYK'
-export TOPICS_BOARD='/of:fid1:rMKK3pYbF5IWa7KQL5oe-nd7WyFceQhXjOl2lyWwPVo'
+export CF_SPACE='did:key:z6Mkky5eGsGLSjX6Pjc6hnX9yHsisYupwLX4Gh98KoaMKptK'
+export TOPICS_BOARD='/of:fid1:_J-gfw4TTpzgbtQPhQLPqmKAiVqbyuQ2Gl93CwaM9gE'
 export CF_IDENTITY="${CF_IDENTITY:-$HOME/.config/commonfabric/identity.key}"
 ```
 
@@ -139,9 +139,10 @@ checkout, so discover a piece's contract before calling a verb on it, and read
 back what a call wrote.
 
 The board's space has no name: its DID is its address. A link whose space is
-`topics-dev-476ea34f` points at the board's earlier space, which is kept
-read-only as an archive. Its Topics are all on the current board under the same
-numbers, so find one there by its number, and write to it there.
+`did:key:z6MknaHtzD7bZjEfbF4nAbzQBQcERadRVt91eYRtyjaTKbYK` or
+`topics-dev-476ea34f` points at one of the board's earlier spaces, which are
+kept read-only as archives. Their Topics are all on the current board under the
+same numbers, so find one there by its number, and write to it there.
 
 | Read                            | When you are                                                                                                              |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |

@@ -151,9 +151,10 @@ export class ACLManager {
    * memory server revokes this runtime's session on the space once it has
    * answered, so nothing here waits on the space afterward.
    *
-   * @throws SpaceMembersRemainError when the list names anyone besides `by`,
-   *   or does not name `by` at OWNER; Error when there is no list, or the
-   *   memory server refuses the deletion.
+   * @throws SpaceMembersRemainError when the list names anyone besides `by`
+   *   (or, for a space that owns itself, besides the space), or does not name
+   *   that principal at OWNER; Error when there is no list, or the memory
+   *   server refuses the deletion.
    */
   async delete(by: DID): Promise<void> {
     await this.get();
@@ -258,12 +259,14 @@ export class SpaceMembersRemainError extends Error {
 /**
  * Replaces, in `tx`, the access list of `space` with a deletion tombstone
  * naming `by`, the commit that deletes the space (INV-15), and returns the
- * tombstone. It is shaped as `writeAcl()`'s write is, the stored document's
- * other fields carried forward.
+ * tombstone. The list's one entry has to be, at OWNER, `by`, or the space
+ * itself, which `by` acts for through a delegation chain; the memory server
+ * decides the chain. It is shaped as `writeAcl()`'s write is, the stored
+ * document's other fields carried forward.
  *
- * @throws SpaceMembersRemainError when the list `tx` reads names anyone
- *   besides `by`, or does not name `by` at OWNER; Error when the space has no
- *   list, or a malformed one.
+ * @throws SpaceMembersRemainError when the list `tx` reads has any other
+ *   entry, or its entry is not at OWNER; Error when the space has no list,
+ *   or a malformed one.
  */
 export function writeDeletionTombstone(
   tx: IExtendedStorageTransaction,
@@ -273,8 +276,9 @@ export function writeDeletionTombstone(
   return replaceAclDocumentValue(tx, space, (stored) => {
     const acl = validateStoredAcl(stored);
     if (acl === null) throw new Error("No ACL initialized for space.");
-    const others = Object.keys(acl).filter((principal) => principal !== by);
-    if (others.length > 0 || acl[by] !== "OWNER") {
+    const member = acl[by] !== "OWNER" && acl[space] === "OWNER" ? space : by;
+    const others = Object.keys(acl).filter((principal) => principal !== member);
+    if (others.length > 0 || acl[member] !== "OWNER") {
       throw new SpaceMembersRemainError(space, others);
     }
     return { deleted: { by } };

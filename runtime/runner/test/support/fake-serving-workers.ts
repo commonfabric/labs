@@ -225,7 +225,7 @@ export class FakeServingWorker implements PortLike {
         (identity) => this.#host.notify("worker.runNamed", identity),
         (runs) => this.#host.notify("worker.runsForgotten", { runs }),
       );
-      return { lifetimeLock: undefined, heapSizeLimit };
+      return { lifetimeLock: undefined, heapSizeLimit, teardownHeld: false };
     });
     this.#host.notify("worker.ready", null);
   }

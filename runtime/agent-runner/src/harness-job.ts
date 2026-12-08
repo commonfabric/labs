@@ -223,6 +223,12 @@ export interface HarnessJobSpec extends HarnessModelLimits {
   loomRetrievalConfigPath?: string;
 
   /**
+   * The host file the run appends a line to for each picture `web_fetch`
+   * receives to save, outside the workspace and every sandbox mount.
+   */
+  webFetchRecordPath?: string;
+
+  /**
    * The host's command endpoint behind `list_commands` and `run_command`,
    * the actor commands run as, and the id the host attributes them to.
    */
@@ -489,6 +495,9 @@ const argvOf = (
     : []),
   ...(spec.loomRetrievalConfigPath !== undefined
     ? ["--loom-retrieval-config", spec.loomRetrievalConfigPath]
+    : []),
+  ...(spec.webFetchRecordPath !== undefined
+    ? ["--web-fetch-record", spec.webFetchRecordPath]
     : []),
   ...(spec.commands !== undefined
     ? [

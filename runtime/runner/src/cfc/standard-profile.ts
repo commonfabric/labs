@@ -36,7 +36,10 @@ export {
  *   item discharges an unscreened sibling. A release gate evaluates rules one
  *   observation at a time and then over the class-aware join of what the
  *   access consumed (`access-integrity.ts`), which is what keeps each value to
- *   its own evidence. Deployments spread this into
+ *   its own evidence. For a web-page source the evaluator also binds
+ *   evidence to one value: it counts only on the value its `valueRef` names
+ *   (`dropUnboundWebPageEvidence` in `exchange-eval.ts`, §8.10.5). Deployments
+ *   spread this into
  *   `RuntimeOptions.cfcPolicyRecords` so it runs at real boundaries under
  *   `cfcPolicyEvaluation`. At a boundary a
  *   material-risk caveat is handled through the screening gradient

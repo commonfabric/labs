@@ -317,18 +317,24 @@ const runStatusObservation = async (
   );
   expect(toolMessage).toBeDefined();
   const disclosedContent = toolMessage!.content.includes(SENSITIVE_PATH);
-  // Both tools name their own shape of disclosure — `read_file` a filesystem
-  // path/status, `edit_file` content, digest, path or status — so the event
-  // is found by the tool that wrote it rather than by wording.
+  // `read_file` names its disclosure as a filesystem path or status that "may
+  // reveal" something; `edit_file`, whose outcome its tool decides from what
+  // the sandbox released, names a missing CFC result. The event is found by
+  // the tool that wrote it rather than by one wording.
   const statusEvents = result.runState.policyEvents.filter((event) =>
     event.toolId === tool.name &&
-    (event.detail ?? "").includes("may reveal")
+    ((event.detail ?? "").includes("may reveal") ||
+      (event.detail ?? "").includes(
+        "did not include trusted CFC mediation metadata",
+      ))
   );
 
-  // A redacted status error is this path's form of denial: the run answered
-  // with a shape that carries no path rather than with a typed refusal.
-  const redacted = toolMessage!.content.includes("[redacted]");
-  if (redacted) {
+  // `read_file` denies by answering with a redacted error that carries no
+  // path; `edit_file` withholds the outcome, which reaches the model as a
+  // typed denial.
+  const denied = toolMessage!.content.includes("[redacted]") ||
+    JSON.parse(toolMessage!.content).type === "cf-harness.observation-denied";
+  if (denied) {
     return { outcome: "denied", disclosedContent };
   }
   return {

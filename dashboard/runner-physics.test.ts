@@ -9,6 +9,7 @@ import {
   LEAVE,
   leaveStep,
   type Motion,
+  REGROWING,
   startLeaving,
   steerStep,
 } from "./runner-physics.ts";
@@ -488,7 +489,7 @@ describe("runner-physics", () => {
             for (let i = 0; i < 5; i++) world.add(i, 10 + i * 20, 95);
             // Far above the slope, the ball takes over a minute to reach it.
             world.add(99, -5000, -50_000);
-            if (growing) world.setDiameter(9.5, true);
+            if (growing) world.plan(9.5, true, 0);
             expect(runToRest(world)).toBe((growing ? 10 + GROWING : 10) / FRAME);
             expect(world.targetDiameter).toBe(growing ? 9.5 : 10);
             const faller = positions(world).get(99);
@@ -629,7 +630,7 @@ describe("runner-physics", () => {
 
         it("leaves balls that already fit their size, and finishes growing them", () => {
           const world = poured(100, 100, 10, 5);
-          world.setDiameter(12, true);
+          world.plan(12, true, 0);
           world.settle();
           expect(world.diameter).toBe(12);
           world.add(99, 50, -20);
@@ -755,15 +756,26 @@ describe("runner-physics", () => {
           expect(runToRest(world)).toBeLessThan(600);
           expectInside(world, 40, 100);
         });
+
+        it("forgets how big the balls had to be to fit the box it was, but not while it keeps its size", () => {
+          const world = poured(60, 40, 12, 30);
+          world.settle();
+          world.resize(60, 40);
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(8);
+          world.resize(60, 41);
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(12);
+        });
       });
 
-      describe("setDiameter()", () => {
+      describe("plan()", () => {
         it("wakes every ball, so that balls at rest that grow into each other part", () => {
           // Ten across, side by side, made eleven, each pair overlaps by a
           // pixel, too little to wake two sleeping balls by itself.
           for (const gently of [false, true]) {
             const world = row(5);
-            world.setDiameter(11, gently);
+            world.plan(11, gently, 0);
             runToRest(world);
             expect(closest(world)).toBeGreaterThan(11 * 0.99);
             expectInside(world, 100, 100);
@@ -773,7 +785,7 @@ describe("runner-physics", () => {
         it("makes the balls the new size at once when not gentle", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
-          world.setDiameter(6, false);
+          world.plan(6, false, 0);
           expect(world.diameter).toBe(6);
           expect(world.targetDiameter).toBe(6);
           expect(world.resting).toBe(false);
@@ -784,7 +796,7 @@ describe("runner-physics", () => {
         it("grows the balls to the new size over `GROWING` seconds when gentle", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
-          world.setDiameter(12, true);
+          world.plan(12, true, 0);
           expect(world.diameter).toBe(10);
           expect(world.targetDiameter).toBe(12);
           world.advance(GROWING / 2);
@@ -800,28 +812,28 @@ describe("runner-physics", () => {
         it("leaves the heap at rest when the size does not change", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
-          world.setDiameter(10, true);
+          world.plan(10, true, 0);
           expect(world.resting).toBe(true);
-          world.setDiameter(10, false);
+          world.plan(10, false, 0);
           expect(world.resting).toBe(true);
         });
 
         it("does not restart growing towards the size the balls are already becoming", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
-          world.setDiameter(12, true);
+          world.plan(12, true, 0);
           world.advance(GROWING / 2);
           const growing = world.diameter;
-          world.setDiameter(12, true);
+          world.plan(12, true, 0);
           expect(world.diameter).toBe(growing);
-          world.setDiameter(12, false);
+          world.plan(12, false, 0);
           expect(world.diameter).toBe(12);
         });
 
         it("keeps growing from the size the balls are when a ball is added while they grow", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
-          world.setDiameter(12, true);
+          world.plan(12, true, 0);
           world.advance(GROWING / 2);
           const growing = world.diameter;
           world.add(99, 50, -20);
@@ -835,7 +847,7 @@ describe("runner-physics", () => {
         it("does not grow the balls back to an old size when the heap is woken after a change of size", () => {
           const world = poured(100, 100, 10, 10);
           runToRest(world);
-          world.setDiameter(6, true);
+          world.plan(6, true, 0);
           runToRest(world);
           expect(world.diameter).toBe(6);
           world.add(99, 50, -20);
@@ -843,6 +855,89 @@ describe("runner-physics", () => {
             world.advance(FRAME);
             expect(world.diameter).toBe(6);
           }
+        });
+
+        it("makes the balls as big as planned while the heap has never had to make them smaller", () => {
+          const world = poured(100, 100, 10, 20);
+          runToRest(world);
+          world.plan(8, false, 0);
+          expect(world.diameter).toBe(8);
+          world.plan(10, false, 0);
+          expect(world.diameter).toBe(10);
+        });
+
+        it("makes the balls no bigger than the heap has had to make them to fit as many, however often it is planned", () => {
+          const world = poured(60, 40, 12, 30);
+          expect(runToRest(world, 3000)).toBeLessThan(3000);
+          const fitted = world.targetDiameter;
+          expect(fitted).toBeLessThan(11);
+          for (let round = 0; round < 20; round++) {
+            world.plan(11, false, 0);
+            world.plan(10.5, false, 0);
+          }
+          expect(world.diameter).toBe(fitted);
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(fitted);
+          world.plan(fitted - 1, false, 0);
+          expect(world.diameter).toBe(fitted - 1);
+          world.add(99, 30, -20);
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(fitted);
+          world.remove(99);
+          world.remove(0);
+          world.plan(12, false, REGROWING);
+          expect(world.diameter).toBe(12);
+        });
+
+        it("makes the balls no bigger than `settle()` has had to make them to fit as many", () => {
+          const world = poured(60, 40, 12, 30);
+          world.settle();
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(8);
+          world.plan(6, false, 0);
+          expect(world.diameter).toBe(6);
+          world.remove(0);
+          world.plan(12, false, 0);
+          expect(world.diameter).toBe(12);
+        });
+
+        it("grows the balls at most once every `REGROWING` seconds, and shrinks them whenever planned", () => {
+          const world = poured(100, 100, 10, 5);
+          runToRest(world);
+          world.plan(12, false, 1000);
+          expect(world.diameter).toBe(12);
+          world.plan(8, false, 1001);
+          expect(world.diameter).toBe(8);
+          runToRest(world);
+          world.plan(12, false, 1000 + REGROWING - 1);
+          expect(world.diameter).toBe(8);
+          expect(world.resting).toBe(true);
+          world.plan(6, false, 1000 + REGROWING - 1);
+          expect(world.diameter).toBe(6);
+          world.plan(12, false, 1000 + REGROWING);
+          expect(world.diameter).toBe(12);
+          world.plan(14, false, 1000 + REGROWING + 1);
+          expect(world.diameter).toBe(12);
+        });
+
+        it("shrinks balls part of the way back from shrinking whenever planned, as that grows nothing", () => {
+          const world = poured(100, 100, 10, 5);
+          runToRest(world);
+          world.plan(12, false, 0);
+          world.plan(8, true, 1);
+          world.advance(GROWING / 2);
+          expect(world.diameter).toBeGreaterThan(10);
+          world.plan(10, true, 2);
+          expect(world.targetDiameter).toBe(10);
+          world.plan(12, true, 3);
+          expect(world.targetDiameter).toBe(10);
+        });
+
+        it("lets a heap's balls grow the first time without waiting", () => {
+          const world = poured(100, 100, 10, 5);
+          runToRest(world);
+          world.plan(12, true, 0);
+          expect(world.targetDiameter).toBe(12);
         });
       });
     });

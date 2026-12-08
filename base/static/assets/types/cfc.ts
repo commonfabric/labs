@@ -59,6 +59,8 @@ export declare const CFC_ATOM_TYPE: {
   readonly InjectionSafe: "https://commonfabric.org/cfc/atom/InjectionSafe";
   readonly LinkReference: "https://commonfabric.org/cfc/atom/LinkReference";
   readonly LlmDerived: "https://commonfabric.org/cfc/atom/LlmDerived";
+  readonly NetworkProvenance:
+    "https://commonfabric.org/cfc/atom/NetworkProvenance";
   readonly Origin: "https://commonfabric.org/cfc/atom/Origin";
   readonly Policy: "https://commonfabric.org/cfc/atom/Policy";
   readonly PolicyCertified: "https://commonfabric.org/cfc/atom/PolicyCertified";
@@ -141,9 +143,26 @@ export type CfcFetchExternalIngestAtom = CfcAtomObject & {
   readonly channel?: never;
   readonly audience?: never;
 };
+export type CfcUrlFetchExternalIngestAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.ExternalIngest;
+  readonly kind: "url-fetch";
+  readonly url: string;
+  readonly finalUrl: string;
+  readonly receivedAt: string;
+  readonly valueDigest: string;
+  readonly pinnedSource?: never;
+  readonly channel?: never;
+  readonly audience?: never;
+};
+export type CfcNetworkProvenanceAtom = CfcAtomObject & {
+  readonly type: typeof CFC_ATOM_TYPE.NetworkProvenance;
+  readonly host: string;
+  readonly tls: boolean;
+};
 export type CfcExternalIngestAtom =
   | CfcVouchedChannelExternalIngestAtom
-  | CfcFetchExternalIngestAtom;
+  | CfcFetchExternalIngestAtom
+  | CfcUrlFetchExternalIngestAtom;
 export type CfcUserAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.User;
   readonly subject: string;
@@ -283,6 +302,7 @@ export type CfcDisclosureRenderedAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.DisclosureRendered;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly sink: string;
   readonly renderRef: CfcAtom;
   readonly snapshotDigest: string;
@@ -293,6 +313,7 @@ export type CfcDisclosureAcknowledgedAtom = CfcAtomObject & {
   readonly user: string;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly renderRef: CfcAtom;
   readonly snapshotDigest: string;
   readonly sink?: string;
@@ -302,6 +323,7 @@ export type CfcDisclaimerAttachedAtom = CfcAtomObject & {
   readonly sink: string;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly disclaimerDigest: string;
   readonly formatter?: CfcAtom;
 };
@@ -313,6 +335,7 @@ export type CfcCaveatAssessmentAtom = CfcAtomObject & {
   readonly type: typeof CFC_ATOM_TYPE.CaveatAssessment;
   readonly kind: string;
   readonly source: CfcAtom;
+  readonly valueRef?: CfcAtom;
   readonly assessor: CfcAtom;
   readonly evidenceDigest: string;
   readonly result: "supported" | "rejected";
@@ -389,6 +412,16 @@ export declare const cfcAtom: {
     receivedAt: string,
     valueDigest: string,
   ) => CfcFetchExternalIngestAtom;
+  readonly networkProvenance: (
+    host: string,
+    tls: boolean,
+  ) => CfcNetworkProvenanceAtom;
+  readonly externalUrlFetchIngest: (
+    url: string,
+    finalUrl: string,
+    receivedAt: string,
+    valueDigest: string,
+  ) => CfcUrlFetchExternalIngestAtom;
   readonly promptSlotBound: <Source extends CfcAtom, Role extends string>(
     source: Source,
     role: Role,
@@ -440,6 +473,7 @@ export declare const cfcAtom: {
   readonly disclosureRendered: (fields: {
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     sink: string;
     renderRef: CfcAtom;
     snapshotDigest: string;
@@ -449,6 +483,7 @@ export declare const cfcAtom: {
     user: string;
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     renderRef: CfcAtom;
     snapshotDigest: string;
     sink?: string;
@@ -457,12 +492,14 @@ export declare const cfcAtom: {
     sink: string;
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     disclaimerDigest: string;
     formatter?: CfcAtom;
   }) => CfcDisclaimerAttachedAtom;
   readonly caveatAssessment: (fields: {
     kind: string;
     source: CfcAtom;
+    valueRef?: CfcAtom;
     assessor: CfcAtom;
     evidenceDigest: string;
     result: "supported" | "rejected";

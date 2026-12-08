@@ -5267,17 +5267,7 @@ export class Runtime {
    */
   async loadProfileDelegations(): Promise<number> {
     if (this.storageManager.addDelegationChain === undefined) return 0;
-    const home = this.getHomeSpaceCell();
-    const profiles = home.key("defaultPattern").key("profiles").asSchema(
-      profileLinkListSchema,
-    );
-    await profiles.sync();
-    const links = profiles.get();
-    if (!Array.isArray(links)) return 0;
-    const spaces = links.flatMap((link) => {
-      const space = link.getAsNormalizedFullLink().space;
-      return space === home.space ? [] : [space];
-    });
+    const spaces = await this.homeProfileSpaces();
     // The records are read together, so that their reads reach the server
     // holding Home as one request rather than as a round trip per profile.
     const recorded = await Promise.all(
@@ -5296,14 +5286,36 @@ export class Runtime {
   }
 
   /**
-   * The delegations the Home space records over `space`, as their bytes,
-   * oldest first: the one the space issued to this key when it was created
-   * to own itself, and any added beside it since. Empty for a space Home
-   * records none for. Each is a copy, the caller's to keep or change.
+   * The spaces of the profiles in the Home space's `profiles` list, other
+   * than the Home space itself, in the list's order.
    */
-  async recordedDelegations(space: MemorySpace): Promise<Uint8Array[]> {
+  async homeProfileSpaces(): Promise<MemorySpace[]> {
+    const home = this.getHomeSpaceCell();
+    const profiles = home.key("defaultPattern").key("profiles").asSchema(
+      profileLinkListSchema,
+    );
+    await profiles.sync();
+    const links = profiles.get();
+    if (!Array.isArray(links)) return [];
+    return links.flatMap((link) => {
+      const space = link.getAsNormalizedFullLink().space;
+      return space === home.space ? [] : [space];
+    });
+  }
+
+  /**
+   * The delegations `from`, the Home space by default, records over `space`,
+   * as their bytes, oldest first: the one the space issued to this key when
+   * it was created to own itself, and any added beside it since. Empty for a
+   * space `from` records none for. Each is a copy, the caller's to keep or
+   * change.
+   */
+  async recordedDelegations(
+    space: MemorySpace,
+    from: MemorySpace = this.getHomeSpaceCell().space,
+  ): Promise<Uint8Array[]> {
     const record = this.getCell(
-      this.getHomeSpaceCell().space,
+      from,
       delegationsCause(space),
       delegationRecordSchema,
     );

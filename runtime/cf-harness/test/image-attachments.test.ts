@@ -12,6 +12,7 @@ import { join } from "@std/path";
 import {
   createHarnessImageAttachment,
   decodeHarnessInlineImage,
+  imageMediaTypeOf,
   isRelativePathWithinWorkspace,
   materializeImageAttachmentContentPart,
   parseImageAttachmentPaths,
@@ -58,6 +59,46 @@ const makeWorkspaceImage = async (
   await Deno.writeFile(imagePath, bytes);
   return { workspace, imagePath };
 };
+
+describe("imageMediaTypeOf()", () => {
+  const bytes = (...parts: (string | number[])[]) =>
+    new Uint8Array(
+      parts.flatMap((part) =>
+        typeof part === "string"
+          ? [...part].map((char) => char.charCodeAt(0))
+          : part
+      ),
+    );
+
+  it("returns the format each picture signature opens", () => {
+    expect(imageMediaTypeOf(bytes([0x89], "PNG\r\n", [0x1a, 0x0a]))).toBe(
+      "image/png",
+    );
+    expect(imageMediaTypeOf(bytes([0xff, 0xd8, 0xff, 0xdb]))).toBe(
+      "image/jpeg",
+    );
+    expect(imageMediaTypeOf(bytes("GIF87a"))).toBe("image/gif");
+    expect(imageMediaTypeOf(bytes("GIF89a", [0]))).toBe("image/gif");
+    expect(imageMediaTypeOf(bytes("RIFF", [1, 2, 3, 4], "WEBPVP8 "))).toBe(
+      "image/webp",
+    );
+  });
+
+  it("returns `undefined` for bytes that only nearly open with a signature", () => {
+    for (
+      const near of [
+        bytes([0x89], "PNG\r\n", [0x1a]),
+        bytes([0xff, 0xd8]),
+        bytes("GIF88a"),
+        bytes("RIFF", [1, 2, 3, 4], "WAVE"),
+        bytes("<svg>"),
+        bytes(),
+      ]
+    ) {
+      expect(imageMediaTypeOf(near)).toBeUndefined();
+    }
+  });
+});
 
 test("isRelativePathWithinWorkspace rejects escaped and absolute relative results", () => {
   const cases: Array<[string, boolean]> = [

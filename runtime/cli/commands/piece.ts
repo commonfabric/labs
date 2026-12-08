@@ -38,6 +38,7 @@ import { decode } from "@commonfabric/text/utf8";
 import { maxOf } from "@commonfabric/collections/math";
 
 import { deleteSpace } from "../lib/acl.ts";
+import { retireIdentity } from "../lib/retire.ts";
 import { normalizeApiUrl } from "../lib/api-url.ts";
 import {
   type PhaseRetarget,
@@ -2239,6 +2240,72 @@ export function buildDeleteSpaceCommand(
       "The space's own DID, which a mistyped --space never resolves to.",
     );
   return targetOptions(command.action(act), { global: false });
+}
+
+/**
+ * `id retire`, which deletes the identity's data on a server that nobody else
+ * can read, then its Home space
+ * (`docs/specs/random-space-identities.md`, "Retiring an identity"). It runs
+ * only with `--confirm` naming the identity's own DID.
+ */
+export function buildRetireIdentityCommand(
+  deps: {
+    retireIdentity?: typeof retireIdentity;
+    render?: (value: string) => void;
+  } = {},
+  // deno-lint-ignore no-explicit-any
+): Command<any> {
+  const act = async (options: SpaceCommandCLIOptions) => {
+    refuseJsonOutput("id retire", options);
+    setQuietMode(!!options.quiet);
+    if (options.confirm === undefined) {
+      throw new ValidationError(
+        "Retiring an identity cannot be undone: --confirm <identity-DID> " +
+          "has to name the identity's own DID.",
+        { exitCode: 1 },
+      );
+    }
+    const show = deps.render ?? render;
+    await (deps.retireIdentity ?? retireIdentity)(
+      parseIdentityTargetOptions(options),
+      options.confirm,
+      ({ space, outcome, reason }) =>
+        show(
+          reason === undefined
+            ? `${outcome} ${space}`
+            : `${outcome} ${space}: ${reason}`,
+        ),
+    );
+    show(
+      "Only spaces nobody else can read were deleted. Every space anyone " +
+        "else can read was kept, with what the identity wrote there, and so " +
+        "was every space such a space records.",
+    );
+  };
+  // deno-lint-ignore no-explicit-any
+  const command: Command<any> = new Command()
+    .description(
+      "Delete, for good, the identity's spaces on the server that nobody " +
+        "else can read, among those its Home space lists and those they " +
+        "record through inSpace, then its Home space. A space anyone else " +
+        "can read is kept, and a space none of these records name is left " +
+        "in place. Each line names a space and whether it was deleted, already " +
+        "deleted, absent, or kept, with why. A failure stops before the " +
+        "Home space; running again carries on. Runs only with --confirm " +
+        "naming the identity's own DID.",
+    )
+    .example(
+      cliText(
+        `cf id retire ${EX_ID} -a http://localhost:${ports.toolshed} ` +
+          "--confirm did:key:z6Mk...",
+      ),
+      "Retire the identity in the keyfile from that server.",
+    )
+    .option(
+      "--confirm <identity-did:string>",
+      "The identity's own DID, which no other keyfile has.",
+    );
+  return targetOptions(command.action(act), { global: false, space: false });
 }
 
 /**

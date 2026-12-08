@@ -203,7 +203,7 @@ export class ServingPortBridge {
    */
   async init(
     init: ServingWorkerInit,
-  ): Promise<{ lifetimeLock: string | undefined; heapSizeLimit: number }> {
+  ): Promise<BridgeRequests["worker.init"]["result"]> {
     await this.#workerReady.promise;
     return await this.#endpoint.request("worker.init", init);
   }
@@ -415,11 +415,12 @@ export class ServingPortBridge {
     );
     endpoint.onRequest(
       "server.judgeCurrencyRoots",
-      ({ space, roots, excludePrincipal, epoch, running }) =>
+      ({ space, roots, excludePrincipal, epoch, running, scoped }) =>
         server.judgeCurrencyRoots(space, roots, {
           ...(excludePrincipal !== undefined && { excludePrincipal }),
           epoch,
           ...(running !== undefined && { running }),
+          ...(scoped !== undefined && { scoped }),
         }),
     );
     endpoint.onRequest(

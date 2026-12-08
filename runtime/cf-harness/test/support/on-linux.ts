@@ -37,7 +37,8 @@ import { createLoomLocalCfHarnessHost as createLoomLocalCfHarnessHostOnHost } fr
  * A home whose store holds everything the Linux default takes from it: a
  * `runsc` that runs nothing, an empty rootfs and an empty CFC policy, and a
  * `pasta`, an `unshare` and a `setpriv` beside it that run nothing, which the
- * exports find for the default's network. Made
+ * exports find for the `sandbox` network of a run that forwards host ports or
+ * names `bridge`. Made
  * once per process outside every tree a case mounts, and removed as the
  * process ends.
  */

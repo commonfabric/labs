@@ -32,4 +32,15 @@ installSilentBackstopGuard([
       "fixture withholds the frame (a manual fan-out it never flushed) or the " +
       "caught-up path regressed.",
   },
+  {
+    logger: "storage.v2.remote",
+    key: "socket-silent",
+    meaning: "a memory socket in src/storage/v2-remote-session.ts neither " +
+      "opened nor answered its first frame within MEMORY_SOCKET_SILENCE_MS, " +
+      "so the transport dialed a second beside it. Under auto-advance that " +
+      "is a 20 s logical jump: either the test crosses a real socket, which " +
+      "the clock cannot see is in flight, and its file needs " +
+      "`useRealClock()`, or its hand-driven socket was never opened or " +
+      "never answered the first frame.",
+  },
 ]);

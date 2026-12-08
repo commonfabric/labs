@@ -330,6 +330,7 @@ describe("serving-port-plane", () => {
           excludePrincipal: alice,
           epoch: "release-7",
           running: ["of:running"],
+          scoped: ["of:argument"],
         }),
       ).toEqual({
         servable: [{
@@ -361,6 +362,7 @@ describe("serving-port-plane", () => {
           excludePrincipal: alice,
           epoch: "release-7",
           running: ["of:running"],
+          scoped: ["of:argument"],
         },
       ]);
     });

@@ -680,6 +680,32 @@ ruling: the deciding sites keep their `SPEC-PENDING` markers, and the
 conformance statement's §12 records the gap until specs#113 merges and a
 reconciled pin addresses it.
 
+The labels and provenance of `web_fetch` in runs that do not browse
+(`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in
+`runtime/cf-harness/src/tools/web-fetch.ts`, the `web_fetch` observation in
+`runtime/cf-harness/src/prompt-loop.ts`, and the record's label in
+`runtime/cf-harness/src/engine.ts`) implement
+[specs#120](https://github.com/commonfabric/specs/pull/120), §13.14 rows WF1 to
+WF5, which merged after the snapshot's pin. Those sites keep the
+`SPEC-PENDING` marker until the snapshot is regenerated at a commit that
+holds the ruling, as step 4 says. Every result the model is shown carries the
+two prompt caveats sourced to the web page at each origin the fetch asked, and
+none where the run's read ceiling and observation policy do not admit them,
+since then the tool fetches nothing. A call that saves a picture is a write,
+authorized as one and refused to a read-only subagent profile, and where the
+sandbox runs under a CFC policy the file carries those caveats and the run's
+model-context label. The `kind: "url-fetch"` variant of `ExternalIngest` and
+`NetworkProvenance` are declared in `base/api/cfc.ts`; the runtime mints them
+only into the record a host asks for with `--web-fetch-record`, and stores
+them nowhere. §8.10.5's requirement that evidence about a web-page source
+carry a `valueRef` naming the current value is decided by
+`dropUnboundWebPageEvidence` in `runtime/runner/src/cfc/exchange-eval.ts`,
+which the exchange evaluator applies to the integrity its guards match. It
+refuses more than the pin, which lacks the rule, and carries the same marker
+until the regeneration. §8.10.5 is not a critical section, so the manifest
+takes no row for it. The conformance statement's §14 records the departures
+from the ruling and from the pinned text.
+
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
 `runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's

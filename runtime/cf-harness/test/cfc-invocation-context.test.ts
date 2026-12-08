@@ -13,6 +13,22 @@ import {
 } from "../src/contracts/cfc-invocation-context.ts";
 import { CFC_PROMPT_SLOT_BOUND_ATOM_TYPE } from "../src/contracts/prompt-slot.ts";
 
+test("summarizeCfcInvocationText counts text as its UTF-8 bytes and bytes as they are", async () => {
+  const bytes = new Uint8Array([0xc3, 0xa9]);
+
+  assertEquals(
+    await summarizeCfcInvocationText(bytes),
+    await summarizeCfcInvocationText("é"),
+  );
+  const notUtf8 = await summarizeCfcInvocationText(new Uint8Array([0xff]));
+  assertEquals(notUtf8.bytes, 1);
+  assertEquals(
+    notUtf8.digest ===
+      (await summarizeCfcInvocationText("\ufffd")).digest,
+    false,
+  );
+});
+
 test("createHarnessCfcInvocationContext summarizes measured invocation inputs without raw values", async () => {
   // Spec: specs/cfc/18-runtime-implementation-profiles.md §18.2.4.1
   // requires measured execution bundles to bind argv/env/cwd facts. The
@@ -22,7 +38,7 @@ test("createHarnessCfcInvocationContext summarizes measured invocation inputs wi
   const command = "printf '%s' \"$SECRET_TOKEN\"";
   const argv = ["/bin/printf", "%s", "secret-argv"];
   const args = ["/workspace/secret.txt", "append"];
-  const stdinText = "secret stdin payload";
+  const stdin = "secret stdin payload";
   const env = {
     SECRET_TOKEN: "secret env payload",
     PUBLIC_MODE: "observe",
@@ -82,7 +98,7 @@ test("createHarnessCfcInvocationContext summarizes measured invocation inputs wi
     command,
     argv,
     args,
-    stdinText,
+    stdin,
     env,
     cfcInputLabels,
   });
@@ -95,7 +111,7 @@ test("createHarnessCfcInvocationContext summarizes measured invocation inputs wi
   assertEquals(context.inputs.args, await summarizeCfcInvocationSequence(args));
   assertEquals(
     context.inputs.stdin,
-    await summarizeCfcInvocationText(stdinText),
+    await summarizeCfcInvocationText(stdin),
   );
   assertEquals(context.inputs.env, {
     type: "cf-harness.env-summary",
@@ -111,7 +127,7 @@ test("createHarnessCfcInvocationContext summarizes measured invocation inputs wi
     const rawValue of [
       command,
       "secret-argv",
-      stdinText,
+      stdin,
       "secret env payload",
     ]
   ) {
@@ -155,7 +171,7 @@ test("createHarnessCfcInvocationContext derives integrity prompt-slot influence 
       promptSlotPresent: true,
     },
     command: "printf hello",
-    stdinText: "model-authored stdin",
+    stdin: "model-authored stdin",
     cfcInputLabelPaths: [["command"], ["stdin"]],
   });
 

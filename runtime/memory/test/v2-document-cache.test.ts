@@ -1176,12 +1176,13 @@ describe("v2 document cache", () => {
         1,
         "the patched revision was not served from the cache",
       );
-      // The next commit stages its own new revision the same way: one more
-      // entry, nothing counted twice — the byte accounting equals the
-      // entries' weights.
+      // The next commit stages its own new revision the same way, and it
+      // takes the place of the one before it: one entry, nothing counted
+      // twice — the byte accounting equals the entries' weights.
       patch(3, "again");
       const after = documentCacheDiagnostics(engine);
-      assertEquals(after.entries, 2);
+      assertEquals(after.entries, 1);
+      assertEquals(after.superseded - merged.superseded, 1);
       assertEquals(storedValue(engine, 0), {
         value: { seed: true, edited: true, again: true },
       });
@@ -1242,6 +1243,153 @@ describe("v2 document cache", () => {
       assertEquals(served.bytes, encodedWeight({ value: "c".repeat(20) }));
       assertEquals(storedValue(engine, 0), { value: "c".repeat(20) });
       assertEquals(documentCacheDiagnostics(engine).hits - served.hits, 1);
+    });
+  });
+
+  describe("superseded revisions", () => {
+    // A document that grows with every commit, read after each one the way a
+    // runtime reads what it has just written. Each revision holds the whole
+    // document, so a cache that kept every revision would keep the document
+    // once per commit.
+    //
+    // `snapshotInterval` is set past the commit count so that no snapshot
+    // ends the patch span a rebuild resumes within.
+
+    const commits = 60;
+    const snapshots = { snapshotInterval: 1000 };
+
+    /** A commit whose one operation adds the field `k<n>` to the first
+     * seeded entity. */
+    const commitGrowth = (engine: Engine, localSeq: number, n: number) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        commit: commit(localSeq, {
+          operations: [{
+            op: "patch",
+            id: entityId(0),
+            patches: [{
+              op: "add",
+              path: `/value/k${n}`,
+              value: "x".repeat(64),
+            }],
+          }],
+        }),
+      } as never);
+
+    /** Seeds one entity and commits `commits` growth patches to it, reading
+     * it after each one, and returns the diagnostics as seeding and the read
+     * after it left them. */
+    const grow = (engine: Engine) => {
+      seed(engine, 1, () => ({}));
+      storedValue(engine, 0);
+      const seeded = documentCacheDiagnostics(engine);
+      for (let n = 1; n <= commits; n++) {
+        commitGrowth(engine, n + 1, n);
+        storedValue(engine, 0);
+      }
+      return seeded;
+    };
+
+    it("holds one entry for a document committed many times, weighing its newest revision", async () => {
+      await withEngine((engine) => {
+        const seeded = grow(engine);
+        const after = documentCacheDiagnostics(engine);
+        expect(after.entries).toBe(1);
+        expect(after.bytes).toBe(encodedWeight(storedValue(engine, 0)));
+        expect(after.evictions - seeded.evictions).toBe(0);
+        // The seeded revision and every patched one but the newest.
+        expect(after.superseded - seeded.superseded).toBe(commits);
+      }, snapshots);
+    });
+
+    it("replays one stored row per commit across a run of patch commits", async () => {
+      await withEngine((engine) => {
+        const seeded = grow(engine);
+        const after = documentCacheDiagnostics(engine);
+
+        // Each commit's read-back misses and rebuilds its revision from the
+        // one before it, replaying the single row the commit wrote; the read
+        // that follows is served. The first rebuild starts at the seeded
+        // base rather than resuming from a patched revision.
+        expect(after.patchReplays - seeded.patchReplays).toBe(commits);
+        expect(after.resumes - seeded.resumes).toBe(commits - 1);
+        expect(after.misses - seeded.misses).toBe(commits);
+        expect(after.hits - seeded.hits).toBe(commits);
+        const value = storedValue(engine, 0) as {
+          value: Record<string, string>;
+        };
+        expect(Object.keys(value.value).length).toBe(commits);
+      }, snapshots);
+    });
+
+    it("keeps the newest revision cached when a read at an older seq is cached", async () => {
+      // With snapshots off a commit reads nothing back, so no revision but
+      // the ones read here has ever been decoded, and the read at the older
+      // seq cannot be served from a copy some earlier read still holds.
+
+      await withEngine((engine) => {
+        seed(engine, 1, () => ({}));
+        for (let n = 1; n <= 20; n++) commitGrowth(engine, n + 1, n);
+        const head = storedValue(engine, 0);
+        expect(documentCacheDiagnostics(engine).entries).toBe(1);
+
+        const beforeOlder = documentCacheDiagnostics(engine);
+        const older = read(engine, { id: entityId(0), seq: 10 } as never);
+        expect(Object.keys((older as { value: object }).value).length).toBe(9);
+        const afterOlder = documentCacheDiagnostics(engine);
+        expect(afterOlder.misses - beforeOlder.misses).toBe(1);
+        expect(afterOlder.entries).toBe(2);
+        expect(afterOlder.superseded - beforeOlder.superseded).toBe(0);
+
+        expect(storedValue(engine, 0)).toBe(head);
+        expect(documentCacheDiagnostics(engine).hits - afterOlder.hits).toBe(1);
+
+        // The next revision supersedes both.
+        commitGrowth(engine, 22, 21);
+        storedValue(engine, 0);
+        const after = documentCacheDiagnostics(engine);
+        expect(after.entries).toBe(1);
+        expect(after.superseded - afterOlder.superseded).toBe(2);
+      }, { snapshotInterval: 0 });
+    });
+
+    it("serves a read at an older seq without evicting to cache it when the cache is full", async () => {
+      // Snapshots off, as above, so the older revision is decoded only by
+      // the read here.
+
+      await withEngine((engine) => {
+        seed(engine, 1, () => ({}));
+        for (let n = 1; n <= 20; n++) commitGrowth(engine, n + 1, n);
+        const head = storedValue(engine, 0);
+
+        const before = documentCacheDiagnostics(engine);
+        const older = read(engine, { id: entityId(0), seq: 10 } as never);
+        expect(Object.keys((older as { value: object }).value).length).toBe(9);
+        const after = documentCacheDiagnostics(engine);
+        expect(after.misses - before.misses).toBe(1);
+        expect(after.entries).toBe(1);
+        expect(after.evictions - before.evictions).toBe(0);
+
+        expect(storedValue(engine, 0)).toBe(head);
+        expect(documentCacheDiagnostics(engine).hits - after.hits).toBe(1);
+      }, { snapshotInterval: 0, documentCacheMaxEntries: 1 });
+    });
+
+    it("serves a superseded revision a reader still holds from that reader's copy", async () => {
+      await withEngine((engine) => {
+        seed(engine, 1, () => ({}));
+        commitGrowth(engine, 2, 1);
+        const held = storedValue(engine, 0);
+        commitGrowth(engine, 3, 2);
+        storedValue(engine, 0);
+        expect(documentCacheDiagnostics(engine).entries).toBe(1);
+
+        const before = documentCacheDiagnostics(engine);
+        expect(read(engine, { id: entityId(0), seq: 2 } as never)).toBe(held);
+        const after = documentCacheDiagnostics(engine);
+        expect(after.heldHits - before.heldHits).toBe(1);
+        expect(after.patchReplays - before.patchReplays).toBe(0);
+      }, snapshots);
     });
   });
 

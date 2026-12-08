@@ -144,16 +144,14 @@ const withPasta = (name: string): string | undefined =>
 
 /**
  * The selection of a defaulted Linux runtime for root, taken whole from
- * `store`, with pasta giving it the default network under `unshare`.
+ * `store`, on the network it has where none is named: runsc's own loopback,
+ * which needs no pasta.
  */
 const fromLinuxStore = (store: string): SandboxRuntimeSelection => ({
   sandboxRuntimeKind: "runsc",
   sandboxRootfs: join(store, LINUX_ROOTFS),
   sandboxCfcPolicy: join(store, LINUX_POLICY),
   sandboxRunscBinary: join(store, LINUX_RUNSC),
-  sandboxRunscNetworkHelper: PASTA,
-  sandboxRunscUnshare: UNSHARE,
-  sandboxRunscSetpriv: SETPRIV,
   sandboxRuntimeChoice: {
     runtime: "runsc",
     source: "default",
@@ -162,12 +160,27 @@ const fromLinuxStore = (store: string): SandboxRuntimeSelection => ({
   },
 });
 
-/** `selection` as a process that is not root gets it, with no `unshare`. */
-const withoutUnshare = (
+/**
+ * `selection` on root's `sandbox` network, which pasta gives under `unshare`,
+ * reaching `forwardedHostPorts` and, where `internet` says, the internet.
+ */
+const onPastaNetwork = (
   selection: SandboxRuntimeSelection,
-): SandboxRuntimeSelection => {
-  const { sandboxRunscUnshare: _, ...rest } = selection;
-  return rest;
+  forwardedHostPorts: readonly number[],
+  internet: boolean,
+): SandboxRuntimeSelection => ({
+  ...selection,
+  sandboxRunscNetworkMode: "sandbox",
+  sandboxRunscNetworkHelper: PASTA,
+  sandboxRunscUnshare: UNSHARE,
+  sandboxRunscSetpriv: SETPRIV,
+  sandboxRunscForwardedHostPorts: forwardedHostPorts,
+  ...(internet ? { sandboxRunscInternet: true as const } : {}),
+});
+
+/** A lookup that fails the case where anything is looked for. */
+const looksForNothing = (name: string): string | undefined => {
+  throw new Error(`looked for \`${name}\``);
 };
 
 /** The refusal of a Linux default whose store has `problem` in its way. */
@@ -898,10 +911,7 @@ describe("sandbox-runtime-default", () => {
               );
             },
           }),
-        ).toEqual({
-          ...withoutUnshare(fromLinuxStore(store)),
-          sandboxRunscRootless: true,
-        });
+        ).toEqual({ ...fromLinuxStore(store), sandboxRunscRootless: true });
         expect(read).toEqual([
           "user.max_user_namespaces",
           "kernel.unprivileged_userns_clone",
@@ -1025,9 +1035,8 @@ describe("sandbox-runtime-default", () => {
             { uid: () => 1000, readSysctl: () => Promise.resolve(undefined) },
           ),
         ).toEqual({
-          // The named `runsc` runs as it is, and pasta as this user does: no
-          // `unshare`, which is root's alone.
-          ...withoutUnshare(fromLinuxStore(store)),
+          // The named `runsc` runs as it is, not rootless.
+          ...fromLinuxStore(store),
           sandboxRunscBinary: "/usr/local/bin/runsc",
         });
       });
@@ -1098,42 +1107,66 @@ describe("sandbox-runtime-default", () => {
           .toEqual(fromLinuxStore(store));
       });
 
-      it("throws where no `pasta` gives the default network, naming passt and the networks that need none", async () => {
-        await installLinuxStore(home);
+      it("returns the native runtime on runsc's own loopback, looking for no `pasta`, where no network is named and no port is listed", async () => {
+        const store = await installLinuxStore(home);
 
-        for (const named of [undefined, "bridge"]) {
-          const refusal = await rejection(
-            select(
-              {
-                HOME: home,
-                ...(named !== undefined
-                  ? { CF_HARNESS_DOCKER_NETWORK_MODE: named }
-                  : {}),
-              },
-              {},
-              { which: () => undefined },
-            ),
-          );
-
-          expect(refusal).toBeInstanceOf(HarnessControlError);
-          expect(refusal).toMatchObject({
-            message: "No sandbox runtime is named, so the default applies, " +
-              "which on Linux is the native `runsc` runtime, and its " +
-              "network, which gives a container egress and the host at " +
-              "`host.docker.internal`, is `pasta`'s, from passt, and no " +
-              "`pasta` is on `PATH`. Install passt (`sudo apt install " +
-              "passt`), or name a network with " +
-              "`CF_HARNESS_DOCKER_NETWORK_MODE=none` or " +
-              "`CF_HARNESS_DOCKER_NETWORK_MODE=host`.",
+        for (const uid of [0, 1000]) {
+          const selection = await select({ HOME: home }, {}, {
+            uid: () => uid,
+            readSysctl: () => Promise.resolve(undefined),
+            which: looksForNothing,
           });
+
+          expect(selection).toEqual({
+            ...fromLinuxStore(store),
+            ...(uid !== 0 ? { sandboxRunscRootless: true } : {}),
+          });
+          expect(selection.sandboxRunscNetworkMode).toBeUndefined();
         }
+        // A network that is named does look.
+        expect(
+          await rejection(
+            select(
+              { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" },
+              {},
+              {
+                which: looksForNothing,
+              },
+            ),
+          ),
+        ).toMatchObject({ message: "looked for `pasta`" });
       });
 
-      it("throws for root where no `unshare` gives pasta a mount namespace of its own", async () => {
+      it("throws under `bridge` where no `pasta` gives its network, naming passt and offering to name no `bridge`", async () => {
+        const store = await installLinuxStore(home);
+
+        const refusal = await rejection(
+          select(
+            { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" },
+            {},
+            { which: () => undefined },
+          ),
+        );
+
+        expect(refusal).toBeInstanceOf(HarnessControlError);
+        expect(refusal).toMatchObject({
+          message: "No sandbox runtime is named, so the default applies, " +
+            "which on Linux is the native `runsc` runtime, and its " +
+            "network is `pasta`'s, from passt, and no `pasta` is on " +
+            "`PATH`. Install passt (`sudo apt install " +
+            "passt`), or name no `bridge` network in " +
+            "`CF_HARNESS_DOCKER_NETWORK_MODE`.",
+        });
+        expect(
+          await select({ HOME: home }, {}, { which: () => undefined }),
+        ).toEqual(fromLinuxStore(store));
+      });
+
+      it("throws for root under `bridge` where no `unshare` gives pasta a mount namespace of its own", async () => {
         await installLinuxStore(home);
 
         const refusal = await rejection(
-          select({ HOME: home }, {}, {
+          select({ HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" }, {}, {
             which: (name) => name === "unshare" ? undefined : withPasta(name),
           }),
         );
@@ -1143,20 +1176,26 @@ describe("sandbox-runtime-default", () => {
           "its network is `pasta`'s, which for root runs in a mount namespace " +
             "of its own that `unshare` (util-linux) makes, and no `unshare` " +
             "is on `PATH`. Install util-linux, run as a user that is not " +
-            "root, or name a network with",
+            "root, or name no `bridge` network in " +
+            "`CF_HARNESS_DOCKER_NETWORK_MODE`.",
         );
       });
 
-      it("throws where no `setpriv` ties what pasta runs to pasta, for root and for a user that is not root", async () => {
+      it("throws under `bridge` where no `setpriv` ties what pasta runs to pasta, for root and for a user that is not root", async () => {
         await installLinuxStore(home);
 
         for (const uid of [0, 1000]) {
           const refusal = await rejection(
-            select({ HOME: home }, {}, {
-              uid: () => uid,
-              readSysctl: () => Promise.resolve(undefined),
-              which: (name) => name === "setpriv" ? undefined : withPasta(name),
-            }),
+            select(
+              { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" },
+              {},
+              {
+                uid: () => uid,
+                readSysctl: () => Promise.resolve(undefined),
+                which: (name) =>
+                  name === "setpriv" ? undefined : withPasta(name),
+              },
+            ),
           );
 
           expect(refusal).toBeInstanceOf(HarnessControlError);
@@ -1164,7 +1203,8 @@ describe("sandbox-runtime-default", () => {
             "its network is `pasta`'s, and a container under pasta outlives " +
               "a `pasta` that is stopped unless `setpriv` (util-linux) ties " +
               "it to pasta, and no `setpriv` is on `PATH`. Install " +
-              "util-linux, or name a network with",
+              "util-linux, or name no `bridge` network in " +
+              "`CF_HARNESS_DOCKER_NETWORK_MODE`.",
           );
         }
       });
@@ -1174,7 +1214,11 @@ describe("sandbox-runtime-default", () => {
 
         const refusal = await rejection(
           select(
-            { HOME: home, CF_HARNESS_RUNSC_BINARY: "/usr/local/bin/runsc" },
+            {
+              HOME: home,
+              CF_HARNESS_RUNSC_BINARY: "/usr/local/bin/runsc",
+              CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
+            },
             {},
             {
               uid: () => 1000,
@@ -1194,24 +1238,28 @@ describe("sandbox-runtime-default", () => {
             "process that is not root. Allow one with `sudo sysctl -w " +
             "kernel.unprivileged_userns_clone=1` (and a file in " +
             "`/etc/sysctl.d` to keep it across boots), run as root, or name " +
-            "a network with `CF_HARNESS_DOCKER_NETWORK_MODE=none` or " +
-            "`CF_HARNESS_DOCKER_NETWORK_MODE=host`",
+            "no `bridge` network in `CF_HARNESS_DOCKER_NETWORK_MODE`.",
         );
         // A network that needs no pasta needs no user namespace of it.
-        expect(
-          await select(
+        for (const named of ["none", undefined]) {
+          const selection = await select(
             {
               HOME: home,
               CF_HARNESS_RUNSC_BINARY: "/usr/local/bin/runsc",
-              CF_HARNESS_DOCKER_NETWORK_MODE: "none",
+              ...(named !== undefined
+                ? { CF_HARNESS_DOCKER_NETWORK_MODE: named }
+                : {}),
             },
             {},
             {
               uid: () => 1000,
               readSysctl: () => Promise.reject(new Error("not read")),
             },
-          ),
-        ).toMatchObject({ sandboxRunscNetworkMode: "none" });
+          );
+
+          expect(selection.sandboxRunscNetworkMode).toBe(named);
+          expect(selection.sandboxRunscNetworkHelper).toBeUndefined();
+        }
       });
 
       it("throws for a `runsc` named by a process whose user cannot be read, rather than guess how pasta runs", async () => {
@@ -1220,11 +1268,19 @@ describe("sandbox-runtime-default", () => {
         await Deno.writeTextFile(binary, "#!/bin/sh\n", { mode: 0o755 });
 
         const refusal = await rejection(
-          select({ HOME: home, CF_HARNESS_RUNSC_BINARY: binary }, {}, {
-            uid: () => {
-              throw new Error("not capable");
+          select(
+            {
+              HOME: home,
+              CF_HARNESS_RUNSC_BINARY: binary,
+              CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
             },
-          }),
+            {},
+            {
+              uid: () => {
+                throw new Error("not capable");
+              },
+            },
+          ),
         );
 
         expect(refusal).toBeInstanceOf(HarnessControlError);
@@ -1238,51 +1294,40 @@ describe("sandbox-runtime-default", () => {
 
       it("returns the native runtime with no `pasta` where a network that needs none is named", async () => {
         const store = await installLinuxStore(home);
-        const {
-          sandboxRunscNetworkHelper: _,
-          sandboxRunscUnshare: __,
-          sandboxRunscSetpriv: ___,
-          ...withoutPasta
-        } = fromLinuxStore(store);
 
         for (const named of ["none", "host"] as const) {
           expect(
             await select(
               { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: named },
               {},
-              { which: () => undefined },
+              { which: looksForNothing },
             ),
-          ).toEqual({ ...withoutPasta, sandboxRunscNetworkMode: named });
+          ).toEqual({
+            ...fromLinuxStore(store),
+            sandboxRunscNetworkMode: named,
+          });
         }
       });
 
       it("maps the network named in Docker's words onto runsc's", async () => {
         const store = await installLinuxStore(home);
 
-        for (
-          const [named, mode] of [
-            ["none", "none"],
-            ["bridge", "sandbox"],
-            ["host", "host"],
-          ] as const
-        ) {
-          const {
-            sandboxRunscNetworkHelper: _,
-            sandboxRunscUnshare: __,
-            sandboxRunscSetpriv: ___,
-            ...withoutPasta
-          } = fromLinuxStore(store);
+        for (const named of ["none", "host"] as const) {
           expect(
-            await select({
-              HOME: home,
-              CF_HARNESS_DOCKER_NETWORK_MODE: named,
-            }),
+            await select({ HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: named }),
           ).toEqual({
-            // Pasta gives runsc's own network alone.
-            ...(mode === "sandbox" ? fromLinuxStore(store) : withoutPasta),
-            sandboxRunscNetworkMode: mode,
+            ...fromLinuxStore(store),
+            sandboxRunscNetworkMode: named,
           });
         }
+        // Pasta gives the `sandbox` network, which forwards no port where
+        // none is listed.
+        expect(
+          await select({
+            HOME: home,
+            CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
+          }),
+        ).toEqual(onPastaNetwork(fromLinuxStore(store), [], true));
       });
     });
 
@@ -1327,11 +1372,6 @@ describe("sandbox-runtime-default", () => {
               Promise.reject(new Error("no parameter is read for root")),
           },
         );
-      };
-
-      /** A lookup that fails the case where anything is looked for. */
-      const looksForNothing = (name: string): string | undefined => {
-        throw new Error(`looked for \`${name}\``);
       };
 
       it("gives a named `runsc` pasta's network, forwarding the ports listed, under the network left unnamed or named `bridge`", async () => {
@@ -1381,24 +1421,27 @@ describe("sandbox-runtime-default", () => {
             sandboxRunscUnshare: UNSHARE,
             sandboxRunscSetpriv: SETPRIV,
             sandboxRunscForwardedHostPorts: [],
+            sandboxRunscInternet: true,
           });
         }
       });
 
-      it("gives the Linux default under `bridge` its own pasta network, which forwards nothing and reaches the host's loopback", async () => {
+      it("gives the Linux default under `bridge` pasta's network reaching the internet, forwarding the ports listed and none where none are", async () => {
         const store = await installLinuxStore(home);
 
-        expect(
-          await select({ CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" }, {
-            named: false,
-          }),
-        ).toEqual({
-          ...fromLinuxStore(store),
-          sandboxRunscNetworkMode: "sandbox",
-        });
+        for (
+          const [listed, ports] of [[undefined, []], ["8000", [8000]]] as const
+        ) {
+          expect(
+            await select({
+              CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
+              ...(listed !== undefined ? { CFC_VM_FORWARD_PORTS: listed } : {}),
+            }, { named: false }),
+          ).toEqual(onPastaNetwork(fromLinuxStore(store), ports, true));
+        }
       });
 
-      it("throws for a named `runsc` under `bridge` where no `pasta` is on `PATH`, offering no network, and to forward no host ports where some are listed", async () => {
+      it("throws for a named `runsc` under `bridge` where no `pasta` is on `PATH`, offering to name no `bridge` network, and to forward no host ports where some are listed", async () => {
         for (const listed of [undefined, "8000"]) {
           const refusal = await rejection(
             select({
@@ -1413,40 +1456,72 @@ describe("sandbox-runtime-default", () => {
               "`CF_HARNESS_DOCKER_NETWORK_MODE` names `bridge` or " +
               "`CFC_VM_FORWARD_PORTS` lists host ports, and pasta cannot " +
               "run here: no `pasta`, from passt, is on `PATH`. Install " +
-              "passt (`sudo apt install passt`), or name " +
-              "`CF_HARNESS_DOCKER_NETWORK_MODE=none`" +
+              "passt (`sudo apt install passt`), or name no `bridge` " +
+              "network in `CF_HARNESS_DOCKER_NETWORK_MODE`" +
               (listed === undefined ? "" : " and forward no host ports") +
               ".",
           );
         }
       });
 
-      it("gives the Linux default the ports listed beside its own pasta network", async () => {
+      it("gives the Linux default pasta's network forwarding the ports listed, reaching no internet, where no network is named", async () => {
         const store = await installLinuxStore(home);
 
         expect(
           await select({ CFC_VM_FORWARD_PORTS: "8000" }, { named: false }),
-        ).toEqual({
-          ...fromLinuxStore(store),
-          sandboxRunscForwardedHostPorts: [8000],
-        });
+        ).toEqual(onPastaNetwork(fromLinuxStore(store), [8000], false));
       });
 
-      it("reads no ports on macOS, where the macOS `runsc` forwards them into its VM, and gives `bridge` no pasta there", async () => {
-        for (const network of [undefined, "bridge"]) {
-          const selection = await select(
-            {
+      it("gives a named `runsc` on macOS under `bridge` the VM's network, reaching the internet, with no pasta and no ports of its own", async () => {
+        // The macOS `runsc` reads the variable itself and forwards the ports
+        // into its VM.
+
+        const selection = await select(
+          {
+            CFC_VM_FORWARD_PORTS: "8000",
+            CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
+          },
+          { processPlatform: "darwin", which: looksForNothing },
+        );
+
+        expect(selection).toMatchObject({
+          sandboxRunscNetworkMode: "sandbox",
+          sandboxRunscInternet: true,
+        });
+        expect(selection.sandboxRunscForwardedHostPorts).toBeUndefined();
+        expect(selection.sandboxRunscNetworkHelper).toBeUndefined();
+      });
+
+      it("throws for ports listed on macOS beside any network but `bridge`, since only the VM's network reaches them and it reaches the internet too", async () => {
+        for (const network of [undefined, "none", "host"]) {
+          const refusal = await rejection(
+            select({
               CFC_VM_FORWARD_PORTS: "8000",
               ...(network !== undefined
                 ? { CF_HARNESS_DOCKER_NETWORK_MODE: network }
                 : {}),
-            },
-            { processPlatform: "darwin", which: looksForNothing },
+            }, { processPlatform: "darwin", which: looksForNothing }),
           );
 
-          expect(selection.sandboxRunscNetworkHelper).toBeUndefined();
-          expect(selection.sandboxRunscForwardedHostPorts).toBeUndefined();
+          expect(refusal).toBeInstanceOf(HarnessControlError);
+          expect(messageOf(refusal)).toBe(
+            "`CFC_VM_FORWARD_PORTS` names host ports for the sandbox to " +
+              "reach, which on macOS only the VM's network reaches, and that " +
+              "network reaches the internet as well. Grant the internet " +
+              "with `CF_HARNESS_DOCKER_NETWORK_MODE=bridge`, or forward no " +
+              "ports.",
+          );
         }
+      });
+
+      it("gives a named `runsc` on macOS loopback alone where nothing is forwarded and no network is named", async () => {
+        const selection = await select({}, {
+          processPlatform: "darwin",
+          which: looksForNothing,
+        });
+
+        expect(selection.sandboxRunscNetworkMode).toBeUndefined();
+        expect(selection.sandboxRunscInternet).toBeUndefined();
       });
 
       it("throws for ports listed beside a network that forwards none", async () => {
@@ -1461,9 +1536,10 @@ describe("sandbox-runtime-default", () => {
           expect(refusal).toBeInstanceOf(HarnessControlError);
           expect(messageOf(refusal)).toBe(
             "`CFC_VM_FORWARD_PORTS` names host ports for the sandbox to " +
-              "reach, which only its `bridge` network forwards, and " +
-              `\`CF_HARNESS_DOCKER_NETWORK_MODE\` names \`${network}\`. ` +
-              "Name `bridge`, or forward no ports.",
+              `reach, which the \`${network}\` network that ` +
+              "`CF_HARNESS_DOCKER_NETWORK_MODE` names does not forward. " +
+              "Leave `CF_HARNESS_DOCKER_NETWORK_MODE` unset, name `bridge` " +
+              "to grant the internet as well, or forward no ports.",
           );
         }
       });
@@ -1496,26 +1572,31 @@ describe("sandbox-runtime-default", () => {
         );
       });
 
-      it("throws for the Linux default as the default's refusal, offering a network that needs no pasta only with no ports forwarded", async () => {
+      it("throws for the Linux default forwarding ports where no `pasta` is on `PATH` as the default's refusal, offering to forward none, and to name no `bridge` network under one", async () => {
         await installLinuxStore(home);
 
-        const refusal = await rejection(
-          select({ CFC_VM_FORWARD_PORTS: "8000" }, {
-            named: false,
-            which: () => undefined,
-          }),
-        );
+        for (const network of [undefined, "bridge"]) {
+          const refusal = await rejection(
+            select({
+              CFC_VM_FORWARD_PORTS: "8000",
+              ...(network !== undefined
+                ? { CF_HARNESS_DOCKER_NETWORK_MODE: network }
+                : {}),
+            }, { named: false, which: () => undefined }),
+          );
 
-        expect(messageOf(refusal)).toBe(
-          "No sandbox runtime is named, so the default applies, which on " +
-            "Linux is the native `runsc` runtime, and its network, which " +
-            "gives a container egress and the host at " +
-            "`host.docker.internal`, is `pasta`'s, from passt, and no " +
-            "`pasta` is on `PATH`. Install passt (`sudo apt install " +
-            "passt`), or name a network with " +
-            "`CF_HARNESS_DOCKER_NETWORK_MODE=none` or " +
-            "`CF_HARNESS_DOCKER_NETWORK_MODE=host` and forward no host ports.",
-        );
+          expect(messageOf(refusal)).toBe(
+            "No sandbox runtime is named, so the default applies, which on " +
+              "Linux is the native `runsc` runtime, and its network is " +
+              "`pasta`'s, from passt, and no `pasta` is on " +
+              "`PATH`. Install passt (`sudo apt install passt`), or " +
+              (network !== undefined
+                ? "name no `bridge` network in " +
+                  "`CF_HARNESS_DOCKER_NETWORK_MODE` and "
+                : "") +
+              "forward no host ports.",
+          );
+        }
       });
 
       it("throws for a named `runsc` whose user cannot be read, as the forwarded ports' refusal", async () => {
@@ -3286,7 +3367,7 @@ describe("sandbox-runtime-default", () => {
       // Paths no host has, so that only the lookup handed over finds them.
       const parsed = await parseCfHarnessCliArgs(["hello"], {
         cwd: root,
-        env: { HOME: home },
+        env: { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" },
         platform: "linux",
         uid: () => 0,
         which: (name) => `/handed/${name}`,
@@ -4012,7 +4093,7 @@ describe("sandbox-runtime-default", () => {
       plan: Awaited<ReturnType<typeof prepareConsoleLaunch>>["plan"],
     ) =>
       plan.resolved.filter(({ name }) =>
-        ["sandbox", "runsc", "rootfs", "cfc policy", "host ports"].includes(
+        ["sandbox", "runsc", "rootfs", "cfc policy", "network"].includes(
           name,
         )
       );
@@ -4046,9 +4127,32 @@ describe("sandbox-runtime-default", () => {
         name: "cfc policy",
         value: join(store, POLICY),
         source: fromStoreSource,
+      }, {
+        name: "network",
+        value: "nothing outside the sandbox",
+        source: "harness default",
       }]);
       // No sidecar directory is exported.
       expect(plan.environment.CF_HARNESS_RUNSC_CFC_RESULT_DIR).toBeUndefined();
+    });
+
+    it("reports a macOS launch under `bridge` as reaching the VM's network, and what named it", async () => {
+      await installStore(defaultStore(home));
+
+      const { plan } = await prepareConsoleLaunch(
+        ARGS,
+        { HOME: home, CF_HARNESS_DOCKER_NETWORK_MODE: "bridge" },
+        io(),
+        { platform: "darwin", arch: "aarch64" },
+      );
+
+      expect(sandboxRows(plan).filter(({ name }) => name === "network"))
+        .toEqual([{
+          name: "network",
+          value:
+            "the VM's network: the internet, and every host port forwarded into the VM",
+          source: "`CF_HARNESS_DOCKER_NETWORK_MODE`, inherited",
+        }]);
     });
 
     it("reports the native runtime as the default, each setting beside the store it came from, on Linux", async () => {
@@ -4079,14 +4183,18 @@ describe("sandbox-runtime-default", () => {
         name: "cfc policy",
         value: join(store, LINUX_POLICY),
         source: fromStoreSource,
+      }, {
+        name: "network",
+        value: "nothing outside the sandbox",
+        source: "harness default",
       }]);
       expect(plan.environment.CF_HARNESS_RUNSC_CFC_RESULT_DIR).toBeUndefined();
     });
 
-    it("reports the host ports a Linux launch forwards, none of the host's loopback for a named `runsc` under `bridge`, and no row where nothing is forwarded", async () => {
+    it("reports what a Linux launch's sandbox reaches, and what named it", async () => {
       const store = await installLinuxStore(home);
       const launchIo = io();
-      const hostPorts = async (env: Record<string, string>) =>
+      const network = async (env: Record<string, string>) =>
         sandboxRows(
           (await prepareConsoleLaunch(
             ARGS,
@@ -4094,25 +4202,52 @@ describe("sandbox-runtime-default", () => {
             launchIo,
             { platform: "linux", uid: () => 0, which: withPasta },
           )).plan,
-        ).filter(({ name }) => name === "host ports");
+        ).filter(({ name }) => name === "network");
 
-      expect(await hostPorts({ CFC_VM_FORWARD_PORTS: "8000,9000" })).toEqual([{
-        name: "host ports",
-        value: "8000, 9000, and no other port of the host's loopback",
+      expect(await network({ CFC_VM_FORWARD_PORTS: "8000,9000" })).toEqual([{
+        name: "network",
+        value: "host ports 8000, 9000, and nothing else",
         source: "`CFC_VM_FORWARD_PORTS`, inherited",
       }]);
       expect(
-        await hostPorts({
+        await network({
+          CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
+          CFC_VM_FORWARD_PORTS: "8000",
+        }),
+      ).toEqual([{
+        name: "network",
+        value: "host ports 8000 and the internet, and nothing else",
+        source:
+          "`CF_HARNESS_DOCKER_NETWORK_MODE` and `CFC_VM_FORWARD_PORTS`, inherited",
+      }]);
+      expect(
+        await network({
           CF_HARNESS_SANDBOX_RUNTIME: "runsc",
           CF_HARNESS_RUNSC_BINARY: join(store, LINUX_RUNSC),
           CF_HARNESS_DOCKER_NETWORK_MODE: "bridge",
         }),
       ).toEqual([{
-        name: "host ports",
-        value: "none of the host's loopback",
+        name: "network",
+        value: "the internet, and nothing else",
         source: "`CF_HARNESS_DOCKER_NETWORK_MODE`, inherited",
       }]);
-      expect(await hostPorts({})).toEqual([]);
+      expect(await network({ CF_HARNESS_DOCKER_NETWORK_MODE: "none" }))
+        .toEqual([{
+          name: "network",
+          value: "nothing outside the sandbox",
+          source: "`CF_HARNESS_DOCKER_NETWORK_MODE`, inherited",
+        }]);
+      expect(await network({ CF_HARNESS_DOCKER_NETWORK_MODE: "host" }))
+        .toEqual([{
+          name: "network",
+          value: "the host's own network",
+          source: "`CF_HARNESS_DOCKER_NETWORK_MODE`, inherited",
+        }]);
+      expect(await network({})).toEqual([{
+        name: "network",
+        value: "nothing outside the sandbox",
+        source: "harness default",
+      }]);
     });
 
     it("refuses to launch with no runtime named on Linux for a process that is not root on a host that allows it no user namespace", async () => {
@@ -4247,6 +4382,7 @@ describe("sandbox-runtime-default", () => {
             ["runsc", join(store, SHIM)],
             ["rootfs", join(store, ROOTFS)],
             ["cfc policy", join(store, POLICY)],
+            ["network", "nothing outside the sandbox"],
           ]);
       });
 
@@ -4317,6 +4453,10 @@ describe("sandbox-runtime-default", () => {
       }, {
         name: "cfc policy",
         value: homePolicy(home),
+        source: "harness default",
+      }, {
+        name: "network",
+        value: "nothing outside the sandbox",
         source: "harness default",
       }]);
     });
