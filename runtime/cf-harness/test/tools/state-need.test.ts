@@ -413,15 +413,11 @@ describe("state_need", () => {
       .toContainEqual(READ_A_PAGE[0]);
   });
 
-  it("answers none, and nothing else, whether the search failed, held nothing, the finder found nothing, or the value did not fit the schema", async () => {
+  it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
     await using empty = answering([]);
     await using full = answering([card()]);
-    await using failing = startCommandHost({
-      run: () => new Response("down", { status: 500 }),
-    });
     const outcomes = [
       await state(empty.url, OFFICE),
-      await state(failing.url, OFFICE),
       await state(full.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, {
         found: { found: true, value: "1 Main St, 94110 San Francisco" },
@@ -447,15 +443,66 @@ describe("state_need", () => {
       });
     }
     expect(sessions.releasedToTask).toBe(0);
-    expect(receipts.filter((receipt) => receipt.type === "need")).toHaveLength(
-      5,
+    expect(receipts.filter((receipt) => receipt.type === "need")).toEqual(
+      outcomes.map(() => expect.objectContaining({ outcome: "none" })),
     );
     expect(receipts).not.toContainEqual(
-      expect.objectContaining({ outcome: "released" }),
+      expect.objectContaining({ reason: expect.anything() }),
     );
   });
 
-  it("starts no finder over a hit that is another person's or unlabeled, and its answer then goes nowhere", async () => {
+  it("answers with an error, and no outcome, for a search that did not complete, that the command host refused, or that had no source, and records which", async () => {
+    await using failing = startCommandHost({
+      run: () => new Response("down", { status: 500 }),
+    });
+    await using refusing = startCommandHost({
+      run: () => Response.json({ ok: false, code: "not-now" }),
+    });
+    await using sourceless = startCommandHost({
+      run: () => Response.json({ ok: false, code: "no-releasable-source" }),
+    });
+    await using hitless = startCommandHost({
+      run: () => Response.json({ ok: true, outputs: {} }),
+    });
+    const expected = [
+      [failing, "failed", "search-failed"],
+      [refusing, "refused", "search-refused"],
+      [sourceless, "refused", "no-source"],
+      [hitless, "refused", "search-refused"],
+    ] as const;
+
+    for (const [commandHost, code, reason] of expected) {
+      const { output, asked } = await state(commandHost.url, OFFICE);
+
+      expect(asked).toEqual([]);
+      // The label an outcome has: the error is released as one is.
+      expect(output).toEqual({
+        outputId: expect.any(String),
+        message: expect.any(String),
+        status: "error",
+        code,
+        cfc: {
+          observedLabel: {
+            confidentiality: [{
+              anyOf: [
+                OWNER,
+                browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+              ],
+            }],
+            integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
+          },
+        },
+      });
+      expect(receipts.at(-1)).toMatchObject({
+        type: "need",
+        outcome: code,
+        reason,
+      });
+    }
+    expect(sessions.releasedToTask).toBe(0);
+  });
+
+  it("starts no finder over a hit that is another person's or unlabeled, refuses the need by name, and its answer then goes nowhere", async () => {
     await using others = answering([card(), card([OWNER, OTHER])]);
     await using unlabeled = answering([card(), { ...card(), ifc: undefined }]);
     await using mislabeled = answering([
@@ -463,15 +510,25 @@ describe("state_need", () => {
       { ...card(), ifc: { confidentiality: "the person's" } },
     ]);
     await using noHit = answering([card(), "a card"]);
+    const expected = [
+      [others, "not-the-persons-alone"],
+      [unlabeled, "unlabeled-hit"],
+      [mislabeled, "unlabeled-hit"],
+      [noHit, "unlabeled-hit"],
+    ] as const;
 
-    for (const commandHost of [others, unlabeled, mislabeled, noHit]) {
+    for (const [commandHost, reason] of expected) {
       const { output, asked } = await state(commandHost.url, OFFICE);
 
       expect(asked).toEqual([]);
-      if (output.status !== "none") throw new Error(output.status);
+      expect(output).toMatchObject({ status: "error", code: "refused" });
       // The person's own clause, with no alternative that releases it.
-      expect(output.cfc.observedLabel.confidentiality).toContainEqual(OWNER);
+      expect(output.cfc?.observedLabel.confidentiality).toContainEqual(OWNER);
+      expect(receipts.at(-1)).toMatchObject({ outcome: "refused", reason });
     }
+    // What is someone else's too stays on the answer.
+    const { output } = await state(others.url, OFFICE);
+    expect(output.cfc?.observedLabel.confidentiality).toContainEqual(OTHER);
   });
 
   it("releases the eighth value of a run to the task, and refuses the ninth before it searches", async () => {

@@ -22,6 +22,7 @@ import {
   type BrowsingSessionsOptions,
 } from "../../src/browsing/sessions.ts";
 import {
+  browserTaskAtom,
   browsingPageCaveat,
   browsingPromptConfidentiality,
   releasedToSiteAtom,
@@ -500,6 +501,43 @@ describe("actions", () => {
         });
         expect(checkersAsked()).toEqual(["goal", "scam", "side-effect"]);
         expect(asked.at(-1)?.question).toContain('"ada@example.com"');
+      });
+
+      it("enters at this site a value released to the task, and refuses beside it a value released to another site", async () => {
+        const task = sessions.mintRef({
+          kind: "value",
+          value: "94110",
+          content: '"94110"',
+          description: "the person's data for a stated need",
+          confidentiality: [{
+            anyOf: [OWNER, browserTaskAtom(sessions.task)],
+          }],
+          release: { site: null, by: "stated-need", intentId: "intent-1" },
+        });
+        const fill = (token: string) =>
+          performBlindAction(deps(), {
+            action: "fill",
+            session: shop,
+            node: nodeOn(shop, "@e4"),
+            value: { kind: "ref", token },
+            goal: "enter my postal code",
+          });
+
+        const elsewhere = await fill(release("https://bank.example", "x"));
+        const sent = host.actionsOn(shop).filter((a) => a === "fill").length;
+        const entered = await fill(task);
+
+        expect(elsewhere).toMatchObject({
+          step: "code-checks",
+          reason: expect.stringContaining("released to another site"),
+        });
+        expect(sent).toBe(0);
+        expect(entered).toMatchObject({ outcome: "performed" });
+        expect(host.operationsOn(shop).at(-1)).toMatchObject({
+          action: "fill",
+          ref: "@e4",
+          value: { kind: "handle-value", text: "94110" },
+        });
       });
 
       it("refuses a released value whose release rests on consent this run does not hold, and enters one released under its grant", async () => {

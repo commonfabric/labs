@@ -125,6 +125,23 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
 }
 
 /**
+ * Why a need has no outcome. Before any search: the run had released its last
+ * value to the task (`count`), or the need had no basis (`no-basis`). Of the
+ * search: it did not complete (`search-failed`), the command host refused it
+ * (`search-refused`) or had no source to search (`no-source`), a hit carried
+ * no label (`unlabeled-hit`), or a hit was not the person's alone
+ * (`not-the-persons-alone`).
+ */
+export type BrowsingNeedReason =
+  | "count"
+  | "no-basis"
+  | "search-failed"
+  | "search-refused"
+  | "no-source"
+  | "unlabeled-hit"
+  | "not-the-persons-alone";
+
+/**
  * A need an agent stated: what it asked for of the person's, in what form, at
  * what precision, to where, and for what stated reason, and whether a value
  * was released for it.
@@ -139,10 +156,15 @@ export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
   need: unknown;
 
   /**
-   * `refused` is a need that had no basis, or that came after the run's last
-   * release to its task: nothing was searched for it.
+   * `released` and `none` are the outcomes of a need whose search answered
+   * with the person's own data. `refused` is a need that code or the command
+   * host refused, and `failed` one whose search did not complete; `reason`
+   * says which.
    */
-  outcome: "released" | "none" | "refused";
+  outcome: "released" | "none" | "refused" | "failed";
+
+  /** Why a need was refused or failed. */
+  reason?: BrowsingNeedReason;
 
   /**
    * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with

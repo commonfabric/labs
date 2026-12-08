@@ -4151,13 +4151,18 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
    checker is asked whether the person's request covers the need, and its `true`
    is recorded as `NeedConsented`. With neither, the tool answers with the error
    `refused` before any search, and so does a ninth need for the task: a run
-   releases to the task fewer than eight times. A refusal tells only of the need
+   releases to the task at most eight times. A refusal tells only of the need
    and of what its agent had read, and nothing of the person's data. A need to a
    site takes no basis: R-declassify decides it.
-3. **The search.** `loom search` runs with `what` as its query. The tool answers
-   `none` when the search fails or finds nothing, when a hit has no label, and
-   when a clause of the hits' joined label is neither a caveat nor one that
-   holds the person's `User` atom.
+3. **The search.** `loom search` runs with `what` as its query. A search that
+   finds nothing answers `none`. A search that gave no answer is an error and
+   not an outcome, as it is for `loom_search_released`: `failed` when the search
+   did not complete, and `refused` when the command host refused it or had no
+   source to search, when a hit has no label, and when a clause of the hits'
+   joined label is neither a caveat nor one that holds the person's `User` atom.
+   The command host cannot search the person's own sources alone, so a hit that
+   is someone else's too is found only here, and its clauses stay on the error;
+   the main agent that reads it can then send nothing to a site.
 4. **The finder.** A subagent with the `finder` role, which holds only `answer`,
    reads the hits and answers `{ found, value? }` under the need's schema. Its
    ceiling admits the person's own data, and it reaches no site and no other
@@ -4171,16 +4176,20 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
    `ReleaseDecided` evidence whose `declassifier` is `stated-need`. Caveat
    clauses are kept unchanged.
 
-A need that is searched for has one of two outcomes, `released` and `none`, and
-`none` does not say which step refused. Of a released value, the main agent
-reads the closed forms (booleans, numbers, dates, enumeration members) and
-receives every other string as an opaque value reference. A value released to
-the task may be quoted to a research agent through `ask_agent`'s `values`, and
-entered on a locked-down session with `browser_act`; one released to a site is
-entered only on that site. Each need leaves a `need` receipt with the need as
-code checked it and its outcome, `released`, `none` or `refused`. A question to
-a research agent that quotes a value released to the task leaves fixed words in
-its receipt.
+A need whose search answered with the person's own data has one of two outcomes,
+`released` and `none`, and `none` does not say which step refused. Of a released
+value, the main agent reads the closed forms (booleans, numbers, dates,
+enumeration members) and receives every other string as an opaque value
+reference. A value released to the task may be quoted to a research agent
+through `ask_agent`'s `values`, and entered on a locked-down session with
+`browser_act`; one released to a site is entered only on that site. Each need
+leaves a `need` receipt with the need as code checked it and its outcome,
+`released`, `none`, `refused` or `failed`, and for the last two a `reason`. The
+count of releases to the task, the released values and their references are held
+in memory by the run's `BrowsingSessions`, so a run that is resumed in a new
+process starts a new count and holds none of the earlier references. A question
+to a research agent that quotes a value released to the task leaves fixed words
+in its receipt.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

@@ -859,10 +859,12 @@ Labs and CFS agree on this shape:
     `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
     the `handoff` operation does. `handoff` says how the person ended a hand-off,
     or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
-  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none" | "refused", evidence? }`,
+  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none" | "refused" | "failed", reason?, evidence? }`,
     one for each need the main agent states with `state_need`, as code checked
-    it. `refused` is a need with no basis, or one after the run's last release
-    to its task: nothing was searched for it. `evidence` holds
+    it. `refused` is a need with no basis, one after the run's last release
+    to its task, or one whose search the command host refused or that read data
+    not the person's alone; `failed` is one whose search did not complete.
+    `reason` says which. `evidence` holds
     the atoms of the release, which carry a digest of the value and never the
     value. A finder's `subagent` receipt holds fixed words in place of its
     question, which quotes the person's data.
@@ -1118,7 +1120,9 @@ brings the value to the stated level and validates it, and R-need or
 R-declassify (`stated-need`) releases it to the task or to one site. The
 harness's README, "Browser sessions", gives the steps. A need with `at`
 (BD36), a need whose `from` names a passage (BD34), and a run started from a
-job's own agent (BD33) are not built yet.
+job's own agent (BD33) are not built yet. The count of releases to the task
+and the value references are kept in memory for each run, so a resumed run
+starts a new count.
 
 #### Receipts
 
