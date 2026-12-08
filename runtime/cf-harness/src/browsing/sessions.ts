@@ -117,9 +117,11 @@ export interface BrowsingValueRef {
 
   /**
    * Whom the hit was released to, by which declassifier, and under which
-   * consent: the intent's id, or `want:<id>` for a standing grant.
+   * consent: the intent's id, or `want:<id>` for a standing grant. A `site`
+   * of `null` is the run's task: every site the task visits, for the value
+   * of a stated need (CFC §13.13.19.13).
    */
-  release: { site: string; by: string; intentId: string };
+  release: { site: string | null; by: string; intentId: string };
 }
 
 /** One reference an agent holds by its token. */
@@ -170,6 +172,9 @@ export class BrowsingSessions {
   /** What the person declined in this run, with the labels of their answers. */
   #declined = new Map<string, readonly CfcConfClause[]>();
   #task: BrowsingTask;
+
+  /** How many values this run has released to its task. */
+  #releasedToTask = 0;
 
   /**
    * Constructs the record of a scope whose sessions `host` holds. It adopts
@@ -547,6 +552,16 @@ export class BrowsingSessions {
    */
   declined(kind: string, site: string): readonly CfcConfClause[] | undefined {
     return this.#declined.get(`${kind} ${site}`);
+  }
+
+  /** How many values this run has released to its task for stated needs. */
+  get releasedToTask(): number {
+    return this.#releasedToTask;
+  }
+
+  /** Records that this run released one more value to its task. */
+  noteReleasedToTask(): void {
+    this.#releasedToTask += 1;
   }
 
   /** Records `receipt` for the person to inspect. */

@@ -843,7 +843,7 @@ Labs and CFS agree on this shape:
   the `/agent-job-browser` relay.
 - Every receipt has `type`, `at` (an ISO time) and `run` (the id of the
   harness run that emitted it), and is one of:
-  - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker", session?, question, schema }`
+  - `{ type: "subagent", id, role: "research" | "logged-in" | "reader" | "checker" | "consent-checker" | "finder", session?, question, schema }`
   - `{ type: "answer", subagent, status: "answered" | "no-answer", value? }`
   - `{ type: "action", id, session, site, action, from?, reason?, goal, tier?: "ordinary" | "elevated", proposalDigest?, actionDigest?, verdicts: [{ by: "consent" | "goal" | "scam" | "side-effect", verdict: boolean | null }], outcome: "performed" | "refused" | "failed", handoff?: "done" | "declined", refusedAt?: "code-checks" | "consent" | "describe" | "checkers" }`
 
@@ -859,6 +859,11 @@ Labs and CFS agree on this shape:
     `from`, `"weaver-profile"` or `"owner"`, and a hand-off names its `reason` as
     the `handoff` operation does. `handoff` says how the person ended a hand-off,
     or a sign-in from `owner`. There is no separate receipt for either. Route 2 of signing in is a sequence of ordinary actions.
+  - `{ type: "need", need: { what, level, schema, why, to }, outcome: "released" | "none", evidence? }`,
+    one for each need the main agent states with `state_need`. `evidence` holds
+    the atoms of the release, which carry a digest of the value and never the
+    value. A finder's `subagent` receipt holds fixed words in place of its
+    question, which quotes the person's data.
 - A receipt never holds a checker's reasoning.
 
 The Weaver renders the receipts.
@@ -1102,6 +1107,16 @@ or the person's other sources: it has no count of withheld hits, because by CFC
 invariant 14 such a count would carry the withheld hits' labels, and no
 per-source status. The tests run every declassifier against fixture hits, so
 that each releases on the day its source exists.
+
+`state_need` implements §13.13.19.13 of
+[specs#125](https://github.com/commonfabric/specs/pull/125): the main agent
+states a need with a schema that code checks, a finder subagent whose ceiling
+admits the person's own data picks the value from what search returns, code
+brings the value to the stated level and validates it, and R-need or
+R-declassify (`stated-need`) releases it to the task or to one site. The
+harness's README, "Browser sessions", gives the steps. A need with `at`
+(BD36), a need whose `from` names a passage (BD34), and a run started from a
+job's own agent (BD33) are not built yet.
 
 #### Receipts
 

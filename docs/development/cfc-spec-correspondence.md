@@ -690,8 +690,11 @@ says which parts of a value are held by reference, brings a value to the
 need's level with `Generalized` evidence, and applies R-need and R-declassify
 for a stated need by the rule on the person's `User` atom (§13.13.19.8). Each
 function refuses unless every condition the section names holds, so each is
-fail-closed at the strict default. No tool calls the module yet, so no run
-releases anything by it.
+fail-closed at the strict default. The `state_need` tool
+(`runtime/cf-harness/src/tools/state-need.ts`) is the module's only caller. The
+ceiling of its finder subagent (`browsingCeilingOf("finder")` in
+`cfc-browsing.ts`) admits the person's `User` atom, which the section requires
+of the agent that reads what search returns; that agent holds only `answer`.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

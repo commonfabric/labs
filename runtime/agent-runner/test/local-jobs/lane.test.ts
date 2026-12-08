@@ -564,6 +564,7 @@ describe("local-jobs/lane", () => {
           "browser_act",
           "ask_agent",
           "loom_search_released",
+          "state_need",
         ],
         subagentProfiles: [],
         maxModelTurns: 24,
@@ -2322,6 +2323,7 @@ describe("local-jobs/lane", () => {
             "browser_act",
             "ask_agent",
             "loom_search_released",
+            "state_need",
           ],
           subagentProfiles: [],
         });

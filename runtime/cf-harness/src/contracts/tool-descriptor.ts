@@ -46,6 +46,7 @@ export type BuiltinToolId =
   | "browser_act"
   | "ask_agent"
   | "loom_search_released"
+  | "state_need"
   | "browse"
   | "page"
   | "answer";
@@ -98,7 +99,7 @@ export const BROWSING_SUBAGENT_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
 /**
  * The main agent's browsing tools, which exist only in a run that has a
  * browser host's sessions to manage. None of them reads a page.
- * `loom_search_released` needs a command host as well.
+ * `loom_search_released` and `state_need` need a command host as well.
  */
 export const BROWSING_MAIN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
   [
@@ -106,13 +107,14 @@ export const BROWSING_MAIN_TOOL_IDS: ReadonlySet<BuiltinToolId> = new Set(
     "browser_act",
     "ask_agent",
     "loom_search_released",
+    "state_need",
   ] as const,
 );
 
 /**
  * The only tools a run with browser sessions may hold. None reaches the web
  * outside a session, and none reads the person's data but
- * `loom_search_released`. So none runs in the sandbox or touches its files,
+ * `loom_search_released` and `state_need`. So none runs in the sandbox or touches its files,
  * through which a run reaches a host's mounted directories and the queue of
  * its data broker, with or without a network.
  */
@@ -325,7 +327,7 @@ export const withheldToolIds = (
     ...(availability.browsingAvailable ? [] : BROWSING_MAIN_TOOL_IDS),
     ...(availability.browsingAvailable && availability.loomCommandsAvailable
       ? []
-      : ["loom_search_released" as const]),
+      : ["loom_search_released" as const, "state_need" as const]),
   ]);
 
 /**

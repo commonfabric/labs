@@ -1128,7 +1128,8 @@ const planOperation = (
       if (released === undefined) {
         return { error: "the value reference names nothing this run holds" };
       }
-      if (released.release.site !== site) {
+      // A value released to the task goes wherever the task's words go.
+      if (released.release.site !== null && released.release.site !== site) {
         return {
           error: "the value was released to another site",
           carried: released.confidentiality,

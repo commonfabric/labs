@@ -17,7 +17,8 @@ export type BrowsingAgentRole =
   | "logged-in"
   | "reader"
   | "checker"
-  | "consent-checker";
+  | "consent-checker"
+  | "finder";
 
 /**
  * The steps of an action on a locked-down session, in the order they run;
@@ -123,8 +124,29 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
   refusedAt?: BrowsingActionStep;
 }
 
+/**
+ * A need an agent stated: what it asked for of the person's, in what form, at
+ * what precision, to where, and for what stated reason, and whether a value
+ * was released for it.
+ */
+export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
+  type: "need";
+
+  /** The need, as its stating agent wrote it, schema included. */
+  need: unknown;
+  outcome: "released" | "none";
+
+  /**
+   * For a release, its evidence: `NeedReleased` or `ReleaseDecided`, with
+   * `Generalized`, and `NeedConsented` where the consent checker assessed the
+   * need. Each is bound to the value by its digest and holds no value.
+   */
+  evidence?: unknown[];
+}
+
 /** One receipt. */
 export type BrowsingReceipt =
   | BrowsingSubagentReceipt
   | BrowsingAnswerReceipt
-  | BrowsingActionReceipt;
+  | BrowsingActionReceipt
+  | BrowsingNeedReceipt;

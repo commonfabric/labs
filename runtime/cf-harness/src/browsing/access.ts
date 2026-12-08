@@ -10,6 +10,7 @@ import type {
 } from "../contracts/browser-host.ts";
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingStandingGrant } from "./agents.ts";
+import type { Need, NeedSchema } from "./needs.ts";
 import type { BrowsingScopeRecord } from "./scope-record.ts";
 import { BrowsingSessions } from "./sessions.ts";
 import type { TypedAnswerSchema } from "./typed-answer.ts";
@@ -97,6 +98,18 @@ export type BrowsingAccess =
     role: "consent-checker";
     sessions: BrowsingSessions;
     answer: BrowsingAnswerSlot;
+  }
+  | {
+    /**
+     * The finder answers with `{ found: true, value }`, where the value is of
+     * its need's schema at its need's level, or with `{ found: false }`. Its
+     * slot's own schema is not used.
+     */
+    role: "finder";
+    sessions: BrowsingSessions;
+    answer: BrowsingAnswerSlot;
+    need: Need;
+    schema: NeedSchema;
   };
 
 /** What an embedder supplies for the main agent's browsing. */

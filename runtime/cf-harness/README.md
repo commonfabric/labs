@@ -174,9 +174,9 @@ What works today:
   - `browser` (structured browser control for the browser subagent profile only,
     executed by a browser host attached to the run or else through the Browser
     Access lease; see [A browser host](#a-browser-host))
-    - `browser_sessions`, `browser_act`, `ask_agent`, and `loom_search_released`
-      (the main agent's, in a run with browser sessions), and `browse`, `page`,
-      and `answer` (its browsing subagents'); see
+    - `browser_sessions`, `browser_act`, `ask_agent`, `loom_search_released` and
+      `state_need` (the main agent's, in a run with browser sessions), and
+      `browse`, `page`, and `answer` (its browsing subagents'); see
       [Browser sessions](#browser-sessions)
   - `read_file`
   - `view_image`
@@ -3876,14 +3876,15 @@ code (`src/browsing/`, and the tools named below):
 - The **main agent** never sees a page. It opens, lists, locates, closes and
   signs in sessions, and hands their pages to the person, with
   `browser_sessions`; asks agents questions with `ask_agent`; acts on a
-  locked-down session with `browser_act`; and searches the person's data for a
-  value to enter on a site with `loom_search_released`. It holds no tool that
-  reads a page, none that reaches the web outside a session, and none that reads
-  the person's data: a run that browses offers only the tools
-  `BROWSING_RUN_TOOL_IDS` (`src/contracts/tool-descriptor.ts`) lists. So it has
-  no shell, script or file tool, since a sandbox with no network still reaches a
-  host's mounted directories and the file queue of its data broker. Of the
-  host's data, it reads only what `loom_search_released` releases. It delegates
+  locked-down session with `browser_act`; searches the person's data for a value
+  to enter on a site with `loom_search_released`; and states what the task needs
+  of the person's data with `state_need`. It holds no tool that reads a page,
+  none that reaches the web outside a session, and none that reads the person's
+  data: a run that browses offers only the tools `BROWSING_RUN_TOOL_IDS`
+  (`src/contracts/tool-descriptor.ts`) lists. So it has no shell, script or file
+  tool, since a sandbox with no network still reaches a host's mounted
+  directories and the file queue of its data broker. Of the host's data, it
+  reads only what `loom_search_released` and `state_need` release. It delegates
   to no other subagent. A tool result outside the browsing tools that carries
   the unscreened prompt-injection caveat is withheld from it as
   `observation_refused`. Among the browsing tools' results, that caveat reaches
@@ -4126,6 +4127,49 @@ clause released to the site for what it tells, and every clause of the hits
 searched that is not the person's alone, so a main agent that has searched for a
 site acts only on that site from then on, and an answer with someone else's data
 in it, or an unlabeled hit, is withheld whole.
+
+`state_need` releases what the task needs of the person's data (CFC
+§13.13.19.13). The main agent states a need: `what` it needs, the `level` of
+detail, a `schema` for the value, `why`, and `to`, which is `"task"` or the name
+of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
+(`src/tools/state-need.ts`) applies them in this order:
+
+1. **The schema.** Code accepts a schema only from the forms it can check: a
+   boolean, a number with bounds, a date, an enumeration of strings, a string
+   with a maximum length, and objects and arrays of those in which every
+   property and item is named. It refuses any other keyword by name.
+2. **A basis, for a need to the task.** The need is `uninfluenced` when the
+   label of the main agent's context holds no caveat. Otherwise the consent
+   checker is asked whether the person's request covers the need, and its `true`
+   is recorded as `NeedConsented`. With neither, the tool answers `none` before
+   any search. A run releases to the task fewer than eight times. A need to a
+   site takes no basis: R-declassify decides it.
+3. **The search.** `loom search` runs with `what` as its query. The tool answers
+   `none` when the search fails or finds nothing, when a hit has no label, and
+   when a clause of the hits' joined label is neither a caveat nor one that
+   holds the person's `User` atom.
+4. **The finder.** A subagent with the `finder` role, which holds only `answer`,
+   reads the hits and answers `{ found, value? }` under the need's schema. Its
+   ceiling admits the person's own data, and it reaches no site and no other
+   tool. Code brings its value to the need's level (a date to a month or a year
+   by code; otherwise the finder's answer is taken as at the level, with
+   `Generalized` evidence naming the finder) and validates it against the
+   schema.
+5. **The release.** For the task, R-need adds the `browser-task` alternative to
+   every clause that holds the person's `User` atom, with `NeedReleased`
+   evidence. For a site, R-declassify adds `released-to-site`, with
+   `ReleaseDecided` evidence whose `declassifier` is `stated-need`. Caveat
+   clauses are kept unchanged.
+
+The outcome has two values, `released` and `none`, and `none` does not say which
+step refused. Of a released value, the main agent reads the closed forms
+(booleans, numbers, dates, enumeration members) and receives every other string
+as an opaque value reference. A value released to the task may be quoted to a
+research agent through `ask_agent`'s `values`, and entered on a locked-down
+session with `browser_act`; one released to a site is entered only on that site.
+Each need leaves a `need` receipt with the need and its outcome. A need's
+`pattern` is a regular expression the model wrote; a slow one delays only the
+run that stated it.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question
