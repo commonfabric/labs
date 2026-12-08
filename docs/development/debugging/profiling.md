@@ -714,7 +714,11 @@ process:
   (`Engine.heldDocuments`): a read the cache does not serve takes the held
   copy in place of decoding the revision, so sessions watching the same
   documents hold one copy of each between them, and a walk over documents a
-  session holds decodes none of them.
+  session holds decodes none of them. A decoded revision's label map holds
+  one object for each distinct label, shared with the other documents the
+  engine has decoded, and one array for each distinct path
+  (`Engine.sharedLabelMaps`), so in a heap snapshot a label many entries
+  repeat appears once.
   A collected copy leaves `held` shortly after the collection. The occupancy
   figures (`entries`, `bytes`, `held`, and
   which spaces appear at all) are a snapshot of the moment — an exception to

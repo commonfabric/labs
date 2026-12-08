@@ -193,6 +193,16 @@ Resolved metadata is memoized by the identity of the stored `labelMap`
 object: content addressing makes a resolution result permanent for the
 bytes it was computed from, and a failure is never memoized.
 
+The entries of a resolved version-2 envelope hold one object for each
+distinct label and one array for each distinct path. A referenced label is
+the registry's copy. An inline label is the realm's shared copy of that
+label, held in a table keyed by the label's canonical encoding that keeps
+each copy only while some resolved envelope still holds it. A path is
+shared among the entries of one envelope. Sharing replaces an object with
+an equal frozen one, so the resolved entry list has the same members in
+the same order either way; an envelope that is not frozen is resolved
+without it.
+
 ### Fail-closed
 
 Every reader fails closed on an unresolvable label the way it fails
