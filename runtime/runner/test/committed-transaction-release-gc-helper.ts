@@ -5,9 +5,9 @@
  * collected; the package's fake-clock preload would freeze that boundary.
  *
  * Each case makes something in a transaction, commits the transaction, keeps
- * what it made, and drops its own reference to the transaction. The helper prints one line of
- * JSON saying, for each case, whether the transaction was collected and what
- * the kept cell reads afterwards.
+ * what it made, and drops its own reference to the transaction. The helper
+ * prints one line of JSON saying, for each case, whether the transaction was
+ * collected and what the kept cell reads afterwards.
  */
 
 import { Identity } from "@commonfabric/identity";
@@ -15,10 +15,14 @@ import { getTopFrame, popFrame, pushFrame } from "../src/builder/pattern.ts";
 import type { Cell } from "../src/cell.ts";
 import { createQueryResultProxy } from "../src/query-result-proxy.ts";
 import { Runtime } from "../src/runtime.ts";
+import { StorageManager } from "../src/storage/cache.deno.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import { newSharedServer } from "./memory-v2-test-utils.ts";
-import { createTrustedBuilder } from "./support/trusted-builder.ts";
+import {
+  createTrustedBuilder,
+  trustPattern,
+} from "./support/trusted-builder.ts";
 
 const gc = (globalThis as { gc?: () => void }).gc;
 if (!gc) throw new Error("run with --v8-flags=--expose-gc");
@@ -31,6 +35,16 @@ const storage = EmulatedStorageManager.connectTo(server, { as: signer });
 const runtime = new Runtime({
   apiUrl: new URL(import.meta.url),
   storageManager: storage,
+});
+
+// A serving runtime with server execution, which starts a piece whose pattern
+// takes a session-scoped argument with an action that initializes it.
+const servingStorage = StorageManager.emulate({ as: signer });
+const servingRuntime = new Runtime({
+  apiUrl: new URL(import.meta.url),
+  storageManager: servingStorage,
+  servingPosture: true,
+  experimental: { serverExecution: true },
 });
 
 /** Commits `tx`, and throws if the commit failed. */
@@ -176,6 +190,53 @@ try {
     await runtime.settled();
   })();
 
+  // A piece a serving runtime started in a transaction, whose pattern takes a
+  // session-scoped argument, while the piece runs.
+  const scopedInput = await (async () => {
+    const scaling = trustPattern(servingRuntime, {
+      argumentSchema: {
+        type: "object",
+        properties: {
+          value: { type: "number" },
+          draft: {
+            type: "number",
+            default: 0,
+            asCell: [{ kind: "cell", scope: "session" }],
+          },
+        },
+      },
+      resultSchema: {
+        type: "object",
+        properties: { doubled: { type: "number" } },
+      },
+      result: { doubled: { $alias: { partialCause: "out", path: [] } } },
+      nodes: [{
+        module: {
+          type: "javascript",
+          implementation: (value: number) => value * 2,
+        },
+        inputs: { $alias: { cell: "argument", path: ["value"] } },
+        outputs: { $alias: { partialCause: "out", path: [] } },
+      }],
+    });
+    const tx = servingRuntime.edit();
+    const piece = servingRuntime.run(
+      tx,
+      scaling,
+      { value: 3 },
+      servingRuntime.getCell<{ doubled: number }>(
+        space,
+        "scoped input",
+        undefined,
+        tx,
+      ),
+    );
+    await commit(tx);
+    return { piece, transaction: new WeakRef(tx) };
+  })();
+  const scopedInputValue = await scopedInput.piece.pull();
+  await servingRuntime.idle();
+
   await runtime.idle();
   await storage.synced();
 
@@ -203,6 +264,11 @@ try {
       collected: handled.transaction?.deref() === undefined,
       value: handled.cell?.get(),
     },
+    scopedInput: {
+      collected: scopedInput.transaction.deref() === undefined,
+      running: servingRuntime.runner.isRunning(scopedInput.piece),
+      value: scopedInputValue,
+    },
     started: {
       collected: started.transaction.deref() === undefined,
       running: runtime.runner.isRunning(started.piece),
@@ -210,6 +276,8 @@ try {
     },
   }));
 } finally {
+  await servingRuntime.dispose();
+  await servingStorage.close();
   await runtime.dispose();
   await storage.close();
   await server.close();

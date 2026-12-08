@@ -72,6 +72,14 @@ describe("committed-transaction-release", () => {
     });
   });
 
+  it("lets the transaction a serving runtime started a piece with a session-scoped argument in be collected once it commits, while the piece runs", async () => {
+    expect((await helperReport()).scopedInput).toEqual({
+      collected: true,
+      running: true,
+      value: { doubled: 6 },
+    });
+  });
+
   it("lets the transaction a piece and its result cell were made in be collected once it commits, while the piece runs", async () => {
     expect((await helperReport()).started).toEqual({
       collected: true,

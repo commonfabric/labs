@@ -7128,65 +7128,15 @@ export class Runner {
               path: [...link.path, key],
             }))
           );
-          const initialize: Action = async (runTx) => {
-            if (selection && !selection.matches(runTx)) return;
-            const argument = getMetaLink(resultCell.withTx(runTx), "argument");
-            if (argument) {
-              const targets = scopedArgumentInitializationTargets(
-                this.#runtime,
-                runTx,
-                argument,
-                pattern.argumentSchema,
-              );
-              Object.assign(initialize, {
-                materializerWriteEnvelopes: dedupeNormalizedLinks([
-                  ...declaredTargets,
-                  ...targets,
-                ]),
-              });
-              // Initialization needs the actor's whole user document: diffing
-              // a partially delivered row can remove unseen sibling fields.
-              await Promise.all(
-                targets.map((target) =>
-                  syncCellForIdentity(
-                    this.#runtime.getCellFromLink({
-                      ...target,
-                      path: [],
-                      schema: false,
-                    }),
-                    runTx.tx.scopeKeyIdentity,
-                  )
-                ),
-              );
-              initializeScopedArgumentSlots(
-                this.#runtime,
-                runTx,
-                argument,
-                pattern.argumentSchema,
-              );
-            }
-          };
-          Object.assign(initialize, {
-            implementationHash: "cf:runner/scoped-input-initialization",
-            schedulerInstanceKey: programActionInstanceKey(
-              schedulerActionInstanceKey({
-                process: resultCell.getAsNormalizedFullLink(),
-                reads: bindings,
-                writes: bindings,
-              }),
-              selection,
-            ),
-            reads: bindings,
-            writes: [],
-            materializerWriteEnvelopes: declaredTargets,
+          this.#subscribeScopedInputInitializer(
+            resultCell,
             pattern,
-          });
-          selection?.actions.add(initialize);
-          addNodeCancel(() => selection?.actions.delete(initialize));
-          addNodeCancel(this.#runtime.scheduler.subscribe(
-            initialize,
+            selection,
+            bindings,
+            declaredTargets,
             schedulerRehydration,
-          ));
+            addNodeCancel,
+          );
         }
         installedPattern = undefined;
         // A program that registers no computation changes no node of the
@@ -8360,6 +8310,89 @@ export class Runner {
       setupPatternWatcher();
     }
     return cancel;
+  }
+
+  /**
+   * Subscribes the action that initializes the session-scoped inputs of the
+   * piece whose result is `resultCell`, running `pattern`, in each run
+   * `selection` admits: it reads the piece's argument through `bindings`, and
+   * writes to `declaredTargets` and the targets each run resolves. The
+   * cancels it hands `addNodeCancel` unsubscribe it.
+   *
+   * The action and its cancels are made here rather than in `#startCore`, so
+   * that none of the start's transactions is reachable from them: V8 gives
+   * all the closures of one function one context, so a closure that lives as
+   * long as the piece runs, made in the start's instantiation, would keep
+   * each variable any closure there captured, its transaction among them.
+   */
+  #subscribeScopedInputInitializer(
+    resultCell: Cell<any>,
+    pattern: Pattern,
+    selection: ImplementationSelection | undefined,
+    bindings: NormalizedFullLink[],
+    declaredTargets: NormalizedFullLink[],
+    schedulerRehydration: SchedulerRehydrationSubscriptionOptions,
+    addNodeCancel: AddCancel,
+  ): void {
+    const initialize: Action = async (runTx) => {
+      if (selection && !selection.matches(runTx)) return;
+      const argument = getMetaLink(resultCell.withTx(runTx), "argument");
+      if (argument) {
+        const targets = scopedArgumentInitializationTargets(
+          this.#runtime,
+          runTx,
+          argument,
+          pattern.argumentSchema,
+        );
+        Object.assign(initialize, {
+          materializerWriteEnvelopes: dedupeNormalizedLinks([
+            ...declaredTargets,
+            ...targets,
+          ]),
+        });
+        // Initialization needs the actor's whole user document: diffing a
+        // partially delivered row can remove unseen sibling fields.
+        await Promise.all(
+          targets.map((target) =>
+            syncCellForIdentity(
+              this.#runtime.getCellFromLink({
+                ...target,
+                path: [],
+                schema: false,
+              }),
+              runTx.tx.scopeKeyIdentity,
+            )
+          ),
+        );
+        initializeScopedArgumentSlots(
+          this.#runtime,
+          runTx,
+          argument,
+          pattern.argumentSchema,
+        );
+      }
+    };
+    Object.assign(initialize, {
+      implementationHash: "cf:runner/scoped-input-initialization",
+      schedulerInstanceKey: programActionInstanceKey(
+        schedulerActionInstanceKey({
+          process: resultCell.getAsNormalizedFullLink(),
+          reads: bindings,
+          writes: bindings,
+        }),
+        selection,
+      ),
+      reads: bindings,
+      writes: [],
+      materializerWriteEnvelopes: declaredTargets,
+      pattern,
+    });
+    selection?.actions.add(initialize);
+    addNodeCancel(() => selection?.actions.delete(initialize));
+    addNodeCancel(this.#runtime.scheduler.subscribe(
+      initialize,
+      schedulerRehydration,
+    ));
   }
 
   /** Installs resident JavaScript graph bindings without setup or output writes. */
