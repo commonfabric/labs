@@ -10755,7 +10755,11 @@ supply; OW29/OW32/OW34 closed):
   result; a served computation whose output holds nothing commits what it
   derives, and a labeled document such a run makes carries the label
   coverage of a run that found the document loaded; and a client's
-  computation commits what it derived.
+  computation commits what it derived. That an absent user or session
+  instance holds no such run is pinned in
+  `runtime/runner/test/demand-root-chain.test.ts` and
+  `runtime/runner/test/executor-dprime-w0.test.ts` ("P-arrival"), whose
+  run counts and re-arms change when it does.
 
 ## 4. Standing rule
 

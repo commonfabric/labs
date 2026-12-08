@@ -305,7 +305,10 @@ currency. The existing overlay and retirement rules below still apply.
   same test and the same mechanism: where a document the run read as
   absent is still in transit, as defined above, and the node's output
   already holds a value, the run writes nothing and the output keeps
-  that value. The run runs again once the loads of those documents have
+  that value. Only a space-scoped document counts for such a run: a
+  user or session instance it read as absent is one the serving loop has
+  not produced, and that absence is knowledge, as clause 1 above rules.
+  The run runs again once the loads of those documents have
   settled, and a document whose load failed, or settled without
   delivering it, is no longer in transit for that computation, so the
   next run commits what it derives from the document's absence and later

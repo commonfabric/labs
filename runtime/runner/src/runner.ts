@@ -15524,19 +15524,22 @@ export class Runner {
    * (`#settledTransitLoads`), so the run after that clears the result, or
    * commits what it derives, instead of asking for the load again. A run
    * that keeps its result marks `tx` (`keptResultInTransit`), which tells
-   * the currency index that the output is not known to be current.
+   * the currency index that the output is not known to be current. With
+   * `spaceScopedOnly`, only a space-scoped document counts.
    */
   #keepsResultInTransit(
     action: Action,
     tx: IExtendedStorageTransaction,
     writes: readonly NormalizedFullLink[],
     links?: readonly NormalizedFullLink[],
+    spaceScopedOnly = false,
   ): boolean {
     const identity = tx.tx.scopeKeyIdentity;
     const keyIdentity = identity ?? this.#runtime.scopeKeyIdentity;
     const settled = this.#settledTransitLoads.get(action);
     const absences = this.#transitAbsences(tx, links).filter((absence) =>
-      !settled?.has(entityKey(absence, keyIdentity))
+      !settled?.has(entityKey(absence, keyIdentity)) &&
+      (!spaceScopedOnly || normalizeCellScope(absence.scope) === "space")
     );
     if (absences.length === 0 || !this.#holdsResult(tx, writes)) return false;
     // Each load is asked for here, under the run's own scope identity, so
@@ -16451,8 +16454,17 @@ export class Runner {
               // A served run whose argument resolved keeps its result the
               // same way when a document it read is still in transit: what
               // it derived from that absence is not a value to store over one
-              // derived from the document.
-              keepsResult = this.#keepsResultInTransit(action, tx, writes);
+              // derived from the document. Only a space-scoped document
+              // counts there: a user or session instance the run read as
+              // absent is one the serving loop has not produced, and that
+              // absence is the instance's state (`speculation.md` §2).
+              keepsResult = this.#keepsResultInTransit(
+                action,
+                tx,
+                writes,
+                undefined,
+                isValidArgument,
+              );
             }
             if (frame.pendingSpaceNames && frame.pendingSpaceNames.size > 0) {
               return this.#resolvePendingSpaceNamesAndRetry(frame, tx);
