@@ -1737,7 +1737,7 @@ const FabriChatThreadComposer = pattern<{
       joined,
     },
   ) => {
-    const draft = new Writable.perUser<ComposerDraft>({
+    const draftForUser = new Writable.perUser<ComposerDraft>({
       value: "",
       revision: "",
     });
@@ -1748,16 +1748,16 @@ const FabriChatThreadComposer = pattern<{
       shownIn,
       threadInfo,
       joined,
-      draft,
+      draft: draftForUser,
     });
     return {
-      draft,
+      draft: draftForUser,
       [UI]: (
         <cf-submit-input
           data-ui-action={CHAT_SEND_ACTION}
           data-thread-key={computed(() => viewKeyOf(root) ?? "")}
           inputId="fabrichat-thread-message"
-          $draft={draft}
+          $draft={draftForUser}
           placeholder="Reply in thread"
           buttonText="Reply"
           disabled={disabled}
@@ -2174,11 +2174,11 @@ export const FabriChatRoomCore = pattern<
       ? [spaceFileStore]
       : []
   );
-  const filesViews = filesStoresForUser.map((store) =>
+  const filesViewsForUser = filesStoresForUser.map((store) =>
     FileStoreView({ store })
   );
   const filesViewUIsForUser = computed((): PerUser<VNode[]> =>
-    filesViews.map((filesView) => filesView[UI])
+    filesViewsForUser.map((filesView) => filesView[UI])
   );
   const filesLabelForUser = computed((): PerUser<string> =>
     filesOpenForUser.get() ? "Hide files" : "Files"
@@ -2189,7 +2189,7 @@ export const FabriChatRoomCore = pattern<
   const toggleFiles = action(() =>
     filesOpenForUser.set(!filesOpenForUser.get())
   );
-  const threadComposers = threadComposerRootsForUser.map((root) =>
+  const threadComposersForUser = threadComposerRootsForUser.map((root) =>
     FabriChatThreadComposer({
       root,
       disabled: cannotSendForUser,
@@ -2202,11 +2202,11 @@ export const FabriChatRoomCore = pattern<
     })
   );
   const selectedThreadDraft = computed(
-    (): Writable<ComposerDraft> | undefined => threadComposers[0]?.draft,
+    (): Writable<ComposerDraft> | undefined => threadComposersForUser[0]?.draft,
   );
   // The aggregate view belongs to the user, as the child composers do.
   const threadComposerViewsForUser = computed((): PerUser<VNode[]> =>
-    threadComposers.map((threadComposer) => threadComposer[UI])
+    threadComposersForUser.map((threadComposer) => threadComposer[UI])
   );
   const sendThreadReply = commitThreadSend({
     myProfile,
