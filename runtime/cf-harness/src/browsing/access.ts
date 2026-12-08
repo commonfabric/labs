@@ -101,8 +101,10 @@ export type BrowsingAccess =
   }
   | {
     /**
-     * The finder answers with `{ found: true, value }`, where the value is of
-     * its need's schema at its need's level, or with `{ found: false }`. Its
+     * The finder answers with `{ found: true, value }` or with
+     * `{ found: false }`. `answer` accepts a value that fits its need's schema
+     * once code has brought it to its need's level, and records the value as
+     * the finder wrote it; `state_need` reduces and checks it again. Its
      * slot's own schema is not used.
      */
     role: "finder";

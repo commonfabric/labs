@@ -4134,10 +4134,12 @@ site acts only on that site from then on, and an answer with someone else's data
 in it, or an unlabeled hit, is withheld whole.
 
 `state_need` releases what the task needs of the person's data (CFC
-§13.13.19.13). The main agent states a need: `what` it needs, the `level` of
-detail, a `schema` for the value, `why`, and `to`, which is `"task"` or the name
-of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
-(`src/tools/state-need.ts`) applies them in this order:
+§13.13.19.13, merged with specs#125 after the pinned snapshot, so its deciding
+sites carry `SPEC-PENDING` until the snapshot is regenerated). The main agent
+states a need: `what` it needs, the `level` of detail, a `schema` for the value,
+`why`, and `to`, which is `"task"` or the name of a locked-down session. The
+rules are in `src/browsing/needs.ts`, and the tool (`src/tools/state-need.ts`)
+applies them in this order:
 
 1. **The schema.** Code accepts a schema only from the forms it can check: a
    boolean, a number with bounds, a date, an enumeration of strings, a string
@@ -4160,10 +4162,12 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
    did not complete, and `refused` when the command host refused it or had no
    source to search, when a hit has no label, and when a clause of the hits'
    joined label is neither a caveat nor one that holds the person's `User` atom.
-   CFS searches only the person's own connector sources for a browsing run
-   (`releasable_sources`). The tool checks each hit's label all the same: where
-   one is someone else's too, its clauses stay on the error, and the main agent
-   that reads it can then send nothing to a site.
+   A search with no hits in which a source did not answer is `failed` too, since
+   it does not show that the person has no such data. CFS, the command host,
+   searches only the person's own connector sources for a browsing run
+   (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
+   all the same: where one is someone else's too, its clauses stay on the error,
+   and the main agent that reads it can then send nothing to a site.
 4. **The finder.** A subagent with the `finder` role, which holds only `answer`,
    reads the hits and answers `{ found, value? }` under the need's schema. Its
    ceiling admits the person's own data, and it reaches no site and no other

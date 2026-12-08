@@ -415,9 +415,23 @@ describe("state_need", () => {
 
   it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
     await using empty = answering([]);
+    await using answered = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [],
+            source_status: {
+              "google.gmail": { status: "ok" },
+              "apple.imessage": { status: "warning: slow" },
+            },
+          },
+        }),
+    });
     await using full = answering([card()]);
     const outcomes = [
       await state(empty.url, OFFICE),
+      await state(answered.url, OFFICE),
       await state(full.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, {
         found: { found: true, value: "1 Main St, 94110 San Francisco" },
@@ -464,11 +478,27 @@ describe("state_need", () => {
     await using hitless = startCommandHost({
       run: () => Response.json({ ok: true, outputs: {} }),
     });
+    // No hits, and one of the sources searched did not answer: nothing says
+    // the person has no such data.
+    await using partial = startCommandHost({
+      run: () =>
+        Response.json({
+          ok: true,
+          outputs: {
+            hits: [],
+            source_status: {
+              "google.gmail": { status: "ok" },
+              "apple.imessage": { status: "error" },
+            },
+          },
+        }),
+    });
     const expected = [
       [failing, "failed", "search-failed"],
       [refusing, "refused", "search-refused"],
       [sourceless, "refused", "no-source"],
       [hitless, "refused", "search-refused"],
+      [partial, "failed", "source-unanswered"],
     ] as const;
 
     for (const [commandHost, code, reason] of expected) {

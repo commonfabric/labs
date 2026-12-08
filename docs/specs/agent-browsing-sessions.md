@@ -863,7 +863,8 @@ Labs and CFS agree on this shape:
     one for each need the main agent states with `state_need`, as code checked
     it. `refused` is a need with no basis, one after the run's last release
     to its task, or one whose search the command host refused or that read data
-    not the person's alone; `failed` is one whose search did not complete.
+    not the person's alone; `failed` is one whose search did not complete,
+    or had no hits while a source did not answer.
     `reason` says which. `evidence` holds
     the atoms of the release, which carry a digest of the value and never the
     value. A finder's `subagent` receipt holds fixed words in place of its

@@ -1,7 +1,7 @@
 /**
  * The patterns a need's schema may give a string (CFC §13.13.19.13). A model
- * writes the pattern, so code checks a string against it in time linear in
- * the string, with no backtracking: a pattern is a sequence of single
+ * writes the pattern, so code checks a string against it in one pass over the
+ * string for each step of the pattern, with no backtracking: a pattern is a sequence of single
  * characters, each with a count, and holds no group, alternative, reference
  * or assertion. Each character is tested alone, and the positions a match may
  * have reached are carried forward as a set.
@@ -11,6 +11,12 @@
 export interface NeedPattern {
   /** The pattern as the schema gave it. */
   source: string;
+
+  /**
+   * How many characters with a count the pattern is a sequence of. Checking a
+   * string costs this many passes over it.
+   */
+  steps: number;
 
   /** Whether `text` holds a match, as JSON Schema's `pattern` means it. */
   test(text: string): boolean;
@@ -113,6 +119,7 @@ export const parseNeedPattern = (source: string): NeedPatternParse => {
   return {
     pattern: {
       source,
+      steps: steps.length,
       test: (text) => {
         const read = [...text];
         const length = read.length;

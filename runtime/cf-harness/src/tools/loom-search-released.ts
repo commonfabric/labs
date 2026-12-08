@@ -292,7 +292,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
     const missing = missingSources(
       release,
       Object.entries(statuses).flatMap(([source, row]) =>
-        answered(row) ? [source] : []
+        sourceAnswered(row) ? [source] : []
       ),
     );
     // Everything the answer says is from a set the harness fixes, and the
@@ -349,7 +349,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
  * Whether a search source's status says it answered: `ok`, or a warning
  * beside an answer.
  */
-const answered = (row: unknown): boolean =>
+export const sourceAnswered = (row: unknown): boolean =>
   isObjectNotArray(row) && typeof row.status === "string" &&
   (row.status === "ok" || row.status.startsWith("warning"));
 

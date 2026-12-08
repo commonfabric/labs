@@ -287,6 +287,17 @@ describe("parseNeedSchema()", () => {
       parseNeedSchema({ type: "string", maxLength: 100, pattern: "^(a+)+$" })
         .error,
     ).toContain("no group");
+    // A pattern's steps times the longest string it is checked against is the
+    // work one check costs, and a schema that asks for too much is refused.
+    const steps = "a".repeat(1000);
+    expect(
+      parseNeedSchema({ type: "string", maxLength: 999, pattern: steps })
+        .schema,
+    ).toBeDefined();
+    expect(
+      parseNeedSchema({ type: "string", maxLength: 1000, pattern: steps })
+        .error,
+    ).toContain("shorter");
     expect(parseNeedSchema({ enum: [1, 2] }).error).toBeDefined();
     expect(parseNeedSchema({ type: "null" }).error).toBeDefined();
   });

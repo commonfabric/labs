@@ -53,7 +53,11 @@ import {
   releasedToSiteAtom,
 } from "../cfc-browsing.ts";
 import { runLoomCommand } from "../loom-commands.ts";
-import { LOOM_SEARCH_COMMAND, NO_SOURCE_CODE } from "./loom-search-released.ts";
+import {
+  LOOM_SEARCH_COMMAND,
+  NO_SOURCE_CODE,
+  sourceAnswered,
+} from "./loom-search-released.ts";
 import type {
   BrowsingNeedReason,
   BrowsingNeedReceipt,
@@ -326,6 +330,18 @@ export const stateNeedTool: HarnessToolDefinition<
       join(searched, read.confidentiality);
     }
     if (hits.length === 0) {
+      // No hits from a search in which a source did not answer does not say
+      // the person has no such data.
+      const statuses = isObjectNotArray(outputs.source_status)
+        ? Object.values(outputs.source_status)
+        : [];
+      if (!statuses.every(sourceAnswered)) {
+        return unsearched(
+          "failed",
+          "source-unanswered",
+          "a source did not answer the search",
+        );
+      }
       await record("none");
       return none();
     }

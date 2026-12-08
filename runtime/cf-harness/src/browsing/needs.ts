@@ -128,9 +128,17 @@ export const STATED_NEED = "stated-need";
 export const MAX_TASK_RELEASES = 8;
 
 /**
+ * What checking one string against one pattern may cost, as the pattern's
+ * steps times the string's longest length. A model writes both, and the check
+ * runs in the harness's own process, so a schema that asks for more is refused
+ * when the need is stated.
+ */
+export const MAX_PATTERN_WORK = 1_000_000;
+
+/**
  * The evidence that a value is at a need's level (CFC §13.13.19.13, BD32):
- * by a rule in code, or as the model or agent that `by` names wrote it. Where
- * nothing was reduced, the digests are equal.
+ * by a rule in code, which reduced the value its author wrote, or as the model
+ * or agent that `by` names wrote it from what it read.
  */
 export type Generalized = {
   type: typeof GENERALIZED;
@@ -339,6 +347,14 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
         }
         const read = parseNeedPattern(input.pattern);
         if (read.error !== undefined) return { error: read.error };
+        if (read.pattern.steps * (maxLength.value + 1) > MAX_PATTERN_WORK) {
+          return {
+            error:
+              `a pattern of ${read.pattern.steps} steps is checked against a string of at most ${
+                Math.floor(MAX_PATTERN_WORK / read.pattern.steps) - 1
+              } characters: state a shorter pattern or a smaller maxLength`,
+          };
+        }
         pattern = read.pattern;
       }
       return refuse(["type", "maxLength", "minLength", "pattern"]) ?? {

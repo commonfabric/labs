@@ -3,6 +3,11 @@
  * asker gave. A value that does not match is refused, and the subagent tries
  * again; an accepted one ends its run. A reference in the answer is checked
  * against what the subagent saw, and reaches the asker as a token.
+ *
+ * A finder (`state_need`) answers otherwise: with `{ found: false }`, or with
+ * `{ found: true, value }` where the value fits its need's schema once code
+ * has brought it to the need's level. Its answer holds no reference, and
+ * nothing in it is resolved.
  */
 
 import type { JSONSchema } from "@commonfabric/api";
