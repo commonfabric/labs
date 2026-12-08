@@ -233,6 +233,28 @@ those happen to type-check on the way is no substitute for checking the
 workspace. Patterns are the exception `deno task check` does not own:
 `deno task cfcheck` is the authoritative pattern type-check.
 
+A pull request's `ci:` label changes how much its continuous integration runs
+([details](docs/development/test-selection.md#how-continuous-integration-runs-the-lanes)).
+With no label, a run takes eight or more lanes of five minutes each. Use at most
+one `ci:` label; a misspelled one fails the run. Changing any label starts a new
+run.
+
+- `ci: full` runs every test, as `main` does: around sixty lanes of half an hour
+  each, roughly fifty times the runner time of an unlabelled run
+  (`deno run -A tasks/ci-lane.ts --lane-count --full` prints the count). It
+  holds forty of the organization's sixty shared runners for an hour or more,
+  delaying every other pull request. Use it only when a change can break tests
+  far from the files it edits (the runtime's core, the test harness, the CI
+  workflow, a dependency upgrade) and `deno task test-gap` cannot cover that
+  reach. Never use it on a change that fixes a flaky test: under this label,
+  flaky tests do not fail the pull request.
+- `ci: <n>x`, such as `ci: 2x`, multiplies by n the time spent on the extra
+  tests a pull request runs beyond those its change makes mandatory. Use
+  `ci: 2x` or `ci: 3x` for a risky change that does not need everything; past
+  about `ci: 4x` the thirty-lane cap stops a larger n from running more.
+  `ci: 0x` runs only the mandatory tests; use it for a change to documentation
+  alone.
+
 When babysitting a PR through CI, look for review comments in addition to failed
 CI jobs. Cubic reviews nearly every PR here, and its review lands a few minutes
 after each push, so wait for it before concluding a PR has none. Read its

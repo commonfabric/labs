@@ -120,7 +120,9 @@ After it come anything the run could not clean up, the failing tests that
 pull requests hold back as too flaky, which do not fail the run, and the test
 units left out, among them any this machine lacks something for.
 [Running locally what a pull request leaves out](test-selection.md#running-locally-what-a-pull-request-leaves-out)
-has the detail.
+has the detail. A `ci:` label on the pull request makes continuous integration
+itself run more or less; `AGENTS.md`, "Instructions for committing to this
+repository", says when each is worth its cost.
 
 ### Every test has to pass on its own
 
