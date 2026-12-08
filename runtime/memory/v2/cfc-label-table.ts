@@ -151,29 +151,38 @@ const isIndexInto = (value: unknown, length: number): boolean =>
 const isPathAmong = (value: unknown, length: number): boolean =>
   value === ROOT_PATH || isIndexInto(value, length);
 
+/** The members a kind number spells: the names of an origin and a class. */
+type SpelledKind = {
+  readonly origin?: string;
+  readonly observes?: string;
+};
+
+/**
+ * The members each kind number spells, at the number's own index, and
+ * `undefined` at a number between the last class of one origin and the
+ * first of the next. Built once: every table spells its kinds from these.
+ */
+const SPELLED_KINDS: readonly (SpelledKind | undefined)[] = LABEL_TABLE_ORIGINS
+  .flatMap((origin) =>
+    Array.from(
+      { length: CLASSES_PER_ORIGIN },
+      (_, classIndex): SpelledKind | undefined => {
+        if (classIndex >= LABEL_TABLE_CLASSES.length) return undefined;
+        const observes = LABEL_TABLE_CLASSES[classIndex];
+        return Object.freeze({
+          ...(origin !== undefined ? { origin } : {}),
+          ...(observes !== undefined ? { observes } : {}),
+        });
+      },
+    )
+  );
+
 /**
  * The members a kind number spells, or `undefined` for a number that
  * {@link LABEL_TABLE_ORIGINS} and {@link LABEL_TABLE_CLASSES} do not spell.
  */
-const kindOfNumber = (
-  kind: number,
-): { origin?: string; observes?: string } | undefined => {
-  if (!Number.isInteger(kind) || kind < 0) return undefined;
-  const originIndex = Math.floor(kind / CLASSES_PER_ORIGIN);
-  const classIndex = kind % CLASSES_PER_ORIGIN;
-  if (
-    originIndex >= LABEL_TABLE_ORIGINS.length ||
-    classIndex >= LABEL_TABLE_CLASSES.length
-  ) {
-    return undefined;
-  }
-  const origin = LABEL_TABLE_ORIGINS[originIndex];
-  const observes = LABEL_TABLE_CLASSES[classIndex];
-  return {
-    ...(origin !== undefined ? { origin } : {}),
-    ...(observes !== undefined ? { observes } : {}),
-  };
-};
+const kindOfNumber = (kind: number): SpelledKind | undefined =>
+  Number.isInteger(kind) && kind >= 0 ? SPELLED_KINDS[kind] : undefined;
 
 /**
  * Whether `kind` is a kind a row may hold. A kind record is a plain object:
@@ -234,6 +243,39 @@ export const isResolvableLabelTable = (
 ): labelMap is StoredCfcLabelTable => labelTableDefect(labelMap) === undefined;
 
 /**
+ * The members the kind of `row` holds: those its number spells, or its
+ * record. Takes a row of a table {@link labelTableDefect} finds no defect
+ * in. The result is shared between rows and is not to be changed.
+ */
+export const labelTableRowMembers = <Members>(
+  row: StoredLabelTableRow<Members>,
+): Members => {
+  const kind = row[1];
+  // A kind number spells an origin and a class by name, and `Members` is
+  // the caller's type for an entry holding those names.
+  return typeof kind === "number" ? kindOfNumber(kind) as Members : kind;
+};
+
+/**
+ * Helper for {@link labelTableEntries}, which returns the entry a row with
+ * a kind number stands for. Each of the four combinations of members is
+ * written as its own literal, so an entry holds the members it has and no
+ * room for others, and holds no member the list form would not.
+ */
+const spelledEntry = <Label>(
+  path: readonly string[],
+  label: Label,
+  { origin, observes }: SpelledKind,
+): { path: readonly string[]; label: Label } & SpelledKind => {
+  if (origin === undefined) {
+    return observes === undefined ? { path, label } : { path, label, observes };
+  }
+  return observes === undefined
+    ? { path, label, origin }
+    : { path, label, origin, observes };
+};
+
+/**
  * The entries the rows of `table` stand for, in row order, each holding the
  * label `labels` holds at the row's label index. Passing the table's own
  * `labels` gives the entries as the list form would store them; a reader
@@ -241,30 +283,47 @@ export const isResolvableLabelTable = (
  * in the table's order.
  *
  * Rows that name the same node share one frozen path array, and rows that
- * name the same label share that label. Takes a table
- * {@link labelTableDefect} finds no defect in.
+ * name the same label share that label. A path array is built for a node a
+ * row names and for no other. Takes a table {@link labelTableDefect} finds
+ * no defect in.
  */
 export const labelTableEntries = <Members, Label>(
   table: StoredCfcLabelTable<Members>,
   labels: readonly Label[],
 ): LabelTableEntry<Members, Label>[] => {
+  const nodes = table.paths;
   const root: readonly string[] = Object.freeze([]);
-  const paths: (readonly string[])[] = [];
-  for (const [parent, segment] of table.paths) {
-    paths.push(
-      Object.freeze([
-        ...(parent === ROOT_PATH ? root : paths[parent]),
-        segment,
-      ]),
-    );
-  }
-  return table.entries.map(([path, kind, label]) => ({
-    path: path === ROOT_PATH ? root : paths[path],
-    label: labels[label],
+  const paths = new Map<number, readonly string[]>();
+  const segments: string[] = [];
+  const pathOf = (node: number): readonly string[] => {
+    if (node === ROOT_PATH) return root;
+    const known = paths.get(node);
+    if (known !== undefined) return known;
+    // The segments from the node up to the root, then turned around. The
+    // copy is of the length of the path, where an array grown a segment at
+    // a time keeps room for more.
+    segments.length = 0;
+    for (let at = node; at !== ROOT_PATH; at = nodes[at][0]) {
+      segments.push(nodes[at][1]);
+    }
+    const path = Object.freeze(segments.slice().reverse());
+    paths.set(node, path);
+    return path;
+  };
+  return table.entries.map((row) => {
+    const [node, kind, label] = row;
+    const path = pathOf(node);
+    if (typeof kind !== "number") {
+      return { path, label: labels[label], ...kind };
+    }
     // A kind number spells an origin and a class by name, and `Members` is
     // the caller's type for an entry holding those names.
-    ...(typeof kind === "number" ? kindOfNumber(kind) as Members : kind),
-  }));
+    return spelledEntry(
+      path,
+      labels[label],
+      kindOfNumber(kind) ?? {},
+    ) as LabelTableEntry<Members, Label>;
+  });
 };
 
 /**

@@ -6,9 +6,11 @@ document holds. The envelope names the schema its labels were derived
 against and carries a label map: one entry per labeled path, each entry
 holding the path and the label that applies there. Its stored shapes are
 `StoredCfcMetadata` in
-[types.ts](../../runtime/runner/src/cfc/types.ts), and version 2's
+[types.ts](../../runtime/runner/src/cfc/types.ts), version 2's
 content-addressed labels are
-[content-addressed-cfc-labels.md](content-addressed-cfc-labels.md).
+[content-addressed-cfc-labels.md](content-addressed-cfc-labels.md), and
+version 3's label map, which holds the same entries as a table, is
+[the table form](#the-table-form) below.
 
 This document says what a reader of that envelope does with a value it
 cannot interpret.
@@ -55,16 +57,19 @@ store resolves.
 - **Nothing stored.** The position holds `null`, a scalar, or nothing at
   all. The reader returns `undefined` and the document carries no labels.
 - **An envelope.** The position holds a record whose `version` this build
-  interprets, holding a label map of the one map version there is, whose
-  every entry carries a path of strings and a label a consumer can read
-  clauses out of. The reader resolves the labels and returns them. Both
-  versions are checked: the envelope's and the label map's own, which the
-  format carries so the map can rev on its own.
+  interprets, holding a label map in the form that version holds one in.
+  For versions 1 and 2 that is a map of version 1, whose every entry
+  carries a path of strings and a label a consumer can read clauses out of.
+  For version 3 it is a table, a map of version 2, whose every row names a
+  path and a label the table holds and whose every label is one a consumer
+  can read clauses out of. The reader resolves the labels and returns them.
+  Both versions are checked: the envelope's and the label map's own, which
+  the format carries so the map can rev on its own.
 - **Fail closed.** Everything else, as a `StoredCfcMetadataError`:
   `UnknownCfcMetadataVersionError` for a `version` outside the list this
   build knows, `UnreadableCfcMetadataError` for a label map it cannot walk,
-  and `UnresolvableCfcLabelDocumentError` for a version-2 entry naming a
-  label document nothing can back.
+  and `UnresolvableCfcLabelDocumentError` for a version-2 entry, or a label
+  of a version-3 table, naming a label document nothing can back.
 
 Three consequences of that classification are worth stating, because each
 one is a place a looser reader would read a labeled document as unlabeled:
@@ -133,6 +138,110 @@ carry. The reader builds its answer from the members it validated, so a
 stored label map's own `documentEntries` member, which no stored format
 defines, never stands in for the templates the reader decodes out of
 `entries`.
+
+## The table form
+
+The entries of one document repeat a few labels and share most of their
+path prefixes. A version-3 envelope holds its label map as a table that
+states each label once and each path prefix once, and each entry as a row
+naming one of each:
+
+```jsonc
+{
+  "version": 3,
+  "schemaHash": "fid1:…",
+  "labelMap": {
+    "version": 2,
+    "labels": [
+      { "$ref": "cid:fid1:…" },
+      { "confidentiality": ["room-title"] },
+    ],
+    "paths": [
+      [-1, "messages"],
+      [0, "*"],
+      [1, "text"],
+      [-1, "title"],
+    ],
+    "entries": [
+      [2, 8, 0],
+      [3, 24, 1],
+      [0, 35, 0],
+    ],
+  },
+}
+```
+
+- `labels` holds each label once, inline or as a
+  `{ "$ref": "cid:…" }` reference to a label document, under the inline
+  limit and the rules version 2 holds an entry's label to
+  ([content-addressed-cfc-labels.md](content-addressed-cfc-labels.md)).
+- `paths` is a prefix tree. A node is `[parent, segment]`: the path of its
+  parent with one more segment. The parent is the index of an earlier node,
+  or `-1` for the root path `[]`. Above, node 2 is
+  `["messages", "*", "text"]`.
+- `entries` holds one row per entry, `[path, kind, label]`: the index of a
+  node, or `-1` for the root path; a kind; and an index into `labels`.
+- A kind holds what an entry holds beside its path and its label. Where
+  that is an origin and an observation class from the two lists below, or
+  neither, the kind is the number `origin * 8 + observes`, each taken by
+  its position in its list. Above, `8` is `declared` with no class, `24`
+  is `derived` with no class, and `35` is `structure` observing
+  `enumerate`.
+
+  | Position | Origin            | Observation class |
+  | -------- | ----------------- | ----------------- |
+  | 0        | none              | none              |
+  | 1        | `declared`        | `value`           |
+  | 2        | `link`            | `shape`           |
+  | 3        | `derived`         | `enumerate`       |
+  | 4        | `structure`       | `followRef`       |
+  | 5        | `minted`          | `labelMetadata`   |
+  | 6        | `external-ingest` |                   |
+  | 7        | `label-metadata`  |                   |
+
+  The positions are part of the stored format: a name is added at the end
+  of its list, and none is moved or removed. An entry holding an origin or
+  a class neither list holds, or a member beside the two, has a record for
+  its kind instead: its members other than `path` and `label`, as the list
+  form holds them. So an entry no number spells is stored all the same.
+
+The rows read as the entries of the list form, in row order, so a reader
+of entries reads either form, and a version-3 envelope resolves to the
+metadata the version-2 envelope holding those entries resolves to. The
+codec is
+[cfc-label-table.ts](../../runtime/memory/v2/cfc-label-table.ts):
+`labelTableEntries` reads a table as entries, and `labelTableOf` writes the
+table of a list of entries, which reads back as that list. The runner
+resolves each label of a table once, for every row that names it, so the
+entries that share a label share the resolved label, and those that share
+a path share one path array.
+
+A table is read whole or not at all. Each of these makes the envelope
+unreadable, as one entry no label can be produced from does in the list
+form:
+
+- a label map that is not a record of map version 2 holding `labels`,
+  `paths` and `entries`, each an array;
+- a node that is not a parent and a string segment, or whose parent is
+  neither `-1` nor an earlier node, which also rules out a cycle;
+- a row that is not three members, that names a path or a label the table
+  does not hold, or whose kind is neither a number the two lists spell nor
+  a plain record, or is a record holding a `path` or a `label`;
+- a label that is neither a label nor a reference, whether or not a row
+  names it;
+- a row that stands for a template-origin entry not keyed and classed as a
+  template.
+
+A table may hold a label or a path no row names, and the same label twice.
+A reader reads the rows it has.
+
+The runtime's persist path writes versions 1 and 2. It leaves a stored
+version-3 envelope as it is when a write derives the same labels, and
+writes the version its flag selects when they change. The store's
+labeling of the anchors an edit moves rewrites an envelope in the version
+it holds, so a version-3 envelope it adds a label to stays a table. A build
+that predates version 3 fails closed on one, as on any version it does not
+know.
 
 ## What each consumer owes the rule
 
@@ -215,6 +324,20 @@ such a release names is admitted. Any write to an id under the record scheme
 other than that one creation is refused, so a record is never forged, altered
 or removed by a commit.
 
+The store holds a version-3 envelope to one more check, because a row of
+its table is positions in the document's own lists. It refuses a commit
+that leaves a document whose version-3 label map does not resolve within
+the document: one that is no table, one with a row or a path node naming a
+position the table does not hold, or one with a label that is neither a
+label nor a reference. No reader could produce labels from such a map, so
+the store does not keep one. The check reads the document a `set` writes
+and the document a patch that can reach `cfc` produces
+(`requireInlineLabelMetadata` in
+[engine.ts](../../runtime/memory/v2/engine.ts)). A document already stored
+with such a map stays writable by a write that leaves the map exactly as
+stored, the exception the store makes for a numeric label or path in the
+list form ([04-protocol.md](memory-v2/04-protocol.md)).
+
 This is the interim rule of
 [specs#89](https://github.com/commonfabric/specs/pull/89), which this
 runtime implements ahead of the ruling. The rule that pull request proposes
@@ -246,7 +369,19 @@ are memoized by the identity of the stored label map, never failures.
 - [cfc-content-addressed-labels.test.ts](../../runtime/runner/test/cfc-content-addressed-labels.test.ts)
   — a version-2 entry naming a label document nothing backs, one naming a
   document that does not hold a label, one whose content does not hash to
-  its id, and a reference in a version-1 envelope.
+  its id, and a reference in a version-1 envelope; a version-3 envelope
+  resolving to the label map its version-2 spelling resolves to, each
+  table the reader refuses, and what the persist path does with a stored
+  one.
+- [v2-cfc-label-table.test.ts](../../runtime/memory/test/v2-cfc-label-table.test.ts)
+  — the table codec: a list of entries and the table written from it read
+  back the same, across empty maps, labels held by reference, deep and
+  shared paths, and entries no kind number spells; each defect of a table.
+- [v2-cfc-stored-envelope.test.ts](../../runtime/memory/test/v2-cfc-stored-envelope.test.ts)
+  — the envelope checks every reader shares, for each version.
+- [v2-engine-validation.test.ts](../../runtime/memory/test/v2-engine-validation.test.ts)
+  — the store refuses a commit leaving a version-3 label map that does not
+  resolve, and one whose table references a label document nothing backs.
 - [v2-envelope-admission.test.ts](../../runtime/memory/test/v2-envelope-admission.test.ts)
   — the store refuses a commit dropping another principal's declared label,
   by erasure, by a rewrite or patch leaving its entry out, or through a

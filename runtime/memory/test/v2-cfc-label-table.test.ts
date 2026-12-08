@@ -11,6 +11,7 @@ import {
   labelTableEntries,
   type LabelTableEntry,
   labelTableOf,
+  labelTableRowMembers,
   type StoredCfcLabelTable,
 } from "@commonfabric/memory/v2/cfc-label-table";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -268,6 +269,66 @@ describe("cfc-label-table", () => {
         { path: ["a"], label: secret },
       ]);
       expect(Object.keys(decoded[2])).toEqual(["path", "label"]);
+    });
+
+    it("returns each entry holding the members its kind number spells, and no other", () => {
+      const decoded = entriesOf({
+        version: 2,
+        labels: [secret],
+        paths: [],
+        entries: [[-1, 0, 0], [-1, 1, 0], [-1, 8, 0], [-1, 25, 0]],
+      });
+
+      expect(decoded.map((entry) => Object.keys(entry))).toEqual([
+        ["path", "label"],
+        ["path", "label", "observes"],
+        ["path", "label", "origin"],
+        ["path", "label", "origin", "observes"],
+      ]);
+      expect(decoded[1].observes).toBe("value");
+      expect(decoded[2].origin).toBe("declared");
+      expect([decoded[3].origin, decoded[3].observes]).toEqual([
+        "derived",
+        "value",
+      ]);
+    });
+
+    it("returns the path of a node from the root down, for a node under nodes no row names", () => {
+      const decoded = entriesOf({
+        version: 2,
+        labels: [secret],
+        paths: [[-1, "a"], [0, "b"], [1, "c"], [0, "d"]],
+        entries: [[2, 0, 0], [3, 0, 0], [2, 8, 0]],
+      });
+
+      expect(decoded.map((entry) => entry.path)).toEqual([
+        ["a", "b", "c"],
+        ["a", "d"],
+        ["a", "b", "c"],
+      ]);
+      expect(decoded[2].path).toBe(decoded[0].path);
+    });
+  });
+
+  describe("labelTableRowMembers()", () => {
+    it("returns the origin and the class a kind number spells", () => {
+      expect(labelTableRowMembers<Members>([0, 25, 0])).toEqual({
+        origin: "derived",
+        observes: "value",
+      });
+      expect(labelTableRowMembers<Members>([0, 61, 0])).toEqual({
+        origin: "label-metadata",
+        observes: "labelMetadata",
+      });
+      expect(Object.keys(labelTableRowMembers<Members>([0, 0, 0]))).toEqual(
+        [],
+      );
+    });
+
+    it("returns the record of a row whose kind is one", () => {
+      const kind = { origin: "kept-output", refinement: 1 };
+
+      expect(labelTableRowMembers<Members>([0, kind, 0])).toBe(kind);
     });
   });
 

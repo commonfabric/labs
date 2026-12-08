@@ -1438,6 +1438,12 @@ integer index into the corresponding table. Each table is selected independently
 when it saves bytes. Canonical content hashes deduplicate equal labels and paths
 internally; the wire carries only indices and one copy of each selected value.
 
+A version-3 envelope holds its label map as a table inside the document
+([the table form](../cfc-stored-envelope.md#the-table-form)). The `entries` of
+that table are rows of numbers, not records with a `label` or a `path`, so they
+hold no reference position: these tables replace nothing in a version-3 label
+map, read none of its numbers as an index, and deliver it as stored.
+
 Inline, nonindexed CFC metadata is preserved unchanged for semantic readers,
 including malformed metadata and `cfc: null` (no stored policy). The codec
 validates dictionary contents and indexed references, not inline CFC semantics.
@@ -1608,6 +1614,14 @@ resolved. The one exception keeps a document stored with such a number before
 this rule existed writable: admission accepts a resulting document whose
 `cfc.labelMap` equals the one the write replaces, so only a write that changes
 the label map must leave no number in it.
+
+The rows of a version-3 label map are numbers by design, each a position in the
+document's own table, so admission holds such a map to a different rule: it
+refuses a resulting document whose version-3 label map does not resolve within
+the document
+([What the store refuses of a handed envelope](../cfc-stored-envelope.md#what-the-store-refuses-of-a-handed-envelope)).
+The same exception applies: a version-3 document whose label map equals the one
+the write replaces is accepted.
 
 The client compacts a temporary outgoing message before Fabric encoding and
 transport byte/node validation. It retains the original inline commit for

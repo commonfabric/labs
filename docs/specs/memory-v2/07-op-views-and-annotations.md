@@ -447,7 +447,9 @@ Within the apply steps of §7.7.1:
    document is not written. An anchors document with no envelope gets one, naming the
    schema document of the schema that declares nothing, which the engine stores
    in the same commit where the store does not hold it. Whatever else the
-   envelope holds is left as its writer wrote it.
+   envelope holds is left as its writer wrote it. The envelope keeps its
+   version: one whose label map is a version-3 table is written as the table
+   of its entries with the added ones.
 
 The engine refuses the operation, and so the commit, where the field has
 anchors and it cannot read the field's envelope, or, where the field holds a
@@ -457,8 +459,9 @@ clause to add, and no reader honors integrity in an envelope it cannot read.
 It checks an envelope with the checks the runner uses,
 so that an envelope the runner would not produce labels from is one the
 engine does not copy a label out of: it refuses one of a version other than
-1 and 2, one with no `schemaHash`, one with no label map, an entry with no
-path of strings, a label holding anything but `confidentiality` and
+1, 2 and 3, one with no `schemaHash`, one with no label map, an entry with no
+path of strings, a version-3 label table with a path or a row that does not
+resolve within the table, a label holding anything but `confidentiality` and
 `integrity` arrays, a label held by reference in a version-1 envelope, and a
 label-metadata template entry keyed outside `["cfc", "labels"]` or classed
 as anything but `labelMetadata`. It resolves the labels of the entries that

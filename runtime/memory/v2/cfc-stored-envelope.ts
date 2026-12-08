@@ -25,6 +25,7 @@ import {
   labelTableDefect,
   labelTableEntries,
   type LabelTableEntryMembers,
+  labelTableRowMembers,
   type StoredCfcLabelTable,
 } from "./cfc-label-table.ts";
 
@@ -282,6 +283,12 @@ export const storedCfcEnvelopeDefect = (
     const defect = storedCfcLabelTableDefect(labelMap);
     if (defect !== undefined) return defect;
     const table = labelMap as StoredCfcLabelTable;
+    // Few documents hold a template, and the rule reads an entry's path, so
+    // the rows are read as entries only where one of them is a template.
+    const holdsTemplate = table.entries.some((row) =>
+      isLabelMetadataTemplateEntry(labelTableRowMembers(row))
+    );
+    if (!holdsTemplate) return undefined;
     const misKeyed = labelTableEntries(table, table.labels).some((entry) =>
       isLabelMetadataTemplateEntry(entry) &&
       !isWellFormedLabelMetadataTemplateEntry(entry)
