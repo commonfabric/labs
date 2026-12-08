@@ -372,6 +372,62 @@ describe("cfc-bare-did-migration", () => {
       expect(respellBareDidEnvelope({ version: 1 }, () => undefined))
         .toBeUndefined();
     });
+
+    it("returns a version-3 envelope with each label of its table respelled, a label held by reference inline, and its rows as they were", () => {
+      const table = {
+        version: 2,
+        labels: [
+          { confidentiality: [OWNER] },
+          { $ref: "cid:held" },
+          { confidentiality: [user(OTHER)], integrity: ["kept"] },
+          "not a label",
+        ],
+        paths: [[-1, "a"]],
+        entries: [[-1, 9, 0], [0, 25, 1], [0, 24, 0], [0, 8, 2]],
+      };
+
+      const respelled = respellBareDidEnvelope(
+        { version: 3, schemaHash, labelMap: table },
+        (ref) => ref === "cid:held" ? { confidentiality: [OTHER] } : undefined,
+      );
+
+      expect(respelled).toEqual({
+        version: 3,
+        schemaHash,
+        labelMap: {
+          ...table,
+          labels: [
+            { confidentiality: [user(OWNER)] },
+            { confidentiality: [user(OTHER)] },
+            table.labels[2],
+            "not a label",
+          ],
+        },
+      });
+    });
+
+    it("returns undefined for a version-3 envelope whose table holds no label to respell, or no `labels`", () => {
+      const labelMap = {
+        version: 2,
+        labels: [{ confidentiality: [user(OWNER)] }, { $ref: "cid:gone" }],
+        paths: [],
+        entries: [[-1, 9, 0], [-1, 25, 1]],
+      };
+
+      expect(
+        respellBareDidEnvelope(
+          { version: 3, schemaHash, labelMap },
+          () => undefined,
+        ),
+      ).toBeUndefined();
+      expect(
+        respellBareDidEnvelope({
+          version: 3,
+          schemaHash,
+          labelMap: { version: 1, entries: [entry([], "declared", [OWNER])] },
+        }, () => undefined),
+      ).toBeUndefined();
+    });
   });
 
   describe("a memory server opening a store", () => {

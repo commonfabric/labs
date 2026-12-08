@@ -13,6 +13,7 @@ import {
 
 import { applyCommit, close, type Engine, open, read } from "../v2/engine.ts";
 import { cfcCanonicalClauseDigest } from "../v2/cfc-clause-identity.ts";
+import { type LabelTableEntry, labelTableOf } from "../v2/cfc-label-table.ts";
 import {
   admitsDroppedDeclaredPaths,
   droppedDeclaredPaths,
@@ -40,6 +41,15 @@ const envelope = (entries: unknown[]) => ({
   version: 1,
   schemaHash,
   labelMap: { version: 1, entries },
+});
+
+/** A version-3 envelope whose table stands for `entries`. */
+const tableEnvelope = (
+  entries: LabelTableEntry<{ origin?: string; observes?: string }>[],
+) => ({
+  version: 3,
+  schemaHash,
+  labelMap: labelTableOf(entries, (label) => hashStringOf(label as never)),
 });
 
 describe("envelope-admission", () => {
@@ -116,6 +126,73 @@ describe("envelope-admission", () => {
       );
       expect(droppedDeclaredPaths(stored, undefined, () => undefined))
         .toEqual([]);
+    });
+
+    it("returns the dropped declared paths of a version-3 table as of the same entries in a list", () => {
+      const label = { confidentiality: [personalSpace(OTHER)] };
+      const entries = [
+        declared(["rooms"], [personalSpace(OTHER)]),
+        declared(["rooms"], [personalSpace(OWNER)]),
+        { path: ["a"], origin: "declared", label: { $ref: "cid:known" } },
+        { path: ["b"], origin: "declared", label: { $ref: "cid:missing" } },
+        {
+          path: ["rooms", "kept"],
+          origin: "derived",
+          observes: "value",
+          label,
+        },
+        declared([], [personalSpace(OWNER)]),
+      ];
+      const resolve = (ref: string) => ref === "cid:known" ? label : undefined;
+
+      const dropped = droppedDeclaredPaths(
+        tableEnvelope(entries),
+        undefined,
+        resolve,
+      );
+
+      expect(dropped).toEqual([
+        {
+          path: ["rooms"],
+          clauses: [personalSpace(OTHER), personalSpace(OWNER)],
+        },
+        { path: ["a"], clauses: [personalSpace(OTHER)] },
+        { path: ["b"], clauses: undefined },
+        { path: [], clauses: [personalSpace(OWNER)] },
+      ]);
+      expect(dropped).toEqual(
+        droppedDeclaredPaths(envelope(entries), undefined, resolve),
+      );
+    });
+
+    it("returns nothing for a path a proposal of either form keeps a declared entry at, whichever form stored it", () => {
+      const entries = [
+        declared(["rooms"], [personalSpace(OTHER)]),
+        declared([], [personalSpace(OWNER)]),
+      ];
+
+      for (
+        const [stored, proposed] of [
+          [envelope(entries), tableEnvelope(entries)],
+          [tableEnvelope(entries), envelope(entries)],
+          [tableEnvelope(entries), tableEnvelope(entries)],
+        ]
+      ) {
+        expect(droppedDeclaredPaths(stored, proposed, () => undefined))
+          .toEqual([]);
+      }
+    });
+
+    it("returns a stored declared path that a version-3 proposal holds at another origin alone", () => {
+      const stored = envelope([declared(["rooms"], [personalSpace(OTHER)])]);
+      const proposed = tableEnvelope([{
+        path: ["rooms"],
+        origin: "derived",
+        label: { confidentiality: [personalSpace(OTHER)] },
+      }]);
+
+      expect(droppedDeclaredPaths(stored, proposed, () => undefined))
+        .toEqual([{ path: ["rooms"], clauses: [personalSpace(OTHER)] }]);
     });
 
     it("returns the clauses of a label held by reference, and `undefined` for one that doesn't resolve or names no `cid:` document", () => {
@@ -409,6 +486,69 @@ describe("envelope-admission", () => {
         value: { value: { rooms: ["a"] }, cfc: lowered },
       }]);
       expect(storedCfc()).toEqual(lowered);
+    });
+
+    it("commits a write that stores the envelope's entries as a version-3 table, and one that stores them as a list again", () => {
+      const label = { confidentiality: [personalSpace(OTHER)] };
+      const labelHash = taggedHashStringOf(label);
+      const entries = [
+        declared(["rooms"], [personalSpace(OTHER)]),
+        {
+          path: ["rooms", "a"],
+          origin: "declared",
+          label: { $ref: `cid:${labelHash}` },
+        },
+      ];
+      seed([entries[0]]);
+      const table = tableEnvelope(entries);
+
+      commitAs(OTHER, [
+        { op: "set", id: `cid:${labelHash}`, value: { value: label } },
+        { op: "set", id, value: { value: { rooms: ["a"] }, cfc: table } },
+      ]);
+
+      expect(storedCfc()).toEqual(table);
+
+      const listed = { ...envelope(entries), version: 2 };
+      commitAs(OTHER, [{
+        op: "set",
+        id,
+        value: { value: { rooms: ["a"] }, cfc: listed },
+      }]);
+
+      expect(storedCfc()).toEqual(listed);
+    });
+
+    it("throws on a version-3 write leaving out a declared entry, and on a patch removing its row", () => {
+      seed([]);
+      const table = tableEnvelope([
+        declared(["rooms"], [personalSpace(OTHER)]),
+        declared(["direct"], [personalSpace(OWNER)]),
+      ]);
+      commitAs(OTHER, [{
+        op: "set",
+        id,
+        value: { value: { rooms: [] }, cfc: table },
+      }]);
+
+      expect(() =>
+        commitAs(OWNER, [{
+          op: "set",
+          id,
+          value: {
+            value: { rooms: [] },
+            cfc: tableEnvelope([declared(["direct"], [personalSpace(OWNER)])]),
+          },
+        }])
+      ).toThrow(/no declared CFC label at \["rooms"\]/);
+      expect(() =>
+        commitAs(OWNER, [{
+          op: "patch",
+          id,
+          patches: [{ op: "remove", path: "/cfc/labelMap/entries/0" }],
+        }])
+      ).toThrow(/no declared CFC label at \["rooms"\]/);
+      expect(storedCfc()).toEqual(table);
     });
 
     it("throws on a delete and a re-creation in one commit", () => {

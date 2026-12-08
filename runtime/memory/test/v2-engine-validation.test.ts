@@ -1672,6 +1672,275 @@ test("walks a CFC envelope's schema-document closure transitively", async () => 
   });
 });
 
+test("validates the label documents the label table of a version-3 CFC envelope references", async () => {
+  await withEngine((engine) => {
+    const envelopeSchema = { type: "object" } as const;
+    const envelopeHash = internSchemaAsTaggedHashString(envelopeSchema);
+    const label = { confidentiality: ["secret", "vaulted"] };
+    const labelHash = taggedHashStringOf(label);
+    const docWithLabels = (labels: unknown[], entries: unknown[]) =>
+      ({
+        op: "set",
+        id: "of:label-table-carrier",
+        value: {
+          value: { field: "v" },
+          cfc: {
+            version: 3,
+            schemaHash: envelopeHash,
+            labelMap: {
+              version: 2,
+              labels,
+              paths: [[-1, "field"]],
+              entries,
+            },
+          },
+        },
+      }) as never;
+    const schemaDoc = setOp(`cid:${envelopeHash}`, envelopeSchema);
+
+    // A reference in the label table that nothing backs is refused, whether
+    // a row names its slot or not: the table holds it either way.
+    for (const entries of [[[0, 9, 0]], []]) {
+      assertThrows(
+        () =>
+          applyCommit(engine, {
+            sessionId: "s:a",
+            commit: commit(1, {
+              operations: [
+                docWithLabels([{ $ref: `cid:${labelHash}` }], entries),
+                schemaDoc,
+              ],
+            }),
+          }),
+        ProtocolError,
+        "references CFC label document",
+      );
+    }
+
+    // A reference outside the `cid:` namespace can never be backed.
+    assertThrows(
+      () =>
+        applyCommit(engine, {
+          sessionId: "s:a",
+          commit: commit(2, {
+            operations: [
+              docWithLabels([{ $ref: "of:not-content-addressed" }], [[
+                0,
+                9,
+                0,
+              ]]),
+              schemaDoc,
+            ],
+          }),
+        }),
+      ProtocolError,
+      "outside the cid: namespace",
+    );
+
+    // The label document in the same commit backs the reference, and backs
+    // a later envelope once stored. Rows that share the slot name one
+    // document.
+    applyCommit(engine, {
+      sessionId: "s:a",
+      commit: commit(3, {
+        operations: [
+          docWithLabels(
+            [{ $ref: `cid:${labelHash}` }, { confidentiality: ["inline"] }],
+            [[0, 9, 0], [-1, 25, 0], [0, 26, 1]],
+          ),
+          schemaDoc,
+          setOp(`cid:${labelHash}`, label),
+        ],
+      }),
+    });
+    applyCommit(engine, {
+      sessionId: "s:a",
+      commit: commit(4, {
+        operations: [
+          docWithLabels([{ $ref: `cid:${labelHash}` }], [[0, 9, 0]]),
+        ],
+      }),
+    });
+    assertEquals(
+      (read(engine, { id: "of:label-table-carrier" } as never) as {
+        cfc: { labelMap: unknown };
+      }).cfc.labelMap,
+      {
+        version: 2,
+        labels: [{ $ref: `cid:${labelHash}` }],
+        paths: [[-1, "field"]],
+        entries: [[0, 9, 0]],
+      },
+    );
+  });
+});
+
+test("refuses a document whose version-3 CFC label map does not resolve within the document", async () => {
+  await withEngine((engine) => {
+    const id = "of:label-table-shape-carrier";
+    const inline = { confidentiality: ["secret"] };
+    const carrier = (labelMap: unknown) =>
+      ({
+        op: "set",
+        id,
+        value: { value: { n: 3 }, cfc: { version: 3, labelMap } },
+      }) as never;
+    const table = {
+      version: 2,
+      labels: [inline],
+      paths: [[-1, "n"]],
+      entries: [[0, 9, 0]],
+    };
+    let localSeq = 1;
+    const set = (labelMap: unknown) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        commit: commit(localSeq++, { operations: [carrier(labelMap)] }),
+      });
+    const patch = (patches: unknown[]) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        commit: commit(localSeq++, {
+          operations: [{ op: "patch", id, patches }],
+        }),
+      });
+    const refusal = "version-3 CFC label map that does not resolve";
+
+    // The numbers a row holds are indexes into the document's own tables,
+    // and are admitted as the labels and paths they name.
+    set(table);
+
+    for (
+      const labelMap of [
+        { ...table, entries: [[1, 9, 0]] },
+        { ...table, entries: [[0, 9, 1]] },
+        { ...table, entries: [[0, 62, 0]] },
+        { ...table, paths: [[0, "n"]] },
+        { ...table, labels: [0] },
+        { ...table, labels: [inline, "label"] },
+        { version: 1, entries: [{ path: ["n"], label: inline }] },
+        undefined,
+      ]
+    ) assertThrows(() => set(labelMap), ProtocolError, refusal);
+
+    // A patch is held to the same rule over the document it leaves: one
+    // that removes the label a row names, puts a number in a label slot, or
+    // takes a row's path out of range.
+    for (
+      const patches of [
+        [{ op: "remove", path: "/cfc/labelMap/labels/0" }],
+        [{ op: "move", from: "/value/n", path: "/cfc/labelMap/labels/0" }],
+        [{ op: "replace", path: "/cfc/labelMap/entries/0/0", value: 4 }],
+        [{ op: "increment", path: "/cfc/labelMap/entries/0/2", by: 1 }],
+        [{ op: "replace", path: "/cfc/version", value: 3 }, {
+          op: "replace",
+          path: "/cfc/labelMap",
+          value: { version: 1, entries: [] },
+        }],
+      ]
+    ) assertThrows(() => patch(patches), ProtocolError, refusal);
+
+    // Nothing a refused commit staged reached the store.
+    assertEquals(
+      (read(engine, { id } as never) as { cfc: unknown }).cfc,
+      { version: 3, labelMap: table },
+    );
+
+    // A patch that leaves a table whose rows all resolve is admitted: a
+    // label and a row naming it, added together.
+    patch([
+      {
+        op: "add",
+        path: "/cfc/labelMap/labels/-",
+        value: { integrity: ["checked"] },
+      },
+      { op: "add", path: "/cfc/labelMap/entries/-", value: [-1, 24, 1] },
+    ]);
+    assertEquals(
+      (read(engine, { id } as never) as { cfc: { labelMap: unknown } }).cfc
+        .labelMap,
+      {
+        ...table,
+        labels: [inline, { integrity: ["checked"] }],
+        entries: [[0, 9, 0], [-1, 24, 1]],
+      },
+    );
+
+    // A document stored with a table that does not resolve stays writable
+    // while a write leaves that table as stored, as one stored with a
+    // numeric label does. Its one revision is rewritten in place to stand
+    // for a table stored before commit admission refused it.
+    const storedId = "of:stored-dangling-table";
+    const dangling = { ...table, entries: [[0, 9, 5]] };
+    const storedDocument = (n: number, labelMap: typeof table) => ({
+      value: { n },
+      cfc: { version: 3, labelMap },
+    });
+    const write = (operation: Record<string, unknown>) =>
+      applyCommit(engine, {
+        sessionId: "s:a",
+        commit: commit(localSeq++, { operations: [operation as never] }),
+      });
+    write({ op: "set", id: storedId, value: storedDocument(3, table) });
+    engine.database.prepare(
+      `UPDATE revision SET data = :data WHERE id = :id`,
+    ).run({
+      data: encodeMemoryBoundary(storedDocument(3, dangling)),
+      id: storedId,
+    });
+    evictDocumentCacheEntries(engine, Number.MAX_SAFE_INTEGER);
+    write({ op: "set", id: storedId, value: storedDocument(4, dangling) });
+    write({
+      op: "patch",
+      id: storedId,
+      patches: [{
+        op: "add",
+        path: "/cfc/stampPlacement",
+        value: "committed",
+      }],
+    });
+    assertThrows(
+      () =>
+        write({
+          op: "set",
+          id: storedId,
+          value: storedDocument(4, { ...dangling, entries: [[0, 9, 6]] }),
+        }),
+      ProtocolError,
+      refusal,
+    );
+    write({ op: "set", id: storedId, value: storedDocument(4, table) });
+
+    // A list map holding a number at a label is refused as before in a
+    // document that is not of version 3, and a table there is not read as
+    // one.
+    assertThrows(
+      () =>
+        applyCommit(engine, {
+          sessionId: "s:a",
+          commit: commit(localSeq++, {
+            operations: [{
+              op: "set",
+              id: "of:other-carrier",
+              value: {
+                value: {},
+                cfc: {
+                  version: 2,
+                  labelMap: {
+                    version: 1,
+                    entries: [{ path: ["n"], label: 0 }],
+                  },
+                },
+              },
+            } as never],
+          }),
+        }),
+      ProtocolError,
+      "numeric CFC label-map label",
+    );
+  });
+});
+
 test("refuses a document whose CFC label map holds a numeric whole-field label or path", async () => {
   await withEngine((engine) => {
     const id = "of:numeric-label-carrier";
@@ -1802,7 +2071,7 @@ test("keeps a document stored with a numeric label writable while a write leaves
     write({
       op: "patch",
       id,
-      patches: [{ op: "replace", path: "/cfc/version", value: 3 }],
+      patches: [{ op: "replace", path: "/cfc/version", value: 4 }],
     });
     // A write that changes the label map is checked whole, the stored
     // number included.

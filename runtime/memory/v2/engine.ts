@@ -8256,16 +8256,25 @@ const applyCommitTransaction = (
   // the rule for one is that every row resolves and every label slot holds
   // a label: a table that fails it is one no reader can produce labels
   // from, and the check that would find a dictionary reference in a label
-  // slot is the same one. No document stored before this check is of
-  // version 3, so nothing is admitted for having been stored.
+  // slot is the same one. A write that leaves a version-3 envelope's label
+  // map exactly as stored is admitted here too.
+  const envelopeVersionOf = (document: unknown): unknown => {
+    const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
+    return (cfc as { version?: unknown } | null | undefined)?.version;
+  };
   const requireInlineLabelMetadata = (
     id: string,
     document: unknown,
     stored: () => unknown,
   ): void => {
-    const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
-    if ((cfc as { version?: unknown } | null | undefined)?.version === 3) {
-      if (storedCfcLabelTableDefect(labelMapOf(document)) !== undefined) {
+    if (envelopeVersionOf(document) === 3) {
+      const labelMap = labelMapOf(document);
+      if (storedCfcLabelTableDefect(labelMap) === undefined) return;
+      const prior = stored();
+      if (
+        envelopeVersionOf(prior) !== 3 ||
+        !valueEqual(labelMap as FabricValue, labelMapOf(prior) as FabricValue)
+      ) {
         throw new ProtocolError(
           `memory v2 commit writes document ${id} with a version-3 CFC label map that does not resolve within the document`,
         );
