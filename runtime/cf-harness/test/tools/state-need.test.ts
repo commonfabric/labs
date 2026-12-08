@@ -510,9 +510,14 @@ describe("state_need", () => {
       { ...card(), ifc: { confidentiality: "the person's" } },
     ]);
     await using noHit = answering([card(), "a card"]);
+    await using emptyLabel = answering([
+      card(),
+      { ...card(), ifc: { confidentiality: [] } },
+    ]);
     const expected = [
       [others, "not-the-persons-alone"],
       [unlabeled, "unlabeled-hit"],
+      [emptyLabel, "unlabeled-hit"],
       [mislabeled, "unlabeled-hit"],
       [noHit, "unlabeled-hit"],
     ] as const;
