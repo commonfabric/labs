@@ -170,7 +170,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     // Stand-ins for what the room derives; a row's streams read none of it.
     places: {},
     cannotWrite: false,
-    rowFacts: {},
     messages: setup.messages,
   } as RowArg);
   const me = Writable.of<string>("");

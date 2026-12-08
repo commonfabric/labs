@@ -90,6 +90,8 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
+import type { AdmittedCommitNotice } from "@commonfabric/memory/v2/server";
+
 import { moduleByteCache } from "./pieces-controller.ts";
 
 const owner = await Identity.fromPassphrase("FabriChat update rehearsal");
@@ -972,6 +974,76 @@ const rehearse = (
         Record<string, unknown>
       >({ type: "object" }).pull();
       expect(Object.keys(direct)).toEqual([counterpart]);
+    });
+
+    it("writes as many documents in a later session's scope of the updated group room however many messages it holds", async () => {
+      // A page load is a new session. What the updated room keeps per reader
+      // is stored per user, so a later session of a reader the room has been
+      // rendered for reads it as stored, and writes in its own scope nothing
+      // that grows with the messages. A cell the deployed release stored per
+      // session would keep a later session writing behind it had the update
+      // broadened its scope under the name it had.
+      const sessionScopedWritesOfNewSession = async (): Promise<string[]> => {
+        const admitted: AdmittedCommitNotice[] = [];
+        const stopWatching = server.watchAdmittedCommits((notice) => {
+          admitted.push(notice);
+        });
+        const laterStorage = EmulatedStorageManager.connectTo(server, {
+          as: owner,
+        });
+        const later = new Runtime({
+          apiUrl: new URL(`http://127.0.0.1:${http.addr.port}`),
+          storageManager: laterStorage,
+          moduleByteCache,
+        });
+        const laterController = new PiecesController(
+          createSession({ identity: owner, spaceDid: owner.did() }),
+          later,
+        );
+        try {
+          const opened = later.getCellFromLink(
+            room.getAsNormalizedFullLink(),
+            {},
+          );
+          await opened.sync();
+          await laterController.openPiece(opened);
+          await later.idle();
+          await render(opened);
+          await later.idle();
+          await later.storageManager.synced();
+        } finally {
+          stopWatching();
+          await later.sourceReconciler.idle();
+          await laterController.dispose();
+          await later.dispose();
+          await laterStorage.close();
+        }
+        const { space } = room.getAsNormalizedFullLink();
+        return [
+          ...new Set(
+            admitted.filter((notice) => notice.space === space)
+              .flatMap((notice) => notice.writes)
+              .filter((write) => write.scopeKey.startsWith("session:"))
+              .map((write) => `${write.id} in ${write.scopeKey}`),
+          ),
+        ];
+      };
+
+      const withSeededMessages = await sessionScopedWritesOfNewSession();
+      for (const body of ["Third", "Fourth", "Fifth"]) {
+        await send(
+          room,
+          "sendMessage",
+          trusted({ body }, "ChatSendSurface", "ChatSend"),
+        );
+      }
+      // The first session renders the new rows, which stores what they derive
+      // of their reader.
+      await render(room);
+      await runtime.idle();
+      await runtime.storageManager.synced();
+      const withThreeMore = await sessionScopedWritesOfNewSession();
+      expect(withThreeMore.length).toBe(withSeededMessages.length);
     });
 
     if (stamped) {

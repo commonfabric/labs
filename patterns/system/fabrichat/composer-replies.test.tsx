@@ -79,7 +79,6 @@ export default pattern(() => {
     composer: Writable.of<ComposerState>({}),
     places: {},
     cannotWrite: false,
-    rowFacts: {},
     ownersMayObliterate: true,
     messages,
   };

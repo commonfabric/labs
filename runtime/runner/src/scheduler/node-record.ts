@@ -52,6 +52,12 @@ export interface SchedulerNode {
    * for a read it could not take as state: its output, absent or not, is what
    * it produced. */
   produced?: boolean;
+  /** The transaction of the latest run of this registration that kept the
+   * result it already held because a document it read was still in transit
+   * (`IStorageTransaction.keptResultInTransit`), until a later run's commit
+   * succeeds. While it is set the output is not known to be current, so the
+   * currency index is told the run is not clean. */
+  keptResultInTransit?: object;
   /** The latest sealed run that can still owe dependency-withdrawal recovery. */
   pendingWaveRun?: object;
 
@@ -337,6 +343,7 @@ export class NodeRegistry {
     record.registrationToken = {};
     delete record.hasCommittedResult;
     delete record.produced;
+    delete record.keptResultInTransit;
     delete record.gate.retryOwed;
     delete record.pendingWaveRun;
     record.adoptedViewIdentity = undefined;

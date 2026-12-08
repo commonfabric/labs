@@ -87,6 +87,7 @@ import {
   commitWindow,
   type ComposerAttachment,
   type ComposerCell,
+  type ComposerDraft,
   type ComposerState,
   dismissRemoval,
   dropAttachment,
@@ -101,6 +102,7 @@ import {
   type MessagesCell,
   type MessagesValue,
   NO_MESSAGE_RIGHTS,
+  type OpenEditor,
   ownersMayObliterateIn,
   prepareAttach,
   removalRequestId,
@@ -122,7 +124,7 @@ import {
 import {
   bodyText,
   FabriChatMessageRow,
-  type RowFacts,
+  type RowViewer,
 } from "./message-row.tsx";
 import {
   type AboutRecord,
@@ -240,8 +242,11 @@ export const ParticipantChip = pattern<
 >(({ participant, myProfile, startDirect }) => {
   const counterpart = computed(() => profileOwnerOf(participant) ?? "");
   // Who may start a chat differs by viewer, so the control is hidden by a
-  // prop rather than built as a different tree (see `FabriChatMessageRow`).
-  const chatDisplay = computed((): ChatDisplay =>
+  // prop rather than built as a different tree (see `FabriChatMessageRow`),
+  // and the prop is derived once for each user. The binding's name is its
+  // cause, the identity of the document that stores it, so renaming it moves
+  // its data.
+  const chatDisplayForUser = computed((): PerUser<ChatDisplay> =>
     myProfile?.get() !== undefined && !equals(participant, myProfile) &&
       counterpart !== ""
       ? "inline-flex"
@@ -256,7 +261,7 @@ export const ParticipantChip = pattern<
           data-ui-pattern={CHAT_START_SURFACE}
           data-ui-event-integrity={CHAT_START_SURFACE}
           hidden
-          style={{ display: chatDisplay }}
+          style={{ display: chatDisplayForUser }}
         >
           <cf-button
             data-ui-action={CHAT_START_ACTION}
@@ -402,7 +407,7 @@ export const withDeliveries = (
     }),
   );
 
-/** What the session's latest add came to, which the control shows. */
+/** What the reader's latest add came to, which the control shows. */
 interface LatestAdd {
   /** The add's `requestId`. */
   requestId: string;
@@ -449,7 +454,7 @@ interface AddMemberState {
   /** The viewer's adds' outcomes; absent where they aren't remembered. */
   requests?: AddRequestsCell;
 
-  /** What the session's latest add came to, which the control shows. */
+  /** What the reader's latest add came to, which the control shows. */
   latest: Writable<LatestAdd | undefined>;
 
   /**
@@ -481,7 +486,7 @@ interface OfferAddedMemberState {
   /** The viewer's adds' outcomes; absent where they aren't remembered. */
   requests?: AddRequestsCell;
 
-  /** What the session's latest add came to, which the control shows. */
+  /** What the reader's latest add came to, which the control shows. */
   latest: Writable<LatestAdd | undefined>;
 
   /**
@@ -543,7 +548,7 @@ const offerAddedMember = handler<AddedMemberEvent, OfferAddedMemberState>(
  * Admits a person to the room's space, with OWNER, so that they too may add
  * others, from a trusted gesture on `ChatAddMemberSurface`, and has the
  * viewer's manager tell them of the room. Only an OWNER of the space may admit
- * someone, only to a group room, and the session is shown what came of it.
+ * someone, only to a group room, and the reader is shown what came of it.
  *
  * The person is named by chat address, or by a profile whose label names them,
  * or by both, which then have to agree. Once they are admitted and the add is
@@ -610,7 +615,7 @@ const commitAddMember = handler<AddMemberEvent, AddMemberState>(
       grantSpaceAccess(room, member, "OWNER");
     } catch (error) {
       // A refusal the call can see throws before anything is staged, so the
-      // session is told, and nothing else changes.
+      // reader is told, and nothing else changes.
       refuse(
         `They couldn't be added: ${
           error instanceof Error ? error.message : String(error)
@@ -703,76 +708,108 @@ interface AddCandidate {
   mark: string;
 }
 
+/** What `openPeoplePicker` is bound to. */
+interface OpenPeoplePickerState {
+  /** Whether the reader has the picker open. */
+  picking: Writable<boolean>;
+
+  /**
+   * Has the reader's manager list its people for the session, as
+   * `askManagerForPeople` does, in an event of its own. This event's
+   * transaction reads nothing of the manager, which can carry a label the
+   * room's space doesn't admit.
+   */
+  ask: Stream<unknown>;
+}
+
 /**
- * Offers an OWNER of a group room's space a way to admit someone else to it,
- * by their chat address, or by picking them from the people the viewer's
- * manager lists who aren't in the room yet.
+ * Opens the reader's picker of people, and has their manager list its people
+ * for the session.
  */
-export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
+const openPeoplePicker = handler<unknown, OpenPeoplePickerState>(
+  (_, { picking, ask }) => {
+    picking.set(true);
+    ask.send({});
+  },
+);
+
+/** The part of the viewer's manager `askManagerForPeople` reaches. */
+interface AskedManager {
+  /** Asks for the manager's people, for the session. */
+  askForPeople?: Stream<unknown>;
+}
+
+/**
+ * Asks the viewer's manager for its people, for the session. The manager is
+ * read here, as a value: a declared stream reads as present whether or not
+ * the manager holds one, so only the manager's own value says whether it has
+ * an `askForPeople`. A viewer with no manager, or one from before it could be
+ * asked, asks no one.
+ */
+const askManagerForPeople = handler<unknown, { manager?: AskedManager }>(
+  (_, { manager }) => {
+    manager?.askForPeople?.send({});
+  },
+);
+
+/** What the picker of people to add to a room needs. */
+interface PeoplePickerInput {
+  /** One of the room's records, which names the room's space. */
+  room: MessagesCell;
+
+  /** Whether the room is one a manager created in a space of its own. */
+  ownSpace: boolean;
+
+  /** The room's kind. */
+  kind: ChatRoomKind;
+
+  /** The viewer's adds' outcomes; absent where they aren't remembered. */
+  requests?: AddRequestsCell;
+
+  /** What the reader's latest add came to, which the control shows. */
+  latest: Writable<LatestAdd | undefined>;
+
+  /** Has the viewer's manager tell the person admitted of the room. */
+  offer: Stream<AddedMemberEvent>;
+
+  /**
+   * The viewer's manager, whose people the picker offers; absent while the
+   * viewer has none, or theirs hasn't resolved.
+   */
+  manager?: RoomManager;
+
+  /**
+   * The room's space's members, whom the picker leaves out; absent while the
+   * viewer can't read its access list.
+   */
+  members?: PerUser<SpaceMember[]>;
+
+  /** Closes the picker. */
+  close: Stream<unknown>;
+}
+
+/**
+ * The people the viewer's manager lists who aren't in the room yet, each
+ * with a control that adds them. The manager lists its people for each
+ * session that asks for them, so everything the picker derives is the
+ * session's own, and a room instantiates it only while its reader has it
+ * open.
+ */
+const PeoplePicker = pattern<PeoplePickerInput, { [UI]: VNode }>(
   (
-    {
-      room,
-      myProfile,
-      ownSpace,
-      kind,
-      requests,
-      self,
-      manager,
-      members,
-    },
+    { room, ownSpace, kind, requests, latest, offer, manager, members, close },
   ) => {
-    const latest = new Writable.perSession<LatestAdd | undefined>(undefined);
-    const offer = offerAddedMember({ room, requests, latest, self, manager });
     const bindings = { room, ownSpace, kind, requests, latest, offer };
-    const add = commitAddMember(bindings);
-    // Whether the reader can add someone is each session's own, as the room's
-    // `canSend` is. Its binding's name is its cause. It defaults to `false`,
-    // which a reader reads until this session has derived it.
-    const canAddForSession = computed(
-      (): PerSession<boolean | Default<false>> =>
-        ownSpace && kind !== "direct" && spaceAccess(room) === "OWNER",
-    );
-    // Who may add differs by viewer, and what came of an add by session, so
-    // both are hidden by a prop rather than built as a different tree (see
-    // `FabriChatMessageRow`).
-    const addDisplayForSession = computed((): PerSession<ChatDisplay> =>
-      canAddForSession && myProfile?.get() !== undefined ? "flex" : "none"
-    );
-    const outcomes = computed((): Record<string, AddMemberOutcome> =>
-      withDeliveries(requests?.get() ?? {}, spaceOf(room), manager?.requests)
-    );
-    // What the session's latest add came to: how the person was told of the
-    // room, once that is decided, and what to do where they weren't.
-    const shown = computed((): string => {
-      const add = latest.get();
-      if (add === undefined) return "";
-      if (add.refusal !== undefined) return add.refusal;
-      const recorded = outcomes[add.requestId];
-      const done = recorded?.status === "done" ? recorded : undefined;
-      const delivery = done?.delivery ?? add.delivery;
-      return delivery === undefined
-        ? `Added ${add.member}.`
-        : delivery === "offered"
-        ? `Added ${add.member}, and offered them this chat.`
-        : delivery === "noticed"
-        ? `Added ${add.member}. Your chats remind you to send them this chat's link.`
-        : done?.deliveryRefusal !== undefined
-        ? `Added ${add.member}, who couldn't be told of this chat: ${done.deliveryRefusal} Send them its link.`
-        : `Added ${add.member}. Send them this chat's link.`;
-    });
-    const outcomeDisplay = computed((): ChatDisplay =>
-      shown === "" ? "none" : "block"
-    );
     // Each person the manager lists who isn't a member of the room's space, by
     // the first profile attesting them, with what tells them apart from
     // another of them under the same name, per session, as the manager's
     // `askedPeople` are, and no one while the space's members aren't known.
     // `askedPeople` lists no one until the session asks for them
-    // (`askForPeople`), as the panel's control below does, so the room reads
-    // no other room until then. A manager with no `askedPeople`, one from
-    // before it had them, is read through its `people` instead, which it
-    // lists without being asked. The binding's name is the value's cause, the
-    // identity of the document that stores it, so renaming it moves its data.
+    // (`askForPeople`), so the room reads no other room until then. A manager
+    // with no `askedPeople`, one from before it had them, is read through its
+    // `people` instead, which it lists without being asked. The binding's
+    // name is the value's cause, the identity of the document that stores it,
+    // so renaming it moves its data.
     const candidatesForSession = computed((): PerSession<AddCandidate[]> => {
       if (members === undefined) return [];
       const people = manager?.askedPeople ?? manager?.people ?? {};
@@ -799,36 +836,29 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
     );
     // The control asking for the people shows while the picker offers no one,
     // to a reader whose manager can be asked: one with `askedPeople`, which
-    // `askForPeople` comes with. A declared stream reads as present whether
-    // or not the manager holds one, so it is the people that say so.
+    // `askForPeople` comes with. A session the reader's earlier one opened
+    // the picker for hasn't asked yet, and asks here. A declared stream reads
+    // as present whether or not the manager holds one, so it is the people
+    // that say so.
     const askDisplay = computed((): ChatDisplay =>
       manager?.askedPeople !== undefined && candidatesForSession.length === 0
+        ? "block"
+        : "none"
+    );
+    // A reader with no manager, or with one that can't be asked and lists
+    // no one, has no one to offer and no control to ask with, so the picker
+    // says so.
+    const noPeopleDisplay = computed((): ChatDisplay =>
+      manager?.askedPeople === undefined && candidatesForSession.length === 0
         ? "block"
         : "none"
     );
 
     return {
       [UI]: (
-        <cf-vstack
-          id="fabrichat-add-member"
-          gap="1"
-          hidden
-          style={{ display: addDisplayForSession }}
-        >
+        <cf-vstack gap="1">
           <div
-            data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
-            data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
-          >
-            <cf-submit-input
-              data-ui-action={CHAT_ADD_MEMBER_ACTION}
-              inputId="fabrichat-add-member-address"
-              placeholder="Their chat address (did:key:…)"
-              buttonText="Add"
-              onClick={add}
-            />
-          </div>
-          <div
-            id="fabrichat-add-member-ask-people"
+            id="fabrichat-add-member-ask-again"
             hidden
             style={{ display: askDisplay }}
           >
@@ -837,7 +867,7 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
               variant="ghost"
               onClick={manager?.askForPeople}
             >
-              Add people from your chats
+              List people from your chats
             </cf-button>
           </div>
           <div
@@ -877,11 +907,170 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
             </cf-vstack>
           </div>
           <div
+            id="fabrichat-add-member-no-people"
+            hidden
+            style={{ display: noPeopleDisplay }}
+          >
+            <cf-text variant="caption">
+              There is no one from your chats to add.
+            </cf-text>
+          </div>
+          <div id="fabrichat-add-member-close-people">
+            <cf-button size="sm" variant="ghost" onClick={close}>
+              Done adding from your chats
+            </cf-button>
+          </div>
+        </cf-vstack>
+      ),
+    };
+  },
+);
+
+/**
+ * Offers an OWNER of a group room's space a way to admit someone else to it,
+ * by their chat address, or by picking them from the people the viewer's
+ * manager lists who aren't in the room yet, in a picker the reader opens.
+ */
+export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
+  (
+    {
+      room,
+      myProfile,
+      ownSpace,
+      kind,
+      requests,
+      self,
+      manager,
+      members,
+    },
+  ) => {
+    // What the reader's latest add came to follows them across their
+    // sessions, as everything the control shows a reader does: a page load is
+    // a new session, and what is derived for each user is derived once for
+    // all of a returning reader's loads. Each such binding's name is its
+    // cause, the identity of the document that stores it, so renaming one
+    // moves its data.
+    const latestForUser = new Writable.perUser<LatestAdd | undefined>(
+      undefined,
+    );
+    const offer = offerAddedMember({
+      room,
+      requests,
+      latest: latestForUser,
+      self,
+      manager,
+    });
+    const bindings = {
+      room,
+      ownSpace,
+      kind,
+      requests,
+      latest: latestForUser,
+      offer,
+    };
+    const add = commitAddMember(bindings);
+    // What the room says of whether its reader can add someone is each
+    // session's own, as the room's `canSend` is. Its binding's name is its
+    // cause. It defaults to `false`, which a reader reads until this session
+    // has derived it.
+    const canAddForSession = computed(
+      (): PerSession<boolean | Default<false>> =>
+        ownSpace && kind !== "direct" && spaceAccess(room) === "OWNER",
+    );
+    // Who may add differs by viewer, so the control is hidden by a prop
+    // rather than built as a different tree (see `FabriChatMessageRow`).
+    const addDisplayForUser = computed((): PerUser<ChatDisplay> =>
+      ownSpace && kind !== "direct" && spaceAccess(room) === "OWNER" &&
+        myProfile?.get() !== undefined
+        ? "flex"
+        : "none"
+    );
+    const outcomes = computed((): Record<string, AddMemberOutcome> =>
+      withDeliveries(requests?.get() ?? {}, spaceOf(room), manager?.requests)
+    );
+    // What the reader's latest add came to: how the person was told of the
+    // room, once that is decided, and what to do where they weren't.
+    const shownForUser = computed((): PerUser<string> => {
+      const add = latestForUser.get();
+      if (add === undefined) return "";
+      if (add.refusal !== undefined) return add.refusal;
+      const recorded = outcomes[add.requestId];
+      const done = recorded?.status === "done" ? recorded : undefined;
+      const delivery = done?.delivery ?? add.delivery;
+      return delivery === undefined
+        ? `Added ${add.member}.`
+        : delivery === "offered"
+        ? `Added ${add.member}, and offered them this chat.`
+        : delivery === "noticed"
+        ? `Added ${add.member}. Your chats remind you to send them this chat's link.`
+        : done?.deliveryRefusal !== undefined
+        ? `Added ${add.member}, who couldn't be told of this chat: ${done.deliveryRefusal} Send them its link.`
+        : `Added ${add.member}. Send them this chat's link.`;
+    });
+    const outcomeDisplayForUser = computed((): PerUser<ChatDisplay> =>
+      shownForUser === "" ? "none" : "block"
+    );
+    // Whether the reader has the picker of people open. The picker reads the
+    // people the reader's manager lists for the session, so it is a pattern
+    // of its own, mapped from a list of the user's own that holds an entry
+    // only while the picker is open: a reader who hasn't opened it holds no
+    // picker, and nothing reads their manager's people for them.
+    const pickingForUser = new Writable.perUser(false);
+    const openPicker = openPeoplePicker({
+      picking: pickingForUser,
+      ask: askManagerForPeople({ manager }),
+    });
+    const closePicker = action(() => pickingForUser.set(false));
+    const pickersForUser = computed((): PerUser<boolean[]> =>
+      pickingForUser.get() ? [true] : []
+    );
+    const pickers = pickersForUser.map(() =>
+      PeoplePicker({ ...bindings, manager, members, close: closePicker })
+    );
+    const pickerViewsForUser = computed((): PerUser<VNode[]> =>
+      pickers.map((picker) => picker[UI])
+    );
+    // The control that opens the picker shows while it is closed.
+    const askDisplayForUser = computed((): PerUser<ChatDisplay> =>
+      pickingForUser.get() ? "none" : "block"
+    );
+
+    return {
+      [UI]: (
+        <cf-vstack
+          id="fabrichat-add-member"
+          gap="1"
+          hidden
+          style={{ display: addDisplayForUser }}
+        >
+          <div
+            data-ui-pattern={CHAT_ADD_MEMBER_SURFACE}
+            data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
+          >
+            <cf-submit-input
+              data-ui-action={CHAT_ADD_MEMBER_ACTION}
+              inputId="fabrichat-add-member-address"
+              placeholder="Their chat address (did:key:…)"
+              buttonText="Add"
+              onClick={add}
+            />
+          </div>
+          <div
+            id="fabrichat-add-member-ask-people"
+            hidden
+            style={{ display: askDisplayForUser }}
+          >
+            <cf-button size="sm" variant="ghost" onClick={openPicker}>
+              Add people from your chats
+            </cf-button>
+          </div>
+          <div id="fabrichat-add-member-picker">{pickerViewsForUser}</div>
+          <div
             id="fabrichat-add-member-outcome"
             hidden
-            style={{ display: outcomeDisplay }}
+            style={{ display: outcomeDisplayForUser }}
           >
-            <cf-text variant="caption">{shown}</cf-text>
+            <cf-text variant="caption">{shownForUser}</cf-text>
           </div>
         </cf-vstack>
       ),
@@ -950,13 +1139,25 @@ export const threadTitleOf = (
   return text.trim() === "" ? "Attachments" : threadExcerpt(text);
 };
 
-/**
- * How a composer's bar shows the message it replies to: its text, or
- * `Attachments` for one with no text, only attachments.
- */
-const quotedText = (record: RepliedMessage | undefined): string => {
+/** How a composer's bar shows the message its next send replies to. */
+interface ReplyBar {
+  /** Whether the bar shows: only while the composer quotes a message. */
+  display: ChatDisplay;
+
+  /**
+   * The quoted message's text, or `Attachments` for one with no text, only
+   * attachments; empty while the composer quotes none.
+   */
+  text: string;
+}
+
+/** The bar of a composer whose next send replies to `record`, if any. */
+const replyBarOf = (record: RepliedMessage | undefined): ReplyBar => {
   const text = bodyText(record);
-  return record !== undefined && text.trim() === "" ? "Attachments" : text;
+  return {
+    display: record === undefined ? "none" : "flex",
+    text: record !== undefined && text.trim() === "" ? "Attachments" : text,
+  };
 };
 
 /**
@@ -1354,8 +1555,26 @@ export interface FabriChatRoomCoreInput {
   /** The space's root, which may explicitly declare this conversation. */
   container?: Cell<ChatContainer>;
 
-  /** The viewer's profile, which holds no value while it is unknown. */
+  /**
+   * The viewer's profile, as their user finds it, which holds no value while
+   * it is unknown. The room's rendering and its handlers read this one, which
+   * every session of the user shares.
+   */
   myProfile: ProfileCell | undefined;
+
+  /**
+   * The viewer's profile as their session finds it for itself, which what
+   * the room says about its reader (`canSend`, `viewer`, `messageRights`) is
+   * derived from where `hasSessionProfile` holds.
+   */
+  sessionProfile?: ProfileCell | undefined;
+
+  /**
+   * Whether `sessionProfile` is given, which the cell can't say: one that
+   * isn't given reads as one that holds no value. Absent, it isn't, and
+   * `myProfile` stands in for it.
+   */
+  hasSessionProfile?: boolean;
 
   /**
    * What the room says about itself, as its creator wrote it; absent for a
@@ -1415,9 +1634,9 @@ export interface FabriChatRoomCoreInput {
 }
 
 /**
- * What the room's core offers: `ChatRoomOutput`, and the streams its own
- * composers send to, which take the reply they compose from the session's
- * composer state.
+ * What the room's core offers: `ChatRoomOutput`, the streams its own
+ * composers send to, which take the reply they compose from the reader's
+ * composer state, and what its rendering derives of its reader.
  */
 export interface FabriChatRoomCoreOutput extends ChatRoomOutput {
   /** The main composer's send, replying to the reply being composed. */
@@ -1425,6 +1644,18 @@ export interface FabriChatRoomCoreOutput extends ChatRoomOutput {
 
   /** The thread composer's send, replying in the open thread. */
   threadComposerSend: Stream<RoomStreamEvent>;
+
+  /**
+   * What the room knows of its reader that its message rows decide their
+   * controls by, derived once for each user.
+   */
+  rowViewer: PerUser<RowViewer>;
+
+  /**
+   * Whether the room's rendering offers its reader the form that creates a
+   * profile: shown while the user's profile holds no value.
+   */
+  profileSetupDisplay: PerUser<ChatDisplay>;
 }
 
 /** A file taken out of a composer whose removal the store refused. */
@@ -1447,7 +1678,7 @@ interface AttachingFileInput {
    */
   store: Cell<FileStoreOutput> | undefined;
 
-  /** The session's composer state, which the file's remove control changes. */
+  /** The reader's composer state, which the file's remove control changes. */
   composer: ComposerCell;
 }
 
@@ -1494,23 +1725,23 @@ const FabriChatAttachingFile = pattern<AttachingFileInput, { [UI]: VNode }>(
   },
 );
 
-/** One thread composer's session-owned draft and view. */
+/** One thread composer's draft, which is its reader's own, and its view. */
 interface ThreadComposerOutput {
   [UI]: VNode;
-  draft: PerSession<Writable<{ value: string; revision: string }>>;
+  draft: PerUser<Writable<ComposerDraft>>;
 }
 
-/** Owns one thread's session draft under its root's mapped occurrence identity. */
+/** Owns one thread's draft under its root's mapped occurrence identity. */
 const FabriChatThreadComposer = pattern<{
   root: Cell<RepliedMessage>;
   disabled: boolean | Default<true>;
   myProfile: ProfileCell | undefined;
   messages: MessagesCell;
-  composer: PerSession<ComposerCell>;
+  composer: PerUser<ComposerCell>;
   shownIn: ShownIn;
   threadInfo: ThreadInfoCell;
   joined?: Stream<JoinedEvent>;
-}, PerSession<ThreadComposerOutput>>(
+}, PerUser<ThreadComposerOutput>>(
   (
     {
       root,
@@ -1523,7 +1754,7 @@ const FabriChatThreadComposer = pattern<{
       joined,
     },
   ) => {
-    const draft = new Writable.perSession<{ value: string; revision: string }>({
+    const draftForUser = new Writable.perUser<ComposerDraft>({
       value: "",
       revision: "",
     });
@@ -1534,16 +1765,16 @@ const FabriChatThreadComposer = pattern<{
       shownIn,
       threadInfo,
       joined,
-      draft,
+      draft: draftForUser,
     });
     return {
-      draft,
+      draft: draftForUser,
       [UI]: (
         <cf-submit-input
           data-ui-action={CHAT_SEND_ACTION}
           data-thread-key={computed(() => viewKeyOf(root) ?? "")}
           inputId="fabrichat-thread-message"
-          $draft={draft}
+          $draft={draftForUser}
           placeholder="Reply in thread"
           buttonText="Reply"
           disabled={disabled}
@@ -1564,6 +1795,8 @@ export const FabriChatRoomCore = pattern<
 >((input) => {
   const {
     myProfile,
+    sessionProfile,
+    hasSessionProfile,
     container,
     about,
     messages,
@@ -1577,7 +1810,26 @@ export const FabriChatRoomCore = pattern<
     manager,
     ownersMayObliterate: ownersMayObliterateGiven,
   } = input;
-  const composer = new Writable.perSession<ComposerState>({});
+  // What a reader has open in the room, and everything the rendering derives
+  // of its reader, is stored for each user. A page load is a new session, so
+  // a value stored for each session is derived again by every load. Stored
+  // for each user, it is derived once for that user, and a later load of
+  // theirs derives none of it again. So a reply being composed, an open
+  // thread, and a draft follow a person across their sessions. Each such
+  // binding's name is its cause, the identity of the document that stores it,
+  // so renaming one moves its data.
+  const composerForUser = new Writable.perUser<ComposerState>({});
+  // The main composer's draft, in a cell no derivation reads, so typing
+  // changes nothing the room derives.
+  const draftForUser = new Writable.perUser<ComposerDraft>({
+    value: "",
+    revision: "",
+  });
+  // The reader's open editor, which only the rows' edit controls read, as an
+  // event arrives.
+  const openEditorForUser = new Writable.perUser<OpenEditor | undefined>(
+    undefined,
+  );
   const kind = computed((): ChatRoomKind => about?.get()?.kind ?? "group");
   // A room the manager created has `about`, and is its space's root; a
   // space's own chat, sharing its space, has none.
@@ -1614,7 +1866,7 @@ export const FabriChatRoomCore = pattern<
     manager,
     self,
   });
-  const alsoToMain = new Writable.perSession(false);
+  const alsoToMainForUser = new Writable.perUser(false);
   // A room's stored result can hold a writer claim at `messages/windows`
   // naming `commitWindow`, which a release keeps; see `commitWindow`. Its
   // place in the result fixes the cell's identity, the one such a room's
@@ -1648,16 +1900,23 @@ export const FabriChatRoomCore = pattern<
     memberSet(listed, spaceMembers(messages))
   );
   const join = addParticipant({ roster });
-  // What the room says about its reader, and every value derived from it, is
-  // each session's own. A session's profile can resolve later than another
-  // session's of the same person, so an answer shared by the person's
-  // sessions would let one whose profile hasn't resolved tell another, whose
-  // profile has, that it can't send. Each binding's name is its cause, the
-  // identity of the document that stores it, so renaming one moves its data.
-  // It has no default: `false` is the answer for a reader who can't send, so
-  // until this session has derived it, a reader reads it absent.
+  // What the room says about its reader, `canSend`, `viewer` and
+  // `messageRights`, is each session's own, derived from the profile the
+  // session finds for itself. A session's profile can resolve later than
+  // another session's of the same person, or not at all, so an answer shared
+  // by the person's sessions would let one whose profile hasn't resolved tell
+  // another, whose profile has, that it can't send. The room's rendering
+  // reads none of them: it reads what is derived for each user, below. Each
+  // binding's name is its cause, the identity of the document that stores
+  // it, so renaming one moves its data. `canSend` has no default: `false` is
+  // the answer for a reader who can't send, so until this session has derived
+  // it, a reader reads it absent.
   const canSendForSession = computed(
-    (): PerSession<boolean> => canActIn(messages, myProfile),
+    (): PerSession<boolean> =>
+      canActIn(
+        messages,
+        hasSessionProfile === true ? sessionProfile : myProfile,
+      ),
   );
   const addMember = AddMember({
     room: messages,
@@ -1669,21 +1928,15 @@ export const FabriChatRoomCore = pattern<
     manager,
     members: membersForUser,
   });
-  // The composers' `disabled`. It defaults to `true`, which is what a
-  // composer renders until this has computed: without a default the prop is
-  // absent then, so a composer would show enabled, disable itself until the
-  // viewer's profile and access resolve, and enable again, dropping what was
-  // typed or clicked meanwhile.
-  const cannotSendForSession = computed(
-    (): PerSession<boolean | Default<true>> => !canSendForSession,
-  );
   // It defaults to `false`, which a reader reads until this session has
   // derived it.
   const isOwnerForSession = computed(
     (): PerSession<boolean | Default<false>> => isOwnerOf(messages),
   );
   const viewerForSession = computed((): PerSession<ChatRoomViewer> => {
-    const profile = viewerProfileOf(myProfile);
+    const profile = viewerProfileOf(
+      hasSessionProfile === true ? sessionProfile : myProfile,
+    );
     const principal = profile === undefined
       ? undefined
       : profileOwnerOf(profile);
@@ -1700,7 +1953,9 @@ export const FabriChatRoomCore = pattern<
   // messages, so until this session has derived it, a reader reads it absent.
   const messageRightsForSession = computed(
     (): PerSession<ChatMessageRights[]> => {
-      const profile = viewerProfileOf(myProfile);
+      const profile = viewerProfileOf(
+        hasSessionProfile === true ? sessionProfile : myProfile,
+      );
       const reader = profile === undefined
         ? undefined
         : profileOwnerOf(profile);
@@ -1719,32 +1974,34 @@ export const FabriChatRoomCore = pattern<
       }));
     },
   );
-  // What every row offers its reader, by the message's key: which of the
-  // controls that act on the message show, derived once for the whole list
-  // for the session, so a row reads its own entry rather than deriving its
-  // rights for itself.
-  const rowFactsForSession = computed(
-    (): PerSession<
-      Record<string, RowFacts> | Default<Record<string, never>>
-    > => {
-      const editing = composer.get()?.editing;
-      const editingKey = editing === undefined ? undefined : viewKeyOf(editing);
-      const byKey: Record<string, RowFacts> = {};
-      // Until the session's rights are derived, no row offers a control.
-      for (const rights of messageRightsForSession ?? []) {
-        const key = viewKeyOf(rights.message);
-        if (key === undefined) continue;
-        byKey[key] = {
-          edit: rights.canEdit ? "inline-flex" : "none",
-          delete: rights.canDelete ? "inline-flex" : "none",
-          obliterate: rights.canObliterate ? "inline-flex" : "none",
-          // An open editor closes once the message no longer takes an edit
-          // from the reader, as when an OWNER deletes it.
-          editor: rights.canEdit && key === editingKey ? "block" : "none",
-        };
-      }
-      return byKey;
-    },
+  // What the rendering knows of its reader, from the user's profile and the
+  // access the room's space grants them: the small record every message row
+  // decides its reader's controls by. It reads nothing of the messages, so a
+  // send changes nothing in it.
+  const viewerForUser = computed((): PerUser<RowViewer> => {
+    const profile = viewerProfileOf(myProfile);
+    const principal = profile === undefined
+      ? undefined
+      : profileOwnerOf(profile);
+    const role = spaceAccess(messages);
+    return {
+      ...(principal === undefined ? {} : { principal }),
+      canSend: profile !== undefined && (role === "WRITE" || role === "OWNER"),
+      isOwner: role === "OWNER",
+    };
+  });
+  // The composers' `disabled`. It defaults to `true`, which is what a
+  // composer renders until this has computed: without a default the prop is
+  // absent then, so a composer would show enabled, disable itself until the
+  // viewer's profile and access resolve, and enable again, dropping what was
+  // typed or clicked meanwhile.
+  const cannotSendForUser = computed(
+    (): PerUser<boolean | Default<true>> => viewerForUser.canSend !== true,
+  );
+  // Hidden by a prop rather than a branch, and `hidden` until the prop has a
+  // value, as `FabriChatMessageRow` says.
+  const profileSetupDisplayForUser = computed((): PerUser<ChatDisplay> =>
+    myProfile?.get() === undefined ? "block" : "none"
   );
   // The title a member last set outranks the one the room was created with.
   const title = computed((): string | undefined =>
@@ -1762,73 +2019,77 @@ export const FabriChatRoomCore = pattern<
     title ?? (kind === "direct" ? "Direct chat" : "Chat")
   );
   // The sender's retitles' outcomes, which follow them, and only them, across
-  // sessions, and why the session's latest was refused, which the rendered
-  // control shows.
+  // sessions, and why their latest was refused, which the rendered control
+  // shows.
   const titleRequests = new Writable.perUser<
     Record<string, SetTitleOutcome>
   >({});
-  const titleRefusal = new Writable.perSession<string>("");
+  const titleRefusalForUser = new Writable.perUser<string>("");
   const setTitle = commitSetTitle({
     titles,
     ownSpace,
     messages,
     outcomes: titleRequests,
-    refusal: titleRefusal,
+    refusal: titleRefusalForUser,
     joined: tellJoined,
   });
-  // Who may retitle differs by viewer, and what came of a retitle by session,
-  // so both are hidden by a prop rather than built as a different tree (see
+  // Who may retitle, and what came of a retitle, differ by viewer, so both
+  // are hidden by a prop rather than built as a different tree (see
   // `FabriChatMessageRow`).
-  const retitleDisplayForSession = computed((): PerSession<ChatDisplay> =>
-    ownSpace && titles !== undefined && canSendForSession ? "flex" : "none"
+  const retitleDisplayForUser = computed((): PerUser<ChatDisplay> =>
+    ownSpace && titles !== undefined && viewerForUser.canSend === true
+      ? "flex"
+      : "none"
   );
-  const titleRefusalDisplay = computed((): ChatDisplay =>
-    titleRefusal.get() === "" ? "none" : "block"
+  const titleRefusalDisplayForUser = computed((): PerUser<ChatDisplay> =>
+    titleRefusalForUser.get() === "" ? "none" : "block"
   );
-  // The key of the session's open thread's root, a message of the room;
-  // `""` while no thread is open. The root's key is read from the root
-  // itself, and the places say whether it is in the room.
-  const openThreadKey = computed(() => {
-    const root = composer.get()?.thread;
+  // The key of the reader's open thread's root, a message of the room; `""`
+  // while no thread is open. The root's key is read from the root itself, and
+  // the places say whether it is in the room.
+  const openThreadKeyForUser = computed((): PerUser<string> => {
+    const root = composerForUser.get()?.thread;
     const key = root?.get() === undefined ? undefined : viewKeyOf(root);
     return key !== undefined && places[key] !== undefined ? key : "";
   });
-  const hasThread = computed(() => openThreadKey !== "");
-  const threadComposerRoots = computed(
-    (): PerSession<Cell<RepliedMessage>[]> => {
-      const root = composer.get()?.thread;
-      return openThreadKey === "" || root === undefined
+  const threadComposerRootsForUser = computed(
+    (): PerUser<Cell<RepliedMessage>[]> => {
+      const root = composerForUser.get()?.thread;
+      return openThreadKeyForUser === "" || root === undefined
         ? []
         : [root.resolveAsCell()];
     },
   );
-  // The session's open thread: its root, and every message in the thread the
+  // The reader's open thread: its root, and every message in the thread the
   // root starts, in the order the room recorded them. The thread's list maps
-  // it, so a session holds a thread row for each message of the thread it has
-  // open, and none while it has no thread open. The list is the session's
-  // own, as the open thread is, and the rows mapped from it are stored per
-  // session with it, so no viewer's rows replace another's.
-  const threadMessages = computed((): PerSession<MessageCell[]> =>
-    openThreadKey === ""
+  // it, so a reader holds a thread row for each message of the thread they
+  // have open, and none while they have no thread open. The list is the
+  // user's own, as the open thread is, and the rows mapped from it are stored
+  // per user with it, so no viewer's rows replace another's.
+  const threadMessagesForUser = computed((): PerUser<MessageCell[]> =>
+    openThreadKeyForUser === ""
       ? []
       : facts.entries.filter((entry) =>
-        entry.key === openThreadKey ||
-        places[entry.key]?.thread === openThreadKey
+        entry.key === openThreadKeyForUser ||
+        places[entry.key]?.thread === openThreadKeyForUser
       ).map((entry) => entry.cell)
   );
   // What each composer is replying to, as its bar shows it: a message with
   // no text, only attachments, reads as "Attachments", so its bar still says
-  // what the reply quotes and still offers its cancel.
-  const replyingTo = computed(() => quotedText(composer.get()?.replyTo?.get()));
-  const threadReplyingTo = computed(() =>
-    quotedText(composer.get()?.threadQuotes?.get())
+  // what the reply quotes and still offers its cancel. Each bar shows while
+  // its composer quotes a message.
+  const replyBarForUser = computed((): PerUser<ReplyBar> =>
+    replyBarOf(composerForUser.get()?.replyTo?.get())
+  );
+  const threadReplyBarForUser = computed((): PerUser<ReplyBar> =>
+    replyBarOf(composerForUser.get()?.threadQuotes?.get())
   );
   // The open thread's title, as the thread's summary gives it, including
   // for a root that holds no reply yet.
-  const openThreadTitle = computed(() =>
-    openThreadKey === "" ? "" : threadTitleOf(
-      openThreadKey,
-      composer.get()?.thread?.get(),
+  const openThreadTitleForUser = computed((): PerUser<string> =>
+    openThreadKeyForUser === "" ? "" : threadTitleOf(
+      openThreadKeyForUser,
+      composerForUser.get()?.thread?.get(),
       threadTitles(threadInfo),
     )
   );
@@ -1843,23 +2104,14 @@ export const FabriChatRoomCore = pattern<
   const legacyDisplay = computed((): ChatDisplay =>
     legacyReplies > 0 ? "block" : "none"
   );
-  // Per-session and per-viewer parts are hidden by a prop, never built as a
-  // different tree (see `FabriChatMessageRow`).
-  // Each bar shows while its composer quotes a message.
-  const replyDisplay = computed((): ChatDisplay =>
-    composer.get()?.replyTo?.get() === undefined ? "none" : "flex"
-  );
-  const threadReplyDisplay = computed((): ChatDisplay =>
-    composer.get()?.threadQuotes?.get() === undefined ? "none" : "flex"
-  );
-  const threadDisplay = computed(
-    (): ChatDisplay => (hasThread ? "flex" : "none"),
+  // What differs by viewer is hidden by a prop, never built as a different
+  // tree (see `FabriChatMessageRow`).
+  const threadDisplayForUser = computed((): PerUser<ChatDisplay> =>
+    openThreadKeyForUser === "" ? "none" : "flex"
   );
   const isEmpty = computed(() => facts.main.length === 0);
-  // Per session, so hidden by a prop rather than a branch (see
-  // `FabriChatMessageRow`).
-  const threadShownIn = computed((): ShownIn =>
-    alsoToMain.get() ? "both" : "thread"
+  const threadShownInForUser = computed((): PerUser<ShownIn> =>
+    alsoToMainForUser.get() ? "both" : "thread"
   );
 
   // A room that is its space's root names its space's store itself; any other
@@ -1886,7 +2138,8 @@ export const FabriChatRoomCore = pattern<
   const composeSend = commitComposerSend({
     myProfile,
     messages,
-    composer,
+    composer: composerForUser,
+    draft: draftForUser,
     store: spaceFileStore,
     joined: tellJoined,
   });
@@ -1899,20 +2152,20 @@ export const FabriChatRoomCore = pattern<
       undefined
   );
   const attachFiles = commitAttach({
-    composer,
+    composer: composerForUser,
     store: spaceFileStore,
     hasStore: hasSpaceFileStore,
   });
-  // The files this session's composer is attaching, a list of the session's
-  // own, so that each session's rows are its own.
-  const attachingFiles = computed((): PerSession<ComposerAttachment[]> =>
-    composer.get()?.attaching ?? []
+  // The files the reader's composer is attaching, a list of the user's own,
+  // so that each reader's rows are their own.
+  const attachingFilesForUser = computed((): PerUser<ComposerAttachment[]> =>
+    composerForUser.get()?.attaching ?? []
   );
-  // The files taken out of this session's composer whose removal the store
+  // The files taken out of the reader's composer whose removal the store
   // refused for a reason other than finding no entry, each with that reason,
   // each removal's outcome read by its id alone.
-  const unremovedFiles = computed((): PerSession<UnremovedFile[]> =>
-    (composer.get()?.takenOut ?? []).flatMap((file) => {
+  const unremovedFilesForUser = computed((): PerUser<UnremovedFile[]> =>
+    (composerForUser.get()?.takenOut ?? []).flatMap((file) => {
       if (file.removing !== true) return [];
       const outcome = spaceFileStore?.key("requests").key(
         removalRequestId(file.requestId),
@@ -1928,80 +2181,87 @@ export const FabriChatRoomCore = pattern<
   // A room that is its space's root, and names a store, shows the store's
   // files from its own rendering, as a root offering file storage does.
   const showsFiles = computed(() => ownSpace && hasSpaceFileStore);
-  // Whether this session has the space's files open. The store's view is
-  // mapped from a list of the session's own that holds the store only while
-  // they are, so a session that hasn't opened them holds no view, and nothing
-  // reads the store's entries for it.
-  const filesOpen = new Writable.perSession(false);
-  const filesStores = computed((): PerSession<Cell<FileStoreOutput>[]> =>
-    filesOpen.get() && showsFiles && spaceFileStore !== undefined
+  // Whether the reader has the space's files open. The store's view is
+  // mapped from a list of the user's own that holds the store only while
+  // they are, so a reader who hasn't opened them holds no view, and nothing
+  // reads the store's entries for them.
+  const filesOpenForUser = new Writable.perUser(false);
+  const filesStoresForUser = computed((): PerUser<Cell<FileStoreOutput>[]> =>
+    filesOpenForUser.get() && showsFiles && spaceFileStore !== undefined
       ? [spaceFileStore]
       : []
   );
-  const filesViews = filesStores.map((store) => FileStoreView({ store }));
-  const filesViewUIs = computed((): PerSession<VNode[]> =>
-    filesViews.map((filesView) => filesView[UI])
+  const filesViewsForUser = filesStoresForUser.map((store) =>
+    FileStoreView({ store })
   );
-  const filesLabel = computed((): PerSession<string> =>
-    filesOpen.get() ? "Hide files" : "Files"
+  const filesViewUIsForUser = computed((): PerUser<VNode[]> =>
+    filesViewsForUser.map((filesView) => filesView[UI])
+  );
+  const filesLabelForUser = computed((): PerUser<string> =>
+    filesOpenForUser.get() ? "Hide files" : "Files"
   );
   const filesToggleDisplay = computed((): ChatDisplay =>
     showsFiles ? "block" : "none"
   );
-  const toggleFiles = action(() => filesOpen.set(!filesOpen.get()));
-  const threadComposers = threadComposerRoots.map((root) =>
+  const toggleFiles = action(() =>
+    filesOpenForUser.set(!filesOpenForUser.get())
+  );
+  const threadComposersForUser = threadComposerRootsForUser.map((root) =>
     FabriChatThreadComposer({
       root,
-      disabled: cannotSendForSession,
+      disabled: cannotSendForUser,
       myProfile,
       messages,
-      composer,
-      shownIn: threadShownIn,
+      composer: composerForUser,
+      shownIn: threadShownInForUser,
       threadInfo,
       joined: tellJoined,
     })
   );
   const selectedThreadDraft = computed(
-    (): Writable<{ value: string; revision: string }> | undefined =>
-      threadComposers[0]?.draft,
+    (): Writable<ComposerDraft> | undefined => threadComposersForUser[0]?.draft,
   );
-  // The aggregate view belongs to the session, as the child composers do.
-  const threadComposerViews = computed((): PerSession<VNode[]> =>
-    threadComposers.map((threadComposer) => threadComposer[UI])
+  // The aggregate view belongs to the user, as the child composers do.
+  const threadComposerViewsForUser = computed((): PerUser<VNode[]> =>
+    threadComposersForUser.map((threadComposer) => threadComposer[UI])
   );
   const sendThreadReply = commitThreadSend({
     myProfile,
     messages,
-    composer,
+    composer: composerForUser,
     draft: selectedThreadDraft,
-    shownIn: threadShownIn,
+    shownIn: threadShownInForUser,
     threadInfo,
     joined: tellJoined,
   });
-  // The sender's thread retitles' outcomes, and why the session's latest was
-  // refused, as for the room's own title. A rendered retitle names the
-  // session's open thread.
+  // The sender's thread retitles' outcomes, and why their latest was refused,
+  // as for the room's own title. A rendered retitle names the reader's open
+  // thread.
   const threadTitleRequests = new Writable.perUser<
     Record<string, SetThreadTitleOutcome>
   >({});
-  const threadTitleRefusal = new Writable.perSession<string>("");
+  const threadTitleRefusalForUser = new Writable.perUser<string>("");
   const setThreadTitle = commitSetThreadTitle({
     threadInfo,
     messages,
-    composer,
+    composer: composerForUser,
     outcomes: threadTitleRequests,
-    refusal: threadTitleRefusal,
+    refusal: threadTitleRefusalForUser,
   });
-  const threadRetitleDisplayForSession = computed(
-    (): PerSession<ChatDisplay> =>
-      threadInfo !== undefined && canSendForSession ? "flex" : "none",
+  const threadRetitleDisplayForUser = computed((): PerUser<ChatDisplay> =>
+    threadInfo !== undefined && viewerForUser.canSend === true ? "flex" : "none"
   );
-  const threadTitleRefusalDisplay = computed((): ChatDisplay =>
-    threadTitleRefusal.get() === "" ? "none" : "block"
+  const threadTitleRefusalDisplayForUser = computed(
+    (): PerUser<ChatDisplay> =>
+      threadTitleRefusalForUser.get() === "" ? "none" : "block",
   );
   const streams = {
     sendMessage,
-    editMessage: commitEdit({ myProfile, room: messages, composer }),
+    editMessage: commitEdit({
+      myProfile,
+      room: messages,
+      openEditor: openEditorForUser,
+    }),
     deleteMessage: commitDelete({ myProfile, room: messages }),
     obliterateMessage: commitObliterate({
       myProfile,
@@ -2050,12 +2310,14 @@ export const FabriChatRoomCore = pattern<
     fileStoreRecord: ownSpace ? fileStore : undefined,
   };
   const closeThread = action(() => {
-    composer.key("thread").set(undefined);
-    composer.key("threadQuotes").set(undefined);
+    composerForUser.key("thread").set(undefined);
+    composerForUser.key("threadQuotes").set(undefined);
   });
-  const cancelReply = action(() => composer.key("replyTo").set(undefined));
+  const cancelReply = action(() =>
+    composerForUser.key("replyTo").set(undefined)
+  );
   const cancelThreadReply = action(() =>
-    composer.key("threadQuotes").set(undefined)
+    composerForUser.key("threadQuotes").set(undefined)
   );
 
   return {
@@ -2078,7 +2340,7 @@ export const FabriChatRoomCore = pattern<
           id="fabrichat-retitle"
           gap="1"
           hidden
-          style={{ display: retitleDisplayForSession }}
+          style={{ display: retitleDisplayForUser }}
         >
           <div
             data-ui-pattern={CHAT_RETITLE_SURFACE}
@@ -2096,9 +2358,9 @@ export const FabriChatRoomCore = pattern<
             id="fabrichat-retitle-refusal"
             variant="caption"
             hidden
-            style={{ display: titleRefusalDisplay }}
+            style={{ display: titleRefusalDisplayForUser }}
           >
-            {titleRefusal}
+            {titleRefusalForUser}
           </cf-text>
         </cf-vstack>
 
@@ -2135,10 +2397,11 @@ export const FabriChatRoomCore = pattern<
               inThread={false}
               myProfile={myProfile}
               kind={kind}
-              composer={composer}
+              composer={composerForUser}
               places={places}
-              cannotWrite={cannotSendForSession}
-              rowFacts={rowFactsForSession}
+              cannotWrite={cannotSendForUser}
+              viewer={viewerForUser}
+              openEditor={openEditorForUser}
               ownersMayObliterate={ownersMayObliterate}
               messages={messages}
               canJoin={canJoin}
@@ -2156,9 +2419,11 @@ export const FabriChatRoomCore = pattern<
           gap="2"
           align="center"
           hidden
-          style={{ display: replyDisplay }}
+          style={{ display: replyBarForUser.display }}
         >
-          <cf-text variant="caption">Replying to: {replyingTo}</cf-text>
+          <cf-text variant="caption">
+            Replying to: {replyBarForUser.text}
+          </cf-text>
           <cf-button size="sm" variant="ghost" onClick={cancelReply}>
             Cancel
           </cf-button>
@@ -2170,29 +2435,29 @@ export const FabriChatRoomCore = pattern<
           <cf-submit-input
             data-ui-action={CHAT_SEND_ACTION}
             inputId="fabrichat-message"
-            $draft={composer.key("draft")}
+            $draft={draftForUser}
             placeholder="Message"
             buttonText="Send"
-            disabled={cannotSendForSession}
+            disabled={cannotSendForUser}
             onClick={composeSend}
           />
         </div>
         <cf-vstack id="fabrichat-attachments" gap="1">
-          {attachingFiles.map((file) => (
+          {attachingFilesForUser.map((file) => (
             <FabriChatAttachingFile
               file={file}
               store={spaceFileStore}
-              composer={composer}
+              composer={composerForUser}
             />
           ))}
-          {unremovedFiles.map((file) => (
+          {unremovedFilesForUser.map((file) => (
             <cf-hstack gap="1" align="center">
               <cf-text variant="caption">{file.text}</cf-text>
               <cf-button
                 size="sm"
                 variant="ghost"
                 onClick={dismissRemoval({
-                  composer,
+                  composer: composerForUser,
                   requestId: file.requestId,
                 })}
               >
@@ -2207,7 +2472,7 @@ export const FabriChatRoomCore = pattern<
               buttonText="📎 Attach"
               variant="ghost"
               size="sm"
-              disabled={cannotSendForSession}
+              disabled={cannotSendForUser}
               oncf-click={openAttach}
               oncf-change={attachFiles}
             />
@@ -2217,13 +2482,13 @@ export const FabriChatRoomCore = pattern<
               style={{ display: filesToggleDisplay }}
             >
               <cf-button size="sm" variant="ghost" onClick={toggleFiles}>
-                {filesLabel}
+                {filesLabelForUser}
               </cf-button>
             </div>
           </cf-hstack>
         </cf-vstack>
         <cf-vstack id="fabrichat-files" gap="2">
-          {filesViewUIs}
+          {filesViewUIsForUser}
         </cf-vstack>
 
         <cf-vstack
@@ -2231,13 +2496,13 @@ export const FabriChatRoomCore = pattern<
           gap="2"
           hidden
           style={{
-            display: threadDisplay,
+            display: threadDisplayForUser,
             borderTop: "1px solid var(--cf-theme-color-border)",
             paddingTop: "0.75rem",
           }}
         >
           <cf-hstack justify="between" align="center">
-            <cf-heading level={4}>{openThreadTitle}</cf-heading>
+            <cf-heading level={4}>{openThreadTitleForUser}</cf-heading>
             <cf-button size="sm" variant="ghost" onClick={closeThread}>
               Close
             </cf-button>
@@ -2246,7 +2511,7 @@ export const FabriChatRoomCore = pattern<
             id="fabrichat-thread-retitle"
             gap="1"
             hidden
-            style={{ display: threadRetitleDisplayForSession }}
+            style={{ display: threadRetitleDisplayForUser }}
           >
             <div
               data-ui-pattern={CHAT_RETITLE_SURFACE}
@@ -2264,21 +2529,22 @@ export const FabriChatRoomCore = pattern<
               id="fabrichat-thread-retitle-refusal"
               variant="caption"
               hidden
-              style={{ display: threadTitleRefusalDisplay }}
+              style={{ display: threadTitleRefusalDisplayForUser }}
             >
-              {threadTitleRefusal}
+              {threadTitleRefusalForUser}
             </cf-text>
           </cf-vstack>
-          {threadMessages.map((message) => (
+          {threadMessagesForUser.map((message) => (
             <FabriChatMessageRow
               message={message}
               inThread
               myProfile={myProfile}
               kind={kind}
-              composer={composer}
+              composer={composerForUser}
               places={places}
-              cannotWrite={cannotSendForSession}
-              rowFacts={rowFactsForSession}
+              cannotWrite={cannotSendForUser}
+              viewer={viewerForUser}
+              openEditor={openEditorForUser}
               ownersMayObliterate={ownersMayObliterate}
               messages={messages}
               canJoin={canJoin}
@@ -2291,21 +2557,23 @@ export const FabriChatRoomCore = pattern<
             gap="2"
             align="center"
             hidden
-            style={{ display: threadReplyDisplay }}
+            style={{ display: threadReplyBarForUser.display }}
           >
-            <cf-text variant="caption">Replying to: {threadReplyingTo}</cf-text>
+            <cf-text variant="caption">
+              Replying to: {threadReplyBarForUser.text}
+            </cf-text>
             <cf-button size="sm" variant="ghost" onClick={cancelThreadReply}>
               Cancel
             </cf-button>
           </cf-hstack>
-          <cf-checkbox $checked={alsoToMain}>
+          <cf-checkbox $checked={alsoToMainForUser}>
             Also send to the conversation
           </cf-checkbox>
           <div
             data-ui-pattern={CHAT_SEND_SURFACE}
             data-ui-event-integrity={CHAT_SEND_SURFACE}
           >
-            {threadComposerViews}
+            {threadComposerViewsForUser}
           </div>
         </cf-vstack>
       </cf-vstack>
@@ -2314,6 +2582,8 @@ export const FabriChatRoomCore = pattern<
     ...view,
     composerSend: composeSend,
     threadComposerSend: sendThreadReply,
+    rowViewer: viewerForUser,
+    profileSetupDisplay: profileSetupDisplayForUser,
   };
 });
 
@@ -2358,8 +2628,9 @@ export interface FabriChatRoomInput {
 
 /**
  * A FabriChat room whose viewer is the person looking at it: the
- * `ChatRoomOutput` its space's members share. A viewer with no profile can
- * read the conversation, and is offered the form that creates one.
+ * `ChatRoomOutput` its space's members share. A viewer whose user has no
+ * profile can read the conversation, and is offered the form that creates
+ * one.
  */
 const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
   ({
@@ -2372,10 +2643,16 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
     // The room itself, the link another member's manager lists it by.
     [SELF]: self,
   }) => {
-    // Each session finds its own profile: a session whose wish finds none, or
-    // fails, writes that into its own instance, never over the one a session
-    // that found the profile reads.
-    const profileWish = wish<PerSession<ChatProfile>>({ query: "#profile" });
+    // The room's rendering and its handlers read the user's profile, which
+    // every session of the user shares, so a returning reader's load derives
+    // nothing a load of theirs already derived. What the room says about its
+    // reader is derived from the profile each session finds for itself: a
+    // session whose wish finds none, or fails, writes that into its own
+    // instance, never over the one a session that found the profile reads.
+    const profileWish = wish<ChatProfile>({ query: "#profile" });
+    const sessionProfileWish = wish<PerSession<ChatProfile>>({
+      query: "#profile",
+    });
     const containerWish = wish<Cell<ChatContainer>>({ query: "#default" });
     // The viewer's adds' outcomes, which follow them, and only them, across
     // sessions.
@@ -2391,6 +2668,8 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
     const room = FabriChatRoomCore(
       {
         myProfile: profileWish.result,
+        sessionProfile: sessionProfileWish.result,
+        hasSessionProfile: true,
         container: containerWish.result,
         about,
         messages,
@@ -2404,15 +2683,6 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
         manager: managerWish.result,
       },
     );
-    // Hidden by a prop rather than a branch, and `hidden` until the prop has a
-    // value, as `FabriChatMessageRow` says. Read through the room's viewer,
-    // the session's own, which holds the profile once the wish finds it. The
-    // profile is a cell there, whose handle is never absent, so its value is
-    // what is tested.
-    const setupDisplay = computed((): PerSession<ChatDisplay> =>
-      room.viewer.profile?.get() === undefined ? "block" : "none"
-    );
-
     return {
       [NAME]: room[NAME],
       [VIEWS]: room[VIEWS],
@@ -2449,7 +2719,7 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
             id="fabrichat-profile-setup"
             hidden
             style={{
-              display: setupDisplay,
+              display: room.profileSetupDisplay,
               padding: "0 1rem 1rem",
               maxWidth: "720px",
             }}

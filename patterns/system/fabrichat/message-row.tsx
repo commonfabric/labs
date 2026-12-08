@@ -9,9 +9,8 @@ import {
   computed,
   type Default,
   pattern,
-  type PerSession,
+  type PerUser,
   principalOf,
-  profileOwnerOf,
   type ReadonlyCell,
   Stream,
   UI,
@@ -28,11 +27,15 @@ import {
   commitReply,
   commitSendReaction,
   type ComposerCell,
-  entityKeyOf,
   isDeleted,
   type JoiningManager,
   type MessageCell,
+  type MessageRights,
+  messageRightsOf,
   type MessagesCell,
+  NO_MESSAGE_RIGHTS,
+  type OpenEditorCell,
+  openEditorOf,
   type ReactionsValue,
   readableReactions,
   type RepliedMessage,
@@ -87,19 +90,60 @@ export interface ReactionTally extends ChatReactionTally {
 }
 
 /**
+ * How one emoji stands on one message for every reader, and the card listing
+ * its reactors.
+ */
+export interface SharedReactionTally {
+  /** The emoji. */
+  emoji: string;
+
+  /** How many people reacted with it. */
+  count: number;
+
+  /** Their profiles, in the order they reacted. */
+  reactors: ProfileCell[];
+
+  /**
+   * An id for the card that lists them, unique on the page, so the count can
+   * name the card as its description.
+   */
+  cardId: string;
+}
+
+/**
+ * The reactions `list` holds that the room can read (see
+ * `readableReactions()`), tallied as `reactionTalliesOf()` does for no reader,
+ * each tally with a card id made from `cardIdPrefix`. It reads nothing of the
+ * reader, so one derivation of it serves every reader.
+ */
+export const sharedReactionTallies = (
+  list: Cell<ReactionsValue> | undefined,
+  cardIdPrefix: string,
+): SharedReactionTally[] => {
+  const reactions = list === undefined ? [] : readableReactions(list);
+  return reactionTalliesOf(reactions.map(({ record }) => record), undefined)
+    .map(({ emoji, count, reactors }, index) => ({
+      emoji,
+      count,
+      reactors,
+      cardId: `${cardIdPrefix}-${index}`,
+    }));
+};
+
+/**
  * The reactions `list` holds that the room can read (see
  * `readableReactions()`), tallied as `reactionTalliesOf()` does, each tally
  * with a card id made from `cardIdPrefix`. `mine` and `own` compare each
- * reaction's authenticated author with `profileOwnerOf(viewer)`; counts and
- * reactor lists retain their profile-based identity.
+ * reaction's authenticated author with `owner`, the principal whose own
+ * profile the reader's is, and name no reaction of a reader with none;
+ * counts and reactor lists retain their profile-based identity.
  */
 export const reactionTallies = (
   list: Cell<ReactionsValue> | undefined,
-  viewer: ProfileCell | undefined,
+  owner: string | undefined,
   cardIdPrefix: string,
 ): ReactionTally[] => {
   const reactions = list === undefined ? [] : readableReactions(list);
-  const owner = viewer === undefined ? undefined : profileOwnerOf(viewer);
   return reactionTalliesOf(reactions.map(({ record }) => record), undefined)
     .map((tally, index) => {
       const own = owner === undefined
@@ -208,11 +252,79 @@ const FabriChatAttachment = pattern<AttachmentInput, { [UI]: VNode }>(
   },
 );
 
+/** How one tally shows its reader whether they are among its reactors. */
+interface TallyMine {
+  /** The tally's button, outlined for a reader who reacted with its emoji. */
+  variant: "outline" | "ghost";
+
+  /** Whether the control removing the reader's reaction shows. */
+  unreact: ChatDisplay;
+}
+
+/** How a tally shows a reader who hasn't reacted with its emoji. */
+const NOT_REACTED = { variant: "ghost", unreact: "none" } as const;
+
 /**
- * What a row offers its reader, as the room derives it for every row at once:
- * whether each control that acts on the message shows.
+ * What the room knows of its reader that a row decides its controls by, as
+ * the room derives it once for each user.
  */
-export interface RowFacts {
+export interface RowViewer {
+  /**
+   * The principal whose own profile the reader's profile is
+   * (`profileOwnerOf()`); absent while the reader has no profile, or it is no
+   * one's.
+   */
+  principal?: string;
+
+  /** Whether the reader can send, edit, delete, and react in the room. */
+  canSend: boolean;
+
+  /** Whether the reader holds OWNER in the room's space. */
+  isOwner: boolean;
+}
+
+/**
+ * What a row shows of its message alone, the same for every reader: one
+ * derivation of the message and its place in the room's views.
+ */
+export interface RowShown {
+  /** Whether the message is deleted, by its sender or by obliteration. */
+  deleted: boolean;
+
+  /** The message's text, or what stands in for it once it is deleted. */
+  text: string;
+
+  /** Whether the message shows as edited. */
+  edited: boolean;
+
+  /** The text of the message this one quotes; empty where it quotes none. */
+  quote: string;
+
+  /** Whether the message is in a thread another message roots. */
+  inAThread: boolean;
+
+  /** Whether the row marks its message as in a thread. */
+  inThreadMarker: ChatDisplay;
+
+  /** How the thread the message roots is labeled, by its replies. */
+  threadLabel: string;
+
+  /** Whether the row links to the thread the message roots. */
+  threadLink: ChatDisplay;
+
+  /** The message's reactions, tallied by emoji, for every reader. */
+  tallies: SharedReactionTally[];
+
+  /** The files the message attaches. */
+  attachments: Cell<FileEntry>[];
+}
+
+/**
+ * What a row shows its reader that differs by reader: whether each control
+ * that acts on the message shows, what the reader has open in the row, and
+ * the emoji of the reader's own reactions.
+ */
+export interface RowMine {
   /** Whether the edit control shows. */
   edit: ChatDisplay;
 
@@ -224,15 +336,30 @@ export interface RowFacts {
 
   /** Whether the open editor shows. */
   editor: ChatDisplay;
+
+  /** Whether the reaction picker shows. */
+  picker: ChatDisplay;
+
+  /** The label of the control that opens and closes the reaction picker. */
+  pickerLabel: string;
+
+  /**
+   * The message's reactions, tallied by emoji, each with whether the reader
+   * is among its reactors and the reader's own reaction with it.
+   */
+  tallies: ReactionTally[];
 }
 
-/** What a row the room has derived nothing for yet offers: no control. */
-const NO_ROW_FACTS: RowFacts = {
+/** What a row shows a reader the room has derived nothing for yet. */
+const NO_ROW_MINE = {
   edit: "none",
   delete: "none",
   obliterate: "none",
   editor: "none",
-};
+  picker: "none",
+  pickerLabel: "☺+",
+  tallies: [] as ReactionTally[],
+} as const;
 
 /** What a message row needs. */
 export interface FabriChatMessageRowInput {
@@ -245,7 +372,7 @@ export interface FabriChatMessageRowInput {
   /**
    * Whether the row belongs to the open thread's list rather than the main
    * conversation's. The main conversation's list holds a row for each message
-   * shown there, and the thread's list for each message of the session's open
+   * shown there, and the thread's list for each message of the reader's open
    * thread; a row's list decides which of the row's controls it offers.
    */
   inThread: boolean;
@@ -253,8 +380,8 @@ export interface FabriChatMessageRowInput {
   /** The room's kind. */
   kind: ChatRoomKind;
 
-  /** The session's composer state. */
-  composer: PerSession<ComposerCell>;
+  /** The reader's composer state, which the row's reply controls write. */
+  composer: PerUser<ComposerCell>;
 
   /**
    * Every message's place in the room's views, by the message's key, as the
@@ -266,14 +393,16 @@ export interface FabriChatMessageRowInput {
   cannotWrite: boolean;
 
   /**
-   * What every row offers the reader, by the message's key, as the room
-   * derives it for the session. The row reads its own message's. It defaults
-   * to none, which a row whose argument was stored before it was given one
-   * reads, and then offers no control.
+   * What the room knows of the reader, as it derives it for each user. A row
+   * given none offers its reader no control that acts on the message.
    */
-  rowFacts: ReadonlyCell<
-    Record<string, RowFacts> | Default<Record<string, never>>
-  >;
+  viewer?: PerUser<RowViewer>;
+
+  /**
+   * The reader's open editor, which opening this row's replaces; absent, the
+   * row's editor opens beside any other.
+   */
+  openEditor?: PerUser<OpenEditorCell>;
 
   /**
    * Whether the room lets an OWNER of its space obliterate any message;
@@ -305,8 +434,11 @@ export interface FabriChatMessageRowOutput {
   /** The message's rendering. */
   [UI]: VNode;
 
-  /** The message's reactions, tallied by emoji. */
-  tallies: ReactionTally[];
+  /**
+   * The message's reactions, tallied by emoji, as the row derives them for
+   * its reader.
+   */
+  tallies: PerUser<ReactionTally[]>;
 
   /** Adds the viewer's reaction: `emoji`, or the text typed in. */
   sendReaction: Stream<RoomStreamEvent>;
@@ -334,8 +466,38 @@ export interface FabriChatMessageRowOutput {
 }
 
 /**
+ * What `reader` may do to the message at `message`, which holds `record`, in
+ * a room of `kind`: the rights `messageRightsOf()` gives the principal
+ * `reader.principal`, and none to a reader who can't send or whose profile
+ * is no one's. The message's author is the principal its label names.
+ */
+const rowRightsOf = (
+  message: Cell<unknown>,
+  record: RepliedMessage | undefined,
+  reader: RowViewer | undefined,
+  kind: ChatRoomKind,
+  ownersMayObliterate: boolean,
+): MessageRights =>
+  reader?.canSend !== true || reader.principal === undefined
+    ? NO_MESSAGE_RIGHTS
+    : messageRightsOf(
+      record,
+      principalOf(message, "authored-by") === reader.principal,
+      kind,
+      reader.isOwner === true,
+      ownersMayObliterate,
+    );
+
+/**
  * One message: its sender, its body, what it replies to, and its reactions,
  * with controls that appear on hover to react, reply, edit, and delete.
+ *
+ * The row derives what it shows in two computations. `shown` reads the
+ * message and its place in the room's views and nothing of the reader, so
+ * it is derived once for everyone. `mineForUser` reads what the room knows
+ * of the reader and what the reader has open in the row, and is derived once
+ * for each user. A runtime that serves the room to several readers runs
+ * `shown` once and `mineForUser` once for each of them.
  */
 export const FabriChatMessageRow = pattern<
   FabriChatMessageRowInput,
@@ -349,7 +511,8 @@ export const FabriChatMessageRow = pattern<
     composer,
     places,
     cannotWrite,
-    rowFacts,
+    viewer,
+    openEditor,
     ownersMayObliterate,
     messages,
     canJoin,
@@ -358,78 +521,89 @@ export const FabriChatMessageRow = pattern<
     self,
   } = input;
   const joined = tellManagerJoined({ canJoin, container, manager, self });
-  const pickerOpen = new Writable.perSession(false);
-  const togglePicker = action(() => pickerOpen.set(!pickerOpen.get()));
-  const tallies = computed(() => {
-    const key = entityKeyOf(message.resolveAsCell()) ?? "unsaved";
-    return reactionTallies(
-      message.get()?.reactions,
-      myProfile?.get() === undefined ? undefined : myProfile,
-      `fabrichat-reactors-${key}`,
-    );
-  });
-  const isDeletedNow = computed(() => isDeleted(message.get()));
-  const text = computed(() => bodyText(message.get()));
-  const attachments = computed((): Cell<FileEntry>[] =>
-    message.get()?.attachments ?? []
+  // What the reader has open in the row follows them across their sessions,
+  // so a later session derives nothing of the row that an earlier one hasn't.
+  // Each binding's name is its cause, the identity of the document that
+  // stores it, so renaming one moves its data.
+  const pickerOpenForUser = new Writable.perUser(false);
+  const editingForUser = new Writable.perUser(false);
+  const togglePicker = action(() =>
+    pickerOpenForUser.set(!pickerOpenForUser.get())
   );
-  const isEdited = computed(() => {
+  // What the row shows of the message for every reader. The room derives
+  // every message's place at once, from its messages alone, and the row
+  // reads its own by key, so it runs again only when its message or that
+  // place changes.
+  const shown = computed((): RowShown => {
     const record = message.get();
-    return record?.editedAt !== undefined && typeof record.body === "string";
-  });
-  // The message this one answers, in whichever list shows it.
-  const quote = computed(() => {
-    const quoted = message.get()?.replyTo?.quotes;
-    return quoted === undefined ? "" : bodyText(quoted.get());
-  });
-  // Whether the message is in a thread: shown in the conversation only when
-  // it was sent to both, where it is marked as in its thread, and opens that
-  // thread rather than starting one of its own.
-  const inAThread = computed(() =>
-    message.get()?.replyTo?.thread?.get() !== undefined
-  );
-  const inThreadMarkerDisplay = computed((): ChatDisplay =>
-    !inThread && inAThread ? "inline-flex" : "none"
-  );
-  // How many replies the thread the message roots holds. The room derives
-  // every message's place at once, from its messages alone, so whichever
-  // runtime runs the room computes them for every viewer. The row reads its
-  // own, and runs again only when that one changes.
-  const replies = computed(() => {
     const key = viewKeyOf(message);
-    return (key === undefined ? undefined : places.key(key).get())?.replies ??
-      0;
+    const replies =
+      (key === undefined ? undefined : places.key(key).get())?.replies ?? 0;
+    const quoted = record?.replyTo?.quotes;
+    // Whether the message is in a thread: shown in the conversation only
+    // when it was sent to both, where it is marked as in its thread, and
+    // opens that thread rather than starting one of its own.
+    const inAThread = record?.replyTo?.thread?.get() !== undefined;
+    return {
+      deleted: isDeleted(record),
+      text: bodyText(record),
+      edited: record?.editedAt !== undefined &&
+        typeof record.body === "string",
+      // The message this one answers, in whichever list shows it.
+      quote: quoted === undefined ? "" : bodyText(quoted.get()),
+      inAThread,
+      inThreadMarker: !inThread && inAThread ? "inline-flex" : "none",
+      threadLabel: replies === 1 ? "1 reply" : `${replies} replies`,
+      threadLink: !inThread && replies > 0 ? "inline-flex" : "none",
+      tallies: sharedReactionTallies(
+        record?.reactions,
+        `fabrichat-reactors-${key ?? "unsaved"}`,
+      ),
+      attachments: record?.attachments ?? [],
+    };
   });
-  const threadLabel = computed(() =>
-    replies === 1 ? "1 reply" : `${replies} replies`
-  );
-  const threadLinkDisplay = computed((): ChatDisplay =>
-    !inThread && replies > 0 ? "inline-flex" : "none"
-  );
-  // What differs by viewer or by session is shown or hidden through a prop,
-  // never by building a different tree: a branch chosen per viewer is stored
-  // once for everyone, and runtimes that chose differently overwrite each
-  // other without end. Each element shown or hidden this way also carries a
-  // static `hidden`, which keeps it out of view until its display computed has
-  // a value and is outranked by that value once it has one, so an element
-  // whose computed has yet to run stays hidden. A computed that reads the
-  // viewer's or the session's state has a value only once a runtime acting
-  // for that viewer runs the room, which one that only renders it does not,
-  // so which rows the main conversation holds, which every viewer is shown,
-  // is decided from the room's messages alone, by the room.
+  // What differs by reader is shown or hidden through a prop, never by
+  // building a different tree: a branch chosen per reader is stored once for
+  // everyone, and runtimes that chose differently overwrite each other
+  // without end. Each element shown or hidden this way also carries a static
+  // `hidden`, which keeps it out of view until its display has a value and
+  // is outranked by that value once it has one. Which rows the main
+  // conversation holds, which every reader is shown, is decided from the
+  // room's messages alone, by the room.
   //
-  // Which of the controls that act on the message show is the room's, derived
-  // for every row at once for the session. The row reads its own entry, and
-  // runs again only when that one changes.
-  const facts = computed((): RowFacts => {
-    const key = viewKeyOf(message);
-    return (key === undefined ? undefined : rowFacts.key(key).get()) ??
-      NO_ROW_FACTS;
+  // Everything the row derives for its reader is this one value, stored for
+  // each user. It reads the room's small record of the reader and the row's
+  // own cells, and nothing another row's reader state changes.
+  const mineForUser = computed((): PerUser<
+    RowMine | Default<typeof NO_ROW_MINE>
+  > => {
+    const record = message.get();
+    const rights = rowRightsOf(
+      message.resolveAsCell(),
+      record,
+      viewer,
+      kind,
+      ownersMayObliterate === true,
+    );
+    const picking = pickerOpenForUser.get() === true;
+    return {
+      edit: rights.canEdit ? "inline-flex" : "none",
+      delete: rights.canDelete ? "inline-flex" : "none",
+      obliterate: rights.canObliterate ? "inline-flex" : "none",
+      // An open editor closes once the message no longer takes an edit from
+      // the reader, as when an OWNER deletes it.
+      editor: rights.canEdit && editingForUser.get() === true
+        ? "block"
+        : "none",
+      picker: picking ? "flex" : "none",
+      pickerLabel: picking ? "✕" : "☺+",
+      tallies: reactionTallies(
+        record?.reactions,
+        viewer?.principal,
+        `fabrichat-reactors-${viewKeyOf(message) ?? "unsaved"}`,
+      ),
+    };
   });
-  const pickerDisplay = computed((): ChatDisplay =>
-    pickerOpen.get() === true ? "flex" : "none"
-  );
-  const pickerLabel = computed(() => (pickerOpen.get() === true ? "✕" : "☺+"));
   const startReply = action(() => composer.key("replyTo").set(message));
   const startThreadReply = action(() =>
     composer.key("threadQuotes").set(message)
@@ -444,8 +618,12 @@ export const FabriChatMessageRow = pattern<
     composer.key("thread").set(root.resolveAsCell());
     composer.key("threadQuotes").set(undefined);
   });
-  const startEdit = action(() => composer.key("editing").set(message));
-  const stopEdit = action(() => composer.key("editing").set(undefined));
+  const startEdit = openEditorOf({
+    message,
+    editing: editingForUser,
+    openEditor,
+  });
+  const stopEdit = action(() => editingForUser.set(false));
 
   // Each handler is bound to the cells it uses and no others; `messages`
   // takes the replies, and names the room's space to the acts on a message.
@@ -453,7 +631,7 @@ export const FabriChatMessageRow = pattern<
     myProfile,
     room: messages,
     message,
-    pickerOpen,
+    pickerOpen: pickerOpenForUser,
     closesPicker: true,
     joined,
   });
@@ -466,7 +644,8 @@ export const FabriChatMessageRow = pattern<
     myProfile,
     room: messages,
     message,
-    composer,
+    editing: editingForUser,
+    openEditor,
   });
   const deleteMessage = commitDelete({
     myProfile,
@@ -506,9 +685,9 @@ export const FabriChatMessageRow = pattern<
     [UI]: (
       // A row is built only for a message its list shows: the main
       // conversation's rows are the room's shared choice, and a thread row is
-      // the session's, for a message of its open thread.
+      // the reader's, for a message of their open thread.
       <div>
-        <cf-hover-reveal revealed={pickerOpen}>
+        <cf-hover-reveal revealed={pickerOpenForUser}>
           <div
             style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start" }}
           >
@@ -518,7 +697,7 @@ export const FabriChatMessageRow = pattern<
               $profile={message.key("authorProfile")}
             />
             <cf-vstack gap="1" style={{ flex: "1", minWidth: "0" }}>
-              {quote
+              {shown.quote
                 ? (
                   <cf-text
                     variant="caption"
@@ -528,14 +707,14 @@ export const FabriChatMessageRow = pattern<
                       whiteSpace: "pre-wrap",
                     }}
                   >
-                    {quote}
+                    {shown.quote}
                   </cf-text>
                 )
                 : null}
-              {isDeletedNow
+              {shown.deleted
                 ? (
                   <cf-text variant="body" style={{ fontStyle: "italic" }}>
-                    {text}
+                    {shown.text}
                   </cf-text>
                 )
                 : (
@@ -551,19 +730,21 @@ export const FabriChatMessageRow = pattern<
                         overflowWrap: "anywhere",
                       }}
                     >
-                      {text}
+                      {shown.text}
                     </cf-text>
                   </cf-cfc-authorship>
                 )}
-              {attachments.map((entry) => (
+              {shown.attachments.map((entry) => (
                 <FabriChatAttachment entry={entry} />
               ))}
-              {isEdited ? <cf-text variant="caption">(edited)</cf-text> : null}
+              {shown.edited
+                ? <cf-text variant="caption">(edited)</cf-text>
+                : null}
               <div
                 data-ui-pattern={CHAT_EDIT_SURFACE}
                 data-ui-event-integrity={CHAT_EDIT_SURFACE}
                 hidden
-                style={{ display: facts.editor }}
+                style={{ display: mineForUser.editor }}
               >
                 <cf-hstack gap="1" align="center">
                   <cf-submit-input
@@ -583,72 +764,85 @@ export const FabriChatMessageRow = pattern<
                 data-ui-event-integrity={CHAT_REACT_SURFACE}
                 style={{ display: "flex", gap: "0.25rem", flexWrap: "wrap" }}
               >
-                {tallies.map((tally) => (
-                  <cf-hover-card>
-                    <cf-button
-                      data-ui-action={CHAT_REACT_ACTION}
-                      aria-describedby={tally.cardId}
-                      size="sm"
-                      color="primary"
-                      variant={tally.mine ? "outline" : "ghost"}
-                      disabled={cannotWrite}
-                      onClick={commitSendReaction({
-                        myProfile,
-                        room: messages,
-                        message,
-                        emoji: tally.emoji,
-                        joined,
-                      })}
-                    >
-                      <span>
-                        <span style={EMOJI_STYLE}>{tally.emoji}</span>{" "}
-                        {tally.count}
-                      </span>
-                    </cf-button>
-                    <cf-button
-                      data-ui-action={CHAT_UNREACT_ACTION}
-                      size="sm"
-                      variant="ghost"
-                      aria-label="Remove my reaction"
-                      title="Remove my reaction"
-                      disabled={cannotWrite}
-                      hidden
-                      style={{ display: tally.mine ? "inline-flex" : "none" }}
-                      onClick={commitDeleteReaction({
-                        myProfile,
-                        room: messages,
-                        message,
-                        reaction: tally.own,
-                      })}
-                    >
-                      ✕
-                    </cf-button>
-                    <cf-vstack id={tally.cardId} slot="card" gap="1">
-                      {tally.reactors.map((reactor) => (
-                        <cf-profile-badge
-                          size="sm"
-                          noNavigate
-                          $profile={reactor}
-                        />
-                      ))}
-                    </cf-vstack>
-                  </cf-hover-card>
-                ))}
+                {shown.tallies.map((tally) => {
+                  // Whether the reader is among the emoji's reactors, which
+                  // is all of a tally that differs by reader.
+                  const reactedForUser = computed((): PerUser<
+                    TallyMine | Default<typeof NOT_REACTED>
+                  > =>
+                    mineForUser.tallies.some((mine) =>
+                        mine.mine && mine.emoji === tally.emoji
+                      )
+                      ? { variant: "outline", unreact: "inline-flex" }
+                      : NOT_REACTED
+                  );
+                  return (
+                    <cf-hover-card>
+                      <cf-button
+                        data-ui-action={CHAT_REACT_ACTION}
+                        aria-describedby={tally.cardId}
+                        size="sm"
+                        color="primary"
+                        variant={reactedForUser.variant}
+                        disabled={cannotWrite}
+                        onClick={commitSendReaction({
+                          myProfile,
+                          room: messages,
+                          message,
+                          emoji: tally.emoji,
+                          joined,
+                        })}
+                      >
+                        <span>
+                          <span style={EMOJI_STYLE}>{tally.emoji}</span>{" "}
+                          {tally.count}
+                        </span>
+                      </cf-button>
+                      <cf-button
+                        data-ui-action={CHAT_UNREACT_ACTION}
+                        size="sm"
+                        variant="ghost"
+                        aria-label="Remove my reaction"
+                        title="Remove my reaction"
+                        disabled={cannotWrite}
+                        hidden
+                        style={{ display: reactedForUser.unreact }}
+                        onClick={commitDeleteReaction({
+                          myProfile,
+                          room: messages,
+                          message,
+                          emoji: tally.emoji,
+                        })}
+                      >
+                        ✕
+                      </cf-button>
+                      <cf-vstack id={tally.cardId} slot="card" gap="1">
+                        {tally.reactors.map((reactor) => (
+                          <cf-profile-badge
+                            size="sm"
+                            noNavigate
+                            $profile={reactor}
+                          />
+                        ))}
+                      </cf-vstack>
+                    </cf-hover-card>
+                  );
+                })}
               </div>
               <cf-button
                 size="sm"
                 variant="link"
                 hidden
-                style={{ display: threadLinkDisplay }}
+                style={{ display: shown.threadLink }}
                 onClick={openThread}
               >
-                {threadLabel}
+                {shown.threadLabel}
               </cf-button>
               <cf-button
                 size="sm"
                 variant="link"
                 hidden
-                style={{ display: inThreadMarkerDisplay }}
+                style={{ display: shown.inThreadMarker }}
                 onClick={openOwnThread}
               >
                 In a thread
@@ -661,7 +855,7 @@ export const FabriChatMessageRow = pattern<
               data-ui-event-integrity={CHAT_REACT_SURFACE}
               hidden
               style={{
-                display: pickerDisplay,
+                display: mineForUser.picker,
                 gap: "0.25rem",
                 alignItems: "center",
               }}
@@ -677,7 +871,7 @@ export const FabriChatMessageRow = pattern<
                     room: messages,
                     message,
                     emoji,
-                    pickerOpen,
+                    pickerOpen: pickerOpenForUser,
                     closesPicker: true,
                     joined,
                   })}
@@ -693,7 +887,7 @@ export const FabriChatMessageRow = pattern<
                 onClick={sendReaction}
               />
             </div>
-            {isDeletedNow ? null : (
+            {shown.deleted ? null : (
               <cf-button
                 size="sm"
                 variant="ghost"
@@ -702,24 +896,24 @@ export const FabriChatMessageRow = pattern<
                 disabled={cannotWrite}
                 onClick={togglePicker}
               >
-                <span style={EMOJI_STYLE}>{pickerLabel}</span>
+                <span style={EMOJI_STYLE}>{mineForUser.pickerLabel}</span>
               </cf-button>
             )}
-            {isDeletedNow || inThread
+            {shown.deleted || inThread
               ? null
               : (
                 <cf-button size="sm" variant="ghost" onClick={startReply}>
                   Reply
                 </cf-button>
               )}
-            {isDeletedNow || !inThread
+            {shown.deleted || !inThread
               ? null
               : (
                 <cf-button size="sm" variant="ghost" onClick={startThreadReply}>
                   Reply
                 </cf-button>
               )}
-            {isDeletedNow || inThread || inAThread
+            {shown.deleted || inThread || shown.inAThread
               ? null
               : (
                 <cf-button size="sm" variant="ghost" onClick={openThread}>
@@ -730,7 +924,7 @@ export const FabriChatMessageRow = pattern<
               size="sm"
               variant="ghost"
               hidden
-              style={{ display: facts.edit }}
+              style={{ display: mineForUser.edit }}
               onClick={startEdit}
             >
               Edit
@@ -745,7 +939,7 @@ export const FabriChatMessageRow = pattern<
                 size="sm"
                 variant="ghost"
                 hidden
-                style={{ display: facts.delete }}
+                style={{ display: mineForUser.delete }}
                 onClick={deleteMessage}
               >
                 Delete
@@ -761,7 +955,7 @@ export const FabriChatMessageRow = pattern<
                 size="sm"
                 variant="ghost"
                 hidden
-                style={{ display: facts.obliterate }}
+                style={{ display: mineForUser.obliterate }}
                 onClick={obliterateMessage}
               >
                 Remove entirely
@@ -771,7 +965,7 @@ export const FabriChatMessageRow = pattern<
         </cf-hover-reveal>
       </div>
     ),
-    tallies,
+    tallies: mineForUser.tallies,
     sendReaction,
     deleteReaction,
     editMessage,
