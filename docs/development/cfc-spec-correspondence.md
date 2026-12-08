@@ -693,8 +693,13 @@ the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
-`need-pattern.ts` in time linear in the string. No tool calls the module yet, so
-no run releases anything by it.
+`need-pattern.ts` in time linear in the string. Two parts are stricter than the
+section. `needBasisOf()` gives no basis to a context that holds any caveat,
+where the section exempts the caveats of text that R-prompt covers; such a need
+goes to the consent checker. Both release functions refuse a need that gives
+`from` or `at`, since the rules for a value the starter holds (BD33) and for one
+read at a site (BD36) are not built. No tool calls the module yet, so no run
+releases anything by it.
 
 The labels and provenance of `web_fetch` in runs that do not browse
 (`runtime/cf-harness/src/cfc-web-fetch.ts`, the picture write in

@@ -18,7 +18,7 @@
  * - The basis. A need for the task rests on a stating agent whose context
  *   holds nothing that someone else wrote, or on the consent checker's
  *   assessment.
- * - The count. A run releases fewer than eight values to the task.
+ * - The count. A run releases at most eight values to the task.
  *
  * Which value a need names, and whether a need suits the task, are judged by
  * models; `state_need` puts those judgments around the rules here.
@@ -688,8 +688,8 @@ export interface TaskRelease {
  * `undefined` when it is not released. The value's label gains the task's
  * `browser-task` beside the person in each clause that names them, and keeps
  * every caveat; the evidence holds the need, its basis and the value's
- * digest. All of these must hold: the need goes to the task, it has a basis,
- * the run has released fewer than {@link MAX_TASK_RELEASES} values, the value
+ * digest. All of these must hold: the need goes to the task and names neither
+ * `from` nor `at`, it has a basis, the run has released fewer than {@link MAX_TASK_RELEASES} values, the value
  * validates against the schema and is the one its `Generalized` evidence is
  * bound to, and every clause of its label is the person's to add to.
  */
@@ -705,7 +705,7 @@ export const releaseNeedToTask = (
   | undefined => {
   const { need, task, basis, generalized, released } = release;
   if (
-    need.to !== "task" || basis === undefined ||
+    need.to !== "task" || isElsewhere(need) || basis === undefined ||
     !Number.isInteger(released) || released < 0 ||
     released >= MAX_TASK_RELEASES
   ) {
@@ -790,7 +790,9 @@ export const releaseNeedToSite = (
   }
   | undefined => {
   const { need, generalized } = release;
-  if (need.to === "task" || !isHttpsSite(need.to.site)) {
+  if (
+    need.to === "task" || isElsewhere(need) || !isHttpsSite(need.to.site)
+  ) {
     return undefined;
   }
   const { site } = need.to;
@@ -831,6 +833,17 @@ export const releaseNeedToSite = (
     ],
   };
 };
+
+/**
+ * Whether `need` names where its value is: a value its run's starter holds
+ * (`from`), or a site whose signed-in session shows it (`at`). Such a value is
+ * not found by a search, and one read at a site goes by reference with that
+ * site's account data on its label, whatever its form (BD33, BD36). Neither
+ * rule is built here, so neither release function releases such a need: by
+ * the rules for a searched value it would be released more widely.
+ */
+const isElsewhere = (need: Need): boolean =>
+  need.from !== undefined || need.at !== undefined;
 
 /**
  * What a release in `person`'s name makes of `confidentiality`, by the exchange
