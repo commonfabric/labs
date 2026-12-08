@@ -10740,23 +10740,22 @@ supply; OW29/OW32/OW34 closed):
   `runtime/runner/test/scheduler/supersededOutputsOwed.test.ts` (the
   verdict, and the wait for the commit that decides it).
 
-- **A served run that read a document still loading commits nothing
-  (RULED 2026-12-06; speculation.md §2, serving-loop.md §3d).**
-  Impl-gate: pinned in
-  `runtime/runner/test/served-run-loading-read.test.ts` — a pattern's
-  computation and a run reading by address each keep what their output
-  holds while the document loads and commit the document's result once
-  it arrives; a first run writes nothing; a load that finds the document
-  absent, and one that fails, are each followed by one run that commits
-  what it derives from the absence; a throw from the withdrawn run is not
-  reported; the piece's currency snapshot reports `not-clean` while the
-  run waits; and a client's computation commits what it derived. That
-  a missing user- or session-scoped instance withdraws nothing is pinned
-  in `runtime/runner/test/scheduler-derivation-unproduced-instance.test.ts`
-  ("commits the output of a served derivation that read a missing scoped
-  instance"). A run that is not a JavaScript derivation's, and one that
-  writes the document it read, each commit what they derived, pinned in
-  the same file as the ruling.
+- **A served run that read a document in transit keeps a result its node
+  already holds (RULED 2026-12-06; speculation.md §2, serving-loop.md
+  §3d).** Impl-gate: pinned in
+  `runtime/runner/test/served-run-loading-read.test.ts` — a served
+  computation whose output holds a value keeps it while a linked document
+  is in transit and commits the document's result once it arrives, in
+  three runs; a computation that reads that output commits nothing in
+  between; a load that finds the document absent, and one that fails, are
+  each followed by one run that commits what it derives from the absence,
+  and after the failed load each change of another input is followed in
+  one run; the piece's currency snapshot reports `not-clean` while the
+  run waits, and does for a fanned-out instance whose run kept its
+  result; a served computation whose output holds nothing commits what it
+  derives, and a labeled document such a run makes carries the label
+  coverage of a run that found the document loaded; and a client's
+  computation commits what it derived.
 
 ## 4. Standing rule
 

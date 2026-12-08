@@ -15511,8 +15511,9 @@ export class Runner {
   }
 
   /**
-   * Whether a run of `action` through `tx`, disposed of as one whose input
-   * did not resolve, keeps the result it already holds: whether `tx` read as
+   * Whether a run of `action` through `tx`, one disposed of as a run whose
+   * input did not resolve or a served run whose argument resolved, keeps the
+   * result it already holds: whether `tx` read as
    * absent a document still in transit to this replica, one of `links` when
    * given (`#transitAbsences()`), and one of `writes`, the documents the node
    * writes, already holds a value. When it does, `action` runs again once the
@@ -15520,8 +15521,10 @@ export class Runner {
    * document that arrives absent changes no value the run's reads could see.
    * A document whose load failed, or settled without delivering it, as one
    * in a space that refuses this replica does, is no longer in transit
-   * (`#settledTransitLoads`), so the run after that clears the result
-   * instead of asking for the load again.
+   * (`#settledTransitLoads`), so the run after that clears the result, or
+   * commits what it derives, instead of asking for the load again. A run
+   * that keeps its result marks `tx` (`keptResultInTransit`), which tells
+   * the currency index that the output is not known to be current.
    */
   #keepsResultInTransit(
     action: Action,

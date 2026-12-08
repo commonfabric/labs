@@ -294,40 +294,33 @@ currency. The existing overlay and retirement rules below still apply.
   arrived and the run came again. — decided by @danfuzz, 2026-11-19;
   @seefeldb, who made the 2026-08-21 ruling, is informed.
 
-  **A served run that read a document still loading commits nothing
-  (RULED 2026-12-06, owner: "let's try it, avoid extra complexity due to
-  it").** The refusal above covers a read the schema cannot answer
-  without the document. A read that can be answered without it, one whose
-  schema declares a default or allows the value to be missing, or one
-  made by address as `profileOwnerOf()` makes its reads, returns the
-  default or nothing, and the run goes on to derive a result from that:
-  a list with the entry left out, a fallback label. On a serving runtime
-  such a run of a JavaScript derivation is withdrawn at its commit (serving-loop.md §3d) when it
-  consumed the data of a space-scoped document whose load is in flight
-  and of which the replica holds nothing, neither a revision nor a
-  confirmed absence. A user- or session-scoped instance withdraws
-  nothing: its absence is knowledge, as clause 1 above rules. Nor does a
-  document the run also writes: reading a document as absent and then
-  writing it is creating it.
-  The withdrawn run commits nothing, so its output keeps the value it
-  holds, and a first run leaves its output absent; a throw from it is not
-  reported; and the currency index is told the run is not clean, so no
-  record vouches for the output while it waits. The run runs again once
-  each of those loads has settled, notified by the loads themselves. A
-  load that delivered the document, or confirmed it absent, leaves the
-  replica a basis for it, so that run commits what it derives, from the
-  absence where the document does not exist. A load that failed, or that
-  settled leaving the replica no basis, as one from a space that refuses
-  this replica does, is recorded for the computation, and the next run of
-  it is not withdrawn for that document: it commits what it derives from
-  the document's absence, so a load that cannot deliver its document
-  withdraws a computation once. A builtin's run is not withdrawn: it acts
-  on what becomes of its transaction, and its output can land after its
-  run returns. The reads that count are those that consume the
-  document's value (`consumedReadsOf()`), in a space whose access the
-  runtime has not lost. A document no load is in flight for withdraws
-  nothing, and a client's run is not withdrawn: each commits what it
-  derived and runs again when the document arrives. Pinned in
+  **A served run that read a document in transit keeps a result its
+  node already holds (RULED 2026-12-06, owner: "let's try it, avoid extra
+  complexity due to it").** The clause above covers a run that was
+  refused, or whose argument did not resolve. A read that can be answered
+  without the document, one whose schema declares a default or allows the
+  value to be missing, returns the default or nothing, and the run goes
+  on to derive a result from that: a list with the entry left out, a
+  fallback label. On a serving runtime such a run is disposed of by the
+  same test and the same mechanism: where a document the run read as
+  absent is still in transit, as defined above, and the node's output
+  already holds a value, the run writes nothing and the output keeps
+  that value. The run runs again once the loads of those documents have
+  settled, and a document whose load failed, or settled without
+  delivering it, is no longer in transit for that computation, so the
+  next run commits what it derives from the document's absence and later
+  runs are not held for it. While a run that kept its result waits, the
+  currency index is told the run is not clean, for a node and for a
+  fanned-out instance, so no record vouches for the kept value as
+  current.
+
+  A served run whose output holds nothing yet commits what it derived
+  from the absence, and commits again when the document arrives. Holding
+  that run would leave its output absent, and the computations that read
+  the output would derive and commit their own results from that absence.
+  A run that throws is not covered either: its error is reported and its
+  output cleared as for any other throw. A client's run whose argument
+  resolved commits what it derived. Pinned in
   `runtime/runner/test/served-run-loading-read.test.ts`.
 
   **The serving-side re-trigger, explicit (RULED 2026-08-21 — the
