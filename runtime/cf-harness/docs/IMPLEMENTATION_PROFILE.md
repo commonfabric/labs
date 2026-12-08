@@ -81,13 +81,18 @@ The four §18.2.7 obligations that are this package's:
   optional expiry. No revocation or tombstoning exists and handle metadata is
   unlabeled.
 - **How stdout/stderr are prevented from bypassing the trusted runtime.** Raw
-  streams return with the CFC result `runsc` reports for the call and are
-  withheld from model context when that result reports tainted output. The
-  driver carries the invocation context and the result on descriptors it opens
-  itself, so there is no registration to check: an enforcing run with no CFC
-  policy fails at startup rather than degrading silently, and a call that names
-  a sandbox session is refused in an enforcing mode, because a session's result
-  cannot vouch for everything that reaches the call's output.
+  streams return with the CFC result `runsc` reports for the call, which gives
+  each stream and the exit status the label of the call's final taint. Each
+  reaches the model only where that label fits the run's read ceiling and
+  observation policy (`disposeCfcSandboxResult`, §18.3); otherwise the model
+  gets an opaque handle. A taint whose label the harness cannot read, such as
+  one holding atoms the runner does not recognize, withholds all three as
+  opaque; a taint not in runsc's shape at all denies them. The driver carries
+  the invocation context and the result on descriptors it opens itself, so there
+  is no registration to check: an enforcing run with no CFC policy fails at
+  startup rather than degrading silently, and a call that names a sandbox
+  session is refused in an enforcing mode, because a session's result cannot
+  vouch for everything that reaches the call's output.
 
 The obligation-by-obligation working, with the code each answer rests on, is in
 [`docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md`](../../../docs/history/packages/cf-harness/cfc-profile-conformance-gap-2026-09-03.md).
@@ -200,6 +205,31 @@ dependency readiness.
   the full artifact's JSON pointer without copying the withheld value. The
   console may join those records for retrospective display; resume and replay
   continue to read only the model-facing transcript.
+- Sandboxed steps: `write_file`, `edit_file`, `view_image`, and a `web_fetch`
+  call that saves a picture decide what the model sees from what the sandbox
+  released (`src/tools/sandbox-exit-status.ts`), not from the raw result, as CFC
+  §18.2.4 and AH-CFC-6 require. Under a CFC result, a step's exit status is
+  released only where the sandbox observed it under a label the run's read
+  ceiling and observation policy admit; a step the sandbox observed ending with
+  no exit status is a released failure. Where the tool goes on to use what a
+  successful step printed, as `edit_file`'s reads and `view_image`'s read do,
+  that output must be observed on the same terms too, and the tool works on the
+  text the sandbox released; where the sandbox released only the start of it,
+  the tool reports a failure that says so. A failure's error output is released
+  only where the sandbox observed it too, the joined label still fits, and the
+  tool shows it. With no CFC result, the raw exit status is released only to a
+  run in `disabled` or `observe` mode with no read ceiling. A result that
+  reveals an outcome, success or failure, carries the label of everything that
+  outcome depends on as `outcomeLabel`; the prompt loop adds that label to the
+  run's model context (AH-CFC-7) and keeps the field out of the model-facing
+  output. Where a step's outcome was not released, the tool runs no later step
+  and returns a `withheld` result. That result keeps the raw exit status and the
+  sandbox's CFC result in its tool-output artifact, and carries the label of
+  whatever the model can infer from being told it, such as an earlier step's
+  outcome or a web page's caveats. The prompt loop shows it to the model as a
+  typed denial whose handle names that artifact, and records a denied policy
+  event (§18.2.4.2, AH-CFC-11); it never reads as a failure, and the run's
+  failure records do not count it as one.
 
 ## Parent and child surfaces
 

@@ -1,55 +1,65 @@
-import type {
-  CfcSandboxJsonValue,
-  CfcSandboxResult,
-  CfcStreamChannel,
-  IFCLabel,
+import {
+  type CfcSandboxJsonValue,
+  type CfcSandboxResult,
+  type CfcStreamChannel,
+  type IFCLabel,
+  InvalidIfcLabelError,
+  parseIfcLabel,
 } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import type { SandboxCommandResult } from "./types.ts";
 
 // The trusted CFC result runsc reports for a container, and how it becomes a
-// `CfcSandboxResult` the engine mediates on. The direct runsc driver reads it
-// from a descriptor.
+// `CfcSandboxResult`. The direct runsc driver reads it from a descriptor.
 //
-// WHAT IS PUBLIC. runsc writes the final taint twice: `string`, the label's
+// WHAT IT REPORTS. runsc writes the final taint twice: `string`, the label's
 // `cfc.Label.String`, and `xattrJSON`, its `cfc.MarshalXattr`, which holds
 // `confidentiality` and `integrity` arrays and omits each when it is empty.
 // For the empty label that is
 //
 //     {"string":"{conf: ⊤, integ: ∅}","xattrJSON":{}}
 //
-// and that, give or take empty arrays written out, is the only taint read as
-// public. Output is `observed` when ALL of these hold, and withheld
-// otherwise:
+// Where the taint carries a label this harness can read, every channel is
+// `observed` under that label, with the command's text and exit status. That
+// is the sandbox's evidence, not a decision that the model may see it: the
+// sandbox runtime can serve runs under different ceilings, so the run that
+// observes the result decides, by fit against its own ceiling and observation
+// policy (`disposeCfcSandboxResult`, CFC §18.3). The label is readable when
+// ALL of these hold:
 //
-//   - `xattrJSON` is an object. The string alone is never public.
-//   - `xattrJSON` holds nothing but `confidentiality` and `integrity`, each an
-//     empty array. `denied` when either is present and not an array, which is
-//     what runsc's own `UnmarshalXattr` rejects; `opaque` for a key runsc does
-//     not write, whatever it holds.
-//   - `string`, when present, is exactly runsc's spelling of the empty label.
-//     A string that is blank, or spells anything else, is withheld even
-//     beside an empty `xattrJSON`: the two forms have to agree.
+//   - `xattrJSON` is an object. The string alone is never readable.
+//   - `xattrJSON` parses as a label (`parseIfcLabel`): `confidentiality` and
+//     `integrity` and no other key, each an array of well-formed atoms or
+//     clauses. `denied` when either is present and not an array, which is
+//     what runsc's own `UnmarshalXattr` rejects; `opaque` for anything else
+//     that does not parse, such as a key runsc does not write or one of
+//     runsc's own atoms, which have no meaning to the runner.
+//   - `string`, when present, agrees: it is not blank, and it is runsc's
+//     spelling of the empty label exactly when the label is empty.
 //
-// Shapes runsc does not write are read strictly, since a withheld output is
-// safe:
+// A taint that fails these is withheld, since a withheld output is safe:
 //
-//   | `cfcTaint`                                  | verdict |
-//   | ------------------------------------------- | ------- |
-//   | `{}`                                        | denied  |
-//   | `{string: ""}`, `{string: "{}"}`            | opaque  |
-//   | `{string: 5, xattrJSON: {}}`                | denied  |
-//   | `{string: "", xattrJSON: {}}` (or blank)    | opaque  |
-//   | `{xattrJSON: {confidentiality: {}}}`        | denied  |
-//   | `{xattrJSON: {confidentiality: null}}`      | denied  |
-//   | `{xattrJSON: {conf: [], labels: {}}}`       | opaque  |
-//   | `{xattrJSON: {extra: {inner: []}}}`         | opaque  |
-//   | `{string: ..., xattrJSON: null}`            | denied  |
-//   | `{string: "x", xattrJSON: []}`              | denied  |
-//   | `{xattrJSON: {confidentiality: "secret"}}`  | denied  |
-//   | `{string: "{conf: ⊤, integ: ∅}"}`           | opaque  |
+//   | `cfcTaint`                                        | verdict  |
+//   | ------------------------------------------------- | -------- |
+//   | `{}`                                              | denied   |
+//   | `{string: ""}`, `{string: "{}"}`                  | opaque   |
+//   | `{string: 5, xattrJSON: {}}`                      | denied   |
+//   | `{string: "", xattrJSON: {}}` (or blank)          | opaque   |
+//   | `{xattrJSON: {confidentiality: {}}}`              | denied   |
+//   | `{xattrJSON: {confidentiality: null}}`            | denied   |
+//   | `{xattrJSON: {conf: [], labels: {}}}`             | opaque   |
+//   | `{xattrJSON: {extra: {inner: []}}}`               | opaque   |
+//   | `{string: ..., xattrJSON: null}`                  | denied   |
+//   | `{string: "x", xattrJSON: []}`                    | denied   |
+//   | `{xattrJSON: {confidentiality: "secret"}}`        | denied   |
+//   | `{string: "{conf: ⊤, integ: ∅}"}`                 | opaque   |
+//   | `{string: "{conf: ⊤, integ: ∅}", xattrJSON: {}}`  | observed |
+//   | `{string: S, xattrJSON: {confidentiality: [A]}}`  | observed |
+//   | `{string: "{conf: ⊤, integ: ∅}",`                 | opaque   |
+//   | ` xattrJSON: {confidentiality: [A]}}`             |          |
 //
+// where `A` is a well-formed atom and `S` any other spelling.
 // `test/runsc-cfc-result.test.ts` holds the whole table.
 
 const textEncoder = new TextEncoder();
@@ -83,15 +93,10 @@ const observedStream = (
     : [{ text, label, offset: 0, byteLength: byteLength(text) }],
 });
 
-const opaqueStream = (
-  channel: CfcStreamChannel,
-  text: string,
-  label: IFCLabel,
-) => ({
+const opaqueStream = (channel: CfcStreamChannel, label: IFCLabel) => ({
   channel,
   policy: "opaque" as const,
   label,
-  byteLength: byteLength(text),
 });
 
 export const deniedCfcResult = (
@@ -141,26 +146,27 @@ const RUNSC_EMPTY_LABEL_STRING = "{conf: ⊤, integ: ∅}";
 /** The keys `cfc.MarshalXattr` writes. Each holds an array. */
 const RUNSC_XATTR_LABEL_KEYS = ["confidentiality", "integrity"] as const;
 
-const isEmptyRunscXattr = (xattr: Record<string, unknown>): boolean =>
-  Object.entries(xattr).every(([key, value]) =>
-    (RUNSC_XATTR_LABEL_KEYS as readonly string[]).includes(key) &&
-    Array.isArray(value) && value.length === 0
-  );
-
-const isPublicRunscTaint = (taint: RunscCfcLabelSidecar): boolean => {
-  if (!isObjectNotArray(taint.xattrJSON)) {
-    // The string form alone: not public, whatever it spells. main withheld
-    // runsc's spelling of the empty label here, and an empty or unfamiliar
-    // string is not evidence of anything.
-    return false;
+/**
+ * The label a well-formed `taint` carries, where this harness can read it:
+ * `xattrJSON` parses as a label, and `string`, when present, is not blank and
+ * spells the empty label exactly when that label is empty.
+ */
+const readableRunscLabel = (
+  taint: RunscCfcLabelSidecar,
+): IFCLabel | undefined => {
+  let label: IFCLabel;
+  try {
+    label = parseIfcLabel(taint.xattrJSON);
+  } catch (error) {
+    if (error instanceof InvalidIfcLabelError) return undefined;
+    throw error;
   }
-  if (!isEmptyRunscXattr(taint.xattrJSON)) {
-    return false;
-  }
-  if (typeof taint.string !== "string") {
-    return true;
-  }
-  return taint.string === RUNSC_EMPTY_LABEL_STRING;
+  if (typeof taint.string !== "string") return label;
+  const empty = !label.confidentiality?.length && !label.integrity?.length;
+  return taint.string.trim() !== "" &&
+      (taint.string === RUNSC_EMPTY_LABEL_STRING) === empty
+    ? label
+    : undefined;
 };
 
 /**
@@ -230,7 +236,6 @@ export const cfcResultFromRunscSidecar = (
       { containerId: expectedContainerID },
     );
   }
-  const label = runscTaintLabel(cfcTaint);
   const details: Record<string, CfcSandboxJsonValue> = {
     containerId: expectedContainerID,
   };
@@ -247,7 +252,8 @@ export const cfcResultFromRunscSidecar = (
     details.runscTaintXattrJSON = cfcTaint.xattrJSON as CfcSandboxJsonValue;
   }
 
-  if (isPublicRunscTaint(cfcTaint)) {
+  const label = readableRunscLabel(cfcTaint);
+  if (label !== undefined) {
     return {
       version: 1,
       stdout: observedStream("stdout", commandResult.stdout, label),
@@ -267,20 +273,21 @@ export const cfcResultFromRunscSidecar = (
     };
   }
 
+  const rawLabel = runscTaintLabel(cfcTaint);
   return {
     version: 1,
-    stdout: opaqueStream("stdout", commandResult.stdout, label),
-    stderr: opaqueStream("stderr", commandResult.stderr, label),
+    stdout: opaqueStream("stdout", rawLabel),
+    stderr: opaqueStream("stderr", rawLabel),
     exitCode: {
       policy: "opaque",
-      label,
+      label: rawLabel,
     },
     diagnostics: [{
       level: "info",
       code: "runsc_cfc_result",
       message:
-        "runsc reported tainted sandbox output; raw streams are withheld from model context",
-      label,
+        "runsc reported a final CFC taint this harness cannot read as a label; raw streams are withheld from model context",
+      label: rawLabel,
       details,
     }],
   };

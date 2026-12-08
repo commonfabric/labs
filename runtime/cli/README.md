@@ -3916,7 +3916,10 @@ keys of its own it has (`keys` in `--json`, absent from an index that does not
 count them): its root, a linked key for each further key the person enrolled by
 signing in on the index's enroll page, and any legacy keys. A linked key signs
 only for itself and always acts as `user`. An admin admits a key without an
-invite with `cf index admit <did>`.
+invite with `cf index admit <did>`. An admin can also make an admitter, with
+`cf index admit --role admitter <did>`. The index lets an admitter only admit
+keys as users, remove the members it admitted, ask who it is, and move its root.
+It is the role for a service that admits people.
 
 Anyone may sign in on the enroll page. An address in the index's own domain
 enrolls its keys at once; any other enrolls them only once an admin allows it.
