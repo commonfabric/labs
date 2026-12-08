@@ -57,9 +57,9 @@ interface InstanceRecord {
    * for a read it could not take as state: its output, absent or not, is
    * what it produced. */
   produced?: boolean;
-  /** Whether the latest run of this instance kept the result it already held
-   * (`SchedulerNode.keptResultInTransit`). */
-  keptResultInTransit?: boolean;
+  /** The transaction of the latest run of this instance that kept the result
+   * it already held (`SchedulerNode.keptResultInTransit`). */
+  keptResultInTransit?: object;
   /** The latest sealed publication; write-free reruns retain its obligation. */
   pendingWaveRun?: object;
 

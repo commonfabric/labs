@@ -496,7 +496,7 @@ describe("served-run-loading-read", () => {
   });
 
   describe("a fanned-out served run", () => {
-    it("is not clean for the currency index, for the instance whose run kept its result, until a run of that instance commits", async () => {
+    it("is not clean for the currency index, for the instance whose run kept its result, until a commit of a run of that instance lands", async () => {
       const runtime = open(true);
       const demander = runtime.scopeKeyIdentity;
       stub(runtime, "serverRunDemandersFor", () => [demander]);
@@ -508,13 +508,14 @@ describe("served-run-loading-read", () => {
         "user",
       );
       const output = runtime.getCell<string>(space, "fanned-out-output");
-      let does: "writes" | "keeps" | "is withdrawn" = "writes";
+      let does: "writes" | "keeps" | "is withdrawn" | "fails" = "writes";
       // Reads a user-scoped document, which narrows the run to one instance
       // for each demander.
       const writer = (tx: IExtendedStorageTransaction) => {
         upstream.withTx(tx).get();
         if (does === "keeps") tx.tx.keptResultInTransit = true;
         else if (does === "writes") output.withTx(tx).set("written");
+        else if (does === "fails") tx.abort(new Error("the commit fails"));
         else {
           // What link resolution records for a read of an instance the
           // serving loop has not produced, which withdraws the run.
@@ -551,6 +552,12 @@ describe("served-run-loading-read", () => {
 
       // A withdrawn run leaves the output the kept value.
       does = "is withdrawn";
+      runtime.scheduler.invalidateAction(writer);
+      await runtime.idle();
+      expect(unvouched()).toContain("not-clean");
+
+      // So does a run whose commit does not land.
+      does = "fails";
       runtime.scheduler.invalidateAction(writer);
       await runtime.idle();
       expect(unvouched()).toContain("not-clean");

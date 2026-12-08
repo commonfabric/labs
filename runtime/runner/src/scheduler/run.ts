@@ -1470,6 +1470,12 @@ function finalizeReactiveActionCommit(
       if (args.succeeded && owner !== undefined) {
         owner.hasCommittedResult = true;
       }
+      // This run's commit landed, so the output is its own again, unless a
+      // run has kept its result since this one started finishing, this one
+      // included. A withdrawn run's transaction never lands here.
+      if (owner !== undefined && owner.keptResultInTransit === keptBefore) {
+        owner.keptResultInTransit = undefined;
+      }
       if (echoRun !== undefined) {
         state.observeRemoteEcho(args.action, args.actionId, echoRun);
       }
@@ -1579,13 +1585,11 @@ function finalizeReactiveActionCommit(
   // A run that was not withdrawn also wakes whoever watches the documents it
   // writes (`Scheduler.watchProducedDocument()`): one that left its instance
   // absent commits no write there to wake them otherwise.
-  // A run that kept its result leaves an output not known to be current, and
-  // so does a withdrawn run after it. Only a run that committed a result
-  // ends that.
-  if (args.tx.tx.keptResultInTransit === true) {
-    if (owner !== undefined) owner.keptResultInTransit = true;
-  } else if (refused === undefined && unproduced === undefined) {
-    if (owner !== undefined) owner.keptResultInTransit = false;
+  // A run that kept its result leaves an output not known to be current.
+  // Only a later run's successful commit ends that (`onSuccess` above).
+  const keptBefore = owner?.keptResultInTransit;
+  if (owner !== undefined && args.tx.tx.keptResultInTransit === true) {
+    owner.keptResultInTransit = args.tx;
   }
   if (refused === undefined && unproduced === undefined) {
     if (owner !== undefined) owner.produced = true;
