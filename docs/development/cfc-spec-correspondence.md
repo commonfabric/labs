@@ -682,18 +682,18 @@ reconciled pin addresses it.
 
 The rules for releasing what a task needs
 (`runtime/cf-harness/src/browsing/needs.ts`) implement
-[specs#125](https://github.com/commonfabric/specs/pull/125), §13.13.19.13,
-which merged after the snapshot's pin. Its deciding sites carry the
-`SPEC-PENDING` marker until the snapshot is regenerated at a commit that holds
-the ruling. The module checks a need's schema, validates a value against it,
-says which parts of a value are held by reference, brings a value to the
-need's level with `Generalized` evidence, and applies R-need and R-declassify
-for a stated need by the rule on the person's `User` atom (§13.13.19.8). The
-two release functions, `releaseNeedToTask()` and `releaseNeedToSite()`, refuse
-unless every condition the section names holds, and read the need's own schema
-again to do so, so each is fail-closed at the strict default. The other
-functions are helpers that decide nothing by themselves. A string's `pattern`
-is checked by `need-pattern.ts` in time linear in the string. The `state_need` tool
+[specs#125](https://github.com/commonfabric/specs/pull/125), §13.13.19.13, which
+merged after the snapshot's pin. Its deciding sites carry the `SPEC-PENDING`
+marker until the snapshot is regenerated at a commit that holds the ruling. The
+module checks a need's schema, validates a value against it, says which parts of
+a value are held by reference, brings a value to the need's level with
+`Generalized` evidence, and applies R-need and R-declassify for a stated need by
+the rule on the person's `User` atom (§13.13.19.8). The two release functions,
+`releaseNeedToTask()` and `releaseNeedToSite()`, refuse unless every condition
+the section names holds, and read the need's own schema again to do so, so each
+is fail-closed at the strict default. The other functions are helpers that
+decide nothing by themselves. A string's `pattern` is checked by
+`need-pattern.ts` in time linear in the string. The `state_need` tool
 (`runtime/cf-harness/src/tools/state-need.ts`) is the module's only caller. The
 ceiling of its finder subagent (`browsingCeilingOf("finder")` in
 `cfc-browsing.ts`) admits the person's `User` atom, which the section requires
