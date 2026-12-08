@@ -4613,23 +4613,23 @@ test("CfHarnessPromptLoop inserts context messages before the user prompt", asyn
   await loop.runPrompt({
     systemPrompt: "System guidance.",
     contextMessages: ["Configured skills context."],
+    turnContextMessage: "A document for this turn.",
     prompt: "Do the task.",
     model: "gpt-5.4",
   });
 
   assertEquals(
-    chatViewOfRequest(request).messages.map((message) => message.role),
+    chatViewOfRequest(request).messages.map(({ role, content }) => [
+      role,
+      content,
+    ]).slice(1),
     [
-      "system",
-      "user",
-      "user",
+      ["user", "Configured skills context."],
+      ["user", "A document for this turn."],
+      ["user", "Do the task."],
     ],
   );
-  assertEquals(
-    chatViewOfRequest(request).messages[1].content,
-    "Configured skills context.",
-  );
-  assertEquals(chatViewOfRequest(request).messages[2].content, "Do the task.");
+  assertEquals(chatViewOfRequest(request).messages[0].role, "system");
   // Reasoning must reach the model rather than be suppressed: the gateway turn
   // goes to the Responses API, which accepts function tools with reasoning on,
   // and asks for encrypted reasoning so it can be replayed on the next turn.
