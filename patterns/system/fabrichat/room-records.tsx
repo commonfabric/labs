@@ -2100,17 +2100,24 @@ export const commitSendReaction = handler<RoomStreamEvent, AddReactionState>(
 /**
  * The actor's own reaction with `emoji` among those `list` holds, as each
  * reaction's label names its author; `undefined` where they have none, or
- * `emoji` names none.
+ * `emoji` names none. Each reaction is addressed as its element of the list
+ * and only its `emoji` is read. `readableReactions()` does not serve here:
+ * it tells a reaction whose `reactorProfile` is a link by reading the field
+ * as a cell, and a handler reaches `list` through the link its message
+ * stores, whose schema says of no field that it reads as a cell, so there
+ * every reaction would read as one without a link.
  */
 const ownReactionWith = (
   list: ReactionsCell,
   emoji: string | undefined,
-): Cell<ChatReaction> | undefined =>
-  emoji === undefined
-    ? undefined
-    : readableReactions(list).find(({ cell, record }) =>
-      record.emoji === emoji && isActorAuthor(cell)
-    )?.cell;
+): Cell<ChatReaction> | undefined => {
+  if (emoji === undefined) return undefined;
+  for (const index of indexesOf(list)) {
+    const cell: Cell<ChatReaction> = list.key(index);
+    if (cell.key("emoji").get() === emoji && isActorAuthor(cell)) return cell;
+  }
+  return undefined;
+};
 
 /**
  * Removes the sender's reaction, from `ChatReactSurface`: the reaction the
