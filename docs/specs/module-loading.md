@@ -742,7 +742,7 @@ skipped on a read only for a full hit whose bodies came from an integrity-gated
 load (`trustedBodies`); a miss or partial hit always re-verifies (see the threat
 model).
 
-### The module byte cache, and a root built from it
+### The module byte cache, and a pattern built from it
 
 A runtime may also hold a module byte cache (`ModuleByteCache` in
 `runtime/runner/src/runtime.ts`): compiled modules keyed by `runtimeVersion` and
@@ -759,11 +759,14 @@ identity scan read, and its record surface (`importSpecs`, `exportNames`,
 order, the identity of every module that compile emitted (`programModules`),
 the helper module the compile injects included, which no identity edge reaches.
 
-When a runtime that holds such a cache creates a space's root from a `system:`
-source without source roots, it asks the patterns route for the entry's identity
-(`?identity`) and builds the root pattern from the cached modules of that
-program ([`compilePatternFromModuleByteCache`][c19]) instead of resolving and
-compiling it, so it does not load the compiler stack. It reads every module's
+Two flows that compile a `system:` source into a space use it to avoid loading
+the compiler stack: creating a space's root from a source without source roots,
+and opening a surface the runtime supplies (`SourceReconciler.open()`, which a
+wish's profile and suggestion sidecars go through). A runtime that holds such a
+cache asks the patterns route for the entry's identity (`?identity`) and builds
+the pattern from the cached modules of that program
+([`compilePatternFromModuleByteCache`][c19]) instead of resolving and compiling
+it. It reads every module's
 source as the resolve would, the modules named with `/` through the program's
 resolver and the injected helper from the runtime's own types, and recomputes
 each identity from those bytes and the cached import lists
@@ -775,7 +778,9 @@ them, which is the order the resolve finds them in, with the data files last in
 the order their readers declare them. It evaluates the modules and saves them
 into the space as a compile that found them all in the cache does. Where any
 check fails, or the cache lacks the program or a field, the runtime resolves and
-compiles the program.
+compiles the program. A supplied surface's open checks the pattern it gets
+against the advertised identity either way, and keeps it for later opens in the
+same schema registry epoch.
 
 ### Module update delegation (`piece setsrc`, and a `system:` release)
 

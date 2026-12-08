@@ -3789,18 +3789,24 @@ describe("piece source reconciliation", () => {
 
     it("compiles once for an open that arrives during the compile after its source was retired", async () => {
       // The retained source is retired while the first open compiles, as
-      // eviction or the retention limit retires it, so the second open
-      // resolves the source again and finds no retained entry to join
-      // through. The first compile is released as the second open's
-      // resolution returns, and runs on well past the second's arrival.
+      // eviction or the retention limit retires it, so the second open finds
+      // no retained entry to answer from, and joins the compile in flight
+      // without resolving the source again. The first compile is released as
+      // the second open asks for the advertised identity, and runs on well
+      // past the second's arrival.
       const identity = await identityFor(source("v1"));
-      createRuntime(servingFetch(() => identity, () => source("v1")));
+      const release = defer<void>();
+      let identities = 0;
+      createRuntime(servingFetch(() => identity, () => source("v1"), (url) => {
+        if (url.searchParams.has("identity") && ++identities === 2) {
+          release.resolve();
+        }
+      }));
       const compile = runtime.patternManager.compilePattern.bind(
         runtime.patternManager,
       );
       const resolve = runtime.harness.resolve.bind(runtime.harness);
       const entered = defer<void>();
-      const release = defer<void>();
       let calls = 0;
       runtime.patternManager.compilePattern = async (...args) => {
         if (calls++ === 0) {
@@ -3811,9 +3817,8 @@ describe("piece source reconciliation", () => {
       };
       let resolutions = 0;
       runtime.harness.resolve = async (...args) => {
-        const program = await resolve(...args);
-        if (++resolutions === 2) release.resolve();
-        return program;
+        resolutions++;
+        return await resolve(...args);
       };
       const first = open(runtime.getCell(signer.did(), "retired-first"));
       let second: Promise<unknown> | undefined;
@@ -3827,7 +3832,7 @@ describe("piece source reconciliation", () => {
         ]);
         expect(firstPattern).toBeDefined();
         expect(secondPattern).toBe(firstPattern);
-        expect(resolutions).toBe(2);
+        expect(resolutions).toBe(1);
         expect(calls).toBe(1);
       } finally {
         release.resolve();
