@@ -117,18 +117,16 @@ export default pattern(() => {
   );
   const foreign = elsewhere.key("message");
 
-  // Alice's row for her message in the room, editing through the composer.
-  const aliceComposer = Writable.of<ComposerState>({});
+  // Alice's row for her message in the room.
   const aliceOnFirst = FabriChatMessageRow({
     message: messages.key(0),
     myProfile: aliceProfile,
     inThread: false,
     kind: "group" as const,
-    composer: aliceComposer,
+    composer: Writable.of<ComposerState>({}),
     // Stand-ins for what the room derives; a row's streams read none of it.
     places: {},
     cannotWrite: false,
-    rowFacts: {},
     ...records,
   } as RowArg);
   const action_start_edit = action(() => clickButton(aliceOnFirst[UI], "Edit"));
@@ -190,24 +188,15 @@ export default pattern(() => {
         trustedUi: editGesture,
       },
       { assertion: assert(() => bodies(messages) === "Alice, edited") },
-      // Her row's Edit opens the composer on the message, and saving the
-      // edit closes it again.
+      // Her row's Edit and its editor's save record the edit.
       { action: action_start_edit },
-      {
-        assertion: assert(() =>
-          aliceComposer.get()?.editing?.get()?.body === "Alice, edited"
-        ),
-      },
       {
         action: aliceOnFirst.editMessage,
         event: typed("Alice, edited again"),
         trustedUi: editGesture,
       },
       {
-        assertion: assert(() =>
-          bodies(messages) === "Alice, edited again" &&
-          aliceComposer.get()?.editing?.get() === undefined
-        ),
+        assertion: assert(() => bodies(messages) === "Alice, edited again"),
       },
       {
         action: bob.obliterateMessage,

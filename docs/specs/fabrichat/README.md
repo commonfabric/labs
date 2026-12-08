@@ -453,8 +453,8 @@ patterns](../../common/patterns/multi-user-patterns.md#what-a-spec-should-captur
    placeholder (see [`ChatProfile.md`](ChatProfile.md)).
 3. **Shared and per-user state.** A room's history is `PerSpace` in the room's
    space, and its members are that space's. The manager's index is in
-   the user's home space. Drafts are `PerSession`, kept by the room's own
-   `[UI]`, since they belong to one connection and not to the room.
+   the user's home space. Drafts are `PerUser`, kept by the room's own
+   `[UI]`, since they belong to one person and not to the room.
 4. **A person is identified** by cell reference with `equals()` for display, and
    by principal for direct-room lookup. Never by display name.
 5. **Authorship is attested.** Every message and reaction carries an

@@ -166,7 +166,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     composer: Writable.of({}),
     places: {},
     cannotWrite: false,
-    rowFacts: {},
     messages: groupMessages,
   } as RowArg);
 

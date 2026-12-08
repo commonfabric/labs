@@ -93,6 +93,9 @@ export default pattern(() => {
   const alice = FabriChatRoomCore(
     { myProfile: aliceProfile, ...records } as RoomArg,
   );
+  const bob = FabriChatRoomCore(
+    { myProfile: bobProfile, ...records } as RoomArg,
+  );
   const rowRecords = {
     inThread: false,
     kind: "group" as const,
@@ -100,22 +103,27 @@ export default pattern(() => {
     // Stand-ins for what the room derives; a row's streams read none of it.
     places: {},
     cannotWrite: false,
-    rowFacts: {},
     ...records,
   };
+  // Each row is given what its reader's room knows of them, as a room gives
+  // its own rows, which decides whose reactions a tally marks as the
+  // reader's.
   const aliceOnFirst = FabriChatMessageRow({
     message: messages.key(0),
     myProfile: aliceProfile,
+    viewer: alice.rowViewer,
     ...rowRecords,
   } as RowArg);
   const bobOnFirst = FabriChatMessageRow({
     message: messages.key(0),
     myProfile: bobProfile,
+    viewer: bob.rowViewer,
     ...rowRecords,
   } as RowArg);
   const aliceOnSecond = FabriChatMessageRow({
     message: messages.key(1),
     myProfile: aliceProfile,
+    viewer: alice.rowViewer,
     ...rowRecords,
   } as RowArg);
 

@@ -76,7 +76,7 @@ const displayOf = (root: unknown, id: string): unknown =>
       ?.display,
   );
 
-// What the room's retitle control shows of the session's latest refusal.
+// What the room's retitle control shows of the reader's latest refusal.
 const shownRefusal = (root: unknown): string =>
   displayOf(root, "fabrichat-retitle-refusal") === "none"
     ? ""
