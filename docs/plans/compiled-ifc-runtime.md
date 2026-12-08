@@ -229,6 +229,72 @@ state is modeled as an **Entity-Component-System (ECS) relational store**:
   `(space_idx: u32, aspect_idx: u32, entity_id: u128, link_label: LabelId)`,
   preserving CFC's "carry the reference, not the bytes" invariant natively.
 
+### Storage engine changes (vs. `memory/v2`)
+
+Replacing `memory/v2`'s SQLite JSON-patch engine changes six core storage
+properties:
+
+1. **Materialized head separated from the append-only log (no patch-replay
+   reads).** Today, `head` stores only a pointer
+   `(branch, id, scope_key, seq, op_index)` — reading an entity loads the latest
+   `snapshot` row (taken every 10 revisions) and replays up to 9 JSON Patch rows
+   from `revision` through `JsonCodecEngine`, while every commit writes four
+   SQLite tables (`commit`, `revision`, `head`, periodic `snapshot`). In the
+   redesigned store, each space holds two decoupled structures:
+   - a **materialized CoW B-tree / columnar state store** where head is always
+     packed binary (zero-copy point reads in ~50–200 ns, zero patch replay, zero
+     JSON decoding); and
+   - an **append-only BLAKE3 MMR binary log** of immutable, zstd-compressible
+     segment files holding committed intents and deltas. Cold segments archive
+     to object storage or truncate cleanly while keeping MMR roots intact,
+     eliminating `compact-space` write-storm recovery.
+2. **Dual addressing and native secondary indexes (CFC Spec §17).** Structured
+   mutable rows live in Aspect tables with native secondary indexes (such as
+   `Cites.by_dst` and `Topics.by_last_activity`) so queries and DBSP operators
+   probe indexes directly instead of running `GraphQueryWalk` over JSON Schemas.
+   Large or immutable payloads (files, compiled IR/Wasm modules, policy
+   manifests, snapshots) live in a **BLAKE3 content-addressed blob store (CAS)**
+   with append-only `labelBindings[hash]` and miss-indistinguishable access
+   checks, while Aspect rows hold only the 32-byte hash and `LabelId`.
+3. **Inline 12-byte interned CFC labels.** Each space maintains three small
+   append-only interning dictionary tables (`cfc_atoms`, `cfc_clauses`,
+   `cfc_labels`), and every Aspect row (plus optional per-column overrides where
+   columns carry distinct labels) stores 12 bytes inline:
+   `declared_label: u32` (monotone ratchet at admission), `derived_label: u32`
+   (replaced on value overwrite), and `shape_label: u32` (frozen at row
+   creation; re-minted only on delete and recreate). Unlabeled rows store
+   `(0, 0, 0)`.
+4. **Disjoint-key intent commits and O(1) CoW MVCC snapshots.** Replacing
+   client-submitted OCC read-sets and `TouchedPathIndex` revision scans with
+   authoritative intent execution over disjoint keys (`(board_id, topic_id)`,
+   `(target, annot_id)`) eliminates multi-client conflict storms; explicit
+   compare-and-swap (`expected_row_version`) applies only where an intent
+   requests it. A Copy-on-Write B-tree yields O(1), lock-free MVCC read
+   snapshots at recent `seq` values — directly powering ~10 µs on-demand
+   `<TrustedSurface>` reachability verification at historical `seq` and instant
+   CoW space cloning for rehearsal (`cf space clone`) instead of copying
+   multi-gigabyte SQLite files.
+5. **Clean scope separation (`space` / `user` / `session`).** Today, `scope_key`
+   sits on every SQLite row so per-session UI writes durable head rows on every
+   page load. In the redesigned store, `space` scope lives in the space's Aspect
+   tables and MMR log; `user` scope lives in a partitioned per-user keyspace
+   prefix (or as an Aspect in the user's Home Space referencing the social space
+   entity via a 24-byte `Ref`); and `session` scope never hits durable storage
+   at all.
+6. **Delta-driven client cache (`PERF-1`).** Because storage feeds Tier-1 DBSP
+   directly with binary row deltas instead of per-session `GraphQueryWalk`
+   refreshes, clients cache materialized view tables locally (IndexedDB / OPFS /
+   SQLite-Wasm) tagged with `(view_id, last_seq, policy_epoch)`. On reconnect,
+   the client sends `(view_id, last_seq)` and receives only the binary deltas
+   since `last_seq` (or a fresh snapshot if behind the retention window).
+
+#### Embedded storage backend tradeoff
+
+| Backend Choice | Advantages | Tradeoffs |
+| --- | --- | --- |
+| **CoW B-tree (`redb` / LMDB) + binary MMR log segments + CAS blobs** *(recommended)* | Zero-copy `mmap` reads (~50–200 ns), O(1) MVCC snapshots for `<TrustedSurface>` verification and instant CoW clones, tiny pure-Rust TCB, zero SQL parse/bind overhead. | Requires a dedicated inspection CLI (analogous to `cf inspect`) rather than opening a `.sqlite` file in `sqlite3`. |
+| **SQLite (materialized binary-blob tables, no JSON patches) + MMR log** | Single-file operational familiarity and existing SQL inspection tooling; still ~100× faster than today once JSON codecs, patch replay, and schema walks are removed. | ~5–10 µs per read (SQL boundary + copy), no zero-copy `mmap`, larger C TCB inside enclaves, no O(1) CoW branching. |
+
 ### Validating ECS aspects on backlinks, membership sets, and annotations
 
 Two core collaboration patterns that arrays and single-document pieces model
