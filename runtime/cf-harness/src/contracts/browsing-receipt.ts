@@ -127,8 +127,9 @@ export interface BrowsingActionReceipt extends BrowsingReceiptBase {
 /**
  * Why a need has no outcome. Before any search: the run had released its last
  * value to the task (`count`), or the need had no basis (`no-basis`). Of the
- * search: it did not complete (`search-failed`), it had no hits and a source
- * did not answer (`source-unanswered`), the command host refused it
+ * search: it did not complete (`search-failed`), nothing was found and a
+ * source that was asked did not answer (`source-unanswered`), the command
+ * host refused it
  * (`search-refused`) or had no source to search (`no-source`), a hit carried
  * no label (`unlabeled-hit`), or a hit was not the person's alone
  * (`not-the-persons-alone`).

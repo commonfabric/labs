@@ -4162,9 +4162,14 @@ applies them in this order:
    did not complete, and `refused` when the command host refused it or had no
    source to search, when a hit has no label, and when a clause of the hits'
    joined label is neither a caveat nor one that holds the person's `User` atom.
-   A search with no hits in which a source did not answer is `failed` too, since
-   it does not show that the person has no such data. CFS, the command host,
-   searches only the person's own connector sources for a browsing run
+   A need for which nothing is found, in a search in which a source that was
+   asked did not answer, is `failed` too, whether the search had no hits or the
+   finder found nothing in them: the value may be in that source. A source did
+   not answer when its `source_status` row says it raised, ran out of time, had
+   no store to read, warned that it could not answer, or had no provider; a row
+   with a note, another warning or hits has answered, and a `skipped:` row for a
+   source left out of the search was not asked. CFS, the command host, searches
+   only the person's own connector sources for a browsing run
    (`docs/specs/agent-browsing-sessions.md`). The tool checks each hit's label
    all the same: where one is someone else's too, its clauses stay on the error,
    and the main agent that reads it can then send nothing to a site.

@@ -298,6 +298,45 @@ describe("parseNeedSchema()", () => {
       parseNeedSchema({ type: "string", maxLength: 1000, pattern: steps })
         .error,
     ).toContain("shorter");
+    // A list checks each of its items, so it states how many it holds at
+    // most, and the whole need is held to the limit.
+    const zip = { type: "string", maxLength: 5, pattern: "^\\d{5}$" };
+    expect(parseNeedSchema({ type: "array", items: zip }).error)
+      .toContain("maxItems");
+    expect(parseNeedSchema({ type: "array", items: zip, maxItems: 10 }).schema)
+      .toBeDefined();
+    expect(
+      parseNeedSchema({
+        type: "array",
+        maxItems: 1,
+        items: { type: "array", items: zip, maxItems: 200_000 },
+      }).error,
+    ).toContain("list");
+    expect(
+      parseNeedSchema({
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          a: { type: "string", maxLength: 999, pattern: steps.slice(0, 600) },
+          b: { type: "string", maxLength: 999, pattern: steps.slice(0, 600) },
+        },
+      }).error,
+    ).toContain("pattern");
+    // A list of strings with no pattern needs no count.
+    expect(
+      parseNeedSchema({
+        type: "array",
+        items: { type: "string", maxLength: 5 },
+      }).schema,
+    ).toBeDefined();
+    // A pattern too long to be worth reading is refused before it is read.
+    expect(
+      parseNeedSchema({
+        type: "string",
+        maxLength: 1,
+        pattern: "a".repeat(1001),
+      }).error,
+    ).toContain("1000 characters");
     expect(parseNeedSchema({ enum: [1, 2] }).error).toBeDefined();
     expect(parseNeedSchema({ type: "null" }).error).toBeDefined();
   });

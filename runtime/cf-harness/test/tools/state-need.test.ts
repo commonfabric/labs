@@ -98,6 +98,62 @@ const answering = (hits: unknown[]): CommandHost =>
     run: () => Response.json({ ok: true, outputs: { hits } }),
   });
 
+/**
+ * A command host answering every search with `hits` and one status row for
+ * each of `statuses`, in the shapes CFS sends: a status string, a count of
+ * hits and, for some, notes.
+ */
+const answeringWith = (
+  hits: unknown[],
+  statuses: readonly (
+    | string
+    | { status: string; notes: readonly string[] }
+  )[],
+): CommandHost =>
+  startCommandHost({
+    run: () =>
+      Response.json({
+        ok: true,
+        outputs: {
+          hits,
+          source_status: Object.fromEntries(
+            statuses.map((row, index) => [
+              `source.${index}`,
+              typeof row === "string"
+                ? { status: row, hits: 0 }
+                : { ...row, hits: 0 },
+            ]),
+          ),
+        },
+      }),
+  });
+
+/**
+ * The rows CFS sends a browsing run for a search every source it asked
+ * answered: the sources asked, and one row for each connector left out.
+ */
+const ANSWERED = [
+  "ok",
+  "note:operator_disabled",
+  "warning:filter_ignored:person_ref",
+  "skipped:filtered_out",
+  "skipped:not_searchable",
+  "skipped:scaffold",
+] as const;
+
+/** A row of a source that was asked and did not answer, in each form. */
+const UNANSWERED = [
+  "hard_error:PermissionError",
+  "timeout:15s",
+  "warning:auth_expired",
+  "warning:store_busy:locked",
+  "warning:index_unavailable",
+  "note:no_db_path",
+  { status: "ok", notes: ["no_instance_state_dir"] },
+  "skipped:provider_error:boom",
+  "skipped:no_provider",
+] as const;
+
 /** The need of "find a dentist near my office". */
 const OFFICE: StateNeedToolInput = {
   what: "the place where the person works",
@@ -415,23 +471,13 @@ describe("state_need", () => {
 
   it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
     await using empty = answering([]);
-    await using answered = startCommandHost({
-      run: () =>
-        Response.json({
-          ok: true,
-          outputs: {
-            hits: [],
-            source_status: {
-              "google.gmail": { status: "ok" },
-              "apple.imessage": { status: "warning: slow" },
-            },
-          },
-        }),
-    });
+    await using answered = answeringWith([], ANSWERED);
     await using full = answering([card()]);
+    await using fullAnswered = answeringWith([card()], ANSWERED);
     const outcomes = [
       await state(empty.url, OFFICE),
       await state(answered.url, OFFICE),
+      await state(fullAnswered.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, { found: { found: false } }),
       await state(full.url, OFFICE, {
         found: { found: true, value: "1 Main St, 94110 San Francisco" },
@@ -465,6 +511,50 @@ describe("state_need", () => {
     );
   });
 
+  it("answers failed, and not none, when nothing was found and a source that was asked did not answer", async () => {
+    for (const row of UNANSWERED) {
+      // Beside rows of sources that answered or were not asked.
+      await using hitless = answeringWith([], [...ANSWERED, row]);
+      await using full = answeringWith([card()], [...ANSWERED, row]);
+      const outcomes = [
+        await state(hitless.url, OFFICE),
+        // The value may be in the source that did not answer.
+        await state(full.url, OFFICE, { found: { found: false } }),
+      ];
+
+      for (const { output } of outcomes) {
+        expect([row, output]).toEqual([row, {
+          outputId: expect.any(String),
+          message: expect.any(String),
+          status: "error",
+          code: "failed",
+          cfc: {
+            observedLabel: {
+              confidentiality: [{
+                anyOf: [
+                  OWNER,
+                  browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
+                ],
+              }],
+              integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
+            },
+          },
+        }]);
+        expect(receipts.at(-1)).toMatchObject({
+          type: "need",
+          outcome: "failed",
+          reason: "source-unanswered",
+        });
+      }
+    }
+    // What the finder found is released all the same.
+    await using full = answeringWith([card()], [...ANSWERED, UNANSWERED[0]]);
+    const found = await state(full.url, OFFICE, {
+      found: { found: true, value: "94110" },
+    });
+    expect(found.output).toMatchObject({ status: "released" });
+  });
+
   it("answers with an error, and no outcome, for a search that did not complete, that the command host refused, or that had no source, and records which", async () => {
     await using failing = startCommandHost({
       run: () => new Response("down", { status: 500 }),
@@ -478,27 +568,11 @@ describe("state_need", () => {
     await using hitless = startCommandHost({
       run: () => Response.json({ ok: true, outputs: {} }),
     });
-    // No hits, and one of the sources searched did not answer: nothing says
-    // the person has no such data.
-    await using partial = startCommandHost({
-      run: () =>
-        Response.json({
-          ok: true,
-          outputs: {
-            hits: [],
-            source_status: {
-              "google.gmail": { status: "ok" },
-              "apple.imessage": { status: "error" },
-            },
-          },
-        }),
-    });
     const expected = [
       [failing, "failed", "search-failed"],
       [refusing, "refused", "search-refused"],
       [sourceless, "refused", "no-source"],
       [hitless, "refused", "search-refused"],
-      [partial, "failed", "source-unanswered"],
     ] as const;
 
     for (const [commandHost, code, reason] of expected) {

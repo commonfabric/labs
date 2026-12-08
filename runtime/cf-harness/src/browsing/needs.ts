@@ -128,12 +128,15 @@ export const STATED_NEED = "stated-need";
 export const MAX_TASK_RELEASES = 8;
 
 /**
- * What checking one string against one pattern may cost, as the pattern's
- * steps times the string's longest length. A model writes both, and the check
- * runs in the harness's own process, so a schema that asks for more is refused
- * when the need is stated.
+ * What checking one value against a need's patterns may cost: each patterned
+ * string's steps times its longest length, over every string the schema
+ * admits. A model writes the schema, and the check runs in the harness's own
+ * process, so a schema that asks for more is refused when the need is stated.
  */
 export const MAX_PATTERN_WORK = 1_000_000;
+
+/** The longest pattern code reads. */
+export const MAX_PATTERN_LENGTH = 1000;
 
 /**
  * The evidence that a value is at a need's level (CFC §13.13.19.13, BD32):
@@ -345,6 +348,11 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
         if (typeof input.pattern !== "string") {
           return { error: "a pattern is a string" };
         }
+        if (input.pattern.length > MAX_PATTERN_LENGTH) {
+          return {
+            error: `a pattern is at most ${MAX_PATTERN_LENGTH} characters`,
+          };
+        }
         const read = parseNeedPattern(input.pattern);
         if (read.error !== undefined) return { error: read.error };
         if (read.pattern.steps * (maxLength.value + 1) > MAX_PATTERN_WORK) {
@@ -399,6 +407,18 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
         entries.push([name, property.schema]);
       }
       const parsed = Object.fromEntries(entries);
+      if (
+        entries.reduce(
+          (work, [, property]) => work + patternWork(property),
+          0,
+        ) >
+          MAX_PATTERN_WORK
+      ) {
+        return {
+          error:
+            "the properties' strings are together too long for their patterns: state shorter patterns or smaller maxLengths",
+        };
+      }
       return refuse(
         ["type", "properties", "required", "additionalProperties"],
       ) ?? {
@@ -418,6 +438,20 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
       const maxItems = bound("maxItems", true);
       const error = minItems.error ?? maxItems.error;
       if (error !== undefined) return { error };
+      const each = patternWork(items.schema);
+      if (each > 0 && maxItems.value === undefined) {
+        return {
+          error: "a list whose strings have a pattern states a maxItems",
+        };
+      }
+      if (each * (maxItems.value ?? 0) > MAX_PATTERN_WORK) {
+        return {
+          error:
+            `a list whose items are checked against these patterns holds at most ${
+              Math.floor(MAX_PATTERN_WORK / each)
+            } items: state a smaller maxItems`,
+        };
+      }
       return refuse(["type", "items", "minItems", "maxItems"]) ?? {
         schema: {
           type: "array",
@@ -432,6 +466,28 @@ export const parseNeedSchema = (input: unknown): NeedSchemaParse => {
         error:
           "a schema's type is boolean, number, integer, string, object or array, or it gives an enum",
       };
+  }
+};
+
+/**
+ * Helper for {@link parseNeedSchema}, which gives what checking one value of
+ * `schema` against its patterns costs at most: each patterned string's steps
+ * times its longest length, summed over an object's properties and multiplied
+ * by a list's most items.
+ */
+const patternWork = (schema: NeedSchema): number => {
+  switch (schema.type) {
+    case "string":
+      return (schema.pattern?.steps ?? 0) * (schema.maxLength + 1);
+    case "object":
+      return Object.values(schema.properties).reduce(
+        (work, property) => work + patternWork(property),
+        0,
+      );
+    case "array":
+      return patternWork(schema.items) * (schema.maxItems ?? 0);
+    default:
+      return 0;
   }
 };
 

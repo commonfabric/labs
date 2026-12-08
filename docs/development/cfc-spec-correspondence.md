@@ -693,7 +693,9 @@ the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 the section names holds, and read the need's own schema again to do so, so each
 is fail-closed at the strict default. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
-`need-pattern.ts` in time linear in the string. Two parts are stricter than the
+`need-pattern.ts` in time linear in the string, and a schema whose patterns
+would cost more than a fixed amount of work to check is refused when the need is
+stated. Two parts are stricter than the
 section. `needBasisOf()` gives no basis to a context that holds any caveat,
 where the section exempts the caveats of text that R-prompt covers; such a need
 goes to the consent checker. Both release functions refuse a need that gives

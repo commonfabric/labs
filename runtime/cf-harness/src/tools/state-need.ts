@@ -53,11 +53,7 @@ import {
   releasedToSiteAtom,
 } from "../cfc-browsing.ts";
 import { runLoomCommand } from "../loom-commands.ts";
-import {
-  LOOM_SEARCH_COMMAND,
-  NO_SOURCE_CODE,
-  sourceAnswered,
-} from "./loom-search-released.ts";
+import { LOOM_SEARCH_COMMAND, NO_SOURCE_CODE } from "./loom-search-released.ts";
 import type {
   BrowsingNeedReason,
   BrowsingNeedReceipt,
@@ -254,21 +250,20 @@ export const stateNeedTool: HarnessToolDefinition<
     // Whether a value was released is a fact about the person's data, which
     // the rule that releases the value releases too. Where a searched clause
     // is not the person's to add to, the outcome keeps it, and goes nowhere.
-    const none = (
-      searched: readonly CfcConfClause[] = [],
-    ): StateNeedToolOutput => {
+    const outcomeLabel = (
+      searched: readonly CfcConfClause[],
+    ): CfcConfClause[] => {
       const whole: CfcConfClause[] = [cfcAtom.user(person)];
       join(whole, searched);
-      return {
-        outputId,
-        status: "none",
-        cfc: {
-          observedLabel: browsingInertLabel(
-            personRelease(whole, person, alternative) ?? whole,
-          ),
-        },
-      };
+      return personRelease(whole, person, alternative) ?? whole;
     };
+    const none = (
+      searched: readonly CfcConfClause[] = [],
+    ): StateNeedToolOutput => ({
+      outputId,
+      status: "none",
+      cfc: { observedLabel: browsingInertLabel(outcomeLabel(searched)) },
+    });
     const answer = await runLoomCommand(config, {
       command: LOOM_SEARCH_COMMAND,
       args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
@@ -329,13 +324,13 @@ export const stateNeedTool: HarnessToolDefinition<
       hits.push(read.shown);
       join(searched, read.confidentiality);
     }
+    // Nothing found in a search in which a source that was asked did not
+    // answer does not say the person has no such data: the value may be in
+    // that source.
+    const unanswered = isObjectNotArray(outputs.source_status) &&
+      Object.values(outputs.source_status).some(sourceDidNotAnswer);
     if (hits.length === 0) {
-      // No hits from a search in which a source did not answer does not say
-      // the person has no such data.
-      const statuses = isObjectNotArray(outputs.source_status)
-        ? Object.values(outputs.source_status)
-        : [];
-      if (!statuses.every(sourceAnswered)) {
+      if (unanswered) {
         return unsearched(
           "failed",
           "source-unanswered",
@@ -371,6 +366,14 @@ export const stateNeedTool: HarnessToolDefinition<
       ? { value: finder.value.value }
       : undefined;
     if (candidate === undefined) {
+      if (unanswered) {
+        await record("failed", { reason: "source-unanswered" });
+        return fail(
+          "failed",
+          "a source did not answer the search",
+          outcomeLabel(derived),
+        );
+      }
       await record("none");
       return none(derived);
     }
@@ -442,6 +445,63 @@ export const stateNeedTool: HarnessToolDefinition<
       },
     };
   },
+};
+
+/**
+ * The reasons with which CFS's search says a source's store is not there to
+ * read, as a note on its row or after `note:` in its status, and the
+ * `warning:` reasons with which it says a source could not answer. CFS keeps
+ * the same sets to tell a search that ran from one that did not
+ * (`search_reachability.py` there). A reason that is in neither reads as an
+ * answer, so a reason CFS adds later leaves `none` where `failed` is due and
+ * refuses nothing.
+ */
+const ABSENT_STORE = new Set([
+  "no_instance_state_dir",
+  "no_db_path",
+  "no_file_cabinet",
+  "no_channel",
+  "no_configured_connection",
+]);
+const NO_ANSWER_WARNINGS = new Set([
+  "auth_expired",
+  "store_busy",
+  "timeout",
+  "collection_mismatch",
+  "index_unavailable",
+]);
+
+/**
+ * Helper for {@link stateNeedTool}, which says whether a `source_status` row
+ * is of a source that was asked and gave no answer: it raised
+ * (`hard_error:`), ran out of time (`timeout:`), had no store to read, warned
+ * that it could not answer, or was asked and had no provider that could run
+ * (`skipped:no_provider`, `skipped:provider_error:`). A row with hits has
+ * answered whatever its status, since a connector's row carries the worst
+ * status of its collections. `ok`, `note:` and the other `warning:` rows are
+ * answers, and the other `skipped:` rows are of sources that were not asked.
+ */
+const sourceDidNotAnswer = (row: unknown): boolean => {
+  if (!isObjectNotArray(row) || typeof row.status !== "string") return false;
+  if (typeof row.hits === "number" && row.hits > 0) return false;
+  const { status } = row;
+  const colon = status.indexOf(":");
+  const reason = colon < 0 ? "" : status.slice(colon + 1);
+  if (
+    ABSENT_STORE.has(reason) ||
+    (Array.isArray(row.notes) &&
+      row.notes.some((note) =>
+        typeof note === "string" && ABSENT_STORE.has(note)
+      ))
+  ) {
+    return true;
+  }
+  if (status.startsWith("warning:")) {
+    return NO_ANSWER_WARNINGS.has(reason.split(":", 1)[0]);
+  }
+  return status.startsWith("hard_error:") || status.startsWith("timeout:") ||
+    status === "skipped:no_provider" ||
+    status.startsWith("skipped:provider_error");
 };
 
 /**
