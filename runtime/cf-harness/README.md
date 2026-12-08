@@ -4137,7 +4137,10 @@ of a locked-down session. The rules are in `src/browsing/needs.ts`, and the tool
 1. **The schema.** Code accepts a schema only from the forms it can check: a
    boolean, a number with bounds, a date, an enumeration of strings, a string
    with a maximum length, and objects and arrays of those in which every
-   property and item is named. It refuses any other keyword by name.
+   property and item is named. It refuses any other keyword by name. A string's
+   `pattern` is a sequence of characters, classes and counts, with no group or
+   alternative, so that code checks it without backtracking
+   (`src/browsing/need-pattern.ts`).
 2. **A basis, for a need to the task.** The need is `uninfluenced` when the
    label of the main agent's context holds no caveat. Otherwise the consent
    checker is asked whether the person's request covers the need, and its `true`
@@ -4167,9 +4170,7 @@ step refused. Of a released value, the main agent reads the closed forms
 as an opaque value reference. A value released to the task may be quoted to a
 research agent through `ask_agent`'s `values`, and entered on a locked-down
 session with `browser_act`; one released to a site is entered only on that site.
-Each need leaves a `need` receipt with the need and its outcome. A need's
-`pattern` is a regular expression the model wrote; a slow one delays only the
-run that stated it.
+Each need leaves a `need` receipt with the need and its outcome.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

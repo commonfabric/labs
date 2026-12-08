@@ -311,7 +311,6 @@ export const stateNeedTool: HarnessToolDefinition<
     const released = site === null
       ? releaseNeedToTask({
         need,
-        schema,
         value,
         generalized,
         confidentiality: derived,
@@ -322,7 +321,6 @@ export const stateNeedTool: HarnessToolDefinition<
       })
       : releaseNeedToSite({
         need,
-        schema,
         value,
         generalized,
         confidentiality: derived,
