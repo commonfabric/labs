@@ -623,6 +623,180 @@ the viewer's clearance):
 
 ---
 
+## Design principles: security, privacy, and emergent composition
+
+The six pillars above are not independent optimizations. They are consequences
+of trying to satisfy two demanding goals simultaneously — **strict data-attached
+information flow control** and **emergent composition without a priori
+coordination** (independent agents writing patterns at different times that
+combine seamlessly over real data). Eight design principles govern every
+substrate decision:
+
+1. **Entities are identity anchors; Aspects are decentralized, uncoordinated
+   facts.** No single "owner schema" freezes what facts may attach to an
+   entity. Any pattern can attach a new Aspect (`TriageAnnotation`, `InBoard`,
+   `Cites`, `Bookmark`) to an existing `EntityId` — in the same space or in a
+   different space — without modifying the original creator's Aspect or needing
+   write authority on it. Separating facts into independent Aspects also gives
+   CFC natural taint and authority isolation: an AI agent's `prompt-influence`
+   annotation never contaminates or requires write access to a connector's
+   `ConnectorObserved` record.
+2. **Independent statements over mutable containers.** Prefer membership and
+   relation rows (`InSet(set_id, member_id)`, `Cites(src, dst)`) over mutating
+   a parent's array. Third parties can organize, tag, link, and backlink
+   entities they do not own, with per-statement authorship, per-edge CFC labels
+   (including existence confidentiality on private links and backlinks), and
+   zero multi-writer contention.
+3. **Narrow structural traits and retroactive adapters, not closed
+   hierarchies.** Patterns interoperate through small, open structural Traits
+   (`Mentionable`, `Timestamped`, `EntityBadge`) rather than agreeing on
+   monolithic schemas upfront. Even when Pattern A creates
+   `CalendarEvent { summary, start_ms }` without knowing `TimelineItem` exists,
+   a later pattern can publish a pure **Adapter View** projecting
+   `CalendarEvent` into `TimelineItem` while preserving exact per-field CFC
+   labels and never touching Pattern A.
+4. **Carry the reference, never launder the bytes.** Cross-pattern and
+   cross-space composition passes 24-byte typed `Ref` handles rather than
+   copying extracted payloads. References preserve live target integrity,
+   dynamic ACL revocation, and cross-space provenance — and let a pattern with
+   zero clearance to read target bytes still organize, route, and hand off
+   `Opaque<Ref>` handles safely.
+5. **Field-level label separation across composition boundaries.** Combining
+   multiple Aspects in a view (`from e: Email with triage?: TriageAnnotation`)
+   keeps each output column's `LabelId` distinct instead of smearing one
+   Aspect's taint across the whole joined record. Without per-field separation,
+   rich multi-pattern compositions quickly accumulate so many restrictive
+   clauses that nothing useful can act or release.
+6. **Least privilege derived from structure, never granted by author
+   reputation.** A pattern accesses only the exact Aspects, columns, and
+   actions its verified IR statically references, filtered by the acting
+   viewer's clearance. There is no first-party bypass, no author allow-list,
+   and no ambient authority — code generated thirty seconds ago composes on the
+   exact same footing as a system pattern.
+7. **Evidence-gated, fail-closed, auditable boundaries.** Every relaxation of a
+   policy (exchange rules, revocable grants, `<TrustedSurface>` user consent)
+   consumes runtime-minted or cryptographically verified evidence, commits
+   atomically with any single-use receipt, and fails closed on missing policy,
+   unsynced ACL, or fuel exhaustion — never leaking existence through error
+   shape or timing.
+8. **Shared substrate, personal lens.** Social-space state stays plural and
+   unencumbered, while personal annotations, private reading lists, user-scoped
+   trust closures (`Concept(uri)`), and local UI preferences live in a user's
+   own space/scope and join at view time.
+
+---
+
+## Schema evolution and migration
+
+Moving from untyped JSON documents to compiled binary Aspect tables, static IFC,
+and an append-only verifiable log raises a central durability question: how do
+populated spaces evolve over months and years without downtime, breaking live
+compositions, or laundering CFC labels?
+
+### 1. Versionless, descriptor-indexed binary layouts
+
+Following [DEVELOPMENT.md](../development/DEVELOPMENT.md) (design formats and
+protocols without version numbers), Aspect binary layouts never rely on fragile
+global struct version numbers (`v1`/`v2`) or blind positional offsets across
+upgrades:
+
+- Every field in an Aspect carries a **permanent numeric Field ID (`u16`)**
+  (never reused after retirement), recorded in an immutable **Aspect Field
+  Descriptor** addressed by its BLAKE3 CID in the space's schema registry.
+- Stored rows carry a tiny `descriptor_id: u32` + presence bitmask + packed
+  field slots. The runtime specializes an inline offset table per
+  `(descriptor_id, reader_view_id)` pair, so field loads stay ~2 ns even when a
+  single Aspect table holds rows written under several historical descriptors.
+- **Routine changes cost zero data rewrites (`O(1)` metadata update):**
+  - *Add an optional or defaulted field:* old rows have bit `k = 0` and read
+    `None` or the declared default immediately.
+  - *Rename a field:* pure metadata alias over the same `field_id`; zero
+    migration and zero reader breakage.
+  - *Deprecate/retire a field:* stop writing it and permanently tombstone its
+    `field_id`; historical bytes remain readable until an optional compaction
+    pass drops retired columns.
+
+### 2. Decoupled aspects and verbs (solving the verb-evolution trap)
+
+As [verb-evolution.md](verb-evolution.md) documents, coupling verbs into a
+piece's stored argument/result JSON Schema causes ordinary changes (such as
+adding a verb to `Note`) to break unrelated holders (`Board`), while leaving
+verb outputs completely unchecked.
+
+Under ECS Aspects and compiled `Fabric-TS`:
+- **Aspects hold data; Actions (verbs) are separate declarations.** Adding a
+  new `action` over `Note` leaves `Note`'s stored Aspect schema untouched, so
+  holders never break.
+- **Full bidirectional contract checking at upgrade time (<10 ms):**
+  - *Aspect schemas:* may add optional/defaulted fields and secondary indexes;
+    may not drop or incompatibly retype fields relied upon by active baselines.
+  - *Actions (verbs):* inputs are contravariant (may add optional/defaulted
+    parameters or relax required to optional); declared outputs are covariant
+    (may add fields, never remove or narrow promised fields — closing the
+    unchecked-output gap).
+  - *Views:* declare only the narrow columns they actually read (row
+    polymorphism), so adding columns or companion Aspects to an entity never
+    breaks existing readers.
+
+### 3. CFC label evolution under monotonicity
+
+Schema upgrades interact directly with the monotone declared-label ratchet
+(`cfc/08-12-store-label-monotonicity.md`):
+
+- **Tightening a column's declared label** (adding confidentiality clauses,
+  shrinking `anyOf` alternatives, raising a `requiredIntegrity` floor) is
+  admitted automatically and takes effect monotonically on subsequent reads and
+  writes.
+- **Loosening a column's declared label** (dropping a clause, widening an
+  audience, lowering an integrity floor) is **refused at upgrade admission**.
+  Relaxation happens only through explicit CFC release routes (exchange rules,
+  revocable grants, or intent-gated declassification events committed to the
+  verifiable log).
+- **Update-added owner-scoped fields**
+  ([piece-creator-owns-update-added-fields.md](piece-creator-owns-update-added-fields.md))
+  bind to the entity's runtime-recorded creator principal rather than to the
+  first writer after upgrade.
+- **Write-authority upgrades (`writeAuthorizedBy`, CFC §8.15):** Changing an
+  action's IR changes its `module_ir_cid`, which intentionally does **not**
+  auto-inherit prior write authority; authority transfers only via explicit
+  policy/delegation update or reviewed-module endorsement.
+
+### 4. Three classes of migration and instant CoW rehearsal
+
+1. **Class 1 — Additive, defaulted, renamed, and newly indexed changes (~90% of
+   evolutions):** Zero-copy via Field ID descriptors. New secondary indexes
+   build asynchronously from a CoW MVCC snapshot and catch up from the delta
+   log before cutting over live.
+2. **Class 2 — Structural or type-changing migrations (e.g., splitting a field,
+   changing a union representation, factoring fields across Aspects):**
+   - *Prefer Dual-Aspect + Adapter View first:* introduce a new Aspect or new
+     `field_id`s alongside a pure Adapter View projecting old rows into the new
+     shape, so old and new patterns coexist without destructive rewrites.
+   - *CFC-preserving verifiable backfill (when rewriting stored bytes):* run a
+     pure, deterministic migration `action` in batched commits inside the
+     verified Wasm sandbox. Every rewritten row flows through the normal CFC
+     engine and MMR log — propagating confidentiality mechanically, preserving
+     `shape_label`, and dropping `value-bound` integrity unless the migration
+     is explicitly endorsed.
+3. **Class 3 — Instant upgrade rehearsal via O(1) CoW space clones:** Because
+   the CoW B-tree clones a populated space in milliseconds rather than copying
+   multi-gigabyte SQLite files, rehearsal against real data
+   ([space-clone-rehearsal.md](../development/space-clone-rehearsal.md)) can
+   run automatically before every live upgrade — verifying contract
+   compatibility, CFC monotonicity, DBSP view convergence, and memory budgets
+   on a writable clone first.
+
+### 5. Long-term verifiable log durability across compiler upgrades
+
+Every MMR log entry pins its `module_ir_cid`, `policy_snapshot_cid`, and the
+immutable **Aspect Field Descriptor CIDs** used by its binary deltas. Because
+the Typed IFC-SSA IR and field descriptors are minimal, self-describing, and
+additive, a future runtime node can deterministically decode, verify, and
+replay historical commits from genesis without maintaining legacy TypeScript
+compiler versions or multi-stage AST pipelines.
+
+---
+
 ## Projected performance budget
 
 | Metric / Benchmark | Current (Measured) | Target | Improvement | Primary Enabler |
@@ -678,8 +852,10 @@ This proposal can be de-risked incrementally before committing the full product:
   entity in Space B whose ACL or existence label mutates.
 - **IR format and formal correspondence:** Decide whether the Layer-1/2 Rust
   evaluator is extracted from or differential-tested against the Lean model in
-  `commonfabric/specs` under `cfc/formal/`, and pin the Typed IFC-SSA IR wire
-  format without version numbers (additive self-describing descriptors).
-- **Schema evolution on ECS aspects:** Define declarative, verifiable column
-  migrations and contract-baseline compatibility checks analogous to
-  `deno task pattern-compat`.
+  `commonfabric/specs` under `cfc/formal/`, and pin the Typed IFC-SSA IR and
+  Aspect Field Descriptor wire formats (additive, versionless self-describing
+  descriptors).
+- **Adapter View discovery and conflict rules:** Specify how multiple third-party
+  Adapter Views implementing the same Trait over an entity compose (union vs.
+  explicit preference) without introducing nondeterministic ordering or covert
+  existence leaks.
