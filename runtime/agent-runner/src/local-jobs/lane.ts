@@ -348,8 +348,7 @@ const fabricReadOf = async (
 /**
  * The spec a job runs as: its request's task, framing and schema, under its
  * profile narrowed to what the request asked for. The task binds as the
- * profile's role, never as anything the request says. Screen context and
- * other plain values the caller sends ride in the system prompt as data. A
+ * profile's role, never as anything the request says. A
  * profile narrowed to a browser host adds the tool and the subagent profile
  * the browser runs under, for this job alone. A profile's fabric session is
  * read-capped at the ceiling the host grants its identity in its space, as
@@ -363,7 +362,8 @@ const fabricReadOf = async (
  * the harness artifact root recorded in its predecessor's `report.runRef`.
  *
  * When the caller supplies `quotedContext`, that snapshot goes in a user
- * message before the task. The runner still uses `context` for job metadata.
+ * message before the task and `context` serves as job metadata. Callers
+ * omitting `quotedContext` keep the legacy `context` system-prompt framing.
  *
  * @throws Error when the profile's identity key cannot be read.
  * @throws Error when a follow-up's predecessor has no recorded `runRef`.

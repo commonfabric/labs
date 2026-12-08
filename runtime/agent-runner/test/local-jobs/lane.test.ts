@@ -280,16 +280,16 @@ describe("local-jobs/lane", () => {
           role: "user",
           content: [{ type: "input_text", text }],
         });
-        expect(body.input.slice(-2)).toEqual([
-          userMessage(
-            JSON.stringify({
-              quotedContext: marker === "No snapshot" ? {} : quotedContext,
-            }),
-          ),
-          userMessage(words),
-        ]);
-        expect(JSON.stringify([body.instructions, ...body.input.slice(0, -2)]))
-          .not.toContain(marker);
+        expect(body.input.at(-1)).toEqual(userMessage(words));
+        const snapshot = userMessage(JSON.stringify({
+          quotedContext: marker === "No snapshot" ? {} : quotedContext,
+        }));
+        const beforeTask = body.input.slice(0, -1);
+        expect(beforeTask).toContainEqual(snapshot);
+        expect(JSON.stringify(body.instructions)).not.toContain(marker);
+        expect(bodies.at(-1)!.split(marker)).toHaveLength(
+          marker === "No snapshot" ? 1 : 2,
+        );
         expect(bodies.at(-1)).not.toContain("private routing metadata");
         if (marker === "No snapshot") {
           expect(bodies.at(-1)).not.toContain("Second snapshot");
@@ -651,6 +651,7 @@ describe("local-jobs/lane", () => {
             previous: "Their last answer.",
             wants: ["want-1"],
           },
+          quotedContext: { document: "Private open document." },
           imageAttachments: [image],
           inputs: { Panel: "of:fid1:panel" },
         },

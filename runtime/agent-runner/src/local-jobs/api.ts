@@ -18,7 +18,9 @@
  *   `interactive` is a boolean: these jobs are ordered first and may use
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message
- *   immediately before the task. When present, `context` is job metadata.
+ *   before the task. Harness guidance may follow the snapshot. When present,
+ *   `context` is job metadata. Jobs that browse in sessions exclude both
+ *   fields from their model input.
  *   A follow-up replaces that snapshot, clearing it if the field is omitted.
  *   `hostMounts` selects profile mounts by `{name, mode?}`; `mode` is
  *   `readonly` or `writable` and may only lower the profile's access.
