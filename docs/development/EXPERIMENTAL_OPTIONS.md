@@ -1269,10 +1269,10 @@ holds the measurements and the conditions for revisiting.
 - **Added by.** Bernhard Seefeld, 2026-12-08.
 - **Purpose.** When on, the envelope persist path stores version-3 envelopes
   where it would store version 2. The label map of a version-3 envelope is a
-  table that holds each label and each path prefix once, and each entry as a
-  row of three members that names one of each
+  tree that holds each label once, under a name its content gives it, and
+  each entry as a row in nested records that follow the entries' paths
   ([`docs/specs/cfc-stored-envelope.md`](../specs/cfc-stored-envelope.md),
-  "The table form"). A version-3 envelope resolves to the entries its
+  "The tree form"). A version-3 envelope resolves to the entries its
   version-2 spelling holds, in the same order, so no label, no read and no
   CFC decision differs; what differs is the bytes a document's envelope takes
   in the store and in each of its revisions. With the flag on, a stored

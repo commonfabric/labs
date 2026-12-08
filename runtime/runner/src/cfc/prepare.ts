@@ -89,9 +89,10 @@ import {
   lookupSchemaDocument,
   registerSchemaDocument,
 } from "../schema-registry.ts";
-import { storedLabelMapEntries, storedLabelTable } from "./label-documents.ts";
+import { storedLabelMapEntries, storedLabelTree } from "./label-documents.ts";
 import {
   readStoredCfcMetadata,
+  readStoredTreeLabels,
   StoredCfcMetadataError,
   type StoredCfcTarget,
 } from "./metadata.ts";
@@ -16669,7 +16670,13 @@ export const writeStoredCfcEnvelope = (
     storedEnvelope = {
       version: 3,
       schemaHash: metadata.schemaHash,
-      labelMap: storedLabelTable(storedEntries, stage),
+      // Read as the persist read the envelope it derived these labels
+      // against, so the names kept are the ones that envelope holds.
+      labelMap: storedLabelTree(
+        storedEntries,
+        stage,
+        readStoredTreeLabels(tx, target, { meta: INTERNAL_VERIFIER_META }),
+      ),
       ...stampPlacement,
     };
   } else {

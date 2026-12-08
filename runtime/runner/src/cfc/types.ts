@@ -1,7 +1,7 @@
 import type { FabricValue } from "@commonfabric/api";
 import type { CfcModulePolicyRefAtom } from "@commonfabric/api/cfc";
 import type { MemorySpace } from "@commonfabric/memory/interface";
-import type { StoredCfcLabelTable } from "@commonfabric/memory/v2/cfc-label-table";
+import type { StoredCfcLabelTree } from "@commonfabric/memory/v2/cfc-label-tree";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 import type { Immutable } from "@commonfabric/js-values/types";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
@@ -417,7 +417,7 @@ export type LabelMapEntry = {
  * first. Version 1 holds every label inline; version 2 may hold a label as
  * a reference to a content-addressed label document
  * (`docs/specs/content-addressed-cfc-labels.md`); version 3 holds its label
- * map as a table of labels, paths and rows
+ * map as a tree: each label once, under a name, and a row for each entry
  * (`docs/specs/cfc-stored-envelope.md`). A value outside this union is an
  * envelope the build cannot interpret, and every reader fails closed on it
  * rather than treating the document as unlabeled.
@@ -445,7 +445,7 @@ export type StoredLabelMapEntry = Omit<LabelMapEntry, "label"> & {
  * A CFC envelope as it is stored at a document's reserved `cfc` member,
  * discriminated by version: version 1 holds every label inline, and a
  * reference in one is a spelling it does not define; version 2 may hold a
- * label by reference; version 3 holds the same entries as a table, each
+ * label by reference; version 3 holds the same entries as a tree, each
  * label once, inline or by reference. Readers resolve any of them to a
  * {@link CfcMetadata} — every label inline, in a list of entries — before
  * any consumer walks it; the stored spelling is visible only to the persist
@@ -467,10 +467,7 @@ export type StoredCfcMetadata =
   | {
     version: 3;
     schemaHash: string;
-    labelMap: StoredCfcLabelTable<
-      Pick<LabelMapEntry, "origin" | "observes">,
-      IFCLabel | CfcLabelReference
-    >;
+    labelMap: StoredCfcLabelTree<IFCLabel | CfcLabelReference>;
     stampPlacement?: CfcStampPlacement;
   };
 
@@ -1129,7 +1126,7 @@ export const DEFAULT_CFC_CONTENT_ADDRESSED_LABELS: CfcContentAddressedLabels =
 
 /**
  * Whether the envelope persist path stores version-3 envelopes, whose label
- * map is a table (`docs/specs/cfc-stored-envelope.md`, "The table form"),
+ * map is a tree (`docs/specs/cfc-stored-envelope.md`, "The tree form"),
  * where it would store version 2 (the `cfcLabelTableEnvelopes` experimental
  * flag). It has no effect on a transaction that stores version 1. Reading
  * resolves every version to the same entries.

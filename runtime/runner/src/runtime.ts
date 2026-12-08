@@ -509,9 +509,9 @@ export interface ExperimentalOptions {
   cfcPatternReclassification?: boolean | undefined;
 
   /**
-   * Store a document's CFC envelope in version 3, whose label map is a table
+   * Store a document's CFC envelope in version 3, whose label map is a tree
    * holding each label and each path prefix once
-   * (`docs/specs/cfc-stored-envelope.md`, "The table form"), wherever the
+   * (`docs/specs/cfc-stored-envelope.md`, "The tree form"), wherever the
    * persist path would store version 2. A stored envelope of an earlier
    * version is rewritten in version 3 on its document's next persist.
    * Defaults to off; off, the persist path writes versions 1 and 2 and

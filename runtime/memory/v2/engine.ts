@@ -20,6 +20,7 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   isObjectNotArray,
   isObjectOrArray,
+  isPlainObject,
 } from "@commonfabric/js-values/types";
 import { getLogger } from "@commonfabric/logger";
 import {
@@ -43,7 +44,8 @@ import {
 import { broaderCellScopes } from "./cfc-scoped-instance-labels.ts";
 import {
   isCfcLabelDocumentContent,
-  storedCfcLabelTableDefect,
+  reboundCfcLabelName,
+  storedCfcLabelTreeDefect,
 } from "./cfc-stored-envelope.ts";
 import {
   admitsDroppedDeclaredPaths,
@@ -8200,7 +8202,7 @@ const applyCommitTransaction = (
   // closure of its own. Those hashes collect into `requiredLabelDocs`,
   // declared above the schema-reference collector so the two stay one
   // scan. A version-3 envelope holds each label once, in the `labels` of
-  // its table, so its references are read from there, a slot no row names
+  // its tree, so its references are read from there, a label no row names
   // included.
   const collectCfcLabelRef = (label: unknown): void => {
     if (!isObjectOrArray(label)) return;
@@ -8225,7 +8227,9 @@ const applyCommitTransaction = (
     }).labelMap;
     if ((metadata as { version?: unknown }).version === 3) {
       const labels = labelMap?.labels;
-      if (Array.isArray(labels)) labels.forEach(collectCfcLabelRef);
+      if (isPlainObject(labels)) {
+        Object.values(labels).forEach(collectCfcLabelRef);
+      }
       return;
     }
     const entries = labelMap?.entries;
@@ -8250,14 +8254,15 @@ const applyCommitTransaction = (
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { labelMap?: unknown } | null | undefined)?.labelMap;
   };
-  // A version-3 envelope holds its label map as a table, whose rows name
-  // its labels and paths by index into the document's own `labels` and
-  // `paths`. Those numbers resolve within the document or not at all, so
-  // the rule for one is that every row resolves and every label slot holds
-  // a label: a table that fails it is one no reader can produce labels
-  // from, and the check that would find a dictionary reference in a label
-  // slot is the same one. A write that leaves a version-3 envelope's label
-  // map exactly as stored is admitted here too.
+  // A version-3 envelope holds its label map as a tree, whose rows name
+  // their labels by the names the document's own `labels` holds them
+  // under. A name resolves within the document or not at all, so the rule
+  // for one is that every row names labels the tree holds, that each of
+  // those is a label, and that its name is a start of its content hash: a
+  // tree that fails it is one no reader can produce labels from, and the
+  // check that would find a dictionary reference where a label belongs is
+  // the same one. A write that leaves a version-3 envelope's label map
+  // exactly as stored is admitted here too.
   const envelopeVersionOf = (document: unknown): unknown => {
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { version?: unknown } | null | undefined)?.version;
@@ -8269,14 +8274,15 @@ const applyCommitTransaction = (
   ): void => {
     if (envelopeVersionOf(document) === 3) {
       const labelMap = labelMapOf(document);
-      if (storedCfcLabelTableDefect(labelMap) === undefined) return;
+      const defect = storedCfcLabelTreeDefect(labelMap);
+      if (defect === undefined) return;
       const prior = stored();
       if (
         envelopeVersionOf(prior) !== 3 ||
         !valueEqual(labelMap as FabricValue, labelMapOf(prior) as FabricValue)
       ) {
         throw new ProtocolError(
-          `memory v2 commit writes document ${id} with a version-3 CFC label map that does not resolve within the document`,
+          `memory v2 commit writes document ${id} with a version-3 CFC label map no reader can produce labels from (${defect})`,
         );
       }
       return;
@@ -9048,6 +9054,15 @@ const applyCommitTransaction = (
       storedCfc === undefined ||
       valueEqual(storedCfc as FabricValue, write.cfc as FabricValue)
     ) continue;
+    // A row of a version-3 label map holds the name of its label and
+    // nothing else of it, so a name the stored map holds has to go on
+    // holding the same label for as long as the map holds the name.
+    const rebound = reboundCfcLabelName(storedCfc, write.cfc);
+    if (rebound !== undefined) {
+      throw new ProtocolError(
+        `memory v2 commit changes which label the name \`${rebound}\` stands for in the CFC label map of document ${write.operation.id}`,
+      );
+    }
     const dropped = droppedDeclaredPaths(storedCfc, write.cfc, storedLabel);
     const releases = normalizeScope(
         write.operation.scope as CellScope | undefined,

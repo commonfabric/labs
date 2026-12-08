@@ -1438,11 +1438,11 @@ integer index into the corresponding table. Each table is selected independently
 when it saves bytes. Canonical content hashes deduplicate equal labels and paths
 internally; the wire carries only indices and one copy of each selected value.
 
-A version-3 envelope holds its label map as a table inside the document
-([the table form](../cfc-stored-envelope.md#the-table-form)). The `entries` of
-that table are rows of numbers, not records with a `label` or a `path`, so they
-hold no reference position: these tables replace nothing in a version-3 label
-map, read none of its numbers as an index, and deliver it as stored.
+A version-3 envelope holds its label map as a tree inside the document
+([the tree form](../cfc-stored-envelope.md#the-tree-form)). That tree has no
+`entries`: its rows are members of nested records, each holding the name of a
+label in the document's own `labels`, so it holds no reference position. These
+tables replace nothing in a version-3 label map and deliver it as stored.
 
 Inline, nonindexed CFC metadata is preserved unchanged for semantic readers,
 including malformed metadata and `cfc: null` (no stored policy). The codec
@@ -1615,13 +1615,14 @@ this rule existed writable: admission accepts a resulting document whose
 `cfc.labelMap` equals the one the write replaces, so only a write that changes
 the label map must leave no number in it.
 
-The rows of a version-3 label map are numbers by design, each a position in the
-document's own table, so admission holds such a map to a different rule: it
-refuses a resulting document whose version-3 label map does not resolve within
-the document
+A version-3 label map holds no number at a label or a path: each row holds the
+name of a label in the document's own `labels`. Admission holds such a map to a
+different rule: it refuses a resulting document whose version-3 label map no
+reader can produce labels from, and a commit that changes which label a name of
+the stored map stands for
 ([What the store refuses of a handed envelope](../cfc-stored-envelope.md#what-the-store-refuses-of-a-handed-envelope)).
-The same exception applies: a version-3 document whose label map equals the one
-the write replaces is accepted.
+The same exception applies to the first of the two: a version-3 document whose
+label map equals the one the write replaces is accepted.
 
 The client compacts a temporary outgoing message before Fabric encoding and
 transport byte/node validation. It retains the original inline commit for

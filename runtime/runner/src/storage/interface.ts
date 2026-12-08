@@ -2855,7 +2855,7 @@ export interface IExtendedStorageTransaction extends IStorageTransaction {
 
   /**
    * Selects whether the persist path writes version 3, whose label map is a
-   * table, where it would write version 2. A spelling dial like the one
+   * tree, where it would write version 2. A spelling dial like the one
    * above: neither setting is pinned, and the value is read when the
    * transaction prepares.
    */

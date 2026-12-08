@@ -159,7 +159,7 @@ const isLabelShaped = (value: unknown): value is Record<string, unknown> =>
 /**
  * The labelled paths of one stored document. The document's `cfc` path holds
  * a `labelMap` whose entries each name a path and the label sitting at it,
- * as a list or, in a version-3 envelope, as the rows of a table, which the
+ * as a list or, in a version-3 envelope, as the rows of a tree, which the
  * store's own reader reads as the same entries; a
  * document with no `cfc` path has no labels, which is a finding rather than a
  * failure. Several entries may name one path, differing in what produced them

@@ -10,9 +10,10 @@
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
-  isResolvableLabelTable,
-  labelTableEntries,
-} from "./cfc-label-table.ts";
+  isResolvableLabelTree,
+  labelTreeEntries,
+  type LabelTreeEntryMembers,
+} from "./cfc-label-tree.ts";
 
 /** One label-map entry, as far as the store reads it. */
 export interface StoredLabelMapEntry {
@@ -31,10 +32,13 @@ export interface StoredLabelMapEntry {
 
 /**
  * The entries of the label map `cfc` holds, each a record, or none when `cfc`
- * holds no label map. A version-3 envelope holds its map as a table
- * (`cfc-label-table.ts`), whose rows are read as the entries they stand for;
- * a table whose rows do not all resolve within it is no label map, as a
- * version-1 or version-2 map with no list of entries is none.
+ * holds no label map. A version-3 envelope holds its map as a tree
+ * (`cfc-label-tree.ts`), whose rows are read as the entries they stand for;
+ * a tree whose rows do not all name labels it holds is no label map, as a
+ * version-1 or version-2 map with no list of entries is none. Whether a
+ * name is one its label may have is not checked here: the readers of an
+ * envelope and the store's commit hold a tree to that
+ * (`cfc-stored-envelope.ts`).
  */
 export const storedLabelMapEntries = (
   cfc: unknown,
@@ -42,8 +46,11 @@ export const storedLabelMapEntries = (
   if (!isObjectNotArray(cfc)) return [];
   const labelMap = cfc.labelMap;
   if (cfc.version === 3) {
-    if (!isResolvableLabelTable(labelMap)) return [];
-    return labelTableEntries(labelMap, labelMap.labels).map((entry) => ({
+    if (!isResolvableLabelTree(labelMap)) return [];
+    return labelTreeEntries<LabelTreeEntryMembers, unknown>(
+      labelMap,
+      labelMap.labels,
+    ).map((entry) => ({
       path: entry.path,
       origin: entry.origin,
       observes: entry.observes,

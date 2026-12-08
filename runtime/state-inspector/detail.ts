@@ -239,7 +239,7 @@ function parseCfc(
     entries: [],
   };
   // The store's own reader of a label map, which reads the list of a
-  // version-1 or version-2 envelope and the table of a version-3 one as the
+  // version-1 or version-2 envelope and the tree of a version-3 one as the
   // same entries.
   for (const e of storedLabelMapEntries(cfc)) {
     const label = storedLabelOf(e, readDocument);

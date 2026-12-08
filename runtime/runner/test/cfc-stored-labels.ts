@@ -4,16 +4,16 @@
  * label document (`docs/specs/content-addressed-cfc-labels.md`), so a test
  * that reads the stored `cfc` member and asserts on a label follows that
  * reference first. A version-3 envelope holds its entries as the rows of a
- * table (`docs/specs/cfc-stored-envelope.md`), which are read as the entries
+ * tree (`docs/specs/cfc-stored-envelope.md`), which are read as the entries
  * they stand for. Nothing else about an entry changes, so the assertion
  * still reads the stored members, with no canonicalization a reader would
  * apply.
  */
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
-  isResolvableLabelTable,
-  labelTableEntries,
-} from "@commonfabric/memory/v2/cfc-label-table";
+  isResolvableLabelTree,
+  labelTreeEntries,
+} from "@commonfabric/memory/v2/cfc-label-tree";
 import { isCfcLabelReference } from "@commonfabric/memory/v2/cfc-stored-envelope";
 
 /**
@@ -25,14 +25,14 @@ export type StoredDocumentReader = (id: string) => unknown;
 /**
  * The entries `cfc` stores, each with the members it is stored with: the
  * list of a version-1 or version-2 label map, or the entries the rows of a
- * version-3 table stand for. None when `cfc` holds no label map.
+ * version-3 tree stand for. None when `cfc` holds no label map.
  */
 const storedEntriesOf = (cfc: unknown): readonly unknown[] => {
   if (!isObjectNotArray(cfc)) return [];
   const labelMap = cfc.labelMap;
   if (cfc.version === 3) {
-    return isResolvableLabelTable(labelMap)
-      ? labelTableEntries(labelMap, labelMap.labels)
+    return isResolvableLabelTree(labelMap)
+      ? labelTreeEntries(labelMap, labelMap.labels)
       : [];
   }
   return isObjectNotArray(labelMap) && Array.isArray(labelMap.entries)
