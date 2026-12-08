@@ -80,16 +80,11 @@ const getProxyCache = (
   tx: CellTransaction | undefined,
   runtime: Runtime,
 ): ProxyCache => {
-  // Views asked for through a transaction are indexed by the hold on it
-  // (`transaction-hold.ts`) where it has one. A cell bound to the transaction
-  // keeps the hold past the commit, so a view asked for through the cell
-  // after the commit is the one asked for before it, and the one asked for
-  // through the transaction itself.
-  const cacheIndex = tx === undefined
-    ? defaultTxFor(runtime)
-    : tx instanceof TransactionHold
-    ? tx
-    : holdTransaction(tx) ?? tx;
+  // `createQueryResultProxy()` hands its views the hold on a transaction in
+  // place of the transaction where there is one, so a view asked for through
+  // a cell after the commit is indexed as the one asked for before it, and as
+  // the one asked for through the transaction itself.
+  const cacheIndex = tx ?? defaultTxFor(runtime);
   let txCache = proxyCacheByTx.get(cacheIndex);
   if (!txCache) {
     txCache = {
@@ -295,21 +290,38 @@ export function createQueryResultProxy<T>(
   // per access rather than whatever `readTx()` would hand back, so the handle
   // cannot be pinned to an ambient transaction that has since gone stale.
   //
-  // A caller may supply a cell's hold on a transaction rather than the
-  // transaction (`transaction-hold.ts`). The handle then reads through the
+  // The handle holds the transaction through the hold on it
+  // (`transaction-hold.ts`) where there is one, whether the caller supplied
+  // the transaction or a cell's hold on it. It then reads through the
   // transaction while it is open, and afresh once it has committed, as a
-  // handle given the transaction does, without keeping the transaction.
-  const open = transactionOf(tx);
+  // handle holding the transaction does, without keeping the transaction.
+  const binding = viewBinding(tx);
+  const open = transactionOf(binding);
   const pinned = open?.isLazyMaterialize() === true;
   return createViewProxy(
     runtime,
     pinned ? open! : tx === undefined ? runtime.edit() : runtime.readTx(open),
-    tx,
+    binding,
     link,
     depth,
     cfcLabelView,
     pinned,
   );
+}
+
+/**
+ * Returns what a view asked for through `tx` holds: the hold on `tx` where it
+ * has one, and otherwise `tx` itself. A read that opened its transaction for
+ * itself keeps that transaction, so that the cells it mints still bind to none
+ * (`txForMintedCell()`).
+ */
+function viewBinding(
+  tx: CellTransaction | undefined,
+): CellTransaction | undefined {
+  if (
+    tx === undefined || tx instanceof TransactionHold || isSingleReadTx(tx)
+  ) return tx;
+  return holdTransaction(tx) ?? tx;
 }
 
 /**

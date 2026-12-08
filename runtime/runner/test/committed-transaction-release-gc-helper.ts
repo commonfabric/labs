@@ -13,6 +13,7 @@
 import { Identity } from "@commonfabric/identity";
 import { getTopFrame, popFrame, pushFrame } from "../src/builder/pattern.ts";
 import type { Cell } from "../src/cell.ts";
+import { createQueryResultProxy } from "../src/query-result-proxy.ts";
 import { Runtime } from "../src/runtime.ts";
 import type { IExtendedStorageTransaction } from "../src/storage/interface.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
@@ -91,6 +92,26 @@ try {
     const result = cell.getAsQueryResult();
     await commit(tx);
     return { result, transaction: new WeakRef(tx) };
+  })();
+
+  // A query result taken through the transaction itself, while a cell bound
+  // to the same transaction lives, as `schema.ts` takes one.
+  const queriedRaw = await (async () => {
+    const tx = runtime.edit();
+    const cell = runtime.getCell<{ n: number }>(
+      space,
+      "queried raw",
+      undefined,
+      tx,
+    );
+    cell.set({ n: 6 });
+    const result = createQueryResultProxy<{ n: number }>(
+      runtime,
+      tx,
+      cell.getAsNormalizedFullLink(),
+    );
+    await commit(tx);
+    return { cell, result, transaction: new WeakRef(tx) };
   })();
 
   // A piece started in a transaction, with its result cell made in it, which
@@ -172,6 +193,11 @@ try {
     queried: {
       collected: queried.transaction.deref() === undefined,
       value: queried.result.n,
+    },
+    queriedRaw: {
+      collected: queriedRaw.transaction.deref() === undefined,
+      value: queriedRaw.result.n,
+      cellValue: queriedRaw.cell.get()?.n,
     },
     handled: {
       collected: handled.transaction?.deref() === undefined,

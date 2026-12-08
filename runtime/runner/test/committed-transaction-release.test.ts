@@ -57,6 +57,14 @@ describe("committed-transaction-release", () => {
     });
   });
 
+  it("lets a cell's transaction be collected once it commits, while the cell and a query result taken through the transaction itself live", async () => {
+    expect((await helperReport()).queriedRaw).toEqual({
+      collected: true,
+      value: 6,
+      cellValue: 6,
+    });
+  });
+
   it("lets a handler's transaction be collected once it commits, while a cell the handler made lives", async () => {
     expect((await helperReport()).handled).toEqual({
       collected: true,
