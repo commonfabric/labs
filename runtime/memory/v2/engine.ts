@@ -41,7 +41,10 @@ import {
   creatorRecordRefusal,
 } from "./cfc-creator-record.ts";
 import { broaderCellScopes } from "./cfc-scoped-instance-labels.ts";
-import { isCfcLabelDocumentContent } from "./cfc-stored-envelope.ts";
+import {
+  isCfcLabelDocumentContent,
+  storedCfcLabelTableDefect,
+} from "./cfc-stored-envelope.ts";
 import {
   admitsDroppedDeclaredPaths,
   droppedDeclaredPaths,
@@ -8196,28 +8199,39 @@ const applyCommitTransaction = (
   // hash as the identity check, since a label is not a schema and has no
   // closure of its own. Those hashes collect into `requiredLabelDocs`,
   // declared above the schema-reference collector so the two stay one
-  // scan.
+  // scan. A version-3 envelope holds each label once, in the `labels` of
+  // its table, so its references are read from there, a slot no row names
+  // included.
+  const collectCfcLabelRef = (label: unknown): void => {
+    if (!isObjectOrArray(label)) return;
+    const keys = Object.keys(label);
+    const ref = (label as { $ref?: unknown }).$ref;
+    if (keys.length !== 1 || typeof ref !== "string") return;
+    if (!ref.startsWith("cid:") || ref.length === "cid:".length) {
+      throw new ProtocolError(
+        `memory v2 commit writes a CFC label reference \`${ref}\` outside the cid: namespace`,
+      );
+    }
+    requiredLabelDocs.add(ref.slice("cid:".length));
+  };
   const collectCfcEnvelopeRef = (metadata: unknown): void => {
     if (!isObjectOrArray(metadata)) return;
     const schemaHash = (metadata as { schemaHash?: unknown }).schemaHash;
     if (typeof schemaHash === "string" && schemaHash.length > 0) {
       requiredSchemaRefs.add(schemaHash);
     }
-    const entries = (metadata as { labelMap?: { entries?: unknown } })
-      .labelMap?.entries;
+    const labelMap = (metadata as {
+      labelMap?: { entries?: unknown; labels?: unknown };
+    }).labelMap;
+    if ((metadata as { version?: unknown }).version === 3) {
+      const labels = labelMap?.labels;
+      if (Array.isArray(labels)) labels.forEach(collectCfcLabelRef);
+      return;
+    }
+    const entries = labelMap?.entries;
     if (!Array.isArray(entries)) return;
     for (const entry of entries) {
-      const label = (entry as { label?: unknown } | null)?.label;
-      if (!isObjectOrArray(label)) continue;
-      const keys = Object.keys(label);
-      const ref = (label as { $ref?: unknown }).$ref;
-      if (keys.length !== 1 || typeof ref !== "string") continue;
-      if (!ref.startsWith("cid:") || ref.length === "cid:".length) {
-        throw new ProtocolError(
-          `memory v2 commit writes a CFC label reference \`${ref}\` outside the cid: namespace`,
-        );
-      }
-      requiredLabelDocs.add(ref.slice("cid:".length));
+      collectCfcLabelRef((entry as { label?: unknown } | null)?.label);
     }
   };
   // A number at a whole-field label or path of the CFC label map is a
@@ -8236,11 +8250,28 @@ const applyCommitTransaction = (
     const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
     return (cfc as { labelMap?: unknown } | null | undefined)?.labelMap;
   };
+  // A version-3 envelope holds its label map as a table, whose rows name
+  // its labels and paths by index into the document's own `labels` and
+  // `paths`. Those numbers resolve within the document or not at all, so
+  // the rule for one is that every row resolves and every label slot holds
+  // a label: a table that fails it is one no reader can produce labels
+  // from, and the check that would find a dictionary reference in a label
+  // slot is the same one. No document stored before this check is of
+  // version 3, so nothing is admitted for having been stored.
   const requireInlineLabelMetadata = (
     id: string,
     document: unknown,
     stored: () => unknown,
   ): void => {
+    const cfc = (document as { cfc?: unknown } | null | undefined)?.cfc;
+    if ((cfc as { version?: unknown } | null | undefined)?.version === 3) {
+      if (storedCfcLabelTableDefect(labelMapOf(document)) !== undefined) {
+        throw new ProtocolError(
+          `memory v2 commit writes document ${id} with a version-3 CFC label map that does not resolve within the document`,
+        );
+      }
+      return;
+    }
     const field = findNumericLabelField(document);
     if (field === undefined) return;
     const labelMap = labelMapOf(document);

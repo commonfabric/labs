@@ -157,8 +157,10 @@ const respellBareDidLabel = (
  * respelled, or `undefined` when no entry needs it. Every origin is
  * respelled alike, and only the entry's `label` changes. An entry holding its
  * label by `cid:` reference, whose label document needs respelling, gets the
- * respelled label inline, which both envelope versions allow; the label
- * document stays as it is. `resolveLabel` returns the content of the label
+ * respelled label inline, which every envelope version allows; the label
+ * document stays as it is. A version-3 envelope holds its labels in the
+ * `labels` of its table, so each slot there is respelled, once for every
+ * row that names it. `resolveLabel` returns the content of the label
  * document a `cid:` reference names.
  */
 export const respellBareDidEnvelope = (
@@ -167,6 +169,21 @@ export const respellBareDidEnvelope = (
 ): Record<string, unknown> | undefined => {
   if (!isObjectNotArray(cfc)) return undefined;
   const labelMap = cfc.labelMap;
+  if (cfc.version === 3) {
+    if (!isObjectNotArray(labelMap) || !Array.isArray(labelMap.labels)) {
+      return undefined;
+    }
+    let changed = false;
+    const labels = labelMap.labels.map((label: unknown) => {
+      const respelled = respellBareDidLabel(
+        resolveStoredLabel(label, resolveLabel),
+      );
+      if (respelled === undefined) return label;
+      changed = true;
+      return respelled;
+    });
+    return changed ? { ...cfc, labelMap: { ...labelMap, labels } } : undefined;
+  }
   if (!isObjectNotArray(labelMap) || !Array.isArray(labelMap.entries)) {
     return undefined;
   }

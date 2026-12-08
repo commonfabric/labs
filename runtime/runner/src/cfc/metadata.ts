@@ -15,6 +15,7 @@
 import { isDeepFrozen } from "@commonfabric/data-model";
 import type { CfcAtom } from "@commonfabric/api/cfc";
 import type { URI } from "@commonfabric/memory/interface";
+import { labelTableEntries } from "@commonfabric/memory/v2/cfc-label-table";
 import type { CfcConfClause } from "@commonfabric/memory/v2/cfc-release-authority";
 import {
   broaderCellScopes,
@@ -58,7 +59,7 @@ import type {
 
 /**
  * How a reader marks its read of the reserved position and of the label
- * documents a version-2 envelope names. Both are the runtime resolving a
+ * documents an envelope names. Both are the runtime resolving a
  * label rather than the caller consuming content, so both carry
  * `internalVerifierRead`; a reader that additionally hides its reads from
  * reactivity passes its own policy (the prepare pass does, see
@@ -147,7 +148,7 @@ export class UnreadableCfcMetadataError extends StoredCfcMetadataError {
 }
 
 /**
- * A version-2 envelope naming a label document that neither the space nor
+ * An envelope naming a label document that neither the space nor
  * the realm's label registry can back with label-shaped content verifying
  * against its id, or naming one outside the `cid:` namespace. The label
  * cannot be produced, so every consumer fails CLOSED on this error, as on
@@ -182,10 +183,12 @@ export const cfcMetadataPresent = (value: unknown): boolean =>
  * Memory's `v2/cfc-stored-envelope`, so the engine labeling the anchors an
  * edit moves reads the envelopes this does and no others: a version this
  * build interprets, a `schemaHash` naming the schema its labels were
- * derived against (spec §4.6.4), a label map of the one map version there
- * is, and entries that each have a path of strings and a label, inline or,
- * in a version-2 envelope alone, by reference, with any label-metadata
- * template among them keyed and classed as one.
+ * derived against (spec §4.6.4), a label map in the form the version holds
+ * one in, and entries that each have a path of strings and a label, inline
+ * or, in an envelope of version 2 or 3, by reference, with any
+ * label-metadata template among them keyed and classed as one. A version-3
+ * envelope holds its entries as the rows of a table, each of which has to
+ * name a path and a label the table holds.
  *
  * The narrowing is to `StoredCfcMetadata`, more than the check establishes:
  * it finds each label's `confidentiality` and `integrity` members to be
@@ -300,6 +303,18 @@ const decodeLabelMap = (
 export type CfcLabelDocumentReader = (id: URI) => unknown;
 
 /**
+ * The entries a stored envelope holds, in stored order and with each label
+ * as it is stored: the list of a version-1 or version-2 label map, or the
+ * entries the rows of a version-3 table stand for.
+ */
+const storedLabelMapEntries = (
+  stored: StoredCfcMetadata,
+): readonly StoredLabelMapEntry[] =>
+  stored.version === 3
+    ? labelTableEntries(stored.labelMap, stored.labelMap.labels)
+    : stored.labelMap.entries;
+
+/**
  * Helper for {@link resolveStoredCfcMetadata}, which produces the label a
  * stored entry holds: the entry's own label when inline, else the content
  * of the label document it references. The document is read through
@@ -310,7 +325,7 @@ export type CfcLabelDocumentReader = (id: URI) => unknown;
  * {@link UnresolvableCfcLabelDocumentError}.
  */
 const resolveStoredLabel = (
-  entry: StoredLabelMapEntry,
+  entry: Pick<StoredLabelMapEntry, "label">,
   read: CfcLabelDocumentReader,
 ): IFCLabel => {
   if (!isCfcLabelReference(entry.label)) return entry.label;
@@ -368,7 +383,10 @@ const resolveStoredLabel = (
  * every label inline already. A version-2 envelope resolves each referenced
  * label through `read`, throwing {@link UnresolvableCfcLabelDocumentError}
  * for a reference nothing can back — fail closed, never a partially
- * resolved envelope. The decoded
+ * resolved envelope. A version-3 envelope resolves each label of its table
+ * the same way, once for every row that names it, and its rows are read as
+ * the entries they stand for, so the entries that share a label share the
+ * resolved label and those that share a path share its array. The decoded
  * label map is memoized by the stored `labelMap`'s identity, so a document
  * read many times in a session resolves once.
  *
@@ -390,12 +408,22 @@ export const resolveStoredCfcMetadata = (
       if (isDeepFrozen(stored.labelMap)) {
         decodedLabelMaps.set(stored.labelMap, labelMap);
       }
-    } else {
+    } else if (stored.version === 2) {
       labelMap = decodeLabelMap(
         stored.labelMap.entries.map((entry) => ({
           ...entry,
           label: resolveStoredLabel(entry, read),
         })),
+      );
+      decodedLabelMaps.set(stored.labelMap, labelMap);
+    } else {
+      labelMap = decodeLabelMap(
+        labelTableEntries(
+          stored.labelMap,
+          stored.labelMap.labels.map((label) =>
+            resolveStoredLabel({ label }, read)
+          ),
+        ),
       );
       decodedLabelMaps.set(stored.labelMap, labelMap);
     }
@@ -424,10 +452,14 @@ export const resolveStoredCfcMetadata = (
 const readStoredCfcLabelPaths = (
   tx: IExtendedStorageTransaction,
   target: StoredCfcTarget,
-): readonly Pick<StoredLabelMapEntry, "path" | "origin">[] | undefined =>
-  readStoredEnvelope(tx, target, DEPENDENT_READ)?.labelMap.entries.filter(
-    (entry) => !isLabelMetadataTemplateEntry(entry),
-  );
+): readonly Pick<StoredLabelMapEntry, "path" | "origin">[] | undefined => {
+  const stored = readStoredEnvelope(tx, target, DEPENDENT_READ);
+  return stored === undefined
+    ? undefined
+    : storedLabelMapEntries(stored).filter((entry) =>
+      !isLabelMetadataTemplateEntry(entry)
+    );
+};
 
 /**
  * Whether `target`'s document stores an envelope. One this build cannot

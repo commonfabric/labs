@@ -43,6 +43,75 @@ describe("cfc-stored-label-map", () => {
         ]
       ) expect(storedLabelMapEntries(cfc)).toEqual([]);
     });
+
+    it("returns the entries the rows of a version-3 table stand for, each with its four members", () => {
+      const cfc = {
+        version: 3,
+        labelMap: {
+          version: 2,
+          labels: [{ confidentiality: ["secret"] }, { $ref: "cid:held" }],
+          paths: [[-1, "a"], [0, "b"]],
+          entries: [
+            [-1, 9, 0],
+            [1, 25, 1],
+            [0, { origin: "kept-output", extra: true }, 0],
+            [0, 0, 1],
+          ],
+        },
+      };
+
+      expect(storedLabelMapEntries(cfc)).toEqual([
+        {
+          path: [],
+          origin: "declared",
+          observes: "value",
+          label: { confidentiality: ["secret"] },
+        },
+        {
+          path: ["a", "b"],
+          origin: "derived",
+          observes: "value",
+          label: { $ref: "cid:held" },
+        },
+        {
+          path: ["a"],
+          origin: "kept-output",
+          observes: undefined,
+          label: { confidentiality: ["secret"] },
+        },
+        {
+          path: ["a"],
+          origin: undefined,
+          observes: undefined,
+          label: { $ref: "cid:held" },
+        },
+      ]);
+    });
+
+    it("returns no entry for a version-3 member whose table does not resolve, or that holds a list", () => {
+      const labels = [{ confidentiality: ["secret"] }];
+
+      for (
+        const labelMap of [
+          { version: 2, labels, paths: [], entries: [[-1, 9, 1]] },
+          { version: 2, labels, paths: [[0, "a"]], entries: [[-1, 9, 0]] },
+          { version: 2, labels, paths: [], entries: [[-1, 99, 0]] },
+          { version: 1, entries: [{ path: ["a"], label: labels[0] }] },
+          undefined,
+        ]
+      ) expect(storedLabelMapEntries({ version: 3, labelMap })).toEqual([]);
+    });
+
+    it("returns no entry for a table in a member of another version", () => {
+      const labelMap = {
+        version: 2,
+        labels: [{ confidentiality: ["secret"] }],
+        paths: [],
+        entries: [[-1, 9, 0]],
+      };
+
+      expect(storedLabelMapEntries({ version: 2, labelMap })).toEqual([]);
+    });
   });
 
   describe("resolveStoredLabel()", () => {

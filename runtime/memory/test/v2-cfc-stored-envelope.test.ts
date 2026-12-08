@@ -11,6 +11,8 @@ import {
   LABEL_METADATA_TEMPLATE_ORIGIN,
   parseCfcLabelReference,
   storedCfcEnvelopeDefect,
+  storedCfcEnvelopeEntries,
+  storedCfcLabelTableDefect,
 } from "@commonfabric/memory/v2/cfc-stored-envelope";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -29,15 +31,28 @@ const envelope = (entries: unknown[], version: unknown = 2) => ({
   labelMap: { version: 1, entries },
 });
 
+/** A version-3 envelope whose label map is a table of the given members. */
+const tableEnvelope = (
+  labels: unknown[],
+  paths: unknown[],
+  entries: unknown[],
+) => ({
+  version: 3,
+  schemaHash: "hash",
+  labelMap: { version: 2, labels, paths, entries },
+});
+
 describe("cfc-stored-envelope", () => {
   describe("isKnownCfcEnvelopeVersion()", () => {
-    it("returns `true` for versions 1 and 2", () => {
+    it("returns `true` for versions 1, 2 and 3", () => {
       expect(isKnownCfcEnvelopeVersion(1)).toBe(true);
       expect(isKnownCfcEnvelopeVersion(2)).toBe(true);
+      expect(isKnownCfcEnvelopeVersion(3)).toBe(true);
     });
 
     it("returns `false` for any other version", () => {
-      expect(isKnownCfcEnvelopeVersion(3)).toBe(false);
+      expect(isKnownCfcEnvelopeVersion(4)).toBe(false);
+      expect(isKnownCfcEnvelopeVersion(0)).toBe(false);
       expect(isKnownCfcEnvelopeVersion("1")).toBe(false);
       expect(isKnownCfcEnvelopeVersion(undefined)).toBe(false);
     });
@@ -231,7 +246,7 @@ describe("cfc-stored-envelope", () => {
     });
 
     it("returns `version` for an unknown or absent version", () => {
-      expect(storedCfcEnvelopeDefect(envelope([], 3))).toBe("version");
+      expect(storedCfcEnvelopeDefect(envelope([], 4))).toBe("version");
       expect(
         storedCfcEnvelopeDefect({
           schemaHash: "hash",
@@ -343,9 +358,172 @@ describe("cfc-stored-envelope", () => {
     });
 
     it("returns the envelope's defect before any entry's", () => {
-      expect(storedCfcEnvelopeDefect(envelope(["secret"], 3))).toBe(
+      expect(storedCfcEnvelopeDefect(envelope(["secret"], 4))).toBe(
         "version",
       );
+    });
+
+    describe("of a version-3 envelope", () => {
+      it("returns `undefined` for a table whose rows name its paths and labels, inline or by reference", () => {
+        expect(storedCfcEnvelopeDefect(tableEnvelope([], [], [])))
+          .toBeUndefined();
+        expect(
+          storedCfcEnvelopeDefect(tableEnvelope(
+            [secret, { $ref: "cid:abc" }, {}],
+            [[-1, "body"], [0, "title"]],
+            [[-1, 9, 0], [1, 25, 1], [1, { origin: "kept-output" }, 2]],
+          )),
+        ).toBeUndefined();
+      });
+
+      it("returns `undefined` for a template row keyed and classed as one", () => {
+        expect(
+          storedCfcEnvelopeDefect(tableEnvelope(
+            [secret],
+            [[-1, "cfc"], [0, "labels"], [1, "value"], [2, "body"]],
+            [[3, 61, 0]],
+          )),
+        ).toBeUndefined();
+      });
+
+      it("returns `label-map` for a list of entries, a table of another map version, or no label map", () => {
+        expect(
+          storedCfcEnvelopeDefect({
+            ...envelope([{ path: ["body"], label: secret }]),
+            version: 3,
+          }),
+        ).toBe("label-map");
+        expect(
+          storedCfcEnvelopeDefect({
+            ...tableEnvelope([], [], []),
+            labelMap: { version: 1, labels: [], paths: [], entries: [] },
+          }),
+        ).toBe("label-map");
+        expect(
+          storedCfcEnvelopeDefect({ version: 3, schemaHash: "hash" }),
+        ).toBe("label-map");
+      });
+
+      it("returns `label-map` for a table in an envelope of version 1 or 2", () => {
+        for (const version of [1, 2]) {
+          expect(
+            storedCfcEnvelopeDefect({
+              ...tableEnvelope([secret], [], [[-1, 9, 0]]),
+              version,
+            }),
+          ).toBe("label-map");
+        }
+      });
+
+      it("returns `table-path` for a node whose parent is not an earlier node", () => {
+        expect(
+          storedCfcEnvelopeDefect(
+            tableEnvelope([secret], [[0, "body"]], [[0, 9, 0]]),
+          ),
+        ).toBe("table-path");
+      });
+
+      it("returns `table-entry` for a row naming a path or a label the table does not hold, or a kind no number spells", () => {
+        for (const row of [[1, 9, 0], [0, 9, 1], [0, 62, 0]]) {
+          expect(
+            storedCfcEnvelopeDefect(
+              tableEnvelope([secret], [[-1, "body"]], [row]),
+            ),
+          ).toBe("table-entry");
+        }
+      });
+
+      it("returns `entry-label` for a label slot neither inline nor a reference, named by a row or not", () => {
+        for (
+          const label of [
+            "secret",
+            3,
+            null,
+            { ...secret, sealed: true },
+            decoded('{"/Bytes@1":"AQID"}'),
+          ]
+        ) {
+          expect(
+            storedCfcEnvelopeDefect(
+              tableEnvelope([secret, label], [[-1, "body"]], [[0, 9, 0]]),
+            ),
+          ).toBe("entry-label");
+        }
+      });
+
+      it("returns `template-keying` for a template row keyed or classed as a payload label", () => {
+        expect(
+          storedCfcEnvelopeDefect(
+            tableEnvelope([secret], [[-1, "body"]], [[0, 61, 0]]),
+          ),
+        ).toBe("template-keying");
+        expect(
+          storedCfcEnvelopeDefect(tableEnvelope(
+            [secret],
+            [[-1, "cfc"], [0, "labels"], [1, "value"]],
+            [[2, 57, 0]],
+          )),
+        ).toBe("template-keying");
+        expect(
+          storedCfcEnvelopeDefect(tableEnvelope(
+            [secret],
+            [[-1, "body"]],
+            [[0, { origin: LABEL_METADATA_TEMPLATE_ORIGIN }, 0]],
+          )),
+        ).toBe("template-keying");
+      });
+
+      it("returns the envelope's defect before the table's", () => {
+        expect(
+          storedCfcEnvelopeDefect({
+            ...tableEnvelope([secret], [[0, "body"]], []),
+            schemaHash: undefined,
+          }),
+        ).toBe("schema");
+      });
+    });
+  });
+
+  describe("storedCfcLabelTableDefect()", () => {
+    it("returns `undefined` for a table whose rows resolve and whose slots hold labels", () => {
+      expect(
+        storedCfcLabelTableDefect(
+          tableEnvelope(
+            [secret, { $ref: "cid:abc" }],
+            [[-1, "body"]],
+            [[0, 9, 1]],
+          ).labelMap,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("returns `undefined` for a table holding a template row keyed as a payload label", () => {
+      expect(
+        storedCfcLabelTableDefect(
+          tableEnvelope([secret], [[-1, "body"]], [[0, 61, 0]]).labelMap,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("returns the table's defect, and `entry-label` for a slot holding a number", () => {
+      expect(storedCfcLabelTableDefect({ version: 1, entries: [] })).toBe(
+        "label-map",
+      );
+      expect(
+        storedCfcLabelTableDefect(
+          tableEnvelope([secret], [[3, "body"]], []).labelMap,
+        ),
+      ).toBe("table-path");
+      expect(
+        storedCfcLabelTableDefect(
+          tableEnvelope([secret], [], [[-1, 9, 4]]).labelMap,
+        ),
+      ).toBe("table-entry");
+      expect(
+        storedCfcLabelTableDefect(
+          tableEnvelope([0], [], [[-1, 9, 0]]).labelMap,
+        ),
+      ).toBe("entry-label");
     });
   });
 
@@ -353,6 +531,9 @@ describe("cfc-stored-envelope", () => {
     it("returns `true` for an envelope with no defect", () => {
       expect(
         isReadableStoredCfcEnvelope(envelope([{ path: [], label: secret }])),
+      ).toBe(true);
+      expect(
+        isReadableStoredCfcEnvelope(tableEnvelope([secret], [], [[-1, 9, 0]])),
       ).toBe(true);
     });
 
@@ -363,6 +544,54 @@ describe("cfc-stored-envelope", () => {
         ),
       ).toBe(false);
       expect(isReadableStoredCfcEnvelope(undefined)).toBe(false);
+    });
+  });
+
+  describe("storedCfcEnvelopeEntries()", () => {
+    it("returns the list a version-1 or version-2 envelope holds", () => {
+      const stored = envelope([
+        { path: ["body"], label: secret, origin: "declared" },
+        { path: ["title"], label: { $ref: "cid:abc" } },
+      ]);
+
+      if (!isReadableStoredCfcEnvelope(stored)) throw new Error("unreadable");
+
+      expect(storedCfcEnvelopeEntries(stored)).toBe(stored.labelMap.entries);
+    });
+
+    it("returns the entries the rows of a version-3 table stand for, as version 2 lists them", () => {
+      const entries = [
+        { path: [], label: secret, origin: "declared", observes: "value" },
+        { path: ["body"], label: { $ref: "cid:abc" }, origin: "derived" },
+        { path: ["body", "title"], label: secret, observes: "shape" },
+        { path: ["body"], label: {}, origin: "kept-output", refinement: 1 },
+      ];
+      const stored = tableEnvelope(
+        [secret, { $ref: "cid:abc" }, {}],
+        [[-1, "body"], [0, "title"]],
+        [
+          [-1, 9, 0],
+          [0, 24, 1],
+          [1, 2, 0],
+          [0, { origin: "kept-output", refinement: 1 }, 2],
+        ],
+      );
+
+      if (!isReadableStoredCfcEnvelope(stored)) throw new Error("unreadable");
+      const listed = envelope(entries);
+      if (!isReadableStoredCfcEnvelope(listed)) throw new Error("unreadable");
+
+      expect(storedCfcEnvelopeEntries(stored)).toEqual(
+        storedCfcEnvelopeEntries(listed),
+      );
+    });
+
+    it("returns no entry for a version-3 table with no rows", () => {
+      const stored = tableEnvelope([], [], []);
+
+      if (!isReadableStoredCfcEnvelope(stored)) throw new Error("unreadable");
+
+      expect(storedCfcEnvelopeEntries(stored)).toEqual([]);
     });
   });
 });

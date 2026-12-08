@@ -39,6 +39,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { aclOwner, hasConcreteOwner, isACL } from "../acl.ts";
 import { cfcCanonicalClauseDigest } from "./cfc-clause-identity.ts";
+import { isResolvableLabelTable } from "./cfc-label-table.ts";
 import { type CfcConfClause, hasExactKeys } from "./cfc-release-authority.ts";
 import {
   resolveStoredLabel,
@@ -530,7 +531,8 @@ const labeledForOwner = (
 
 /**
  * Whether `cfc`, a `cfc` member a commit leaves, is absent, or a record whose
- * `labelMap`, where it has one, is a record holding a list of entries. A
+ * `labelMap`, where it has one, is a record holding a list of entries, or,
+ * in a version-3 envelope, a table whose rows all resolve within it. A
  * malformed map would read as holding nothing at a path, which a release would
  * then take for every clause there gone; the runtime never writes one.
  */
@@ -539,6 +541,7 @@ const wellFormedEnvelope = (cfc: unknown): boolean => {
   if (!isObjectNotArray(cfc)) return false;
   if (!Object.hasOwn(cfc, "labelMap")) return true;
   const labelMap = cfc.labelMap;
+  if (cfc.version === 3) return isResolvableLabelTable(labelMap);
   return isObjectNotArray(labelMap) && Array.isArray(labelMap.entries);
 };
 

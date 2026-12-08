@@ -19,8 +19,13 @@
  */
 
 import type { FabricValue } from "@commonfabric/api";
-import { taggedHashStringOf, valueEqual } from "@commonfabric/data-model";
+import {
+  hashStringOf,
+  taggedHashStringOf,
+  valueEqual,
+} from "@commonfabric/data-model";
 import { atomPropagationClass } from "./cfc-atom-classes.ts";
+import { labelTableOf } from "./cfc-label-table.ts";
 import { readConsumesEntry } from "./cfc-observation-classes.ts";
 import { broaderEntriesForReader } from "./cfc-scoped-instance-labels.ts";
 import {
@@ -31,6 +36,7 @@ import {
   type StoredCfcEnvelope,
   type StoredCfcEnvelopeDefect,
   storedCfcEnvelopeDefect,
+  storedCfcEnvelopeEntries,
   type StoredCfcLabelEntry,
   type StoredInlineCfcLabel,
 } from "./cfc-stored-envelope.ts";
@@ -97,6 +103,10 @@ const DEFECT_MESSAGES: {
   "schema": (holder) => `the CFC envelope of ${holder} names no schema`,
   "label-map": (holder) =>
     `the CFC envelope of ${holder} holds no label map the engine reads`,
+  "table-path": (holder) =>
+    `a path in the label table of the CFC envelope of ${holder} does not resolve`,
+  "table-entry": (holder) =>
+    `a row in the label table of the CFC envelope of ${holder} does not resolve`,
   "entry-path": (holder) =>
     `a label entry in the CFC envelope of ${holder} has no path`,
   "entry-label": (holder) =>
@@ -139,6 +149,23 @@ const readableEnvelopeOf = (
   if (envelope === null || typeof envelope !== "object") return undefined;
   assertReadable(envelope, holder);
   return envelope;
+};
+
+/**
+ * The label-map entries of the stored envelope `envelope`, whichever form
+ * its label map takes, or `undefined` for a document that stores no
+ * envelope.
+ *
+ * @throws AnchorsLabelError as {@link readableEnvelopeOf} does.
+ */
+const entriesOfEnvelope = (
+  envelope: Stored,
+  holder: string,
+): readonly ReadEntry[] | undefined => {
+  const readable = readableEnvelopeOf(envelope, holder);
+  return readable === undefined
+    ? undefined
+    : storedCfcEnvelopeEntries(readable);
 };
 
 /**
@@ -189,7 +216,7 @@ export const confidentialityOver = (
   labelDocument: (hash: string) => Stored,
 ): FabricValue[] => {
   const entriesOf = (envelope: Stored): readonly ReadEntry[] | undefined =>
-    readableEnvelopeOf(envelope, holder)?.labelMap.entries;
+    entriesOfEnvelope(envelope, holder);
   const counted: readonly ReadEntry[] = [
     // A label-metadata template is keyed against the stored document, not
     // the value, so it labels no field. Compared as a payload path,
@@ -230,8 +257,7 @@ export const integrityOver = (
   holder: string,
   labelDocument: (hash: string) => Stored,
 ): FabricValue[] => {
-  const entries: readonly ReadEntry[] =
-    readableEnvelopeOf(own, holder)?.labelMap.entries ?? [];
+  const entries: readonly ReadEntry[] = entriesOfEnvelope(own, holder) ?? [];
   const deepest = new Map<string, { depth: number; entries: ReadEntry[] }>();
   for (const entry of entries) {
     if (isLabelMetadataTemplateEntry(entry)) continue;
@@ -386,7 +412,9 @@ const labeledAnchorsEnvelope = (
 ): FabricValue | undefined => {
   const stored = readableEnvelopeOf(envelope, holder);
   if (stored === undefined && confidentiality.length === 0) return undefined;
-  const held: readonly ReadEntry[] = stored?.labelMap.entries ?? [];
+  const held: readonly ReadEntry[] = stored === undefined
+    ? []
+    : storedCfcEnvelopeEntries(stored);
   const labeled = new Set(anchorIds);
   const resolved = (entry: ReadEntry) =>
     resolvedLabel(entry.label, holder, labelDocument);
@@ -427,7 +455,7 @@ const labeledAnchorsEnvelope = (
   };
 
   const written = new Set<string>();
-  const entries: FabricValue[] = [];
+  const entries: ReadEntry[] = [];
   for (const entry of held) {
     const anchor = labeledAnchorOf(entry, labeled);
     if (anchor === undefined) {
@@ -479,12 +507,13 @@ const labeledAnchorsEnvelope = (
   if (unchanged) return undefined;
   // A spread copies own enumerable members only, and the check that found
   // `stored` readable also reads members a class defines, so the members it
-  // requires are copied by name.
+  // requires are copied by name. A version-3 envelope keeps its version, so
+  // its entries are written back as the table of the new list.
   return {
     ...stored,
     version: stored.version,
     schemaHash: stored.schemaHash,
-    labelMap: {
+    labelMap: stored.version === 3 ? labelTableOf(entries, hashStringOf) : {
       ...stored.labelMap,
       version: stored.labelMap.version,
       entries,

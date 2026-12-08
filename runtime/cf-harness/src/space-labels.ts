@@ -25,6 +25,7 @@ import {
 } from "@commonfabric/state-inspector";
 import { parseLLMFriendlyLink } from "@commonfabric/runner/shared";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { storedLabelMapEntries } from "@commonfabric/memory/v2/cfc-stored-label-map";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   HARNESS_CELL_LABELS_TYPE,
@@ -130,7 +131,7 @@ interface StoredCellLabels {
  * be read is not a label of nothing.
  */
 const storedLabelOf = (
-  raw: Record<string, unknown>,
+  raw: { readonly label: unknown },
   read: (id: string) => Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined => {
   const label = isRecord(raw.label) ? raw.label : {};
@@ -157,7 +158,9 @@ const isLabelShaped = (value: unknown): value is Record<string, unknown> =>
 
 /**
  * The labelled paths of one stored document. The document's `cfc` path holds
- * a `labelMap` whose entries each name a path and the label sitting at it; a
+ * a `labelMap` whose entries each name a path and the label sitting at it,
+ * as a list or, in a version-3 envelope, as the rows of a table, which the
+ * store's own reader reads as the same entries; a
  * document with no `cfc` path has no labels, which is a finding rather than a
  * failure. Several entries may name one path, differing in what produced them
  * and what they observed, and all of them are kept: the effective label at a
@@ -174,16 +177,9 @@ const labelsOf = (
   if (!isRecord(cfc)) {
     return { entries: [] };
   }
-  const labelMap = cfc.labelMap;
-  const stored = isRecord(labelMap) && Array.isArray(labelMap.entries)
-    ? labelMap.entries
-    : [];
   const entries: HarnessCellLabelEntry[] = [];
   const unreadPaths: HarnessCellLabelUnreadPath[] = [];
-  for (const raw of stored) {
-    if (!isRecord(raw)) {
-      continue;
-    }
+  for (const raw of storedLabelMapEntries(cfc)) {
     const entryPath = Array.isArray(raw.path)
       ? raw.path.filter((segment): segment is string =>
         typeof segment === "string"
