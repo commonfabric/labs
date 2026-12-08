@@ -1887,7 +1887,7 @@ export class PatternIndexClient {
     return this.#call("revoke", { ...request });
   }
 
-  /** Admits a key as a new member. Admin only. */
+  /** Admits a key as a new member. Admins and admitters only. */
   admitKey(request: PatternIndexAdmitKeyRequest): Promise<PatternIndexMember> {
     return this.#call("admitKey", { ...request });
   }

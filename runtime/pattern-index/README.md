@@ -164,9 +164,10 @@ one of three ways, each decided by the server:
   single-use invite link with a key made for the index alone. That key becomes
   the member's root and issues a chain to the `--identity` key (`src/join.ts`).
 - **An admin or an admitter.** `{"op":"admit","did":"..."}` calls `admitKey`,
-  which makes the key a new member's root directly, as a `user`. An admitter is
-  a member the index lets call only `admitKey`, `removeMember` (for the members
-  it admitted), `whoami` and `moveRoot`: the role for a service that admits
+  which makes the key a new member's root directly, as a `user`. The index lets
+  an admitter's keys call only `admitKey`, `removeMember` (for the members it
+  admitted), `whoami` and `moveRoot`, except a linked key, which acts as `user`
+  as it does for any member. An admitter is the role for a service that admits
   people, such as the tester onboarding app. Only an admin makes one, with
   `{"op":"admit","did":"...","role":"admitter"}` (`src/roles.ts` lists the
   roles).
