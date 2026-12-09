@@ -5,18 +5,21 @@ import { trace } from "@opentelemetry/api";
 import env from "@/env.ts";
 import type { AppBindings } from "@/lib/types.ts";
 
+/** The origin the toolshed's own pages, and proofs made for it, name. */
+const publicOrigin = () => new URL(env.API_URL);
+
 /**
  * Verifies the first-party proof of `c`'s request, putting the verified DID
  * on the context for the route's own authorization. Returns why the request
  * has no valid proof, or `undefined` when it has one.
  */
-async function proofFailure(
+async function verifyProof(
   c: Context<AppBindings>,
 ): Promise<string | undefined> {
   try {
     const { userDid } = await verifyFirstPartyHttpRequest({
       request: c.req.raw,
-      publicOrigin: new URL(env.API_URL),
+      publicOrigin: publicOrigin(),
     });
     c.set("verifiedUserDid", userDid);
     // Enrich the active request span (started by the otel middleware, which
@@ -33,7 +36,7 @@ async function proofFailure(
 function warn(
   c: Context<AppBindings>,
   message: string,
-  error: string | undefined,
+  error?: string,
 ): void {
   c.get("logger").warn(
     {
@@ -57,13 +60,7 @@ export function requireFirstPartyHttpAuth(
   options: { code?: string } = {},
 ): MiddlewareHandler<AppBindings> {
   return async (c, next) => {
-    // TODO(auth): Check that the verified DID is authorized for this
-    // privileged route before continuing. Authorization is per-route because
-    // it depends on the resource: see lib/space-authority.ts, where the
-    // ingest control plane resolves the verified DID against the target
-    // space's ACL. Routes that spend server-held authority (agent-tools,
-    // sandbox, image, voice, link-preview, LLM) still have no such check.
-    const failure = await proofFailure(c);
+    const failure = await verifyProof(c);
     if (failure !== undefined) {
       warn(c, "Rejected unauthenticated first-party HTTP request", failure);
       return c.json(
@@ -73,21 +70,27 @@ export function requireFirstPartyHttpAuth(
         401,
       );
     }
+    // TODO(auth): Check that the verified DID is authorized for this
+    // privileged route before continuing. Authorization is per-route because
+    // it depends on the resource: see lib/space-authority.ts, where the
+    // ingest control plane resolves the verified DID against the target
+    // space's ACL. Routes that spend server-held authority (agent-tools,
+    // sandbox, image, voice, link-preview, LLM) still have no such check.
     await next();
   };
 }
 
 /**
  * Admit every request, verifying the first-party proof of a request that
- * carries one, as {@link requireFirstPartyHttpAuth} does. A request that
- * route would refuse, for want of a valid proof, or that a page on another
- * origin sent, is logged with where it came from, so that the callers that
+ * carries one, as {@link requireFirstPartyHttpAuth} does. A request without a
+ * valid proof is logged with where it came from, and so is a signed request
+ * that a page on another origin sent, so that the callers that
  * still send such requests can be found and changed before the route
  * requires a proof and refuses other origins.
  */
 export function reportFirstPartyHttpAuth(): MiddlewareHandler<AppBindings> {
   return async (c, next) => {
-    const failure = await proofFailure(c);
+    const failure = await verifyProof(c);
     const origin = c.req.header("Origin");
     if (failure !== undefined) {
       warn(
@@ -95,14 +98,8 @@ export function reportFirstPartyHttpAuth(): MiddlewareHandler<AppBindings> {
         "Admitted first-party HTTP request without a valid proof",
         failure,
       );
-    } else if (
-      origin !== undefined && origin !== new URL(env.API_URL).origin
-    ) {
-      warn(
-        c,
-        "Admitted first-party HTTP request from another origin",
-        undefined,
-      );
+    } else if (origin !== undefined && origin !== publicOrigin().origin) {
+      warn(c, "Admitted first-party HTTP request from another origin");
     }
     await next();
   };

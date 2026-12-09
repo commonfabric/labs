@@ -160,8 +160,8 @@ The LLM builtins sign every model call with the runtime's key
 calling space: the space's host, or the runtime's deployment. A pattern supplies
 the model request but not the URL. `cf pattern publish` signs its model call
 with the person's identity. Another caller of `@commonfabric/llm` should pass a
-signer with each call, since the model routes are to refuse a call without a
-valid proof (see "Deferred Routes").
+signer with each call, since the model routes will refuse a call without a valid
+proof once every caller signs (see "Deferred Routes").
 
 For the fetch builtins and the runtime client, the runtime adds request proofs
 only to narrow requests. For a fetch builtin:
@@ -189,15 +189,17 @@ These privileged routes are not in the protected set above:
   without a valid proof, because callers outside this repository, and copies of
   the runtime that predate signing, do not sign. They still allow requests from
   any origin, because a runtime in a page on another origin, such as one a host
-  that embeds the app serves, may call them. Each call of either kind is logged,
-  with its origin and user agent, as "Admitted first-party HTTP request without
-  a valid proof" or "Admitted first-party HTTP request from another origin".
-  Once those logs show no caller that still needs to work, the routes require
-  the proof and allow no cross-origin request, like the routes above.
-  `GET /api/ai/llm/models` lists the models a deployment serves. It spends
-  nothing, so it takes no proof.
+  that embeds the app serves, may call them. A call without a valid proof is
+  logged as "Admitted first-party HTTP request without a valid proof", and a
+  signed call from another origin as "Admitted first-party HTTP request from
+  another origin", each with its origin and user agent. Once those logs show no
+  caller that still needs to work, the routes require the proof and allow no
+  cross-origin request, like the routes above.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
+
+`GET /api/ai/llm/models`, which lists the models a deployment serves, spends
+nothing, so it is not privileged and takes no proof.
 
 ## Remaining Gaps
 

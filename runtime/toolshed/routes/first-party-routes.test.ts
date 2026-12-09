@@ -111,6 +111,9 @@ describe("first-party routes", () => {
 
       expect(response.status).toBe(400);
       expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
+      expect(response.headers.get("Access-Control-Expose-Headers")).toContain(
+        "x-cf-llm-trace-id",
+      );
     });
   }
 

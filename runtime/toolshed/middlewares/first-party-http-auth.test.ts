@@ -9,6 +9,7 @@ import {
   reportFirstPartyHttpAuth,
   requireFirstPartyHttpAuth,
 } from "./first-party-http-auth.ts";
+import env from "@/env.ts";
 import { createRouter } from "@/lib/create-app.ts";
 import type { AppBindings } from "@/lib/types.ts";
 import { firstPartyRequest } from "@/test/support/first-party-request.ts";
@@ -38,10 +39,13 @@ function routed(middleware: MiddlewareHandler<AppBindings>) {
 
 /** A logged line whose message is `message`, from `origin` if given. */
 function line(message: string, origin?: string) {
+  const field = (name: string, value: string) =>
+    `(?=.*"${name}":"${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}")`;
   return expect.stringMatching(
-    origin === undefined
-      ? `"msg":"${message}"`
-      : `"origin":"${origin}".*"msg":"${message}"`,
+    new RegExp(
+      field("msg", message) +
+        (origin === undefined ? "" : field("origin", origin)),
+    ),
   );
 }
 
@@ -96,6 +100,19 @@ describe("first-party-http-auth", () => {
       });
 
       expect(response.status).toBe(200);
+      expect(await response.text()).toBe(caller.did());
+      expect(logged).toEqual([]);
+    });
+
+    it("admits a signed call from the toolshed's own origin, logging nothing", async () => {
+      const { router, logged } = routed(reportFirstPartyHttpAuth());
+      const response = await firstPartyRequest(router, "/call", {
+        method: "POST",
+        headers: { Origin: new URL(env.API_URL).origin },
+        body,
+        by: caller,
+      });
+
       expect(await response.text()).toBe(caller.did());
       expect(logged).toEqual([]);
     });
