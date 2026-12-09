@@ -418,7 +418,9 @@ patch that can reach `cfc` produces (`requireInlineLabelMetadata` in
 [engine.ts](../../runtime/memory/v2/engine.ts)). A document already stored
 with such a map stays writable by a write that leaves the map exactly as
 stored, the exception the store makes for a numeric label or path in the
-list form ([04-protocol.md](memory-v2/04-protocol.md)).
+list form ([04-protocol.md](memory-v2/04-protocol.md)). The store does not
+ask such a write for the label documents the map references: no reader
+produces labels from the map, so nothing reads them.
 
 It also refuses a commit that changes which label a name stands for. Where
 the stored envelope and the one a commit leaves are both of version 3, a
