@@ -471,7 +471,7 @@ async function blobBytes(
  * `name` cannot be read, since leaving it out would report a profile that
  * could not be read as one that is not there or is not the identity's. Also
  * throws what `PiecesController.getDefaultPattern()` throws when the home
- * space could not be read, since a home that was not read would otherwise be
+ * root could not be read, since a home that was not read would otherwise be
  * reported as one with no profiles.
  */
 export async function listProfiles(

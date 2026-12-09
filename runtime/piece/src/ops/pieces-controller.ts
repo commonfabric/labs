@@ -24,6 +24,7 @@ import {
   cellRuntime,
   Console as RuntimeConsole,
   createSpaceRootIfAbsent,
+  DocumentLoadError,
   EntityId,
   entityIdFrom,
   type EntityIdListOptions,
@@ -47,6 +48,7 @@ import {
   type JSONSchema,
   KeepAsCell,
   knownPieceReleasedAt,
+  loadDocument,
   memoryHostNote,
   type MemorySpace,
   type Module,
@@ -635,9 +637,12 @@ export class PiecesController<T = unknown> {
    * transaction, so a caller can keep it: every read through it, or through a
    * cell made from it, returns what the replica holds at that read.
    * @returns The default pattern cell, or undefined if not set
-   * @throws The failure `spaceReadFailure()` returns for the space, when the
-   * replica holds no default pattern and the space could not be read, since a
-   * space that was not read would otherwise be reported as one with no root.
+   * @throws When the replica holds no default pattern and the space's root
+   * could not be read, since a root that was not read would otherwise be
+   * reported as one that is not there: the space's read failure
+   * (`spaceReadFailure()`) or the terminal error of its session, and
+   * otherwise a `DocumentLoadError` for a failed load of the space cell or of
+   * the document its default pattern slot names.
    */
   async getDefaultPattern(
     open: boolean | PieceOpen = true,
@@ -658,8 +663,7 @@ export class PiecesController<T = unknown> {
       defaultPattern.getRaw() === undefined &&
       getPatternIdentityRef(defaultPattern) === undefined
     ) {
-      const unread = spaceReadFailure(this.runtime, this.#space);
-      if (unread !== undefined) throw unread;
+      await this.#confirmNoRoot(defaultPattern);
       return undefined;
     }
     const openRoot = () =>
@@ -833,6 +837,12 @@ export class PiecesController<T = unknown> {
         start: false,
       });
     } catch (error) {
+      // Starting the root repairs a root that could not be opened, and does
+      // nothing for one that could not be read.
+      if (
+        error instanceof DocumentLoadError ||
+        error === this.#unreadSpaceFailure()
+      ) throw error;
       passiveError = error;
       pieceUpdateLogger.warn("passive-registry-open-failed", () => [
         "getPieceRegistry: passive default-root open failed; retrying with start",
@@ -2080,6 +2090,32 @@ export class PiecesController<T = unknown> {
       console.warn("Failed to read defaultAppUrl from home space:", error);
       return "";
     }
+  }
+
+  /**
+   * Returns the failure that keeps this runtime from reading the space at
+   * all, or `undefined` when there is none: the failure `spaceReadFailure()`
+   * returns, or the terminal error of the space's session.
+   */
+  #unreadSpaceFailure(): Error | undefined {
+    return spaceReadFailure(this.runtime, this.#space) ??
+      this.runtime.storageManager.spaceSessionError?.(this.#space);
+  }
+
+  /**
+   * Helper for `getDefaultPattern()`, which confirms that a space whose
+   * replica holds no default pattern has none, where `defaultPattern` is the
+   * cell its slot reads as.
+   *
+   * @throws The space's failure when the space could not be read, as an
+   * `Error` the storage manager reported, and a `DocumentLoadError` when the
+   * load of the space cell or of the document the slot names failed.
+   */
+  async #confirmNoRoot(defaultPattern: Cell<unknown>): Promise<void> {
+    const unread = this.#unreadSpaceFailure();
+    if (unread !== undefined) throw unread;
+    await loadDocument(this.runtime, this.#spaceCell);
+    await loadDocument(this.runtime, defaultPattern);
   }
 
   /**

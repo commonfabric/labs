@@ -455,38 +455,56 @@ describe("profile management", () => {
       expect(await listProfiles(CONFIG, { loadPieces })).toEqual([]);
     });
 
-    it("rejects with the failed first handshake when the home space's connection never reached it", async () => {
-      // A runtime whose connection never reached the home space holds none
-      // of it, so this one reads an empty store of its own.
+    describe("for a home space its runtime could not read", () => {
+      /**
+       * Lists the profiles of a home whose runtime holds none of it and whose
+       * session the storage manager reports as ended with `sessionError`, and
+       * returns what the listing rejected with, or `undefined`.
+       */
+      async function listingFailure(sessionError: Error): Promise<unknown> {
+        // A runtime that read none of the home space holds none of it, so
+        // this one reads an empty store of its own.
+        const storage = EmulatedStorageManager.emulate({ as: signer });
+        using _sessionError = stub(
+          storage,
+          "spaceSessionError",
+          () => sessionError,
+        );
+        const unread = new Runtime({
+          moduleByteCache,
+          apiUrl: new URL(import.meta.url),
+          storageManager: storage,
+        });
+        const pieces = new PiecesController(
+          { as: signer, space },
+          unread,
+          { deferSpaceCellSync: true },
+        );
+        const failure = await listProfiles(CONFIG, {
+          loadPieces: () => Promise.resolve(pieces),
+        }).then(() => undefined, (error: unknown) => error);
+        await storage.close();
+        return failure;
+      }
 
-      const unreachable = firstHandshakeFailedError(
-        5,
-        "wss://memory.test/",
-        new Error("getaddrinfo ENOTFOUND memory.test"),
-      );
-      const storage = EmulatedStorageManager.emulate({ as: signer });
-      using _sessionError = stub(
-        storage,
-        "spaceSessionError",
-        () => unreachable,
-      );
-      const unreached = new Runtime({
-        moduleByteCache,
-        apiUrl: new URL(import.meta.url),
-        storageManager: storage,
+      it("rejects with the failed first handshake when its connection never reached the space", async () => {
+        const unreachable = firstHandshakeFailedError(
+          5,
+          "wss://memory.test/",
+          new Error("getaddrinfo ENOTFOUND memory.test"),
+        );
+
+        expect(await listingFailure(unreachable)).toBe(unreachable);
       });
-      const pieces = new PiecesController(
-        { as: signer, space },
-        unreached,
-        { deferSpaceCellSync: true },
-      );
 
-      const failure = await listProfiles(CONFIG, {
-        loadPieces: () => Promise.resolve(pieces),
-      }).then(() => undefined, (error: unknown) => error);
+      it("rejects with the session's revocation when the server requires a client update", async () => {
+        const revoked = Object.assign(new Error("Client update required"), {
+          name: "SessionRevokedError",
+          clientUpdateRequired: true,
+        });
 
-      expect(failure).toBe(unreachable);
-      await storage.close();
+        expect(await listingFailure(revoked)).toBe(revoked);
+      });
     });
 
     it("returns no profiles, creating no home, when the identity's home is not there", async () => {

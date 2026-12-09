@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import {
+  DocumentLoadError,
   getPatternRepository,
   getPatternSource,
   isStream,
@@ -119,6 +120,60 @@ describe("PiecesController.ensureDefaultPattern", () => {
     );
 
     const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(refusal);
+  });
+
+  it("rejects `getDefaultPattern()` with the terminal error of the space's session when its replica holds no root", async () => {
+    const revoked = Object.assign(new Error("Client update required"), {
+      name: "SessionRevokedError",
+      clientUpdateRequired: true,
+    });
+    using _sessionError = stub(
+      storageManager,
+      "spaceSessionError",
+      () => revoked,
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBe(revoked);
+  });
+
+  it("rejects `getDefaultPattern()` with a `DocumentLoadError` when the load of the space cell failed in a space it can read", async () => {
+    const held = new Error("held back by a quarantine");
+    using _loadsSettled = stub(
+      storageManager,
+      "loadsSettled",
+      () => Promise.reject(held),
+    );
+
+    const failure = await controller.getDefaultPattern(false).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(DocumentLoadError);
+    expect((failure as DocumentLoadError).cause).toBe(held);
+  });
+
+  it("rejects `getPieceRegistry()` with the server's refusal of the space itself", async () => {
+    const refusal = Object.assign(new Error("Principal lacks READ"), {
+      name: "AuthorizationError",
+    });
+    using _accessError = stub(
+      storageManager,
+      "spaceAccessError",
+      () => refusal,
+    );
+
+    const failure = await controller.getPieceRegistry().then(
       () => undefined,
       (error: unknown) => error,
     );
