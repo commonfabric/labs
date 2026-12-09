@@ -205,6 +205,21 @@ describe("ask-agent", () => {
     });
   });
 
+  it("returns not_allowed for a payment card number the person wrote, which no agent reads, and asks no agent", async () => {
+    const shop = await open("locked-down", `${SHOP}/`);
+    const words = sessions.referenceCards(
+      "pay with 4111 1111 1111 1111",
+      true,
+    );
+    const token = words.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
+
+    expect(await ask({ ...question(shop), values: [token] })).toMatchObject({
+      status: "error",
+      code: "not_allowed",
+    });
+    expect(asked).toEqual([]);
+  });
+
   it("returns above_ceiling, labeled inert, for a session whose label the main agent's ceiling does not admit", async () => {
     const scopeRecord = new MemoryScopeRecord();
     sessions = scope({ scopeRecord });

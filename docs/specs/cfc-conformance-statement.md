@@ -1267,16 +1267,15 @@ procedure's step 4. Its two deciding sites, the recording in
   erases again; a setup of the importer still commits, since it reads source
   records only.
 
-## 12. Agent browsing in separate sessions (§13.13.19, proposed)
+## 12. Agent browsing in separate sessions (§13.13.19)
 
 A run of the harness may browse through a trusted browser host's sessions, as
-[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. The pinned
-specification has no text for this arrangement: §13.13.19 is
-commonfabric/specs#113, open and unruled, and the implementation follows its head
-`2e61a4da`. The arrangement admits more in the agents' observing the person's account data
-and released values and in the main agent's acting. It is on wherever a job's
-browser host declares that it keeps sessions and the command host names the
-person, with no default-off dial, as `cfc-spec-correspondence.md` records.
+[`agent-browsing-sessions.md`](agent-browsing-sessions.md) describes. §13.13.19
+of the specification governs it, as commonfabric/specs#113 merged it at
+`ce9ff248` and as commonfabric/specs#118 and #125 have since changed it, all
+later than the pin. The harness and the agent runner decide
+it, and the kernel decides none of it. It is on wherever a job's browser host
+declares that it keeps sessions and the command host names the person.
 
 Where the implementation departs from that text:
 
@@ -1292,17 +1291,38 @@ Where the implementation departs from that text:
   one withdrawn while its job runs; a job withdrawn stops at once.
 - An input that enters a value into a field of a form with a card field is
   judged by the elevated checkers, and leaves the session holding account data.
-  Step 3 of §13.13.19.9 of the head has code refuse it. The browser host
-  refuses a value entered into a password field (`owner-only-field`), but
-  neither the harness nor the host refuses one entered into a card form's
-  fields. This admits more than the head. It is an open problem, which adding
-  the refusal resolves.
+  Step 3 of §13.13.19.9 has code refuse it. The harness and the
+  browser host refuse a value entered into a password field, but neither refuses
+  one entered into a card form's fields, so that an agent enters payment details
+  it has without a hand-off. This admits more than the specification.
+  `cfc-spec-correspondence.md` records the direction it follows.
+- Each payment card number in the person's words is held as a reference that
+  no model reads, where R-prompt and BD28 (§13.13.19.10) let those words reach
+  every site a session contacts, and §13.13.19.7 and §13.13.19.11 let a
+  research agent enter card details the person wrote anywhere. Only an
+  elevated input into a card form of a locked-down session, on a page that
+  loaded over verified TLS, enters the number, under the label of the person's
+  words. This admits less than the specification, except that the input into
+  a card form rests on the card-field departure above, which admits more.
+- Of the browser's fixed hand-off reasons, the main agent's tool offers all
+  but `sign-in`, since the person signs in in their own profile. This admits
+  less than the specification.
 - The sources a search reads are the command host's to keep to the person's own.
-  A hit with a clause that is neither the person's nor a caveat joins that clause
-  to the label of the answer, which no agent's ceiling may then admit.
+  A hit with a clause that is not exactly `User(p)` or caveats alone is withheld,
+  and joins that clause to the label of the answer, which an agent observes only
+  where its ceiling admits it. Since specs#118, §13.13.19.8 releases a clause that has `User(p)`
+  among its alternatives and withholds only for a clause with no `User(p)`. This
+  admits less than the specification.
+- Whether a job browses is decided once, before its first model turn, by a fixed
+  rule over the person's words that refuses any sign of the person's own. Since
+  specs#125, BD33 has the job's own agent decide by its judgment, at any point,
+  by starting a browsing run as a child. This admits less than the
+  specification.
 - The label of a job's result is kept with the job's report, not with the result.
   The receipts and turn texts of a job, which are the person's record of it, carry
-  no label.
+  no label. Since specs#125, BD35 says that whatever stores a run's answer MUST
+  store its label with it, clause by clause, so this departs from a MUST and
+  admits more than the specification.
 - The record of a browsing scope outlives the want it belongs to. The runner bounds the
   length of each record and how many it keeps, and drops a record beyond either
   bound. A later job's list of sessions then lacks the
