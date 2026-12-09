@@ -10,6 +10,15 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [First-principles fast runtime redesign](first-principles-runtime-redesign.md)
+  designs an ahead-of-time compiled runtime architecture (`GraphIR` relational
+  and dataflow algebra + fuel-bounded linear-memory `ComputeWASM`, entity and
+  stand-off assertion tuples with `ComparableCap` handles, a split verifiable
+  commit log and binary tuple MVCC engine with interned `u32` CFC labels,
+  three-tier demand-driven differential view maintenance, static UI templates
+  with server-verified `UiSurfaceManifest` gesture attestations, and a
+  branch-invariant security ledger) and stages a Phase 0 differential benchmark
+  and CFC conformance oracle against `main`.
 - [CFC spec correspondence process](cfc-spec-correspondence-process.md)
   gives agents the procedure for changing Contextual Flow Control here: read
   the specification first, classify the change as host arrangement, conforming
