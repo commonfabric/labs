@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 
 import type {
   HarnessResearchKit,
+  HarnessResearchOrientation,
   HarnessResearchRunSummary,
 } from "../../src/contracts/research.ts";
 import { selectResearchContext } from "../../src/research/context.ts";
@@ -117,6 +118,45 @@ describe("research model context", () => {
       .toEqual({ "[fabric-id]": { note: "[fabric-id]" } });
     expect(projection.scrubbedPointers).toContain("/nested/kit/extension");
     expect(projection.scrubbedPointers.join("\n")).not.toContain("did:key:");
+  });
+
+  it("returns a lead's pattern with its host fields kept, its description scrubbed and its schemas dropped, and no lead for a kit that is not an orientation", () => {
+    const recipe = kit();
+    const { status, task, summary, inputs, rules, sources, missing } = recipe;
+    const orientation: HarnessResearchOrientation = {
+      purpose: "orient",
+      status,
+      task,
+      summary,
+      inputs,
+      patterns: [],
+      rules,
+      sources,
+      missing,
+      leads: [{ pattern: recipe.patterns[0], question: "Does it count down?" }],
+      availableHandleTokens: [],
+      questions: [],
+    };
+
+    const projection = projectHarnessResearchKitForModel(orientation);
+    const projected = projection.kit as HarnessResearchOrientation;
+
+    expect(projected.leads[0].pattern.ownerDid).toBe("did:key:zPublisher");
+    expect(projected.leads[0].pattern.description).toBe("Counter [fabric-id]");
+    expect(projected.leads[0].pattern).not.toHaveProperty("argumentSchema");
+    expect(projection.scrubbedPointers).toContain(
+      "/kit/leads/0/pattern/description",
+    );
+    expect(projection.artifactOnlyPointers).toEqual([
+      "/kit/leads/0/pattern/argumentSchema",
+      "/kit/leads/0/pattern/resultSchema",
+    ]);
+    expect(
+      projectHarnessResearchKitForModel(recipe).artifactOnlyPointers,
+    ).toEqual([
+      "/kit/patterns/0/argumentSchema",
+      "/kit/patterns/0/resultSchema",
+    ]);
   });
 
   it("keeps the latest recipe and two focused answers as whole chronological records", () => {
