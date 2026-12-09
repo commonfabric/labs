@@ -4,7 +4,7 @@ import type { FabricValue } from "@/interface.ts";
 import { BaseTerminalCodec } from "@/codec-interface/BaseTerminalCodec.ts";
 import type { LiveEnvironment } from "@/codec-interface/interface.ts";
 import { CODEC_TYPE_TAGS } from "@/codec-interface/codec-type-tags.ts";
-import { codePointCountOf } from "./codePointCountOf.ts";
+import { isWithinCodePointLimit } from "./isWithinCodePointLimit.ts";
 
 /**
  * Codec for registry-interned symbols, for any format whose encoded type
@@ -44,7 +44,7 @@ import { codePointCountOf } from "./codePointCountOf.ts";
  * wearing its description.
  *
  * A format may bound a key's length, in code points counted as
- * {@link codePointCountOf} counts them. A symbol whose key is longer is
+ * {@link isWithinCodePointLimit} counts them. A symbol whose key is longer is
  * declined the same way, and a state that is longer is refused as one that is
  * not a string is, so that neither end of the wire ever carries such a key.
  *
@@ -90,7 +90,7 @@ export class SymbolCodec<Encoded>
       return false;
     }
     const key = Symbol.keyFor(value);
-    return (key !== undefined) && this.#isWithinLimit(key);
+    return (key !== undefined) && isWithinCodePointLimit(key, this.#keyLimit);
   }
 
   /** @inheritDoc */
@@ -102,7 +102,8 @@ export class SymbolCodec<Encoded>
 
   /** @inheritDoc */
   canDecode(state: Encoded): state is Encoded & string {
-    return (typeof state === "string") && this.#isWithinLimit(state);
+    return (typeof state === "string") &&
+      isWithinCodePointLimit(state, this.#keyLimit);
   }
 
   /** @inheritDoc */
@@ -112,18 +113,6 @@ export class SymbolCodec<Encoded>
     _env: LiveEnvironment,
   ): FabricValue {
     return Symbol.for(state);
-  }
-
-  /** Indicates whether `key` is no longer than this format allows. */
-  #isWithinLimit(key: string): boolean {
-    // A key has at least half as many code points as code units, and at most
-    // as many, so its length alone settles most keys.
-    if (key.length <= this.#keyLimit) {
-      return true;
-    } else if (key.length > 2 * this.#keyLimit) {
-      return false;
-    }
-    return codePointCountOf(key) <= this.#keyLimit;
   }
 
   static {
