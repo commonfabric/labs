@@ -23,6 +23,7 @@ These routes require a first-party HTTP request proof:
 - `POST /api/agent-tools/web-read`
 - `POST /api/sandbox/exec`
 - `GET /api/ai/img` and `POST /api/ai/img`
+- `POST /api/ai/llm` and `POST /api/ai/llm/generateObject`
 - `POST /api/ai/voice/transcribe`
 - `GET /api/link-preview/:url`
 - `POST /api/integrations/:provider-oauth/{login,refresh,logout}`
@@ -32,11 +33,15 @@ These routes require a first-party HTTP request proof:
 
 Every route here but the ingest-channel ones spends server-held or local runtime
 authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
-the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
-sandbox service to run commands. Patterns call all but the ingest-channel,
-OAuth, and webhook ones through the fetch builtins.
-`cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
-the runtime client.
+the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `ai/llm` uses the
+model providers' keys or the AI gateway. `sandbox/exec` uses the sandbox service
+to run commands. Patterns call all but the ingest-channel, OAuth, webhook, and
+model routes through the fetch builtins, and the model routes through the LLM
+builtins. `cf-voice-input` and `cf-link-preview` call `ai/voice` and
+`link-preview` through the runtime client.
+
+`GET /api/ai/llm/models` lists the models a deployment serves. It spends
+nothing, so it takes no proof, and it allows requests from any origin.
 
 A browser loading an image sends no proof headers, so an `<img>` or a CSS
 background cannot use `ai/img` or `link-preview`. A pattern shows a generated
@@ -155,7 +160,15 @@ far in the future, and proofs with an excessive lifetime.
 
 ## First-Party Caller Behavior
 
-The runtime adds request proofs only to narrow requests. For a fetch builtin:
+The LLM builtins sign every model call with the runtime's key
+(`Runtime.llmCallOptionsFor()`), for the endpoint the runtime resolves for the
+calling space: the space's host, or the runtime's deployment. A pattern supplies
+the model request but not the URL. `cf pattern publish` signs its model call
+with the person's identity. Another caller of `@commonfabric/llm` passes a
+signer with each call, or its calls are refused.
+
+For the fetch builtins and the runtime client, the runtime adds request proofs
+only to narrow requests. For a fetch builtin:
 
 - the resolved URL must target the runtime API origin
 - the method and path must be those of one of the protected local routes
@@ -173,10 +186,6 @@ looks like a toolshed route.
 
 These routes are privileged but are not changed in this pass:
 
-- LLM routes under `/api/ai/llm`. They use provider keys or gateway authority.
-  They have broader caller shapes than the protected routes. They should get the
-  same kind of caller authentication once their browser and service caller model
-  is written down.
 - Memory WebSocket `session.open`. It already has its own DID-key verification
   path. This change intentionally does not modify that protocol.
 
@@ -196,8 +205,6 @@ These routes are privileged but are not changed in this pass:
 - A verified proof proves control of the DID key. It does not prove that the
   caller is code shipped by the shell. Toolshed does not yet have a server-side
   logged-in user registry or DID allowlist for these local HTTP routes.
-- The deferred privileged routes remain unauthenticated unless they already have
-  a route-specific mechanism.
 - To find the auth cell, the OAuth routes follow its links with the server's
   authority, reading each document on the way whatever its space. Only the
   cell the links lead to is then read or written, and only when the caller may

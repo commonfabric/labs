@@ -30,7 +30,7 @@ export function requireFirstPartyHttpAuth(
       // it depends on the resource: see lib/space-authority.ts, where the
       // ingest control plane resolves the verified DID against the target
       // space's ACL. Routes that spend server-held authority (agent-tools,
-      // sandbox, image, voice, link-preview) still have no such check.
+      // sandbox, image, voice, link-preview, LLM) still have no such check.
     } catch (error) {
       const logger = c.get("logger");
       logger.warn(

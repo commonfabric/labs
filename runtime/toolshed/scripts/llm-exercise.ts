@@ -3,10 +3,16 @@
 /**
  * Smoke-tests the language models a running toolshed serves: asks each one
  * for a one-word answer and reports the ones that failed. `API_URL` names the
- * toolshed, `http://localhost:8000` by default.
+ * toolshed, `http://localhost:8000` by default. The requests are signed with a
+ * key made for the run.
  */
 
+import { Identity } from "@commonfabric/identity";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import {
+  type FirstPartyHttpSigner,
+  signFirstPartyHttpRequest,
+} from "@commonfabric/runner/toolshed-http-auth";
 
 import { colors } from "@/routes/ai/llm/cli.ts";
 
@@ -22,12 +28,15 @@ export interface ExerciseDeps {
   /** The toolshed's origin. */
   apiUrl: string;
   fetch: typeof fetch;
+
+  /** Signs each model request, as the toolshed's model routes require. */
+  signer: FirstPartyHttpSigner;
   log: (line: string) => void;
   logError: (line: string) => void;
 }
 
 async function listModels({ apiUrl, fetch }: ExerciseDeps): Promise<string[]> {
-  const response = await fetch(`${apiUrl}/api/ai/llm/models`, {
+  const response = await fetch(new URL("/api/ai/llm/models", apiUrl), {
     headers: { "Content-Type": "application/json" },
   });
   if (!response.ok) {
@@ -39,7 +48,7 @@ async function listModels({ apiUrl, fetch }: ExerciseDeps): Promise<string[]> {
 /** Asks `modelName` the test prompt, returning whether it answered. */
 async function exercise(
   modelName: string,
-  { apiUrl, fetch, log, logError }: ExerciseDeps,
+  { apiUrl, fetch, signer, log, logError }: ExerciseDeps,
 ): Promise<boolean> {
   const payload = {
     model: modelName,
@@ -55,10 +64,18 @@ async function exercise(
   );
 
   try {
-    const response = await fetch(`${apiUrl}/api/ai/llm`, {
+    const url = new URL("/api/ai/llm", apiUrl);
+    const body = JSON.stringify(payload);
+    const response = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: await signFirstPartyHttpRequest({
+        url,
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signer,
+      }),
+      body,
     });
     if (!response.ok) {
       throw new Error(`HTTP status ${response.status}`);
@@ -129,6 +146,7 @@ if (import.meta.main) {
     await main(Deno.args, {
       apiUrl: Deno.env.get("API_URL") || "http://localhost:8000",
       fetch,
+      signer: await Identity.generate(),
       log: console.log,
       logError: console.error,
     }),

@@ -12,6 +12,32 @@ import { assertJsonTransportSafe } from "./schema-transport.ts";
 
 type PartialCallback = (text: string) => void;
 
+/**
+ * Returns the headers a request to the LLM service is sent with, given the
+ * headers it would otherwise carry: those headers and a proof of which key
+ * sent the request, which the service's model routes require.
+ */
+export type LLMRequestSigner = (request: {
+  url: URL;
+  method: string;
+  headers: Headers;
+  body: string;
+}) => Promise<HeadersInit>;
+
+/** How one request reaches the LLM service. */
+export interface LLMCallOptions {
+  /**
+   * The full endpoint URL for this call, such as
+   * `new URL("/api/ai/llm", host)`. Without one, the call goes to the
+   * process's endpoint (`setLLMUrl`). It lets one runtime send each space's
+   * work to that space's host.
+   */
+  endpoint?: string | URL;
+
+  /** Signs the request. Without it, the request carries no proof. */
+  sign?: LLMRequestSigner;
+}
+
 export class LLMStreamError extends Error {
   constructor(message: string) {
     super(message);
@@ -128,7 +154,8 @@ type MockObjectResponseMatcher = (request: LLMGenerateObjectRequest) => boolean;
  * Answers the requests an `LLMClient` makes in place of the LLM service. While
  * one is installed with `setLLMResponder()`, every request goes to it and none
  * reaches the network. The JSON-transport checks on schemas run first, so a
- * responder sees only requests the service could have received.
+ * responder sees only requests the service could have received. Each request
+ * comes with the endpoint and signer its call was given.
  */
 export interface LLMResponder {
   /**
@@ -139,12 +166,14 @@ export interface LLMResponder {
     request: LLMRequest,
     callback: PartialCallback | undefined,
     abortSignal: AbortSignal | undefined,
+    opts: LLMCallOptions | undefined,
   ): Promise<LLMResponse>;
 
   /** Answers a `generateObject()`. */
   generateObject(
     request: LLMGenerateObjectRequest,
     abortSignal: AbortSignal | undefined,
+    opts: LLMCallOptions | undefined,
   ): Promise<LLMGenerateObjectResponse>;
 }
 
@@ -569,15 +598,7 @@ export class LLMClient {
   async generateObject(
     request: LLMGenerateObjectRequest,
     abortSignal?: AbortSignal,
-    opts?: {
-      /**
-       * Full LLM endpoint URL for THIS call (e.g.
-       * `new URL("/api/ai/llm", host)`); the module-level default
-       * (setLLMUrl) is the fallback. Lets one runtime route per-space
-       * work to that space's host.
-       */
-      endpoint?: string | URL;
-    },
+    opts?: LLMCallOptions,
   ): Promise<LLMGenerateObjectResponse> {
     // The request crosses to the provider as ordinary JSON. Refuse a schema
     // holding a value that would not survive that intact, before anything is
@@ -587,7 +608,9 @@ export class LLMClient {
     // purpose regardless of where it would have gone.
     assertJsonTransportSafe(request.schema, "The generateObject schema");
 
-    if (responder) return await responder.generateObject(request, abortSignal);
+    if (responder) {
+      return await responder.generateObject(request, abortSignal, opts);
+    }
 
     // TODO(danfuzz): `assertJsonTransportSafe` above covers the SCHEMA, but
     // the request's `messages` cross unchecked: a `FabricValue` in message
@@ -595,7 +618,7 @@ export class LLMClient {
     // `{}` here, silently. The payload wants the same transport-safety
     // check the schema gets.
     const response = await this.#post(
-      opts?.endpoint,
+      opts,
       "/generateObject",
       request,
       abortSignal,
@@ -612,7 +635,7 @@ export class LLMClient {
    * @param callback Receives the text so far after each streamed text event.
    *   Without one, a streamed reply is read whole once all of it has arrived.
    * @param abortSignal Optional signal that abandons the request.
-   * @param opts Optional per-call overrides, currently the endpoint.
+   * @param opts Optional per-call endpoint and signer.
    * @returns The full LLM response with content and tool information.
    * @throws If the request fails. The request is issued once, against the
    *   model `request` names; no other model is tried in its place.
@@ -621,10 +644,7 @@ export class LLMClient {
     request: LLMRequest,
     callback?: PartialCallback,
     abortSignal?: AbortSignal,
-    opts?: {
-      /** Per-call LLM endpoint; module-level default is the fallback. */
-      endpoint?: string | URL;
-    },
+    opts?: LLMCallOptions,
   ): Promise<LLMResponse> {
     if (!request.stream && callback) {
       throw new Error(
@@ -643,7 +663,7 @@ export class LLMClient {
     }
 
     if (responder) {
-      return await responder.sendRequest(request, callback, abortSignal);
+      return await responder.sendRequest(request, callback, abortSignal, opts);
     }
 
     // TODO(danfuzz): same gap as `generateObject` above — tool input schemas
@@ -651,7 +671,7 @@ export class LLMClient {
     // `messages`/`system` data is not, and a `FabricValue` in it stringifies
     // to `{}` here, silently.
     const response = await this.#post(
-      opts?.endpoint,
+      opts,
       "",
       request,
       abortSignal,
@@ -662,13 +682,14 @@ export class LLMClient {
   }
 
   /**
-   * POSTs `request` as JSON to `path` under `endpoint` (the process's endpoint
-   * where the call names none), and returns the response once it has
-   * succeeded. A failed response is logged under `label`, with a hint naming
-   * `parameters` where the request is to blame, and thrown.
+   * POSTs `request` as JSON to `path` under the endpoint `opts` names (the
+   * process's endpoint where it names none), signed by its signer, and returns
+   * the response once it has succeeded. A failed response is logged under
+   * `label`, with a hint naming `parameters` where the request is to blame,
+   * and thrown.
    */
   async #post(
-    endpoint: string | URL | undefined,
+    opts: LLMCallOptions | undefined,
     path: string,
     request: LLMRequest | LLMGenerateObjectRequest,
     abortSignal: AbortSignal | undefined,
@@ -680,10 +701,16 @@ export class LLMClient {
     if (_isTestEnvironment && send === globalThis.fetch) {
       throw new Error(TEST_GUARD_MESSAGE);
     }
-    const response = await send(endpointFor(endpoint) + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
+    const url = new URL(endpointFor(opts?.endpoint) + path);
+    const method = "POST";
+    const headers = new Headers({ "Content-Type": "application/json" });
+    const body = JSON.stringify(request);
+    const response = await send(url, {
+      method,
+      headers: opts?.sign
+        ? await opts.sign({ url, method, headers, body })
+        : headers,
+      body,
       signal: abortSignal,
     });
     if (!response.ok) {
