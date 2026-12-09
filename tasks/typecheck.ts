@@ -31,6 +31,7 @@ const DIRS = [
   "base/api",
   "runtime/cf-harness",
   "runtime/cli",
+  "runtime/compiled-runtime",
   "connectors/agents/connector",
   "connectors/agents/debug-view",
   "connectors/agents/host",

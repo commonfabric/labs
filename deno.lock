@@ -75,9 +75,9 @@
     "npm:@ai-sdk/groq@^4.0.12": "4.0.12_zod@4.4.3",
     "npm:@ai-sdk/openai@^4.0.16": "4.0.16_zod@4.4.3",
     "npm:@ai-sdk/otel@^1.0.31": "1.0.31_zod@4.4.3",
-    "npm:@anthropic-ai/claude-agent-sdk@0.3.206": "0.3.206_@anthropic-ai+sdk@0.112.3__zod@4.4.3_@modelcontextprotocol+sdk@1.29.0__zod@4.4.3_zod@4.4.3",
+    "npm:@anthropic-ai/claude-agent-sdk@0.3.206": "0.3.206_@anthropic-ai+sdk@0.112.3_@modelcontextprotocol+sdk@1.29.0_zod@4.4.3",
     "npm:@arizeai/openinference-semantic-conventions@^2.5.0": "2.5.0",
-    "npm:@arizeai/openinference-vercel@^3.1.0": "3.1.0_@ai-sdk+otel@1.0.31__zod@4.4.3_@opentelemetry+api@1.9.1_ai@7.0.31__zod@4.4.3_zod@4.4.3",
+    "npm:@arizeai/openinference-vercel@^3.1.0": "3.1.0_@ai-sdk+otel@1.0.31_@opentelemetry+api@1.9.1_ai@7.0.31_zod@4.4.3",
     "npm:@babylonjs/core@9.23.0": "9.23.0",
     "npm:@binclusive/tree-sitter-kotlin-wasm@0.1.0": "0.1.0",
     "npm:@binclusive/tree-sitter-swift-wasm@0.1.0": "0.1.0",
@@ -126,7 +126,7 @@
     "npm:@types/ws@8.18.1": "8.18.1",
     "npm:@types/ws@^8.18.1": "8.18.1",
     "npm:@viz-js/viz@3.26.0": "3.26.0",
-    "npm:@xyflow/react@^12.11.5": "12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5__@types+react@19.2.18_react@19.2.8_react-dom@19.2.8__react@19.2.8",
+    "npm:@xyflow/react@^12.11.5": "12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5_react@19.2.8_react-dom@19.2.8",
     "npm:ai@^7.0.31": "7.0.31_zod@4.4.3",
     "npm:ajv@^8.20.0": "8.20.0",
     "npm:d3-array@^3.2.4": "3.2.4",
@@ -159,7 +159,7 @@
     "npm:react@19.2.8": "19.2.8",
     "npm:ses@^2.2.0": "2.2.0",
     "npm:source-map-js@^1.2.1": "1.2.1",
-    "npm:stoker@^2.0.1": "2.0.1_@hono+zod-openapi@1.5.1__hono@4.12.31__zod@4.4.3_hono@4.12.31",
+    "npm:stoker@^2.0.1": "2.0.1_@hono+zod-openapi@1.5.1_hono@4.12.31",
     "npm:tree-sitter-bash@0.25.1": "0.25.1",
     "npm:tree-sitter-python@0.25.0": "0.25.0",
     "npm:turndown@^7.2.4": "7.2.4",
@@ -167,7 +167,7 @@
     "npm:unicode-case-folding@1.1.1": "1.1.1",
     "npm:web-tree-sitter@0.26.12": "0.26.12",
     "npm:ws@8.22.0": "8.22.0",
-    "npm:ws@^8.21.3": "8.21.3",
+    "npm:ws@^8.21.3": "8.22.0",
     "npm:zod@^4.4.3": "4.4.3"
   },
   "jsr": {
@@ -525,7 +525,7 @@
       "os": ["win32"],
       "cpu": ["x64"]
     },
-    "@anthropic-ai/claude-agent-sdk@0.3.206_@anthropic-ai+sdk@0.112.3__zod@4.4.3_@modelcontextprotocol+sdk@1.29.0__zod@4.4.3_zod@4.4.3": {
+    "@anthropic-ai/claude-agent-sdk@0.3.206_@anthropic-ai+sdk@0.112.3_@modelcontextprotocol+sdk@1.29.0_zod@4.4.3": {
       "integrity": "sha512-KljDh9Pg4YCYpoXS8dnWoVSsOHtU4yLCW268K2iOruSxFXE8/Tay6DPvmJzYuqjP5YLNYfj05ZGykwZSUn6GXA==",
       "dependencies": [
         "@anthropic-ai/sdk",
@@ -574,7 +574,7 @@
     "@arizeai/openinference-semantic-conventions@2.5.0": {
       "integrity": "sha512-4ZeSwiFX3YxB0WSE6x568wM4PVHiYmz3yiOxic6WGKVrE/KIGggMFP/eqUNQhikBKP68IDV0qiILlZAIYnheAQ=="
     },
-    "@arizeai/openinference-vercel@3.1.0_@ai-sdk+otel@1.0.31__zod@4.4.3_@opentelemetry+api@1.9.1_ai@7.0.31__zod@4.4.3_zod@4.4.3": {
+    "@arizeai/openinference-vercel@3.1.0_@ai-sdk+otel@1.0.31_@opentelemetry+api@1.9.1_ai@7.0.31_zod@4.4.3": {
       "integrity": "sha512-DDOjfTJpKxb6JYkjhSrlzdIOKXX1zSlXFDjRqGJDgDjbVBEZpqsQeyV1OIRmf0YcftiFk9gCIL/2EpgSllsMeg==",
       "dependencies": [
         "@ai-sdk/otel",
@@ -1123,7 +1123,8 @@
         "@opentelemetry/resources",
         "@opentelemetry/sdk-trace",
         "@opentelemetry/semantic-conventions@1.43.0"
-      ]
+      ],
+      "deprecated": true
     },
     "@opentelemetry/sdk-trace-web@2.9.0_@opentelemetry+api@1.9.1": {
       "integrity": "sha512-LS4XlzOK3e6YYdt84m15AmRR04121rKipmifi4XFZToH1h75f7F2bzHLbB1NMgIEYJ0jSKYm4VsK5mws/5kfTQ==",
@@ -1131,7 +1132,8 @@
         "@opentelemetry/api",
         "@opentelemetry/core@2.9.0_@opentelemetry+api@1.9.1",
         "@opentelemetry/sdk-trace-base"
-      ]
+      ],
+      "deprecated": true
     },
     "@opentelemetry/sdk-trace@2.9.0_@opentelemetry+api@1.9.1": {
       "integrity": "sha512-sGA19HvtrrSKYsseHphluH6j3p6Xa3fqc7c7y8f/7mYWejc1lyDFcpSdD1kYa50HCLUeEo4zA5bW0pniaPszuw==",
@@ -1394,7 +1396,7 @@
     "@workflow/serde@4.1.0": {
       "integrity": "sha512-pav4F2BoirECWR7Nf1TKt+2eETcBj7jj4cBefQ8VXQCA6NPkaKeLfj/zMgi+3zYV5ZIBT4GuUiphsj0/b9hPQQ=="
     },
-    "@xyflow/react@12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5__@types+react@19.2.18_react@19.2.8_react-dom@19.2.8__react@19.2.8": {
+    "@xyflow/react@12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5_react@19.2.8_react-dom@19.2.8": {
       "integrity": "sha512-QqoryGkqEhWBuQN9bZWRKhwr3Uoj9lCGj/tg0NnIWHHEOXV+5c8cYsc7Q9TST63V92lHqcNV9P5cjvJ9ZAmblQ==",
       "dependencies": [
         "@types/react",
@@ -2674,7 +2676,7 @@
     "statuses@2.0.2": {
       "integrity": "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw=="
     },
-    "stoker@2.0.1_@hono+zod-openapi@1.5.1__hono@4.12.31__zod@4.4.3_hono@4.12.31": {
+    "stoker@2.0.1_@hono+zod-openapi@1.5.1_hono@4.12.31": {
       "integrity": "sha512-liSQNnJmn8fWSEan7sVaFe6iSHuN3X02fDGLS6snwW+FUuKi5HmKUHm3P+Kzr5xiDPqRpmSTtmGEBbSL9H2zkQ==",
       "dependencies": [
         "@hono/zod-openapi",
@@ -2782,9 +2784,6 @@
     "wrappy@1.0.2": {
       "integrity": "sha512-l4Sp/DRseor9wL6EvV2+TuQn63dMkPjZ/sp9XkghTEbV9KlPS1xUsZ3u7/IQO4wxtcFB4bgpQPRcR3QCvezPcQ=="
     },
-    "ws@8.21.3": {
-      "integrity": "sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw=="
-    },
     "ws@8.22.0": {
       "integrity": "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="
     },
@@ -2882,6 +2881,13 @@
           "npm:typescript@6.0.3"
         ]
       },
+      "base/felt": {
+        "dependencies": [
+          "jsr:@deno/esbuild-plugin@^1.2.1",
+          "jsr:@std/fmt@^1.0.10",
+          "npm:esbuild@~0.25.12"
+        ]
+      },
       "base/identity": {
         "dependencies": [
           "npm:@noble/ed25519@^3.1.0",
@@ -2929,6 +2935,11 @@
           "npm:@anthropic-ai/claude-agent-sdk@0.3.206"
         ]
       },
+      "dashboard": {
+        "dependencies": [
+          "npm:@resvg/resvg-js@2.6.2"
+        ]
+      },
       "patterns": {
         "dependencies": [
           "npm:@opentelemetry/api@^1.9.1",
@@ -2964,6 +2975,12 @@
           "npm:tree-sitter-python@0.25.0",
           "npm:typescript@6.0.3",
           "npm:web-tree-sitter@0.26.12"
+        ]
+      },
+      "runtime/compiled-runtime": {
+        "dependencies": [
+          "jsr:@db/sqlite@0.13.0",
+          "npm:typescript@6.0.3"
         ]
       },
       "runtime/deno-web-test": {
@@ -3094,18 +3111,6 @@
         "dependencies": [
           "jsr:@std/yaml@^1.0.12",
           "npm:typescript@6.0.3"
-        ]
-      },
-      "dashboard": {
-        "dependencies": [
-          "npm:@resvg/resvg-js@2.6.2"
-        ]
-      },
-      "base/felt": {
-        "dependencies": [
-          "jsr:@deno/esbuild-plugin@^1.2.1",
-          "jsr:@std/fmt@^1.0.10",
-          "npm:esbuild@~0.25.12"
         ]
       }
     }

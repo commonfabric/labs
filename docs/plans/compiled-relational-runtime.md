@@ -1,7 +1,9 @@
 # Compiled relational runtime
 
-**Status:** proposed architecture, latency contract, and Phase 0 validation
-plan. Companion visual walkthrough:
+**Status:** architecture, latency contract, and reference substrate
+(`@commonfabric/compiled-runtime` under `runtime/compiled-runtime/`, validated in
+[the December 2026 validation record](../history/development/performance/2026-12-09-compiled-relational-runtime-validation.md)).
+Companion visual walkthrough:
 [`compiled-relational-runtime-explainer.html`](compiled-relational-runtime-explainer.html).
 
 Common Fabric executes agent-authored reactive multiplayer programs
@@ -261,15 +263,19 @@ functions run faster—pattern code is already `< 3%` of CPU. It speeds up Commo
 Fabric by letting the runtime know **every relation schema, dependency edge,
 view template, and CFC label derivation without executing JavaScript**.
 
-A survey of `221` pattern files (`1,310` reactive callbacks, `697` handlers)
-under `patterns/system`, `patterns/product`, `patterns/apps`, and
-`patterns/showcase` shows that `97%` of reactive callbacks contain no loop,
-reassignment, `try`, or write (`66%` are three lines or shorter), and zero
-pattern files use classes, `async`/promises, timers, or external npm imports in
-pattern modules. Roughly `80%` of pattern logic is declarative dataflow or short
-handlers, `10–16%` uses pure local mutation/loops (such as board scorers or
-parsers), and only `3–5%` writes from reactive `lift`s or stringifies entity
-IDs.
+An automated AST lowering census (`runPatternCorpusCensus`) across `289`
+non-test pattern modules (`2,114` callbacks and bodies: `1,367` reactive
+`computed`/`lift`/`derive` callbacks, `677` `handler`/`action` callbacks, and
+`70` stateful `pattern` bodies) under `patterns/system`, `patterns/product`,
+`patterns/apps`, `patterns/examples`, and `patterns/showcase` confirms that
+**`95.79%` (`2,025 / 2,114`)** lower directly without a
+`LegacyCompartmentNode` (`1,951` declarative `GraphIR` callbacks plus `74`
+fuel-metered `TypedSSA` local-loop/let callbacks). Only `23` (`1.09%`) perform
+durable `Cell` writes inside reactive callbacks, and **zero** pattern modules
+use `eval`, `Proxy`, `async`/promises, or timers—all `66` `legacy-compartment`
+sites consist solely of `Date.now()` (`60`) and `Math.random()` (`6`), which
+auto-lower inside deterministic handlers to `event.timeSec * 1000` and
+`seeded_rand_u64` to reach **`98.91%` (`2,091 / 2,114`)** direct lowering.
 
 The authoring language therefore stays **legal TypeScript and JSX**:
 - Authors import `pattern`, `computed`, `handler`, `Relation`, `Statement`,
@@ -305,18 +311,24 @@ server and enclave trusted computing base (TCB):
   enumeration), fuel bounds, handler read/write set covers, and conservative or
   spec-derived flow-label equations (acting as the trusted flow-precision
   component under CFC §8.9.1).
-- **Zero-`unsafe` safe-Rust SSA Bytecode VM (`~3k` LOC, `~100 ns` load):**
-  Executes verified `TypedSSA` directly over descriptor-indexed binary tuples,
-  kernel-owned opaque capability slot tables, an in-transaction write-back
-  overlay (preserving read-your-own-writes inside loops), and lightweight SSA
-  register `(conf_id, integ_ref)` sidecars with explicit `pc_push` / `pc_pop`
-  instructions.
+- **Zero-`unsafe` safe-Rust SSA Bytecode VM (`~3k–4.5k` LOC, `~100 ns` plan
+  load):** Executes verified `TypedSSA` directly over descriptor-indexed binary
+  tuples, kernel-owned opaque capability slot tables, an in-transaction
+  write-back overlay (preserving read-your-own-writes inside loops and rolling
+  back both tuple writes and `allocate_seq` counter allocations on turn fault),
+  and lightweight SSA register `(conf_id, integ_ref)` sidecars with explicit
+  `pc_push` / `pc_pop` instructions. Every core Rust module (`core_types`,
+  `verifier`, `vm`, `lthash`) enforces `#![forbid(unsafe_code)]`; under Rust
+  Edition 2024, only the outer WASM `cdylib` symbol shim uses
+  `#[unsafe(no_mangle)]` over safe arena byte buffers with zero raw pointer
+  dereferences.
   - On the **server / enclave**, the VM runs natively inside the Rust space
     worker crate with canonical `f64` NaN normalization and zero GC pauses.
   - In the **browser**, that exact Rust VM compiles once into **one shared,
-    immutable, Cache-API-pinned `.wasm` engine** that loads `2–15 KB`
-    `PlanBundle` bytecode blobs in microseconds—avoiding `10–30` separate
-    `.wasm` module instantiations on composite screens like `Home` or `Loom`.
+    immutable, Cache-API-pinned `.wasm` engine (`< 128 KiB` uncompressed,
+    `~0.64 ms` cold instantiation)** that loads `2–15 KB` `PlanBundle` bytecode
+    blobs in microseconds—avoiding `10–30` separate `.wasm` module
+    instantiations on composite screens like `Home` or `Loom`.
   - A **canonical Reference Interpreter** defines the single ground-truth
     semantics for replay verifiers and differential optimizer testing.
 - **Per-callback Legacy Compartment Nodes:** Any `lift` or handler body that the
@@ -479,7 +491,9 @@ across compiled plans, replication, and effect outboxes:
     bookmarks) route physically to the issuer's isolated **per-user partition**
     (`userSeq`), preventing an unprivileged member from inserting a private row
     into a shared table to force `fail`-mode refusals or 1-bit existence
-    oracles.
+    oracles. (`sharedPartitionMaxExistenceConf` acts strictly as the partition
+    routing gate and is never stamped onto a row's `declared` label, keeping
+    `Public` statements genuinely public inside a space-max partition.)
 
 **CFC §8.17 two-viewer truth table (1 shared `Space(Board)` edge + 1 private
 `User(Alice)` edge):**
@@ -711,7 +725,9 @@ records while preserving strict 1:1 correspondence with `commonfabric/specs`:
     `(exchangedConfId, boundaryProfileId, viewerEpoch, policyEpoch, grantEpoch)
     -> validUntilSec` (resolving `TrustGate` against `viewerTrustClosure` and
     distinguishing §8.10.5 routing vs. content roles), while **never caching**
-    single-use grants or `valueRef` discharges.
+    single-use grants or `valueRef` discharges (and re-enabling value-intrinsic
+    exchange rules whenever Stage-2 `valueRefDischarges` such as
+    `CaveatScreened(valueRef)` inject fresh value-bound evidence).
 - **Direct `check-cfc-correspondence` Kernel delegation:** Every interner cache
   miss evaluates the pure, spec-pinned critical functions from
   [`cfc-spec-correspondence.md`](../development/cfc-spec-correspondence.md)
@@ -837,9 +853,12 @@ by `50 ms` WAN RTT—relies on four mechanisms:
    2 maintains the grant-checked projected Z-set for Space A's principal—
    applying CFC §4.6.4.1 cross-space metadata isolation (`public` /
    `commitment` / opaque `reference`)—and pushes binary Z-set deltas (`0.5` WAN
-   RTT) over a persistent multiplexed mTLS/QUIC federation connection alongside
-   a short cryptographic **Authority & Revocation Lease** (`validUntilSec`,
-   paired with immediate push revocation on ACL/grant withdrawal). While the
+   RTT) carrying a compact per-frame `(wireLabelIdx -> redacted
+   InternedConfClause[])` dictionary (re-stamped into the consumer's local
+   `ConfClassInterner` on arrival) over a persistent multiplexed mTLS/QUIC
+   federation connection alongside a short cryptographic **Authority &
+   Revocation Lease** (`validUntilSec`, paired with immediate push revocation on
+   ACL/grant withdrawal). While the
    lease is valid, Server 1 evaluates joins against the local mirror in
    `≤ 0.5 ms` (`0` WAN RTTs) and records pinned `(spaceBDid, seqB, mmrRootB)`
    witnesses in commits, failing closed (`RemoteState::Unavailable`) if a lease
@@ -930,10 +949,15 @@ more server-driven cold-load modes**:
 | **Mode B (Server-Bound Slot Frames)** | Medium (+ Tier-2 & hole evaluation) | Fast (`< 15 KB` shim stamps templates & composer before `.wasm` loads) | Avoids server Lit DSD maintenance while decoupling first screen from `.wasm` boot. |
 | **Mode C (Streaming Auth HTML + DSD)** | Highest (+ HTML/DSD serialization) | Fastest (`1` HTTP stream overlaps CSS/modulepreload with parked DB wake; instant first paint) | Requires strict server/client DSD template parity across `cf-*` Lit components. |
 
-Mode A is non-negotiable for every cold load; **Modes B and C are built and
-benchmarked head-to-head** on cold `Home` and `FabriChatRoom` opens under
-`50 ms` RTT so measurements—not guesswork—pick the default document-navigation
-path.
+Mode A is non-negotiable for every cold load; head-to-head measurements across
+`Home` and `FabriChatRoom` under `50 ms` RTT show that **Mode C and Mode A pair
+as a hybrid default**: initial HTTP `GET` document navigations use **Mode C**
+(flushing `<head>` and `modulepreload` hints at `t = 25 ms` prior to parked DB
+wake and delivering instant server-checked DSD first paint + pre-hydration
+composer capture in `~51.6–102.6 ms`), while subsequent in-session route
+transitions (where `.wasm` and `cf-*` custom elements are already warm) use
+**Mode A** (`4.6–12.2 KB` binary tuple closure, `2.1×–2.5×` smaller wire
+payload than HTML+DSD).
 
 ### 5.2 Live client DOM bridge, Lit `cf-*` bindings, and sealed `<cf-iframe>`
 
@@ -1320,3 +1344,108 @@ full compiler migration or custom MMR disk storage:
    `BLAKE3-LtHash` + 4-tier slotted binary engine with AEAD hash-chained pages,
    `2f+1` witness quorum anti-rollback countersigning, and attested enclave key
    handoff—held bit-exact against the Reference Interpreter.
+
+---
+
+## 9. Implementation feedback and lessons for a clean-slate build
+
+Building and validating the reference implementation
+(`@commonfabric/compiled-runtime`, recorded in
+[the December 2026 validation report](../history/development/performance/2026-12-09-compiled-relational-runtime-validation.md))
+surfaced twelve concrete lessons that a clean-slate production build should
+apply from day one:
+
+1. **Compiler AST boundary rules eliminate false reactive-write errors and lift
+   direct lowering to `98.91%`:**
+   - Patterns routinely embed imperative JSX event callbacks (`onClick={() =>
+     stream.send(...)}`, `oncf-*`) inside JSX trees returned by `computed()` or
+     `pattern()`, and allocate unescaped local JS `Array` / `Map` scratch
+     collections (`const out = []; out.push(...)`). Stopping reactive-write AST
+     traversal at `JsxAttribute` event props and tracking lexical local
+     collections eliminated `37+` false positives across the `289`-file corpus,
+     isolating the exact `23` genuine reactive-write sites.
+   - Across all `2,114` analyzed callbacks, `60` of `66` `legacy-compartment`
+     sites are `Date.now()` and the remaining `6` are `Math.random()`. Lowering
+     handler `Date.now()` to `event.timeSec * 1000` (with an info diagnostic
+     noting `1 s` causal quantization) and handler `Math.random()` to
+     `seeded_rand_u64` raises direct lowering from **`95.79%` to `98.91%`**.
+   - Compile-time CFC §8.17 `skipPolicy` checks on `rowMode: "cleared"` must
+     inspect the joined `tableKind === "statement"` (`Statement` / `AspectDef`)
+     rather than the left-hand owned base `Relation` (which defaults to
+     `skipPolicy: "forbidden"`).
+2. **Rust Edition 2024 `#![forbid(unsafe_code)]` split & `< 128 KiB` `.wasm`
+   discipline:**
+   - Under `rustc 1.93+` (Edition 2024), `#[no_mangle]` is an unsafe attribute
+     (`#[unsafe(no_mangle)]`). Enforce `#![forbid(unsafe_code)]` on every
+     internal module (`core_types`, `verifier`, `vm`, `lthash`) and keep only a
+     `~200`-LOC outer `cdylib` arena shim under `#![deny(unsafe_op_in_unsafe_fn)]`
+     with zero raw pointer dereferences.
+   - Standard Rust `HashMap` / `BTreeMap`, `format!()` panic formatting, and
+     unconditional `#[derive(Debug)]` push the shared browser `.wasm` past
+     `190 KiB`. Using compact `SortedMap<K, V>` over `Vec`, static `&'static str`
+     fault codes, and `#[cfg_attr(test, derive(Debug))]` keeps the full codec +
+     verifier + Thompson NFA regex + `SsaVm` + BLAKE3-LtHash `.wasm` at
+     **`126.2 KiB`** (`0.64 ms` cold instantiation).
+   - Differential testing between `WasmCoreEngine` and `ReferenceInterpreter`
+     caught that `allocate_seq` sequence allocations inside a handler turn must
+     roll back alongside `TxOverlay` tuple writes whenever a later instruction
+     faults (`FuelExhausted` or `ConfidentialControlFlowLeak`).
+3. **Two-Stage `TrustGate` interaction with Stage-2 `valueRefDischarges`:**
+   - Stage 2 (`checkBoundary`) normally passes
+     `admitsRulesOfKind("not-value-intrinsic")` because Stage 1 (`observeSlot`)
+     already evaluated location-scoped value-intrinsic exchange rules before
+     input joins. When a `<TrustedSurface>` review supplies Stage-2
+     `valueRefDischarges` (`CaveatScreened(valueRef)`), Stage 2 must re-enable
+     value-intrinsic exchange rules (and bypass the boundary memo cache) so the
+     freshly discharged value-bound witness can fire its matching rule.
+4. **Partition admission ceiling vs. row `declared` confidentiality:**
+   - `sharedPartitionMaxExistenceConf` on a `Statement` schema is strictly a
+     partition-routing predicate (`canFlow(existenceConf,
+     sharedPartitionMaxExistenceConf)`). Never copy it onto `header.declaredConf`:
+     doing so taints `Public` statements written into a space-ceiling board with
+     `Space(Board)`.
+5. **Narrow-waist `top_k(K)` `mat` checkpoints and wake ownership:**
+   - Serializing all `N = 10,000` Tier-1 scan rows into a `top_k(50)` `mat`
+     checkpoint added `~77 ms` of cold-wake deserialization even though
+     `rowsVisited` on `cur` was `50`. Capping `top_k(K)` `mat` checkpoints to
+     the sorted top `max(4 * K, 256)` binary tuples keeps `COLD` wake `O(K)`
+     regardless of history size.
+   - `ServerFirstScreenAssembler` must let `DemandIvmEngine.pull()` drive
+     `TupleStore.wakeFromCold()` rather than waking the store beforehand, so the
+     engine deterministically enters Regime 5 (`loadMatCheckpoint` + tail delta
+     replay).
+6. **Lazy single-slot projection on `Cold` `1,000`-row scans & `Maintained`
+   `viewerCache` reuse:**
+   - Reusing the frontier-guarded `viewerCache` on `Maintained` pulls (cleared
+     automatically on every touching delta or policy epoch bump, and bypassed
+     for single-use grants / `valueRef` discharges) drops `Maintained` `K = 50`
+     reads from `0.29 ms` to **`1.5 µs`**.
+   - On `Cold` `1,000`-row one-shot scans over Stage A `@db/sqlite` FFI, eager
+     full-row JS object decoding creates a `~3.0–3.4 ms` FFI/allocation floor
+     (`<= 4.0 ms` p95). Hitting `< 0.5–1.0 ms` median on `1,000`-row `Cold`
+     scans requires evaluating predicates directly against lazy `16 B`-directory
+     `readBinaryTupleSlot` slices inside Rust before materializing surviving JS
+     objects.
+   - Like `aggregate`, `distinct` must normalize `(createdSeq: 0, opIdx: 0)` on
+     emitted deduplicated tuples so duplicate insert/retract orderings never
+     drift from a full-recomputation oracle.
+7. **macOS `fsync` vs. `F_FULLFSYNC` benchmark parity, WAL tail seek, and
+   fail-closed enclave wake:**
+   - On macOS/APFS, Rust/Deno `syncDataSync()` invokes `fcntl(fd, F_FULLFSYNC)`
+     (`~3.8–4.0 ms` NVMe cache flush per unbatched commit), whereas SQLite's
+     default `PRAGMA synchronous = FULL` uses `fsync()` (`~0.42 ms`) unless
+     `PRAGMA fullfsync = ON` is set. Storage A/B attribution runs must match
+     `fullfsync` settings (or compare group-commit bursts, where
+     `MmrSlottedTupleStore` completes `100` waves in `11.0 ms` vs. `13.1 ms` on
+     SQLite).
+   - Storing `appliedCheckpointWalOffset` alongside `appliedSeq` lets `COLD`
+     MMR recovery `seek()` directly to uncheckpointed tail frames, and any
+     `EnclavePageAuthenticationError` during `wakeFromCold()` must leave
+     `isParkedCold() === true` so retries cannot observe partial state.
+8. **Cross-actor / cross-server `ConfClassId` wire dictionary re-stamping:**
+   - Because `ConfClassId: u32` integers are local to each `SpaceActor`'s
+     `ConfClassInterner`, `CFT1` binary tuple `16 B` slot directories carry
+     sender-local IDs. Every cross-space and federated `ZSetDelta` frame must
+     ship a compact per-frame `(wireLabelIdx -> §4.6.4.1 redacted
+     InternedConfClause[])` table and re-stamp the `16 B` slot directory into
+     the receiver's interner on arrival.

@@ -29,6 +29,7 @@
     "./runtime/agent-runner",
     "./runtime/cf-harness",
     "./runtime/cli",
+    "./runtime/compiled-runtime",
     "./runtime/deno-web-test",
     "./runtime/fuse",
     "./runtime/generated-patterns",

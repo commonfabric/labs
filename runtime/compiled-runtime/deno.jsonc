@@ -1,0 +1,18 @@
+{
+  "name": "@commonfabric/compiled-runtime",
+  "exports": {
+    ".": "./src/index.ts",
+    "./for-testing-only": "./src/for-testing-only.ts"
+  },
+  "tasks": {
+    "build-wasm": "deno run --frozen --allow-read --allow-write=./artifacts,/tmp,/var/folders --allow-run=rustc --allow-env ./scripts/build-wasm.ts",
+    "check": "deno check .",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --allow-read --allow-write=/tmp,/var/folders --allow-ffi --allow-env test/**/*.test.ts",
+    "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test"
+  },
+  "imports": {
+    // Dependency guide: ../../docs/development/DEPENDENCIES.md
+    "@db/sqlite": "jsr:@db/sqlite@0.13.0",
+    "typescript": "npm:typescript@6.0.3"
+  }
+}

@@ -1,0 +1,1240 @@
+#![forbid(unsafe_code)]
+
+//! Core binary tuple format (`CFT1` with 16-byte-per-slot directory),
+//! `TypedSsaFunction` IR types, and zero-dependency binary wire codecs.
+
+pub const TUPLE_MAGIC: &[u8; 4] = b"CFT1";
+pub const TUPLE_HEADER_BYTES: usize = 64;
+pub const TUPLE_SLOT_ENTRY_BYTES: usize = 16;
+pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+pub const TAG_NULL: u8 = 0;
+pub const TAG_BOOL: u8 = 1;
+pub const TAG_I64: u8 = 2;
+pub const TAG_F64: u8 = 3;
+pub const TAG_DECIMAL128: u8 = 4;
+pub const TAG_UTF8: u8 = 5;
+pub const TAG_BYTES: u8 = 6;
+pub const TAG_CAP: u8 = 7;
+pub const TAG_CRDT_TEXT: u8 = 8;
+pub const TAG_TUPLE: u8 = 9;
+
+pub const FLAG_IS_ASCII: u8 = 0x01;
+pub const FLAG_HAS_EXPIRY: u8 = 0x02;
+pub const FLAG_BOOL_TRUE: u8 = 0x04;
+pub const FLAG_HAS_SEQ_HI16: u8 = 0x08;
+
+/// Canonicalizes any IEEE-754 `f64` NaN to the quiet NaN payload `0x7ff8_0000_0000_0000`.
+#[inline]
+pub fn canonicalize_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(CANONICAL_NAN_BITS)
+    } else {
+        v
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CapRight {
+    Compare = 0,
+    Read = 1,
+    Write = 2,
+    Stream = 3,
+}
+
+impl CapRight {
+    pub fn from_u8(v: u8) -> Result<Self, CodecError> {
+        match v {
+            0 => Ok(Self::Compare),
+            1 => Ok(Self::Read),
+            2 => Ok(Self::Write),
+            3 => Ok(Self::Stream),
+            _ => Err(CodecError("invalid capability right tag")),
+        }
+    }
+
+    pub fn allows_narrow_to(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Write, Self::Write | Self::Read | Self::Compare) => true,
+            (Self::Stream, Self::Stream | Self::Read | Self::Compare) => true,
+            (Self::Read, Self::Read | Self::Compare) => true,
+            (Self::Compare, Self::Compare) => true,
+            _ => false,
+        }
+    }
+
+    pub fn satisfies_expected(self, expected: SsaValueType) -> bool {
+        match expected {
+            SsaValueType::CapCompare => true,
+            SsaValueType::CapRead => matches!(self, Self::Read | Self::Write | Self::Stream),
+            SsaValueType::CapWrite => matches!(self, Self::Write),
+            SsaValueType::CapStream => matches!(self, Self::Stream),
+            _ => false,
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct CapabilityRef {
+    pub right: CapRight,
+    pub handle_id: String,
+    pub target_space_did: String,
+    pub grant_id: Option<String>,
+    pub link_conf_id: u32,
+    pub link_integ_id: u32,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub enum ScalarValue {
+    Null,
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Decimal128 { mantissa: i128, scale: u8 },
+    Utf8 { text: String, is_ascii: bool },
+    Bytes(Vec<u8>),
+    Cap(CapabilityRef),
+    CrdtText(String),
+}
+
+impl ScalarValue {
+    pub fn utf8(text: String) -> Self {
+        let is_ascii = text.is_ascii();
+        Self::Utf8 { text, is_ascii }
+    }
+
+    pub fn matches_ssa_type(&self, expected: SsaValueType) -> bool {
+        match (self, expected) {
+            (Self::Null, SsaValueType::Null) => true,
+            (Self::Bool(_), SsaValueType::Bool) => true,
+            (Self::I64(_), SsaValueType::I64) => true,
+            (Self::F64(_), SsaValueType::F64) => true,
+            (Self::Decimal128 { .. }, SsaValueType::Decimal128) => true,
+            (Self::Utf8 { .. }, SsaValueType::Utf8) => true,
+            (Self::Bytes(_), SsaValueType::Bytes) => true,
+            (Self::Cap(cap), _) => cap.right.satisfies_expected(expected),
+            _ => false,
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RowLabelHeader {
+    pub declared_conf_id: u32,
+    pub declared_integ_id: u32,
+    pub derived_conf_id: u32,
+    pub derived_integ_id: u32,
+    pub shape_conf_id: u32,
+    pub link_carried_conf_id: u32,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TupleSlotMeta {
+    pub slot_id: u16,
+    pub conf_id: u32,
+    pub integ_id: u32,
+    pub last_slot_write_seq: u64,
+    pub expiry_epoch_sec: Option<u64>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct DecodedTupleSlot {
+    pub meta: TupleSlotMeta,
+    pub value: ScalarValue,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct StoredTuple {
+    pub relation_id: u32,
+    pub descriptor_id: u32,
+    pub primary_key: String,
+    pub created_seq: u64,
+    pub op_idx: u32,
+    pub updated_seq: u64,
+    pub header: RowLabelHeader,
+    pub slots: Vec<TupleSlotMeta>,
+    pub values: Vec<ScalarValue>,
+    pub issuer_did: Option<String>,
+    pub writer_plan_hash: Option<String>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SsaValueType {
+    Null = 0,
+    Bool = 1,
+    I64 = 2,
+    F64 = 3,
+    Decimal128 = 4,
+    Utf8 = 5,
+    Bytes = 6,
+    CapCompare = 7,
+    CapRead = 8,
+    CapWrite = 9,
+    CapStream = 10,
+    Tuple = 11,
+}
+
+impl SsaValueType {
+    pub fn from_u8(v: u8) -> Result<Self, CodecError> {
+        match v {
+            0 => Ok(Self::Null),
+            1 => Ok(Self::Bool),
+            2 => Ok(Self::I64),
+            3 => Ok(Self::F64),
+            4 => Ok(Self::Decimal128),
+            5 => Ok(Self::Utf8),
+            6 => Ok(Self::Bytes),
+            7 => Ok(Self::CapCompare),
+            8 => Ok(Self::CapRead),
+            9 => Ok(Self::CapWrite),
+            10 => Ok(Self::CapStream),
+            11 => Ok(Self::Tuple),
+            _ => Err(CodecError("invalid SsaValueType tag")),
+        }
+    }
+
+    pub fn is_cap(self) -> bool {
+        matches!(
+            self,
+            Self::CapCompare | Self::CapRead | Self::CapWrite | Self::CapStream
+        )
+    }
+
+    pub fn as_cap_right(self) -> Option<CapRight> {
+        match self {
+            Self::CapCompare => Some(CapRight::Compare),
+            Self::CapRead => Some(CapRight::Read),
+            Self::CapWrite => Some(CapRight::Write),
+            Self::CapStream => Some(CapRight::Stream),
+            _ => None,
+        }
+    }
+
+    pub fn from_cap_right(right: CapRight) -> Self {
+        match right {
+            CapRight::Compare => Self::CapCompare,
+            CapRight::Read => Self::CapRead,
+            CapRight::Write => Self::CapWrite,
+            CapRight::Stream => Self::CapStream,
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FunctionRole {
+    Kernel = 0,
+    Handler = 1,
+}
+
+impl FunctionRole {
+    pub fn from_u8(v: u8) -> Result<Self, CodecError> {
+        match v {
+            0 => Ok(Self::Kernel),
+            1 => Ok(Self::Handler),
+            _ => Err(CodecError("invalid FunctionRole tag")),
+        }
+    }
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct SlotWrite {
+    pub slot_id: u16,
+    pub reg: u32,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub enum SsaInstruction {
+    ConstNull { dst: u32 },
+    ConstBool { dst: u32, value: bool },
+    ConstI64 { dst: u32, value: i64 },
+    ConstF64 { dst: u32, value: f64 },
+    ConstUtf8 { dst: u32, value: String },
+    LoadArg { dst: u32, arg_index: u32, expected_type: SsaValueType },
+    AddI64 { dst: u32, lhs: u32, rhs: u32 },
+    SubI64 { dst: u32, lhs: u32, rhs: u32 },
+    MulI64 { dst: u32, lhs: u32, rhs: u32 },
+    DivI64 { dst: u32, lhs: u32, rhs: u32 },
+    AddF64 { dst: u32, lhs: u32, rhs: u32 },
+    SubF64 { dst: u32, lhs: u32, rhs: u32 },
+    MulF64 { dst: u32, lhs: u32, rhs: u32 },
+    DivF64 { dst: u32, lhs: u32, rhs: u32 },
+    Eq { dst: u32, lhs: u32, rhs: u32 },
+    LtI64 { dst: u32, lhs: u32, rhs: u32 },
+    LeI64 { dst: u32, lhs: u32, rhs: u32 },
+    AndBool { dst: u32, lhs: u32, rhs: u32 },
+    OrBool { dst: u32, lhs: u32, rhs: u32 },
+    NotBool { dst: u32, src: u32 },
+    StrConcat { dst: u32, lhs: u32, rhs: u32 },
+    StrLenUtf16 { dst: u32, src: u32 },
+    StrSliceUtf16 { dst: u32, src: u32, start: u32, end: u32 },
+    RegexExtract { dst: u32, src: u32, pattern: String },
+    CapEq { dst: u32, lhs: u32, rhs: u32 },
+    CapNarrow { dst: u32, src: u32, target_right: CapRight },
+    SeededRandU64 { dst: u32, domain_tag: String },
+    AllocateSeq { dst: u32, counter_key: String },
+    TupleGet { dst: u32, tuple_reg: u32, slot_id: u16, expected_type: SsaValueType },
+    ReadTuple { dst: u32, relation_id: u32, key_reg: u32 },
+    WriteTuple {
+        relation_id: u32,
+        key_reg: u32,
+        slot_values: Vec<SlotWrite>,
+        target_max_conf_id: u32,
+    },
+    DeleteTuple {
+        relation_id: u32,
+        key_reg: u32,
+        target_max_conf_id: u32,
+    },
+    StageOutbox {
+        sink_name: String,
+        destination_reg: u32,
+        payload_reg: u32,
+        idempotency_key_reg: u32,
+        target_max_conf_id: u32,
+    },
+    PcPush { cond_reg: u32 },
+    PcPop,
+    Select {
+        dst: u32,
+        cond_reg: u32,
+        when_true_reg: u32,
+        when_false_reg: u32,
+    },
+    BranchIfNot { cond_reg: u32, target_pc: u32 },
+    Ret { src: u32 },
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct TypedSsaFunction {
+    pub name: String,
+    pub role: FunctionRole,
+    pub param_types: Vec<SsaValueType>,
+    pub return_type: SsaValueType,
+    pub register_count: u32,
+    pub max_fuel: u32,
+    pub declared_read_relations: Vec<u32>,
+    pub declared_write_relations: Vec<u32>,
+    pub instructions: Vec<SsaInstruction>,
+}
+
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
+pub struct CodecError(pub &'static str);
+
+pub struct ByteWriter {
+    buf: Vec<u8>,
+}
+
+impl ByteWriter {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    pub fn write_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline(never)]
+    pub fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline(never)]
+    pub fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_i128(&mut self, v: i128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn write_f64(&mut self, v: f64) {
+        self.buf
+            .extend_from_slice(&canonicalize_f64(v).to_bits().to_le_bytes());
+    }
+
+    pub fn write_raw(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline(never)]
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_u32(bytes.len() as u32);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    #[inline(never)]
+    pub fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+
+    pub fn patch_u32(&mut self, offset: usize, v: u32) {
+        let le = v.to_le_bytes();
+        self.buf[offset..offset + 4].copy_from_slice(&le);
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+pub struct ByteReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub fn at(bytes: &'a [u8], pos: usize) -> Result<Self, CodecError> {
+        if pos > bytes.len() {
+            return Err(CodecError("offset out of bounds"));
+        }
+        Ok(Self { bytes, pos })
+    }
+
+    #[inline(never)]
+    pub fn read_u8(&mut self) -> Result<u8, CodecError> {
+        let b = self
+            .bytes
+            .get(self.pos)
+            .copied()
+            .ok_or(CodecError("unexpected EOF reading u8"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline(never)]
+    pub fn read_u16(&mut self) -> Result<u16, CodecError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 2)
+            .ok_or(CodecError("unexpected EOF reading u16"))?;
+        self.pos += 2;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    #[inline(never)]
+    pub fn read_u32(&mut self) -> Result<u32, CodecError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or(CodecError("unexpected EOF reading u32"))?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    #[inline(never)]
+    pub fn read_u64(&mut self) -> Result<u64, CodecError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 8)
+            .ok_or(CodecError("unexpected EOF reading u64"))?;
+        self.pos += 8;
+        Ok(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    #[inline(never)]
+    pub fn read_i64(&mut self) -> Result<i64, CodecError> {
+        Ok(self.read_u64()? as i64)
+    }
+
+    pub fn read_i128(&mut self) -> Result<i128, CodecError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 16)
+            .ok_or(CodecError("unexpected EOF reading i128"))?;
+        self.pos += 16;
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(slice);
+        Ok(i128::from_le_bytes(arr))
+    }
+
+    #[inline(never)]
+    pub fn read_f64(&mut self) -> Result<f64, CodecError> {
+        let bits = self.read_u64()?;
+        Ok(canonicalize_f64(f64::from_bits(bits)))
+    }
+
+    #[inline(never)]
+    pub fn read_bytes(&mut self) -> Result<Vec<u8>, CodecError> {
+        let len = self.read_u32()? as usize;
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + len)
+            .ok_or(CodecError("unexpected EOF reading bytes"))?;
+        self.pos += len;
+        Ok(slice.to_vec())
+    }
+
+    #[inline(never)]
+    pub fn read_str(&mut self) -> Result<String, CodecError> {
+        let raw = self.read_bytes()?;
+        String::from_utf8(raw).map_err(|_| CodecError("invalid UTF-8 string"))
+    }
+}
+
+#[inline(never)]
+fn write_cap_payload(w: &mut ByteWriter, cap: &CapabilityRef) {
+    w.write_u8(cap.right as u8);
+    w.write_u32(cap.link_conf_id);
+    w.write_u32(cap.link_integ_id);
+    w.write_str(&cap.handle_id);
+    w.write_str(&cap.target_space_did);
+    match &cap.grant_id {
+        Some(g) => {
+            w.write_u8(1);
+            w.write_str(g);
+        }
+        None => w.write_u8(0),
+    }
+}
+
+#[inline(never)]
+fn read_cap_payload(r: &mut ByteReader<'_>) -> Result<CapabilityRef, CodecError> {
+    let right = CapRight::from_u8(r.read_u8()?)?;
+    let link_conf_id = r.read_u32()?;
+    let link_integ_id = r.read_u32()?;
+    let handle_id = r.read_str()?;
+    let target_space_did = r.read_str()?;
+    let has_grant = r.read_u8()?;
+    let grant_id = if has_grant == 1 {
+        Some(r.read_str()?)
+    } else if has_grant == 0 {
+        None
+    } else {
+        return Err(CodecError("invalid capability grant flag"));
+    };
+    Ok(CapabilityRef {
+        right,
+        handle_id,
+        target_space_did,
+        grant_id,
+        link_conf_id,
+        link_integ_id,
+    })
+}
+
+/// Encodes a `StoredTuple` into the `CFT1` binary format with a 64-byte header,
+/// 16-byte-per-slot directory, variable payload arena, and metadata trailer.
+#[inline(never)]
+pub fn encode_binary_tuple(tuple: &StoredTuple) -> Result<Vec<u8>, CodecError> {
+    if tuple.slots.len() != tuple.values.len() {
+        return Err(CodecError("tuple slots and values length mismatch"));
+    }
+    if tuple.slots.len() > u16::MAX as usize {
+        return Err(CodecError("tuple exceeds max slot count"));
+    }
+    let slot_count = tuple.slots.len();
+    let dir_bytes = slot_count * TUPLE_SLOT_ENTRY_BYTES;
+    let mut header_flags: u16 = 0;
+    if tuple.issuer_did.is_some() {
+        header_flags |= 0x01;
+    }
+    if tuple.writer_plan_hash.is_some() {
+        header_flags |= 0x02;
+    }
+
+    let mut w = ByteWriter::with_capacity(TUPLE_HEADER_BYTES + dir_bytes + 64);
+    w.write_raw(TUPLE_MAGIC);
+    w.write_u32(tuple.relation_id);
+    w.write_u32(tuple.descriptor_id);
+    w.write_u16(slot_count as u16);
+    w.write_u16(header_flags);
+    w.write_u32(tuple.header.declared_conf_id);
+    w.write_u32(tuple.header.declared_integ_id);
+    w.write_u32(tuple.header.derived_conf_id);
+    w.write_u32(tuple.header.derived_integ_id);
+    w.write_u32(tuple.header.shape_conf_id);
+    w.write_u32(tuple.header.link_carried_conf_id);
+    w.write_u64(tuple.created_seq);
+    w.write_u64(tuple.updated_seq);
+    w.write_u32(tuple.op_idx);
+    let meta_offset_pos = w.len();
+    w.write_u32(0); // Patched after writing payload arena.
+
+    let dir_start = w.len();
+    for _ in 0..dir_bytes {
+        w.write_u8(0);
+    }
+
+    for idx in 0..slot_count {
+        let meta = &tuple.slots[idx];
+        let val = &tuple.values[idx];
+        let mut flags: u8 = 0;
+        let has_seq_hi16 = meta.last_slot_write_seq > u32::MAX as u64;
+        if has_seq_hi16 {
+            flags |= FLAG_HAS_SEQ_HI16;
+        }
+        if meta.expiry_epoch_sec.is_some() {
+            flags |= FLAG_HAS_EXPIRY;
+        }
+
+        let tag = match val {
+            ScalarValue::Null => TAG_NULL,
+            ScalarValue::Bool(b) => {
+                if *b {
+                    flags |= FLAG_BOOL_TRUE;
+                }
+                TAG_BOOL
+            }
+            ScalarValue::I64(_) => TAG_I64,
+            ScalarValue::F64(_) => TAG_F64,
+            ScalarValue::Decimal128 { .. } => TAG_DECIMAL128,
+            ScalarValue::Utf8 { is_ascii, .. } => {
+                if *is_ascii {
+                    flags |= FLAG_IS_ASCII;
+                }
+                TAG_UTF8
+            }
+            ScalarValue::Bytes(_) => TAG_BYTES,
+            ScalarValue::Cap(_) => TAG_CAP,
+            ScalarValue::CrdtText(_) => TAG_CRDT_TEXT,
+        };
+
+        let needs_arena = has_seq_hi16
+            || meta.expiry_epoch_sec.is_some()
+            || !matches!(val, ScalarValue::Null | ScalarValue::Bool(_));
+
+        let payload_offset_or_inline: u32 = if needs_arena {
+            let offset = w.len();
+            if offset > 0x00FF_FFFF {
+                return Err(CodecError("tuple payload exceeds 24-bit offset space"));
+            }
+            if has_seq_hi16 {
+                w.write_u16(((meta.last_slot_write_seq >> 32) & 0xFFFF) as u16);
+            }
+            if let Some(exp) = meta.expiry_epoch_sec {
+                w.write_u64(exp);
+            }
+            match val {
+                ScalarValue::Null | ScalarValue::Bool(_) => {}
+                ScalarValue::I64(n) => w.write_i64(*n),
+                ScalarValue::F64(f) => w.write_f64(*f),
+                ScalarValue::Decimal128 { mantissa, scale } => {
+                    w.write_i128(*mantissa);
+                    w.write_u8(*scale);
+                }
+                ScalarValue::Utf8 { text, .. } => w.write_str(text),
+                ScalarValue::Bytes(bytes) => w.write_bytes(bytes),
+                ScalarValue::Cap(cap) => write_cap_payload(&mut w, cap),
+                ScalarValue::CrdtText(text) => w.write_str(text),
+            }
+            offset as u32
+        } else if let ScalarValue::Bool(true) = val {
+            1
+        } else {
+            0
+        };
+
+        let entry_pos = dir_start + idx * TUPLE_SLOT_ENTRY_BYTES;
+        let tag_flags_and_offset =
+            ((tag as u32) << 28) | ((flags as u32) << 24) | (payload_offset_or_inline & 0x00FF_FFFF);
+        w.patch_u32(entry_pos, meta.conf_id);
+        w.patch_u32(entry_pos + 4, meta.integ_id);
+        w.patch_u32(entry_pos + 8, (meta.last_slot_write_seq & 0xFFFF_FFFF) as u32);
+        w.patch_u32(entry_pos + 12, tag_flags_and_offset);
+    }
+
+    let meta_offset = w.len();
+    w.patch_u32(meta_offset_pos, meta_offset as u32);
+    w.write_str(&tuple.primary_key);
+    if let Some(issuer) = &tuple.issuer_did {
+        w.write_str(issuer);
+    }
+    if let Some(plan_hash) = &tuple.writer_plan_hash {
+        w.write_str(plan_hash);
+    }
+
+    Ok(w.into_vec())
+}
+
+/// Reads a single `slot_id` from encoded `CFT1` tuple bytes in `O(1)` time
+/// without scanning preceding variable-length fields.
+#[inline(never)]
+pub fn read_binary_tuple_slot(bytes: &[u8], slot_id: u16) -> Result<DecodedTupleSlot, CodecError> {
+    if bytes.len() < TUPLE_HEADER_BYTES {
+        return Err(CodecError("tuple buffer shorter than 64-byte header"));
+    }
+    if &bytes[0..4] != TUPLE_MAGIC {
+        return Err(CodecError("invalid tuple magic header"));
+    }
+    let slot_count = u16::from_le_bytes([bytes[12], bytes[13]]);
+    if slot_id >= slot_count {
+        return Err(CodecError("slot_id out of bounds"));
+    }
+    let dir_off = TUPLE_HEADER_BYTES + (slot_id as usize) * TUPLE_SLOT_ENTRY_BYTES;
+    if dir_off + TUPLE_SLOT_ENTRY_BYTES > bytes.len() {
+        return Err(CodecError("tuple directory truncated"));
+    }
+
+    let conf_id = u32::from_le_bytes([
+        bytes[dir_off],
+        bytes[dir_off + 1],
+        bytes[dir_off + 2],
+        bytes[dir_off + 3],
+    ]);
+    let integ_id = u32::from_le_bytes([
+        bytes[dir_off + 4],
+        bytes[dir_off + 5],
+        bytes[dir_off + 6],
+        bytes[dir_off + 7],
+    ]);
+    let write_seq_lo32 = u32::from_le_bytes([
+        bytes[dir_off + 8],
+        bytes[dir_off + 9],
+        bytes[dir_off + 10],
+        bytes[dir_off + 11],
+    ]);
+    let tag_flags_and_offset = u32::from_le_bytes([
+        bytes[dir_off + 12],
+        bytes[dir_off + 13],
+        bytes[dir_off + 14],
+        bytes[dir_off + 15],
+    ]);
+
+    let tag = ((tag_flags_and_offset >> 28) & 0x0F) as u8;
+    let flags = ((tag_flags_and_offset >> 24) & 0x0F) as u8;
+    let offset_or_inline = (tag_flags_and_offset & 0x00FF_FFFF) as usize;
+
+    let has_seq_hi16 = (flags & FLAG_HAS_SEQ_HI16) != 0;
+    let has_expiry = (flags & FLAG_HAS_EXPIRY) != 0;
+    let needs_arena =
+        has_seq_hi16 || has_expiry || (tag != TAG_NULL && tag != TAG_BOOL);
+
+    let mut r = if needs_arena {
+        ByteReader::at(bytes, offset_or_inline)?
+    } else {
+        ByteReader::at(bytes, 0)?
+    };
+
+    let last_slot_write_seq = if has_seq_hi16 {
+        let hi16 = r.read_u16()? as u64;
+        (hi16 << 32) | (write_seq_lo32 as u64)
+    } else {
+        write_seq_lo32 as u64
+    };
+
+    let expiry_epoch_sec = if has_expiry {
+        Some(r.read_u64()?)
+    } else {
+        None
+    };
+
+    let value = match tag {
+        TAG_NULL => ScalarValue::Null,
+        TAG_BOOL => ScalarValue::Bool((flags & FLAG_BOOL_TRUE) != 0 || (!needs_arena && offset_or_inline != 0)),
+        TAG_I64 => ScalarValue::I64(r.read_i64()?),
+        TAG_F64 => ScalarValue::F64(r.read_f64()?),
+        TAG_DECIMAL128 => {
+            let mantissa = r.read_i128()?;
+            let scale = r.read_u8()?;
+            ScalarValue::Decimal128 { mantissa, scale }
+        }
+        TAG_UTF8 => {
+            let text = r.read_str()?;
+            let is_ascii = (flags & FLAG_IS_ASCII) != 0;
+            ScalarValue::Utf8 { text, is_ascii }
+        }
+        TAG_BYTES => ScalarValue::Bytes(r.read_bytes()?),
+        TAG_CAP => ScalarValue::Cap(read_cap_payload(&mut r)?),
+        TAG_CRDT_TEXT => ScalarValue::CrdtText(r.read_str()?),
+        _ => return Err(CodecError("unknown tuple slot tag")),
+    };
+
+    Ok(DecodedTupleSlot {
+        meta: TupleSlotMeta {
+            slot_id,
+            conf_id,
+            integ_id,
+            last_slot_write_seq,
+            expiry_epoch_sec,
+        },
+        value,
+    })
+}
+
+/// Decodes a complete `StoredTuple` from `CFT1` bytes.
+#[inline(never)]
+pub fn decode_binary_tuple(bytes: &[u8]) -> Result<StoredTuple, CodecError> {
+    if bytes.len() < TUPLE_HEADER_BYTES {
+        return Err(CodecError("tuple buffer shorter than 64-byte header"));
+    }
+    if &bytes[0..4] != TUPLE_MAGIC {
+        return Err(CodecError("invalid tuple magic header"));
+    }
+    let mut hr = ByteReader::at(bytes, 4)?;
+    let relation_id = hr.read_u32()?;
+    let descriptor_id = hr.read_u32()?;
+    let slot_count = hr.read_u16()?;
+    let header_flags = hr.read_u16()?;
+    let declared_conf_id = hr.read_u32()?;
+    let declared_integ_id = hr.read_u32()?;
+    let derived_conf_id = hr.read_u32()?;
+    let derived_integ_id = hr.read_u32()?;
+    let shape_conf_id = hr.read_u32()?;
+    let link_carried_conf_id = hr.read_u32()?;
+    let created_seq = hr.read_u64()?;
+    let updated_seq = hr.read_u64()?;
+    let op_idx = hr.read_u32()?;
+    let meta_offset = hr.read_u32()? as usize;
+
+    let mut slots = Vec::with_capacity(slot_count as usize);
+    let mut values = Vec::with_capacity(slot_count as usize);
+    for slot_id in 0..slot_count {
+        let decoded = read_binary_tuple_slot(bytes, slot_id)?;
+        slots.push(decoded.meta);
+        values.push(decoded.value);
+    }
+
+    let mut mr = ByteReader::at(bytes, meta_offset)?;
+    let primary_key = mr.read_str()?;
+    let issuer_did = if (header_flags & 0x01) != 0 {
+        Some(mr.read_str()?)
+    } else {
+        None
+    };
+    let writer_plan_hash = if (header_flags & 0x02) != 0 {
+        Some(mr.read_str()?)
+    } else {
+        None
+    };
+
+    Ok(StoredTuple {
+        relation_id,
+        descriptor_id,
+        primary_key,
+        created_seq,
+        op_idx,
+        updated_seq,
+        header: RowLabelHeader {
+            declared_conf_id,
+            declared_integ_id,
+            derived_conf_id,
+            derived_integ_id,
+            shape_conf_id,
+            link_carried_conf_id,
+        },
+        slots,
+        values,
+        issuer_did,
+        writer_plan_hash,
+    })
+}
+
+#[inline(never)]
+fn read_3u32(r: &mut ByteReader<'_>) -> Result<(u32, u32, u32), CodecError> {
+    Ok((r.read_u32()?, r.read_u32()?, r.read_u32()?))
+}
+
+#[inline(never)]
+fn read_2u32(r: &mut ByteReader<'_>) -> Result<(u32, u32), CodecError> {
+    Ok((r.read_u32()?, r.read_u32()?))
+}
+
+/// Decodes a `TypedSsaFunction` from the binary wire frame.
+#[inline(never)]
+pub fn decode_ssa_function(r: &mut ByteReader<'_>) -> Result<TypedSsaFunction, CodecError> {
+    let name = r.read_str()?;
+    let role = FunctionRole::from_u8(r.read_u8()?)?;
+    let param_count = r.read_u32()? as usize;
+    let mut param_types = Vec::with_capacity(param_count.min(4096));
+    for _ in 0..param_count {
+        param_types.push(SsaValueType::from_u8(r.read_u8()?)?);
+    }
+    let return_type = SsaValueType::from_u8(r.read_u8()?)?;
+    let register_count = r.read_u32()?;
+    let max_fuel = r.read_u32()?;
+
+    let read_rel_count = r.read_u32()? as usize;
+    let mut declared_read_relations = Vec::with_capacity(read_rel_count.min(4096));
+    for _ in 0..read_rel_count {
+        declared_read_relations.push(r.read_u32()?);
+    }
+
+    let write_rel_count = r.read_u32()? as usize;
+    let mut declared_write_relations = Vec::with_capacity(write_rel_count.min(4096));
+    for _ in 0..write_rel_count {
+        declared_write_relations.push(r.read_u32()?);
+    }
+
+    let inst_count = r.read_u32()? as usize;
+    let mut instructions = Vec::with_capacity(inst_count.min(65536));
+    for _ in 0..inst_count {
+        let op = r.read_u8()?;
+        let inst = match op {
+            0 => SsaInstruction::ConstNull { dst: r.read_u32()? },
+            1 => SsaInstruction::ConstBool {
+                dst: r.read_u32()?,
+                value: r.read_u8()? != 0,
+            },
+            2 => SsaInstruction::ConstI64 {
+                dst: r.read_u32()?,
+                value: r.read_i64()?,
+            },
+            3 => SsaInstruction::ConstF64 {
+                dst: r.read_u32()?,
+                value: r.read_f64()?,
+            },
+            4 => SsaInstruction::ConstUtf8 {
+                dst: r.read_u32()?,
+                value: r.read_str()?,
+            },
+            5 => {
+                let (dst, arg_index) = read_2u32(r)?;
+                SsaInstruction::LoadArg {
+                    dst,
+                    arg_index,
+                    expected_type: SsaValueType::from_u8(r.read_u8()?)?,
+                }
+            }
+            6..=18 | 20 => {
+                let (dst, lhs, rhs) = read_3u32(r)?;
+                match op {
+                    6 => SsaInstruction::AddI64 { dst, lhs, rhs },
+                    7 => SsaInstruction::SubI64 { dst, lhs, rhs },
+                    8 => SsaInstruction::MulI64 { dst, lhs, rhs },
+                    9 => SsaInstruction::DivI64 { dst, lhs, rhs },
+                    10 => SsaInstruction::AddF64 { dst, lhs, rhs },
+                    11 => SsaInstruction::SubF64 { dst, lhs, rhs },
+                    12 => SsaInstruction::MulF64 { dst, lhs, rhs },
+                    13 => SsaInstruction::DivF64 { dst, lhs, rhs },
+                    14 => SsaInstruction::Eq { dst, lhs, rhs },
+                    15 => SsaInstruction::LtI64 { dst, lhs, rhs },
+                    16 => SsaInstruction::LeI64 { dst, lhs, rhs },
+                    17 => SsaInstruction::AndBool { dst, lhs, rhs },
+                    18 => SsaInstruction::OrBool { dst, lhs, rhs },
+                    _ => SsaInstruction::StrConcat { dst, lhs, rhs },
+                }
+            }
+            19 | 21 => {
+                let (dst, src) = read_2u32(r)?;
+                if op == 19 {
+                    SsaInstruction::NotBool { dst, src }
+                } else {
+                    SsaInstruction::StrLenUtf16 { dst, src }
+                }
+            }
+            22 => {
+                let (dst, src) = read_2u32(r)?;
+                let (start, end) = read_2u32(r)?;
+                SsaInstruction::StrSliceUtf16 {
+                    dst,
+                    src,
+                    start,
+                    end,
+                }
+            }
+            23 => SsaInstruction::RegexExtract {
+                dst: r.read_u32()?,
+                src: r.read_u32()?,
+                pattern: r.read_str()?,
+            },
+            24 => {
+                let (dst, lhs, rhs) = read_3u32(r)?;
+                SsaInstruction::CapEq { dst, lhs, rhs }
+            }
+            25 => {
+                let (dst, src) = read_2u32(r)?;
+                SsaInstruction::CapNarrow {
+                    dst,
+                    src,
+                    target_right: CapRight::from_u8(r.read_u8()?)?,
+                }
+            }
+            26 => SsaInstruction::SeededRandU64 {
+                dst: r.read_u32()?,
+                domain_tag: r.read_str()?,
+            },
+            27 => SsaInstruction::AllocateSeq {
+                dst: r.read_u32()?,
+                counter_key: r.read_str()?,
+            },
+            28 => {
+                let (dst, tuple_reg) = read_2u32(r)?;
+                SsaInstruction::TupleGet {
+                    dst,
+                    tuple_reg,
+                    slot_id: r.read_u16()?,
+                    expected_type: SsaValueType::from_u8(r.read_u8()?)?,
+                }
+            }
+            29 => {
+                let (dst, relation_id, key_reg) = read_3u32(r)?;
+                SsaInstruction::ReadTuple {
+                    dst,
+                    relation_id,
+                    key_reg,
+                }
+            }
+            30 => {
+                let (relation_id, key_reg) = read_2u32(r)?;
+                let sv_count = r.read_u32()? as usize;
+                let mut slot_values = Vec::with_capacity(sv_count.min(4096));
+                for _ in 0..sv_count {
+                    slot_values.push(SlotWrite {
+                        slot_id: r.read_u16()?,
+                        reg: r.read_u32()?,
+                    });
+                }
+                let target_max_conf_id = r.read_u32()?;
+                SsaInstruction::WriteTuple {
+                    relation_id,
+                    key_reg,
+                    slot_values,
+                    target_max_conf_id,
+                }
+            }
+            31 => {
+                let (relation_id, key_reg, target_max_conf_id) = read_3u32(r)?;
+                SsaInstruction::DeleteTuple {
+                    relation_id,
+                    key_reg,
+                    target_max_conf_id,
+                }
+            }
+            32 => {
+                let sink_name = r.read_str()?;
+                let (destination_reg, payload_reg, idempotency_key_reg) = read_3u32(r)?;
+                SsaInstruction::StageOutbox {
+                    sink_name,
+                    destination_reg,
+                    payload_reg,
+                    idempotency_key_reg,
+                    target_max_conf_id: r.read_u32()?,
+                }
+            }
+            33 => SsaInstruction::PcPush {
+                cond_reg: r.read_u32()?,
+            },
+            34 => SsaInstruction::PcPop,
+            35 => {
+                let (dst, cond_reg) = read_2u32(r)?;
+                let (when_true_reg, when_false_reg) = read_2u32(r)?;
+                SsaInstruction::Select {
+                    dst,
+                    cond_reg,
+                    when_true_reg,
+                    when_false_reg,
+                }
+            }
+            36 => {
+                let (cond_reg, target_pc) = read_2u32(r)?;
+                SsaInstruction::BranchIfNot {
+                    cond_reg,
+                    target_pc,
+                }
+            }
+            37 => SsaInstruction::Ret { src: r.read_u32()? },
+            _ => return Err(CodecError("unknown SSA instruction opcode")),
+        };
+        instructions.push(inst);
+    }
+
+    Ok(TypedSsaFunction {
+        name,
+        role,
+        param_types,
+        return_type,
+        register_count,
+        max_fuel,
+        declared_read_relations,
+        declared_write_relations,
+        instructions,
+    })
+}
+
+/// Encodes a `DecodedTupleSlot` result frame `[ok=1, conf, integ, seq, has_exp, exp?, tag, ...]`.
+pub fn encode_decoded_slot_frame(slot: &DecodedTupleSlot) -> Vec<u8> {
+    let mut w = ByteWriter::new();
+    w.write_u8(1);
+    w.write_u16(slot.meta.slot_id);
+    w.write_u32(slot.meta.conf_id);
+    w.write_u32(slot.meta.integ_id);
+    w.write_u64(slot.meta.last_slot_write_seq);
+    match slot.meta.expiry_epoch_sec {
+        Some(exp) => {
+            w.write_u8(1);
+            w.write_u64(exp);
+        }
+        None => w.write_u8(0),
+    }
+    write_scalar_value(&mut w, &slot.value);
+    w.into_vec()
+}
+
+pub fn write_scalar_value(w: &mut ByteWriter, val: &ScalarValue) {
+    match val {
+        ScalarValue::Null => w.write_u8(TAG_NULL),
+        ScalarValue::Bool(b) => {
+            w.write_u8(TAG_BOOL);
+            w.write_u8(if *b { 1 } else { 0 });
+        }
+        ScalarValue::I64(n) => {
+            w.write_u8(TAG_I64);
+            w.write_i64(*n);
+        }
+        ScalarValue::F64(f) => {
+            w.write_u8(TAG_F64);
+            w.write_f64(*f);
+        }
+        ScalarValue::Decimal128 { mantissa, scale } => {
+            w.write_u8(TAG_DECIMAL128);
+            w.write_i128(*mantissa);
+            w.write_u8(*scale);
+        }
+        ScalarValue::Utf8 { text, is_ascii } => {
+            w.write_u8(TAG_UTF8);
+            w.write_u8(if *is_ascii { 1 } else { 0 });
+            w.write_str(text);
+        }
+        ScalarValue::Bytes(bytes) => {
+            w.write_u8(TAG_BYTES);
+            w.write_bytes(bytes);
+        }
+        ScalarValue::Cap(cap) => {
+            w.write_u8(TAG_CAP);
+            write_cap_payload(w, cap);
+        }
+        ScalarValue::CrdtText(text) => {
+            w.write_u8(TAG_CRDT_TEXT);
+            w.write_str(text);
+        }
+    }
+}
+
+pub fn read_scalar_value(r: &mut ByteReader<'_>) -> Result<ScalarValue, CodecError> {
+    let tag = r.read_u8()?;
+    match tag {
+        TAG_NULL => Ok(ScalarValue::Null),
+        TAG_BOOL => Ok(ScalarValue::Bool(r.read_u8()? != 0)),
+        TAG_I64 => Ok(ScalarValue::I64(r.read_i64()?)),
+        TAG_F64 => Ok(ScalarValue::F64(r.read_f64()?)),
+        TAG_DECIMAL128 => Ok(ScalarValue::Decimal128 {
+            mantissa: r.read_i128()?,
+            scale: r.read_u8()?,
+        }),
+        TAG_UTF8 => {
+            let _is_ascii_hint = r.read_u8()?;
+            Ok(ScalarValue::utf8(r.read_str()?))
+        }
+        TAG_BYTES => Ok(ScalarValue::Bytes(r.read_bytes()?)),
+        TAG_CAP => Ok(ScalarValue::Cap(read_cap_payload(r)?)),
+        TAG_CRDT_TEXT => Ok(ScalarValue::CrdtText(r.read_str()?)),
+        _ => Err(CodecError("invalid scalar value tag")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_tuple_round_trips_and_reads_slot_in_o1() {
+        let tuple = StoredTuple {
+            relation_id: 7,
+            descriptor_id: 3,
+            primary_key: "pk-42".to_string(),
+            created_seq: 10,
+            op_idx: 1,
+            updated_seq: 15,
+            header: RowLabelHeader {
+                declared_conf_id: 1,
+                declared_integ_id: 2,
+                derived_conf_id: 1,
+                derived_integ_id: 2,
+                shape_conf_id: 0,
+                link_carried_conf_id: 0,
+            },
+            slots: vec![
+                TupleSlotMeta {
+                    slot_id: 0,
+                    conf_id: 0,
+                    integ_id: 0,
+                    last_slot_write_seq: 10,
+                    expiry_epoch_sec: None,
+                },
+                TupleSlotMeta {
+                    slot_id: 1,
+                    conf_id: 2,
+                    integ_id: 5,
+                    last_slot_write_seq: 0x0002_0000_0010,
+                    expiry_epoch_sec: Some(1_700_000_000),
+                },
+                TupleSlotMeta {
+                    slot_id: 2,
+                    conf_id: 1,
+                    integ_id: 3,
+                    last_slot_write_seq: 15,
+                    expiry_epoch_sec: None,
+                },
+            ],
+            values: vec![
+                ScalarValue::utf8("hello 🚀".to_string()),
+                ScalarValue::F64(f64::from_bits(0x7ff0_1234_5678_9abc)),
+                ScalarValue::Cap(CapabilityRef {
+                    right: CapRight::Write,
+                    handle_id: "h-1".to_string(),
+                    target_space_did: "did:cf:space".to_string(),
+                    grant_id: Some("grant-9".to_string()),
+                    link_conf_id: 1,
+                    link_integ_id: 4,
+                }),
+            ],
+            issuer_did: Some("did:cf:alice".to_string()),
+            writer_plan_hash: None,
+        };
+
+        let encoded = encode_binary_tuple(&tuple).expect("encode");
+        let slot1 = read_binary_tuple_slot(&encoded, 1).expect("read slot 1");
+        assert_eq!(slot1.meta.last_slot_write_seq, 0x0002_0000_0010);
+        assert_eq!(slot1.meta.expiry_epoch_sec, Some(1_700_000_000));
+        match slot1.value {
+            ScalarValue::F64(v) => assert_eq!(v.to_bits(), CANONICAL_NAN_BITS),
+            other => panic!("unexpected value: {other:?}"),
+        }
+
+        let decoded = decode_binary_tuple(&encoded).expect("decode");
+        assert_eq!(decoded.primary_key, "pk-42");
+        assert_eq!(decoded.issuer_did.as_deref(), Some("did:cf:alice"));
+        assert_eq!(decoded.slots.len(), 3);
+        assert_eq!(decoded.values[2], tuple.values[2]);
+    }
+}
