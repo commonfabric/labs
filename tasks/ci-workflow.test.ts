@@ -220,6 +220,22 @@ test("the test-selection publisher installs only what it runs", async () => {
   );
 });
 
+test("the test-selection publisher may run git and nothing else", async () => {
+  // The build step's run asks git for the checked-out commit, which the
+  // manifest names. The credentialed job grants it that program alone, and
+  // the create step, which only uploads what the build wrote, none.
+  const publisher = (await parsedWorkflow("test-selection.yml")).jobs.publish;
+  const build = namedStep(publisher, "📊 Build the manifest").run ?? "";
+  const create = namedStep(publisher, "📤 Create the manifest").run ?? "";
+  const broad = /(^|\s)(-A|--allow-all)(\s|$)/;
+
+  assertEquals(build.match(/--allow-run\S*/g), ["--allow-run=git"]);
+  assertEquals(build.match(broad), null);
+  assertStringIncludes(create, "--create selection");
+  assertEquals(create.match(/--allow-run\S*/g), null);
+  assertEquals(create.match(broad), null);
+});
+
 test("CI browser tests use the runner's installed Chrome", async () => {
   const contents = await workflow("deno.yml");
   const configuredPath = contents.match(

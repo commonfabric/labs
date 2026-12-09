@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 
 import {
+  checkoutCommit,
   CHUNK,
   dayPartitions,
   inputChoice,
@@ -9,7 +10,8 @@ import {
   namingSurfaces,
   parseArgs,
   partitionOf,
-  publish,
+  publish as publishWith,
+  type PublishDeps,
   SHARD_CHUNK,
   type StoreAccess,
 } from "./test-selection-publish.ts";
@@ -48,7 +50,10 @@ import {
   hooksMeasurementName,
   laneMeasurementName,
 } from "./lane-measurement.ts";
-import { sampleManifest } from "./test-selection/testing.ts";
+import {
+  repositoryCommittedAt,
+  sampleManifest,
+} from "./test-selection/testing.ts";
 import { ObservationSpool } from "./test-selection/observation-spool.ts";
 import { rollupManifestName, rollupPrefix } from "./test-records-compact.ts";
 import { ciSubmissionsPrefix } from "./test-records-config.ts";
@@ -83,6 +88,16 @@ const suites = () => Promise.resolve(TOPOLOGY);
  * the fold should reach the network to answer.
  */
 const noPrevious = () => Promise.resolve(undefined);
+
+/**
+ * The publisher, checked out at a fixed commit unless a case names
+ * another, so that no case asks git about the tree the tests run in.
+ */
+const publish = (args: readonly string[], deps: PublishDeps = {}) =>
+  publishWith(args, {
+    checkout: () => Promise.resolve("c".repeat(40)),
+    ...deps,
+  });
 
 /** The one unit that topology holds. */
 const UNIT = "runtime/memory/test/space.test.ts";
@@ -295,6 +310,35 @@ describe("test-selection-publish", () => {
       expect(dayPartitions(new Date("2026-08-20T04:00:00Z"), 1)).toEqual([
         "2026/08/20",
       ]);
+    });
+  });
+
+  describe("checkoutCommit()", () => {
+    it("returns the commit the checkout's branch names", async () => {
+      const root = await repositoryCommittedAt("2026-08-20T00:00:00Z");
+      try {
+        const head = await Deno.readTextFile(join(root, ".git", "HEAD"));
+        const branch = head.trim().replace(/^ref: /, "");
+        const commit = await Deno.readTextFile(join(root, ".git", branch));
+        expect(await checkoutCommit(root)).toBe(commit.trim());
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("throws where the checked-out branch has no commit yet", async () => {
+      const root = await repositoryCommittedAt("2026-08-20T00:00:00Z");
+      try {
+        await Deno.writeTextFile(
+          join(root, ".git", "HEAD"),
+          "ref: refs/heads/unborn\n",
+        );
+        await expect(checkoutCommit(root)).rejects.toThrow(
+          "reading the checked-out commit failed",
+        );
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
     });
   });
 
@@ -1170,6 +1214,68 @@ describe("publish()", () => {
     expect(await newestManifest(created)).toEqual(["space > writes"]);
   });
 
+  describe("the commit a manifest names", () => {
+    const BUILT = "a".repeat(40);
+    const REBUILT = "b".repeat(40);
+    const at = (commit: string) => () => Promise.resolve(commit);
+
+    it("is the checked-out commit, not the commit of a report it read", async () => {
+      // The seeded reports ran on `main` at c1 and c2. The suites are
+      // read from the checkout, so the checkout's commit is the one the
+      // manifest's topology was enumerated at.
+      const { store, created } = fakeStore(seed());
+      await publish(["--bootstrap", "--days", "1"], {
+        store,
+        now: NOW,
+        topology: suites,
+        checkout: at(BUILT),
+        previousManifest: noPrevious,
+      });
+      expect((await newestPublished(created)).commit).toBe(BUILT);
+    });
+
+    it("is the checked-out commit through a run that reads no new report", async () => {
+      // The second run's window holds only objects the aggregate already
+      // folded, so it reads no report from `main` at all.
+      const { store, created } = fakeStore(seed());
+      await publish(["--bootstrap", "--days", "1"], {
+        store,
+        now: NOW,
+        topology: suites,
+        checkout: at(BUILT),
+        previousManifest: noPrevious,
+      });
+      await publish(["--days", "1"], {
+        store,
+        now: LATER,
+        topology: suites,
+        checkout: at(REBUILT),
+        previousManifest: noPrevious,
+      });
+      const manifests = [...created.keys()]
+        .filter((name) => name.includes("/manifest-"));
+      expect(manifests.length).toBe(2);
+      expect((await newestPublished(created)).commit).toBe(REBUILT);
+    });
+
+    it("creates nothing when the checkout names no commit", async () => {
+      const { store, created } = fakeStore(seed());
+      let code: number | undefined;
+      const warned = await saying(async () => {
+        code = await publish(["--bootstrap", "--days", "1"], {
+          store,
+          now: NOW,
+          topology: suites,
+          checkout: () => Promise.reject(new Error("not a git repository")),
+          previousManifest: noPrevious,
+        });
+      }, "warn");
+      expect(code).toBe(1);
+      expect(warned).toContain("not a git repository");
+      expect(created.size).toBe(0);
+    });
+  });
+
   it("leaves out an identity whose carried file is no longer a unit", async () => {
     // The file the aggregate carries says what was recorded, not that
     // the tree still holds it. The topology is asked again every run, so
@@ -1457,7 +1563,13 @@ describe("publish()", () => {
       const { dir, manifest, state } = await staged();
       const { store, created } = fakeStore({});
       try {
-        expect(await publish(["--create", dir], { store })).toBe(0);
+        // The workflow's create step does not grant the publisher git.
+        expect(
+          await publish(["--create", dir], {
+            store,
+            checkout: () => Promise.reject(new Error("git is not granted")),
+          }),
+        ).toBe(0);
       } finally {
         await Deno.remove(dir, { recursive: true });
       }
