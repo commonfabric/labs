@@ -10,6 +10,15 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [A performance-first runtime, designed from the goals](performance-first-runtime.md)
+  proposes a runtime in which a pattern compiles to a verified plan of
+  relations, operators, and handlers, a row store keeps current state apart
+  from history with labels on rows, one sequencer per space orders events, and
+  derived values are stored only when a stated criterion requires it. It covers
+  the authoring language, the data and storage models, demand, rendering and
+  trusted actions, undo and branching, and migration, and it starts with an
+  experiment that runs hand-written plans for three existing patterns against
+  the current runtime's outputs and costs.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several
